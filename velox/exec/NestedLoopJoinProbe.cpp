@@ -16,9 +16,11 @@
 #include "velox/exec/NestedLoopJoinProbe.h"
 #include "velox/exec/DriverStats.h"
 #include "velox/exec/OperatorType.h"
-#include "velox/exec/OperatorUtils.h"
 #include "velox/exec/Task.h"
 #include "velox/expression/FieldReference.h"
+
+#include <algorithm>
+#include <numeric>
 
 namespace facebook::velox::exec {
 namespace {
@@ -30,6 +32,12 @@ bool needsProbeMismatch(core::JoinType joinType) {
 
 bool needsBuildMismatch(core::JoinType joinType) {
   return isRightJoin(joinType) || isFullJoin(joinType);
+}
+
+// Returns whether a probe chunk must remember which probe rows matched, since
+// their output is decided only after all build batches have been replayed.
+bool needsProbeMatches(core::JoinType joinType) {
+  return needsProbeMismatch(joinType) || isLeftSemiFilterJoin(joinType);
 }
 
 std::vector<IdentityProjection> extractProjections(
@@ -57,9 +65,16 @@ NestedLoopJoinProbe::NestedLoopJoinProbe(
           joinNode->outputType(),
           operatorId,
           joinNode->id(),
-          OperatorType::kNestedLoopJoinProbe),
+          OperatorType::kNestedLoopJoinProbe,
+          joinNode->canSpill(driverCtx->queryConfig())
+              ? driverCtx->makeSpillConfig(
+                    operatorId,
+                    OperatorType::kNestedLoopJoinProbe)
+              : std::nullopt),
       joinType_(joinNode->joinType()),
-      outputBatchSize_{outputBatchRows()},
+      outputBatchSize_{std::min(
+          outputBatchRows(),
+          driverCtx->queryConfig().maxOutputBatchRows())},
       joinNode_(joinNode) {
   auto probeType = joinNode_->sources()[0]->outputType();
   auto buildType = joinNode_->sources()[1]->outputType();
@@ -125,6 +140,99 @@ void NestedLoopJoinProbe::initializeFilter(
   filterInputType_ = ROW(std::move(names), std::move(types));
 }
 
+bool NestedLoopJoinProbe::hasProbedAllBuildData() const {
+  if (isBuildDataSpilled()) {
+    return spilledBuildVector_ == nullptr;
+  }
+  return buildIndex_ >= buildData_->vectors.size();
+}
+
+bool NestedLoopJoinProbe::isBuildSideEmpty() const {
+  return buildData_->vectors.empty() && !isBuildDataSpilled();
+}
+
+const RowVectorPtr& NestedLoopJoinProbe::currentBuildVector() const {
+  if (isBuildDataSpilled()) {
+    return spilledBuildVector_;
+  }
+  return buildData_->vectors[buildIndex_];
+}
+
+void NestedLoopJoinProbe::advanceBuildVector() {
+  ++buildIndex_;
+  if (isBuildDataSpilled()) {
+    loadNextSpilledBuildVector();
+  }
+}
+
+void NestedLoopJoinProbe::resetBuildCursor() {
+  clearBuildCursor();
+  if (isBuildDataSpilled()) {
+    loadNextSpilledBuildVector();
+  }
+}
+
+void NestedLoopJoinProbe::clearBuildCursor() {
+  buildIndex_ = 0;
+  spillFileIndex_ = 0;
+  spillReader_.reset();
+  spillPage_.reset();
+  spillPageOffset_ = 0;
+  spilledBuildVector_.reset();
+}
+
+void NestedLoopJoinProbe::loadNextSpilledBuildVector() {
+  // Output can retain the previous batch; deserialize into a fresh vector.
+  spilledBuildVector_.reset();
+  if (!spillPage_) {
+    while (!spillReader_ || !spillReader_->nextBatch(spillPage_)) {
+      spillReader_.reset();
+      if (spillFileIndex_ == buildData_->spillFiles.size()) {
+        return;
+      }
+      spillReader_ = SpillReadFile::create(
+          buildData_->spillFiles[spillFileIndex_++],
+          spillConfig()->readBufferSize,
+          pool(),
+          /*readAheadExecutor=*/nullptr,
+          spillStats_.get());
+    }
+    if (spillPage_->size() <= outputBatchSize_) {
+      spilledBuildVector_ = std::move(spillPage_);
+      return;
+    }
+  }
+  const auto size =
+      std::min(outputBatchSize_, spillPage_->size() - spillPageOffset_);
+  spilledBuildVector_ = std::static_pointer_cast<RowVector>(
+      spillPage_->slice(spillPageOffset_, size));
+  spillPageOffset_ += size;
+  if (spillPageOffset_ == spillPage_->size()) {
+    spillPage_.reset();
+    spillPageOffset_ = 0;
+  }
+}
+
+SelectivityVector& NestedLoopJoinProbe::buildMatched(vector_size_t size) {
+  if (buildMatched_.size() <= buildIndex_) {
+    buildMatched_.resize(buildIndex_ + 1);
+  }
+  auto& matched = buildMatched_[buildIndex_];
+  if (matched.size() == 0) {
+    matched.resizeFill(size, false);
+  }
+  return matched;
+}
+
+void NestedLoopJoinProbe::mergeBuildMatched(const NestedLoopJoinProbe& peer) {
+  if (buildMatched_.size() < peer.buildMatched_.size()) {
+    buildMatched_.resize(peer.buildMatched_.size());
+  }
+  for (size_t i = 0; i < peer.buildMatched_.size(); ++i) {
+    buildMatched_[i].select(peer.buildMatched_[i]);
+  }
+}
+
 BlockingReason NestedLoopJoinProbe::isBlocked(ContinueFuture* future) {
   switch (state_) {
     case ProbeOperatorState::kRunning:
@@ -139,22 +247,11 @@ BlockingReason NestedLoopJoinProbe::isBlocked(ContinueFuture* future) {
       setState(ProbeOperatorState::kFinish);
       return BlockingReason::kNotBlocked;
     case ProbeOperatorState::kWaitForBuild: {
-      VELOX_CHECK(!buildVectors_.has_value());
+      VELOX_CHECK_NULL(buildData_);
       if (!getBuildData(future)) {
         return BlockingReason::kWaitForJoinBuild;
       }
-      VELOX_CHECK(buildVectors_.has_value());
-
-      // If we just got build data, check if this is a right or full join where
-      // we need to hit track of hits on build records. If it is, initialize the
-      // selectivity vectors that do so.
-      if (needsBuildMismatch(joinType_)) {
-        buildMatched_.resize(buildVectors_->size());
-        for (auto i = 0; i < buildVectors_->size(); ++i) {
-          buildMatched_[i].resizeFill(buildVectors_.value()[i]->size(), false);
-        }
-      }
-
+      VELOX_CHECK_NOT_NULL(buildData_);
       setState(ProbeOperatorState::kRunning);
       return BlockingReason::kNotBlocked;
     }
@@ -167,7 +264,10 @@ void NestedLoopJoinProbe::close() {
   if (joinCondition_ != nullptr) {
     joinCondition_->clear();
   }
-  buildVectors_.reset();
+  probeChunk_.clear();
+  probeChunkMatched_.clear();
+  clearBuildCursor();
+  buildData_.reset();
   Operator::close();
 }
 
@@ -180,18 +280,73 @@ void NestedLoopJoinProbe::addInput(RowVectorPtr input) {
   for (auto& child : input->children()) {
     child->loadedVector();
   }
-  input_ = std::move(input);
-  if (input_->size() > 0) {
+  if (input->size() > 0) {
     probeSideEmpty_ = false;
   }
+  if (isBuildDataSpilled() && !isProbeOnlyNoCondition()) {
+    addProbeChunkInput(std::move(input));
+    return;
+  }
+  input_ = std::move(input);
   VELOX_CHECK_EQ(buildIndex_, 0);
+}
+
+void NestedLoopJoinProbe::addProbeChunkInput(RowVectorPtr input) {
+  if (input->size() == 0) {
+    return;
+  }
+  const bool reserved = reserveProbeChunk(*input);
+  if (!isCrossJoin() && needsProbeMatches(joinType_)) {
+    probeChunkMatched_.emplace_back(input->size(), false);
+  }
+  // Keep the final batch in its original encoding when there is no room to
+  // flatten it. Replay starts immediately, before accepting more input.
+  probeChunk_.push_back(
+      reserved ? BaseVector::copy<RowVector>(*input, pool())
+               : std::move(input));
+  if (!reserved) {
+    startProbeChunk();
+  }
+}
+
+bool NestedLoopJoinProbe::reserveProbeChunk(const RowVector& input) {
+  const auto currentUsage = pool()->usedBytes();
+  const auto* config = spillConfig();
+  const auto inputBytes = input.estimateFlatSize();
+  // Replay needs a file read buffer and a deserialized page alongside the
+  // chunk.
+  const auto replayBytes = config->readBufferSize + config->writeBufferSize;
+  const auto requiredBytes = std::max<uint64_t>(
+      currentUsage * config->minSpillableReservationPct / 100,
+      inputBytes + std::max(inputBytes, replayBytes));
+  if (pool()->availableReservation() >= requiredBytes) {
+    return true;
+  }
+  return pool()->maybeReserve(
+      std::max<uint64_t>(
+          requiredBytes,
+          currentUsage * config->spillableReservationGrowthPct / 100));
+}
+
+void NestedLoopJoinProbe::startProbeChunk() {
+  processingProbeChunk_ = true;
+  resetBuildCursor();
 }
 
 void NestedLoopJoinProbe::noMoreInput() {
   Operator::noMoreInput();
-  if (state_ != ProbeOperatorState::kRunning || input_ != nullptr) {
+  if (state_ != ProbeOperatorState::kRunning || input_ != nullptr ||
+      processingProbeChunk_) {
     return;
   }
+  if (!probeChunk_.empty()) {
+    startProbeChunk();
+    return;
+  }
+  finishProbeSide();
+}
+
+void NestedLoopJoinProbe::finishProbeSide() {
   if (!needsBuildMismatch(joinType_) || isBuildSideEmpty()) {
     setState(ProbeOperatorState::kFinish);
     return;
@@ -200,7 +355,7 @@ void NestedLoopJoinProbe::noMoreInput() {
 }
 
 bool NestedLoopJoinProbe::getBuildData(ContinueFuture* future) {
-  VELOX_CHECK(!buildVectors_.has_value());
+  VELOX_CHECK_NULL(buildData_);
 
   auto buildData =
       operatorCtx_->task()
@@ -211,7 +366,7 @@ bool NestedLoopJoinProbe::getBuildData(ContinueFuture* future) {
     return false;
   }
 
-  buildVectors_ = std::move(buildData);
+  buildData_ = std::move(*buildData);
   return true;
 }
 
@@ -219,6 +374,13 @@ RowVectorPtr NestedLoopJoinProbe::getOutput() {
   if (state_ == ProbeOperatorState::kFinish ||
       state_ == ProbeOperatorState::kWaitForPeers) {
     return nullptr;
+  }
+  if (processingProbeChunk_) {
+    auto output = getSpilledOutput();
+    // Finishing the last probe chunk may start unmatched-build output below.
+    if (output != nullptr || !lastProbe_) {
+      return output;
+    }
   }
   RowVectorPtr output{nullptr};
   while (output == nullptr) {
@@ -230,13 +392,17 @@ RowVectorPtr NestedLoopJoinProbe::getOutput() {
       // Scans build input producing build mismatches by wrapping dictionaries
       // to build input, and null constant to probe projections.
       while (output == nullptr && !hasProbedAllBuildData()) {
-        output = getBuildMismatchedOutput(
-            buildVectors_.value()[buildIndex_],
-            buildMatched_[buildIndex_],
+        const auto& buildVector = currentBuildVector();
+        output = getMismatchedOutput(
+            buildVector,
+            buildMatched(buildVector->size()),
             buildOutMapping_,
             buildProjections_,
             identityProjections_);
-        ++buildIndex_;
+        advanceBuildVector();
+        if (shouldYield()) [[unlikely]] {
+          break;
+        }
       }
       if (hasProbedAllBuildData()) {
         setState(ProbeOperatorState::kFinish);
@@ -254,17 +420,209 @@ RowVectorPtr NestedLoopJoinProbe::getOutput() {
     output = generateOutput();
 
     // generateOutput() can be computationally expensive when
-    // processing large buildVectors_, as it iterates through all build rows for
-    // each probe row. The probe moves slowly through buildVectors_, making the
-    // numOutputRows_ >= outputBatchSize_ check harder to reach, which can cause
-    // driver threads to get stuck in long-running processing loops that exceed
-    // their allocated CPU time slice limits, preventing other tasks from being
-    // scheduled and degrading overall system responsiveness.
+    // processing large build inputs, as it iterates through all build rows for
+    // each probe row. The probe moves slowly through the build input, making
+    // the numOutputRows_ >= outputBatchSize_ check harder to reach, which can
+    // cause driver threads to get stuck in long-running processing loops that
+    // exceed their allocated CPU time slice limits, preventing other tasks from
+    // being scheduled and degrading overall system responsiveness.
     if (shouldYield()) [[unlikely]] {
       break;
     }
   }
   return output;
+}
+
+RowVectorPtr NestedLoopJoinProbe::getSpilledOutput() {
+  while (processingProbeChunk_) {
+    RowVectorPtr output;
+    if (!hasProbedAllBuildData()) {
+      output = joinProbeChunk();
+    } else if (probeChunkBatch_ < probeChunkMatched_.size()) {
+      output = getProbeChunkOutput(probeChunkBatch_++);
+    } else {
+      finishProbeChunk();
+    }
+    if (output != nullptr) {
+      return output;
+    }
+    if (shouldYield()) [[unlikely]] {
+      break;
+    }
+  }
+  return nullptr;
+}
+
+RowVectorPtr NestedLoopJoinProbe::joinProbeChunk() {
+  const auto buildVector = currentBuildVector();
+  const auto numProbeRows = std::min<vector_size_t>(
+      outputBatchSize_ / buildVector->size(),
+      probeChunk_[probeChunkBatch_]->size() - probeChunkRow_);
+  const auto numMatched = matchProbeChunkRows(numProbeRows, buildVector);
+  RowVectorPtr output;
+  if (!isProbeOnlyJoin(joinType_) && numMatched > 0) {
+    std::vector<VectorPtr> children(outputType_->size());
+    projectChildren(
+        children,
+        probeChunk_[probeChunkBatch_],
+        identityProjections_,
+        numMatched,
+        probeIndices_);
+    projectChildren(
+        children, buildVector, buildProjections_, numMatched, buildIndices_);
+    output = std::make_shared<RowVector>(
+        pool(), outputType_, nullptr, numMatched, std::move(children));
+  }
+
+  probeChunkRow_ += numProbeRows;
+  if (probeChunkRow_ == probeChunk_[probeChunkBatch_]->size()) {
+    probeChunkRow_ = 0;
+    if (++probeChunkBatch_ == probeChunk_.size()) {
+      probeChunkBatch_ = 0;
+      advanceBuildVector();
+    }
+  }
+  return output;
+}
+
+vector_size_t NestedLoopJoinProbe::prepareCrossProductIndices(
+    vector_size_t firstProbeRow,
+    vector_size_t numProbeRows,
+    vector_size_t numBuildRows) {
+  const auto numRows = numProbeRows * numBuildRows;
+  auto probe = initializeRowNumberMapping(probeIndices_, numRows, pool());
+  auto build = initializeRowNumberMapping(buildIndices_, numRows, pool());
+  for (vector_size_t i = 0; i < numProbeRows; ++i) {
+    const auto offset = i * numBuildRows;
+    std::fill_n(probe.begin() + offset, numBuildRows, firstProbeRow + i);
+    std::iota(build.begin() + offset, build.begin() + offset + numBuildRows, 0);
+  }
+  return numRows;
+}
+
+vector_size_t NestedLoopJoinProbe::matchProbeChunkRows(
+    vector_size_t numProbeRows,
+    const RowVectorPtr& buildVector) {
+  const auto numBuildRows = buildVector->size();
+  const auto numRows =
+      prepareCrossProductIndices(probeChunkRow_, numProbeRows, numBuildRows);
+  if (isCrossJoin()) {
+    return numRows;
+  }
+
+  std::vector<VectorPtr> children(filterInputType_->size());
+  projectChildren(
+      children,
+      probeChunk_[probeChunkBatch_],
+      filterProbeProjections_,
+      numRows,
+      probeIndices_);
+  projectChildren(
+      children, buildVector, filterBuildProjections_, numRows, buildIndices_);
+  evaluateJoinCondition(
+      std::make_shared<RowVector>(
+          pool(), filterInputType_, nullptr, numRows, std::move(children)));
+
+  const auto numMatched = processFilterResults(
+      filterOutput_, filterInputRows_, filterEvalCtx_, pool());
+  if (numMatched == 0) {
+    return 0;
+  }
+  if (numMatched < numRows) {
+    const auto* selected = filterEvalCtx_.selectedIndices->as<vector_size_t>();
+    auto select = [&](BufferPtr& indices) {
+      auto result = allocateIndices(numMatched, pool());
+      BaseVector::transposeIndices(
+          indices->as<vector_size_t>(),
+          numMatched,
+          selected,
+          result->asMutable<vector_size_t>());
+      indices = std::move(result);
+    };
+    select(probeIndices_);
+    if (!isProbeOnlyJoin(joinType_)) {
+      select(buildIndices_);
+    }
+  }
+
+  auto recordMatches = [&](SelectivityVector& matched,
+                           const BufferPtr& indices) {
+    const auto* rows = indices->as<vector_size_t>();
+    for (vector_size_t i = 0; i < numMatched; ++i) {
+      matched.setValid(rows[i], true);
+    }
+  };
+  if (needsProbeMatches(joinType_)) {
+    recordMatches(probeChunkMatched_[probeChunkBatch_], probeIndices_);
+  }
+  if (needsBuildMismatch(joinType_)) {
+    recordMatches(buildMatched(numBuildRows), buildIndices_);
+  }
+  return numMatched;
+}
+
+RowVectorPtr NestedLoopJoinProbe::getProbeChunkOutput(size_t index) {
+  const auto& probeVector = probeChunk_[index];
+  auto& matched = probeChunkMatched_[index];
+  matched.updateBounds();
+
+  if (isLeftSemiProjectJoin(joinType_)) {
+    std::vector<VectorPtr> children(outputType_->size());
+    projectChildren(
+        children,
+        probeVector,
+        identityProjections_,
+        probeVector->size(),
+        nullptr);
+    auto match = BaseVector::create<FlatVector<bool>>(
+        BOOLEAN(), probeVector->size(), pool());
+    bits::copyBits(
+        matched.allBits(),
+        0,
+        match->mutableRawValues<uint64_t>(),
+        0,
+        probeVector->size());
+    children.back() = std::move(match);
+    return std::make_shared<RowVector>(
+        pool(), outputType_, nullptr, probeVector->size(), std::move(children));
+  }
+
+  if (isLeftSemiFilterJoin(joinType_)) {
+    const auto numMatched = matched.countSelected();
+    if (numMatched == 0) {
+      return nullptr;
+    }
+    auto indices = allocateIndices(numMatched, pool());
+    auto* rawIndices = indices->asMutable<vector_size_t>();
+    vector_size_t numOutputRows{0};
+    matched.applyToSelected(
+        [&](auto row) { rawIndices[numOutputRows++] = row; });
+    std::vector<VectorPtr> children(outputType_->size());
+    projectChildren(
+        children, probeVector, identityProjections_, numMatched, indices);
+    return std::make_shared<RowVector>(
+        pool(), outputType_, nullptr, numMatched, std::move(children));
+  }
+
+  // Left, full and anti joins emit unmatched probe rows.
+  return getMismatchedOutput(
+      probeVector,
+      matched,
+      buildOutMapping_,
+      identityProjections_,
+      buildProjections_);
+}
+
+void NestedLoopJoinProbe::finishProbeChunk() {
+  probeChunk_.clear();
+  probeChunkMatched_.clear();
+  probeChunkBatch_ = 0;
+  processingProbeChunk_ = false;
+  clearBuildCursor();
+  pool()->release();
+  if (noMoreInput_) {
+    finishProbeSide();
+  }
 }
 
 RowVectorPtr NestedLoopJoinProbe::generateOutput() {
@@ -326,7 +684,7 @@ void NestedLoopJoinProbe::handleProbeOnlyNoCondition() {
   // Reached only with a non-empty build vector, so every probe row matches.
   if (isAntiJoin(joinType_)) {
     // Anti join emits nothing when the probe row matches.
-    buildIndex_ = buildVectors_.value().size();
+    buildIndex_ = buildData_->vectors.size();
     filterResultRow_ = 0;
     return;
   }
@@ -338,7 +696,7 @@ void NestedLoopJoinProbe::handleProbeOnlyNoCondition() {
         ->asFlatVector<bool>()
         ->set(numOutputRows_ - 1, true);
   }
-  buildIndex_ = buildVectors_.value().size();
+  buildIndex_ = buildData_->vectors.size();
   filterResultRow_ = 0;
 }
 
@@ -360,7 +718,8 @@ bool NestedLoopJoinProbe::addFilteredOutput(
     probeRowHasMatch_ = false;
   }
 
-  for (vector_size_t i = filterResultRow_; i < decodedFilterResult_.size();
+  for (vector_size_t i = filterResultRow_;
+       i < filterEvalCtx_.decodedResult.size();
        ++i) {
     if (singleProbeRow) {
       buildRow_ = i;
@@ -418,7 +777,7 @@ bool NestedLoopJoinProbe::handleMatchedFilterRow(
     vector_size_t buildRowCount,
     bool singleProbeRow) {
   if (needsBuildMismatch(joinType_)) {
-    buildMatched_[buildIndex_].setValid(buildRow_, true);
+    buildMatched(buildRowCount).setValid(buildRow_, true);
   }
 
   // Anti join: a match disqualifies the probe row, so emit nothing and stop
@@ -456,7 +815,7 @@ void NestedLoopJoinProbe::shortCircuitProbeRow(
     vector_size_t buildRowCount,
     bool singleProbeRow) {
   if (singleProbeRow) {
-    buildIndex_ = buildVectors_.value().size();
+    buildIndex_ = buildData_->vectors.size();
     filterResultRow_ = 0;
     buildRow_ = 0;
   } else {
@@ -481,8 +840,14 @@ bool NestedLoopJoinProbe::addToOutput() {
     prepareOutput();
   }
 
+  // Spill files alone establish that the build is non-empty.
+  if (isProbeOnlyNoCondition() && !isBuildSideEmpty()) {
+    handleProbeOnlyNoCondition();
+    return true;
+  }
+
   while (!hasProbedAllBuildData()) {
-    const auto& currentBuild = buildVectors_.value()[buildIndex_];
+    const auto& currentBuild = buildData_->vectors[buildIndex_];
 
     // Empty build vector; move to the next.
     if (currentBuild->size() == 0) {
@@ -502,13 +867,6 @@ bool NestedLoopJoinProbe::addToOutput() {
       ++buildIndex_;
       filterResultRow_ = 0;
       return false;
-    }
-
-    // Handle probe-only joins (left semi filter/project, anti) with no join
-    // condition before evaluating the filter (there is no filter to evaluate).
-    if (isProbeOnlyNoCondition()) {
-      handleProbeOnlyNoCondition();
-      return true;
     }
 
     // Only re-calculate the filter if we have a new build vector.
@@ -585,7 +943,12 @@ void NestedLoopJoinProbe::evaluateJoinFilter(const RowVectorPtr& buildVector) {
       filterInputType_,
       filterProbeProjections_,
       filterBuildProjections_);
+  evaluateJoinCondition(filterInput);
+  filterEvalCtx_.decodedResult.decode(*filterOutput_, filterInputRows_);
+}
 
+void NestedLoopJoinProbe::evaluateJoinCondition(
+    const RowVectorPtr& filterInput) {
   if (filterInputRows_.size() != filterInput->size()) {
     filterInputRows_.resizeFill(filterInput->size(), true);
   }
@@ -596,7 +959,6 @@ void NestedLoopJoinProbe::evaluateJoinFilter(const RowVectorPtr& buildVector) {
       operatorCtx_->execCtx(), joinCondition_.get(), filterInput.get());
   joinCondition_->eval(0, 1, true, filterInputRows_, evalCtx, filterResult);
   filterOutput_ = filterResult[0];
-  decodedFilterResult_.decode(*filterOutput_, filterInputRows_);
 }
 
 RowVectorPtr NestedLoopJoinProbe::getNextCrossProductBatch(
@@ -659,27 +1021,8 @@ RowVectorPtr NestedLoopJoinProbe::genCrossProductSingleBuildVector(
     probeRowCount_ =
         std::min(outputBatchSize_ / buildRowCount, input_->size() - probeRow_);
   }
-  const size_t numOutputRows = probeRowCount_ * buildRowCount;
-
-  // Generate probe dictionary indices.
-  auto rawProbeIndices =
-      initializeRowNumberMapping(probeIndices_, numOutputRows, pool());
-  for (auto i = 0; i < probeRowCount_; ++i) {
-    std::fill(
-        rawProbeIndices.begin() + i * buildRowCount,
-        rawProbeIndices.begin() + (i + 1) * buildRowCount,
-        probeRow_ + i);
-  }
-
-  // Generate build dictionary indices.
-  auto rawBuildIndices_ =
-      initializeRowNumberMapping(buildIndices_, numOutputRows, pool());
-  for (auto i = 0; i < probeRowCount_; ++i) {
-    std::iota(
-        rawBuildIndices_.begin() + i * buildRowCount,
-        rawBuildIndices_.begin() + (i + 1) * buildRowCount,
-        0);
-  }
+  const auto numOutputRows =
+      prepareCrossProductIndices(probeRow_, probeRowCount_, buildRowCount);
 
   projectChildren(
       projectedChildren,
@@ -796,11 +1139,7 @@ void NestedLoopJoinProbe::finishProbeInput() {
   // From now one we finished processing the probe side. Check now if this is a
   // right or full outer join, and hence we may need to start emitting buid
   // mismatch records.
-  if (!needsBuildMismatch(joinType_) || isBuildSideEmpty()) {
-    setState(ProbeOperatorState::kFinish);
-    return;
-  }
-  beginBuildMismatch();
+  finishProbeSide();
 }
 
 void NestedLoopJoinProbe::beginBuildMismatch() {
@@ -816,19 +1155,13 @@ void NestedLoopJoinProbe::beginBuildMismatch() {
     return;
   }
 
-  lastProbe_ = true;
-
-  // From now on, buildIndex_ is used to indexing into buildMismatched_
   VELOX_CHECK_EQ(buildIndex_, 0);
 
-  // Colect and merge the build mismatch selectivity vectors from all peers.
   for (const auto& peer : peerOperators) {
     auto* probe = peer->as<NestedLoopJoinProbe>();
     VELOX_CHECK_NOT_NULL(probe);
-    for (auto i = 0; i < buildMatched_.size(); ++i) {
-      buildMatched_[i].select(probe->buildMatched_[i]);
-      probeSideEmpty_ &= probe->probeSideEmpty_;
-    }
+    mergeBuildMatched(*probe);
+    probeSideEmpty_ &= probe->probeSideEmpty_;
   }
   peerOperators.clear();
   for (auto& matched : buildMatched_) {
@@ -837,20 +1170,22 @@ void NestedLoopJoinProbe::beginBuildMismatch() {
   for (auto& promise : promises) {
     promise.setValue();
   }
+  // A single probe row matches the whole build in a cross join.
+  if (isCrossJoin() && !probeSideEmpty_) {
+    setState(ProbeOperatorState::kFinish);
+    return;
+  }
+  lastProbe_ = true;
+  resetBuildCursor();
 }
 
-RowVectorPtr NestedLoopJoinProbe::getBuildMismatchedOutput(
+RowVectorPtr NestedLoopJoinProbe::getMismatchedOutput(
     const RowVectorPtr& data,
     const SelectivityVector& matched,
     BufferPtr& unmatchedMapping,
     const std::vector<IdentityProjection>& projections,
     const std::vector<IdentityProjection>& nullProjections) {
-  // If data is all matched or the join is a cross product, there is no
-  // mismatched rows. But there is an exception that if the join is a cross
-  // product but the build or probe side is empty, there could still be
-  // mismatched rows from the other side.
-  if (matched.isAllSelected() ||
-      (isCrossJoin() && !probeSideEmpty_ && !isBuildSideEmpty())) {
+  if (matched.isAllSelected()) {
     return nullptr;
   }
 
