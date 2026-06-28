@@ -17,7 +17,13 @@
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/Task.h"
 
+#include <algorithm>
+#include <iterator>
+
 namespace facebook::velox::exec {
+namespace {
+const SpillPartitionId kNestedLoopJoinSpillPartitionId{0};
+} // namespace
 
 NestedLoopJoinBuild::NestedLoopJoinBuild(
     int32_t operatorId,
@@ -28,16 +34,37 @@ NestedLoopJoinBuild::NestedLoopJoinBuild(
           nullptr,
           operatorId,
           joinNode->id(),
-          OperatorType::kNestedLoopJoinBuild) {}
+          OperatorType::kNestedLoopJoinBuild,
+          joinNode->canSpill(driverCtx->queryConfig())
+              ? driverCtx->makeSpillConfig(
+                    operatorId,
+                    OperatorType::kNestedLoopJoinBuild)
+              : std::nullopt),
+      buildType_(joinNode->sources()[1]->outputType()) {}
 
 void NestedLoopJoinBuild::addInput(RowVectorPtr input) {
-  if (input->size() > 0) {
-    // Load lazy vectors before storing.
+  if (input->size() == 0) {
+    return;
+  }
+  {
+    Operator::ReclaimableSectionGuard guard(this);
     for (auto& child : input->children()) {
       child->loadedVector();
     }
-    dataVectors_.emplace_back(std::move(input));
+    if (canSpill() && spiller_ == nullptr) {
+      // Charge retained input to the build pool so arbitration can reclaim it.
+      auto copy =
+          BaseVector::create<RowVector>(buildType_, input->size(), pool());
+      copy->copy(input.get(), 0, 0, input->size());
+      input = std::move(copy);
+    }
   }
+  // Copying input may have triggered reclamation and started spilling.
+  if (spiller_ != nullptr) {
+    spiller_->spill(kNestedLoopJoinSpillPartitionId, input);
+    return;
+  }
+  dataVectors_.emplace_back(std::move(input));
 }
 
 BlockingReason NestedLoopJoinBuild::isBlocked(ContinueFuture* future) {
@@ -81,6 +108,33 @@ std::vector<RowVectorPtr> NestedLoopJoinBuild::mergeDataVectors() const {
   return merged;
 }
 
+void NestedLoopJoinBuild::spillBufferedVectors() {
+  if (dataVectors_.empty()) {
+    return;
+  }
+  if (spiller_ == nullptr) {
+    spiller_ = std::make_unique<NoRowContainerSpiller>(
+        buildType_,
+        std::nullopt,
+        HashBitRange{},
+        spillConfig(),
+        spillStats_.get());
+  }
+  for (const auto& vector : dataVectors_) {
+    spiller_->spill(kNestedLoopJoinSpillPartitionId, vector);
+  }
+  dataVectors_.clear();
+  pool()->release();
+}
+
+void NestedLoopJoinBuild::reclaim(
+    uint64_t /*targetBytes*/,
+    memory::MemoryReclaimer::Stats& /*stats*/) {
+  VELOX_CHECK(canSpill());
+  VELOX_CHECK(!nonReclaimableSection_);
+  spillBufferedVectors();
+}
+
 void NestedLoopJoinBuild::noMoreInput() {
   Operator::noMoreInput();
   std::vector<ContinuePromise> promises;
@@ -104,13 +158,49 @@ void NestedLoopJoinBuild::noMoreInput() {
       }
     };
 
+    std::vector<NestedLoopJoinBuild*> builds{this};
+    for (const auto& peer : peerOperators) {
+      auto* build = peer->as<NestedLoopJoinBuild>();
+      VELOX_CHECK_NOT_NULL(build);
+      builds.push_back(build);
+    }
+
+    const bool anySpilled =
+        std::any_of(builds.begin(), builds.end(), [](auto* build) {
+          return build->spiller_ != nullptr;
+        });
+
+    if (anySpilled) {
+      SpillPartitionSet spillPartitions;
+      for (auto* build : builds) {
+        build->spillBufferedVectors();
+        if (build->spiller_ != nullptr) {
+          build->spiller_->finishSpill(spillPartitions);
+          build->spiller_.reset();
+        }
+      }
+
+      operatorCtx_->task()
+          ->getNestedLoopJoinBridge(
+              operatorCtx_->driverCtx()->splitGroupId, planNodeId())
+          ->setData(
+              std::make_shared<const NestedLoopJoinBuildData>(
+                  NestedLoopJoinBuildData{
+                      {},
+                      spillPartitions.at(kNestedLoopJoinSpillPartitionId)
+                          ->files()}));
+      return;
+    }
+
     for (const auto& peer : peerOperators) {
       auto* build = peer->as<NestedLoopJoinBuild>();
       VELOX_CHECK_NOT_NULL(build);
       dataVectors_.insert(
           dataVectors_.begin(),
-          build->dataVectors_.begin(),
-          build->dataVectors_.end());
+          std::make_move_iterator(build->dataVectors_.begin()),
+          std::make_move_iterator(build->dataVectors_.end()));
+      // Leave nothing for a later reclaim to spill after publishing.
+      build->dataVectors_.clear();
     }
   }
 
@@ -118,7 +208,15 @@ void NestedLoopJoinBuild::noMoreInput() {
   operatorCtx_->task()
       ->getNestedLoopJoinBridge(
           operatorCtx_->driverCtx()->splitGroupId, planNodeId())
-      ->setData(std::move(dataVectors_));
+      ->setData(
+          std::make_shared<const NestedLoopJoinBuildData>(
+              NestedLoopJoinBuildData{std::move(dataVectors_), {}}));
+}
+
+void NestedLoopJoinBuild::close() {
+  dataVectors_.clear();
+  spiller_.reset();
+  Operator::close();
 }
 
 bool NestedLoopJoinBuild::isFinished() {
