@@ -314,7 +314,11 @@ void HashAggregation::resetPartialOutputIfNeed() {
         std::string(HashAggregationStatNames::kFlushRowCount),
         RuntimeCounter(numOutputRows_));
     lockedStats->addRuntimeStat(
-        std::string(HashAggregationStatNames::kFlushTimes), RuntimeCounter(1));
+        std::string(HashAggregationStatNames::kFlushTimes),
+        RuntimeCounter(
+            1,
+            RuntimeCounter::Unit::kNone,
+            RuntimeCounter::AggregationKind::kPerOperator));
     lockedStats->addRuntimeStat(
         std::string(HashAggregationStatNames::kPartialAggregationPct),
         RuntimeCounter(saturateCast(aggregationPct)));

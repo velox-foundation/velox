@@ -72,7 +72,8 @@ class TableWriter : public Operator {
     if (dataSink_ != nullptr) [[likely]] {
       const auto connectorStats = dataSink_->runtimeStats();
       for (const auto& [name, counter] : connectorStats) {
-        stats.runtimeStats[name] = RuntimeMetric(counter.value, counter.unit);
+        stats.runtimeStats[name] =
+            RuntimeMetric(counter.value, counter.unit, counter.aggregation);
       }
     }
 

@@ -577,7 +577,10 @@ StopReason Driver::runInternal(
   if (curOperatorId_ < operators_.size()) {
     operators_[curOperatorId_]->addRuntimeStat(
         std::string(DriverStats::kQueuedWallNanos),
-        RuntimeCounter(queuedTimeUs * 1'000, RuntimeCounter::Unit::kNanos));
+        RuntimeCounter(
+            queuedTimeUs * 1'000,
+            RuntimeCounter::Unit::kNanos,
+            RuntimeCounter::AggregationKind::kPerOperator));
     RECORD_HISTOGRAM_METRIC_VALUE(
         kMetricDriverQueueTimeMs, queuedTimeUs / 1'000);
   }
