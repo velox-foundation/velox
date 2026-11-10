@@ -228,7 +228,9 @@ class TableScanAdapter : public OperatorAdapter {
         /*connectorPool=*/nullptr);
     if (const auto reason = facebook::velox::cudf_velox::connector::hive::
             CudfHiveDataSource::unsupportedReason(
-                tableScanNode->tableHandle(), *connectorQueryCtx)) {
+                tableScanNode->tableHandle(),
+                tableScanNode->assignments(),
+                *connectorQueryCtx)) {
       LOG_FALLBACK(
           "TableScan is not supported by the cuDF data source, PlanNode id: {}: {}",
           planNode->id(),

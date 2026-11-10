@@ -49,11 +49,16 @@ bool hasDecimalSubfieldFilter(
     const RowTypePtr& inputRowSchema);
 
 /// Returns whether createAstFromSubfieldFilter() converts 'filter' on
-/// 'subfield'. It converts filters on top-level columns only. A scan with a
-/// filter it cannot convert must run on the CPU.
+/// 'subfield', a column of 'type', to an AST that keeps the rows the CPU keeps.
+/// It converts filters on top-level columns only, and lists the column types
+/// each filter kind was checked against the CPU on. A scan with a filter it
+/// rejects must run on the CPU.
+/// NOTE: A REAL or DOUBLE range with no upper bound is rejected. Velox keeps
+/// NaN in it, and the AST drops NaN.
 bool canCreateAstFromSubfieldFilter(
     const common::Subfield& subfield,
-    const common::Filter& filter);
+    const common::Filter& filter,
+    const TypePtr& type);
 
 // Convert subfield filters to cudf AST
 cudf::ast::expression const& createAstFromSubfieldFilter(

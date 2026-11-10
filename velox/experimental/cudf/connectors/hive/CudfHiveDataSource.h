@@ -52,7 +52,9 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   /// Returns whether this data source can scan 'tableHandle' on the GPU:
   ///  - 'tableHandle' is a Hive table handle,
   ///  - no rows are sampled,
-  ///  - every subfield filter is on a top-level column the cuDF AST converts,
+  ///  - every subfield filter is on a top-level column whose type the cuDF
+  ///    AST converts that filter for. 'columnHandles' or the table schema
+  ///    give the type.
   ///  - the remaining filter folds to a constant or references a column, and
   ///  - cuDF evaluates the remaining filter.
   /// The filters are split and folded with 'connectorQueryCtx', and the
@@ -64,12 +66,14 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   /// tests them per split instead of compiling them.
   static bool isSupported(
       const ConnectorTableHandlePtr& tableHandle,
+      const ColumnHandleMap& columnHandles,
       const ConnectorQueryCtx& connectorQueryCtx);
 
   /// Returns why isSupported() rejects 'tableHandle', or std::nullopt if it
   /// accepts it.
   static std::optional<std::string> unsupportedReason(
       const ConnectorTableHandlePtr& tableHandle,
+      const ColumnHandleMap& columnHandles,
       const ConnectorQueryCtx& connectorQueryCtx);
 
   CudfHiveDataSource(

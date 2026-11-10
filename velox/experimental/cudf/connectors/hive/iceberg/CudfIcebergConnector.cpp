@@ -64,7 +64,8 @@ std::unique_ptr<DataSource> CudfIcebergConnector::createDataSource(
     const ColumnHandleMap& columnHandles,
     ConnectorQueryCtx* connectorQueryCtx) {
   if (cudfIsRegistered() && isTypeSupportedByCudf(outputType) &&
-      CudfHiveDataSource::isSupported(tableHandle, *connectorQueryCtx)) {
+      CudfHiveDataSource::isSupported(
+          tableHandle, columnHandles, *connectorQueryCtx)) {
     return std::make_unique<CudfIcebergDataSource>(
         outputType,
         tableHandle,
