@@ -19,6 +19,7 @@
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
+#include "velox/experimental/cudf/tests/utils/GpuScanFilterCases.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
@@ -41,6 +42,8 @@
 using namespace facebook::velox;
 using namespace facebook::velox::cudf_velox;
 using namespace facebook::velox::exec::test;
+using facebook::velox::cudf_velox::test::FilterCases;
+using facebook::velox::cudf_velox::test::GpuScanFilterCases;
 
 namespace {
 
@@ -1574,214 +1577,42 @@ TEST_F(SubfieldFilterAstTest, unsupportedFilterThrows) {
   }
 }
 
-// Each filter kind the GPU scan check accepts, on each column type it accepts
-// it for, keeps the rows the CPU keeps, also around nulls, extremes, NaN,
-// infinities and -0.0.
-TEST_F(SubfieldFilterAstTest, acceptedFiltersMatchCpu) {
-  const auto edgeValues = [&](const TypePtr& type) -> RowVectorPtr {
-    constexpr auto kNaN = std::numeric_limits<double>::quiet_NaN();
-    constexpr auto kInf = std::numeric_limits<double>::infinity();
-    const auto doubles = std::vector<std::optional<double>>{
-        kNaN,
-        -kInf,
-        std::numeric_limits<double>::lowest(),
-        -1,
-        -0.0,
-        0,
-        1,
-        7,
-        std::numeric_limits<double>::max(),
-        kInf,
-        std::nullopt,
-    };
-    switch (type->kind()) {
-      case TypeKind::BOOLEAN:
-        return makeRowVector(
-            {makeNullableFlatVector<bool>({true, false, std::nullopt})});
-      case TypeKind::TINYINT:
-        return makeRowVector({makeNullableFlatVector<int8_t>(
-            {INT8_MIN, -1, 0, 1, 7, INT8_MAX, std::nullopt})});
-      case TypeKind::SMALLINT:
-        return makeRowVector({makeNullableFlatVector<int16_t>(
-            {INT16_MIN, -100, -1, 0, 1, 7, 100, INT16_MAX, std::nullopt})});
-      case TypeKind::INTEGER:
-        return makeRowVector({makeNullableFlatVector<int32_t>(
-            {INT32_MIN, -100, -1, 0, 1, 7, 100, INT32_MAX, std::nullopt},
-            type)});
-      case TypeKind::BIGINT: {
-        // The extremes of DECIMAL(10, 2) or of BIGINT.
-        const int64_t max = type->isShortDecimal() ? 9'999'999'999 : INT64_MAX;
-        return makeRowVector({makeNullableFlatVector<int64_t>(
-            {-max, -100, -1, 0, 1, 7, 100, max, std::nullopt}, type)});
-      }
-      case TypeKind::HUGEINT: {
-        const auto max = DecimalUtil::kPowersOfTen[38] - 1;
-        return makeRowVector({makeNullableFlatVector<int128_t>(
-            {-max, -100, -1, 0, 1, 7, 100, max, std::nullopt}, type)});
-      }
-      case TypeKind::REAL: {
-        std::vector<std::optional<float>> reals;
-        for (const auto& value : doubles) {
-          reals.push_back(
-              value.has_value() ? std::optional(static_cast<float>(*value))
-                                : std::nullopt);
-        }
-        return makeRowVector({makeNullableFlatVector<float>(reals)});
-      }
-      case TypeKind::DOUBLE:
-        return makeRowVector({makeNullableFlatVector<double>(doubles)});
-      case TypeKind::VARCHAR:
-        return makeRowVector({makeNullableFlatVector<std::string>(
-            {"", "a", "b", "c", "é", "日本", "zzz", std::nullopt})});
-      case TypeKind::TIMESTAMP:
-        return makeRowVector({makeNullableFlatVector<Timestamp>(
-            {Timestamp(-1, 999'000'000),
-             Timestamp(0, 0),
-             Timestamp(7'258'118'400, 0),
-             std::nullopt})});
-      default:
-        VELOX_UNREACHABLE();
-    }
-  };
-
-  std::vector<std::unique_ptr<common::BigintRange>> bigintRanges;
-  bigintRanges.push_back(std::make_unique<common::BigintRange>(-1, 0, false));
-  bigintRanges.push_back(std::make_unique<common::BigintRange>(7, 100, false));
-  std::vector<std::unique_ptr<common::Filter>> doubleRanges;
-  doubleRanges.push_back(
-      std::make_unique<common::DoubleRange>(
-          0, true, false, -1, false, false, false));
-  doubleRanges.push_back(
-      std::make_unique<common::DoubleRange>(
-          1, false, true, 7, false, false, false));
-  std::vector<std::unique_ptr<common::Filter>> bytesFilters;
-  bytesFilters.push_back(
-      std::make_unique<common::BytesValues>(
-          std::vector<std::string>{"a"}, false));
-  bytesFilters.push_back(
-      std::make_unique<common::BytesRange>(
-          "c", false, false, "zzz", false, true, false));
-
-  const std::vector<TypePtr> integersAndShortDecimals{
-      TINYINT(), SMALLINT(), INTEGER(), BIGINT(), DATE(), DECIMAL(10, 2)};
-  const std::vector<
-      std::pair<std::shared_ptr<common::Filter>, std::vector<TypePtr>>>
-      cases{
-          {std::make_shared<common::IsNull>(),
-           {BOOLEAN(),
-            TINYINT(),
-            SMALLINT(),
-            INTEGER(),
-            BIGINT(),
-            REAL(),
-            DOUBLE(),
-            VARCHAR(),
-            TIMESTAMP(),
-            DATE(),
-            DECIMAL(10, 2),
-            DECIMAL(38, 6)}},
-          {std::make_shared<common::IsNotNull>(),
-           {BOOLEAN(),
-            TINYINT(),
-            SMALLINT(),
-            INTEGER(),
-            BIGINT(),
-            REAL(),
-            DOUBLE(),
-            VARCHAR(),
-            TIMESTAMP(),
-            DATE(),
-            DECIMAL(10, 2),
-            DECIMAL(38, 6)}},
-          {std::make_shared<common::BoolValue>(true, false), {BOOLEAN()}},
-          {std::make_shared<common::BigintRange>(-1, 7, true),
-           integersAndShortDecimals},
-          {std::make_shared<common::NegatedBigintRange>(0, 7, false),
-           integersAndShortDecimals},
-          {std::make_shared<common::BigintMultiRange>(
-               std::move(bigintRanges), false),
-           integersAndShortDecimals},
-          {std::make_shared<common::BigintValuesUsingBitmask>(
-               -1, 7, std::vector<int64_t>{-1, 1, 7}, false),
-           integersAndShortDecimals},
-          {std::make_shared<common::BigintValuesUsingHashTable>(
-               -100, 100, std::vector<int64_t>{-100, 0, 100}, true),
-           {BIGINT(), DECIMAL(10, 2)}},
-          {std::make_shared<common::HugeintRange>(-100, 100, false),
-           {DECIMAL(38, 6)}},
-          {std::make_shared<common::HugeintValuesUsingHashTable>(
-               -100, 100, std::vector<int128_t>{-100, 0, 100}, true),
-           {DECIMAL(38, 6)}},
-          {std::make_shared<common::DoubleRange>(
-               -1, false, false, 7, false, true, false),
-           {DOUBLE()}},
-          {std::make_shared<common::DoubleRange>(
-               0, true, false, 1, false, false, true),
-           {DOUBLE()}},
-          {std::make_shared<common::FloatRange>(
-               -1, false, false, 7, false, true, false),
-           {REAL()}},
-          {std::make_shared<common::FloatRange>(
-               0, true, false, 1, false, false, true),
-           {REAL()}},
-          {std::make_shared<common::MultiRange>(std::move(doubleRanges), false),
-           {DOUBLE()}},
-          {std::make_shared<common::BytesRange>(
-               "a", false, false, "c", false, true, false),
-           {VARCHAR()}},
-          {std::make_shared<common::BytesValues>(
-               std::vector<std::string>{"", "é"}, true),
-           {VARCHAR()}},
-          {std::make_shared<common::NegatedBytesValues>(
-               std::vector<std::string>{"a"}, false),
-           {VARCHAR()}},
-          {std::make_shared<common::MultiRange>(std::move(bytesFilters), false),
-           {VARCHAR()}},
-      };
-  for (const auto& [filter, types] : cases) {
-    for (const auto& type : types) {
-      SCOPED_TRACE(type->toString());
-      EXPECT_TRUE(canCreateAstFromSubfieldFilter(
-          common::Subfield("c0"), *filter, type));
-      assertFilterMatchesVelox(edgeValues(type), *filter);
-    }
-  }
-}
-
-TEST_F(SubfieldFilterAstTest, rejectsFiltersThatDifferFromCpu) {
+// Walks every filter case of each column type.
+// The GPU scan check accepts exactly the allowed cases, and their ASTs keep
+// the rows the CPU keeps, also around nulls, extremes, NaN, infinities and
+// -0.0.
+TEST_F(SubfieldFilterAstTest, filterCases) {
   const common::Subfield subfield("c0");
-  {
-    // The values become BIGINT literals, which narrower columns reject.
-    const common::BigintValuesUsingHashTable filter(
-        -100, 100, {-100, 0, 100}, false);
-    for (const auto& type :
-         std::vector<TypePtr>{TINYINT(), SMALLINT(), INTEGER(), DATE()}) {
-      EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, filter, type))
-          << type->toString();
+  size_t numAllowed = 0;
+  for (const auto& type : GpuScanFilterCases::types()) {
+    SCOPED_TRACE(type->toString());
+    const auto data = GpuScanFilterCases::edgeValues(type, pool());
+    for (const auto& filterCase : FilterCases::forType(type)) {
+      SCOPED_TRACE(filterCase.toString());
+      const bool allowed = GpuScanFilterCases::allowed(filterCase);
+      numAllowed += allowed;
+      for (auto [startPct, selectPct] :
+           {std::pair<float, float>{0, 100}, {40, 20}, {99, 1}}) {
+        const auto filter = GpuScanFilterCases::makeFilter(
+                                filterCase, data, startPct, selectPct)
+                                .filter;
+        SCOPED_TRACE(filter->toString());
+        EXPECT_EQ(
+            canCreateAstFromSubfieldFilter(subfield, *filter, type), allowed);
+        if (allowed) {
+          assertFilterMatchesVelox(data, *filter);
+        } else {
+          cudf::ast::tree tree;
+          std::vector<std::unique_ptr<cudf::scalar>> scalars;
+          VELOX_ASSERT_THROW(
+              createAstFromSubfieldFilter(
+                  subfield, *filter, tree, scalars, asRowType(data->type())),
+              "Subfield filter not yet supported for cuDF AST conversion");
+        }
+      }
     }
   }
-  // Velox keeps NaN in a range with no upper bound, and the AST drops it.
-  EXPECT_FALSE(canCreateAstFromSubfieldFilter(
-      subfield,
-      common::DoubleRange(0, false, true, 0, true, false, false),
-      DOUBLE()));
-  EXPECT_FALSE(canCreateAstFromSubfieldFilter(
-      subfield,
-      common::FloatRange(0, false, true, 0, true, false, false),
-      REAL()));
-  {
-    // Types the kinds were not checked on, also ones that share their kind.
-    const common::BigintRange filter(0, 1, false);
-    for (const auto& type : std::vector<TypePtr>{
-             TIMESTAMP(), INTERVAL_DAY_TIME(), HUGEINT(), VARCHAR()}) {
-      EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, filter, type))
-          << type->toString();
-    }
-  }
-  EXPECT_FALSE(canCreateAstFromSubfieldFilter(
-      subfield, common::BytesValues({"a"}, false), VARBINARY()));
-  EXPECT_FALSE(canCreateAstFromSubfieldFilter(
-      subfield, common::IsNull(), ARRAY(BIGINT())));
+  EXPECT_GT(numAllowed, 200);
   // The scan does not know the column's type.
   EXPECT_FALSE(
       canCreateAstFromSubfieldFilter(subfield, common::IsNull(), nullptr));

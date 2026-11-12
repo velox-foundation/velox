@@ -25,6 +25,7 @@
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
+#include "velox/experimental/cudf/tests/utils/GpuScanFilterCases.h"
 
 #include "velox/common/base/Fs.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -74,6 +75,8 @@ using namespace facebook::velox::common::test;
 using namespace facebook::velox::tests::utils;
 using namespace facebook::velox::cudf_velox;
 using namespace facebook::velox::cudf_velox::exec;
+using facebook::velox::cudf_velox::test::FilterCases;
+using facebook::velox::cudf_velox::test::GpuScanFilterCases;
 using namespace facebook::velox::cudf_velox::exec::test;
 
 namespace {
@@ -157,10 +160,17 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
   }
 
   std::shared_ptr<TempFilePath> writeUnsupportedMapInput() {
-    auto input = makeRowVector(
+    return writeWithVeloxWriter(makeRowVector(
         {"k", "m"},
         {makeFlatVector<int64_t>({1, 2}),
-         makeMapVector<int64_t, int64_t>({{{10, 100}}, {{20, 200}}})});
+         makeMapVector<int64_t, int64_t>({{{10, 100}}, {{20, 200}}})}));
+  }
+
+  // Writes 'input' to a new Parquet file with the Velox writer, which keeps
+  // the precision of a DECIMAL column, so the CPU reader accepts the file
+  // too.
+  std::shared_ptr<TempFilePath> writeWithVeloxWriter(
+      const RowVectorPtr& input) {
     auto filePath = TempFilePath::create();
     auto fs = filesystems::getFileSystem(filePath->getPath(), {});
     auto writeFile = fs->openFileForWrite(
@@ -169,8 +179,7 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
          .shouldThrowOnFileAlreadyExists = false});
     auto sink = std::make_unique<dwio::common::WriteFileSink>(
         std::move(writeFile), filePath->getPath());
-    auto writerPool =
-        rootPool_->addAggregateChild("TableScanTest.UnsupportedMapWriter");
+    auto writerPool = rootPool_->addAggregateChild("TableScanTest.VeloxWriter");
     dwio::common::WriterOptions options;
     options.memoryPool = writerPool.get();
     parquet::Writer writer(
@@ -2354,6 +2363,61 @@ TEST_F(TableScanTest, subfieldFilterEligibility) {
         {makeRowVector({"c1"}, {makeFlatVector<int64_t>({10})})}, {actual});
     EXPECT_FALSE(wasCudfScanUsed(task, scanPlan->id()));
   }
+}
+
+// Scans a Parquet file of edge values with a filter of every case: the scan
+// runs on the GPU exactly for the allowed cases, and keeps the rows the CPU
+// keeps.
+TEST_F(TableScanTest, subfieldFilterCases) {
+  size_t numGpuScans = 0;
+  for (const auto& type : GpuScanFilterCases::types()) {
+    SCOPED_TRACE(type->toString());
+    const auto data = GpuScanFilterCases::edgeValues(type, pool());
+    const auto rowType = asRowType(data->type());
+    for (const auto& filterCase : FilterCases::forType(type)) {
+      SCOPED_TRACE(filterCase.toString());
+      const auto [filter, passingRows] =
+          GpuScanFilterCases::makeFilter(filterCase, data, 40, 20);
+      SCOPED_TRACE(filter->toString());
+      common::SubfieldFilters filters;
+      filters[common::Subfield("c0")] = filter;
+      auto scanPlan =
+          PlanBuilder(pool_.get())
+              .startTableScan()
+              .connectorId(kCudfHiveConnectorId)
+              .outputType(rowType)
+              .dataColumns(rowType)
+              .assignments(
+                  facebook::velox::exec::test::HiveConnectorTestBase::
+                      allRegularColumns(rowType))
+              .subfieldFiltersMap(filters)
+              .endTableScan()
+              .planNode();
+
+      // A file no earlier scan read; see wasCudfScanUsed().
+      const auto filePath = writeWithVeloxWriter(data);
+      std::shared_ptr<Task> task;
+      auto actual = AssertQueryBuilder(scanPlan)
+                        .config(CudfConfig::kCudfEnabled, true)
+                        .splits(makeCudfHiveConnectorSplits({filePath}))
+                        .copyResults(pool(), task);
+
+      auto indices = allocateIndices(passingRows.size(), pool());
+      std::copy(
+          passingRows.begin(),
+          passingRows.end(),
+          indices->asMutable<vector_size_t>());
+      const auto expected = makeRowVector(
+          {"c0"},
+          {BaseVector::wrapInDictionary(
+              nullptr, indices, passingRows.size(), data->childAt(0))});
+      assertEqualResults({expected}, {actual});
+      const bool gpu = wasCudfScanUsed(task, scanPlan->id());
+      EXPECT_EQ(gpu, GpuScanFilterCases::allowed(filterCase));
+      numGpuScans += gpu;
+    }
+  }
+  EXPECT_GT(numGpuScans, 200);
 }
 
 TEST_F(TableScanTest, remainingFilterTimestampTimezoneEligibility) {
