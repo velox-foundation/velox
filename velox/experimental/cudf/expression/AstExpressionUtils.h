@@ -427,6 +427,14 @@ struct AstContext {
   // examining its field references. Returns -1 if no fields found, -2 if spans
   // both sides.
   int findExpressionSide(const core::TypedExprPtr& expr) const;
+  // Pushes 'op' on 'left' and 'right', whose type is 'operandType'. Compares
+  // REAL and DOUBLE operands as Velox does, which orders NaN above every other
+  // value and equal to itself.
+  cudf::ast::expression const& pushBinaryOperation(
+      Op op,
+      cudf::ast::expression const& left,
+      cudf::ast::expression const& right,
+      const TypePtr& operandType);
 };
 
 /// Checks if an expression contains sub-expressions that:
@@ -529,6 +537,60 @@ static VectorPtr toConstantVector(
 ///
 /// @param expr The expression to push into the AST tree
 /// @return A reference to the resulting AST expression
+cudf::ast::expression const& AstContext::pushBinaryOperation(
+    Op op,
+    cudf::ast::expression const& left,
+    cudf::ast::expression const& right,
+    const TypePtr& operandType) {
+  using Operation = cudf::ast::operation;
+  auto const& operation = tree.push(Operation{op, left, right});
+  if (!operandType->isReal() && !operandType->isDouble()) {
+    return operation;
+  }
+  // AST comparisons follow IEEE, where any comparison with NaN is false. Adds
+  // the rows whose result NaN decides. NaN is the only value that differs from
+  // itself. LOGICAL_AND and LOGICAL_OR keep a null operand's result null.
+  const auto isNaN = [&](cudf::ast::expression const& operand)
+      -> cudf::ast::expression const& {
+    return tree.push(Operation{Op::NOT_EQUAL, operand, operand});
+  };
+  const auto isNumber = [&](cudf::ast::expression const& operand)
+      -> cudf::ast::expression const& {
+    return tree.push(Operation{Op::EQUAL, operand, operand});
+  };
+  const auto either =
+      [&](cudf::ast::expression const& first,
+          cudf::ast::expression const& second) -> cudf::ast::expression const& {
+    return tree.push(Operation{Op::LOGICAL_OR, first, second});
+  };
+  const auto both =
+      [&](cudf::ast::expression const& first,
+          cudf::ast::expression const& second) -> cudf::ast::expression const& {
+    return tree.push(Operation{Op::LOGICAL_AND, first, second});
+  };
+  switch (op) {
+    case Op::EQUAL:
+      return either(operation, both(isNaN(left), isNaN(right)));
+    case Op::NOT_EQUAL:
+      return tree.push(
+          Operation{
+              Op::NOT,
+              either(
+                  tree.push(Operation{Op::EQUAL, left, right}),
+                  both(isNaN(left), isNaN(right)))});
+    case Op::LESS:
+      return either(operation, both(isNumber(left), isNaN(right)));
+    case Op::LESS_EQUAL:
+      return either(operation, isNaN(right));
+    case Op::GREATER:
+      return either(operation, both(isNaN(left), isNumber(right)));
+    case Op::GREATER_EQUAL:
+      return either(operation, isNaN(left));
+    default:
+      return operation;
+  }
+}
+
 cudf::ast::expression const& AstContext::pushExprToTree(
     const core::TypedExprPtr& expr) {
   using Op = cudf::ast::ast_operator;
@@ -596,7 +658,8 @@ cudf::ast::expression const& AstContext::pushExprToTree(
         VELOX_CHECK_EQ(len, 2);
         auto const& op1 = pushExprToTree(expr->inputs()[0]);
         auto const& op2 = pushExprToTree(expr->inputs()[1]);
-        return tree.push(Operation{binaryOps.at(name), op1, op2});
+        return pushBinaryOperation(
+            binaryOps.at(name), op1, op2, expr->inputs()[0]->type());
       } else if (unaryOps.find(name) != unaryOps.end()) {
         VELOX_CHECK_EQ(len, 1);
         auto const& op1 = pushExprToTree(expr->inputs()[0]);
@@ -617,10 +680,11 @@ cudf::ast::expression const& AstContext::pushExprToTree(
         auto const& value = pushExprToTree(expr->inputs()[0]);
         auto const& lower = pushExprToTree(expr->inputs()[1]);
         auto const& upper = pushExprToTree(expr->inputs()[2]);
+        const auto& valueType = expr->inputs()[0]->type();
         auto const& geLower =
-            tree.push(Operation{Op::GREATER_EQUAL, value, lower});
+            pushBinaryOperation(Op::GREATER_EQUAL, value, lower, valueType);
         auto const& leUpper =
-            tree.push(Operation{Op::LESS_EQUAL, value, upper});
+            pushBinaryOperation(Op::LESS_EQUAL, value, upper, valueType);
         return tree.push(Operation{Op::NULL_LOGICAL_AND, geLower, leUpper});
       } else if (name == "in") {
         VELOX_CHECK_EQ(len, 2);
@@ -635,7 +699,8 @@ cudf::ast::expression const& AstContext::pushExprToTree(
         std::vector<const cudf::ast::expression*> exprVec;
         for (auto& literal : literals) {
           auto const& opi = tree.push(std::move(literal));
-          auto const& logicalNode = tree.push(Operation{Op::EQUAL, op1, opi});
+          auto const& logicalNode = pushBinaryOperation(
+              Op::EQUAL, op1, opi, expr->inputs()[0]->type());
           exprVec.push_back(&logicalNode);
         }
 

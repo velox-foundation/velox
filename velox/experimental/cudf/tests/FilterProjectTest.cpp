@@ -1470,6 +1470,38 @@ TEST_F(CudfFilterProjectTest, fromUnixtimeMatchesVelox) {
   }
 }
 
+TEST_F(CudfFilterProjectTest, floatingPointComparisonsWithNaN) {
+  // Velox orders NaN above every other value and equal to itself.
+  constexpr auto kNaN = std::numeric_limits<double>::quiet_NaN();
+  auto input = makeRowVector(
+      {"event_id", "c0", "c1"},
+      {makeFlatVector<int32_t>({1, 2, 3, 4, 5, 6}),
+       makeNullableFlatVector<double>(
+           {kNaN,
+            -1.0,
+            0.5,
+            1.0,
+            std::numeric_limits<double>::infinity(),
+            std::nullopt}),
+       makeNullableFlatVector<double>(
+           {kNaN, kNaN, 0.5, std::nullopt, 2.0, 1.0})});
+  for (const auto* filter :
+       {"c0 > 0.168",
+        "c0 >= 1.0",
+        "c0 < 1.0",
+        "c0 <= 1.0",
+        "c0 = c0",
+        "c0 <> c0",
+        "c0 = c1",
+        "c0 <> c1",
+        "c0 < c1",
+        "c0 > c1",
+        "c0 between 0.5 and c1"}) {
+    SCOPED_TRACE(filter);
+    assertFilterMatchesVelox({input}, filter);
+  }
+}
+
 TEST_F(CudfFilterProjectTest, fromUnixtimeBeyondRange) {
   // The millisecond unit holds every CPU result. The microsecond and
   // nanosecond units hold less: a row inside the range matches the CPU, and a
