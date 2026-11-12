@@ -422,7 +422,7 @@ auto createFloatingPointRangeExpr(
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
 
-  const auto& rangeExpr = createRangeExpr<
+  const auto* rangeExpr = &createRangeExpr<
       facebook::velox::common::FloatingPointRange<T>,
       cudf::numeric_scalar<T>>(filter, tree, scalars, columnRef, stream, mr);
   // Velox orders NaN above every other value, so a range with no upper bound
@@ -430,10 +430,10 @@ auto createFloatingPointRangeExpr(
   // only value that differs from itself.
   if (!static_cast<const common::FloatingPointRange<T>&>(filter)
            .upperUnbounded()) {
-    return rangeExpr;
+    return *rangeExpr;
   }
   const auto& isNaN = tree.push(Operation{Op::NOT_EQUAL, columnRef, columnRef});
-  return tree.push(Operation{Op::NULL_LOGICAL_OR, rangeExpr, isNaN});
+  return tree.push(Operation{Op::NULL_LOGICAL_OR, *rangeExpr, isNaN});
 };
 
 const cudf::ast::expression& createBytesRangeExpr(
