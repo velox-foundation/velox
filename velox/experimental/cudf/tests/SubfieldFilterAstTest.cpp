@@ -1385,15 +1385,33 @@ TEST_F(SubfieldFilterAstTest, multiRangeDoubleNotEqual) {
   auto filter = std::make_unique<common::MultiRange>(
       std::move(filters), /*nullAllowed*/ false);
 
-  // Velox keeps NaN in the range with no upper bound, and the AST would drop
-  // it, so the scan runs on the CPU.
-  common::Subfield subfield(columnName);
-  EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, *filter, DOUBLE()));
-  cudf::ast::tree tree;
-  std::vector<std::unique_ptr<cudf::scalar>> scalars;
-  VELOX_ASSERT_THROW(
-      createAstFromSubfieldFilter(subfield, *filter, tree, scalars, rowType),
-      "Subfield filter not yet supported for cuDF AST conversion");
+  // Velox keeps NaN in the range with no upper bound.
+  assertFilterMatchesVelox(
+      makeRowVector(
+          {columnName},
+          {makeFlatVector<double>(
+              {std::numeric_limits<double>::quiet_NaN(), 1.0, 5.0, 7.0})}),
+      *filter);
+}
+
+TEST_F(SubfieldFilterAstTest, floatingPointRangesKeepNaN) {
+  // Velox orders NaN above every other value, so a range with no upper bound
+  // keeps NaN.
+  constexpr auto kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr auto kInf = std::numeric_limits<double>::infinity();
+  const auto doubles = makeRowVector(
+      {makeNullableFlatVector<double>({kNaN, -1, 0, 1, kInf, std::nullopt})});
+  const auto reals = makeRowVector({makeNullableFlatVector<float>(
+      {std::numeric_limits<float>::quiet_NaN(), -1, 0, 1, std::nullopt})});
+
+  // c0 > 0
+  assertFilterMatchesVelox(
+      doubles, common::DoubleRange(0, false, true, 0, true, false, false));
+  assertFilterMatchesVelox(
+      reals, common::FloatRange(0, false, true, 0, true, false, false));
+  // c0 < 0, which drops NaN.
+  assertFilterMatchesVelox(
+      doubles, common::DoubleRange(0, true, false, 0, false, true, false));
 }
 
 TEST_F(SubfieldFilterAstTest, multiRangeBytesNotEqual) {

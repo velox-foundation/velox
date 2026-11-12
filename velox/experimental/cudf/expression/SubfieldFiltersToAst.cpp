@@ -419,9 +419,21 @@ auto createFloatingPointRangeExpr(
     const cudf::ast::expression& columnRef,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) -> const cudf::ast::expression& {
-  return createRangeExpr<
+  using Op = cudf::ast::ast_operator;
+  using Operation = cudf::ast::operation;
+
+  const auto& rangeExpr = createRangeExpr<
       facebook::velox::common::FloatingPointRange<T>,
       cudf::numeric_scalar<T>>(filter, tree, scalars, columnRef, stream, mr);
+  // Velox orders NaN above every other value, so a range with no upper bound
+  // passes NaN, which the AST comparisons, following IEEE, reject. NaN is the
+  // only value that differs from itself.
+  if (!static_cast<const common::FloatingPointRange<T>&>(filter)
+           .upperUnbounded()) {
+    return rangeExpr;
+  }
+  const auto& isNaN = tree.push(Operation{Op::NOT_EQUAL, columnRef, columnRef});
+  return tree.push(Operation{Op::NULL_LOGICAL_OR, rangeExpr, isNaN});
 };
 
 const cudf::ast::expression& createBytesRangeExpr(
@@ -802,15 +814,6 @@ bool isOneOf(const Type& type, std::initializer_list<TypePtr> types) {
       types, [&](const auto& candidate) { return type == *candidate; });
 }
 
-// Whether a REAL or DOUBLE range keeps no NaN. Velox orders NaN above every
-// other value, so a range with no upper bound keeps it. The AST compares as
-// IEEE does and drops it.
-template <typename T>
-bool keepsNoNaN(const common::Filter& filter) {
-  return !static_cast<const common::FloatingPointRange<T>&>(filter)
-              .upperUnbounded();
-}
-
 } // namespace
 
 bool canCreateAstFromSubfieldFilter(
@@ -853,9 +856,9 @@ bool canCreateAstFromSubfieldFilter(
     case common::FilterKind::kHugeintValuesUsingHashTable:
       return type->isLongDecimal();
     case common::FilterKind::kDoubleRange:
-      return isOneOf(*type, {DOUBLE()}) && keepsNoNaN<double>(filter);
+      return isOneOf(*type, {DOUBLE()});
     case common::FilterKind::kFloatRange:
-      return isOneOf(*type, {REAL()}) && keepsNoNaN<float>(filter);
+      return isOneOf(*type, {REAL()});
     case common::FilterKind::kBytesRange:
     case common::FilterKind::kBytesValues:
     case common::FilterKind::kNegatedBytesValues:

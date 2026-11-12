@@ -91,14 +91,9 @@ bool GpuScanFilterCases::allowed(const FilterCase& filterCase) {
       return type.isLongDecimal();
     case FilterKind::kDoubleRange:
     case FilterKind::kFloatRange:
+      return true;
     case FilterKind::kMultiRange:
-      if (isOneOf(type, {REAL(), DOUBLE()})) {
-        // Velox keeps NaN in a range with no upper bound, and the AST drops
-        // it.
-        return filterCase.upper != FilterBound::kUnbounded;
-      }
-      return filterCase.kind == FilterKind::kMultiRange &&
-          isOneOf(type, {VARCHAR()});
+      return isOneOf(type, {REAL(), DOUBLE(), VARCHAR()});
     case FilterKind::kBytesRange:
     case FilterKind::kBytesValues:
     case FilterKind::kNegatedBytesValues:
