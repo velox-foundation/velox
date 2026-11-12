@@ -82,10 +82,8 @@ bool GpuScanFilterCases::allowed(const FilterCase& filterCase) {
     case FilterKind::kNegatedBigintRange:
     case FilterKind::kBigintMultiRange:
     case FilterKind::kBigintValuesUsingBitmask:
-      return integer;
     case FilterKind::kBigintValuesUsingHashTable:
-      // The AST compares the column with BIGINT literals.
-      return type.isShortDecimal() || isOneOf(type, {BIGINT()});
+      return integer;
     case FilterKind::kHugeintRange:
     case FilterKind::kHugeintValuesUsingHashTable:
       return type.isLongDecimal();

@@ -1396,6 +1396,22 @@ TEST_F(SubfieldFilterAstTest, multiRangeDoubleNotEqual) {
       "Subfield filter not yet supported for cuDF AST conversion");
 }
 
+TEST_F(SubfieldFilterAstTest, bigintValuesHashTableNarrowTypes) {
+  // Values this far apart make Velox pick a hash table over a bitmask.
+  const common::BigintValuesUsingHashTable filter(
+      -100, 100, {-100, 0, 100}, /*nullAllowed*/ false);
+  const std::vector<RowVectorPtr> vectors = {
+      makeRowVector({makeFlatVector<int8_t>({-100, 1, 0, 100})}),
+      makeRowVector({makeFlatVector<int16_t>({-100, 1, 0, 100})}),
+      makeRowVector({makeFlatVector<int32_t>({-100, 1, 0, 100})}),
+      makeRowVector({makeFlatVector<int32_t>({-100, 1, 0, 100}, DATE())}),
+  };
+  for (const auto& vector : vectors) {
+    SCOPED_TRACE(vector->type()->childAt(0)->toString());
+    EXPECT_NO_THROW(assertFilterMatchesVelox(vector, filter));
+  }
+}
+
 TEST_F(SubfieldFilterAstTest, multiRangeBytesNotEqual) {
   const std::string columnName = "c0";
   auto rowType = ROW({{columnName, VARCHAR()}});

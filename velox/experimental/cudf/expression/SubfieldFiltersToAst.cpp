@@ -442,7 +442,7 @@ const cudf::ast::expression& createBytesRangeExpr(
 // returns a constant false expression (col != col).
 template <TypeKind Kind>
 std::reference_wrapper<const cudf::ast::expression> buildIntegerInListExpr(
-    const common::Filter& filter,
+    const std::vector<int64_t>& values,
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::expression& columnRef,
@@ -455,10 +455,6 @@ std::reference_wrapper<const cudf::ast::expression> buildIntegerInListExpr(
   if constexpr (std::is_integral_v<NativeT>) {
     using Op = cudf::ast::ast_operator;
     using Operation = cudf::ast::operation;
-
-    auto* valuesFilter =
-        static_cast<const common::BigintValuesUsingBitmask*>(&filter);
-    const auto& values = valuesFilter->values();
 
     std::vector<const cudf::ast::expression*> exprVec;
     exprVec.reserve(values.size());
@@ -627,25 +623,22 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
       return expr.get();
     }
 
-    case common::FilterKind::kBigintValuesUsingHashTable: {
-      auto const& columnType = inputRowSchema->childAt(columnIndex);
-      const auto decimalType =
-          subfieldDecimalType(columnType, fieldName, decimalTypes);
-      return buildValuesListExpr<
-          TypeKind::BIGINT,
-          common::BigintValuesUsingHashTable,
-          int64_t>(filter, tree, columnRef, scalars, columnType, decimalType);
-    }
-
+    case common::FilterKind::kBigintValuesUsingHashTable:
     case common::FilterKind::kBigintValuesUsingBitmask: {
       auto const& columnType = inputRowSchema->childAt(columnIndex);
       const auto decimalType =
           subfieldDecimalType(columnType, fieldName, decimalTypes);
+      const auto values =
+          filter.kind() == common::FilterKind::kBigintValuesUsingHashTable
+          ? static_cast<const common::BigintValuesUsingHashTable&>(filter)
+                .values()
+          : static_cast<const common::BigintValuesUsingBitmask&>(filter)
+                .values();
       // Dispatch by the column's integer kind and cast filter values to it.
       auto result = VELOX_DYNAMIC_TYPE_DISPATCH(
           buildIntegerInListExpr,
           columnType->kind(),
-          filter,
+          values,
           tree,
           scalars,
           columnRef,
@@ -844,11 +837,9 @@ bool canCreateAstFromSubfieldFilter(
     case common::FilterKind::kNegatedBigintRange:
     case common::FilterKind::kBigintMultiRange:
     case common::FilterKind::kBigintValuesUsingBitmask:
+    case common::FilterKind::kBigintValuesUsingHashTable:
       return type->isShortDecimal() ||
           isOneOf(*type, {TINYINT(), SMALLINT(), INTEGER(), BIGINT(), DATE()});
-    case common::FilterKind::kBigintValuesUsingHashTable:
-      // The values become BIGINT literals, which narrower columns reject.
-      return type->isShortDecimal() || isOneOf(*type, {BIGINT()});
     case common::FilterKind::kHugeintRange:
     case common::FilterKind::kHugeintValuesUsingHashTable:
       return type->isLongDecimal();
