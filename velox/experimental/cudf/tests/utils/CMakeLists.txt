@@ -17,6 +17,7 @@ add_library(
   CudfHiveConnectorTestBase.cpp
   CudfPlanBuilder.cpp
   CudfTpcdsQueryBuilder.cpp
+  FilterCases.cpp
 )
 
 target_link_libraries(
