@@ -417,7 +417,7 @@ class CudfScanFilterFuzzerTest : public CudfHiveConnectorTestBase {
             std::vector<core::TypedExprPtr>{
                 std::make_shared<core::FieldAccessTypedExpr>(type, name),
                 std::make_shared<core::ConstantTypedExpr>(
-                    BaseVector::wrapInConstant(1, row, column))},
+                    type, column->variantAt(row))},
             std::string(comparison));
         if (checkScan(data, {}, remainingFilter, remainingFilter->toString())
                 .value_or(false)) {
