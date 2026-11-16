@@ -311,6 +311,24 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_exec_test_lib velox_cudf_iceberg_connector
 )
 
+# A fuzzer with a duration flag, so it is not a ctest test.
+add_executable(velox_cudf_scan_filter_fuzzer_test Main.cpp CudfScanFilterFuzzerTest.cpp)
+set_target_properties(
+  velox_cudf_scan_filter_fuzzer_test
+  PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CUDF_TESTS_OUTPUT_DIR}
+)
+target_link_libraries(
+  velox_cudf_scan_filter_fuzzer_test
+  velox_cudf_exec_test_lib
+  velox_cudf_hive_connector
+  velox_dwio_parquet_reader
+  velox_exec_test_lib
+  velox_functions_prestosql
+  velox_vector_fuzzer
+  gtest
+  gmock
+)
+
 velox_add_cudf_test(
   NAME velox_cudf_table_scan_test
   SOURCES Main.cpp TableScanTest.cpp
