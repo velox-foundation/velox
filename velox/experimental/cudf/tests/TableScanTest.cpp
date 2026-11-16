@@ -166,29 +166,6 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
          makeMapVector<int64_t, int64_t>({{{10, 100}}, {{20, 200}}})}));
   }
 
-  // Writes 'input' to a new Parquet file with the Velox writer, which keeps
-  // the precision of a DECIMAL column, so the CPU reader accepts the file
-  // too.
-  std::shared_ptr<TempFilePath> writeWithVeloxWriter(
-      const RowVectorPtr& input) {
-    auto filePath = TempFilePath::create();
-    auto fs = filesystems::getFileSystem(filePath->getPath(), {});
-    auto writeFile = fs->openFileForWrite(
-        filePath->getPath(),
-        {.shouldCreateParentDirectories = true,
-         .shouldThrowOnFileAlreadyExists = false});
-    auto sink = std::make_unique<dwio::common::WriteFileSink>(
-        std::move(writeFile), filePath->getPath());
-    auto writerPool = rootPool_->addAggregateChild("TableScanTest.VeloxWriter");
-    dwio::common::WriterOptions options;
-    options.memoryPool = writerPool.get();
-    parquet::Writer writer(
-        std::move(sink), options, writerPool, asRowType(input->type()));
-    writer.write(input);
-    writer.close();
-    return filePath;
-  }
-
   Split makeCudfHiveSplit(std::string path, int64_t splitWeight = 0) {
     return Split(makeCudfHiveConnectorSplit(std::move(path), splitWeight));
   }
@@ -261,27 +238,6 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
   static PlanNodeStats getTableScanStats(const std::shared_ptr<Task>& task) {
     auto planStats = toPlanStats(task->taskStats());
     return std::move(planStats.at("0"));
-  }
-
-  // Returns whether the scan ran on the GPU, and expects the table scan adapter
-  // and the connector to agree on it. The adapter adds a CudfToVelox operator
-  // after a GPU scan, and only the cuDF data source reports
-  // kDwioStorageReadBytes. It reports it only for bytes read from storage, so
-  // each scan reads a file no earlier scan read, which is not yet cached.
-  static bool wasCudfScanUsed(
-      const std::shared_ptr<Task>& task,
-      const core::PlanNodeId& planNodeId) {
-    const auto planStats = toPlanStats(task->taskStats());
-    const auto& scanStats = planStats.at(planNodeId);
-    const bool adapterUsedCudf =
-        scanStats.operatorStats.count("CudfToVelox") > 0;
-    const bool connectorUsedCudf =
-        scanStats.customStats.count(
-            std::string(
-                cudf_velox::connector::hive::CudfHiveDataSource::
-                    kDwioStorageReadBytes)) > 0;
-    EXPECT_EQ(adapterUsedCudf, connectorUsedCudf);
-    return adapterUsedCudf;
   }
 
   static std::unordered_map<std::string, RuntimeMetric>

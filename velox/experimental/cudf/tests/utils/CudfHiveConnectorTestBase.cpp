@@ -28,7 +28,9 @@
 #include "velox/connectors/hive/storage_adapters/s3fs/RegisterS3FileSystem.h"
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
+#include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/Driver.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 
 #include <cudf/io/parquet.hpp>
@@ -153,6 +155,41 @@ CudfHiveConnectorTestBase::makeFilePaths(int count) {
     filePaths.emplace_back(TempFilePath::create());
   }
   return filePaths;
+}
+
+std::shared_ptr<TempFilePath> CudfHiveConnectorTestBase::writeWithVeloxWriter(
+    const RowVectorPtr& input) {
+  auto filePath = TempFilePath::create();
+  auto fs = filesystems::getFileSystem(filePath->getPath(), {});
+  auto writeFile = fs->openFileForWrite(
+      filePath->getPath(),
+      {.shouldCreateParentDirectories = true,
+       .shouldThrowOnFileAlreadyExists = false});
+  auto sink = std::make_unique<dwio::common::WriteFileSink>(
+      std::move(writeFile), filePath->getPath());
+  auto writerPool = rootPool_->addAggregateChild(
+      "CudfHiveConnectorTestBase.VeloxWriter");
+  dwio::common::WriterOptions options;
+  options.memoryPool = writerPool.get();
+  facebook::velox::parquet::Writer writer(
+      std::move(sink), options, writerPool, asRowType(input->type()));
+  writer.write(input);
+  writer.close();
+  return filePath;
+}
+
+bool CudfHiveConnectorTestBase::wasCudfScanUsed(
+    const std::shared_ptr<facebook::velox::exec::Task>& task,
+    const core::PlanNodeId& planNodeId) {
+  const auto planStats = facebook::velox::exec::toPlanStats(task->taskStats());
+  const auto& scanStats = planStats.at(planNodeId);
+  const bool adapterUsedCudf = scanStats.operatorStats.count("CudfToVelox") > 0;
+  const bool connectorUsedCudf =
+      scanStats.customStats.count(
+          std::string(
+              connector::hive::CudfHiveDataSource::kDwioStorageReadBytes)) > 0;
+  EXPECT_EQ(adapterUsedCudf, connectorUsedCudf);
+  return adapterUsedCudf;
 }
 
 void CudfHiveConnectorTestBase::writeToFile(

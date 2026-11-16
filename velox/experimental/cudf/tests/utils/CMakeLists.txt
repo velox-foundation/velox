@@ -32,6 +32,7 @@ target_link_libraries(
   velox_cursor
   velox_duckdb_conversion
   velox_dwio_common_test_utils
+  velox_dwio_parquet_writer
   velox_exception
   velox_exec_test_lib
   velox_expression
