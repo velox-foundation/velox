@@ -82,6 +82,11 @@ class CudfHiveConnectorTestBase
   /// too.
   std::shared_ptr<TempFilePath> writeWithVeloxWriter(const RowVectorPtr& input);
 
+  /// Writes 'input' to a new Parquet file at 'filePath' with the Velox writer.
+  void writeWithVeloxWriter(
+      const std::string& filePath,
+      const RowVectorPtr& input);
+
   /// Returns whether the scan 'planNodeId' of 'task' ran on the GPU, and
   /// expects the table scan adapter and the connector to agree on it. The
   /// adapter adds a CudfToVelox operator after a GPU scan, and only the cuDF

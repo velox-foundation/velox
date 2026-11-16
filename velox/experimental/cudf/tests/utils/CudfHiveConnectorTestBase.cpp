@@ -160,13 +160,20 @@ CudfHiveConnectorTestBase::makeFilePaths(int count) {
 std::shared_ptr<TempFilePath> CudfHiveConnectorTestBase::writeWithVeloxWriter(
     const RowVectorPtr& input) {
   auto filePath = TempFilePath::create();
-  auto fs = filesystems::getFileSystem(filePath->getPath(), {});
+  writeWithVeloxWriter(filePath->getPath(), input);
+  return filePath;
+}
+
+void CudfHiveConnectorTestBase::writeWithVeloxWriter(
+    const std::string& filePath,
+    const RowVectorPtr& input) {
+  auto fs = filesystems::getFileSystem(filePath, {});
   auto writeFile = fs->openFileForWrite(
-      filePath->getPath(),
+      filePath,
       {.shouldCreateParentDirectories = true,
        .shouldThrowOnFileAlreadyExists = false});
-  auto sink = std::make_unique<dwio::common::WriteFileSink>(
-      std::move(writeFile), filePath->getPath());
+  auto sink =
+      std::make_unique<dwio::common::WriteFileSink>(std::move(writeFile), filePath);
   auto writerPool = rootPool_->addAggregateChild(
       "CudfHiveConnectorTestBase.VeloxWriter");
   dwio::common::WriterOptions options;
@@ -175,7 +182,6 @@ std::shared_ptr<TempFilePath> CudfHiveConnectorTestBase::writeWithVeloxWriter(
       std::move(sink), options, writerPool, asRowType(input->type()));
   writer.write(input);
   writer.close();
-  return filePath;
 }
 
 bool CudfHiveConnectorTestBase::wasCudfScanUsed(

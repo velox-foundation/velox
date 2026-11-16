@@ -30,6 +30,7 @@
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
 #include "velox/experimental/cudf/tests/utils/GpuScanFilterCases.h"
 
+#include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/hive/HiveConnector.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
@@ -43,12 +44,14 @@
 
 #include <fmt/format.h>
 #include <folly/Random.h>
+#include <folly/ScopeGuard.h>
 #include <gflags/gflags.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <random>
@@ -226,6 +229,7 @@ class CudfScanFilterFuzzerTest : public CudfHiveConnectorTestBase {
         ioExecutor_.get());
     facebook::velox::connector::ConnectorRegistry::global().insert(
         connector->connectorId(), connector);
+    directory_ = facebook::velox::common::testutil::TempDirectoryPath::create();
   }
 
   void TearDown() override {
@@ -307,14 +311,22 @@ class CudfScanFilterFuzzerTest : public CudfHiveConnectorTestBase {
           .endTableScan()
           .planNode();
     };
-    // A file no earlier scan read; see wasCudfScanUsed().
-    const auto filePath = writeWithVeloxWriter(data);
+    // A file no earlier scan read; see wasCudfScanUsed(). Its name is new too:
+    // the file handle and data caches are keyed by path, so a reused name
+    // could read an earlier file.
+    const auto filePath =
+        fmt::format("{}/{}.parquet", directory_->getPath(), numFiles_++);
+    writeWithVeloxWriter(filePath, data);
+    SCOPE_EXIT {
+      std::filesystem::remove(filePath);
+    };
     try {
       const auto gpuPlan = makePlan(kCudfHiveConnectorId);
       std::shared_ptr<facebook::velox::exec::Task> task;
       const auto actual = AssertQueryBuilder(gpuPlan)
                               .config(CudfConfig::kCudfEnabled, true)
-                              .splits(makeCudfHiveConnectorSplits({filePath}))
+                              .split(facebook::velox::exec::Split(
+                                  makeCudfHiveConnectorSplit(filePath)))
                               .copyResults(pool(), task);
       const bool gpu = wasCudfScanUsed(task, gpuPlan->id());
       const auto expected =
@@ -322,7 +334,7 @@ class CudfScanFilterFuzzerTest : public CudfHiveConnectorTestBase {
               .config(CudfConfig::kCudfEnabled, false)
               .split(facebook::velox::exec::Split(
                   facebook::velox::connector::hive::HiveConnectorSplitBuilder(
-                      filePath->getPath())
+                      filePath)
                       .connectorId(kCpuHiveConnectorId)
                       .fileFormat(dwio::common::FileFormat::PARQUET)
                       .build()))
@@ -449,6 +461,9 @@ class CudfScanFilterFuzzerTest : public CudfHiveConnectorTestBase {
     LOG(INFO) << "Failed scans: " << numFailures_;
   }
 
+  std::shared_ptr<facebook::velox::common::testutil::TempDirectoryPath>
+      directory_;
+  int64_t numFiles_{0};
   // Scans that passed with the scan on the GPU, per filter case the GPU scan
   // allows and per REAL or DOUBLE comparison in a remaining filter.
   std::map<std::string, int64_t> samples_;
