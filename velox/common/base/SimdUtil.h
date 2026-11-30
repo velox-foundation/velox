@@ -370,33 +370,33 @@ xsimd::batch<int16_t, A> gather(
     int numIndices,
     const A& = {});
 
-// Loads up to 8 disjoint bits at bit offsets 'indices' and returns
-// these as a bit mask.
+// Loads up to one batch of disjoint bits at bit offsets 'indices' and returns
+// these as a bit mask. A batch is 8 indices, or 16 with AVX-512.
 //
 // Alignment: 'bits' must be 4-byte aligned.
 // Padding: not required.
 template <typename A = xsimd::default_arch>
-uint8_t gather8Bits(
+uint16_t gather8Bits(
     const void* bits,
     xsimd::batch<int32_t, A> vindex,
     int32_t numIndices,
     const A& = {});
 
 // Same as 'gather8Bits' above but read indices from memory. 'numIndices' is at
-// most 8 and at most the int32 batch width.
+// most the int32 batch width.
 //
 // Alignment: 'bits' and 'indices' must be 4-byte aligned.
 // Padding: not required.
 template <typename A = xsimd::default_arch>
-uint8_t gather8Bits(
+uint16_t gather8Bits(
     const void* bits,
     const int32_t* indices,
     int32_t numIndices,
     const A& arch = {}) {
   VELOX_DCHECK_LE(
       numIndices,
-      std::min<int32_t>(xsimd::batch<int32_t, A>::size, 8),
-      "gather8Bits takes at most 8 indices, and at most a batch of them.");
+      xsimd::batch<int32_t, A>::size,
+      "gather8Bits takes at most a batch of indices.");
   return gather8Bits(
       bits,
       loadGatherIndices<int32_t>(indices, numIndices, arch),
