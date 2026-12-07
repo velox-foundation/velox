@@ -121,6 +121,22 @@ This is the behavior when the proxy settings are enabled:
 5. Use . or \*. to indicate domain suffix matching, e.g. `.foobar.com` will
    match `test.foobar.com` or `foo.foobar.com`.
 
+S3 Storage adapter region
+*************************
+
+The region used to sign requests is resolved in this order:
+
+1. `s3.endpoint.region`, if configured.
+2. The region named in the `s3.endpoint` host, e.g.
+   `bucket.s3.us-west-2.amazonaws.com`.
+3. `aws-global`.
+
+`aws-global` signs as `us-east-1` on every host, rather than whatever
+`AWS_REGION`, the active profile, or EC2 instance metadata say. It does not
+recover a cross-region read: the SDK re-signs only for a region it can read from
+the response, and a rejected `HeadObject` carries none. Configure
+`s3.endpoint.region` for a bucket outside `us-east-1`.
+
 HDFS Storage adapter
 ********************
 

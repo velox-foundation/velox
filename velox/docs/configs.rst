@@ -1333,9 +1333,9 @@ key set with the ``s3.`` prefix takes precedence over the same key set with the
      - The S3 storage endpoint server. This can be used to connect to an S3-compatible storage system instead of AWS.
    * - ``s3.endpoint.region``
      - string
-     - us-east-1
-     - The S3 storage endpoint server region. Default is set by the AWS SDK. If not configured, region will be attempted
-       to be parsed from the ``s3.endpoint`` value.
+     - aws-global
+     - The S3 storage endpoint server region. If not configured, the region is parsed from the ``s3.endpoint`` value,
+       and falls back to ``aws-global`` when the endpoint names no region.
    * - ``s3.path-style-access``
      - bool
      - false
