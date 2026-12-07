@@ -169,6 +169,15 @@ TEST_F(CursorTest, producerCountInitialization) {
   EXPECT_EQ(drainAsync(*cursor), 0);
 }
 
+TEST_F(CursorTest, taskId) {
+  auto params = makeParams(/*serialExecution=*/false);
+  params.taskId = "my_task";
+
+  auto cursor = TaskCursor::create(params);
+  EXPECT_EQ(cursor->task()->taskId(), "my_task");
+  EXPECT_EQ(drainSync(*cursor), 30);
+}
+
 TEST_F(CursorTest, setErrorConcurrentWithMoveNext) {
   constexpr std::string_view kErrorMessage{"injected cursor error"};
 
