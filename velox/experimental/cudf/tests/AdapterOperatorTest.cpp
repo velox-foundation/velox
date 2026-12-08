@@ -15,6 +15,7 @@
  */
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -29,6 +30,10 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
+
+#include <rmm/mr/callback_memory_resource.hpp>
+
+#include <folly/ScopeGuard.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -396,6 +401,143 @@ TEST_F(AdapterOperatorTest, keptOperatorGetsAppendedOperators) {
   EXPECT_EQ(projStats.operatorStats.count("FilterProject"), 1);
   EXPECT_EQ(projStats.operatorStats.count("CudfFromVelox"), 1);
   EXPECT_EQ(projStats.operatorStats.count("CudfToVelox"), 1);
+}
+
+TEST_F(AdapterOperatorTest, fromVeloxCoalescesContiguousArrayBatches) {
+  registerAdapterFirst(std::make_unique<AppendingAdapter>());
+  auto first = makeRowVector(
+      {makeArrayVector<float>({{99}, {1, 2, 3}, {}, {4}})->slice(1, 3),
+       makeArrayVector<double>({{5}, {6, 7}, {8}}),
+       makeFlatVector<int64_t>({10, 20, 30}),
+       makeArrayVector<float>({{}, {}, {}})});
+  auto second = makeRowVector(
+      {makeArrayVector<float>({{9, 10}, {11, 12, 13}}),
+       makeArrayVector<double>({{}, {14, 15, 16}}),
+       makeFlatVector<int64_t>({40, 50}),
+       makeArrayVector<float>({{}, {}})});
+  auto plan = PlanBuilder()
+                  .values({first, second})
+                  .project({"c0", "c1", "c2 + 1 as id", "c3"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {"c0", "c1", "id", "c3"},
+      {makeArrayVector<float>({{1, 2, 3}, {}, {4}, {9, 10}, {11, 12, 13}}),
+       makeArrayVector<double>({{5}, {6, 7}, {8}, {}, {14, 15, 16}}),
+       makeFlatVector<int64_t>({11, 21, 31, 41, 51}),
+       makeArrayVector<float>({{}, {}, {}, {}, {}})});
+  auto result = AssertQueryBuilder(plan)
+                    .serialExecution(true)
+                    .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 5)
+                    .copyResults(pool());
+  facebook::velox::test::assertEqualVectors(expected, result);
+}
+
+TEST_F(AdapterOperatorTest, fromVeloxCoalescesNullableArrayBatches) {
+  registerAdapterFirst(std::make_unique<AppendingAdapter>());
+  using Array = std::vector<std::optional<float>>;
+  using NullableArrays = std::vector<std::optional<Array>>;
+  auto first = makeRowVector(
+      {makeNullableArrayVector<float>(
+           NullableArrays{Array{1, std::nullopt}, std::nullopt}),
+       makeFlatVector<int64_t>({10, 20})});
+  auto second = makeRowVector(
+      {makeNullableArrayVector<float>(NullableArrays{Array{}, Array{2, 3}}),
+       makeFlatVector<int64_t>({30, 40})});
+  auto plan = PlanBuilder()
+                  .values({first, second})
+                  .project({"c0", "c1 + 1 as id"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {"c0", "id"},
+      {makeNullableArrayVector<float>(NullableArrays{
+           Array{1, std::nullopt}, std::nullopt, Array{}, Array{2, 3}}),
+       makeFlatVector<int64_t>({11, 21, 31, 41})});
+  auto result = AssertQueryBuilder(plan)
+                    .serialExecution(true)
+                    .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 4)
+                    .copyResults(pool());
+  facebook::velox::test::assertEqualVectors(expected, result);
+}
+
+TEST_F(AdapterOperatorTest, fromVeloxRetriesAfterBatchImportOom) {
+  registerAdapterFirst(std::make_unique<AppendingAdapter>());
+  constexpr vector_size_t kRowsPerBatch = 2;
+  constexpr vector_size_t kFirstWidth = 512;
+  constexpr vector_size_t kSecondWidth = 1024;
+  constexpr auto kFirstBytes = kRowsPerBatch * kFirstWidth * sizeof(float);
+  constexpr auto kSecondBytes = kRowsPerBatch * kSecondWidth * sizeof(float);
+
+  // The NULL element makes the array use the generic Arrow upload.
+  const auto first = makeRowVector({
+      makeArrayVector<float>(
+          kRowsPerBatch,
+          [](auto) { return kFirstWidth; },
+          [](auto index) { return static_cast<float>(index); },
+          [](auto) { return false; },
+          [](auto index) { return index == 0; }),
+      makeFlatVector<int64_t>({10, 20}),
+  });
+  const auto second = makeRowVector({
+      makeArrayVector<float>(
+          kRowsPerBatch,
+          [](auto) { return kSecondWidth; },
+          [](auto index) { return -static_cast<float>(index); }),
+      makeFlatVector<int64_t>({30, 40}),
+  });
+  const auto plan = PlanBuilder()
+                        .values({first, second})
+                        .project({"c0", "c1 + 1 as id"})
+                        .planNode();
+  const auto expected = AssertQueryBuilder(plan)
+                            .serialExecution(true)
+                            .config(cudf_velox::CudfConfig::kCudfEnabled, false)
+                            .copyResults(pool());
+
+  auto originalMr = cudf_velox::output_mr_;
+  rmm::device_async_resource_ref upstream{*originalMr};
+  bool firstBatchLive = false;
+  bool failedSecondImport = false;
+  bool uploadedMergedBatch = false;
+  SCOPE_EXIT {
+    cudf_velox::output_mr_ = originalMr;
+  };
+  cudf_velox::output_mr_ = rmm::mr::callback_memory_resource(
+      [&](cuda::stream_ref stream, size_t bytes, size_t alignment, void*) {
+        if (bytes == kSecondBytes && !failedSecondImport) {
+          EXPECT_TRUE(firstBatchLive);
+          failedSecondImport = true;
+          throw rmm::out_of_memory("injected second batch import failure");
+        }
+        auto* ptr = upstream.allocate(stream, bytes, alignment);
+        if (bytes == kFirstBytes) {
+          firstBatchLive = true;
+        }
+        if (bytes == kFirstBytes + kSecondBytes) {
+          EXPECT_FALSE(firstBatchLive);
+          uploadedMergedBatch = true;
+        }
+        return ptr;
+      },
+      [&](cuda::stream_ref stream,
+          void* ptr,
+          size_t bytes,
+          size_t alignment,
+          void*) {
+        if (bytes == kFirstBytes) {
+          firstBatchLive = false;
+        }
+        upstream.deallocate(stream, ptr, bytes, alignment);
+      });
+
+  const auto result =
+      AssertQueryBuilder(plan)
+          .serialExecution(true)
+          .config(
+              cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 2 * kRowsPerBatch)
+          .copyResults(pool());
+  EXPECT_TRUE(failedSecondImport);
+  EXPECT_TRUE(uploadedMergedBatch);
+  facebook::velox::test::assertEqualVectors(expected, result);
 }
 
 TEST_F(AdapterOperatorTest, fromVeloxRejectsDeviceInput) {

@@ -20,6 +20,10 @@
 #include "velox/functions/prestosql/DistanceFunctions.h"
 #include "velox/functions/prestosql/Rand.h"
 
+#ifdef VELOX_ENABLE_CUVS_HOST_DISTANCE
+#include "velox/functions/prestosql/CuvsVectorDistance.h"
+#endif
+
 namespace facebook::velox::functions {
 
 namespace {
@@ -151,6 +155,9 @@ void registerMathFunctions(
       Map<Varchar, double>,
       Map<Varchar, double>>(
       {prefix + "cosine_similarity"}, {}, true, defaultOwner);
+#ifdef VELOX_ENABLE_CUVS_HOST_DISTANCE
+  prestosql::registerCuvsVectorDistanceFunctions(prefix, defaultOwner);
+#else
   registerFunction<
       CosineSimilarityFunctionArray,
       double,
@@ -176,6 +183,7 @@ void registerMathFunctions(
       Array<double>>({prefix + "l2_squared"}, {}, true, defaultOwner);
   registerFunction<DotProductFloatArray, float, Array<float>, Array<float>>(
       {prefix + "dot_product"}, {}, true, defaultOwner);
+#endif
 #endif
 }
 

@@ -181,4 +181,16 @@ target_link_libraries(
   GTest::gmock_main
 )
 
+if(VELOX_ENABLE_FAISS AND VELOX_ENABLE_FAISS_GPU)
+  add_executable(velox_cuvs_vector_distance_test CuvsVectorDistanceTest.cpp)
+  add_test(velox_cuvs_vector_distance_test velox_cuvs_vector_distance_test)
+  target_link_libraries(
+    velox_cuvs_vector_distance_test
+    velox_functions_test_lib
+    velox_functions_prestosql
+    GTest::gtest_main
+    GTest::gmock
+  )
+endif()
+
 velox_add_library(velox_cast_base_test_helper INTERFACE HEADERS CastBaseTest.h)
