@@ -25,7 +25,7 @@ namespace facebook::velox::functions::sparksql {
 /// are inserted in array order. A repeated key raises DUPLICATED_MAP_KEY, or
 /// under LAST_WIN overwrites the value of its first occurrence in place, so the
 /// key keeps that first position. With 'normalizeKeys', -0.0 and NaN keys are
-/// normalized first, as Spark 4.0+ does, see normalizeMapKeys.
+/// normalized first, see normalizeMapKeys.
 class MapFromArraysFunction : public exec::VectorFunction {
  public:
   MapFromArraysFunction(
@@ -46,8 +46,8 @@ class MapFromArraysFunction : public exec::VectorFunction {
 
  private:
   const bool throwExceptionOnDuplicateMapKeys_;
-  // Whether -0.0 and NaN keys are normalized before deduplication, as Spark
-  // 4.0+ does. False when spark.legacy_disable_map_key_normalization is set.
+  // Whether -0.0 and NaN keys are normalized before deduplication. False when
+  // spark.legacy_disable_map_key_normalization is set.
   const bool normalizeKeys_;
 };
 

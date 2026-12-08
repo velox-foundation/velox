@@ -21,8 +21,8 @@ Map Functions
 
     Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
     ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
-    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, as in
-    Spark; the other maps keep their keys.
+    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
+    the other maps keep their keys.
 
 .. spark:function:: map_concat(map1(K,V), map2(K,V), ..., mapN(K,V)) -> map(K,V)
 
@@ -64,8 +64,8 @@ Map Functions
 
     Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
     ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
-    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, as in
-    Spark; the other maps keep their keys.
+    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
+    the other maps keep their keys.
 
 .. spark:function:: map_from_entries(array(struct(K,V))) -> map(K,V)
 
@@ -79,7 +79,7 @@ Map Functions
 
     Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
     ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
-    flag is set, the map holds its keys normalized to ``0.0`` and the canonical NaN, as in Spark.
+    flag is set, the map holds its keys normalized to ``0.0`` and the canonical NaN.
 
 .. spark:function:: map_keys(x(K,V)) -> array(K)
 
@@ -133,8 +133,8 @@ Map Functions
 
     Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
     ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
-    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, as in
-    Spark; the other maps keep their keys.
+    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
+    the other maps keep their keys.
 
 .. spark:function:: transform_values(map(K,V1), func) -> map(K,V2)
 

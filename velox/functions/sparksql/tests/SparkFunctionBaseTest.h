@@ -46,8 +46,7 @@ class SparkFunctionBaseTest : public FunctionBaseTest {
   }
 
   // Sets the Spark 'spark.sql.mapKeyDedupPolicy' equivalent query config. With
-  // 'legacyDisableMapKeyNormalization', -0.0 and 0.0 map keys stay distinct, as
-  // with Spark's 'spark.sql.legacy.disableMapKeyNormalization'.
+  // 'legacyDisableMapKeyNormalization', -0.0 and 0.0 map keys stay distinct.
   void setThrowExceptionOnDuplicateMapKeys(
       bool value,
       bool legacyDisableMapKeyNormalization = false) {
@@ -71,21 +70,25 @@ class SparkFunctionBaseTest : public FunctionBaseTest {
     });
   }
 
-  // Returns the bit pattern of each element of 'arrays', an ARRAY(DOUBLE)
-  // vector, row by row. assertEqualVectors treats 0.0 and -0.0 as equal, and
-  // their bit patterns differ.
+  // Returns the bit pattern of each element of 'arrays', an ARRAY(DOUBLE) or
+  // ARRAY(REAL) vector, row by row, skipping null arrays. assertEqualVectors
+  // treats 0.0 and -0.0 as equal, and their bit patterns differ.
+  template <typename T = double>
   static std::vector<uint64_t> elementBitPatterns(const VectorPtr& arrays) {
+    using Bits = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
     DecodedVector decodedArrays(*arrays);
     const auto* baseArrays = decodedArrays.base()->as<ArrayVector>();
     DecodedVector decodedElements(*baseArrays->elements());
     std::vector<uint64_t> bitPatterns;
     for (vector_size_t row = 0; row < arrays->size(); ++row) {
+      if (decodedArrays.isNullAt(row)) {
+        continue;
+      }
       const auto index = decodedArrays.index(row);
       const auto offset = baseArrays->offsetAt(index);
       for (vector_size_t i = 0; i < baseArrays->sizeAt(index); ++i) {
         bitPatterns.push_back(
-            std::bit_cast<uint64_t>(
-                decodedElements.valueAt<double>(offset + i)));
+            std::bit_cast<Bits>(decodedElements.valueAt<T>(offset + i)));
       }
     }
     return bitPatterns;

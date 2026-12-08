@@ -79,8 +79,7 @@ class TransformKeysFunction : public exec::VectorFunction {
     const auto& keyRows =
         toElementRows<MapVector>(numKeys, *remainingRows, flatMap.get());
     // The keys are normalized before they are deduplicated. A map with a
-    // repeated key holds its normalized keys, and the others keep their keys,
-    // as in Spark.
+    // repeated key holds its normalized keys, and the others keep their keys.
     const auto normalizedKeys = normalizeKeys_
         ? normalizeMapKeys(transformedKeys, keyRows, context)
         : transformedKeys;

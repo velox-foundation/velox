@@ -634,8 +634,8 @@ TEST_F(MapTest, normalizedSignedZeroKeysAreOneKey) {
 }
 
 TEST_F(MapTest, normalizedKeysOnlyForMapsWithRepeatedKeys) {
-  // As Spark's ArrayBasedMapBuilder.from, a map without a repeated key keeps
-  // its keys, and a map with one, of any key, holds all its keys normalized.
+  // A map without a repeated key keeps its keys, and a map with one, of any
+  // key, holds all its keys normalized.
   const auto data = makeRowVector({
       makeFlatVector<double>({-0.0, -0.0}),
       makeFlatVector<int32_t>({1, 1}),
@@ -720,7 +720,7 @@ TEST_F(MapTest, normalizedNanKeyIsCanonical) {
 }
 
 TEST_F(MapTest, normalizationKeepsNestedSignedZero) {
-  // Spark normalizes only top-level floating-point keys.
+  // Only top-level floating-point keys are normalized.
   const auto data = makeRowVector({
       makeArrayVector<double>({{-0.0}}),
       makeFlatVector<int32_t>({1}),

@@ -86,8 +86,7 @@ void MapFromArraysFunction::apply(
       decodedKeys->nulls(&rows),
       decodedKeys->indices());
   // The keys are normalized before they are deduplicated. A map with a repeated
-  // key holds its normalized keys, and the others keep their keys, as in
-  // Spark.
+  // key holds its normalized keys, and the others keep their keys.
   const auto normalizedKeys = normalizeKeys_
       ? normalizeMapKeys(keysElements, keyElementRows, context)
       : keysElements;

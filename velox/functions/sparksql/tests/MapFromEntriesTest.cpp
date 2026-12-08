@@ -288,8 +288,8 @@ TEST_F(MapFromEntriesTest, normalizedSignedZeroKeysAreOneKey) {
   VELOX_ASSERT_THROW(
       evaluate("map_from_entries(c0)", data), "Duplicate map key was found");
 
-  // As in Spark, map_from_entries normalizes the keys of every map, also
-  // without a repeated key.
+  // map_from_entries normalizes the keys of every map, also without a
+  // repeated key.
   auto single = makeRowVector({makeArrayOfRowVector(
       ROW({DOUBLE(), INTEGER()}), {{variant::row({-0.0, 1})}})});
   for (const bool throwOnDuplicate : {false, true}) {

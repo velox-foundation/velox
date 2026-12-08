@@ -196,17 +196,17 @@ class SparkQueryConfig {
       "Enable high precision casts from DECIMAL to REAL/DOUBLE.")
 
   /// If true, map, map_from_arrays, map_from_entries and transform_keys keep
-  /// -0.0 and 0.0 as distinct map keys, as Spark 3.x does. If false, they
-  /// normalize the top-level REAL and DOUBLE keys before they deduplicate them,
-  /// as Spark 4.0+ does unless spark.sql.legacy.disableMapKeyNormalization is
-  /// set. All NaN keys are one key either way.
+  /// -0.0 and 0.0 as distinct map keys. If false, they normalize the top-level
+  /// REAL and DOUBLE keys before they deduplicate them. All NaN keys are one
+  /// key either way. Corresponds to Spark's
+  /// spark.sql.legacy.disableMapKeyNormalization.
   VELOX_SPARK_CONFIG(
       kLegacyDisableMapKeyNormalization,
       legacyDisableMapKeyNormalization,
       "legacy_disable_map_key_normalization",
       bool,
       false,
-      "Keep -0.0 and 0.0 as distinct map keys, as Spark 3.x does.")
+      "Keep -0.0 and 0.0 as distinct map keys.")
 
   /// Returns all registered Spark config properties. Property names are
   /// unqualified (no "spark." prefix).

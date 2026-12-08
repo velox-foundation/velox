@@ -135,8 +135,8 @@ vector_size_t buildMapEntriesForConstantKeys(
   return numEntries;
 }
 
-// Returns the key Spark 4.0+ stores for a floating-point map key: 0.0 for
-// -0.0, and the canonical NaN for a NaN.
+// Returns the normalized floating-point map key: 0.0 for -0.0, the canonical
+// NaN for a NaN, and the key itself otherwise.
 template <typename T>
 T normalizeKey(T key) {
   if (std::isnan(key)) {
@@ -235,7 +235,11 @@ std::shared_ptr<MapVector> buildDeduplicatedMap(
   VectorPtr resultKeys = keyElements;
   if (normalizedKeyElements != nullptr &&
       normalizedKeyElements != keyElements) {
-    rows.applyToSelected([&](vector_size_t row) {
+    // A failed row has no entries, but rows with constant or dictionary-encoded
+    // keys share their key elements, so it must not normalize them for others.
+    exec::LocalSelectivityVector succeededRows(context, rows);
+    context.deselectErrors(*succeededRows);
+    succeededRows->applyToSelected([&](vector_size_t row) {
       const auto keysIndex = decodedKeys.index(row);
       const auto numKeys = keysArray->sizeAt(keysIndex);
       if (buffers.rawSizes[row] == numKeys) {
@@ -423,7 +427,9 @@ class MapFunction : public exec::VectorFunction {
       constantKeys = constantKeys && args[i * 2]->isConstantEncoding();
     }
 
-    // TODO Remove float check once Gluten supports Spark 4.
+    // REAL and DOUBLE keys take the MapVector path: buildFlatMap doesn't
+    // normalize -0.0 and NaN keys, and flat map key lookup treats -0.0 and 0.0
+    // as one key, while a map keeps them as two keys when normalization is off.
     if (generateConstantMapsAsFlatMaps_ && constantKeys &&
         keyType->kind() != TypeKind::REAL &&
         keyType->kind() != TypeKind::DOUBLE) {
@@ -518,8 +524,8 @@ class MapFunction : public exec::VectorFunction {
   }
 
   bool generateConstantMapsAsFlatMaps_;
-  // Whether -0.0 and NaN keys are normalized before deduplication, as Spark
-  // 4.0+ does. False when spark.legacy_disable_map_key_normalization is set.
+  // Whether -0.0 and NaN keys are normalized before deduplication. False when
+  // spark.legacy_disable_map_key_normalization is set.
   const bool normalizeKeys_;
 };
 } // namespace
