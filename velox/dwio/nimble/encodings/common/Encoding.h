@@ -681,7 +681,10 @@ void readDenseMaterializedIndices(
   outerNonNullRows.resize(numNonNulls);
   auto* rawOuterNonNullRows = outerNonNullRows.data();
   velox::simd::indicesOfSetBits(
-      rawNulls, readOffset, readOffset + numReadRows, rawOuterNonNullRows);
+      rawNulls,
+      readOffset,
+      readOffset + numReadRows,
+      outerNonNullRows.paddedData());
   for (auto& row : outerNonNullRows) {
     row = row - readOffset + valueOutputOffset;
   }
@@ -879,7 +882,7 @@ void readWithVisitorFast(
     }
     outerRows.resize(numRows);
     auto numNonNulls = velox::simd::indicesOfSetBits(
-        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.data());
+        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.paddedData());
     outerRows.resize(numNonNulls);
     if (outerRows.empty()) {
       if constexpr (kOutputNulls) {
