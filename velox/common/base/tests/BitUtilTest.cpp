@@ -730,7 +730,7 @@ TEST_F(BitUtilTest, scatterBits) {
   std::vector<char> test(kSize * 8 + simd::kPadding);
   std::vector<char> reference(kSize * 8 + simd::kPadding);
   auto sourceAsChar = reinterpret_cast<char*>(source.data());
-  const auto paddedSource = Padded<char>::assumePadded(sourceAsChar);
+  const auto paddedSource = Padded<const char>::assumePadded(sourceAsChar);
   const auto paddedMask = Padded<const uint64_t>::assumePadded(maskData);
   scatterBits(
       numInMask,
@@ -747,9 +747,14 @@ TEST_F(BitUtilTest, scatterBits) {
       paddedMask,
       Padded<char>::assumePadded(reference.data()));
   FLAGS_bmi2 = true; // NOLINT
+  // Compares the output bytes only: the two paths may leave the padding
+  // differently.
+  test.resize(kSize * 8);
+  reference.resize(kSize * 8);
   EXPECT_EQ(reference, test);
   // Repeat the same in place.
-  scatterBits(numInMask, kNumBits, paddedSource, paddedMask, paddedSource);
+  const auto inPlace = Padded<char>::assumePadded(sourceAsChar);
+  scatterBits(numInMask, kNumBits, inPlace, paddedMask, inPlace);
   for (int32_t i = kNumBits - 1; i >= 0; --i) {
     EXPECT_EQ(
         bits::isBitSet(reference.data(), i), bits::isBitSet(sourceAsChar, i));
