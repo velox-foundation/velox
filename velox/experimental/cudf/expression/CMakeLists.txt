@@ -56,4 +56,13 @@ target_link_libraries(
     velox_expression
 )
 
+if(VELOX_ENABLE_FAISS_GPU AND VELOX_ENABLE_FAISS)
+  target_sources(
+    velox_cudf_expression
+    PRIVATE prestosql/VectorDistanceFunctions.cpp prestosql/VectorDistanceKernels.cu
+  )
+  target_link_libraries(velox_cudf_expression PRIVATE cuvs::cuvs)
+  target_compile_definitions(velox_cudf_expression PRIVATE VELOX_ENABLE_CUVS_DISTANCE)
+endif()
+
 target_compile_options(velox_cudf_expression PRIVATE -Wno-missing-field-initializers)
