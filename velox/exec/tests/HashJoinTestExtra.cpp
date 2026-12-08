@@ -536,6 +536,111 @@ DEBUG_ONLY_TEST_P(HashJoinTest, hashProbeSpillWhileLoadingLazyInput) {
   }
 }
 
+// A counting join stores each build key once with its multiplicity and emits a
+// matching probe row only while that count lasts, so a pushed-down dynamic
+// filter must never replace the join.
+TEST_P(HashJoinTest, countingJoinDynamicFilters) {
+  auto probe = makeRowVector({makeNullableFlatVector<int32_t>(
+      {1, 1, 1, 2, std::nullopt, std::nullopt, 5})});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), probe);
+  auto build = makeRowVector(
+      {"u0"}, {makeNullableFlatVector<int32_t>({1, 2, 2, std::nullopt})});
+  const auto test = [&](core::JoinType joinType,
+                        bool nullAsValue,
+                        const std::vector<std::optional<int32_t>>& expected,
+                        int64_t filtersAccepted) {
+    SCOPED_TRACE(
+        fmt::format(
+            "{} nullAsValue={}",
+            core::JoinTypeName::toName(joinType),
+            nullAsValue));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    core::PlanNodeId scanId;
+    auto plan = PlanBuilder(planNodeIdGenerator, pool_.get())
+                    .tableScan(asRowType(probe->type()))
+                    .capturePlanNodeId(scanId)
+                    .hashJoin(
+                        {"c0"},
+                        {"u0"},
+                        PlanBuilder(planNodeIdGenerator, pool_.get())
+                            .values({build})
+                            .planNode(),
+                        "",
+                        {"c0"},
+                        joinType,
+                        /*nullAware=*/false,
+                        nullAsValue)
+                    .planNode();
+    auto task = AssertQueryBuilder(plan)
+                    .split(scanId, makeHiveConnectorSplit(file->getPath()))
+                    .assertResults(makeRowVector(
+                        {makeNullableFlatVector<int32_t>(expected)}));
+    EXPECT_EQ(filtersAccepted, getFiltersAccepted(task, 0).sum);
+    EXPECT_EQ(0, getReplacedWithFilterRows(task, 1).sum);
+  };
+  // INTERSECT ALL without nullAsValue pushes a dynamic filter to the scan but
+  // must not replace the counting join with that filter.
+  test(core::JoinType::kCountingLeftSemiFilter, false, {1, 2}, 1);
+  // INTERSECT ALL with nullAsValue skips dynamic filter pushdown so NULL probe
+  // keys are preserved.
+  test(core::JoinType::kCountingLeftSemiFilter, true, {1, 2, std::nullopt}, 0);
+  // EXCEPT ALL keeps probe count minus build count rows per key and pushes no
+  // filter.
+  test(
+      core::JoinType::kCountingAnti,
+      false,
+      {1, 1, std::nullopt, std::nullopt, 5},
+      0);
+  test(core::JoinType::kCountingAnti, true, {1, 1, std::nullopt, 5}, 0);
+}
+
+TEST_P(HashJoinTest, rightSemiJoinIsNotReplacedWithDynamicFilter) {
+  // Unique build keys and duplicate probe keys (a NULL and unmatched keys
+  // among them): a right semi join emits each matched build row once, so it
+  // must not be replaced with a filter over the probe rows, even when it
+  // outputs no columns. Joins that emit probe rows are still replaced.
+  auto probe = makeRowVector(
+      {makeNullableFlatVector<int32_t>({1, 1, 1, 2, 2, 3, 5, std::nullopt})});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), probe);
+  auto build = makeRowVector({"u0"}, {makeFlatVector<int32_t>({1, 2, 4})});
+  const auto test = [&](core::JoinType joinType,
+                        const std::string& aggregate,
+                        int64_t expectedCount,
+                        bool replaced) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    core::PlanNodeId scanId;
+    auto plan = PlanBuilder(planNodeIdGenerator, pool_.get())
+                    .tableScan(asRowType(probe->type()))
+                    .capturePlanNodeId(scanId)
+                    .hashJoin(
+                        {"c0"},
+                        {"u0"},
+                        PlanBuilder(planNodeIdGenerator, pool_.get())
+                            .values({build})
+                            .planNode(),
+                        "",
+                        joinType == core::JoinType::kRightSemiProject
+                            ? std::vector<std::string>{"match"}
+                            : std::vector<std::string>{},
+                        joinType)
+                    .singleAggregation({}, {aggregate})
+                    .planNode();
+    auto task = AssertQueryBuilder(plan)
+                    .split(scanId, makeHiveConnectorSplit(file->getPath()))
+                    .assertResults(makeRowVector({makeFlatVector<int64_t>(
+                        std::vector<int64_t>{expectedCount})}));
+    EXPECT_EQ(replaced, getReplacedWithFilterRows(task, 1).sum > 0);
+  };
+  test(core::JoinType::kRightSemiFilter, "count(1)", 2, false);
+  test(core::JoinType::kRightSemiProject, "count_if(match)", 2, false);
+  // Controls: these emit each matching probe row once and are replaced.
+  test(core::JoinType::kInner, "count(1)", 5, true);
+  test(core::JoinType::kLeftSemiFilter, "count(1)", 5, true);
+}
+
 TEST_P(HashJoinTest, dynamicFilters) {
   const int32_t numSplits = 10;
   const int32_t numRowsProbe = 333;

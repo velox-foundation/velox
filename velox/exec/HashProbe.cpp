@@ -446,10 +446,16 @@ void HashProbe::pushdownDynamicFilters() {
   // The join can be completely replaced with a pushed down filter when the
   // following conditions are met:
   //  * hash table has a single key with unique values,
-  //  * build side has no dependent columns.
+  //  * build side has no dependent columns,
+  //  * the join emits each matching probe row once: a counting join stores
+  //    each key once with its count and emits a probe row only while that
+  //    count lasts, and a right semi join emits matched build rows, not probe
+  //    rows.
   if (keyChannels_.size() == 1 && !table_->hasDuplicateKeys() &&
       tableOutputProjections_.empty() && !filter_ && numFilters > 0 &&
-      !table_->hashers()[0]->getBloomFilter() && !isRightJoin(joinType_)) {
+      !table_->hashers()[0]->getBloomFilter() && !isRightJoin(joinType_) &&
+      !isRightSemiFilterJoin(joinType_) && !isRightSemiProjectJoin(joinType_) &&
+      !isCountingJoin(joinType_)) {
     canReplaceWithDynamicFilter_ = true;
   }
 }
