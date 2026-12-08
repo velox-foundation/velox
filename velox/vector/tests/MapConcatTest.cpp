@@ -408,6 +408,40 @@ TEST_F(MapConcatTest, emptyForNullAllNull) {
   ASSERT_EQ(result->sizeAt(0), 0);
 }
 
+TEST_F(MapConcatTest, keepNullIfAllInputsNull) {
+  auto map1 = makeNullableMapVector<int64_t, int64_t>({
+      {{{1, 10}}},
+      std::nullopt,
+      std::nullopt,
+  });
+  auto map2 = makeNullableMapVector<int64_t, int64_t>({
+      std::nullopt,
+      {{{2, 20}}},
+      std::nullopt,
+  });
+  const MapConcatConfig config{
+      .emptyForNull = true, .keepNullIfAllInputsNull = true};
+  auto expected = makeNullableMapVector<int64_t, int64_t>({
+      {{{1, 10}}},
+      {{{2, 20}}},
+      std::nullopt,
+  });
+  testFlatMapConcat(
+      {test::withFlatMapBase(map1), test::withFlatMapBase(map2)},
+      {map1, map2},
+      config,
+      expected);
+  testMixedConcat(
+      {test::withFlatMapBase(map1), map2}, SelectivityVector(3), config);
+
+  VELOX_ASSERT_THROW(
+      concat(
+          {map1, map2},
+          SelectivityVector(3),
+          {.keepNullIfAllInputsNull = true}),
+      "keepNullIfAllInputsNull requires emptyForNull");
+}
+
 // Custom type where keys are compared modulo 100.  So 1 and 101 are considered
 // equal, but native int64_t == treats them as different.
 class Mod100Type : public BigintType {
