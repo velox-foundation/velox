@@ -115,106 +115,6 @@ bool hasRunFilter(const common::Filter& filter, uint8_t dataType) {
   }
 }
 
-// Returns the type that alphabet values of 'dataType' are read as and the
-// type they are tested as, e.g. "int8_t, int64_t". Floats and doubles are
-// tested as their bits.
-const char* alphabetTypes(uint8_t dataType) {
-  switch (
-      static_cast<DataType>(dataType)) { // NOLINT(clang-diagnostic-switch-enum)
-    case DataType::Int8:
-      return "int8_t, int64_t";
-    case DataType::Uint8:
-      return "uint8_t, int64_t";
-    case DataType::Int16:
-      return "int16_t, int64_t";
-    case DataType::Uint16:
-      return "uint16_t, int64_t";
-    case DataType::Int32:
-      return "int32_t, int64_t";
-    case DataType::Uint32:
-      return "uint32_t, int64_t";
-    case DataType::Float:
-      return "int32_t, int32_t";
-    case DataType::Double:
-    case DataType::Int64:
-      return "int64_t, int64_t";
-    case DataType::String:
-      return "StringView, StringView";
-    default:
-      return "uint64_t, int64_t";
-  }
-}
-
-// Returns the prepare function of 'nodeIdx' and its template arguments after
-// the block size, e.g. "prepareRunEnds, NFbw<uint32_t>". See
-// DecodeSignature::call().
-std::string prepareFunction(const NimbleStream& stream, int32_t nodeIdx) {
-  if (nodeIdx == GpuDecode::Nimble::kLengths) {
-    return fmt::format("prepareLengths, {}", stream.accessorList());
-  }
-  if (nodeIdx == GpuDecode::Nimble::kArrayOffsets) {
-    return fmt::format("prepareArrayOffsets, {}", stream.accessorList());
-  }
-  if (nodeIdx == GpuDecode::Nimble::kStructNulls) {
-    return "prepareStructNulls";
-  }
-  VELOX_CHECK_LT(nodeIdx, stream.nodes.size());
-  const auto& node = stream.nodes[nodeIdx];
-  const auto& accessors = stream.nodeAccessors;
-  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
-  switch (static_cast<EncodingType>(node.encoding)) {
-    case EncodingType::Trivial:
-      return fmt::format(
-          "prepareStringOffsets, {}", accessors[node.children[0]]);
-    case EncodingType::Nullable:
-      return fmt::format(
-          "prepareRankBitmap, true, {}", accessors[node.children[1]]);
-    case EncodingType::MainlyConstant:
-      return fmt::format(
-          "prepareRankBitmap, false, {}", accessors[node.children[0]]);
-    case EncodingType::RLE:
-      if (node.flags & NimbleNodeFlags::kRunFilter) {
-        return fmt::format(
-            "prepareRunFilter, {}, {}, {}",
-            alphabetTypes(stream.nodes[node.children[1]].dataType),
-            accessors[node.children[0]],
-            accessors[node.children[1]]);
-      }
-      return fmt::format("prepareRunEnds, {}", accessors[node.children[0]]);
-    case EncodingType::Varint:
-      return "prepareVarintOffsets";
-    case EncodingType::Delta:
-      return fmt::format(
-          "prepareDelta, {}, {}, {}",
-          accessors[node.children[0]],
-          accessors[node.children[1]],
-          accessors[node.extra]);
-    case EncodingType::DeltaBlock:
-      return "prepareDeltaBlock";
-    case EncodingType::Dictionary: {
-      const auto alphabet = node.children[0];
-      return fmt::format(
-          "prepareAlphabet, {}, {}",
-          alphabetTypes(stream.nodes[alphabet].dataType),
-          accessors[alphabet]);
-    }
-    default:
-      VELOX_UNREACHABLE(
-          "Nimble encoding has no prepare op: {}",
-          static_cast<int32_t>(node.encoding));
-  }
-}
-
-// Size of the aux data of a Nullable or MainlyConstant node. See
-// RankBitmap.
-int32_t rankBitmapSize(int32_t numRows) {
-  constexpr int32_t kWindow = 256;
-  const int32_t numWindows = bits::divRoundUp(numRows, kWindow);
-  return static_cast<int32_t>(
-      bits::roundUp(numWindows * sizeof(int32_t), sizeof(int64_t)) +
-      numWindows * kWindow / 8);
-}
-
 } // namespace
 
 NimbleFormatData::NimbleFormatData(
@@ -309,7 +209,7 @@ void NimbleFormatData::bind(
   // DeltaBlock positions of a SparseBool.
   prepareNodes_ = stream_.prepareNodes;
   if (role_ == ColumnRole::kStructNulls) {
-    auxSize_ = rankBitmapSize(stream_.numRows);
+    auxSize_ = NimbleStream::rankBitmapSize(stream_.numRows);
   } else {
     auto accessors = stream_.accessorList();
     if (accessors != accessors_ || accessors_.empty()) {
@@ -323,7 +223,7 @@ void NimbleFormatData::bind(
   for (auto nodeIdx : prepareNodes_) {
     auto& node = stream_.nodes[nodeIdx];
     node.aux = auxSize_;
-    auxSize_ += bits::roundUp(auxBytes(node), sizeof(int64_t));
+    auxSize_ += bits::roundUp(stream_.auxBytes(node), sizeof(int64_t));
   }
   if (role_ == ColumnRole::kLengths) {
     lengthsAux_ = auxSize_;
@@ -382,43 +282,6 @@ void NimbleFormatData::setDataPointer(
   } else {
     buffers_.setPointer(kData, pointer, 0, staging);
   }
-}
-
-int32_t NimbleFormatData::auxBytes(const NimbleNode& node) const {
-  if (isEncoding(node, EncodingType::RLE)) {
-    const int32_t numRuns = stream_.nodes[node.children[0]].numRows;
-    const auto ends =
-        static_cast<int32_t>(bits::roundUp(numRuns * sizeof(int32_t), 8));
-    if (node.flags & NimbleNodeFlags::kRunFilter) {
-      // A bit per run that passes the filter, written 32 bits per warp.
-      return ends + bits::roundUp(numRuns, 256) / 8;
-    }
-    return ends;
-  }
-  if (isEncoding(node, EncodingType::Delta)) {
-    // The values, a number per restatement and a bitmap of restatements.
-    return static_cast<int32_t>(
-        (node.numRows + stream_.nodes[node.children[1]].numRows +
-         bits::nwords(node.numRows)) *
-        sizeof(uint64_t));
-  }
-  if (isEncoding(node, EncodingType::DeltaBlock)) {
-    // The values and a number per block.
-    return static_cast<int32_t>((node.numRows + node.extra) * sizeof(uint64_t));
-  }
-  if (isEncoding(node, EncodingType::Dictionary)) {
-    // A bit per alphabet entry, written 32 bits per warp.
-    return bits::roundUp(stream_.nodes[node.children[0]].numRows, 256) / 8;
-  }
-  if (isEncoding(node, EncodingType::Trivial)) {
-    // Strings: the offset of each string and the end of the last.
-    return static_cast<int32_t>((node.numRows + 1) * sizeof(int32_t));
-  }
-  if (isEncoding(node, EncodingType::Varint)) {
-    // The offset of each value.
-    return static_cast<int32_t>(node.numRows * sizeof(int32_t));
-  }
-  return rankBitmapSize(node.numRows);
 }
 
 int32_t NimbleFormatData::lengthsAuxBytes() const {
@@ -637,7 +500,7 @@ void NimbleFormatData::addPrepareSteps(
       step->filterKind = WaveFilterKind::kAlwaysTrue;
     }
     nimble.column.accessorsId =
-        accessorListId(prepareFunction(stream_, nodeIdx));
+        accessorListId(stream_.prepareFunction(nodeIdx));
     nimble.node = nodeIdx;
     nimble.column.numLevels = 0;
     if (nodeIdx == GpuDecode::Nimble::kLengths ||

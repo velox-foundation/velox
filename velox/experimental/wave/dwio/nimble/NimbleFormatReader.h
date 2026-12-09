@@ -177,9 +177,6 @@ class NimbleFormatData : public FormatData {
   // and which dictionaries get an alphabet filter prepare op.
   void setFilterPreparation();
 
-  // Returns the size of the aux data of 'node'.
-  int32_t auxBytes(const NimbleNode& node) const;
-
   // Sets the device address of the bitmap or hash table of an IN or NOT IN
   // filter or of the strings of a string filter in 'step'.
   void setFilterValues(GpuDecode& step, SplitStaging& staging) const;
