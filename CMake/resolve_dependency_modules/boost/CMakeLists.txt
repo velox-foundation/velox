@@ -86,3 +86,8 @@ FetchContent_MakeAvailable(Boost)
 list(TRANSFORM BOOST_HEADER_ONLY PREPEND Boost::)
 target_link_libraries(boost_headers INTERFACE ${BOOST_HEADER_ONLY})
 add_library(Boost::headers ALIAS boost_headers)
+# FBThriftTargets.cmake links Boost::boost, which Boost's CMake build lacks.
+# Alias boost_headers since CMake cannot alias the Boost::headers ALIAS.
+if(NOT TARGET Boost::boost)
+  add_library(Boost::boost ALIAS boost_headers)
+endif()
