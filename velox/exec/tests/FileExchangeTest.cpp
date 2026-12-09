@@ -14,16 +14,19 @@
  * limitations under the License.
  */
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 
 #include <fmt/format.h>
+#include <folly/ScopeGuard.h>
 #include <folly/hash/Checksum.h>
 #include <folly/testing/TestUtil.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/file/tests/FaultyFileSystem.h"
 #include "velox/common/memory/Memory.h"
@@ -91,7 +94,7 @@ class FileExchangeTest : public testing::Test {
 };
 
 TEST_F(FileExchangeTest, multiplePagesShareOnePartitionFile) {
-  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1);
+  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1, std::nullopt);
   sink.append(0, "first page");
   sink.append(0, "second page");
   const auto output = sink.finish();
@@ -172,7 +175,7 @@ TEST_F(FileExchangeTest, pageSizeRoundTrip) {
 
 TEST_F(FileExchangeTest, usesRegisteredFileSystemForStoragePath) {
   const auto rootDirectory = fmt::format("faulty:{}", rootDirectory_);
-  FileExchangeSink sink(rootDirectory, "exchange", "task", 1);
+  FileExchangeSink sink(rootDirectory, "exchange", "task", 1, std::nullopt);
   sink.append(0, "page");
   const auto output = sink.finish();
 
@@ -215,7 +218,7 @@ TEST_F(FileExchangeTest, usesRegisteredFileSystemForStoragePath) {
 }
 
 TEST_F(FileExchangeTest, chainedPageIsOnePage) {
-  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1);
+  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1, std::nullopt);
   auto page = folly::IOBuf::copyBuffer("first ", 6);
   page->appendToChain(folly::IOBuf::copyBuffer("second", 6));
   sink.append(0, std::move(page));
@@ -256,8 +259,40 @@ TEST_F(FileExchangeTest, chainedPageIsOnePage) {
   EXPECT_EQ(pageData(*pages[0]), "first second");
 }
 
+TEST_F(FileExchangeTest, chainedPageIsOneAppend) {
+  std::atomic<int32_t> numAppends{0};
+  auto fileSystem = tests::utils::faultyFileSystem();
+  fileSystem->setFileInjectionHook([&](tests::utils::FaultFileOperation* op) {
+    if (op->type == tests::utils::FaultFileOperation::Type::kAppend) {
+      ++numAppends;
+    }
+  });
+  SCOPE_EXIT {
+    fileSystem->clearFileFaultInjections();
+  };
+  FileExchangeSink sink(
+      fmt::format("faulty:{}", rootDirectory_),
+      "exchange",
+      "task",
+      1,
+      std::nullopt);
+  auto page = folly::IOBuf::copyBuffer("first ", 6);
+  page->appendToChain(folly::IOBuf::copyBuffer("second ", 7));
+  page->appendToChain(folly::IOBuf::copyBuffer("third", 5));
+  sink.append(0, std::move(page));
+  const auto output = sink.finish();
+
+  EXPECT_EQ(numAppends, 1);
+  EXPECT_EQ(
+      output.locations.at(0),
+      fileLocation(
+          fmt::format(
+              "faulty:{}/exchange/partition_0/task.bin", rootDirectory_),
+          fileContents({"first second third"})));
+}
+
 TEST_F(FileExchangeTest, closePreventsReads) {
-  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1);
+  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1, std::nullopt);
   sink.append(0, "page");
   const auto output = sink.finish();
 
@@ -273,13 +308,93 @@ TEST_F(FileExchangeTest, closePreventsReads) {
 }
 
 TEST_F(FileExchangeTest, emptyPartitionsHaveNoCommittedLocation) {
-  FileExchangeSink sink(rootDirectory_, "exchange", "task", 2);
+  FileExchangeSink sink(rootDirectory_, "exchange", "task", 2, std::nullopt);
   sink.append(1, "page");
   const auto output = sink.finish();
 
   EXPECT_EQ(output.locations.size(), 1);
   EXPECT_EQ(output.locations.count(0), 0);
   EXPECT_EQ(output.locations.count(1), 1);
+}
+
+// A unit of work's files are named by its generation, unit of work and task,
+// so that the units of work of one task do not overwrite each other, and its
+// manifest gives a reader the committed locations from the unit of work alone.
+TEST_F(FileExchangeTest, unitOfWorkManifest) {
+  for (const int64_t uow : {7, 8}) {
+    auto sink = FileExchangeSink::create(
+        FileExchangeSink::unitOfWorkOptions(
+            rootDirectory_, "exchange", 3, 2, uow),
+        "task",
+        pool_.get());
+    sink->append(0, fmt::format("uow {}", uow));
+    sink->append(2, "page");
+    const auto output = sink->finish();
+    const auto manifest = FileExchangeSink::readManifest(
+        rootDirectory_, "exchange", FileExchangeSink::unitOfWorkSinkId(2, uow));
+    EXPECT_EQ(manifest, output.locations);
+    EXPECT_EQ(manifest.size(), 2);
+    EXPECT_EQ(
+        file_exchange::ExchangeOutputFile::deserialize(manifest.at(0)).path,
+        fmt::format(
+            "{}/exchange/partition_0/g2_u{}_task.bin", rootDirectory_, uow));
+  }
+
+  // A sink named by its task writes no manifest.
+  auto sink = FileExchangeSink::create(
+      R"({"rootDir": ")" + rootDirectory_ +
+          R"(", "exchangeId": "other", "numPartitions": 1})",
+      "task",
+      pool_.get());
+  sink->append(0, "page");
+  sink->finish();
+  EXPECT_FALSE(
+      std::filesystem::exists(
+          fmt::format("{}/other/manifests", rootDirectory_)));
+  VELOX_ASSERT_THROW(
+      FileExchangeSink::readManifest(rootDirectory_, "exchange", "g2_u9"),
+      "No such file or directory");
+}
+
+// Two attempts of one unit of work write separate files. The manifest names
+// the files of the attempt that finished first.
+TEST_F(FileExchangeTest, unitOfWorkAttemptsKeepSeparateFiles) {
+  const auto options =
+      FileExchangeSink::unitOfWorkOptions(rootDirectory_, "exchange", 1, 1, 5);
+  auto first = FileExchangeSink::create(options, "taskA", pool_.get());
+  auto second = FileExchangeSink::create(options, "taskB", pool_.get());
+  first->append(0, "first");
+  second->append(0, "second attempt");
+  const auto firstOutput = first->finish();
+  const auto secondOutput = second->finish();
+
+  const auto path = [](const CommittedExchangeOutput& output) {
+    return file_exchange::ExchangeOutputFile::deserialize(
+               output.locations.at(0))
+        .path;
+  };
+  EXPECT_NE(path(firstOutput), path(secondOutput));
+  EXPECT_TRUE(std::filesystem::exists(path(firstOutput)));
+  EXPECT_EQ(
+      FileExchangeSink::readManifest(
+          rootDirectory_, "exchange", FileExchangeSink::unitOfWorkSinkId(1, 5)),
+      firstOutput.locations);
+}
+
+// A sink whose manifest cannot be written is closed, so its files are not
+// closed again.
+TEST_F(FileExchangeTest, failedManifestWriteClosesSink) {
+  std::filesystem::create_directories(
+      fmt::format("{}/exchange", rootDirectory_));
+  std::ofstream(fmt::format("{}/exchange/manifests", rootDirectory_));
+  auto sink = FileExchangeSink::create(
+      FileExchangeSink::unitOfWorkOptions(rootDirectory_, "exchange", 1, 1, 5),
+      "task",
+      pool_.get());
+  sink->append(0, "page");
+  EXPECT_ANY_THROW(sink->finish());
+  VELOX_ASSERT_THROW(sink->finish(), "File exchange sink is already closed");
+  sink->abort();
 }
 
 TEST_F(FileExchangeTest, missingFileIsRejected) {
@@ -297,7 +412,7 @@ TEST_F(FileExchangeTest, missingFileIsRejected) {
 }
 
 TEST_F(FileExchangeTest, corruptedFileIsRejected) {
-  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1);
+  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1, std::nullopt);
   sink.append(0, "page");
   const auto output = sink.finish();
 
@@ -322,7 +437,7 @@ TEST_F(FileExchangeTest, corruptedFileIsRejected) {
 }
 
 TEST_F(FileExchangeTest, incorrectFileSizeIsRejected) {
-  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1);
+  FileExchangeSink sink(rootDirectory_, "exchange", "task", 1, std::nullopt);
   sink.append(0, "page");
   sink.finish();
 

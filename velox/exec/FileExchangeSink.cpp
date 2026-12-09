@@ -16,6 +16,7 @@
 
 #include "velox/exec/FileExchangeSink.h"
 
+#include <folly/Conv.h>
 #include <folly/dynamic.h>
 #include <folly/hash/Checksum.h>
 #include <folly/json.h>
@@ -31,6 +32,21 @@ std::string partitionPath(
     const std::string& exchangeId,
     int32_t partition) {
   return fmt::format("{}/{}/partition_{}", rootDir, exchangeId, partition);
+}
+
+std::string manifestPath(
+    std::string_view rootDir,
+    std::string_view exchangeId,
+    std::string_view sinkId) {
+  return fmt::format("{}/{}/manifests/{}.json", rootDir, exchangeId, sinkId);
+}
+
+std::string fileId(
+    const std::string& taskId,
+    const std::optional<std::string>& unitOfWorkSinkId) {
+  return unitOfWorkSinkId.has_value()
+      ? fmt::format("{}_{}", *unitOfWorkSinkId, taskId)
+      : taskId;
 }
 
 } // namespace
@@ -49,11 +65,13 @@ FileExchangeSink::FileExchangeSink(
     std::string rootDir,
     std::string exchangeId,
     std::string taskId,
-    int32_t numPartitions)
+    int32_t numPartitions,
+    std::optional<std::string> unitOfWorkSinkId)
     : rootDir_(std::move(rootDir)),
       exchangeId_(std::move(exchangeId)),
-      taskId_(std::move(taskId)),
+      fileId_(fileId(taskId, unitOfWorkSinkId)),
       numPartitions_(numPartitions),
+      unitOfWorkSinkId_(std::move(unitOfWorkSinkId)),
       fileSystem_(filesystems::getFileSystem(rootDir_, nullptr)),
       writers_(numPartitions) {
   for (int32_t partition = 0; partition < numPartitions_; ++partition) {
@@ -66,7 +84,7 @@ std::string FileExchangeSink::partitionDir(int32_t partition) const {
 }
 
 std::string FileExchangeSink::partitionFile(int32_t partition) const {
-  return fmt::format("{}/{}.bin", partitionDir(partition), taskId_);
+  return fmt::format("{}/{}.bin", partitionDir(partition), fileId_);
 }
 
 FileExchangeSink::PartitionWriter& FileExchangeSink::partitionWriter(
@@ -105,15 +123,22 @@ void FileExchangeSink::append(
   VELOX_CHECK_LT(partition, numPartitions_);
   VELOX_CHECK_NOT_NULL(page);
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  VELOX_CHECK(!closed_);
-  auto& partitionWriter = this->partitionWriter(partition);
+  // A drained partition is a chain of many small row groups: one write for
+  // the size and the chain, not a write per buffer.
   const auto pageSize = page->computeChainDataLength();
   const auto encodedPageSize = file_exchange::encodePageSize(pageSize);
-  partitionWriter.append(&encodedPageSize, sizeof(file_exchange::PageSize));
+  std::string framed;
+  framed.reserve(sizeof(file_exchange::PageSize) + pageSize);
+  framed.append(
+      reinterpret_cast<const char*>(&encodedPageSize),
+      sizeof(file_exchange::PageSize));
   for (const auto& range : *page) {
-    partitionWriter.append(range.data(), range.size());
+    framed.append(reinterpret_cast<const char*>(range.data()), range.size());
   }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  VELOX_CHECK(!closed_);
+  partitionWriter(partition).append(framed.data(), framed.size());
   totalBytesWritten_ += pageSize;
   ++totalPages_;
 }
@@ -128,8 +153,62 @@ CommittedExchangeOutput FileExchangeSink::finish() {
       output.locations[partition] = outputFile->serialize();
     }
   }
+  // The writers are closed: a failed manifest write must not close them again.
   closed_ = true;
+  if (unitOfWorkSinkId_.has_value()) {
+    writeManifest(output);
+  }
   return output;
+}
+
+void FileExchangeSink::writeManifest(
+    const CommittedExchangeOutput& output) const {
+  folly::dynamic locations = folly::dynamic::object;
+  for (const auto& [partition, location] : output.locations) {
+    locations[std::to_string(partition)] = location;
+  }
+  fileSystem_->mkdir(fmt::format("{}/{}/manifests", rootDir_, exchangeId_));
+  const auto path = manifestPath(rootDir_, exchangeId_, *unitOfWorkSinkId_);
+  if (fileSystem_->exists(path)) {
+    return;
+  }
+  auto file = fileSystem_->openFileForWrite(path);
+  file->append(folly::toJson(locations));
+  file->close();
+}
+
+std::string FileExchangeSink::unitOfWorkSinkId(
+    int32_t generation,
+    int64_t unitOfWork) {
+  return fmt::format("g{}_u{}", generation, unitOfWork);
+}
+
+std::string FileExchangeSink::unitOfWorkOptions(
+    std::string_view rootDir,
+    std::string_view exchangeId,
+    int32_t numPartitions,
+    int32_t generation,
+    int64_t unitOfWork) {
+  return folly::toJson(
+      folly::dynamic::object("rootDir", rootDir)("exchangeId", exchangeId)(
+          "numPartitions", numPartitions)(
+          "sinkId", unitOfWorkSinkId(generation, unitOfWork)));
+}
+
+folly::F14FastMap<int32_t, std::string> FileExchangeSink::readManifest(
+    std::string_view rootDir,
+    std::string_view exchangeId,
+    std::string_view sinkId) {
+  const auto path = manifestPath(rootDir, exchangeId, sinkId);
+  const auto file =
+      filesystems::getFileSystem(path, nullptr)->openFileForRead(path);
+  const auto json = file->pread(0, file->size());
+  folly::F14FastMap<int32_t, std::string> locations;
+  const auto parsed = folly::parseJson(json);
+  for (const auto& [partition, location] : parsed.items()) {
+    locations[folly::to<int32_t>(partition.asString())] = location.asString();
+  }
+  return locations;
 }
 
 void FileExchangeSink::abort() {
@@ -156,11 +235,14 @@ std::shared_ptr<ExchangeSink> FileExchangeSink::create(
     const std::string& taskId,
     memory::MemoryPool* /*pool*/) {
   auto parsed = folly::parseJson(config);
+  const auto* sinkId = parsed.get_ptr("sinkId");
   return std::make_shared<FileExchangeSink>(
       parsed["rootDir"].asString(),
       parsed["exchangeId"].asString(),
       taskId,
-      parsed["numPartitions"].asInt());
+      parsed["numPartitions"].asInt(),
+      sinkId != nullptr ? std::make_optional(sinkId->asString())
+                        : std::nullopt);
 }
 
 } // namespace facebook::velox::exec
