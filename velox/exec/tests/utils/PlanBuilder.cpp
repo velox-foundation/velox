@@ -471,7 +471,7 @@ core::PlanNodePtr PlanBuilder::TableWriterBuilder::build(core::PlanNodeId id) {
       TableWriteTraits::outputType(columnStatsSpec),
       commitStrategy_,
       upstreamNode);
-  VELOX_CHECK(!writeNode->supportsBarrier());
+  VELOX_CHECK(writeNode->supportsBarrier());
   return writeNode;
 }
 
@@ -512,7 +512,7 @@ PlanBuilder& PlanBuilder::exchange(
       outputType,
       std::move(serdeKind),
       std::move(transportKind));
-  VELOX_CHECK(!planNode_->supportsBarrier());
+  VELOX_CHECK(planNode_->supportsBarrier());
   return *this;
 }
 
@@ -1834,7 +1834,7 @@ PlanBuilder& PlanBuilder::partitionedOutput(
       std::move(serdeKind),
       std::move(transportKind),
       planNode_);
-  VELOX_CHECK(!planNode_->supportsBarrier());
+  VELOX_CHECK(planNode_->supportsBarrier());
   return *this;
 }
 
@@ -1854,7 +1854,7 @@ PlanBuilder& PlanBuilder::partitionedOutputBroadcast(
       std::move(serdeKind),
       std::move(transportKind),
       planNode_);
-  VELOX_CHECK(!planNode_->supportsBarrier());
+  VELOX_CHECK(planNode_->supportsBarrier());
   return *this;
 }
 
@@ -1873,7 +1873,7 @@ PlanBuilder& PlanBuilder::partitionedOutputArbitrary(
       std::move(serdeKind),
       std::move(transportKind),
       planNode_);
-  VELOX_CHECK(!planNode_->supportsBarrier());
+  VELOX_CHECK(planNode_->supportsBarrier());
   return *this;
 }
 
@@ -2142,7 +2142,11 @@ PlanBuilder& PlanBuilder::addHashJoin(
       outputType,
       /*useHashTableCache=*/false,
       nullAsValue);
-  VELOX_CHECK(!planNode_->supportsBarrier());
+  VELOX_CHECK_EQ(
+      planNode_->supportsBarrier(),
+      !core::isRightJoin(joinType) && !core::isFullJoin(joinType) &&
+          !core::isRightSemiFilterJoin(joinType) &&
+          !core::isRightSemiProjectJoin(joinType));
   return *this;
 }
 
