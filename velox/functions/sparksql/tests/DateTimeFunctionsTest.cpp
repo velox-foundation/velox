@@ -1627,6 +1627,13 @@ TEST_F(DateTimeFunctionsTest, dateTrunc) {
       Timestamp(978336000, 0),
       dateTrunc("year", Timestamp(998'474'645, 321'001'234)));
 
+  // 2024-11-03 01:00:30 PST is in the second 01:00 hour of the fall-back
+  // overlap. Truncation keeps the instant's offset and returns 01:00:00 PST,
+  // not the earlier 01:00:00 PDT, Timestamp(1'730'620'800, 0).
+  EXPECT_EQ(
+      Timestamp(1'730'624'400, 0),
+      dateTrunc("minute", Timestamp(1'730'624'430, 0)));
+
   {
     SCOPED_TRACE(
         "Historical non-whole-minute timezone offsets and transitions");
