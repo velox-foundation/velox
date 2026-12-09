@@ -27,6 +27,10 @@
 
 namespace facebook::velox {
 
+namespace core {
+class QueryConfig;
+}
+
 /// Groups Presto-specific type operations: SQL type rendering and
 /// human-readable value formatting for Presto custom types (BINGTILE,
 /// IPADDRESS, UUID, IPPREFIX, TIMESTAMP WITH TIME ZONE, TIME WITH TIME ZONE)
@@ -52,17 +56,54 @@ class PrestoTypes {
   /// @throws for OPAQUE, FUNCTION and INVALID, which Presto cannot spell.
   static std::string displayName(const Type& type);
 
+  /// Holds the time zones a query's session renders TIMESTAMP and TIMESTAMP
+  /// WITH TIME ZONE values in. A default-constructed instance renders values
+  /// as stored.
+  struct DisplayTimeZones {
+    DisplayTimeZones() = default;
+
+    /// Uses the session's zones: TIMESTAMP values render in the zone
+    /// functions::getTimeZoneFromConfig returns, and TIMESTAMP WITH TIME ZONE
+    /// values in the zone TimestampWithTimeZoneRenderZone::sessionZone returns.
+    explicit DisplayTimeZones(const core::QueryConfig& config);
+
+    /// Zone TIMESTAMP values render in. Null renders them as stored.
+    const tz::TimeZone* timestamp{nullptr};
+
+    /// Zone TIMESTAMP WITH TIME ZONE values render in. Null renders each value
+    /// in its own zone.
+    const tz::TimeZone* timestampWithTimeZone{nullptr};
+  };
+
   /// Formats a scalar value as a human-readable string using Presto type
   /// conventions. Handles Presto custom types (IPADDRESS, UUID,
   /// TIMESTAMP WITH TIME ZONE, TIME WITH TIME ZONE) in addition to core types
-  /// handled by Type::valueToString.
+  /// handled by Type::valueToString. TIMESTAMP and TIMESTAMP WITH TIME ZONE
+  /// values render in 'zones'; TIMESTAMP UTC values render as stored.
   template <typename T>
-  static std::string valueToString(T value, const TypePtr& type);
+  static std::string
+  valueToString(T value, const TypePtr& type, const DisplayTimeZones& zones);
 
   /// Formats a value from a decoded vector as a human-readable string
   /// matching Presto's output format. Returns "null" for null values.
   /// Handles scalar types, composite types (IPPREFIX), and complex types
-  /// (ARRAY, MAP, ROW) with recursive rendering.
+  /// (ARRAY, MAP, ROW) with recursive rendering. TIMESTAMP and TIMESTAMP WITH
+  /// TIME ZONE values, including nested ones, render in 'zones'.
+  static std::string valueToString(
+      const DecodedVector& decoded,
+      vector_size_t index,
+      const TypePtr& type,
+      const DisplayTimeZones& zones);
+
+  /// DEPRECATED: prefer the overload that takes DisplayTimeZones. Renders
+  /// TIMESTAMP and TIMESTAMP WITH TIME ZONE values as stored.
+  template <typename T>
+  static std::string valueToString(T value, const TypePtr& type) {
+    return valueToString(value, type, DisplayTimeZones{});
+  }
+
+  /// DEPRECATED: prefer the overload that takes DisplayTimeZones. Renders
+  /// TIMESTAMP and TIMESTAMP WITH TIME ZONE values as stored.
   static std::string valueToString(
       const DecodedVector& decoded,
       vector_size_t index,
@@ -79,7 +120,10 @@ class PrestoTypes {
 };
 
 template <typename T>
-std::string PrestoTypes::valueToString(T value, const TypePtr& type) {
+std::string PrestoTypes::valueToString(
+    T value,
+    const TypePtr& type,
+    const DisplayTimeZones& zones) {
   if constexpr (std::is_same_v<T, int128_t>) {
     if (isIPAddressType(type)) {
       return IPADDRESS()->valueToString(value);
@@ -90,6 +134,9 @@ std::string PrestoTypes::valueToString(T value, const TypePtr& type) {
     }
   } else if constexpr (std::is_same_v<T, int64_t>) {
     if (isTimestampWithTimeZoneType(type)) {
+      if (zones.timestampWithTimeZone != nullptr) {
+        value = pack(unpackMillisUtc(value), zones.timestampWithTimeZone->id());
+      }
       return TIMESTAMP_WITH_TIME_ZONE()->valueToString(value);
     }
     if (isTimeWithTimeZone(type)) {
@@ -104,6 +151,10 @@ std::string PrestoTypes::valueToString(T value, const TypePtr& type) {
           BingTileType::bingTileZoom(value));
     }
   } else if constexpr (std::is_same_v<T, Timestamp>) {
+    // Excludes TIMESTAMP UTC, which shares this kind.
+    if (zones.timestamp != nullptr && type->equivalent(*TIMESTAMP())) {
+      value.toTimezone(*zones.timestamp);
+    }
     return timestampToPrestoString(value);
   } else if constexpr (std::is_same_v<T, StringView>) {
     if (type->isVarbinary()) {

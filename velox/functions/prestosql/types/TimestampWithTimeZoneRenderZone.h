@@ -53,6 +53,15 @@ class TimestampWithTimeZoneRenderZone {
     if (!ignoreTimeZoneLabel_) {
       return tz::locateZone(unpackZoneKeyId(timestampWithTimeZone));
     }
+    return sessionZone();
+  }
+
+  /// Returns the session zone values render in while their stored label is
+  /// ignored, or null when each value renders in its stored zone.
+  VELOX_GPU_COMPATIBLE const tz::TimeZone* sessionZone() const {
+    if (!ignoreTimeZoneLabel_) {
+      return nullptr;
+    }
     if (sessionRenderZone_ == nullptr) {
       sessionRenderZone_ = functions::getSessionTimeZone(sessionTimeZoneName_);
     }

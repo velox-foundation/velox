@@ -16,7 +16,7 @@
 
 #include <gtest/gtest.h>
 
-#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/core/QueryConfig.h"
 #include "velox/functions/prestosql/types/BigintEnumRegistration.h"
 #include "velox/functions/prestosql/types/BigintEnumType.h"
 #include "velox/functions/prestosql/types/BingTileType.h"
@@ -37,13 +37,24 @@
 #include "velox/functions/prestosql/types/VarcharEnumRegistration.h"
 #include "velox/functions/prestosql/types/VarcharEnumType.h"
 #include "velox/functions/prestosql/types/parser/TypeParser.h"
-#include "velox/type/Time.h"
+#include "velox/type/tz/TimeZoneMap.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox {
 namespace {
 
-TEST(PrestoTypeSqlTest, primitive) {
+class PrestoTypesTest : public testing::Test, public test::VectorTestBase {
+ protected:
+  static void SetUpTestSuite() {
+    memory::MemoryManager::testingSetInstance({});
+  }
+
+  // Renders TIMESTAMP values as stored and TIMESTAMP WITH TIME ZONE values in
+  // their own zone.
+  const PrestoTypes::DisplayTimeZones asStored_;
+};
+
+TEST_F(PrestoTypesTest, toSqlPrimitive) {
   EXPECT_EQ(PrestoTypes::toSql(BOOLEAN()), "BOOLEAN");
   EXPECT_EQ(PrestoTypes::toSql(TINYINT()), "TINYINT");
   EXPECT_EQ(PrestoTypes::toSql(SMALLINT()), "SMALLINT");
@@ -58,7 +69,7 @@ TEST(PrestoTypeSqlTest, primitive) {
   EXPECT_EQ(PrestoTypes::toSql(UNKNOWN()), "UNKNOWN");
 }
 
-TEST(PrestoTypeSqlTest, custom) {
+TEST_F(PrestoTypesTest, toSqlCustom) {
   EXPECT_EQ(
       PrestoTypes::toSql(TIMESTAMP_WITH_TIME_ZONE()),
       "TIMESTAMP WITH TIME ZONE");
@@ -77,7 +88,7 @@ TEST(PrestoTypeSqlTest, custom) {
   EXPECT_EQ(PrestoTypes::toSql(BINGTILE()), "BINGTILE");
 }
 
-TEST(PrestoTypeSqlTest, enums) {
+TEST_F(PrestoTypesTest, toSqlEnums) {
   registerBigintEnumType();
   registerVarcharEnumType();
 
@@ -104,7 +115,7 @@ TEST(PrestoTypeSqlTest, enums) {
       *varcharEnum);
 }
 
-TEST(PrestoTypeSqlTest, complex) {
+TEST_F(PrestoTypesTest, toSqlComplex) {
   EXPECT_EQ(PrestoTypes::toSql(ARRAY(BOOLEAN())), "ARRAY(BOOLEAN)");
   EXPECT_EQ(
       PrestoTypes::toSql(ARRAY(ARRAY(INTEGER()))), "ARRAY(ARRAY(INTEGER))");
@@ -115,7 +126,7 @@ TEST(PrestoTypeSqlTest, complex) {
       "MAP(VARCHAR, ARRAY(BIGINT))");
 }
 
-TEST(PrestoTypeSqlTest, row) {
+TEST_F(PrestoTypesTest, toSqlRow) {
   EXPECT_EQ(
       PrestoTypes::toSql(ROW({{"a", BOOLEAN()}, {"b", INTEGER()}})),
       "ROW(a BOOLEAN, b INTEGER)");
@@ -135,7 +146,7 @@ TEST(PrestoTypeSqlTest, row) {
       PrestoTypes::toSql(ROW({{"123", INTEGER()}})), "ROW(\"123\" INTEGER)");
 }
 
-TEST(PrestoTypeSqlTest, decimal) {
+TEST_F(PrestoTypesTest, toSqlDecimal) {
   EXPECT_EQ(PrestoTypes::toSql(DECIMAL(10, 2)), "DECIMAL(10, 2)");
   EXPECT_EQ(PrestoTypes::toSql(DECIMAL(38, 0)), "DECIMAL(38, 0)");
   EXPECT_EQ(PrestoTypes::toSql(DECIMAL(3, 3)), "DECIMAL(3, 3)");
@@ -144,7 +155,7 @@ TEST(PrestoTypeSqlTest, decimal) {
 // Tests PrestoTypes::valueToString which extends Type::valueToString with
 // Presto custom type formatting. Tests are grouped by physical type and use
 // the same raw values to illustrate the difference in output.
-TEST(PrestoTypeSqlTest, valueToString) {
+TEST_F(PrestoTypesTest, valueToString) {
   // int64_t types: BIGINT, DECIMAL, TIME, BINGTILE, TIMESTAMP WITH TIME ZONE,
   // TIME WITH TIME ZONE. Same raw value 45'123 is formatted differently
   // depending on the logical type.
@@ -153,31 +164,35 @@ TEST(PrestoTypeSqlTest, valueToString) {
 
     {
       TypePtr type = BIGINT();
-      EXPECT_EQ(PrestoTypes::valueToString(value, type), "45123");
+      EXPECT_EQ(PrestoTypes::valueToString(value, type, asStored_), "45123");
     }
     {
       TypePtr type = DECIMAL(10, 2);
-      EXPECT_EQ(PrestoTypes::valueToString(value, type), "451.23");
+      EXPECT_EQ(PrestoTypes::valueToString(value, type, asStored_), "451.23");
     }
     {
       // 45'123 ms since midnight = 00:00:45.123.
       TypePtr type = TIME();
-      EXPECT_EQ(PrestoTypes::valueToString(value, type), "00:00:45.123");
+      EXPECT_EQ(
+          PrestoTypes::valueToString(value, type, asStored_), "00:00:45.123");
     }
     {
       TypePtr type = TIME_WITH_TIME_ZONE();
-      EXPECT_EQ(PrestoTypes::valueToString(value, type), "11:06:00.011-12:54");
+      EXPECT_EQ(
+          PrestoTypes::valueToString(value, type, asStored_),
+          "11:06:00.011-12:54");
     }
     {
       TypePtr type = TIMESTAMP_WITH_TIME_ZONE();
       EXPECT_EQ(
-          PrestoTypes::valueToString(value, type),
+          PrestoTypes::valueToString(value, type, asStored_),
           "1969-12-31 11:06:00.011 -12:54");
     }
     {
       TypePtr type = BINGTILE();
       EXPECT_EQ(
-          PrestoTypes::valueToString(value, type), "{x=0, y=45123, zoom=0}");
+          PrestoTypes::valueToString(value, type, asStored_),
+          "{x=0, y=45123, zoom=0}");
     }
   }
 
@@ -189,16 +204,16 @@ TEST(PrestoTypeSqlTest, valueToString) {
 
     {
       TypePtr type = DECIMAL(38, 2);
-      EXPECT_EQ(PrestoTypes::valueToString(value, type), "451.23");
+      EXPECT_EQ(PrestoTypes::valueToString(value, type, asStored_), "451.23");
     }
     {
       TypePtr type = IPADDRESS();
-      EXPECT_EQ(PrestoTypes::valueToString(value, type), "::b043");
+      EXPECT_EQ(PrestoTypes::valueToString(value, type, asStored_), "::b043");
     }
     {
       TypePtr type = UUID();
       EXPECT_EQ(
-          PrestoTypes::valueToString(value, type),
+          PrestoTypes::valueToString(value, type, asStored_),
           "00000000-0000-0000-0000-00000000b043");
     }
   }
@@ -209,11 +224,12 @@ TEST(PrestoTypeSqlTest, valueToString) {
 
     {
       TypePtr type = INTEGER();
-      EXPECT_EQ(PrestoTypes::valueToString(value, type), "45123");
+      EXPECT_EQ(PrestoTypes::valueToString(value, type, asStored_), "45123");
     }
     {
       TypePtr type = DATE();
-      EXPECT_EQ(PrestoTypes::valueToString(value, type), "2093-07-17");
+      EXPECT_EQ(
+          PrestoTypes::valueToString(value, type, asStored_), "2093-07-17");
     }
   }
 
@@ -222,8 +238,10 @@ TEST(PrestoTypeSqlTest, valueToString) {
   {
     StringView value(R"({"a":1,"b":2})");
 
-    EXPECT_EQ(PrestoTypes::valueToString(value, VARCHAR()), value.str());
-    EXPECT_EQ(PrestoTypes::valueToString(value, JSON()), value.str());
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, VARCHAR(), asStored_), value.str());
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, JSON(), asStored_), value.str());
   }
 
   // VARBINARY-based Presto types render as space-separated hex bytes.
@@ -231,80 +249,183 @@ TEST(PrestoTypeSqlTest, valueToString) {
     StringView value("hello");
     const std::string expected = "68 65 6c 6c 6f";
 
-    EXPECT_EQ(PrestoTypes::valueToString(value, VARBINARY()), expected);
-    EXPECT_EQ(PrestoTypes::valueToString(value, HYPERLOGLOG()), expected);
-    EXPECT_EQ(PrestoTypes::valueToString(value, KHYPERLOGLOG()), expected);
-    EXPECT_EQ(PrestoTypes::valueToString(value, P4HYPERLOGLOG()), expected);
-    EXPECT_EQ(PrestoTypes::valueToString(value, TDIGEST(DOUBLE())), expected);
-    EXPECT_EQ(PrestoTypes::valueToString(value, QDIGEST(DOUBLE())), expected);
-    EXPECT_EQ(PrestoTypes::valueToString(value, SETDIGEST()), expected);
-    EXPECT_EQ(PrestoTypes::valueToString(value, SFMSKETCH()), expected);
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, VARBINARY(), asStored_), expected);
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, HYPERLOGLOG(), asStored_), expected);
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, KHYPERLOGLOG(), asStored_), expected);
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, P4HYPERLOGLOG(), asStored_),
+        expected);
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, TDIGEST(DOUBLE()), asStored_),
+        expected);
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, QDIGEST(DOUBLE()), asStored_),
+        expected);
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, SETDIGEST(), asStored_), expected);
+    EXPECT_EQ(
+        PrestoTypes::valueToString(value, SFMSKETCH(), asStored_), expected);
   }
 
   // Remaining scalar types.
-  EXPECT_EQ(PrestoTypes::valueToString(true, BOOLEAN()), "true");
+  EXPECT_EQ(PrestoTypes::valueToString(true, BOOLEAN(), asStored_), "true");
   EXPECT_EQ(
-      PrestoTypes::valueToString(static_cast<int8_t>(42), TINYINT()), "42");
+      PrestoTypes::valueToString(static_cast<int8_t>(42), TINYINT(), asStored_),
+      "42");
   EXPECT_EQ(
-      PrestoTypes::valueToString(static_cast<int16_t>(42), SMALLINT()), "42");
-  EXPECT_EQ(PrestoTypes::valueToString(1.5f, REAL()), "1.5");
-  EXPECT_EQ(PrestoTypes::valueToString(1.5, DOUBLE()), "1.5");
+      PrestoTypes::valueToString(
+          static_cast<int16_t>(42), SMALLINT(), asStored_),
+      "42");
+  EXPECT_EQ(PrestoTypes::valueToString(1.5f, REAL(), asStored_), "1.5");
+  EXPECT_EQ(PrestoTypes::valueToString(1.5, DOUBLE(), asStored_), "1.5");
   EXPECT_EQ(
-      PrestoTypes::valueToString(Timestamp(0, 0), TIMESTAMP()),
+      PrestoTypes::valueToString(Timestamp(0, 0), TIMESTAMP(), asStored_),
       "1970-01-01 00:00:00.000");
   // Non-zero nanos: verify millisecond truncation.
   EXPECT_EQ(
       PrestoTypes::valueToString(
-          Timestamp(1'705'320'000, 123'456'789), TIMESTAMP()),
+          Timestamp(1'705'320'000, 123'456'789), TIMESTAMP(), asStored_),
       "2024-01-15 12:00:00.123");
   // Pre-1000 year: verify zero-padded year.
   EXPECT_EQ(
-      PrestoTypes::valueToString(Timestamp(-62'135'596'800, 0), TIMESTAMP()),
+      PrestoTypes::valueToString(
+          Timestamp(-62'135'596'800, 0), TIMESTAMP(), asStored_),
       "0001-01-01 00:00:00.000");
 }
 
 // Tests PrestoTypes::valueToString(DecodedVector) which handles nulls,
 // Presto custom types, and complex types. Uses dictionary-encoded vectors
 // with reversed indices to verify proper index handling.
-class PrestoTypesDecodedTest : public testing::Test,
-                               public test::VectorTestBase {
- protected:
-  static void SetUpTestSuite() {
-    memory::MemoryManager::testingSetInstance({});
-  }
-};
-
-TEST_F(PrestoTypesDecodedTest, nulls) {
+TEST_F(PrestoTypesTest, nulls) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeNullableFlatVector<int64_t>({std::nullopt, int64_t{45'123}}));
   DecodedVector decoded(*dictionary);
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 0, BIGINT()), "45123");
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 1, BIGINT()), "null");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 0, BIGINT(), asStored_), "45123");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 1, BIGINT(), asStored_), "null");
 }
 
 // int64_t: BIGINT (built-in) vs TIMESTAMP WITH TIME ZONE (custom).
 // Same underlying vector, different type interpretation.
-TEST_F(PrestoTypesDecodedTest, bigintAndTimestampWithTimeZone) {
+TEST_F(PrestoTypesTest, bigintAndTimestampWithTimeZone) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeFlatVector<int64_t>({int64_t{45'123}, int64_t{45'124}}));
   DecodedVector decoded(*dictionary);
 
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 0, BIGINT()), "45124");
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 1, BIGINT()), "45123");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 0, BIGINT(), asStored_), "45124");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 1, BIGINT(), asStored_), "45123");
 
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 0, TIMESTAMP_WITH_TIME_ZONE()),
+      PrestoTypes::valueToString(
+          decoded, 0, TIMESTAMP_WITH_TIME_ZONE(), asStored_),
       "1969-12-31 11:07:00.011 -12:53");
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 1, TIMESTAMP_WITH_TIME_ZONE()),
+      PrestoTypes::valueToString(
+          decoded, 1, TIMESTAMP_WITH_TIME_ZONE(), asStored_),
       "1969-12-31 11:06:00.011 -12:54");
+}
+
+TEST_F(PrestoTypesTest, timestampInTimeZone) {
+  // 2025-05-08 07:00:00 UTC, which is 2025-05-08 00:00:00 in Los Angeles.
+  const Timestamp value(1'746'687'600, 0);
+  // Distinct from 'value' so the map's key and value print differently.
+  const Timestamp later(1'746'691'200, 0);
+  auto timestamps = makeFlatVector<Timestamp>({later, value});
+  auto dictionary = wrapInDictionary(
+      makeIndices({1, 0}),
+      makeRowVector(
+          {"t", "a", "m"},
+          {
+              timestamps,
+              makeArrayVector<Timestamp>({{later}, {value}}),
+              makeMapVector<Timestamp, Timestamp>(
+                  {{{later, value}}, {{value, later}}}),
+          }));
+  DecodedVector decoded(*dictionary);
+  const auto& type = dictionary->type();
+
+  const PrestoTypes::DisplayTimeZones zones{core::QueryConfig{{
+      {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+  }}};
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 0, type, zones),
+      "{t=2025-05-08 00:00:00.000, a=[2025-05-08 00:00:00.000], "
+      "m={2025-05-08 00:00:00.000=2025-05-08 01:00:00.000}}");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 1, type, zones),
+      "{t=2025-05-08 01:00:00.000, a=[2025-05-08 01:00:00.000], "
+      "m={2025-05-08 01:00:00.000=2025-05-08 00:00:00.000}}");
+
+  // TIMESTAMP UTC values render as stored.
+  DecodedVector decodedUtc(*timestamps);
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decodedUtc, 1, TIMESTAMP_UTC(), zones),
+      "2025-05-08 07:00:00.000");
+
+  // Without adjust_timestamp_to_session_timezone, values render as stored.
+  const PrestoTypes::DisplayTimeZones unadjusted{core::QueryConfig{{
+      {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+  }}};
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 0, type, unadjusted),
+      "{t=2025-05-08 07:00:00.000, a=[2025-05-08 07:00:00.000], "
+      "m={2025-05-08 07:00:00.000=2025-05-08 08:00:00.000}}");
+}
+
+TEST_F(PrestoTypesTest, timestampWithTimeZoneInSessionZone) {
+  // 2025-05-08 07:00:00 UTC labeled Europe/Paris, where it is 09:00.
+  const auto paris = pack(1'746'687'600'000, tz::getTimeZoneID("Europe/Paris"));
+  auto dictionary = wrapInDictionary(
+      makeIndices({1, 0}),
+      makeRowVector(
+          {"t", "a"},
+          {
+              makeFlatVector<int64_t>(
+                  {int64_t{0}, paris}, TIMESTAMP_WITH_TIME_ZONE()),
+              makeArrayVector<int64_t>(
+                  {{int64_t{0}}, {paris}}, TIMESTAMP_WITH_TIME_ZONE()),
+          }));
+  DecodedVector decoded(*dictionary);
+  const auto& type = dictionary->type();
+
+  const PrestoTypes::DisplayTimeZones zones{core::QueryConfig{{
+      {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+      {core::QueryConfig::kIgnoreTimeZoneLabel, "true"},
+  }}};
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 0, type, zones),
+      "{t=2025-05-08 00:00:00.000 America/Los_Angeles, "
+      "a=[2025-05-08 00:00:00.000 America/Los_Angeles]}");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 1, type, zones),
+      "{t=1969-12-31 16:00:00.000 America/Los_Angeles, "
+      "a=[1969-12-31 16:00:00.000 America/Los_Angeles]}");
+
+  // Without ignore_time_zone_label, values render in their own zone.
+  const PrestoTypes::DisplayTimeZones labeled{core::QueryConfig{{
+      {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+  }}};
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 0, type, labeled),
+      "{t=2025-05-08 09:00:00.000 Europe/Paris, "
+      "a=[2025-05-08 09:00:00.000 Europe/Paris]}");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 1, type, labeled),
+      "{t=1970-01-01 00:00:00.000 UTC, a=[1970-01-01 00:00:00.000 UTC]}");
 }
 
 // Array: same underlying vector interpreted as ARRAY(INTEGER) vs
 // ARRAY(DATE). Uses > 5 elements to verify no truncation.
-TEST_F(PrestoTypesDecodedTest, array) {
+TEST_F(PrestoTypesTest, array) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeArrayVector<int32_t>({
@@ -315,17 +436,17 @@ TEST_F(PrestoTypesDecodedTest, array) {
   DecodedVector decoded(*dictionary);
 
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 0, ARRAY(INTEGER())),
+      PrestoTypes::valueToString(decoded, 0, ARRAY(INTEGER()), asStored_),
       "[18262, 18263, 18264, 18265, 18266, 18267]");
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 1, ARRAY(INTEGER())),
+      PrestoTypes::valueToString(decoded, 1, ARRAY(INTEGER()), asStored_),
       "[0, 1, 2, 3, 4, 5, 6]");
 
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 0, ARRAY(DATE())),
+      PrestoTypes::valueToString(decoded, 0, ARRAY(DATE()), asStored_),
       "[2020-01-01, 2020-01-02, 2020-01-03, 2020-01-04, 2020-01-05, 2020-01-06]");
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 1, ARRAY(DATE())),
+      PrestoTypes::valueToString(decoded, 1, ARRAY(DATE()), asStored_),
       "[1970-01-01, 1970-01-02, 1970-01-03, 1970-01-04, 1970-01-05, 1970-01-06, 1970-01-07]");
 
   // Empty array — same vector, different element types.
@@ -334,16 +455,22 @@ TEST_F(PrestoTypesDecodedTest, array) {
         wrapInDictionary(makeIndices({0}), makeArrayVector<int32_t>({{}}));
     DecodedVector emptyDecoded(*emptyDictionary);
     EXPECT_EQ(
-        PrestoTypes::valueToString(emptyDecoded, 0, ARRAY(INTEGER())), "[]");
+        PrestoTypes::valueToString(
+            emptyDecoded, 0, ARRAY(INTEGER()), asStored_),
+        "[]");
     EXPECT_EQ(
-        PrestoTypes::valueToString(emptyDecoded, 0, ARRAY(UNKNOWN())), "[]");
-    EXPECT_EQ(PrestoTypes::valueToString(emptyDecoded, 0, ARRAY(DATE())), "[]");
+        PrestoTypes::valueToString(
+            emptyDecoded, 0, ARRAY(UNKNOWN()), asStored_),
+        "[]");
+    EXPECT_EQ(
+        PrestoTypes::valueToString(emptyDecoded, 0, ARRAY(DATE()), asStored_),
+        "[]");
   }
 }
 
 // Map: same underlying vector interpreted as MAP(INTEGER, INTEGER) vs
 // MAP(INTEGER, DATE). Uses > 5 entries to verify no truncation.
-TEST_F(PrestoTypesDecodedTest, map) {
+TEST_F(PrestoTypesTest, map) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeMapVector<int32_t, int32_t>(
@@ -360,17 +487,19 @@ TEST_F(PrestoTypesDecodedTest, map) {
   DecodedVector decoded(*dictionary);
 
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 0, MAP(INTEGER(), INTEGER())),
+      PrestoTypes::valueToString(
+          decoded, 0, MAP(INTEGER(), INTEGER()), asStored_),
       "{7=18262, 8=18263, 9=18264, 10=18265, 11=18266, 12=18267}");
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 1, MAP(INTEGER(), INTEGER())),
+      PrestoTypes::valueToString(
+          decoded, 1, MAP(INTEGER(), INTEGER()), asStored_),
       "{1=0, 2=1, 3=2, 4=3, 5=4, 6=5}");
 
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 0, MAP(INTEGER(), DATE())),
+      PrestoTypes::valueToString(decoded, 0, MAP(INTEGER(), DATE()), asStored_),
       "{7=2020-01-01, 8=2020-01-02, 9=2020-01-03, 10=2020-01-04, 11=2020-01-05, 12=2020-01-06}");
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 1, MAP(INTEGER(), DATE())),
+      PrestoTypes::valueToString(decoded, 1, MAP(INTEGER(), DATE()), asStored_),
       "{1=1970-01-01, 2=1970-01-02, 3=1970-01-03, 4=1970-01-04, 5=1970-01-05, 6=1970-01-06}");
 
   // Empty map — same vector, different value types.
@@ -379,17 +508,19 @@ TEST_F(PrestoTypesDecodedTest, map) {
         makeIndices({0}), makeMapVector<int32_t, int32_t>({{}}));
     DecodedVector emptyDecoded(*emptyDictionary);
     EXPECT_EQ(
-        PrestoTypes::valueToString(emptyDecoded, 0, MAP(INTEGER(), INTEGER())),
+        PrestoTypes::valueToString(
+            emptyDecoded, 0, MAP(INTEGER(), INTEGER()), asStored_),
         "{}");
     EXPECT_EQ(
-        PrestoTypes::valueToString(emptyDecoded, 0, MAP(INTEGER(), DATE())),
+        PrestoTypes::valueToString(
+            emptyDecoded, 0, MAP(INTEGER(), DATE()), asStored_),
         "{}");
   }
 }
 
 // ROW (built-in) vs IPPREFIX (custom ROW type). Same underlying RowVector,
 // different type produces different output.
-TEST_F(PrestoTypesDecodedTest, rowAndIpPrefix) {
+TEST_F(PrestoTypesTest, rowAndIpPrefix) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeRowVector({
@@ -399,17 +530,21 @@ TEST_F(PrestoTypesDecodedTest, rowAndIpPrefix) {
 
   DecodedVector decoded(*dictionary);
 
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 0, IPPREFIX()), "::b044/8");
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 1, IPPREFIX()), "::b043/24");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 0, IPPREFIX(), asStored_),
+      "::b044/8");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 1, IPPREFIX(), asStored_),
+      "::b043/24");
 
   // Same data interpreted as a plain ROW renders raw values.
   {
     auto rowType = ROW({{"ip", HUGEINT()}, {"prefix", TINYINT()}});
     EXPECT_EQ(
-        PrestoTypes::valueToString(decoded, 0, rowType),
+        PrestoTypes::valueToString(decoded, 0, rowType, asStored_),
         "{ip=45124, prefix=8}");
     EXPECT_EQ(
-        PrestoTypes::valueToString(decoded, 1, rowType),
+        PrestoTypes::valueToString(decoded, 1, rowType, asStored_),
         "{ip=45123, prefix=24}");
   }
 
@@ -417,16 +552,16 @@ TEST_F(PrestoTypesDecodedTest, rowAndIpPrefix) {
   {
     auto rowType = ROW({{"id", UUID()}, {"prefix", TINYINT()}});
     EXPECT_EQ(
-        PrestoTypes::valueToString(decoded, 0, rowType),
+        PrestoTypes::valueToString(decoded, 0, rowType, asStored_),
         "{id=00000000-0000-0000-0000-00000000b044, prefix=8}");
     EXPECT_EQ(
-        PrestoTypes::valueToString(decoded, 1, rowType),
+        PrestoTypes::valueToString(decoded, 1, rowType, asStored_),
         "{id=00000000-0000-0000-0000-00000000b043, prefix=24}");
   }
 }
 
 // ROW with > 5 fields to verify no truncation.
-TEST_F(PrestoTypesDecodedTest, rowManyFields) {
+TEST_F(PrestoTypesTest, rowManyFields) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeRowVector({
@@ -449,31 +584,34 @@ TEST_F(PrestoTypesDecodedTest, rowManyFields) {
        {"e", DATE()},
        {"f", INTERVAL_YEAR_MONTH()}});
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 0, rowType),
+      PrestoTypes::valueToString(decoded, 0, rowType, asStored_),
       "{a=10, b=1970-01-21, c=2-6, d=40, e=1970-02-20, f=5-0}");
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 1, rowType),
+      PrestoTypes::valueToString(decoded, 1, rowType, asStored_),
       "{a=1, b=1970-01-03, c=0-3, d=4, e=1970-01-06, f=0-6}");
 
   // Unnamed fields use field0, field1, etc. like Presto.
   auto unnamedRowType = ROW(folly::copy(rowType->children()));
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 0, unnamedRowType),
+      PrestoTypes::valueToString(decoded, 0, unnamedRowType, asStored_),
       "{field0=10, field1=1970-01-21, field2=2-6, field3=40, field4=1970-02-20, field5=5-0}");
   EXPECT_EQ(
-      PrestoTypes::valueToString(decoded, 1, unnamedRowType),
+      PrestoTypes::valueToString(decoded, 1, unnamedRowType, asStored_),
       "{field0=1, field1=1970-01-03, field2=0-3, field3=4, field4=1970-01-06, field5=0-6}");
 }
 
 // Test for UNKNOWN scalar type
-TEST_F(PrestoTypesDecodedTest, unknownScalar) {
+TEST_F(PrestoTypesTest, unknownScalar) {
   auto unknownVector = makeAllNullFlatVector<UnknownValue>(3);
   DecodedVector decoded(*unknownVector);
 
   // UNKNOWN scalar values return "null"
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 0, UNKNOWN()), "null");
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 1, UNKNOWN()), "null");
-  EXPECT_EQ(PrestoTypes::valueToString(decoded, 2, UNKNOWN()), "null");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 0, UNKNOWN(), asStored_), "null");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 1, UNKNOWN(), asStored_), "null");
+  EXPECT_EQ(
+      PrestoTypes::valueToString(decoded, 2, UNKNOWN(), asStored_), "null");
 }
 
 template <typename T>
@@ -481,7 +619,7 @@ concept HasCreate = requires { T::create(); };
 
 // These types would otherwise inherit their base scalar type's create() and
 // return that type: JsonType::create() would return VARCHAR.
-TEST(PrestoTypeSqlTest, customTypesHaveNoCreate) {
+TEST_F(PrestoTypesTest, customTypesHaveNoCreate) {
   static_assert(!HasCreate<BingTileType>);
   static_assert(!HasCreate<HyperLogLogType>);
   static_assert(!HasCreate<IPAddressType>);

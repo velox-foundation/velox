@@ -22,11 +22,13 @@
 #include <iomanip>
 
 #include <sstream>
+#include "velox/functions/lib/TimeUtils.h"
 #include "velox/functions/prestosql/types/BigintEnumType.h"
 #include "velox/functions/prestosql/types/HyperLogLogType.h"
 #include "velox/functions/prestosql/types/KHyperLogLogType.h"
 #include "velox/functions/prestosql/types/P4HyperLogLogType.h"
 #include "velox/functions/prestosql/types/SetDigestType.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneRenderZone.h"
 #include "velox/functions/prestosql/types/VarcharEnumType.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/SimpleVector.h"
@@ -238,25 +240,33 @@ template <TypeKind kind>
 std::string scalarValueToString(
     const DecodedVector& decoded,
     vector_size_t index,
-    const TypePtr& type) {
+    const TypePtr& type,
+    const PrestoTypes::DisplayTimeZones& zones) {
   using T = typename TypeTraits<kind>::NativeType;
-  return PrestoTypes::valueToString(decoded.valueAt<T>(index), type);
+  return PrestoTypes::valueToString(decoded.valueAt<T>(index), type, zones);
 }
 
 template <>
 std::string scalarValueToString<TypeKind::UNKNOWN>(
     const DecodedVector& /*decoded*/,
     vector_size_t /*index*/,
-    const TypePtr& /*type*/) {
+    const TypePtr& /*type*/,
+    const PrestoTypes::DisplayTimeZones& /*zones*/) {
   // UNKNOWN values are semantically equivalent to NULL
   return "null";
 }
 } // namespace
 
+PrestoTypes::DisplayTimeZones::DisplayTimeZones(const core::QueryConfig& config)
+    : timestamp{functions::getTimeZoneFromConfig(config)},
+      timestampWithTimeZone{
+          TimestampWithTimeZoneRenderZone(config).sessionZone()} {}
+
 std::string PrestoTypes::valueToString(
     const DecodedVector& decoded,
     vector_size_t index,
-    const TypePtr& type) {
+    const TypePtr& type,
+    const DisplayTimeZones& zones) {
   if (decoded.isNullAt(index)) {
     return "null";
   }
@@ -276,7 +286,7 @@ std::string PrestoTypes::valueToString(
 
   if (type->isPrimitiveType()) {
     return VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH_WITH_UNKNOWN(
-        scalarValueToString, type->kind(), decoded, index, type);
+        scalarValueToString, type->kind(), decoded, index, type, zones);
   }
 
   const auto decodedIndex = decoded.index(index);
@@ -293,7 +303,8 @@ std::string PrestoTypes::valueToString(
       if (i > 0) {
         result << ", ";
       }
-      result << valueToString(decodedElements, offset + i, type->childAt(0));
+      result << valueToString(
+          decodedElements, offset + i, type->childAt(0), zones);
     }
     result << "]";
     return result.str();
@@ -313,8 +324,10 @@ std::string PrestoTypes::valueToString(
       if (i > 0) {
         result << ", ";
       }
-      result << valueToString(decodedKeys, offset + i, type->childAt(0)) << "="
-             << valueToString(decodedValues, offset + i, type->childAt(1));
+      result << valueToString(decodedKeys, offset + i, type->childAt(0), zones)
+             << "="
+             << valueToString(
+                    decodedValues, offset + i, type->childAt(1), zones);
     }
     result << "}";
     return result.str();
@@ -338,13 +351,21 @@ std::string PrestoTypes::valueToString(
         result << fieldName;
       }
       result << "="
-             << valueToString(decodedChild, decodedIndex, type->childAt(i));
+             << valueToString(
+                    decodedChild, decodedIndex, type->childAt(i), zones);
     }
     result << "}";
     return result.str();
   }
 
   return decoded.toString(index);
+}
+
+std::string PrestoTypes::valueToString(
+    const DecodedVector& decoded,
+    vector_size_t index,
+    const TypePtr& type) {
+  return valueToString(decoded, index, type, DisplayTimeZones{});
 }
 
 std::string PrestoTypes::timestampToPrestoString(Timestamp value) {
