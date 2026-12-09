@@ -28,8 +28,19 @@
 #include "velox/exec/Operator.h"
 #include "velox/vector/ComplexVector.h"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/error.hpp>
+
+#include <rmm/error.hpp>
+
+#include <folly/ScopeGuard.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <span>
 
 namespace facebook::velox::cudf_velox {
 
@@ -55,6 +66,177 @@ RowVectorPtr mergeRowVectors(
     copyCount += result->size();
   }
   return copy;
+}
+
+struct ColumnUpload {
+  cudf::data_type valueType;
+  cudf::size_type valueCount{0};
+  std::vector<std::span<const std::byte>> valueSlices;
+  // Empty for a scalar column. Lists have one offset per row plus an end
+  // offset.
+  std::vector<cudf::size_type> listOffsets;
+};
+
+bool canCopyFlatValues(cudf::data_type type) {
+  switch (type.id()) {
+    case cudf::type_id::INT32:
+    case cudf::type_id::INT64:
+    case cudf::type_id::FLOAT32:
+    case cudf::type_id::FLOAT64:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::optional<ColumnUpload> planColumnUpload(
+    std::span<const RowVectorPtr> inputs,
+    column_index_t column,
+    cudf::size_type rows) {
+  const auto& type = inputs.front()->childAt(column)->type();
+  const bool isList = type->isArray();
+  const auto valueType =
+      tryVeloxToCudfDataType(isList ? type->childAt(0) : type);
+  constexpr auto maxSize = std::numeric_limits<cudf::size_type>::max();
+  if (!valueType || !canCopyFlatValues(*valueType) ||
+      (isList && rows == maxSize)) {
+    return std::nullopt;
+  }
+
+  ColumnUpload upload{.valueType = *valueType};
+  upload.valueSlices.reserve(inputs.size());
+  if (isList) {
+    upload.listOffsets.reserve(static_cast<size_t>(rows) + 1);
+    upload.listOffsets.push_back(0);
+  }
+  const auto valueBytes = cudf::size_of(*valueType);
+  for (const auto& input : inputs) {
+    const auto* values = input->childAt(column)->loadedVector();
+    if (values->mayHaveNulls()) {
+      return std::nullopt;
+    }
+
+    cudf::size_type first = 0;
+    cudf::size_type count = input->size();
+    if (isList) {
+      const auto* lists = values->as<ArrayVector>();
+      if (!lists) {
+        return std::nullopt;
+      }
+      values = lists->elements()->loadedVector();
+      count = 0;
+      // Each batch must contribute one contiguous range, including when the
+      // first referenced element is partway into a sliced vector.
+      for (vector_size_t row = 0; row < input->size(); ++row) {
+        const auto size = lists->sizeAt(row);
+        if (size != 0) {
+          const auto start = lists->offsetAt(row);
+          if (count == 0) {
+            first = start;
+          }
+          if (size < 0 || start < 0 || start != int64_t{first} + count ||
+              int64_t{start} + size > values->size() ||
+              size > maxSize - upload.valueCount - count) {
+            return std::nullopt;
+          }
+          count += size;
+        }
+        upload.listOffsets.push_back(upload.valueCount + count);
+      }
+    }
+    if (count == 0) {
+      continue;
+    }
+    if (values->encoding() != VectorEncoding::Simple::FLAT ||
+        values->mayHaveNulls() || count > values->size() ||
+        count > maxSize - upload.valueCount) {
+      return std::nullopt;
+    }
+    const auto* data = static_cast<const std::byte*>(values->valuesAsVoid());
+    if (!data) {
+      return std::nullopt;
+    }
+    upload.valueSlices.emplace_back(
+        data + static_cast<size_t>(first) * valueBytes,
+        static_cast<size_t>(count) * valueBytes);
+    upload.valueCount += count;
+  }
+  return upload;
+}
+
+std::unique_ptr<cudf::table> tryUploadContiguousBatches(
+    std::span<const RowVectorPtr> inputs,
+    cudf::size_type rows,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  std::vector<ColumnUpload> uploads;
+  uploads.reserve(inputs.front()->childrenSize());
+  for (column_index_t column = 0; column < inputs.front()->childrenSize();
+       ++column) {
+    auto upload = planColumnUpload(inputs, column, rows);
+    if (!upload) {
+      return nullptr;
+    }
+    uploads.push_back(std::move(*upload));
+  }
+
+  VELOX_NVTX_FUNC_RANGE();
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.reserve(uploads.size());
+  // The input vectors and rebased host offsets must outlive the queued copies.
+  auto finishCopiesOnError = folly::makeGuard([stream]() noexcept {
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
+  });
+  const auto copy = [stream](
+                        void* destination, std::span<const std::byte> source) {
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        destination,
+        source.data(),
+        source.size_bytes(),
+        cudaMemcpyHostToDevice,
+        stream.get()));
+  };
+  for (const auto& upload : uploads) {
+    auto values = cudf::make_numeric_column(
+        upload.valueType,
+        upload.valueCount,
+        cudf::mask_state::UNALLOCATED,
+        stream,
+        withTempMr(mr));
+    auto* destination = static_cast<std::byte*>(values->mutable_view().head());
+    for (const auto slice : upload.valueSlices) {
+      copy(destination, slice);
+      destination += slice.size_bytes();
+    }
+
+    if (upload.listOffsets.empty()) {
+      columns.push_back(std::move(values));
+    } else {
+      auto offsets = cudf::make_numeric_column(
+          cudf::data_type{cudf::type_id::INT32},
+          static_cast<cudf::size_type>(upload.listOffsets.size()),
+          cudf::mask_state::UNALLOCATED,
+          stream,
+          withTempMr(mr));
+      copy(
+          offsets->mutable_view().head(),
+          std::as_bytes(std::span(upload.listOffsets)));
+      columns.push_back(
+          cudf::make_lists_column(
+              rows,
+              std::move(offsets),
+              std::move(values),
+              0,
+              cudf::create_null_mask(
+                  rows,
+                  cudf::mask_state::UNALLOCATED,
+                  stream,
+                  withTempMr(mr))));
+    }
+  }
+  stream.sync();
+  finishCopiesOnError.dismiss();
+  return std::make_unique<cudf::table>(std::move(columns));
 }
 
 cudf::size_type preferredGpuBatchSizeRows(
@@ -141,7 +323,7 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
   auto const maxVectorSize = std::numeric_limits<vector_size_t>::max();
 
   for (const auto& input : inputs_) {
-    if (totalSize + input->size() <= maxVectorSize) {
+    if (input->size() <= maxVectorSize - totalSize) {
       selectedInputs.push_back(input);
       totalSize += input->size();
     } else {
@@ -149,49 +331,64 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
     }
   }
 
-  // Combine selected RowVectors into a single RowVector
-  auto input = mergeRowVectors(selectedInputs, inputs_[0]->pool());
+  auto* pool = selectedInputs.front()->pool();
+  auto stream = cudfGlobalStreamPool().get_stream();
+  std::unique_ptr<cudf::table> table;
 
-  // Remove processed inputs
+  // A zero-column cuDF table carries its logical row count in CudfVector.
+  if (outputType_->size() == 0) {
+    table = std::make_unique<cudf::table>();
+  } else {
+    const auto mr = get_output_mr();
+    // Avoid merging floating-point arrays on the host. Copy contiguous batches
+    // directly into the output table when their layouts allow it.
+    if (selectedInputs.size() > 1 &&
+        std::ranges::any_of(
+            outputType_->children(),
+            [](const TypePtr& type) {
+              return type->isArray() &&
+                  (type->childAt(0)->isReal() || type->childAt(0)->isDouble());
+            }) &&
+        std::ranges::none_of(selectedInputs, [](const RowVectorPtr& input) {
+          return input->mayHaveNulls();
+        })) {
+      try {
+        table =
+            tryUploadContiguousBatches(selectedInputs, totalSize, stream, mr);
+      } catch (const rmm::out_of_memory&) {
+        // The generic upload can still fall back to merging on the host.
+      }
+      if (!table) {
+        try {
+          std::vector<std::unique_ptr<cudf::table>> deviceBatches;
+          deviceBatches.reserve(selectedInputs.size());
+          for (const auto& input : selectedInputs) {
+            auto batch = with_arrow::toCudfTable(
+                input, pool, stream, mr, timestampTimeZone_);
+            VELOX_CHECK_NOT_NULL(batch);
+            deviceBatches.push_back(std::move(batch));
+          }
+          table = concatenateTables(std::move(deviceBatches), stream, mr);
+        } catch (const rmm::out_of_memory&) {
+          // The uploaded batches have been released. Retry with one import
+          // after merging the original inputs on the host.
+        }
+      }
+    }
+    if (!table) {
+      auto input = mergeRowVectors(selectedInputs, pool);
+      table =
+          with_arrow::toCudfTable(input, pool, stream, mr, timestampTimeZone_);
+    }
+    VELOX_CHECK_NOT_NULL(table);
+  }
+
+  const auto outputRows =
+      outputType_->size() == 0 ? totalSize : table->num_rows();
+  auto output = std::make_shared<CudfVector>(
+      pool, outputType_, outputRows, std::move(table), stream);
   inputs_.erase(inputs_.begin(), inputs_.begin() + selectedInputs.size());
   currentOutputSize_ -= totalSize;
-
-  // Early return if no input
-  if (input->size() == 0) {
-    return nullptr;
-  }
-
-  // Get a stream from the global stream pool
-  auto stream = cudfGlobalStreamPool().get_stream();
-
-  // cuDF tables with zero columns cannot represent a row count, so we
-  // create a CudfVector directly with an empty table, preserving the
-  // logical row count. This mirrors the zero-column handling in
-  // CudfToVelox::doGetOutput().
-  RowVectorPtr output;
-  if (input->childrenSize() == 0) {
-    auto emptyTable = std::make_unique<cudf::table>();
-    output = std::make_shared<CudfVector>(
-        input->pool(),
-        outputType_,
-        input->size(),
-        std::move(emptyTable),
-        stream);
-  } else {
-    // Convert RowVector to cudf table.  toCudfTable synchronizes the stream
-    // internally before releasing Arrow host buffers, so no additional sync
-    // is needed here.
-    auto tbl = with_arrow::toCudfTable(
-        input, input->pool(), stream, get_output_mr(), timestampTimeZone_);
-
-    VELOX_CHECK_NOT_NULL(tbl);
-
-    // Return a CudfVector that owns the cudf table
-    const auto size = tbl->num_rows();
-
-    output = std::make_shared<CudfVector>(
-        input->pool(), outputType_, size, std::move(tbl), stream);
-  }
   common::testutil::TestValue::adjust(
       "facebook::velox::cudf_velox::CudfFromVelox::doGetOutput", &output);
   return output;

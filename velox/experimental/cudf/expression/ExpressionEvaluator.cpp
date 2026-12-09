@@ -335,6 +335,51 @@ const CudfExpressionEvaluatorEntry* findBestEvaluator(
   return best;
 }
 
+#ifdef VELOX_ENABLE_CUVS_DISTANCE
+bool containsVectorDistanceCall(const core::TypedExprPtr& expr) {
+  if (expr->isCallKind()) {
+    // Presto function names may have a registration prefix.
+    const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+    if (name.ends_with("cosine_similarity") || name.ends_with("l2_squared") ||
+        name.ends_with("dot_product")) {
+      return true;
+    }
+  }
+  return std::ranges::any_of(expr->inputs(), containsVectorDistanceCall);
+}
+
+// Returns true if the GPU would evaluate a distance call in 'expr' on rows the
+// CPU skips. A size mismatch on such a row is not an error on the CPU, but the
+// GPU evaluates every input on every row and fails the batch.
+// - AND and OR: ConjunctExpr masks errors on rows another input decides.
+// - A default-null function skips rows where another argument is NULL, so
+//   c0 + dot_product(a, b) never evaluates the distance where c0 is NULL.
+// - IF, SWITCH and COALESCE evaluate later arguments only on selected rows.
+bool vectorDistanceNeedsCpu(const core::TypedExprPtr& expr) {
+  if (!expr->isCallKind()) {
+    return false;
+  }
+  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  const auto& inputs = expr->inputs();
+  if (name == "and" || name == "or") {
+    return std::ranges::any_of(inputs, containsVectorDistanceCall);
+  }
+  if (name == "if" || name == "switch" || name == "coalesce") {
+    return inputs.size() > 1 &&
+        std::any_of(
+               inputs.begin() + 1, inputs.end(), containsVectorDistanceCall);
+  }
+  size_t nonConstantOrNullInputs{0};
+  for (const auto& input : inputs) {
+    nonConstantOrNullInputs += !input->isConstantKind() ||
+        input->asUnchecked<core::ConstantTypedExpr>()->isNull();
+  }
+  return nonConstantOrNullInputs >= 2 &&
+      std::ranges::any_of(inputs, containsVectorDistanceCall);
+}
+
+#endif
+
 // Returns true if the tree holds a CAST from VARCHAR, which fails on a string
 // that spells no value of the target type; a TRY_CAST gives NULL instead.
 bool containsFailingCastFromVarchar(const core::TypedExprPtr& expr) {
@@ -410,6 +455,15 @@ bool canBeEvaluatedByCudf(
             expr->toString()));
     return false;
   }
+
+#ifdef VELOX_ENABLE_CUVS_DISTANCE
+  if (vectorDistanceNeedsCpu(expr)) {
+    LOG_FALLBACK(
+        fmt::format(
+            "Distance call requires lazy row selection: {}", expr->toString()));
+    return false;
+  }
+#endif
 
   for (const auto& input : expr->inputs()) {
     if (input->isConstantKind() || input->isInputKind()) {
@@ -4274,6 +4328,16 @@ bool canJoinFilterRunOnGpu(
         "only the pairs the join matches");
     return false;
   }
+#ifdef VELOX_ENABLE_CUVS_DISTANCE
+  // GPU precomputation can raise a size mismatch on rows outside the CPU
+  // join's filter input.
+  if (containsVectorDistanceCall(checked)) {
+    LOG_FALLBACK(
+        "Vector distances in a join filter stay on the CPU to preserve "
+        "Velox filter evaluation");
+    return false;
+  }
+#endif
   return canOptimizedExprRunOnGpu(checked, queryCtx);
 }
 
