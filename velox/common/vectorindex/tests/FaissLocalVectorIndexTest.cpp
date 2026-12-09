@@ -32,6 +32,10 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
 
+#ifdef VELOX_ENABLE_CUVS_KMEANS
+#include "velox/experimental/cuvs/CuvsKMeans.h"
+#endif
+
 namespace facebook::velox::common::vectorindex {
 namespace {
 
@@ -117,10 +121,8 @@ TEST_F(FaissLocalVectorIndexTest, searchOptions) {
   EXPECT_THAT(ids, testing::ElementsAre(10));
 }
 
-// trainCentroids returns the requested number of unit-length centroids, the
-// same for the same embeddings on the same number of threads, whether it trains
-// in one level or, for more clusters than the codec options allow, in two.
-// Fewer embeddings than clusters give one centroid per embedding.
+// Training returns the requested number of unit-length centroids in one or
+// two levels. Fewer embeddings than clusters give one centroid per embedding.
 TEST_F(FaissLocalVectorIndexTest, trainCentroids) {
   constexpr int32_t kDimension{8};
   const CodecOptions options{.maxFlatClusters = 100};
@@ -145,6 +147,12 @@ TEST_F(FaissLocalVectorIndexTest, trainCentroids) {
         numThreads);
   };
 
+#ifdef VELOX_ENABLE_CUVS_KMEANS
+  const bool gpuAvailable = cuvs_velox::CuvsKMeans::create() != nullptr;
+#else
+  const bool gpuAvailable = false;
+#endif
+
   for (const auto& [numClusters, numThreads] :
        {std::pair<int64_t, int32_t>{16, 1},
         {options.maxFlatClusters + 50, 1},
@@ -162,7 +170,9 @@ TEST_F(FaissLocalVectorIndexTest, trainCentroids) {
       }
       EXPECT_NEAR(1, norm, 1e-5);
     }
-    EXPECT_EQ(centroids, train(numClusters, numThreads));
+    if (!gpuAvailable || numClusters >= kNumEmbeddings) {
+      EXPECT_EQ(centroids, train(numClusters, numThreads));
+    }
   }
 }
 

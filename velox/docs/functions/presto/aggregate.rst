@@ -1116,8 +1116,8 @@ These functions are available when Velox is built with FAISS
 
     * ``embedding`` (ARRAY(REAL)): all embeddings must have the same, non-zero
       length and must not contain null, NaN or infinite elements.
-    * ``id`` (BIGINT): orders the embeddings before the k-means, so the result
-      does not depend on the order of rows, if the ids are distinct.
+    * ``id`` (BIGINT): orders the embeddings before training. With distinct IDs
+      and a fixed CPU thread count, CPU results are independent of row order.
     * ``num_clusters`` (BIGINT): a positive constant. A group with fewer
       embeddings gets one cluster per embedding.
     * ``metric`` (VARCHAR): a constant. Supported values: ``'cosine'``, for
@@ -1134,8 +1134,10 @@ These functions are available when Velox is built with FAISS
         by about sqrt(``num_clusters``) / 2.
 
     Rows with a null ``embedding`` or ``id`` are ignored. The k-means runs over
-    all of the group's embeddings, so a large group is best sampled first. It
-    runs on the number of threads in the ``vector_index_train_threads`` session
+    all of the group's embeddings, so a large group is best sampled first.
+    When Velox is built with ``VELOX_ENABLE_FAISS_GPU`` and a supported GPU is
+    available, training uses cuVS. GPU results can vary between runs with the
+    same input. CPU training uses the ``vector_index_train_threads`` session
     property, 1 by default.
 
     Example::

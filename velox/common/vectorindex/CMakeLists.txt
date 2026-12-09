@@ -62,6 +62,11 @@ if(VELOX_ENABLE_FAISS)
     OpenMP::OpenMP_CXX
   )
 
+  if(VELOX_ENABLE_FAISS_GPU)
+    velox_compile_definitions(velox_vector_index PRIVATE VELOX_ENABLE_CUVS_KMEANS)
+    velox_link_libraries(velox_vector_index velox_cuvs_kmeans)
+  endif()
+
   if(${VELOX_BUILD_TESTING})
     add_subdirectory(tests)
   endif()

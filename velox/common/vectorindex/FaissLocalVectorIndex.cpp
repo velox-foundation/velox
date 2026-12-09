@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <span>
 #include <tuple>
 
 #include <faiss/Clustering.h>
@@ -37,11 +38,19 @@
 #include <faiss/impl/zerocopy_io.h>
 #include <faiss/index_io.h>
 #include <faiss/invlists/InvertedLists.h>
+#include <folly/Function.h>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/vectorindex/CallbackWriter.h"
 #include "velox/common/vectorindex/FaissThreads.h"
+
+#ifdef VELOX_ENABLE_CUVS_KMEANS
+#include <glog/logging.h>
+#include <raft/util/cuda_rt_essentials.hpp>
+#include <rmm/error.hpp>
+#include "velox/experimental/cuvs/CuvsKMeans.h"
+#endif
 
 namespace facebook::velox::common::vectorindex {
 
@@ -214,12 +223,14 @@ namespace {
 
 // Clusters 'numPoints' points of 'dimension' floats at 'points', normalized
 // to length 1, into 'numClusters' clusters, at most 'numPoints', with
-// spherical k-means. Returns the centroids one after another.
-std::vector<float> sphericalKMeans(
+// spherical k-means. Returns the centroids or writes nearest centroid IDs.
+std::vector<float> cpuSphericalKMeans(
     int32_t dimension,
     int64_t numClusters,
     const float* points,
-    int64_t numPoints) {
+    int64_t numPoints,
+    std::span<int64_t> assignments) {
+  faiss::IndexFlatIP index(dimension);
   faiss::ClusteringParameters parameters;
   parameters.spherical = true;
   // The caller chooses the training points, so FAISS neither samples them nor
@@ -227,37 +238,40 @@ std::vector<float> sphericalKMeans(
   parameters.min_points_per_centroid = 1;
   parameters.max_points_per_centroid = std::numeric_limits<int>::max();
   faiss::Clustering clustering(dimension, numClusters, parameters);
-  faiss::IndexFlatIP index(dimension);
   clustering.train(numPoints, points, index);
+  if (!assignments.empty()) {
+    std::vector<float> scores(numPoints);
+    index.search(numPoints, points, 1, scores.data(), assignments.data());
+    return {};
+  }
   return std::move(clustering.centroids);
 }
+
+using KMeansTrainer = folly::FunctionRef<std::vector<float>(
+    int32_t dimension,
+    int64_t numClusters,
+    const float* points,
+    int64_t numPoints,
+    std::span<int64_t> assignments)>;
 
 // Trains 'numClusters' centroids, fewer than 'embeddings', in two levels (see
 // FaissLocalVectorIndex::trainCentroids).
 std::vector<float> twoLevelSphericalKMeans(
     int64_t numClusters,
-    const Embeddings& embeddings) {
+    const Embeddings& embeddings,
+    KMeansTrainer train,
+    bool parallelFineTraining) {
   const auto dimension = embeddings.dimension();
   const auto numPoints = embeddings.size();
-  const auto coarse = sphericalKMeans(
-      dimension,
-      static_cast<int64_t>(std::ceil(std::sqrt(numClusters))),
-      embeddings.data(),
-      numPoints);
-  const int64_t numCoarse = coarse.size() / dimension;
-
-  std::vector<faiss::idx_t> assignment(numPoints);
-  {
-    std::vector<float> scores(numPoints);
-    faiss::IndexFlatIP index(dimension);
-    index.add(numCoarse, coarse.data());
-    index.search(
-        numPoints, embeddings.data(), 1, scores.data(), assignment.data());
-  }
+  const auto numCoarse =
+      static_cast<int64_t>(std::ceil(std::sqrt(numClusters)));
+  std::vector<int64_t> assignment(numPoints);
+  train(dimension, numCoarse, embeddings.data(), numPoints, assignment);
 
   // Groups the embeddings by coarse cluster, in their order within each.
   std::vector<int64_t> offsets(numCoarse + 1, 0);
   for (auto cluster : assignment) {
+    VELOX_CHECK(0 <= cluster && cluster < numCoarse);
     ++offsets[cluster + 1];
   }
   std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
@@ -279,39 +293,47 @@ std::vector<float> twoLevelSphericalKMeans(
   const auto boundary = [&](int64_t i) {
     return numClusters * offsets[i] / numPoints;
   };
-  // Threads take coarse clusters one at a time because their sizes differ.
-  // An exception must not leave the parallel region, so the first one stops
-  // the others and is rethrown after it.
   std::vector<std::vector<float>> fine(numCoarse);
-  std::atomic<int64_t> nextCluster{0};
-  std::exception_ptr error;
-  std::mutex errorMutex;
+  const auto trainFine = [&](int64_t i) {
+    const auto share = boundary(i + 1) - boundary(i);
+    if (share > 0) {
+      fine[i] = train(
+          dimension,
+          share,
+          grouped.data() + offsets[i] * dimension,
+          offsets[i + 1] - offsets[i],
+          {});
+    }
+  };
+  if (parallelFineTraining) {
+    // CPU workers take coarse clusters one at a time because they differ in
+    // size. The first exception stops them and is rethrown after the region.
+    std::atomic<int64_t> nextCluster{0};
+    std::exception_ptr error;
+    std::mutex errorMutex;
 #pragma omp parallel
-  {
-    // Each thread trains its coarse clusters on itself alone.
-    FaissThreads singleThreaded{1};
-    for (auto i = nextCluster++; i < numCoarse; i = nextCluster++) {
-      const auto share = boundary(i + 1) - boundary(i);
-      if (share == 0) {
-        continue;
-      }
-      try {
-        fine[i] = sphericalKMeans(
-            dimension,
-            share,
-            grouped.data() + offsets[i] * dimension,
-            offsets[i + 1] - offsets[i]);
-      } catch (...) {
-        std::lock_guard<std::mutex> lock(errorMutex);
-        if (!error) {
-          error = std::current_exception();
+    {
+      FaissThreads singleThreaded{1};
+      for (auto i = nextCluster++; i < numCoarse; i = nextCluster++) {
+        try {
+          trainFine(i);
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(errorMutex);
+          if (!error) {
+            error = std::current_exception();
+          }
+          nextCluster = numCoarse;
         }
-        nextCluster = numCoarse;
       }
     }
-  }
-  if (error) {
-    std::rethrow_exception(error);
+    if (error) {
+      std::rethrow_exception(error);
+    }
+  } else {
+    // GPU training reuses the same cuVS resources for each group.
+    for (int64_t i = 0; i < numCoarse; ++i) {
+      trainFine(i);
+    }
   }
 
   std::vector<float> centroids;
@@ -349,15 +371,46 @@ std::vector<float> FaissLocalVectorIndex::trainCentroids(
   }
 
   RuntimeStatWallTimer timer{TrainStats::kWallNanos};
-  FaissThreads threads{numThreads};
   switch (metric) {
-    case VectorIndexMetric::kCosine:
-      return twoLevel ? twoLevelSphericalKMeans(numClusters, embeddings)
-                      : sphericalKMeans(
-                            embeddings.dimension(),
-                            numClusters,
-                            embeddings.data(),
-                            embeddings.size());
+    case VectorIndexMetric::kCosine: {
+      const auto train = [&](KMeansTrainer trainer, bool parallelFineTraining) {
+        return twoLevel
+            ? twoLevelSphericalKMeans(
+                  numClusters, embeddings, trainer, parallelFineTraining)
+            : trainer(
+                  embeddings.dimension(),
+                  numClusters,
+                  embeddings.data(),
+                  embeddings.size(),
+                  {});
+      };
+#ifdef VELOX_ENABLE_CUVS_KMEANS
+      try {
+        if (auto gpu = cuvs_velox::CuvsKMeans::create()) {
+          return train(
+              [&](int32_t dimension,
+                  int64_t clusters,
+                  const float* points,
+                  int64_t numPoints,
+                  std::span<int64_t> assignments) {
+                return gpu->train(
+                    dimension, clusters, points, numPoints, assignments);
+              },
+              false);
+        }
+      } catch (const rmm::out_of_memory& error) {
+        LOG(WARNING) << "Retrying vector index training on the CPU after cuVS "
+                        "ran out of GPU memory: "
+                     << error.what();
+      } catch (const raft::cuda_error& error) {
+        LOG(WARNING)
+            << "Retrying vector index training on the CPU after GPU failure: "
+            << error.what();
+      }
+#endif
+      FaissThreads threads{numThreads};
+      return train(cpuSphericalKMeans, true);
+    }
   }
   VELOX_UNREACHABLE();
 }

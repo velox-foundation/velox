@@ -88,7 +88,7 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
     /// The number of embeddings it trains on.
     static constexpr std::string_view kEmbeddings{"trainEmbeddings"};
 
-    /// The number of threads it trains on.
+    /// The configured number of CPU training threads.
     static constexpr std::string_view kThreads{"trainThreads"};
 
     /// The number of levels it trains in: 1, or 2 for more clusters than the
@@ -99,15 +99,16 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
     static constexpr std::string_view kWallNanos{"trainWallNanos"};
   };
 
-  /// Clusters 'embeddings' with k-means on 'numThreads' threads and returns the
-  /// centroids, one after another, normalized for 'metric'. The embeddings
-  /// must be normalized for 'metric' (see EmbeddingNormalizer). Returns
-  /// min('numClusters', number of embeddings) centroids; with no more
-  /// embeddings than clusters, the centroids are the embeddings. The same
-  /// embeddings in the same order give the same centroids on the same number
-  /// of threads. For kCosine the k-means is spherical: an embedding goes to the
-  /// centroid with the largest inner product, and each centroid is the
-  /// normalized mean of its embeddings.
+  /// Clusters 'embeddings' with k-means and returns the centroids, one after
+  /// another, normalized for 'metric'. The embeddings must be normalized for
+  /// 'metric' (see EmbeddingNormalizer). Returns min('numClusters', number of
+  /// embeddings) centroids; with no more embeddings than clusters, the
+  /// centroids are the embeddings. For kCosine, training uses spherical
+  /// k-means with inner product and unit-normalized centroids.
+  ///
+  /// CPU training uses 'numThreads' threads and is reproducible for the same
+  /// ordered embeddings and thread count. Parallel floating-point sums in GPU
+  /// training can yield different centroids for the same input.
   ///
   /// More than 'options.maxFlatClusters' clusters train in two levels: about
   /// sqrt('numClusters') coarse clusters, then within each a share of

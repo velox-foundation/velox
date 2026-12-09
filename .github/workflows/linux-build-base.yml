@@ -623,6 +623,7 @@ jobs:
               - 'velox/exec/VectorSearch*'
               - 'velox/exec/tests/VectorSearch*'
               - 'velox/experimental/cudf/exec/ToCudf.*'
+              - 'velox/experimental/cuvs/**'
               - 'velox/functions/prestosql/aggregates/VectorIndex*'
 
       - name: Install cuVS Build Dependencies
@@ -647,7 +648,7 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-linux-adapters-gcc
 
-      - name: Build FAISS GPU
+      - name: Build FAISS GPU and Velox vector index tests
         if: steps.changes.outputs.faiss-gpu == 'true'
         env:
           MAKEFLAGS: NUM_THREADS=32 MAX_HIGH_MEM_JOBS=12 MAX_LINK_JOBS=12
@@ -675,7 +676,7 @@ jobs:
           ccache -sz
           make release \
             EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS[*]}" \
-            TARGETS="faiss"
+            TARGETS="faiss velox_vector_index_test"
           ccache -s
 
   ubuntu-debug:

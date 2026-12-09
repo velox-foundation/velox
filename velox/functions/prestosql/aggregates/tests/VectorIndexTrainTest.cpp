@@ -138,7 +138,8 @@ TEST_F(VectorIndexTrainTest, clusters) {
 // holds gives the same codec whatever the order of its rows.
 TEST_F(VectorIndexTrainTest, manyEmbeddings) {
   constexpr int32_t kSize{20'000};
-  // Embedding i points near (1, 0) for even i and near (0, 1) for odd i.
+  // Use axis vectors so that even parallel sums are exact. This isolates the
+  // effect of row order on the codec from floating-point rounding in k-means.
   const auto makeData = [&](bool reverse) {
     const auto rowAt = [&](auto row) {
       return reverse ? kSize - 1 - row : row;
@@ -148,15 +149,18 @@ TEST_F(VectorIndexTrainTest, manyEmbeddings) {
             kSize,
             [](auto) { return 2; },
             [&](auto index) {
-              const auto i = rowAt(index / 2);
-              const float small = 0.001f * (i % 7);
-              return (index % 2 == 0) == (i % 2 == 0) ? 1.0f : small;
+              return index % 2 == rowAt(index / 2) % 2 ? 1.0f : 0.0f;
             }),
         makeFlatVector<int64_t>(kSize, rowAt),
     });
   };
   const auto verify = [&](const auto&, const auto& clusters) {
     EXPECT_EQ(2, clusters.size());
+    const auto [x, xScore] = nearest(clusters, {1, 0});
+    const auto [y, yScore] = nearest(clusters, {0, 1});
+    EXPECT_NE(x, y);
+    EXPECT_FLOAT_EQ(1, xScore);
+    EXPECT_FLOAT_EQ(1, yScore);
   };
   EXPECT_EQ(
       testTrain(makeData(false), /*numClusters=*/2, /*groupBy=*/false, verify),
