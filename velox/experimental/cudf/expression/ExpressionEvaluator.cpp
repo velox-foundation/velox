@@ -4328,6 +4328,16 @@ bool canJoinFilterRunOnGpu(
         "only the pairs the join matches");
     return false;
   }
+#ifdef VELOX_ENABLE_CUVS_DISTANCE
+  // GPU precomputation can raise a size mismatch on rows outside the CPU
+  // join's filter input.
+  if (containsVectorDistanceCall(checked)) {
+    LOG_FALLBACK(
+        "Vector distances in a join filter stay on the CPU to preserve "
+        "Velox filter evaluation");
+    return false;
+  }
+#endif
   return canOptimizedExprRunOnGpu(checked, queryCtx);
 }
 

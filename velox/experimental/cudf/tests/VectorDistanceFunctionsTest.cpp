@@ -20,8 +20,8 @@
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/functions/Registerer.h"
-#include "velox/functions/prestosql/DistanceFunctions.h"
+#include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 
 #include <fmt/format.h>
@@ -38,30 +38,12 @@ using namespace facebook::velox;
 
 namespace {
 
-template <template <typename> class Function, typename T>
-void registerCpuReference(const char* name) {
-  registerFunction<Function, T, Array<T>, Array<T>>(
-      {fmt::format("cpu_{}", name)});
-}
-
 class CudfVectorDistanceFunctionsTest
     : public cudf_velox::CudfFunctionBaseTest {
  protected:
   static void SetUpTestCase() {
     parse::registerTypeResolver();
     functions::prestosql::registerAllScalarFunctions();
-    // Regular Presto registrations can also use cuVS. Register the FAISS
-    // implementations directly so the reference always runs on the CPU.
-    registerCpuReference<functions::CosineSimilarityFunctionFloatArray, float>(
-        "cosine_similarity");
-    registerCpuReference<functions::CosineSimilarityFunctionArray, double>(
-        "cosine_similarity");
-    registerCpuReference<functions::DotProductFloatArray, float>("dot_product");
-    registerCpuReference<functions::DotProductArray, double>("dot_product");
-    registerCpuReference<functions::L2SquaredFunctionFloatArray, float>(
-        "l2_squared");
-    registerCpuReference<functions::L2SquaredFunctionDoubleArray, double>(
-        "l2_squared");
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
     cudf_velox::CudfConfig::getInstance().allowCpuFallback = false;
     cudf_velox::registerCudf();
@@ -116,7 +98,7 @@ class CudfVectorDistanceFunctionsTest
   void assertMatchesCpu(const std::string& sql, const RowVectorPtr& input) {
     SCOPED_TRACE(sql);
     const auto rowType = asRowType(input->type());
-    auto exprSet = compileExpression("cpu_" + sql, rowType);
+    auto exprSet = compileExpression(sql, rowType);
     const auto expected =
         functions::test::FunctionBaseTest::evaluate(*exprSet, input);
     const auto actual = evaluate(makeTypedExpr(sql, rowType), input);
@@ -277,6 +259,42 @@ TEST_F(CudfVectorDistanceFunctionsTest, nullArgumentSkipsDistanceOnCpu) {
   auto result = functions::test::FunctionBaseTest::evaluate(*exprSet, input);
   facebook::velox::test::assertEqualVectors(
       makeNullableFlatVector<double>({std::nullopt, 7.0}), result);
+}
+
+TEST_F(CudfVectorDistanceFunctionsTest, innerJoinFilterSkipsUnmatchedRows) {
+  const auto probe = makeRowVector(
+      {"p_key", "v"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeArrayVector<float>({{1, 2}, {1, 2, 3}})});
+  const auto build = makeNamedRowVector("b_key", makeFlatVector<int64_t>({1}));
+  const auto filter = fmt::format(
+      "dot_product(v, {}) > cast(0 as real)", arrayLiteral<float>({1, 1}));
+  EXPECT_TRUE(
+      cudf_velox::canExprRunOnGpu(
+          makeTypedExpr(filter, probe->rowType()),
+          execCtx_.queryCtx(),
+          pool()));
+
+  exec::test::PlanBuilder builder;
+  const auto plan = builder.values({probe})
+                        .hashJoin(
+                            {"p_key"},
+                            {"b_key"},
+                            builder.newPlan().values({build}).planNode(),
+                            filter,
+                            {"p_key", "b_key"},
+                            core::JoinType::kInner)
+                        .planNode();
+  const auto expected = makeRowVector(
+      {"p_key", "b_key"},
+      {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({1})});
+  exec::TaskPtr task;
+  const auto result =
+      exec::test::AssertQueryBuilder(plan)
+          .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, true)
+          .copyResults(pool(), task);
+  facebook::velox::test::assertEqualVectors(expected, result);
+  EXPECT_EQ(task->taskStats().operatorStats().count("HashProbe"), 1);
 }
 
 TEST_F(CudfVectorDistanceFunctionsTest, doubleL2AtFloatRoundingBoundary) {
