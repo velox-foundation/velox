@@ -63,6 +63,20 @@ int32_t indicesOfSetBits(
     Padded<int32_t> indices,
     const A& = {});
 
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+/// Legacy API. Prefer the overload that takes Padded indices.
+template <typename A = xsimd::default_arch>
+int32_t indicesOfSetBits(
+    const uint64_t* bits,
+    int32_t begin,
+    int32_t end,
+    int32_t* indices,
+    const A& arch = {}) {
+  return indicesOfSetBits(
+      bits, begin, end, Padded<int32_t>::assumePadded(indices), arch);
+}
+#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
+
 namespace detail {
 extern int32_t byteSetBits[256][8];
 }
@@ -348,7 +362,7 @@ xsimd::batch<T, A> maskGather(
 // targets without AVX2, each element is read as an int32_t at 'base' plus 2
 // times its index, which can be misaligned.
 // Padding: simd::kPadding bytes after 'base', whose elements are read 4 bytes
-// at a time, and on AVX2 after 'indices', which are loaded 8 at a time.
+// at a time. Not required after 'indices'.
 template <int kScale = sizeof(int16_t), typename A = xsimd::default_arch>
 xsimd::batch<int16_t, A> gather(
     const int16_t* base,

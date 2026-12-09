@@ -1059,16 +1059,15 @@ struct Permute<T, A, 4> {
 template <int kScale, typename A>
 xsimd::batch<int16_t, A> gather(
     const int16_t* base,
-    const int32_t* rawIndices,
+    const int32_t* indices,
     int numIndices,
     const A& arch) {
-  // Padded, as the comment on the declaration requires.
-  const auto indices = Padded<const int32_t>::assumePadded(rawIndices);
+  // Loads only the 'numIndices' indices, so that 'indices' needs no padding.
   auto first = maskGather<int32_t, int32_t, kScale>(
       xsimd::batch<int32_t, A>::broadcast(0),
       leadingMask<int32_t>(numIndices, arch),
       reinterpret_cast<const int32_t*>(base),
-      indices,
+      loadGatherIndices<int32_t, int32_t>(indices, numIndices, arch),
       arch);
   xsimd::batch<int32_t, A> second;
   constexpr int kIndicesBatchSize = xsimd::batch<int32_t, A>::size;
@@ -1077,7 +1076,8 @@ xsimd::batch<int16_t, A> gather(
         xsimd::batch<int32_t, A>::broadcast(0),
         leadingMask<int32_t>(numIndices - kIndicesBatchSize, arch),
         reinterpret_cast<const int32_t*>(base),
-        indices + kIndicesBatchSize,
+        loadGatherIndices<int32_t, int32_t>(
+            indices + kIndicesBatchSize, numIndices - kIndicesBatchSize, arch),
         arch);
   } else {
     second = xsimd::batch<int32_t, A>::broadcast(0);
