@@ -361,11 +361,13 @@ class Murmur3Hash final : public Murmur3Hash32Base {
 
   // Spark hashes both signed zeros as zero and uses Java's canonical NaN bits.
   static uint32_t hashFloat(float input, uint32_t seed) {
-    return hashInt32(input == 0.0f ? 0 : JavaFloatingPoint::bits(input), seed);
+    const auto inputBits = input == 0.0f ? 0 : JavaFloatingPoint::bits(input);
+    return hashInt32(static_cast<int32_t>(inputBits), seed);
   }
 
   static uint32_t hashDouble(double input, uint32_t seed) {
-    return hashInt64(input == 0.0 ? 0 : JavaFloatingPoint::bits(input), seed);
+    const auto inputBits = input == 0.0 ? 0 : JavaFloatingPoint::bits(input);
+    return hashInt64(static_cast<int64_t>(inputBits), seed);
   }
 
   // Spark also has an hashUnsafeBytes2 function, but it was not used at the
