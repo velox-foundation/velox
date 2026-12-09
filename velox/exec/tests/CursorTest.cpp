@@ -19,6 +19,7 @@
 #include <folly/OperationCancelled.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/synchronization/Baton.h>
+#include <gmock/gmock.h>
 #include <barrier>
 #include <thread>
 
@@ -169,12 +170,12 @@ TEST_F(CursorTest, producerCountInitialization) {
   EXPECT_EQ(drainAsync(*cursor), 0);
 }
 
-TEST_F(CursorTest, taskId) {
+TEST_F(CursorTest, taskIdPrefix) {
   auto params = makeParams(/*serialExecution=*/false);
-  params.taskId = "my_task";
+  params.taskIdPrefix = "my_task";
 
   auto cursor = TaskCursor::create(params);
-  EXPECT_EQ(cursor->task()->taskId(), "my_task");
+  EXPECT_THAT(cursor->task()->taskId(), testing::StartsWith("my_task_"));
   EXPECT_EQ(drainSync(*cursor), 30);
 }
 

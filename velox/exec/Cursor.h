@@ -43,9 +43,9 @@ struct CursorParameters {
   /// Optional, created if not present.
   std::shared_ptr<core::QueryCtx> queryCtx{nullptr};
 
-  /// Id of the task the cursor creates. Must be unique among the live tasks of
-  /// 'queryCtx'. If empty, the cursor generates "test_cursor_<N>".
-  std::string taskId;
+  /// Prefix of the id of the task the cursor creates. The id is
+  /// "<taskIdPrefix>_<N>", where N is unique in the process.
+  std::string taskIdPrefix{"test_cursor"};
 
   uint64_t bufferedBytes{512 * 1024};
 
