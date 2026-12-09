@@ -18,6 +18,7 @@
 #include <limits>
 
 #include "velox/experimental/cuvs/CuvsVectorDistance.h"
+#include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 
 namespace facebook::velox::functions::prestosql {
@@ -28,6 +29,11 @@ constexpr vector_size_t kWidth = 512;
 
 class CuvsVectorDistanceTest : public test::FunctionBaseTest {
  protected:
+  static void SetUpTestCase() {
+    test::FunctionBaseTest::SetUpTestCase();
+    registerCuvsVectorDistanceFunctions();
+  }
+
   template <typename T>
   void checkMetrics() {
     auto left = makeArrayVector<T>(
@@ -126,6 +132,27 @@ TEST_F(CuvsVectorDistanceTest, cosineRoundingAndNaNs) {
   subset.updateBounds();
   const auto cpu = evaluate<SimpleVector<float>>(expression, input, subset);
   EXPECT_FLOAT_EQ(cpu->valueAt(3), 1e-9f);
+}
+
+TEST_F(CuvsVectorDistanceTest, registersGpuOverloadsOnlyOnRequest) {
+  if (!detail::hasCudaDevice()) {
+    GTEST_SKIP() << "CUDA device required";
+  }
+
+  const auto input = makeRowVector({
+      makeArrayVector<float>({{1, 0}}),
+      makeArrayVector<float>({{1e-9f, 1}}),
+  });
+  const auto expression = "opt_in_cosine_similarity(c0, c1)";
+
+  registerAllScalarFunctions("opt_in_");
+  const auto cpu = evaluate<SimpleVector<float>>(expression, input);
+  EXPECT_FLOAT_EQ(cpu->valueAt(0), 1e-9f);
+
+  registerCuvsVectorDistanceFunctions("opt_in_");
+  const auto gpu = evaluate<SimpleVector<float>>(expression, input);
+  // Converting the cuVS distance to similarity rounds this value to zero.
+  EXPECT_EQ(gpu->valueAt(0), 0);
 }
 
 TEST_F(CuvsVectorDistanceTest, smallBatchesUseCuvs) {

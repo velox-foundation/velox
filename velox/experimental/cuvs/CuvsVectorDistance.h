@@ -23,10 +23,12 @@
 
 namespace facebook::velox::functions::prestosql {
 
-/// Registers the optional cuVS implementations for the Presto evaluator.
+/// Enables cuVS for the array overloads of Presto cosine_similarity,
+/// dot_product and l2_squared. Link velox_cuvs_vector_distance and call this
+/// after registering the Presto scalar functions with the same prefix.
 void registerCuvsVectorDistanceFunctions(
-    const std::string& prefix,
-    std::string_view defaultOwner);
+    const std::string& prefix = "",
+    std::string_view defaultOwner = {});
 
 namespace detail {
 

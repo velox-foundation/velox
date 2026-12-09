@@ -12,16 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-velox_add_library(
-  velox_cuvs_vector_distance
-  CuvsVectorDistance.cpp
-  CuvsVectorDistance.cu
-  HEADERS
-  CuvsVectorDistance.h
-)
+# Keep the opt-in adapter separate when building a single Velox library.
+velox_base_add_library(velox_cuvs_vector_distance CuvsVectorDistance.cpp CuvsVectorDistance.cu)
 
-velox_compile_definitions(velox_cuvs_vector_distance PRIVATE VELOX_ENABLE_FAISS)
-velox_link_libraries(
+target_compile_definitions(velox_cuvs_vector_distance PRIVATE VELOX_ENABLE_FAISS)
+target_link_libraries(
   velox_cuvs_vector_distance
   velox_expression
   velox_vector

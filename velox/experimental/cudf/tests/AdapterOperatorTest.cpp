@@ -459,6 +459,34 @@ TEST_F(AdapterOperatorTest, fromVeloxCoalescesNullableArrayBatches) {
   facebook::velox::test::assertEqualVectors(expected, result);
 }
 
+TEST_F(AdapterOperatorTest, fromVeloxCoalescesEncodedArrayBatches) {
+  registerAdapterFirst(std::make_unique<AppendingAdapter>());
+  auto arrays = makeArrayVector<float>({{1, 2}, {3}, {4, 5, 6}});
+  auto first = makeRowVector({
+      BaseVector::wrapInDictionary(
+          nullptr, makeIndices(std::vector<vector_size_t>{2, 0, 2}), 3, arrays),
+      makeFlatVector<int64_t>({10, 20, 30}),
+  });
+  auto second = makeRowVector({
+      BaseVector::wrapInConstant(2, 1, arrays),
+      makeFlatVector<int64_t>({40, 50}),
+  });
+  auto plan = PlanBuilder()
+                  .values({first, second})
+                  .project({"c0", "c1 + 1 as id"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {"c0", "id"},
+      {makeArrayVector<float>({{4, 5, 6}, {1, 2}, {4, 5, 6}, {3}, {3}}),
+       makeFlatVector<int64_t>({11, 21, 31, 41, 51})});
+
+  auto result = AssertQueryBuilder(plan)
+                    .serialExecution(true)
+                    .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 5)
+                    .copyResults(pool());
+  facebook::velox::test::assertEqualVectors(expected, result);
+}
+
 TEST_F(AdapterOperatorTest, fromVeloxRetriesAfterBatchImportOom) {
   registerAdapterFirst(std::make_unique<AppendingAdapter>());
   constexpr vector_size_t kRowsPerBatch = 2;

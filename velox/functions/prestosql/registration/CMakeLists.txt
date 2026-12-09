@@ -67,15 +67,6 @@ if(VELOX_ENABLE_FAISS)
   velox_link_libraries(velox_functions_prestosql velox_vector_index)
 endif()
 
-if(VELOX_ENABLE_FAISS AND VELOX_ENABLE_FAISS_GPU)
-  velox_link_libraries(velox_functions_prestosql velox_cuvs_vector_distance)
-  set_property(
-    SOURCE MathematicalFunctionsRegistration.cpp
-    APPEND
-    PROPERTY COMPILE_DEFINITIONS VELOX_ENABLE_CUVS_HOST_DISTANCE
-  )
-endif()
-
 # GCC 12 has a bug where it does not respect "pragma ignore" directives and ends
 # up failing compilation in an openssl header included by a hash-related
 # function.
