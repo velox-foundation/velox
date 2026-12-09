@@ -21,7 +21,7 @@
 #include "velox/functions/prestosql/Rand.h"
 
 #ifdef VELOX_ENABLE_CUVS_HOST_DISTANCE
-#include "velox/functions/prestosql/CuvsVectorDistance.h"
+#include "velox/experimental/cuvs/CuvsVectorDistance.h"
 #endif
 
 namespace facebook::velox::functions {

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/functions/prestosql/CuvsVectorDistance.h"
+#include "velox/experimental/cuvs/CuvsVectorDistance.h"
 
 #include <cuda_runtime_api.h>
 #include <cuvs/distance/distance.hpp>

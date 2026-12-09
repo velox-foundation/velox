@@ -23,6 +23,7 @@
 
 namespace facebook::velox::functions::prestosql {
 
+/// Registers the optional cuVS implementations for the Presto evaluator.
 void registerCuvsVectorDistanceFunctions(
     const std::string& prefix,
     std::string_view defaultOwner);

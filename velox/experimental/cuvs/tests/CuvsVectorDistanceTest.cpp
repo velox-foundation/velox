@@ -17,7 +17,7 @@
 #include <cmath>
 #include <limits>
 
-#include "velox/functions/prestosql/CuvsVectorDistance.h"
+#include "velox/experimental/cuvs/CuvsVectorDistance.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 
 namespace facebook::velox::functions::prestosql {

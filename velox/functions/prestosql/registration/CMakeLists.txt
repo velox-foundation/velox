@@ -68,6 +68,7 @@ if(VELOX_ENABLE_FAISS)
 endif()
 
 if(VELOX_ENABLE_FAISS AND VELOX_ENABLE_FAISS_GPU)
+  velox_link_libraries(velox_functions_prestosql velox_cuvs_vector_distance)
   set_property(
     SOURCE MathematicalFunctionsRegistration.cpp
     APPEND

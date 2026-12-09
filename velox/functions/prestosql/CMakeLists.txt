@@ -177,11 +177,6 @@ if(VELOX_ENABLE_FAISS)
   velox_compile_definitions(velox_functions_prestosql_impl PRIVATE VELOX_ENABLE_FAISS)
 endif()
 
-if(VELOX_ENABLE_FAISS AND VELOX_ENABLE_FAISS_GPU)
-  velox_sources(velox_functions_prestosql_impl PRIVATE CuvsVectorDistance.cpp CuvsVectorDistance.cu)
-  velox_link_libraries(velox_functions_prestosql_impl cuvs::cuvs rmm::rmm CUDA::cudart)
-endif()
-
 if(VELOX_ENABLE_GEO)
   add_subdirectory(geospatial)
 
