@@ -32,6 +32,7 @@ velox_add_library(
   Exchange.cpp
   InMemoryExchangeClient.cpp
   ExchangeQueue.cpp
+  ExchangeRowFilter.cpp
   ExchangeSink.cpp
   ExchangeSource.cpp
   ExchangeTransportRegistry.cpp
@@ -152,6 +153,7 @@ velox_add_library(
   InMemoryExchangeClient.h
   ExchangeFactory.h
   ExchangeQueue.h
+  ExchangeRowFilter.h
   ExchangeSink.h
   ExchangeSource.h
   ExchangeTransportRegistry.h
