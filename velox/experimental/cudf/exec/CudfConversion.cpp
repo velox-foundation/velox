@@ -236,7 +236,10 @@ std::unique_ptr<cudf::table> tryUploadContiguousBatches(
   }
   stream.sync();
   finishCopiesOnError.dismiss();
-  return std::make_unique<cudf::table>(std::move(columns));
+  auto table = std::make_unique<cudf::table>(std::move(columns));
+  common::testutil::TestValue::adjust(
+      "facebook::velox::cudf_velox::tryUploadContiguousBatches", table.get());
+  return table;
 }
 
 cudf::size_type preferredGpuBatchSizeRows(

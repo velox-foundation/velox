@@ -23,6 +23,7 @@
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/exec/FilterProject.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -425,11 +426,24 @@ TEST_F(AdapterOperatorTest, fromVeloxCoalescesContiguousArrayBatches) {
        makeArrayVector<double>({{5}, {6, 7}, {8}, {}, {14, 15, 16}}),
        makeFlatVector<int64_t>({11, 21, 31, 41, 51}),
        makeArrayVector<float>({{}, {}, {}, {}, {}})});
+  constexpr vector_size_t kRows{5};
+#ifndef NDEBUG
+  int directUploads = 0;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::cudf_velox::tryUploadContiguousBatches",
+      std::function<void(cudf::table*)>([&](cudf::table* table) {
+        ++directUploads;
+        EXPECT_EQ(table->num_rows(), kRows);
+      }));
+#endif
   auto result = AssertQueryBuilder(plan)
                     .serialExecution(true)
-                    .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 5)
+                    .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kRows)
                     .copyResults(pool());
   facebook::velox::test::assertEqualVectors(expected, result);
+#ifndef NDEBUG
+  EXPECT_EQ(directUploads, 1);
+#endif
 }
 
 TEST_F(AdapterOperatorTest, fromVeloxCoalescesNullableArrayBatches) {
