@@ -370,6 +370,12 @@ TEST_F(XxHash64Test, simd) {
   runSIMDHashAndAssert<std::string>("Spark", -4294468057691064905, 33);
   runSIMDHashAndAssert<float>(1, 700633588856507837, 77);
   runSIMDHashAndAssert<double>(1, -2162451265447482029, 1000);
+  runSIMDHashAndAssert<float>(
+      std::bit_cast<float>(uint32_t{0x7fc00001}), 2692338816207849720, 77);
+  runSIMDHashAndAssert<double>(
+      std::bit_cast<double>(uint64_t{0x7ff8000000000001}),
+      -3127944061524951246,
+      1000);
   runSIMDHashAndAssert<Timestamp>(
       Timestamp::fromMicros(12345678), 782671362992292307, 1000);
 

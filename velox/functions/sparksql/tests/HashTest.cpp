@@ -320,6 +320,10 @@ TEST_F(HashTest, simd) {
   runSIMDHashAndAssert<std::string>("Spark", 228093765, 33);
   runSIMDHashAndAssert<float>(1, -466301895, 77);
   runSIMDHashAndAssert<double>(1, -460888942, 1000, 32);
+  runSIMDHashAndAssert<float>(
+      std::bit_cast<float>(uint32_t{0x7fc00001}), -349261430, 77);
+  runSIMDHashAndAssert<double>(
+      std::bit_cast<double>(uint64_t{0x7ff8000000000001}), -1281358385, 1000);
   runSIMDHashAndAssert<Timestamp>(
       Timestamp::fromMicros(12345678), 1402875301, 1000);
 
