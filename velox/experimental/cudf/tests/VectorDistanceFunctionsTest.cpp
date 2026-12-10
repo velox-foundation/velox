@@ -368,6 +368,29 @@ TEST_F(CudfVectorDistanceFunctionsTest, mixedDimensionsNullsAndNaNs) {
   check.template operator()<double>();
 }
 
+TEST_F(CudfVectorDistanceFunctionsTest, fixedWidthAcrossBlocks) {
+  // The layout inspection uses 128 threads per block.
+  constexpr vector_size_t kRows{257};
+  constexpr vector_size_t kDimensions{8};
+  const auto makeColumn = [&](int seed) {
+    std::mt19937 generator(seed);
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    return makeArrayVector<float>(
+        kRows,
+        [](auto) { return kDimensions; },
+        [&](auto) { return distribution(generator); });
+  };
+  const auto input = makeRowVector({makeColumn(4), makeColumn(5)});
+  const auto literal = arrayLiteral<float>(
+      {0.5f, -0.25f, 1.0f, 0.0f, 2.0f, -1.5f, 0.75f, 0.125f});
+
+  for (const auto* function : kFunctions) {
+    assertMatchesCpu(fmt::format("{}(c0, c1)", function), input);
+    assertMatchesCpu(fmt::format("{}(c0, {})", function, literal), input);
+    assertMatchesCpu(fmt::format("{}({}, c0)", function, literal), input);
+  }
+}
+
 TEST_F(CudfVectorDistanceFunctionsTest, fixedWidthNullableElements) {
   constexpr vector_size_t kRows{67};
   const auto nan = std::numeric_limits<float>::quiet_NaN();
@@ -453,8 +476,10 @@ TEST_F(CudfVectorDistanceFunctionsTest, sizeMismatchThrows) {
 }
 
 TEST_F(CudfVectorDistanceFunctionsTest, doubleColumnColumn) {
-  constexpr vector_size_t kNumRows{200};
-  constexpr vector_size_t kDimensions{32};
+  // More than 1,024 non-null, non-empty rows remain, so the packed DOUBLE
+  // path needs a second tile at this width.
+  constexpr vector_size_t kNumRows{1'200};
+  constexpr vector_size_t kDimensions{1'024};
   const auto input = makeRowVector({
       makeVectors<double>(kNumRows, kDimensions, /*seed=*/11),
       makeVectors<double>(kNumRows, kDimensions, /*seed=*/12),
