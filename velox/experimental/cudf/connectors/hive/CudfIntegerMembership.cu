@@ -37,7 +37,7 @@ namespace facebook::velox::cudf_velox::connector::hive {
 namespace {
 enum class FilterKind { kRange, kBitmap };
 
-template <typename T, FilterKind kKind>
+template <typename T, FilterKind kind>
 struct IntegerMembership {
   const T* values;
   const cudf::bitmask_type* nulls;
@@ -57,7 +57,7 @@ struct IntegerMembership {
     if (nulls && !cudf::bit_is_set(nulls, row + offset)) {
       return nullAllowed;
     }
-    if constexpr (kKind == FilterKind::kRange) {
+    if constexpr (kind == FilterKind::kRange) {
       return values[row] >= minimum && values[row] <= maximum;
     } else {
       const auto index =
@@ -68,7 +68,7 @@ struct IntegerMembership {
     }
   }
 };
-template <FilterKind kKind>
+template <FilterKind kind>
 void applyIntegerFilter(
     const cudf::column_view& input,
     const cudf::column_view& filter,
@@ -91,7 +91,7 @@ void applyIntegerFilter(
   cudf::type_dispatcher(input.type(), [&]<typename T>() {
     if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
       const void* filterData = nullptr;
-      if constexpr (kKind == FilterKind::kBitmap) {
+      if constexpr (kind == FilterKind::kBitmap) {
         filterData = filter.data<uint32_t>();
       }
       auto rows = cuda::counting_iterator<cudf::size_type>{0};
@@ -100,7 +100,7 @@ void applyIntegerFilter(
           rows,
           rows + input.size(),
           output.data<bool>(),
-          IntegerMembership<T, kKind>{
+          IntegerMembership<T, kind>{
               input.data<T>(),
               input.null_mask(),
               input.offset(),
@@ -198,7 +198,7 @@ CudfIntegerHashSet::CudfIntegerHashSet(
           cuco::extent<uint32_t>{
               static_cast<uint32_t>(std::max<size_t>(keys.size(), 1))},
           0.25,
-          cuco::empty_key<Key>{static_cast<Key>(emptyKey)},
+          cuco::empty_key<Key>{emptyKey},
           cuda::std::equal_to<Key>{},
           cuco::linear_probing<1, cuco::default_hash_function<Key>>{},
           cuco::cuda_thread_scope<cuda::thread_scope_device>{},

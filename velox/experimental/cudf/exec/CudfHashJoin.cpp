@@ -426,6 +426,64 @@ void CudfHashJoinBuild::recordInputStats(const CudfVector& input) {
   }
 }
 
+CudfHashJoinFilters CudfHashJoinBuild::makeIntegerDynamicFilters(
+    const std::vector<std::unique_ptr<cudf::table>>& tables,
+    const std::vector<cudf::size_type>& buildKeyIndices,
+    cuda::stream_ref stream) {
+  const auto& config = operatorCtx_->driverCtx()->queryConfig();
+  const auto& defaults = CudfConfig::getInstance();
+  if (!config.hashProbeDynamicFilterPushdownEnabled() ||
+      !config.get<bool>(
+          CudfConfig::kCudfDynamicFilterEnabled,
+          defaults.dynamicFilterEnabled)) {
+    return {};
+  }
+  if (joinNode_->isNullAware() || joinNode_->isNullAsValue() ||
+      !(joinNode_->isInnerJoin() || joinNode_->isLeftSemiFilterJoin() ||
+        joinNode_->isRightSemiFilterJoin() || joinNode_->isRightJoin())) {
+    return {};
+  }
+
+  const auto maxDistinctKeys = config.get<int32_t>(
+      CudfConfig::kCudfDynamicFilterMaxDistinctKeys,
+      defaults.dynamicFilterMaxDistinctKeys);
+  VELOX_USER_CHECK_GE(
+      maxDistinctKeys,
+      0,
+      "{} must be non-negative",
+      CudfConfig::kCudfDynamicFilterMaxDistinctKeys);
+  CudfHashJoinFilters result;
+  int64_t numConstructed = 0;
+  if (auto exact = makeJoinReplacementFilter(
+          *joinNode_, tables, maxDistinctKeys, stream)) {
+    result.byKey.push_back(std::move(exact));
+    result.canReplaceJoin = true;
+    ++numConstructed;
+  } else {
+    const auto& buildType = joinNode_->sources()[1]->outputType();
+    result.byKey.reserve(buildKeyIndices.size());
+    for (auto key = buildKeyIndices.begin(); key != buildKeyIndices.end();
+         ++key) {
+      // Two probe keys may reference the same build column.
+      auto first = std::find(buildKeyIndices.begin(), key, *key);
+      if (first != key) {
+        result.byKey.push_back(result.byKey[first - buildKeyIndices.begin()]);
+      } else {
+        auto bounds =
+            makeKeyBounds(buildType->childAt(*key), tables, *key, stream);
+        numConstructed += bounds != nullptr;
+        result.byKey.push_back(std::move(bounds));
+      }
+    }
+  }
+  if (numConstructed == 0) {
+    return {};
+  }
+  addRuntimeStat(
+      "cudfDynamicFiltersConstructed", RuntimeCounter(numConstructed));
+  return result;
+}
+
 void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
   if (CudfConfig::getInstance().debugEnabled) {
     VLOG(1) << "CudfHashJoinBuild: build batches count: " << inputs.size();
@@ -441,27 +499,27 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
 
   auto stream = cudfGlobalStreamPool().get_stream();
   // Using output_mr here to allow spilling queued up large tables
-  auto tbls = getConcatenatedTableBatched(
+  auto tables = getConcatenatedTableBatched(
       std::move(inputs),
       joinNode_->sources()[1]->outputType(),
       stream,
       get_output_mr());
 
-  for (auto const& tbl : tbls) {
-    VELOX_CHECK_NOT_NULL(tbl);
+  for (const auto& table : tables) {
+    VELOX_CHECK_NOT_NULL(table);
   }
-  if (CudfConfig::getInstance().debugEnabled && !tbls.empty()) {
-    VLOG(1) << "Build table number of columns: " << tbls[0]->num_columns();
-    for (auto i = 0; i < tbls.size(); i++) {
+  if (CudfConfig::getInstance().debugEnabled && !tables.empty()) {
+    VLOG(1) << "Build table number of columns: " << tables[0]->num_columns();
+    for (auto i = 0; i < tables.size(); i++) {
       VLOG(1) << "Build table " << i
-              << ": number of rows: " << tbls[i]->num_rows();
+              << ": number of rows: " << tables[i]->num_rows();
     }
   }
 
-  auto rightKeys = joinNode_->rightKeys();
+  const auto& rightKeys = joinNode_->rightKeys();
 
-  auto buildKeyIndices = std::vector<cudf::size_type>(rightKeys.size());
-  auto buildType = joinNode_->sources()[1]->outputType();
+  std::vector<cudf::size_type> buildKeyIndices(rightKeys.size());
+  const auto& buildType = joinNode_->sources()[1]->outputType();
   for (size_t i = 0; i < buildKeyIndices.size(); i++) {
     buildKeyIndices[i] = static_cast<cudf::size_type>(
         buildType->getChildIdx(rightKeys[i]->name()));
@@ -471,20 +529,20 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
   // hb->left_join(). Semi filter and anti joins use standalone cudf functions
   // (e.g., mixed_left_semi_join, filtered_join) that build hash tables
   // internally, so they don't need this.
-  bool buildHashJoin =
-      (joinNode_->isInnerJoin() || joinNode_->isLeftJoin() ||
-       joinNode_->isRightJoin() || joinNode_->isFullJoin() ||
-       joinNode_->isLeftSemiProjectJoin());
+  const bool buildHashJoin = joinNode_->isInnerJoin() ||
+      joinNode_->isLeftJoin() || joinNode_->isRightJoin() ||
+      joinNode_->isFullJoin() || joinNode_->isLeftSemiProjectJoin();
 
   std::vector<std::shared_ptr<cudf::hash_join>> hashObjects;
-  for (auto i = 0; i < tbls.size(); i++) {
+  hashObjects.reserve(tables.size());
+  for (size_t i = 0; i < tables.size(); ++i) {
     hashObjects.push_back(
-        (buildHashJoin) ? std::make_shared<cudf::hash_join>(
-                              tbls[i]->view().select(buildKeyIndices),
-                              cudf::null_equality::UNEQUAL,
-                              stream,
-                              get_temp_mr())
-                        : nullptr);
+        buildHashJoin ? std::make_shared<cudf::hash_join>(
+                            tables[i]->view().select(buildKeyIndices),
+                            cudf::null_equality::UNEQUAL,
+                            stream,
+                            get_temp_mr())
+                      : nullptr);
     if (buildHashJoin) {
       VELOX_CHECK_NOT_NULL(hashObjects.back());
     }
@@ -498,69 +556,21 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
     }
   }
 
-  std::vector<common::FilterPtr> filters;
-  bool canReplaceJoin = false;
-  const auto& config = operatorCtx_->driverCtx()->queryConfig();
-  const auto& defaults = CudfConfig::getInstance();
-  if (config.hashProbeDynamicFilterPushdownEnabled() &&
-      config.get<bool>(
-          CudfConfig::kCudfDynamicFilterEnabled,
-          defaults.dynamicFilterEnabled) &&
-      (joinNode_->isInnerJoin() || joinNode_->isLeftSemiFilterJoin() ||
-       joinNode_->isRightSemiFilterJoin() || joinNode_->isRightJoin()) &&
-      !joinNode_->isNullAware() && !joinNode_->isNullAsValue()) {
-    const auto limit = config.get<int32_t>(
-        CudfConfig::kCudfDynamicFilterMaxDistinctKeys,
-        defaults.dynamicFilterMaxDistinctKeys);
-    VELOX_USER_CHECK_GE(
-        limit,
-        0,
-        "{} must be non-negative",
-        CudfConfig::kCudfDynamicFilterMaxDistinctKeys);
-    int64_t numConstructed = 0;
-    if (auto exact =
-            makeJoinReplacementFilter(*joinNode_, tbls, limit, stream)) {
-      filters.push_back(std::move(exact));
-      canReplaceJoin = true;
-      ++numConstructed;
-    } else {
-      filters.reserve(buildKeyIndices.size());
-      for (auto key = buildKeyIndices.begin(); key != buildKeyIndices.end();
-           ++key) {
-        // Two probe keys may reference the same build column.
-        auto first = std::find(buildKeyIndices.begin(), key, *key);
-        if (first != key) {
-          filters.push_back(filters[first - buildKeyIndices.begin()]);
-        } else {
-          auto bounds =
-              makeKeyBounds(buildType->childAt(*key), tbls, *key, stream);
-          numConstructed += bounds != nullptr;
-          filters.push_back(std::move(bounds));
-        }
-      }
-    }
-    if (numConstructed > 0) {
-      addRuntimeStat(
-          "cudfDynamicFiltersConstructed", RuntimeCounter(numConstructed));
-    } else {
-      filters.clear();
-    }
-  }
-
+  auto dynamicFilters =
+      makeIntegerDynamicFilters(tables, buildKeyIndices, stream);
   auto buildReadyEvent = std::make_shared<CudaEvent>(cudaEventDisableTiming);
   buildReadyEvent->recordFrom(stream);
 
-  std::vector<std::shared_ptr<cudf::table>> shared_tbls;
-  for (auto& tbl : tbls) {
-    shared_tbls.push_back(std::move(tbl));
+  std::vector<std::shared_ptr<cudf::table>> sharedTables;
+  sharedTables.reserve(tables.size());
+  for (auto& table : tables) {
+    sharedTables.push_back(std::move(table));
   }
-  // set hash table to CudfHashJoinBridge
   getCudfJoinBridge<CudfHashJoinBridge>(*operatorCtx_)
       ->setData(
-          {{std::move(shared_tbls),
+          {{std::move(sharedTables),
             std::move(hashObjects),
-            std::move(filters),
-            canReplaceJoin},
+            std::move(dynamicFilters)},
            stream,
            std::move(buildReadyEvent)});
 }
@@ -659,16 +669,17 @@ void CudfHashJoinProbe::waitForBuildReady(cuda::stream_ref stream) {
 
 void CudfHashJoinProbe::pushdownDynamicFilters() {
   auto* driver = operatorCtx_->driverCtx()->driver;
+  const auto& filters = hashObject_->dynamicFilters;
   const auto numFilters = driver->pushdownFilters(
       this,
       probeKeyChannels_,
-      [&](column_index_t keyIndex) {
-        return hashObject_->filters.at(keyIndex);
+      [&filters](column_index_t keyIndex) {
+        return filters.byKey.at(keyIndex);
       },
-      hashObject_->canReplaceJoin
+      filters.canReplaceJoin
           ? ::facebook::velox::connector::DynamicFilterMode::kFilterRows
           : ::facebook::velox::connector::DynamicFilterMode::kPruneRowGroups);
-  canReplaceWithDynamicFilter_ = numFilters > 0 && hashObject_->canReplaceJoin;
+  canReplaceWithDynamicFilter_ = numFilters > 0 && filters.canReplaceJoin;
 }
 
 void CudfHashJoinProbe::initialize() {
@@ -2584,7 +2595,7 @@ exec::BlockingReason CudfHashJoinProbe::isBlocked(ContinueFuture* future) {
         skipInput_ = true;
       }
     }
-  } else if (!hashObject_->filters.empty()) {
+  } else if (!hashObject_->dynamicFilters.byKey.empty()) {
     pushdownDynamicFilters();
   }
   if ((joinNode_->isRightJoin() || joinNode_->isRightSemiFilterJoin() ||

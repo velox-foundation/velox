@@ -85,8 +85,10 @@ struct CudfConfig {
   /// docs/configs.rst for why, and for what setting only one of them does.
   bool enabled{true};
 
-  /// Process defaults. Each query can override these for cuDF hash joins.
+  /// Process default for dynamic filter generation in cuDF hash joins.
   bool dynamicFilterEnabled{true};
+
+  /// Default maximum number of distinct non-null keys in an exact filter.
   int32_t dynamicFilterMaxDistinctKeys{10'000};
 
   /// Enable debug printing.

@@ -189,6 +189,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   bool hasTimestampSubfieldFilter_{false};
 
  private:
+  // Removes rows rejected by exact dynamic predicates from the decoded table.
   void applyDynamicFilters(
       std::unique_ptr<cudf::table>& table,
       cuda::stream_ref stream);
@@ -327,13 +328,14 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
     // Preserves SQL filter semantics for null probe values.
     bool nullAllowed;
 
-    // Caches uploaded UINT32 bitmap
-    // words.
+    // Device copy of the packed bitmap, reused across probe batches.
     std::unique_ptr<cudf::column> deviceBitmap;
 
     // The CPU bitmask filter's exact representation, copied once to
     // deviceBitmap.
     std::vector<uint32_t> bitmap{};
+
+    // Key represented by bit zero of the bitmap.
     int64_t bitmapMinimum{0};
 
     // Sparse filters retain one hash table across decoded batches.

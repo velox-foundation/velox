@@ -3534,7 +3534,7 @@ TEST_F(TableScanTest, dynamicFilterPrunesReaderRowGroups) {
           .add(
               "c0",
               std::make_unique<common::BigintRange>(
-                  int64_t{12505}, int64_t{12505}, false))
+                  int64_t{12'505}, int64_t{12'505}, false))
           .build();
   auto staticMetrics = readParquetWithStatsFilter(
       filePath->getPath(), rowType, staticFilters, true);
@@ -3602,25 +3602,25 @@ TEST_F(TableScanTest, dynamicFilterPrunesReaderRowGroups) {
         expectMatch ? 2 : 1);
     EXPECT_EQ(
         toPlanStats(task->taskStats()).at(scanId).outputRows,
-        expectMatch ? (includeBuildKey || copies > 1 ? 1000 : values.size())
+        expectMatch ? (includeBuildKey || copies > 1 ? 1'000 : values.size())
                     : 0);
   };
   for (bool includeBuildKey : {false, true}) {
-    runTest({12505}, common::FilterKind::kBigintRange, true, includeBuildKey);
+    runTest({12'505}, common::FilterKind::kBigintRange, true, includeBuildKey);
     runTest(
-        {10005, 10015},
+        {10'005, 10'015},
         common::FilterKind::kBigintValuesUsingBitmask,
         true,
         includeBuildKey);
     runTest(
-        {10005, 14005},
+        {10'005, 14'005},
         common::FilterKind::kBigintValuesUsingHashTable,
         true,
         includeBuildKey);
   }
   // An oversized, duplicate build can prune groups, but must preserve
   // all matching join pairs.
-  runTest({12505}, common::FilterKind::kBigintRange, true, false, 10'001);
+  runTest({12'505}, common::FilterKind::kBigintRange, true, false, 10'001);
   auto nullKeys = makeRowVector(
       {"c0", "c1"},
       {makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt}),
@@ -3929,7 +3929,7 @@ TEST_F(TableScanTest, dynamicFilterBuildResultSharedAcrossDrivers) {
   };
   auto probe = makeRowVector(
       {"p_key"},
-      {makeFlatVector<int64_t>(1000, [](auto row) { return row % 5; })});
+      {makeFlatVector<int64_t>(1'000, [](auto row) { return row % 5; })});
   auto file = TempFilePath::create();
   writeToFile(file->getPath(), probe);
   constexpr size_t kSplits = 24;
@@ -4531,6 +4531,25 @@ TEST_F(TableScanTest, rejectsDynamicFiltersItCannotApply) {
 }
 
 TEST_F(TableScanTest, exactDynamicFilterCanReplaceInnerJoin) {
+  struct TestCase {
+    std::vector<std::string> layout;
+    std::string selection;
+    std::string joinFilter{};
+    bool nullAsValue{false};
+    bool canReplace{false};
+  };
+  const std::vector<TestCase> cases = {
+      {.layout = {"p_value", "p_key"},
+       .selection = "t.p_value, t.p_key",
+       .canReplace = true},
+      {.layout = {"p_key", "b_value"}, .selection = "t.p_key, u.b_value"},
+      {.layout = {}, .selection = "count(*)", .canReplace = true},
+      {.layout = {"p_key"},
+       .selection = "t.p_key",
+       .joinFilter = "p_value < b_value"},
+      {.layout = {"p_key", "p_key"}, .selection = "t.p_key, t.p_key"},
+      {.layout = {"p_key"}, .selection = "t.p_key", .nullAsValue = true},
+  };
   for (int64_t keyScale : {1, 1'000'000}) {
     auto probe = makeRowVector(
         {"p_key", "p_value"},
@@ -4552,35 +4571,23 @@ TEST_F(TableScanTest, exactDynamicFilterCanReplaceInnerJoin) {
                {2 * keyScale, (duplicate ? 2 : 5) * keyScale, std::nullopt}),
            makeFlatVector<int64_t>({5, 1, 0})});
       createDuckDbTable("u", {build});
-      for (int mode = 0; mode < 6; ++mode) {
+      for (const auto& test : cases) {
         SCOPED_TRACE(
             fmt::format(
-                "keyScale: {}, duplicate: {}, mode: {}",
+                "keyScale: {}, duplicate: {}, selection: {}, joinFilter: {}, nullAsValue: {}",
                 keyScale,
                 duplicate,
-                mode));
+                test.selection,
+                test.joinFilter,
+                test.nullAsValue));
         auto ids = std::make_shared<core::PlanNodeIdGenerator>();
         auto buildBuilder = PlanBuilder(ids, pool_.get()).values({build});
-        if (mode == 5) {
+        if (test.nullAsValue) {
           buildBuilder.filter("b_key IS NOT NULL");
         }
         auto buildPlan = buildBuilder.planNode();
         core::PlanNodeId scanId;
         core::PlanNodeId joinId;
-        const std::vector<std::vector<std::string>> layouts{
-            {"p_value", "p_key"},
-            {"p_key", "b_value"},
-            {},
-            {"p_key"},
-            {"p_key", "p_key"},
-            {"p_key"}};
-        const std::vector<std::string> selections{
-            "t.p_value, t.p_key",
-            "t.p_key, u.b_value",
-            "count(*)",
-            "t.p_key",
-            "t.p_key, t.p_key",
-            "t.p_key"};
         auto builder = PlanBuilder(ids, pool_.get());
         builder.startTableScan()
             .connectorId(kCudfHiveConnectorId)
@@ -4590,7 +4597,7 @@ TEST_F(TableScanTest, exactDynamicFilterCanReplaceInnerJoin) {
                 HiveConnectorTestBase::allRegularColumns(probe->rowType()))
             .endTableScan()
             .capturePlanNodeId(scanId);
-        if (mode == 5) {
+        if (test.nullAsValue) {
           builder.filter("p_key IS NOT NULL");
         }
         builder
@@ -4598,13 +4605,13 @@ TEST_F(TableScanTest, exactDynamicFilterCanReplaceInnerJoin) {
                 {"p_key"},
                 {"b_key"},
                 buildPlan,
-                mode == 3 ? "p_value < b_value" : "",
-                layouts[mode],
+                test.joinFilter,
+                test.layout,
                 core::JoinType::kInner,
-                false,
-                mode == 5)
+                /*nullAware=*/false,
+                test.nullAsValue)
             .capturePlanNodeId(joinId);
-        if (mode == 2) {
+        if (test.layout.empty()) {
           builder.partialAggregation({}, {"count(1) AS n"})
               .localPartition({})
               .finalAggregation();
@@ -4616,14 +4623,15 @@ TEST_F(TableScanTest, exactDynamicFilterCanReplaceInnerJoin) {
                 .assertResults(
                     fmt::format(
                         "SELECT {} FROM t JOIN u ON t.p_key=u.b_key {}",
-                        selections[mode],
-                        mode == 3 ? "WHERE t.p_value < u.b_value" : ""));
+                        test.selection,
+                        test.joinFilter.empty() ? ""
+                                                : "WHERE " + test.joinFilter));
         const auto stats = toPlanStats(task->taskStats());
         EXPECT_EQ(
             stats.at(joinId).customStats.count(
                 "replacedWithDynamicFilterRows") != 0,
-            !duplicate && (mode == 0 || mode == 2));
-        if (mode == 5) {
+            !duplicate && test.canReplace);
+        if (test.nullAsValue) {
           EXPECT_EQ(
               stats.at(joinId).customStats.count("dynamicFiltersProduced"), 0);
         } else {
@@ -4647,11 +4655,28 @@ TEST_F(TableScanTest, rowGroupFilterKeepsFullJoin) {
   writeToFile(buildFile->getPath(), build);
   createDuckDbTable("t", {probe});
   createDuckDbTable("u", {build});
-  for (int mode = 0; mode < 5; ++mode) {
-    SCOPED_TRACE(mode);
+  struct TestCase {
+    const char* name;
+    bool filterBuildScan{false};
+    bool filterAfterExchange{false};
+    bool probeOnly{false};
+    bool filterProbeNulls{false};
+    uint64_t expectedScanRows{4};
+  };
+  const TestCase cases[] = {
+      {.name = "unfiltered"},
+      {.name = "filter build scan", .filterBuildScan = true},
+      {.name = "probe-only output", .probeOnly = true, .expectedScanRows = 2},
+      {.name = "filter after exchange", .filterAfterExchange = true},
+      {.name = "static probe filter",
+       .filterProbeNulls = true,
+       .expectedScanRows = 3},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.name);
     auto ids = std::make_shared<core::PlanNodeIdGenerator>();
     common::SubfieldFilters filters;
-    if (mode == 1) {
+    if (test.filterBuildScan) {
       filters.emplace(
           common::Subfield("b_key"),
           std::make_shared<common::BigintRange>(1, 1, false));
@@ -4667,14 +4692,13 @@ TEST_F(TableScanTest, rowGroupFilterKeepsFullJoin) {
         .capturePlanNodeId(buildScanId)
         .project({"b_key", "b_value"})
         .localPartition({});
-    if (mode == 3) {
+    if (test.filterAfterExchange) {
       buildBuilder.filter("b_key = 1");
     }
     core::PlanNodeId scanId;
     core::PlanNodeId joinId;
-    const bool probeOnly = mode == 2;
     common::SubfieldFilters probeFilters;
-    if (mode == 4) {
+    if (test.filterProbeNulls) {
       probeFilters.emplace(
           common::Subfield("p_key"), std::make_unique<common::IsNotNull>());
     }
@@ -4694,8 +4718,8 @@ TEST_F(TableScanTest, rowGroupFilterKeepsFullJoin) {
                 {"b_key"},
                 buildBuilder.planNode(),
                 "",
-                probeOnly ? std::vector<std::string>{"p_key"}
-                          : std::vector<std::string>{"p_key", "b_value"},
+                test.probeOnly ? std::vector<std::string>{"p_key"}
+                               : std::vector<std::string>{"p_key", "b_value"},
                 core::JoinType::kInner)
             .capturePlanNodeId(joinId)
             .planNode();
@@ -4706,18 +4730,20 @@ TEST_F(TableScanTest, rowGroupFilterKeepsFullJoin) {
             .assertResults(
                 fmt::format(
                     "SELECT t.p_key{} FROM t JOIN u ON t.p_key=u.b_key{}",
-                    probeOnly ? "" : ", u.b_value",
-                    mode == 1 || mode == 3 ? " WHERE u.b_key=1" : ""));
+                    test.probeOnly ? "" : ", u.b_value",
+                    test.filterBuildScan || test.filterAfterExchange
+                        ? " WHERE u.b_key=1"
+                        : ""));
     const auto stats = toPlanStats(task->taskStats());
     EXPECT_GT(stats.at(joinId).customStats.at("dynamicFiltersProduced").sum, 0);
-    if (!probeOnly) {
+    if (!test.probeOnly) {
       EXPECT_GT(
           stats.at(scanId)
               .customStats.at("cudfDynamicFilterSkippedBatches")
               .sum,
           0);
     }
-    EXPECT_EQ(stats.at(scanId).outputRows, probeOnly ? 2 : (mode == 4 ? 3 : 4));
+    EXPECT_EQ(stats.at(scanId).outputRows, test.expectedScanRows);
   }
 }
 

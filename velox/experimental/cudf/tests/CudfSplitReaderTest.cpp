@@ -76,7 +76,7 @@ TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
       0,
       "");
   FileHandleFactory files(
-      std::make_unique<FileHandleCache>(1000),
+      std::make_unique<FileHandleCache>(1'000),
       std::make_unique<FileHandleGenerator>());
   auto check = [&](const VectorPtr& values,
                    const TypePtr& declaredType,

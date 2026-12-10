@@ -29,6 +29,7 @@
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/HiveDataSource.h"
 #include "velox/connectors/hive/TableHandle.h"
+#include "velox/functions/lib/string/StringCore.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/type/Filter.h"
 #ifdef VELOX_ENABLE_ABFS
@@ -176,6 +177,59 @@ std::unique_ptr<cudf::column> castTimestampColumns(
         });
   }
   return column;
+}
+
+// Footer bounds are usable only for an unambiguous, compatible scalar field.
+const cudf::io::parquet::SchemaElement* findIntegerFilterColumn(
+    std::span<const cudf::io::parquet::SchemaElement> schema,
+    const std::string& name,
+    cudf::data_type type,
+    bool caseInsensitive) {
+  if (!cudf::is_integral(type) || !cudf::is_signed(type)) {
+    return nullptr;
+  }
+  const auto isAscii = [](const std::string& columnName) {
+    return functions::stringCore::isAscii(columnName.data(), columnName.size());
+  };
+  if (caseInsensitive && !isAscii(name)) {
+    return nullptr;
+  }
+  const auto foldedName = caseInsensitive
+      ? functions::stringImpl::utf8StrToLowerCopy(name)
+      : std::string{};
+  const cudf::io::parquet::SchemaElement* field = nullptr;
+  for (auto index : schema.front().children_idx) {
+    const auto& child = schema[index];
+    // A non-ASCII sibling can make the case-insensitive mapping ambiguous.
+    if (caseInsensitive && !isAscii(child.name)) {
+      return nullptr;
+    }
+    const bool matchesName = caseInsensitive
+        ? functions::stringImpl::utf8StrToLowerCopy(child.name) == foldedName
+        : child.name == name;
+    if (matchesName) {
+      if (field != nullptr) {
+        return nullptr;
+      }
+      field = &child;
+    }
+  }
+  if (field == nullptr || field->max_repetition_level != 0 ||
+      !field->children_idx.empty()) {
+    return nullptr;
+  }
+  const auto width = cudf::size_of(type) * 8;
+  if (field->logical_type.has_value()) {
+    const auto& logicalType = *field->logical_type;
+    const bool matches =
+        logicalType.type == cudf::io::parquet::LogicalType::INTEGER &&
+        logicalType.is_signed() && logicalType.bit_width() == width;
+    return matches ? field : nullptr;
+  }
+  using ParquetType = cudf::io::parquet::Type;
+  const bool matches = (field->type == ParquetType::INT32 && width == 32) ||
+      (field->type == ParquetType::INT64 && width == 64);
+  return matches ? field : nullptr;
 }
 
 } // namespace
@@ -844,59 +898,12 @@ void CudfSplitReader::filterDynamicRowGroups() {
     return;
   }
   const auto& metadata = fileMetaDatas_.front();
-  const auto& schema = metadata.schema;
-  const auto& columns = schema.front().children_idx;
   dynamicRowGroups_.assign(metadata.row_groups.size(), true);
   std::vector<bool> allRowsMatch(metadata.row_groups.size(), true);
   for (const auto& [name, type, filter] : readerDynamicFilters_) {
-    // cuDF does not expose its resolved schema indices. Only unique ASCII
-    // matches have unambiguous normalization here; otherwise filter rows.
-    const auto ascii = [](const std::string& s) {
-      return std::ranges::all_of(s, [](unsigned char c) { return c < 128; });
-    };
-    if (caseInsensitiveColumnNames_ &&
-        (!ascii(name) || !std::ranges::all_of(columns, [&](auto index) {
-          return ascii(schema[index].name);
-        }))) {
-      std::fill(allRowsMatch.begin(), allRowsMatch.end(), false);
-      continue;
-    }
-    const auto matchesName = [&](auto index) {
-      const auto& physical = schema[index].name;
-      return caseInsensitiveColumnNames_
-          ? functions::stringImpl::utf8StrToLowerCopy(physical) ==
-              functions::stringImpl::utf8StrToLowerCopy(name)
-          : physical == name;
-    };
-    const auto column =
-        std::find_if(columns.begin(), columns.end(), matchesName);
-    if (column != columns.end() &&
-        std::find_if(std::next(column), columns.end(), matchesName) !=
-            columns.end()) {
-      std::fill(allRowsMatch.begin(), allRowsMatch.end(), false);
-      continue;
-    }
-    const auto matches = [&] {
-      if (column == columns.end() || !cudf::is_integral(type) ||
-          !cudf::is_signed(type)) {
-        return false;
-      }
-      const auto& field = schema[*column];
-      if (field.max_repetition_level != 0 || !field.children_idx.empty()) {
-        return false;
-      }
-      const auto width = cudf::size_of(type) * 8;
-      if (field.logical_type.has_value()) {
-        return field.logical_type->type ==
-            cudf::io::parquet::LogicalType::INTEGER &&
-            field.logical_type->is_signed() &&
-            field.logical_type->bit_width() == width;
-      }
-      using ParquetType = cudf::io::parquet::Type;
-      return (field.type == ParquetType::INT32 && width == 32) ||
-          (field.type == ParquetType::INT64 && width == 64);
-    }();
-    if (!matches) {
+    const auto* column = findIntegerFilterColumn(
+        metadata.schema, name, type, caseInsensitiveColumnNames_);
+    if (column == nullptr) {
       // An unavailable predicate cannot prove all rows match, but other
       // predicates can still reject row groups independently.
       std::fill(allRowsMatch.begin(), allRowsMatch.end(), false);
@@ -913,9 +920,11 @@ void CudfSplitReader::filterDynamicRowGroups() {
         continue;
       }
       const auto chunk = std::find_if(
-          group.columns.begin(), group.columns.end(), [&](const auto& c) {
-            return c.meta_data.path_in_schema.size() == 1 &&
-                c.meta_data.path_in_schema.front() == schema[*column].name;
+          group.columns.begin(),
+          group.columns.end(),
+          [&](const auto& columnChunk) {
+            const auto& path = columnChunk.meta_data.path_in_schema;
+            return path.size() == 1 && path.front() == column->name;
           });
       if (chunk == group.columns.end() ||
           filter->kind() != common::FilterKind::kBigintRange) {

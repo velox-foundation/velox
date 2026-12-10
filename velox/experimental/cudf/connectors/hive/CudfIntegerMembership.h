@@ -41,6 +41,8 @@ class CudfIntegerHashSet {
       rmm::device_async_resource_ref mr);
   ~CudfIntegerHashSet();
 
+  /// Intersects an existing retention mask with the set, or creates a mask
+  /// when absent. Null input rows are retained if nullAllowed is true.
   void apply(
       const cudf::column_view& input,
       bool nullAllowed,
