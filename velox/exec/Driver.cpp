@@ -1248,7 +1248,13 @@ int Driver::pushdownFilters(
         continue;
       }
       auto lkTarget = pushdownFilters_->at(j).wlock();
-      common::Filter::merge(filter, lkTarget->filters[channel]);
+      auto& existing = lkTarget->filters[channel];
+      // The scan already applies its static predicate. Only an exact dynamic
+      // predicate requires the merged filter to be applied row by row.
+      const bool rowGroupOnly = filter->isRowGroupOnly() &&
+          (!lkTarget->dynamicFilteredColumns.contains(channel) ||
+           existing->isRowGroupOnly());
+      common::Filter::merge(filter, existing, rowGroupOnly);
       lkTarget->dynamicFilteredColumns.insert(channel);
       lkSource->producedFilters.insert(i);
     }

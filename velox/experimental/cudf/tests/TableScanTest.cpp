@@ -20,12 +20,14 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveTableHandle.h"
+#include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
+#include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/Fs.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -35,7 +37,6 @@
 #include "velox/common/io/IoStatisticsRuntimeStats.h"
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
-#include "velox/common/testutil/TestValue.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/hive/HiveConnector.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
@@ -57,8 +58,13 @@
 #include "velox/type/Type.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -67,7 +73,11 @@
 #include <folly/synchronization/Baton.h>
 #include <folly/synchronization/Latch.h>
 
+#include <array>
+#include <atomic>
 #include <functional>
+#include <limits>
+#include <unordered_set>
 
 using namespace facebook::velox;
 using namespace facebook::velox::common::testutil;
@@ -3385,6 +3395,372 @@ TEST_F(TableScanTest, queryConfigAloneDisablingCudf) {
   }
 }
 
+TEST_F(TableScanTest, integerMembershipMask) {
+  using facebook::velox::cudf_velox::connector::hive::applyIntegerBitmapToMask;
+  using facebook::velox::cudf_velox::connector::hive::applyIntegerRangeToMask;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  auto copyColumn = [&]<typename T>(const std::vector<T>& values) {
+    auto column = cudf::make_fixed_width_column(
+        cudf::data_type{cudf::type_to_id<T>()},
+        values.size(),
+        cudf::mask_state::UNALLOCATED,
+        stream,
+        mr);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        column->mutable_view().template data<T>(),
+        values.data(),
+        values.size() * sizeof(T),
+        cudaMemcpyHostToDevice,
+        stream.get()));
+    stream.sync();
+    return column;
+  };
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto input = copyColumn(
+        std::vector<T>{
+            lo, static_cast<T>(lo + 1), static_cast<T>(lo + 2), -1, 0, hi, 0});
+    auto nulls =
+        cudf::create_null_mask(7, cudf::mask_state::ALL_VALID, stream, mr);
+    const cudf::bitmask_type validity = ~(cudf::bitmask_type{1} << 6);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        nulls.data(),
+        &validity,
+        sizeof(validity),
+        cudaMemcpyHostToDevice,
+        stream.get()));
+    stream.sync();
+    input->set_null_mask(std::move(nulls), 1);
+    auto bitmap = copyColumn(std::vector<uint32_t>{5});
+    cudf_velox::connector::hive::CudfIntegerHashSet hash(
+        input->type(), {static_cast<int64_t>(lo + 2), hi}, stream, mr);
+
+    // Each representation initializes the mask once. Their intersection keeps
+    // only lo + 2; NULL passes both sets but fails the range.
+    for (int first = 0; first < 3; ++first) {
+      std::unique_ptr<cudf::column> mask;
+      for (int i = 0; i < 3; ++i) {
+        switch ((first + i) % 3) {
+          case 0:
+            applyIntegerRangeToMask(
+                input->view(), lo, 0, false, mask, stream, mr);
+            break;
+          case 1:
+            applyIntegerBitmapToMask(
+                input->view(), bitmap->view(), lo, true, mask, stream, mr);
+            break;
+          case 2:
+            hash.apply(input->view(), true, mask, stream, mr);
+            break;
+        }
+      }
+      std::array<bool, 7> actual;
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          actual.data(),
+          mask->view().data<bool>(),
+          sizeof(actual),
+          cudaMemcpyDeviceToHost,
+          stream.get()));
+      stream.sync();
+      EXPECT_EQ(
+          actual,
+          (std::array<bool, 7>{
+              false, false, true, false, false, false, false}));
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, cachedIntegerHashMembership) {
+  using cudf_velox::connector::hive::applyIntegerRangeToMask;
+  using cudf_velox::connector::hive::CudfIntegerHashSet;
+  auto buildStream = cudfGlobalStreamPool().get_stream();
+  auto probeStream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto values = makeNullableFlatVector<T>(
+        {hi,
+         lo,
+         static_cast<T>(lo + 1),
+         static_cast<T>(lo + 2),
+         0,
+         hi,
+         std::nullopt,
+         lo,
+         0});
+    // Initialize the complete validity word directly, including padding bits.
+    auto copyColumn = [&](const std::vector<T>& host) {
+      auto column = cudf::make_fixed_width_column(
+          cudf::data_type{cudf::type_to_id<T>()},
+          host.size(),
+          cudf::mask_state::ALL_VALID,
+          buildStream,
+          mr);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          column->mutable_view().template data<T>(),
+          host.data(),
+          host.size() * sizeof(T),
+          cudaMemcpyHostToDevice,
+          buildStream.get()));
+      buildStream.sync();
+      return column;
+    };
+    auto input = copyColumn(
+        {hi,
+         lo,
+         static_cast<T>(lo + 1),
+         static_cast<T>(lo + 2),
+         0,
+         hi,
+         0,
+         lo,
+         0});
+    const cudf::bitmask_type validity = ~(cudf::bitmask_type{1} << 6);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        input->mutable_view().null_mask(),
+        &validity,
+        sizeof(validity),
+        cudaMemcpyHostToDevice,
+        buildStream.get()));
+    input->set_null_count(1);
+    CudfIntegerHashSet set(
+        input->type(),
+        {lo, static_cast<T>(lo + 2), static_cast<T>(lo + 2), hi},
+        buildStream,
+        mr);
+    buildStream.sync();
+    auto slices = cudf::slice(input->view(), {1, 8}, probeStream);
+    const auto probe = slices.front();
+    const std::unordered_set<T> expectedKeys{lo, static_cast<T>(lo + 2), hi};
+    for (bool nullAllowed : {false, true}) {
+      for (bool precedingRange : {false, true}) {
+        std::unique_ptr<cudf::column> mask;
+        if (precedingRange) {
+          applyIntegerRangeToMask(probe, lo, 0, false, mask, probeStream, mr);
+        }
+        set.apply(probe, nullAllowed, mask, probeStream, mr);
+        // Reuse both the table and an existing mask; false rows stay false.
+        set.apply(probe, nullAllowed, mask, probeStream, mr);
+        std::vector<uint8_t> actual(probe.size());
+        CUDF_CUDA_TRY(cudaMemcpyAsync(
+            actual.data(),
+            mask->view().data<bool>(),
+            actual.size(),
+            cudaMemcpyDeviceToHost,
+            probeStream.get()));
+        probeStream.sync();
+        for (int i = 0; i < probe.size(); ++i) {
+          const bool isNull = values->isNullAt(i + 1);
+          const bool expected = isNull
+              ? nullAllowed && !precedingRange
+              : expectedKeys.contains(values->valueAt(i + 1)) &&
+                  (!precedingRange || values->valueAt(i + 1) <= 0);
+          EXPECT_EQ(actual[i] != 0, expected) << "row " << i;
+        }
+      }
+    }
+    CudfIntegerHashSet empty(input->type(), {}, buildStream, mr);
+    buildStream.sync();
+    for (bool nullAllowed : {false, true}) {
+      std::unique_ptr<cudf::column> mask;
+      empty.apply(probe, nullAllowed, mask, probeStream, mr);
+      std::vector<uint8_t> actual(probe.size());
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          actual.data(),
+          mask->view().data<bool>(),
+          actual.size(),
+          cudaMemcpyDeviceToHost,
+          probeStream.get()));
+      probeStream.sync();
+      for (int i = 0; i < probe.size(); ++i) {
+        EXPECT_EQ(actual[i] != 0, nullAllowed && values->isNullAt(i + 1));
+      }
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, exactDynamicFilterUsesInputType) {
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto input = makeRowVector(
+        {"c0", "c1", "c2", "c3"},
+        {makeNullableFlatVector<T>({lo, 0, 1, hi, std::nullopt, lo, hi}),
+         makeFlatVector<T>(
+             {static_cast<T>(lo + 10),
+              static_cast<T>(lo + 20),
+              static_cast<T>(lo + 30),
+              static_cast<T>(lo + 40),
+              static_cast<T>(lo + 50),
+              lo,
+              static_cast<T>(lo + 51)}),
+         makeNullableFlatVector<int64_t>(
+             {std::nullopt, 1, 2, 3, std::nullopt, 1, 3}),
+         makeFlatVector<int64_t>(7, [](auto) { return 0; })});
+    auto file = TempFilePath::create();
+    writeToFile(file->getPath(), input);
+    auto properties = std::make_shared<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{});
+    ::facebook::velox::connector::ConnectorQueryCtx ctx(
+        pool_.get(),
+        pool_.get(),
+        properties.get(),
+        nullptr,
+        common::PrefixSortConfig{},
+        nullptr,
+        nullptr,
+        "query",
+        "task",
+        "scan",
+        0,
+        "");
+    auto connector = ::facebook::velox::connector::ConnectorRegistry::tryGet(
+        kCudfHiveConnectorId);
+    for (bool lateRange : {false, true}) {
+      for (bool nullAllowed : {false, true}) {
+        auto source = connector->createDataSource(
+            asRowType(input->type()),
+            makeTableHandle("t", asRowType(input->type())),
+            HiveConnectorTestBase::allRegularColumns(asRowType(input->type())),
+            &ctx);
+        const std::vector<int64_t> values{
+            std::numeric_limits<int64_t>::min(),
+            lo,
+            hi,
+            std::numeric_limits<int64_t>::max()};
+        auto sorted = values;
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        source->addDynamicFilter(
+            0, common::createBigintValues(sorted, nullAllowed));
+        source->addDynamicFilter(
+            1,
+            common::createBigintValues(
+                {lo + 10, lo + 20, lo + 40, lo + 50}, false));
+        if (lateRange) {
+          std::vector<std::unique_ptr<common::BigintRange>> ranges;
+          for (int64_t key : {1, 3}) {
+            ranges.push_back(
+                std::make_unique<common::BigintRange>(key, key, false));
+          }
+          source->addDynamicFilter(
+              2,
+              std::make_shared<common::BigintMultiRange>(
+                  std::move(ranges), nullAllowed));
+        } else {
+          source->addDynamicFilter(
+              2, common::createBigintValues({1, 3}, nullAllowed));
+        }
+        for (int split = 0; split < 2; ++split) {
+          if (lateRange) {
+            source->addDynamicFilter(
+                0, std::make_shared<common::BigintRange>(lo, hi, true));
+          }
+          source->addDynamicFilter(
+              3,
+              common::Filter::forRowGroupPruning(
+                  std::make_unique<common::BigintRange>(0, 2, false)));
+          source->addSplit(makeCudfHiveConnectorSplit(file->getPath()));
+          // Late pruning bounds must not become a row predicate, including
+          // when another column requires the MultiRange AST path.
+          source->addDynamicFilter(
+              3,
+              common::Filter::forRowGroupPruning(
+                  std::make_unique<common::BigintRange>(1, 2, false)));
+          if (lateRange) {
+            // A prepared reader still owns the old, wider Range snapshot.
+            source->addDynamicFilter(
+                0, std::make_shared<common::BigintRange>(lo, 0, nullAllowed));
+          }
+          std::vector<RowVectorPtr> actual;
+          ContinueFuture future;
+          while (auto next = source->next(100, future)) {
+            if (!*next) {
+              break;
+            }
+            auto gpu = std::dynamic_pointer_cast<CudfVector>(*next);
+            actual.push_back(
+                with_arrow::toVeloxColumn(
+                    gpu->getTableView(),
+                    pool_.get(),
+                    asRowType(input->type()),
+                    gpu->stream(),
+                    cudf::get_current_device_resource_ref()));
+            gpu->stream().sync();
+          }
+          const T second = lateRange ? 0 : hi;
+          const T secondC1 = lo + (lateRange ? 20 : 40);
+          const int64_t secondC2 = lateRange ? 1 : 3;
+          auto expected = makeRowVector(
+              {"c0", "c1", "c2", "c3"},
+              {nullAllowed
+                   ? makeNullableFlatVector<T>({lo, second, std::nullopt})
+                   : makeNullableFlatVector<T>({second}),
+               nullAllowed ? makeFlatVector<T>(
+                                 {static_cast<T>(lo + 10),
+                                  secondC1,
+                                  static_cast<T>(lo + 50)})
+                           : makeFlatVector<T>({secondC1}),
+               nullAllowed ? makeNullableFlatVector<int64_t>(
+                                 {std::nullopt, secondC2, std::nullopt})
+                           : makeNullableFlatVector<int64_t>({secondC2}),
+               makeFlatVector<int64_t>(
+                   nullAllowed ? 3 : 1, [](auto) { return 0; })});
+          ::facebook::velox::exec::test::assertEqualResults({expected}, actual);
+        }
+      }
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, cpuDateJoinWithCudfUnregistered) {
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  auto input =
+      makeNamedRowVector("day", makeFlatVector<int32_t>({1, 2}, DATE()));
+  auto build = makeNamedRowVector("b", makeFlatVector<int32_t>({2}, DATE()));
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), input);
+  auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+  auto rhs = PlanBuilder(ids, pool_.get()).values({build}).planNode();
+  auto type = asRowType(input->type());
+  core::PlanNodeId scanId;
+  auto plan = PlanBuilder(ids, pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(type)
+                  .dataColumns(type)
+                  .assignments(HiveConnectorTestBase::allRegularColumns(type))
+                  .endTableScan()
+                  .capturePlanNodeId(scanId)
+                  .hashJoin({"day"}, {"b"}, rhs, "", {"day"})
+                  .planNode();
+  auto task = AssertQueryBuilder(plan)
+                  .splits(scanId, makeCudfHiveConnectorSplits({file}))
+                  .assertResults(makeNamedRowVector(
+                      "day", makeFlatVector<int32_t>({2}, DATE())));
+  EXPECT_TRUE(toPlanStats(task->taskStats())
+                  .at(scanId)
+                  .dynamicFilterStats.producerNodeIds.empty());
+}
+
 TEST_F(TableScanTest, decimalSubfieldFilter) {
   auto rowType = ROW({"c0", "c1"}, {DECIMAL(5, 2), BIGINT()});
   auto vector = makeRowVector(
@@ -3844,6 +4220,86 @@ TEST_F(TableScanTest, unsupportedScanOutputFallsBack) {
 // enableStoreDecimalAsInteger is true, and cuDF's reader maps INT32 decimals
 // to DECIMAL32. Velox short decimals are always DECIMAL64, so the scan output
 // must be cast from DECIMAL32 to DECIMAL64.
+TEST_F(TableScanTest, dynamicPartitionFilterSkipsSplitBeforeOpeningFile) {
+  const config::ConfigBase properties{{}};
+  auto context = makeConnectorQueryCtx(&properties);
+  const auto connector = ConnectorRegistry::tryGet(kCudfHiveConnectorId);
+  ASSERT_NE(connector, nullptr);
+  const auto outputType = ROW({"value", "partition_alias"}, BIGINT());
+  const auto tableHandle =
+      makeTableHandle("parquet_table", ROW("value", BIGINT()));
+  const facebook::velox::connector::ColumnHandleMap assignments{
+      {"value", HiveConnectorTestBase::regularColumn("value", BIGINT())},
+      {"partition_alias",
+       HiveConnectorTestBase::partitionKey("partition.key", BIGINT())}};
+  auto file = TempFilePath::create();
+  const auto missingPath = file->getPath() + ".missing";
+  for (const auto& value :
+       {std::optional<std::string>{"6"}, std::optional<std::string>{}}) {
+    SCOPED_TRACE(value.value_or("NULL"));
+    auto source = connector->createDataSource(
+        outputType, tableHandle, assignments, context.get());
+    source->addDynamicFilter(1, common::createBigintValues({5, 7}, false));
+    source->addSplit(
+        makePartitionedSplit(missingPath, {{"partition.key", value}}));
+    ContinueFuture future;
+    auto result = source->next(100, future);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, nullptr);
+    EXPECT_EQ(source->getCompletedBytes(), 0);
+    EXPECT_EQ(source->getRuntimeStats().at("skippedSplits").sum, 1);
+  }
+}
+
+TEST_F(TableScanTest, dynamicPartitionFilterChecksPreparedSplit) {
+  auto file = TempFilePath::create();
+  writeToFile(
+      file->getPath(),
+      makeNamedRowVector("value", makeFlatVector<int64_t>({10, 20})));
+  const config::ConfigBase properties{{}};
+  auto context = makeConnectorQueryCtx(&properties);
+  const auto connector = ConnectorRegistry::tryGet(kCudfHiveConnectorId);
+  const auto outputType = ROW({"value", "partition_alias"}, BIGINT());
+  const auto tableHandle =
+      makeTableHandle("parquet_table", ROW("value", BIGINT()));
+  const facebook::velox::connector::ColumnHandleMap assignments{
+      {"value", HiveConnectorTestBase::regularColumn("value", BIGINT())},
+      {"partition_alias",
+       HiveConnectorTestBase::partitionKey("partition.key", BIGINT())}};
+  const auto makeSource = [&]() {
+    return connector->createDataSource(
+        outputType, tableHandle, assignments, context.get());
+  };
+  for (const bool adoptPrepared : {false, true}) {
+    SCOPED_TRACE(adoptPrepared);
+    auto prepared = makeSource();
+    prepared->addSplit(
+        makePartitionedSplit(file->getPath(), {{"partition.key", "6"}}));
+    auto source = adoptPrepared ? makeSource() : std::move(prepared);
+    source->addDynamicFilter(1, common::createBigintValues({5, 7}, false));
+    if (adoptPrepared) {
+      source->setFromDataSource(std::move(prepared));
+    }
+    ContinueFuture future;
+    const auto result = source->next(100, future);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, nullptr);
+    EXPECT_EQ(source->getRuntimeStats().at("skippedSplits").sum, 1);
+    EXPECT_FALSE(source->getRuntimeStats().contains("processedSplits"));
+  }
+
+  // A late filter accepting NULL must retain a prepared NULL partition.
+  auto source = makeSource();
+  source->addSplit(
+      makePartitionedSplit(file->getPath(), {{"partition.key", std::nullopt}}));
+  source->addDynamicFilter(1, common::createBigintValues({5, 7}, true));
+  ContinueFuture future;
+  const auto result = source->next(100, future);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_NE(*result, nullptr);
+  EXPECT_EQ((*result)->size(), 2);
+}
+
 TEST_F(TableScanTest, lowPrecisionDecimalScan) {
   auto rowType = ROW({"d"}, {DECIMAL(7, 2)});
   auto vector = makeNamedRowVector(

@@ -294,11 +294,26 @@ class Filter : public velox::ISerializable {
     VELOX_UNSUPPORTED("{}: mergeWith() is not supported.", toString());
   }
 
+  /// The producing join will still test every row. A scan may use this
+  /// predicate solely to skip row groups. Cloning defaults to row filtering.
+  static FilterPtr forRowGroupPruning(std::unique_ptr<Filter> filter) {
+    filter->rowGroupOnly_ = true;
+    return filter;
+  }
+
+  /// Returns whether a scan can use this filter solely for row-group pruning.
+  bool isRowGroupOnly() const {
+    return rowGroupOnly_;
+  }
+
   static void merge(
       const std::shared_ptr<Filter>& newFilter,
-      std::shared_ptr<Filter>& filter) {
+      std::shared_ptr<Filter>& filter,
+      bool rowGroupOnly = false) {
     if (filter) {
-      filter = filter->mergeWith(newFilter.get());
+      auto merged = filter->mergeWith(newFilter.get());
+      merged->rowGroupOnly_ = rowGroupOnly;
+      filter = std::move(merged);
     } else {
       filter = newFilter;
     }
@@ -509,6 +524,7 @@ class Filter : public velox::ISerializable {
 
  private:
   const bool deterministic_;
+  bool rowGroupOnly_{false};
   const FilterKind kind_;
 };
 

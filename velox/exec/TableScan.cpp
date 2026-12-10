@@ -57,7 +57,9 @@ std::unique_ptr<connector::DataSource> createDataSource(
       VELOX_CHECK(handle != columnHandles.end());
       auto field = common::Subfield::create(handle->second->name());
       if (auto it = staticFilters->find(*field); it != staticFilters->end()) {
-        common::Filter::merge(it->second, lk->filters[i]);
+        auto& existing = lk->filters[i];
+        common::Filter::merge(
+            it->second, existing, existing && existing->isRowGroupOnly());
       }
     }
     lk->staticFiltersInitialized = true;

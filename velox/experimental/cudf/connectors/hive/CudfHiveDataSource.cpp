@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveTableHandle.h"
+#include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -48,10 +49,16 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
+#include <cudf/transform.hpp>
+#include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <algorithm>
 #include <limits>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 namespace facebook::velox::cudf_velox::connector::hive {
@@ -711,6 +718,22 @@ CudfHiveDataSource::CudfHiveDataSource(
 }
 
 std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
+  common::SubfieldFilters readerFilters;
+  for (const auto& [field, filter] : dynamicFilters_) {
+    if (readerOutputType_->containsChild(field.baseName())) {
+      readerFilters.emplace(field.clone(), filter);
+    }
+  }
+  // Exact set bounds provide a conservative filter for row-group statistics.
+  for (const auto& [channel, filter] : dynamicIntegerFilters_) {
+    if (channel >= readColumnNames_.size()) {
+      continue;
+    }
+    readerFilters.emplace(
+        common::Subfield::create(readColumnNames_[channel])->clone(),
+        std::make_unique<common::BigintRange>(
+            filter.values.front(), filter.values.back(), filter.nullAllowed));
+  }
   return std::make_unique<CudfSplitReader>(
       split_,
       tableHandle_,
@@ -722,7 +745,8 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
       cudfHiveConfig_,
       ioStatistics_,
       ioStats_,
-      subfieldFilterAst_);
+      subfieldFilterAst_,
+      readerFilters.empty() ? nullptr : &readerFilters);
 }
 
 void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
@@ -777,10 +801,12 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   // Virtual method for class-specific conversion of the split
   convertSplit(split);
   partitionKeyScalars_.clear();
+  readerFiltersCurrent_ = false;
 
   // A partition key filter the split fails rejects every row of it, so open
   // nothing.
   splitSkipped_ = !partitionKeyFiltersAcceptSplit();
+  partitionFiltersCurrent_ = true;
   if (splitSkipped_) {
     cudfSplitReader_.reset();
     recordSkippedSplit();
@@ -788,6 +814,10 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   }
 
   cudfSplitReader_ = createCudfSplitReader();
+  // An override may omit the snapshot, as the Iceberg reader does while it
+  // resolves field IDs and injected columns separately.
+  readerFiltersCurrent_ = cudfSplitReader_->numDynamicFilters() ==
+      dynamicFilters_.size() + dynamicIntegerFilters_.size();
 
   // No row of the split can pass the filter, so open nothing.
   if (remainingFilterRejectsAllRows_) {
@@ -900,6 +930,17 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
 
   split_ = std::move(preparedSource->split_);
   splitSkipped_ = preparedSource->splitSkipped_;
+  // The preloader could not see filters received by this driver meanwhile.
+  if (!splitSkipped_ && !partitionKeyFiltersAcceptSplit()) {
+    splitSkipped_ = true;
+    if (preparedSource->runtimeStats_.processedSplits > 0) {
+      --preparedSource->runtimeStats_.processedSplits;
+    }
+    if (preparedSource->runtimeStats_.skippedSplits == 0) {
+      recordSkippedSplit();
+    }
+  }
+  partitionFiltersCurrent_ = true;
   runtimeStats_.skippedSplits += preparedSource->runtimeStats_.skippedSplits;
   runtimeStats_.processedSplits +=
       preparedSource->runtimeStats_.processedSplits;
@@ -924,6 +965,11 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
 
   cudfSplitReader_ = std::move(preparedSource->cudfSplitReader_);
   partitionKeyScalars_ = std::move(preparedSource->partitionKeyScalars_);
+  readerFiltersCurrent_ = false;
+
+  if (splitSkipped_) {
+    cudfSplitReader_.reset();
+  }
 
   // A split a partition key filter rejected has no reader.
   if (!splitSkipped_) {
@@ -945,10 +991,239 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
   ioStats_ = std::move(preparedSource->ioStats_);
 }
 
+void CudfHiveDataSource::addDynamicFilter(
+    column_index_t outputChannel,
+    const std::shared_ptr<common::Filter>& filter) {
+  VELOX_CHECK_NOT_NULL(filter);
+  VELOX_CHECK_LT(outputChannel, outputType_->size());
+
+  const auto& sourceName = outputSourceNames_[outputChannel];
+  const auto channel = getTableRowType()->getChildIdx(sourceName);
+  const auto& columnType = outputType_->childAt(outputChannel);
+  const bool isSupportedInteger = columnType == TINYINT() ||
+      columnType == SMALLINT() || columnType == INTEGER() ||
+      columnType == BIGINT();
+  const auto kind = filter->kind();
+  const bool isIntegerValues =
+      kind == common::FilterKind::kBigintValuesUsingHashTable ||
+      kind == common::FilterKind::kBigintValuesUsingBitmask;
+  auto field = common::Subfield::create(sourceName);
+
+  if (!isSupportedInteger) {
+    VELOX_UNSUPPORTED(
+        "cuDF Hive scan cannot apply a dynamic filter to column: {}",
+        sourceName);
+  }
+  if (partitionKeys_.contains(sourceName)) {
+    dynamicPartitionKeyFilters_.insert_or_assign(field->clone(), filter);
+    partitionFiltersCurrent_ = false;
+    return;
+  }
+  if (filter->isRowGroupOnly()) {
+    dynamicIntegerFilters_.erase(channel);
+    dynamicFilters_.insert_or_assign(field->clone(), filter);
+  } else if (isIntegerValues) {
+    std::vector<int64_t> values;
+    if (kind == common::FilterKind::kBigintValuesUsingHashTable) {
+      values =
+          static_cast<const common::BigintValuesUsingHashTable*>(filter.get())
+              ->values();
+    } else {
+      values =
+          static_cast<const common::BigintValuesUsingBitmask*>(filter.get())
+              ->values();
+    }
+    dynamicIntegerFilters_.insert_or_assign(
+        channel,
+        DynamicIntegerFilter{std::move(values), filter->testNull(), nullptr});
+    if (kind == common::FilterKind::kBigintValuesUsingBitmask) {
+      const auto& bitmask =
+          static_cast<const common::BigintValuesUsingBitmask&>(*filter);
+      auto& dynamicFilter = dynamicIntegerFilters_.at(channel);
+      dynamicFilter.bitmapMinimum = bitmask.min();
+      const auto span = static_cast<uint64_t>(bitmask.max()) -
+          static_cast<uint64_t>(bitmask.min());
+      dynamicFilter.bitmap.resize(span / 32 + 1, 0);
+      for (auto value : dynamicFilter.values) {
+        const auto index =
+            static_cast<uint64_t>(value) - static_cast<uint64_t>(bitmask.min());
+        dynamicFilter.bitmap[index / 32] |= uint32_t{1} << (index % 32);
+      }
+    }
+    dynamicFilters_.erase(*field);
+  } else if (
+      kind == common::FilterKind::kBigintRange ||
+      kind == common::FilterKind::kBigintMultiRange ||
+      kind == common::FilterKind::kMultiRange ||
+      kind == common::FilterKind::kIsNull ||
+      kind == common::FilterKind::kIsNotNull ||
+      kind == common::FilterKind::kAlwaysFalse) {
+    dynamicIntegerFilters_.erase(channel);
+    dynamicFilters_.insert_or_assign(field->clone(), filter);
+  } else {
+    VELOX_UNSUPPORTED(
+        "cuDF Hive scan cannot apply dynamic filter: kind {}, column {}",
+        filter->kindName(),
+        sourceName);
+  }
+
+  dynamicFilterChannels_.insert(channel);
+  readerFiltersCurrent_ = false;
+  dynamicFilterExpr_ = nullptr;
+  dynamicFilterTree_.reset();
+  dynamicFilterScalars_.clear();
+}
+
+void CudfHiveDataSource::applyDynamicFilters(
+    std::unique_ptr<cudf::table>& cudfTable,
+    cuda::stream_ref stream) {
+  if (dynamicFilterChannels_.empty()) {
+    return;
+  }
+  const auto inputRows = cudfTable->num_rows();
+  for (auto channel : dynamicFilterChannels_) {
+    VELOX_CHECK_LT(channel, cudfTable->num_columns());
+    const auto inputType = cudfTable->get_column(channel).type();
+    const auto targetType =
+        veloxToCudfDataType(getTableRowType()->childAt(channel));
+    if (inputType == targetType) {
+      continue;
+    }
+    if (!cudf::is_integral(inputType) || !cudf::is_signed(inputType) ||
+        cudf::size_of(inputType) >= cudf::size_of(targetType)) {
+      VELOX_UNSUPPORTED(
+          "cuDF Hive scan column type does not match dynamic filter type: {}",
+          getTableRowType()->nameOf(channel));
+    }
+    // Preserve the logical key width across files and cached exact sets.
+    auto columns = cudfTable->release();
+    columns[channel] = cudf::cast(
+        columns[channel]->view(),
+        targetType,
+        stream,
+        withTempMr(get_output_mr()));
+    cudfTable = std::make_unique<cudf::table>(std::move(columns));
+  }
+
+  std::unique_ptr<cudf::column> retentionMask;
+  const bool needsRangeFilter = !dynamicFilters_.empty() &&
+      (!readerFiltersCurrent_ || !cudfSplitReader_->dynamicFiltersSatisfied());
+  const bool simpleRanges = needsRangeFilter &&
+      std::all_of(dynamicFilters_.begin(),
+                  dynamicFilters_.end(),
+                  [](const auto& entry) {
+                    return entry.second->isRowGroupOnly() ||
+                        entry.second->kind() ==
+                        common::FilterKind::kBigintRange;
+                  });
+  if (simpleRanges) {
+    for (const auto& [field, filter] : dynamicFilters_) {
+      if (filter->isRowGroupOnly()) {
+        continue;
+      }
+      const auto channel = getTableRowType()->getChildIdx(field.baseName());
+      const auto& range = static_cast<const common::BigintRange&>(*filter);
+      applyIntegerRangeToMask(
+          cudfTable->get_column(channel).view(),
+          range.lower(),
+          range.upper(),
+          range.testNull(),
+          retentionMask,
+          stream,
+          get_temp_mr());
+    }
+  }
+  for (auto& [channel, dynamicFilter] : dynamicIntegerFilters_) {
+    auto inputColumn = cudfTable->get_column(channel).view();
+    if (!dynamicFilter.bitmap.empty()) {
+      if (!dynamicFilter.deviceBitmap) {
+        dynamicFilter.deviceBitmap = cudf::make_fixed_width_column(
+            cudf::data_type{cudf::type_id::UINT32},
+            dynamicFilter.bitmap.size(),
+            cudf::mask_state::UNALLOCATED,
+            stream,
+            tempMrs());
+        CUDF_CUDA_TRY(cudaMemcpyAsync(
+            dynamicFilter.deviceBitmap->mutable_view().data<uint32_t>(),
+            dynamicFilter.bitmap.data(),
+            dynamicFilter.bitmap.size() * sizeof(uint32_t),
+            cudaMemcpyHostToDevice,
+            stream.get()));
+        stream.sync();
+      }
+    } else if (!dynamicFilter.hashSet) {
+      dynamicFilter.hashSet = std::make_unique<CudfIntegerHashSet>(
+          inputColumn.type(), dynamicFilter.values, stream, get_temp_mr());
+    }
+
+    if (dynamicFilter.hashSet) {
+      dynamicFilter.hashSet->apply(
+          inputColumn,
+          dynamicFilter.nullAllowed,
+          retentionMask,
+          stream,
+          get_temp_mr());
+    } else {
+      applyIntegerBitmapToMask(
+          inputColumn,
+          dynamicFilter.deviceBitmap->view(),
+          dynamicFilter.bitmapMinimum,
+          dynamicFilter.nullAllowed,
+          retentionMask,
+          stream,
+          get_temp_mr());
+    }
+  }
+  // Compact once for integer ranges and exact sets.
+  bool appliedRowFilter = retentionMask != nullptr;
+  if (retentionMask) {
+    cudfTable = cudf::apply_retention_mask(
+        *cudfTable, retentionMask->view(), stream, withTempMr(get_output_mr()));
+  }
+  if (cudfTable->num_rows() > 0 && needsRangeFilter && !simpleRanges) {
+    if (!dynamicFilterTree_) {
+      dynamicFilterTree_ = std::make_unique<cudf::ast::tree>();
+      auto dynamicFilterType = getTableRowType();
+      common::SubfieldFilters rowFilters;
+      for (const auto& [field, filter] : dynamicFilters_) {
+        if (!filter->isRowGroupOnly()) {
+          rowFilters.emplace(field.clone(), filter);
+        }
+      }
+      dynamicFilterExpr_ = &createAstFromSubfieldFilters(
+          rowFilters,
+          *dynamicFilterTree_,
+          dynamicFilterScalars_,
+          dynamicFilterType);
+    }
+    appliedRowFilter = true;
+    auto mask = cudf::compute_column(
+        cudfTable->view(), *dynamicFilterExpr_, stream, tempMrs());
+    cudfTable = cudf::apply_retention_mask(
+        *cudfTable, mask->view(), stream, withTempMr(get_output_mr()));
+  }
+  dynamicFilterRowsRemoved_ += inputRows - cudfTable->num_rows();
+  if (!appliedRowFilter) {
+    ++dynamicFilterSkippedBatches_;
+  }
+}
+
 std::optional<RowVectorPtr> CudfHiveDataSource::next(
     uint64_t size,
     velox::ContinueFuture& /* future */) {
   VELOX_CHECK_NOT_NULL(split_, "No split present. Call addSplit() first.");
+  if (!partitionFiltersCurrent_) {
+    partitionFiltersCurrent_ = true;
+    if (!splitSkipped_ && !partitionKeyFiltersAcceptSplit()) {
+      splitSkipped_ = true;
+      if (!remainingFilterRejectsAllRows_ && cudfSplitReader_ &&
+          !cudfSplitReader_->emptySplit()) {
+        --runtimeStats_.processedSplits;
+        recordSkippedSplit();
+      }
+      cudfSplitReader_.reset();
+    }
+  }
   if (splitSkipped_) {
     return nullptr;
   }
@@ -966,7 +1241,6 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
   auto nRows = chunkOpt.value().numRows;
   auto cudfTable = std::move(chunkOpt.value().table);
   auto stream = cudfSplitReader_->stream();
-
   if (!partitionKeyNames_.empty()) {
     // The partition key columns follow the read columns, the layout the
     // remaining filter was compiled against. They are temporaries when that
@@ -985,6 +1259,13 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
         partitionKeyColumns.end(),
         std::back_inserter(columns));
     cudfTable = std::make_unique<cudf::table>(std::move(columns));
+  }
+
+  if (cudfTable->num_rows() > 0) {
+    applyDynamicFilters(cudfTable, stream);
+    // Preserve footer-only counts, but report the compacted size when reading
+    // columns and applying dynamic row filters.
+    nRows = cudfTable->num_rows();
   }
 
   uint64_t filterTimeUs{0};
@@ -1100,6 +1381,11 @@ CudfHiveDataSource::getRuntimeStats() {
       {std::string(io::kTotalScanTime),
        RuntimeMetric(
            ioStatistics_->totalScanTimeNs(), RuntimeCounter::Unit::kNanos)},
+      {"cudfDynamicFilterRowsRemoved",
+       RuntimeMetric(dynamicFilterRowsRemoved_)},
+      {"cudfDynamicFilterSkippedBatches",
+       RuntimeMetric(dynamicFilterSkippedBatches_)},
+      {"cudfScanDriversWithOutput", RuntimeMetric(completedRows_ > 0 ? 1 : 0)},
       {std::string(Connector::kTotalRemainingFilterTime),
        RuntimeMetric(
            totalRemainingFilterTime_.load(std::memory_order_relaxed),
@@ -1142,24 +1428,27 @@ bool CudfHiveDataSource::readTimestampPartitionValueAsLocalTime() const {
 }
 
 bool CudfHiveDataSource::partitionKeyFiltersAcceptSplit() const {
-  if (partitionKeyFilters_.empty()) {
+  if (partitionKeyFilters_.empty() && dynamicPartitionKeyFilters_.empty()) {
     return true;
   }
   const bool timestampValueAsLocalTime =
       readTimestampPartitionValueAsLocalTime();
-  for (const auto& [subfield, filter] : partitionKeyFilters_) {
-    const auto& name = subfield.baseName();
-    const auto& partitionKey = partitionKeys_.at(name);
-    if (!testPartitionKeyFilter(
-            *filter,
-            partitionKey.type,
-            partitionKeyValue(name),
-            partitionKey.dateValueDaysSinceEpoch,
-            timestampValueAsLocalTime)) {
-      VLOG(1) << "Skipping split " << split_->toString()
-              << " because the filter on partition key " << name
-              << " rejects its value";
-      return false;
+  for (const auto* filters :
+       {&partitionKeyFilters_, &dynamicPartitionKeyFilters_}) {
+    for (const auto& [subfield, filter] : *filters) {
+      const auto& name = subfield.baseName();
+      const auto& partitionKey = partitionKeys_.at(name);
+      if (!testPartitionKeyFilter(
+              *filter,
+              partitionKey.type,
+              partitionKeyValue(name),
+              partitionKey.dateValueDaysSinceEpoch,
+              timestampValueAsLocalTime)) {
+        VLOG(1) << "Skipping split " << split_->toString()
+                << " because the filter on partition key " << name
+                << " rejects its value";
+        return false;
+      }
     }
   }
   return true;
