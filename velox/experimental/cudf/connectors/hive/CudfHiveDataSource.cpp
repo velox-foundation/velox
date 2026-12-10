@@ -719,9 +719,11 @@ CudfHiveDataSource::CudfHiveDataSource(
 
 std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
   common::SubfieldFilters readerFilters;
-  for (const auto& [field, filter] : dynamicFilters_) {
-    if (readerOutputType_->containsChild(field.baseName())) {
-      readerFilters.emplace(field.clone(), filter);
+  for (const auto* filters : {&dynamicFilters_, &pruningFilters_}) {
+    for (const auto& [field, filter] : *filters) {
+      if (readerOutputType_->containsChild(field.baseName())) {
+        readerFilters.emplace(field.clone(), filter);
+      }
     }
   }
   // Exact set bounds provide a conservative filter for row-group statistics.
@@ -817,7 +819,8 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   // An override may omit the snapshot, as the Iceberg reader does while it
   // resolves field IDs and injected columns separately.
   readerFiltersCurrent_ = cudfSplitReader_->numDynamicFilters() ==
-      dynamicFilters_.size() + dynamicIntegerFilters_.size();
+      dynamicFilters_.size() + pruningFilters_.size() +
+          dynamicIntegerFilters_.size();
 
   // No row of the split can pass the filter, so open nothing.
   if (remainingFilterRejectsAllRows_) {
@@ -994,6 +997,13 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
 void CudfHiveDataSource::addDynamicFilter(
     column_index_t outputChannel,
     const std::shared_ptr<common::Filter>& filter) {
+  addDynamicFilter(outputChannel, filter, DynamicFilterMode::kFilterRows);
+}
+
+void CudfHiveDataSource::addDynamicFilter(
+    column_index_t outputChannel,
+    const common::FilterPtr& filter,
+    DynamicFilterMode mode) {
   VELOX_CHECK_NOT_NULL(filter);
   VELOX_CHECK_LT(outputChannel, outputType_->size());
 
@@ -1019,9 +1029,11 @@ void CudfHiveDataSource::addDynamicFilter(
     partitionFiltersCurrent_ = false;
     return;
   }
-  if (filter->isRowGroupOnly()) {
+  pruningFilters_.erase(*field);
+  if (mode == DynamicFilterMode::kPruneRowGroups) {
     dynamicIntegerFilters_.erase(channel);
-    dynamicFilters_.insert_or_assign(field->clone(), filter);
+    dynamicFilters_.erase(*field);
+    pruningFilters_.insert_or_assign(field->clone(), filter);
   } else if (isIntegerValues) {
     std::vector<int64_t> values;
     if (kind == common::FilterKind::kBigintValuesUsingHashTable) {
@@ -1112,15 +1124,11 @@ void CudfHiveDataSource::applyDynamicFilters(
       std::all_of(dynamicFilters_.begin(),
                   dynamicFilters_.end(),
                   [](const auto& entry) {
-                    return entry.second->isRowGroupOnly() ||
-                        entry.second->kind() ==
+                    return entry.second->kind() ==
                         common::FilterKind::kBigintRange;
                   });
   if (simpleRanges) {
     for (const auto& [field, filter] : dynamicFilters_) {
-      if (filter->isRowGroupOnly()) {
-        continue;
-      }
       const auto channel = getTableRowType()->getChildIdx(field.baseName());
       const auto& range = static_cast<const common::BigintRange&>(*filter);
       applyIntegerRangeToMask(
@@ -1184,14 +1192,8 @@ void CudfHiveDataSource::applyDynamicFilters(
     if (!dynamicFilterTree_) {
       dynamicFilterTree_ = std::make_unique<cudf::ast::tree>();
       auto dynamicFilterType = getTableRowType();
-      common::SubfieldFilters rowFilters;
-      for (const auto& [field, filter] : dynamicFilters_) {
-        if (!filter->isRowGroupOnly()) {
-          rowFilters.emplace(field.clone(), filter);
-        }
-      }
       dynamicFilterExpr_ = &createAstFromSubfieldFilters(
-          rowFilters,
+          dynamicFilters_,
           *dynamicFilterTree_,
           dynamicFilterScalars_,
           dynamicFilterType);

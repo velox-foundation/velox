@@ -608,8 +608,7 @@ std::shared_ptr<common::Filter> CudfHashJoinProbe::makeIntegerDynamicFilter(
           if (lower > upper) {
             return nullptr;
           }
-          return common::Filter::forRowGroupPruning(
-              std::make_unique<common::BigintRange>(lower, upper, false));
+          return std::make_shared<common::BigintRange>(lower, upper, false);
         } else {
           VELOX_UNSUPPORTED(
               "Dynamic join filter requires a signed integer key");
@@ -620,13 +619,18 @@ std::shared_ptr<common::Filter> CudfHashJoinProbe::makeIntegerDynamicFilter(
 void CudfHashJoinProbe::pushdownDynamicFilters() {
   auto* driver = operatorCtx_->driverCtx()->driver;
   const auto numFilters = driver->pushdownFilters(
-      this, probeKeyChannels_, [&](column_index_t keyIndex) {
+      this,
+      probeKeyChannels_,
+      [&](column_index_t keyIndex) {
         auto filter = makeIntegerDynamicFilter(keyIndex);
         if (filter != nullptr) {
           addRuntimeStat("cudfDynamicFiltersConstructed", RuntimeCounter(1));
         }
         return filter;
-      });
+      },
+      hashObject_->replacementFilter
+          ? ::facebook::velox::connector::DynamicFilterMode::kFilterRows
+          : ::facebook::velox::connector::DynamicFilterMode::kPruneRowGroups);
   canReplaceWithDynamicFilter_ =
       numFilters > 0 && hashObject_->replacementFilter != nullptr;
 }

@@ -4339,15 +4339,15 @@ TEST_F(TableScanTest, exactDynamicFilterUsesInputType) {
           }
           source->addDynamicFilter(
               3,
-              common::Filter::forRowGroupPruning(
-                  std::make_unique<common::BigintRange>(0, 2, false)));
+              std::make_shared<common::BigintRange>(0, 2, false),
+              facebook::velox::connector::DynamicFilterMode::kPruneRowGroups);
           source->addSplit(makeCudfHiveConnectorSplit(file->getPath()));
           // Late pruning bounds must not become a row predicate, including
           // when another column requires the MultiRange AST path.
           source->addDynamicFilter(
               3,
-              common::Filter::forRowGroupPruning(
-                  std::make_unique<common::BigintRange>(1, 2, false)));
+              std::make_shared<common::BigintRange>(1, 2, false),
+              facebook::velox::connector::DynamicFilterMode::kPruneRowGroups);
           if (lateRange) {
             // A prepared reader still owns the old, wider Range snapshot.
             source->addDynamicFilter(
@@ -4729,54 +4729,55 @@ TEST_F(TableScanTest, mergedRowGroupAndExactFilters) {
                                .values({secondBuild})
                                .project({"c0 AS v_key"})
                                .planNode();
-    core::PlanNodeId scanId;
-    core::PlanNodeId joinId;
-    auto plan =
-        PlanBuilder(ids, pool_.get())
-            .startTableScan()
-            .connectorId(kCudfHiveConnectorId)
-            .outputType(rowType)
-            .dataColumns(rowType)
-            .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
-            .endTableScan()
-            .capturePlanNodeId(scanId)
-            .hashJoin(
-                {"c0"},
-                {"u_key"},
-                firstBuildSide,
-                "",
-                {"c0", "payload"},
-                core::JoinType::kInner)
-            .hashJoin(
-                {"c0"},
-                {"v_key"},
-                secondBuildSide,
-                "",
-                {"c0", "payload"},
-                core::JoinType::kInner)
+    for (const bool boundsFirst : {true, false}) {
+      SCOPED_TRACE(boundsFirst);
+      core::PlanNodeId scanId;
+      core::PlanNodeId joinId;
+      PlanBuilder builder(ids, pool_.get());
+      builder.startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(rowType)
+          .dataColumns(rowType)
+          .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+          .endTableScan()
+          .capturePlanNodeId(scanId);
+      if (boundsFirst) {
+        builder
+            .hashJoin({"c0"}, {"u_key"}, firstBuildSide, "", {"c0", "payload"})
+            .hashJoin({"c0"}, {"v_key"}, secondBuildSide, "", {"c0", "payload"})
+            .capturePlanNodeId(joinId);
+      } else {
+        builder.hashJoin({"c0"}, {"v_key"}, secondBuildSide, "", {"c0"})
             .capturePlanNodeId(joinId)
-            .planNode();
-    auto task =
-        AssertQueryBuilder(plan, duckDbQueryRunner_)
-            .splits(scanId, makeCudfHiveConnectorSplits({filePath}))
-            .assertResults(
-                "SELECT t.c0, u.payload FROM t JOIN u ON t.c0=u.c0 JOIN v ON t.c0=v.c0");
-    const auto stats = toPlanStats(task->taskStats());
-    EXPECT_GE(stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 2);
-    // The second join can be replaced only after the merged predicate is fully
-    // enforced. Keeping the pruning-only marker would leak keys 1 and 3.
-    if (keys.size() == 2) {
-      // Both joins keep probing. Their merged bounds only prune groups.
-      EXPECT_EQ(stats.at(scanId).outputRows, probe->size());
-      EXPECT_FALSE(stats.at(joinId).customStats.contains(
-          "replacedWithDynamicFilterRows"));
-      continue;
-    }
-    EXPECT_EQ(stats.at(scanId).outputRows, keys.front() == 2 ? 1 : 0);
-    if (keys.front() == 2) {
-      EXPECT_GT(
-          stats.at(joinId).customStats.at("replacedWithDynamicFilterRows").sum,
-          0);
+            .hashJoin({"c0"}, {"u_key"}, firstBuildSide, "", {"c0", "payload"});
+      }
+      auto plan = builder.planNode();
+      auto task =
+          AssertQueryBuilder(plan, duckDbQueryRunner_)
+              .splits(scanId, makeCudfHiveConnectorSplits({filePath}))
+              .assertResults(
+                  "SELECT t.c0, u.payload FROM t JOIN u ON t.c0=u.c0 JOIN v ON t.c0=v.c0");
+      const auto stats = toPlanStats(task->taskStats());
+      EXPECT_GE(
+          stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 2);
+      // The join on v_key can be replaced only after the merged predicate is
+      // fully enforced. Keeping the pruning-only marker would leak keys 1
+      // and 3.
+      if (keys.size() == 2) {
+        // Both joins keep probing. Their merged bounds only prune groups.
+        EXPECT_EQ(stats.at(scanId).outputRows, probe->size());
+        EXPECT_FALSE(stats.at(joinId).customStats.contains(
+            "replacedWithDynamicFilterRows"));
+        continue;
+      }
+      EXPECT_EQ(stats.at(scanId).outputRows, keys.front() == 2 ? 1 : 0);
+      if (keys.front() == 2) {
+        EXPECT_GT(
+            stats.at(joinId)
+                .customStats.at("replacedWithDynamicFilterRows")
+                .sum,
+            0);
+      }
     }
   }
 }

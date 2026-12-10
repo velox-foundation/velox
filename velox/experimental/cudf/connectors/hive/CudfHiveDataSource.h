@@ -97,6 +97,11 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
       column_index_t outputChannel,
       const std::shared_ptr<facebook::velox::common::Filter>& filter) override;
 
+  void addDynamicFilter(
+      column_index_t outputChannel,
+      const common::FilterPtr& filter,
+      ::facebook::velox::connector::DynamicFilterMode mode) override;
+
   std::optional<RowVectorPtr> next(
       uint64_t size,
       velox::ContinueFuture& /* future */) override;
@@ -340,6 +345,9 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
 
   // Keeps ranges and other merged filters by physical subfield.
   common::SubfieldFilters dynamicFilters_;
+
+  // Bounds that can be used by the split reader alone.
+  common::SubfieldFilters pruningFilters_;
 
   // Keeps exact integer filters indexed by their output channel.
   std::unordered_map<column_index_t, DynamicIntegerFilter>
