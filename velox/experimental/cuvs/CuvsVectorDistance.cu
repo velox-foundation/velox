@@ -18,8 +18,10 @@
 
 #include <cuda_runtime_api.h>
 #include <cuvs/distance/distance.hpp>
+#include <glog/logging.h>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/stream_view.hpp>
+#include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/cudart_utils.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_uvector.hpp>
@@ -81,6 +83,12 @@ cuvs::distance::InputValidity uploadValidity(
   return {
       uploadMask(matrix.rowValidity, destination, stream),
       uploadMask(matrix.elementValidity, destination, stream)};
+}
+
+void logCudaFallback(const char* message) {
+  LOG_FIRST_N(WARNING, 1)
+      << "Using CPU FAISS after a CUDA error in Presto vector distance. "
+      << message;
 }
 
 } // namespace
@@ -156,6 +164,12 @@ bool tryCuvsVectorDistance(
       throw;
     }
   } catch (const rmm::out_of_memory&) {
+    return false;
+  } catch (const rmm::cuda_error& error) {
+    logCudaFallback(error.what());
+    return false;
+  } catch (const raft::cuda_error& error) {
+    logCudaFallback(error.what());
     return false;
   }
   return true;

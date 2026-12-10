@@ -55,7 +55,8 @@ bool hasCudaDevice();
 
 // A masked call writes one validity bit per score. A score is only defined
 // when its bit is set. Pass an empty validity span for inputs without masks.
-// Returns false if device allocation fails.
+// Returns false on GPU allocation or CUDA runtime failure so the caller can
+// retry on the CPU.
 bool tryCuvsVectorDistance(
     VectorDistanceMetric metric,
     FloatMatrix left,

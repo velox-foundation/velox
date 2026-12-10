@@ -17,6 +17,7 @@
 #include "velox/experimental/cuvs/CuvsVectorDistance.h"
 
 #include <folly/ScopeGuard.h>
+#include <raft/util/cuda_rt_essentials.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
@@ -45,6 +46,9 @@ class CuvsVectorDistanceTest : public test::FunctionBaseTest {
     test::FunctionBaseTest::SetUpTestCase();
     registerCuvsVectorDistanceFunctions();
   }
+
+  template <typename Error>
+  void checkGpuErrorFallback();
 
   template <typename T>
   void checkMetrics() {
@@ -331,11 +335,8 @@ TEST_F(CuvsVectorDistanceTest, cuvsCombinesRowAndElementMasks) {
   EXPECT_EQ(scores[3], 15);
 }
 
-TEST_F(CuvsVectorDistanceTest, fallsBackOnMaskAllocationFailure) {
-  if (!detail::hasCudaDevice()) {
-    GTEST_SKIP() << "CUDA device required";
-  }
-
+template <typename Error>
+void CuvsVectorDistanceTest::checkGpuErrorFallback() {
   const auto left = makeNullableArrayVector<float>(
       std::vector<std::vector<std::optional<float>>>{
           {1, 0}, {1, std::nullopt}});
@@ -347,8 +348,7 @@ TEST_F(CuvsVectorDistanceTest, fallsBackOnMaskAllocationFailure) {
           [&](cuda::stream_ref stream, size_t bytes, size_t alignment, void*) {
             // The first allocation holds the operands and scores.
             if (++allocations == 2) {
-              throw rmm::out_of_memory(
-                  "injected validity mask allocation failure");
+              throw Error("injected GPU mask allocation failure");
             }
             return upstream.allocate(stream, bytes, alignment);
           },
@@ -361,12 +361,45 @@ TEST_F(CuvsVectorDistanceTest, fallsBackOnMaskAllocationFailure) {
     rmm::mr::set_current_device_resource(std::move(previousResource));
   };
 
-  const auto scores = evaluate<SimpleVector<float>>(
-      "cosine_similarity(c0, c1)", makeRowVector({left, right}));
+  const auto input = makeRowVector({left, right});
+  auto expression =
+      compileExpression("cosine_similarity(c0, c1)", input->rowType());
+  const auto check = [&](float expected) {
+    const auto result = evaluate(*expression, input);
+    const auto* scores = result->as<SimpleVector<float>>();
+    ASSERT_NE(scores, nullptr);
+    ASSERT_FALSE(scores->isNullAt(0));
+    EXPECT_FLOAT_EQ(scores->valueAt(0), expected);
+    EXPECT_TRUE(scores->isNullAt(1));
+  };
+
+  // CPU FAISS retains this similarity. cuVS rounds it to zero when Velox
+  // converts the cosine distance back to similarity.
+  check(1e-9f);
   EXPECT_EQ(allocations, 2);
-  ASSERT_FALSE(scores->isNullAt(0));
-  EXPECT_FLOAT_EQ(scores->valueAt(0), 1e-9f);
-  EXPECT_TRUE(scores->isNullAt(1));
+  check(0.0f);
+  EXPECT_EQ(allocations, 4);
+}
+
+TEST_F(CuvsVectorDistanceTest, fallsBackOnMaskAllocationFailure) {
+  if (!detail::hasCudaDevice()) {
+    GTEST_SKIP() << "CUDA device required";
+  }
+  checkGpuErrorFallback<rmm::out_of_memory>();
+}
+
+TEST_F(CuvsVectorDistanceTest, fallsBackOnRmmCudaError) {
+  if (!detail::hasCudaDevice()) {
+    GTEST_SKIP() << "CUDA device required";
+  }
+  checkGpuErrorFallback<rmm::cuda_error>();
+}
+
+TEST_F(CuvsVectorDistanceTest, fallsBackOnRaftCudaError) {
+  if (!detail::hasCudaDevice()) {
+    GTEST_SKIP() << "CUDA device required";
+  }
+  checkGpuErrorFallback<raft::cuda_error>();
 }
 
 TEST_F(CuvsVectorDistanceTest, nullsAndIrregularLengths) {
