@@ -1635,9 +1635,11 @@ TEST_F(ParquetReaderTest, decimalSkipAfterPageEncodingChange) {
   const auto file = concatenateColumnChunks(
       writeValues(parquet::arrow::Encoding::kPlain, {5}),
       writeValues(parquet::arrow::Encoding::kDeltaByteArray, {10, 20, 30}));
+  const auto scanSpec = makeScanSpec(rowType);
 
   {
-    auto reader = createReaderFromBytes(file, makeDefaultReaderOptions());
+    auto reader =
+        createReaderFromBytes(file, makeDefaultReaderOptions(scanSpec));
     auto rowReader = createRowReaderFromReader(*reader, rowType);
     assertReadWithReaderAndExpected(
         rowType, *rowReader, makeExpected({5, 10, 20, 30}), *leafPool_);
@@ -1646,7 +1648,8 @@ TEST_F(ParquetReaderTest, decimalSkipAfterPageEncodingChange) {
   {
     // Deleting row 1 skips the first value of the DELTA_BYTE_ARRAY page after
     // the PLAIN page is read.
-    auto reader = createReaderFromBytes(file, makeDefaultReaderOptions());
+    auto reader =
+        createReaderFromBytes(file, makeDefaultReaderOptions(scanSpec));
     auto rowReader = createRowReaderFromReader(*reader, rowType);
     auto result = read(*rowReader, rowType, 4, {1});
     ASSERT_EQ(result->size(), 3);
@@ -1673,7 +1676,7 @@ TEST_F(ParquetReaderTest, decimalDeltaByteArrayLengthMismatch) {
     SCOPED_TRACE(fmt::format("Type length: {}", typeLength));
     auto reader = createReaderFromBytes(
         overrideTypeLength(file, /*schemaIndex=*/1, typeLength),
-        makeDefaultReaderOptions());
+        makeDefaultReaderOptions(makeScanSpec(data->rowType())));
     auto rowReader = createRowReaderFromReader(*reader, data->rowType());
     VELOX_ASSERT_THROW(
         read(*rowReader, data->rowType(), data->size(), {}),
@@ -1698,10 +1701,12 @@ TEST_F(ParquetReaderTest, decimalTruncatedPlainPage) {
           {toBigEndian(1, 5), toBigEndian(2, 5), toBigEndian(3, 5)}),
       /*schemaIndex=*/1,
       /*typeLength=*/8);
+  const auto scanSpec = makeScanSpec(rowType);
 
   {
     // Reading the second value needs bytes 8 to 15.
-    auto reader = createReaderFromBytes(file, makeDefaultReaderOptions());
+    auto reader =
+        createReaderFromBytes(file, makeDefaultReaderOptions(scanSpec));
     auto rowReader = createRowReaderFromReader(*reader, rowType);
     VELOX_ASSERT_THROW(
         read(*rowReader, rowType, 3, {}),
@@ -1710,7 +1715,8 @@ TEST_F(ParquetReaderTest, decimalTruncatedPlainPage) {
 
   {
     // Reading only the third value skips the first two, which need 16 bytes.
-    auto reader = createReaderFromBytes(file, makeDefaultReaderOptions());
+    auto reader =
+        createReaderFromBytes(file, makeDefaultReaderOptions(scanSpec));
     auto rowReader = createRowReaderFromReader(*reader, rowType);
     VELOX_ASSERT_THROW(
         read(*rowReader, rowType, 3, {0, 1}),
@@ -1755,7 +1761,7 @@ TEST_F(ParquetReaderTest, decimalWideFixedLenByteArray) {
               parquet::arrow::encodingToString(encoding)));
       auto reader = createReaderFromBytes(
           writeFixedLenByteArray(type, typeLength, encoding, bytes),
-          makeDefaultReaderOptions());
+          makeDefaultReaderOptions(makeScanSpec(rowType)));
       const auto rowGroup = reader->fileMetaData().rowGroup(0);
       EXPECT_THAT(
           rowGroup.columnChunk(0).encodings(),
@@ -1795,7 +1801,7 @@ TEST_F(ParquetReaderTest, decimalWideFixedLenByteArray) {
             /*typeLength=*/16,
             encoding,
             {toBigEndian(12'345, 16), toBigEndian(int128_t{1} << 63, 16)}),
-        makeDefaultReaderOptions());
+        makeDefaultReaderOptions(makeScanSpec(rowType)));
     auto rowReader = createRowReaderFromReader(*reader, rowType);
     VELOX_ASSERT_THROW(
         read(*rowReader, rowType, 2, {}),
@@ -1814,7 +1820,7 @@ TEST_F(ParquetReaderTest, fixedLenByteArrayNonPositiveLength) {
     VELOX_ASSERT_THROW(
         createReaderFromBytes(
             overrideTypeLength(file, /*schemaIndex=*/1, typeLength),
-            makeDefaultReaderOptions()),
+            makeDefaultReaderOptions(nullptr)),
         "FIXED_LEN_BYTE_ARRAY requires a positive length");
   }
 }
@@ -2496,7 +2502,8 @@ TEST_F(ParquetReaderTest, readDeltaByteArrayFLBAStringBinary) {
   // Without a file schema, the unannotated column reads as VARBINARY.
   {
     const auto rowType = ROW("value", VARBINARY());
-    auto reader = createReaderFromBytes(file, makeDefaultReaderOptions());
+    auto reader = createReaderFromBytes(
+        file, makeDefaultReaderOptions(makeScanSpec(rowType)));
     EXPECT_THAT(
         reader->fileMetaData().rowGroup(0).columnChunk(0).encodings(),
         testing::Contains(thrift::Encoding::DELTA_BYTE_ARRAY));
@@ -2514,7 +2521,7 @@ TEST_F(ParquetReaderTest, readDeltaByteArrayFLBAStringBinary) {
   // A VARCHAR file schema reads the same bytes as VARCHAR.
   {
     const auto rowType = ROW("value", VARCHAR());
-    auto readerOptions = makeDefaultReaderOptions();
+    auto readerOptions = makeDefaultReaderOptions(makeScanSpec(rowType));
     readerOptions.setFileSchema(rowType);
     auto reader = createReaderFromBytes(file, readerOptions);
     EXPECT_EQ(*reader->typeWithId()->childAt(0)->type(), *VARCHAR());
@@ -2527,7 +2534,10 @@ TEST_F(ParquetReaderTest, readDeltaByteArrayFLBAStringBinary) {
 
   // A BytesValues filter selects rows by value and drops nulls.
   {
-    auto reader = createReaderFromBytes(file, makeDefaultReaderOptions());
+    const auto rowType = ROW("value", VARBINARY());
+    auto scanSpec = makeScanSpec(rowType);
+    auto reader =
+        createReaderFromBytes(file, makeDefaultReaderOptions(scanSpec));
     FilterMap filters;
     filters.insert(
         {"value",
@@ -2539,7 +2549,7 @@ TEST_F(ParquetReaderTest, readDeltaByteArrayFLBAStringBinary) {
         {makeFlatVector<std::string>(
             {"apple", berry, "apple", berry}, VARBINARY())});
     assertReadWithReaderAndFilters(
-        *reader, ROW("value", VARBINARY()), std::move(filters), expected);
+        *reader, rowType, *scanSpec, std::move(filters), expected);
   }
 
   // Values must be as long as the type length of the column.
@@ -2547,7 +2557,7 @@ TEST_F(ParquetReaderTest, readDeltaByteArrayFLBAStringBinary) {
     const auto rowType = ROW("value", VARBINARY());
     auto reader = createReaderFromBytes(
         overrideTypeLength(file, /*schemaIndex=*/1, /*typeLength=*/6),
-        makeDefaultReaderOptions());
+        makeDefaultReaderOptions(makeScanSpec(rowType)));
     auto rowReader = createRowReaderFromReader(*reader, rowType);
     VELOX_ASSERT_THROW(
         read(*rowReader, rowType, values.size(), {}),
