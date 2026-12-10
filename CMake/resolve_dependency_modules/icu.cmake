@@ -72,16 +72,7 @@ file(MAKE_DIRECTORY ${ICU_INCLUDE_DIRS})
 file(MAKE_DIRECTORY ${ICU_LIBRARIES})
 
 # Create a target for each component
-set(
-  icu_components
-  data
-  i18n
-  io
-  uc
-  tu
-)
-
-foreach(component ${icu_components})
+foreach(component ${ICU_COMPONENTS})
   add_library(ICU::${component} SHARED IMPORTED)
   string(CONCAT ICU_${component}_LIBRARY ${ICU_LIBRARIES} "/libicu" ${component} ".so")
   file(TOUCH ${ICU_${component}_LIBRARY})
