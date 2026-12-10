@@ -24,6 +24,7 @@
 #include "velox/expression/FunctionSignature.h"
 #include "velox/functions/prestosql/aggregates/EmbeddingGroup.h"
 #include "velox/functions/prestosql/aggregates/VectorIndexOptionsArgument.h"
+#include "velox/functions/prestosql/aggregates/VectorIndexQueryAccelerator.h"
 
 namespace facebook::velox::aggregate::prestosql {
 namespace {
@@ -208,7 +209,8 @@ class VectorIndexTrainAggregate {
           finalSettings.numClusters,
           embeddings,
           finalSettings.codecOptions,
-          function->numThreads_);
+          function->numThreads_,
+          queryAccelerator().get());
       std::vector<int64_t> clusterIds(centroids.size() / dimension);
       std::iota(clusterIds.begin(), clusterIds.end(), 0);
       out.reserve(

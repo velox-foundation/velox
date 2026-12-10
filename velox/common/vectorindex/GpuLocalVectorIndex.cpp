@@ -20,6 +20,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -34,13 +35,17 @@
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/gpu/impl/IndexUtils.h>
 #include <faiss/gpu/utils/DeviceUtils.h>
+#include <faiss/impl/FaissException.h>
 #include <faiss/invlists/InvertedLists.h>
 #include <glog/logging.h>
+#include <raft/util/cuda_rt_essentials.hpp>
+#include <rmm/error.hpp>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/vectorindex/GpuFaissDevice.h"
 #include "velox/common/vectorindex/GpuFaissIndex.h"
 #include "velox/common/vectorindex/LocalVectorIndex.h"
+#include "velox/experimental/cuvs/CuvsKMeans.h"
 
 namespace facebook::velox::common::vectorindex {
 namespace {
@@ -303,8 +308,7 @@ class GpuAccelerator : public LocalVectorIndexAccelerator {
       faiss::Index& index,
       const Embeddings& embeddings,
       std::span<const int64_t> ids) const override {
-    if (!options_.build ||
-        static_cast<int64_t>(embeddings.size()) < options_.minBuildSize) {
+    if (!canBuild(embeddings.size())) {
       return false;
     }
     const std::lock_guard<std::mutex> lock(device_->mutex());
@@ -339,7 +343,49 @@ class GpuAccelerator : public LocalVectorIndexAccelerator {
     return false;
   }
 
+  std::optional<std::vector<float>> trainCentroids(
+      int64_t numEmbeddings,
+      folly::FunctionRef<std::vector<float>(KMeansTrainer)> train)
+      const override {
+    if (!canBuild(numEmbeddings)) {
+      return std::nullopt;
+    }
+    const std::lock_guard<std::mutex> lock(device_->mutex());
+    try {
+      faiss::gpu::DeviceScope scope(device_->id());
+      auto trainer = cuvs_velox::CuvsKMeans::create();
+      if (!trainer) {
+        return std::nullopt;
+      }
+      return train([&](int32_t dimension,
+                       int64_t numClusters,
+                       const float* points,
+                       int64_t numPoints,
+                       std::span<int64_t> assignments) {
+        return trainer->train(
+            dimension, numClusters, points, numPoints, assignments);
+      });
+    } catch (const rmm::out_of_memory& error) {
+      LOG_EVERY_N(WARNING, kWarningInterval)
+          << "Retrying centroid training on CPU after GPU allocation failure. "
+          << error.what();
+    } catch (const raft::cuda_error& error) {
+      LOG_EVERY_N(WARNING, kWarningInterval)
+          << "Retrying centroid training on CPU after a CUDA error. "
+          << error.what();
+    } catch (const faiss::FaissException& error) {
+      LOG_EVERY_N(WARNING, kWarningInterval)
+          << "Retrying centroid training on CPU after a FAISS GPU error. "
+          << error.what();
+    }
+    return std::nullopt;
+  }
+
  private:
+  bool canBuild(int64_t numEmbeddings) const {
+    return options_.build && numEmbeddings >= options_.minBuildSize;
+  }
+
   const GpuLocalVectorIndexOptions options_;
   const std::shared_ptr<GpuFaissDevice> device_;
 };

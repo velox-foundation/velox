@@ -17,6 +17,6 @@ set_source_files_properties(CuvsKMeans.cu PROPERTIES COMPILE_OPTIONS --expt-rela
 velox_link_libraries(velox_cuvs_kmeans cuvs::cuvs CUDA::cudart)
 
 if(VELOX_BUILD_TESTING)
-  target_compile_definitions(velox_vector_index_test PRIVATE VELOX_ENABLE_CUVS_KMEANS)
   target_sources(velox_vector_index_test PRIVATE tests/CuvsKMeansTest.cpp)
+  target_link_libraries(velox_vector_index_test PRIVATE velox_vector_index_gpu)
 endif()

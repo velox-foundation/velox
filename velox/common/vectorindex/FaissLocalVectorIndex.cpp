@@ -45,13 +45,6 @@
 #include "velox/common/vectorindex/CallbackWriter.h"
 #include "velox/common/vectorindex/FaissThreads.h"
 
-#ifdef VELOX_ENABLE_CUVS_KMEANS
-#include <glog/logging.h>
-#include <raft/util/cuda_rt_essentials.hpp>
-#include <rmm/error.hpp>
-#include "velox/experimental/cuvs/CuvsKMeans.h"
-#endif
-
 namespace facebook::velox::common::vectorindex {
 
 namespace {
@@ -265,12 +258,7 @@ std::vector<float> cpuSphericalKMeans(
   return std::move(clustering.centroids);
 }
 
-using KMeansTrainer = folly::FunctionRef<std::vector<float>(
-    int32_t dimension,
-    int64_t numClusters,
-    const float* points,
-    int64_t numPoints,
-    std::span<int64_t> assignments)>;
+using KMeansTrainer = LocalVectorIndexAccelerator::KMeansTrainer;
 
 // Trains 'numClusters' centroids, fewer than 'embeddings', in two levels (see
 // FaissLocalVectorIndex::trainCentroids).
@@ -371,7 +359,8 @@ std::vector<float> FaissLocalVectorIndex::trainCentroids(
     int64_t numClusters,
     const Embeddings& embeddings,
     const CodecOptions& options,
-    int32_t numThreads) {
+    int32_t numThreads,
+    const LocalVectorIndexAccelerator* accelerator) {
   VELOX_CHECK_GT(numClusters, 0);
   VELOX_CHECK_GT(numThreads, 0);
   if (numClusters >= embeddings.size()) {
@@ -402,30 +391,15 @@ std::vector<float> FaissLocalVectorIndex::trainCentroids(
                   embeddings.size(),
                   {});
       };
-#ifdef VELOX_ENABLE_CUVS_KMEANS
-      try {
-        if (auto gpu = cuvs_velox::CuvsKMeans::create()) {
-          return train(
-              [&](int32_t dimension,
-                  int64_t clusters,
-                  const float* points,
-                  int64_t numPoints,
-                  std::span<int64_t> assignments) {
-                return gpu->train(
-                    dimension, clusters, points, numPoints, assignments);
-              },
-              false);
+      if (accelerator) {
+        auto centroids = accelerator->trainCentroids(
+            embeddings.size(), [&](KMeansTrainer trainer) {
+              return train(trainer, /*parallelFineTraining=*/false);
+            });
+        if (centroids) {
+          return std::move(*centroids);
         }
-      } catch (const rmm::out_of_memory& error) {
-        LOG(WARNING) << "Retrying vector index training on the CPU after cuVS "
-                        "ran out of GPU memory: "
-                     << error.what();
-      } catch (const raft::cuda_error& error) {
-        LOG(WARNING)
-            << "Retrying vector index training on the CPU after GPU failure: "
-            << error.what();
       }
-#endif
       FaissThreads threads{numThreads};
       return train(cpuSphericalKMeans, true);
     }

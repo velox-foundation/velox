@@ -34,13 +34,12 @@ struct GpuLocalVectorIndexOptions {
   /// the search itself for a small index.
   int64_t minSearchSize{0};
 
-  /// Trains and fills kIvfFlat and kIvfSq local indexes, and builds kCagra
-  /// graphs, on the device. Without it, FaissLocalVectorIndex::build() builds
-  /// them all on the CPU. A device-built kIvfFlat or kIvfSq index has the CPU
-  /// build's layout, though not its bytes.
+  /// Enables centroid training and the building of kIvfFlat, kIvfSq and
+  /// kCagra local indexes on the GPU. A device-built kIvfFlat or kIvfSq index
+  /// has the CPU build's layout, though not its bytes.
   bool build{false};
 
-  /// Local indexes with fewer embeddings are built on the CPU.
+  /// Centroid training and index builds below this size run on the CPU.
   int64_t minBuildSize{0};
 };
 

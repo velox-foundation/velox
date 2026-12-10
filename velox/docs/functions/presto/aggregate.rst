@@ -1135,10 +1135,12 @@ These functions are available when Velox is built with FAISS
 
     Rows with a null ``embedding`` or ``id`` are ignored. The k-means runs over
     all of the group's embeddings, so a large group is best sampled first.
-    When Velox is built with ``VELOX_ENABLE_FAISS_GPU`` and a supported GPU is
-    available, training uses cuVS. GPU results can vary between runs with the
-    same input. CPU training uses the ``vector_index_train_threads`` session
-    property, 1 by default.
+    CPU FAISS is the default. In a build with ``VELOX_ENABLE_FAISS_GPU``, a
+    host can opt a query into cuVS by installing a GPU
+    ``LocalVectorIndexAccelerator`` on its ``QueryCtx`` with GPU builds enabled.
+    The accelerator's device and minimum build size apply to training. GPU
+    results can vary between runs with the same input. CPU training uses the
+    ``vector_index_train_threads`` session property, 1 by default.
 
     Example::
 

@@ -18,18 +18,16 @@
 
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
 #include "velox/exec/Aggregate.h"
-#include "velox/exec/Driver.h"
 #include "velox/exec/SimpleAggregateAdapter.h"
-#include "velox/exec/Task.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/functions/prestosql/aggregates/EmbeddingGroup.h"
 #include "velox/functions/prestosql/aggregates/VectorIndexOptionsArgument.h"
+#include "velox/functions/prestosql/aggregates/VectorIndexQueryAccelerator.h"
 
 namespace facebook::velox::aggregate::prestosql {
 namespace {
 
 using common::vectorindex::FaissLocalVectorIndex;
-using common::vectorindex::LocalVectorIndexAccelerator;
 using common::vectorindex::LocalVectorIndexOptions;
 using common::vectorindex::VectorIndexKind;
 using common::vectorindex::VectorIndexKindName;
@@ -37,19 +35,6 @@ using common::vectorindex::VectorIndexKindValue;
 using common::vectorindex::VectorIndexMetric;
 using common::vectorindex::VectorIndexMetricName;
 using common::vectorindex::VectorIndexMetricValue;
-
-// Returns the accelerator of the query whose driver runs on this thread, or
-// null if it has none.
-std::shared_ptr<const LocalVectorIndexAccelerator> queryAccelerator() {
-  const auto* context = exec::driverThreadContext();
-  if (context == nullptr) {
-    return nullptr;
-  }
-  return context->driverCtx()
-      ->task->queryCtx()
-      ->registry<LocalVectorIndexAccelerator>(
-          LocalVectorIndexAccelerator::kRegistryKey);
-}
 
 // Reads an option at 'position' in an intermediate settings array. Positions
 // past the end of the array are unset.

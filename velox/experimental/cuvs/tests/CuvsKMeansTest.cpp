@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
+#include "velox/common/vectorindex/GpuLocalVectorIndex.h"
 
 namespace facebook::velox::cuvs_velox {
 namespace {
@@ -129,6 +130,11 @@ TEST(CuvsKMeansTest, retriesOnCpuWhenCuvsRunsOutOfMemory) {
     values[row * kDimension + row % kClusters] = 1;
   }
 
+  const auto accelerator = makeGpuLocalVectorIndexAccelerator({.build = true});
+  const auto searchOnly = makeGpuLocalVectorIndexAccelerator({});
+  const auto largeGroupsOnly = makeGpuLocalVectorIndexAccelerator(
+      {.build = true, .minBuildSize = kRows + 1});
+
   rmm::mr::cuda_memory_resource upstream;
   bool failedAllocation = false;
   // Fail the first allocation made through the GPU memory resource.
@@ -150,12 +156,21 @@ TEST(CuvsKMeansTest, retriesOnCpuWhenCuvsRunsOutOfMemory) {
     rmm::mr::set_current_device_resource(std::move(previousResource));
   };
 
-  auto centroids = FaissLocalVectorIndex::trainCentroids(
-      VectorIndexMetric::kCosine,
-      kClusters,
-      Embeddings(values, kDimension),
-      {},
-      1);
+  const auto train = [&](const LocalVectorIndexAccelerator* accelerator) {
+    return FaissLocalVectorIndex::trainCentroids(
+        VectorIndexMetric::kCosine,
+        kClusters,
+        Embeddings(values, kDimension),
+        {},
+        1,
+        accelerator);
+  };
+  const auto cpu = train(nullptr);
+  EXPECT_EQ(train(searchOnly.get()), cpu);
+  EXPECT_EQ(train(largeGroupsOnly.get()), cpu);
+  EXPECT_FALSE(failedAllocation);
+
+  const auto centroids = train(accelerator.get());
   EXPECT_TRUE(failedAllocation);
   ASSERT_EQ(centroids.size(), kClusters * kDimension);
   std::vector<std::array<float, kDimension>> centers;

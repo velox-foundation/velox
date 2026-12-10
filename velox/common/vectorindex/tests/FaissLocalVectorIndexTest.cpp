@@ -32,10 +32,6 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
 
-#ifdef VELOX_ENABLE_CUVS_KMEANS
-#include "velox/experimental/cuvs/CuvsKMeans.h"
-#endif
-
 namespace facebook::velox::common::vectorindex {
 namespace {
 
@@ -151,12 +147,6 @@ TEST_F(FaissLocalVectorIndexTest, trainCentroids) {
         numThreads);
   };
 
-#ifdef VELOX_ENABLE_CUVS_KMEANS
-  const bool gpuAvailable = cuvs_velox::CuvsKMeans::create() != nullptr;
-#else
-  const bool gpuAvailable = false;
-#endif
-
   for (const auto& [numClusters, numThreads] :
        {std::pair<int64_t, int32_t>{16, 1},
         {options.maxFlatClusters + 50, 1},
@@ -174,9 +164,7 @@ TEST_F(FaissLocalVectorIndexTest, trainCentroids) {
       }
       EXPECT_NEAR(1, norm, 1e-5);
     }
-    if (!gpuAvailable || numClusters >= kNumEmbeddings) {
-      EXPECT_EQ(centroids, train(numClusters, numThreads));
-    }
+    EXPECT_EQ(centroids, train(numClusters, numThreads));
   }
 }
 

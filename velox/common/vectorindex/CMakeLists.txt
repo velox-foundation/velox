@@ -88,15 +88,13 @@ if(VELOX_ENABLE_FAISS)
   )
 
   if(VELOX_ENABLE_FAISS_GPU)
-    velox_compile_definitions(velox_vector_index PRIVATE VELOX_ENABLE_CUVS_KMEANS)
-    velox_link_libraries(velox_vector_index velox_cuvs_kmeans)
-
     velox_add_library(velox_vector_index_gpu GpuLocalVectorIndex.cpp HEADERS GpuLocalVectorIndex.h)
 
     velox_link_libraries(
       velox_vector_index_gpu
       velox_vector_index
       velox_faiss_gpu
+      velox_cuvs_kmeans
       velox_exception
       FAISS::faiss
       glog::glog

@@ -19,6 +19,8 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
+#include "velox/common/vectorindex/LocalVectorIndexAccelerator.h"
+#include "velox/core/QueryCtx.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -32,7 +34,9 @@ namespace {
 
 using common::vectorindex::Embeddings;
 using common::vectorindex::FaissLocalVectorIndex;
+using common::vectorindex::LocalVectorIndexAccelerator;
 using common::vectorindex::LocalVectorIndexOptions;
+using common::vectorindex::VectorIndexKind;
 using common::vectorindex::VectorIndexMetric;
 
 using TrainStats = common::vectorindex::FaissLocalVectorIndex::TrainStats;
@@ -106,6 +110,69 @@ class VectorIndexTrainTest : public AggregationTestBase {
     return {id, score};
   }
 };
+
+TEST_F(VectorIndexTrainTest, usesQueryAccelerator) {
+  class TestAccelerator final : public LocalVectorIndexAccelerator {
+   public:
+    std::unique_ptr<Index> load(VectorIndexKind, const faiss::Index&)
+        const override {
+      return nullptr;
+    }
+
+    bool build(
+        VectorIndexKind,
+        faiss::Index&,
+        const Embeddings&,
+        std::span<const int64_t>) const override {
+      return false;
+    }
+
+    std::optional<std::vector<float>> trainCentroids(
+        int64_t numEmbeddings,
+        folly::FunctionRef<std::vector<float>(KMeansTrainer)> train)
+        const override {
+      EXPECT_EQ(numEmbeddings, 3);
+      return train([](int32_t dimension,
+                      int64_t numClusters,
+                      const float*,
+                      int64_t numPoints,
+                      std::span<int64_t> assignments) {
+        EXPECT_EQ(dimension, 2);
+        EXPECT_EQ(numClusters, 1);
+        EXPECT_EQ(numPoints, 3);
+        EXPECT_TRUE(assignments.empty());
+        // Distinguish the accelerator's result from the CPU fit.
+        return std::vector<float>{0, 1};
+      });
+    }
+  };
+
+  const auto data = makeRowVector({
+      makeArrayVector<float>({{1, 0}, {1, 0}, {1, 0}}),
+      makeFlatVector<int64_t>({10, 20, 30}),
+  });
+  const auto plan = PlanBuilder(pool())
+                        .values({data})
+                        .singleAggregation({}, {aggregate(1)})
+                        .planNode();
+  const auto train = [&](const std::shared_ptr<core::QueryCtx>& queryCtx) {
+    const auto result = AssertQueryBuilder(plan)
+                            .serialExecution(true)
+                            .queryCtx(queryCtx)
+                            .copyResults(pool());
+    const auto bytes =
+        result->childAt(0)->variantAt(0).value<TypeKind::VARBINARY>();
+    const FaissLocalVectorIndex index(bytes, VectorIndexMetric::kCosine, {});
+    return nearest(index, {1, 0}).second;
+  };
+
+  const auto optedIn = core::QueryCtx::create();
+  optedIn->setRegistry<LocalVectorIndexAccelerator>(
+      LocalVectorIndexAccelerator::kRegistryKey,
+      std::make_shared<TestAccelerator>());
+  EXPECT_FLOAT_EQ(train(optedIn), 0);
+  EXPECT_FLOAT_EQ(train(core::QueryCtx::create()), 1);
+}
 
 TEST_F(VectorIndexTrainTest, clusters) {
   // Two groups of directions. (3, 0) and (0, 5) normalize to (1, 0) and

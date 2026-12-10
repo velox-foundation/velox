@@ -110,9 +110,10 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   /// centroids are the embeddings. For kCosine, training uses spherical
   /// k-means with inner product and unit-normalized centroids.
   ///
-  /// CPU training uses 'numThreads' threads and is reproducible for the same
-  /// ordered embeddings and thread count. Parallel floating-point sums in GPU
-  /// training can yield different centroids for the same input.
+  /// Runs on the CPU with 'numThreads' threads if 'accelerator' is null or
+  /// declines training. CPU training is reproducible for the same ordered
+  /// embeddings and thread count. Parallel floating-point sums in GPU training
+  /// can yield different centroids for the same input.
   ///
   /// More than 'options.maxFlatClusters' clusters train in two levels: about
   /// sqrt('numClusters') coarse clusters, then within each a share of
@@ -123,7 +124,8 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
       int64_t numClusters,
       const Embeddings& embeddings,
       const CodecOptions& options,
-      int32_t numThreads);
+      int32_t numThreads,
+      const LocalVectorIndexAccelerator* accelerator = nullptr);
 
   /// Reads a local index that build() wrote for 'metric'. The index refers to
   /// its embeddings, codes and graph in 'bytes' rather than copying them, so

@@ -18,8 +18,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
+
+#include <folly/Function.h>
 
 #include "velox/common/vectorindex/Embeddings.h"
 #include "velox/common/vectorindex/VectorIndexKind.h"
@@ -35,8 +39,9 @@ namespace facebook::velox::common::vectorindex {
 /// serialization either way, so a plan reads and writes the same intermediate
 /// results with or without an accelerator. A query that runs its local indexes
 /// on a device sets an accelerator on its QueryCtx under kRegistryKey; its
-/// vector search joins and vector_index_build pass it to FaissLocalVectorIndex,
-/// which uses the FAISS CPU index for the work the accelerator declines.
+/// vector search joins, vector_index_build and vector_index_train pass it to
+/// FaissLocalVectorIndex, which uses FAISS on the CPU for work the accelerator
+/// declines.
 class LocalVectorIndexAccelerator {
  public:
   /// The key of the query's accelerator on its QueryCtx. A query without one
@@ -77,6 +82,24 @@ class LocalVectorIndexAccelerator {
       faiss::Index& index,
       const Embeddings& embeddings,
       std::span<const int64_t> ids) const = 0;
+
+  // Fits one group of normalized vectors. Writes cluster IDs when the
+  // assignments span is nonempty. Otherwise returns the fitted centroids.
+  using KMeansTrainer = folly::FunctionRef<std::vector<float>(
+      int32_t dimension,
+      int64_t numClusters,
+      const float* points,
+      int64_t numPoints,
+      std::span<int64_t> assignments)>;
+
+  /// Runs the entire one- or two-level training operation synchronously, using
+  /// the trainer for each fit. The size of the full group determines whether
+  /// to train on the device. Returns nullopt to retry the operation on CPU.
+  virtual std::optional<std::vector<float>> trainCentroids(
+      int64_t /*numEmbeddings*/,
+      folly::FunctionRef<std::vector<float>(KMeansTrainer)> /*train*/) const {
+    return std::nullopt;
+  }
 };
 
 } // namespace facebook::velox::common::vectorindex
