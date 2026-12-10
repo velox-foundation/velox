@@ -422,7 +422,8 @@ bool tryParseTimeString(
   }
 
   if (pos >= len || buf[pos] != sep) {
-    if (parseMode == TimestampParseMode::kIso8601) {
+    if (parseMode == TimestampParseMode::kIso8601 ||
+        (parseMode == TimestampParseMode::kSparkCast && pos == len)) {
       result = fromTime(hour, 0, 0, 0);
       return true;
     }
@@ -449,7 +450,12 @@ bool tryParseTimeString(
     if (!parseDoubleDigit(buf, len, pos, sec)) {
       return false;
     }
-    if (sec < 0 || sec > 60) {
+    if (sec < 0 || sec > 60 ||
+        (parseMode == TimestampParseMode::kSparkCast && sec == 60)) {
+      return false;
+    }
+    if (parseMode == TimestampParseMode::kSparkCast && pos < len &&
+        characterIsDigit(buf[pos])) {
       return false;
     }
 
@@ -472,6 +478,11 @@ bool tryParseTimeString(
           micros += (buf[pos] - '0') * mult;
         }
       }
+    }
+  } else if (parseMode == TimestampParseMode::kSparkCast && pos < len) {
+    skipSpaces(buf, len, pos);
+    if (pos != len) {
+      return false;
     }
   }
 
@@ -650,6 +661,10 @@ bool tryParseTimestampString(
   size_t timePos = 0;
   if (!tryParseTimeString(
           buf + pos, len - pos, timePos, microsSinceMidnight, parseMode)) {
+    if (parseMode == TimestampParseMode::kSparkCast) {
+      // A malformed Spark time is not a timezone suffix on a bare date.
+      return false;
+    }
     // The rest of the string is not a valid time, but it could be relevant to
     // the caller (e.g. it could be a time zone), return the date we parsed
     // and let them decide what to do with the rest.
@@ -912,6 +927,141 @@ Status parserError(const char* str, size_t len) {
       std::string(str, len));
 }
 
+// Returns the signed offset suffix after removing an optional, case-sensitive
+// UTC, GMT, or UT prefix. Returns an empty view if no leading sign remains;
+// offset syntax and range are not validated.
+std::string_view sparkTimeZoneOffsetSuffix(std::string_view name) {
+  for (const std::string_view prefix : {"UTC", "GMT", "UT"}) {
+    if (name.substr(0, prefix.size()) == prefix) {
+      name.remove_prefix(prefix.size());
+      break;
+    }
+  }
+  return !name.empty() && (name.front() == '+' || name.front() == '-')
+      ? name
+      : std::string_view{};
+}
+
+// Parses a signed Spark timezone offset in milliseconds, with an optional UTC,
+// GMT, or UT prefix. Supports hour, minute, and second precision in compact or
+// colon-separated forms. Returns std::nullopt for malformed input or offsets
+// outside the inclusive [-18:00, +18:00] range.
+std::optional<int64_t> parseSparkTimeZoneOffset(std::string_view name) {
+  auto offset = sparkTimeZoneOffsetSuffix(name);
+  if (offset.empty()) {
+    return std::nullopt;
+  }
+  const int32_t sign = offset.front() == '-' ? -1 : 1;
+  offset.remove_prefix(1);
+
+  const auto parsePart = [](std::string_view part, int32_t& value) {
+    if (part.empty() || part.size() > 2) {
+      return false;
+    }
+    value = 0;
+    for (const char c : part) {
+      if (!characterIsDigit(c)) {
+        return false;
+      }
+      value = value * 10 + c - '0';
+    }
+    return true;
+  };
+
+  int32_t hours = 0;
+  int32_t minutes = 0;
+  int32_t seconds = 0;
+  const auto colon = offset.find(':');
+  if (colon == std::string_view::npos) {
+    // Java accepts H, HH, HHMM and HHMMSS after the sign.
+    if (offset.size() != 1 && offset.size() != 2 && offset.size() != 4 &&
+        offset.size() != 6) {
+      return std::nullopt;
+    }
+    if (!parsePart(offset.substr(0, 2), hours) ||
+        (offset.size() >= 4 && !parsePart(offset.substr(2, 2), minutes)) ||
+        (offset.size() == 6 && !parsePart(offset.substr(4, 2), seconds))) {
+      return std::nullopt;
+    }
+  } else {
+    if (!parsePart(offset.substr(0, colon), hours)) {
+      return std::nullopt;
+    }
+    offset.remove_prefix(colon + 1);
+    const auto secondColon = offset.find(':');
+    if (secondColon == std::string_view::npos) {
+      // Spark also normalizes a single hour or final minute digit.
+      if (!parsePart(offset, minutes)) {
+        return std::nullopt;
+      }
+    } else if (
+        secondColon != 2 || offset.size() != 5 ||
+        !parsePart(offset.substr(0, 2), minutes) ||
+        !parsePart(offset.substr(3, 2), seconds)) {
+      return std::nullopt;
+    }
+  }
+  if (hours > 18 || minutes > 59 || seconds > 59 ||
+      (hours == 18 && (minutes != 0 || seconds != 0))) {
+    return std::nullopt;
+  }
+  return sign *
+      (hours * kMillisPerHour + minutes * kMillisPerMinute +
+       seconds * kMillisPerSecond);
+}
+
+// Checks Spark's case-sensitive spelling rules against a resolved timezone.
+// Allows exact names, recognized UTC aliases, and valid Etc/GMT offsets whose
+// original names may have been normalized by the timezone lookup.
+bool hasSparkTimeZoneCase(std::string_view name, const tz::TimeZone& timeZone) {
+  if (name == timeZone.name()) {
+    return true;
+  }
+  if (timeZone.name() == "UTC") {
+    for (const std::string_view alias :
+         {"Z",
+          "UT",
+          "UTC",
+          "UCT",
+          "GMT",
+          "GMT0",
+          "Greenwich",
+          "Universal",
+          "Zulu",
+          "Etc/UTC",
+          "Etc/UCT",
+          "Etc/GMT",
+          "Etc/GMT0",
+          "Etc/Greenwich",
+          "Etc/Universal",
+          "Etc/Zulu"}) {
+      if (name == alias) {
+        return true;
+      }
+    }
+  }
+  constexpr std::string_view kEtcGmtPrefix = "Etc/GMT";
+  if (name.substr(0, kEtcGmtPrefix.size()) != kEtcGmtPrefix) {
+    return false;
+  }
+  name.remove_prefix(kEtcGmtPrefix.size());
+  if (name.size() < 2 || name.size() > 3 ||
+      (name.front() != '+' && name.front() != '-')) {
+    return false;
+  }
+  const auto maxHours = name.front() == '+' ? 12 : 14;
+  name.remove_prefix(1);
+  if (!characterIsDigit(name.front()) ||
+      (name.size() == 2 &&
+       (name.front() == '0' || !characterIsDigit(name.back())))) {
+    return false;
+  }
+  const auto hours = name.size() == 1
+      ? name.front() - '0'
+      : (name.front() - '0') * 10 + name.back() - '0';
+  return hours <= maxHours;
+}
+
 } // namespace
 
 Expected<Timestamp>
@@ -968,7 +1118,32 @@ Expected<ParsedTimestampWithTimeZone> fromTimestampWithTimezoneString(
 
     std::string_view timeZoneName(str + pos, timezonePos - pos);
 
-    if ((timeZone = tz::locateZone(timeZoneName, false)) == nullptr) {
+    const bool sparkOffset = parseMode == TimestampParseMode::kSparkCast &&
+        !sparkTimeZoneOffsetSuffix(timeZoneName).empty();
+    if (sparkOffset) {
+      // Validate the complete offset before the timezone lookup can normalize
+      // prefixed offsets or ignore trailing characters.
+      offset = parseSparkTimeZoneOffset(timeZoneName);
+      if (!offset.has_value()) {
+        return folly::makeUnexpected(
+            Status::UserError("Unknown timezone value: \"{}\"", timeZoneName));
+      }
+      if (*offset % kMillisPerMinute == 0 && *offset >= -14 * kMillisPerHour &&
+          *offset <= 14 * kMillisPerHour) {
+        timeZone = tz::locateZone(
+            tz::getTimeZoneID(
+                static_cast<int32_t>(*offset / kMillisPerMinute)));
+        offset.reset();
+      }
+    } else {
+      // Spark accepts the Java ZoneId alias UT, which is not an IANA zone ID.
+      timeZone = tz::locateZone(
+          parseMode == TimestampParseMode::kSparkCast && timeZoneName == "UT"
+              ? "UTC"
+              : timeZoneName,
+          false);
+    }
+    if (timeZone == nullptr && !offset.has_value()) {
       int64_t offsetMillis = 0;
       size_t offsetPos = 0;
       if (parseMode == TimestampParseMode::kPrestoCast &&
@@ -979,6 +1154,15 @@ Expected<ParsedTimestampWithTimeZone> fromTimestampWithTimezoneString(
         return folly::makeUnexpected(
             Status::UserError("Unknown timezone value: \"{}\"", timeZoneName));
       }
+    }
+
+    // Spark's region IDs and aliases are case-sensitive. UTC and fixed-offset
+    // aliases are normalized by the timezone lookup, so check their original
+    // spelling as well.
+    if (parseMode == TimestampParseMode::kSparkCast && !sparkOffset &&
+        timeZone && !hasSparkTimeZoneCase(timeZoneName, *timeZone)) {
+      return folly::makeUnexpected(
+          Status::UserError("Unknown timezone value: \"{}\"", timeZoneName));
     }
 
     // Skip any spaces at the end.
