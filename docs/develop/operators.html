@@ -1050,6 +1050,9 @@ distribution fields.</p>
 <tr class="row-odd"><td><p>outputType</p></td>
 <td><p>A list of output columns. This is a subset of input columns possibly in a different order.</p></td>
 </tr>
+<tr class="row-even"><td><p>shuffleOptions</p></td>
+<td><p>Transport, transport options and serialization format of the output. The transport options configure the transport’s output side, e.g. a durable sink’s root directory.</p></td>
+</tr>
 </tbody>
 </table>
 </section>
@@ -1097,6 +1100,9 @@ streams are coming from remote exchange or shuffle.</p>
 <tr class="row-even"><td><p>type</p></td>
 <td><p>A list of columns in the input streams.</p></td>
 </tr>
+<tr class="row-odd"><td><p>shuffleOptions</p></td>
+<td><p>Transport and serialization format of the input streams. They match those of the PartitionedOutputNode that produces the streams. An exchange takes no transport options.</p></td>
+</tr>
 </tbody>
 </table>
 </section>
@@ -1123,6 +1129,9 @@ orderedness. Input streams are coming from remote exchange or shuffle.</p>
 </tr>
 <tr class="row-even"><td><p>sortingOrders</p></td>
 <td><p>Sorting order for each of the soring keys. See OrderBy for the list of supported orders.</p></td>
+</tr>
+<tr class="row-odd"><td><p>shuffleOptions</p></td>
+<td><p>Transport and serialization format of the input streams, as in ExchangeNode.</p></td>
 </tr>
 </tbody>
 </table>
