@@ -20,6 +20,7 @@
 #include "velox/exec/JoinBridge.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/Task.h"
+#include "velox/type/Filter.h"
 
 #include <cudf/join/hash_join.hpp>
 #include <cudf/table/table.hpp>
@@ -52,9 +53,14 @@ struct CudfJoinBuildResult {
 
 /// All build-side tables, batched when the build data exceeds cudf::size_type
 /// limits, paired with the hash join objects constructed from them.
-using CudfHashJoinBuildData = std::pair<
-    std::vector<std::shared_ptr<cudf::table>>,
-    std::vector<std::shared_ptr<cudf::hash_join>>>;
+struct CudfHashJoinBuildData {
+  std::vector<std::shared_ptr<cudf::table>> tables;
+  std::vector<std::shared_ptr<cudf::hash_join>> joins;
+  /// Complete single-key predicate that can replace the join. Inner joins
+  /// require unique build keys; left semi filters may have duplicates.
+  /// Null for retained joins or disabled filters.
+  common::FilterPtr replacementFilter;
+};
 
 /// The single concatenated build-side table.
 struct CudfNestedLoopJoinBuildData {
