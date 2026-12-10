@@ -3675,10 +3675,10 @@ TEST_F(TableScanTest, integerDynamicFilterFromHashJoin) {
                           allRegularColumns(probeType))
                   .endTableScan()
                   .capturePlanNodeId(scanId)
-                  .project({"c1 AS key1", "c0 AS key0"})
+                  .project({"c1 AS key1", "c0 AS key0", "c0 AS other0"})
                   .hashJoin(
-                      {"key0", "key1"},
-                      {"u_key0", "u_key1"},
+                      {"key0", "key1", "other0"},
+                      {"u_key0", "u_key1", "u_key0"},
                       buildSide,
                       "",
                       {"key0", "key1"},
@@ -3699,29 +3699,45 @@ TEST_F(TableScanTest, integerDynamicFilterFromHashJoin) {
   EXPECT_GT(
       stats.at(scanId).customStats.at("cudfScanDriversWithOutput").sum, 1);
   EXPECT_GT(stats.at(scanId).customStats.at("preloadedSplits").sum, 0);
-  EXPECT_GE(stats.at(joinId).customStats.at("dynamicFiltersProduced").sum, 2);
-  EXPECT_GE(stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 2);
+  EXPECT_GE(stats.at(joinId).customStats.at("dynamicFiltersProduced").sum, 3);
+  EXPECT_GE(stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 3);
   EXPECT_EQ(stats.at(scanId).outputRows, kSplits * probe->size());
   EXPECT_EQ(
       stats.at(scanId).dynamicFilterStats.producerNodeIds,
       std::unordered_set<core::PlanNodeId>{joinId});
+  // Three key positions share two build columns across all four drivers.
   EXPECT_EQ(
-      stats.at(joinId).customStats.at("cudfDynamicFiltersConstructed").sum, 2);
+      stats.at(joinId)
+          .operatorStatsFor("CudfHashJoinBuild")
+          .customStats.at("cudfDynamicFiltersConstructed")
+          .sum,
+      2);
 
-  auto disabledTask =
-      AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .config("hash_probe_dynamic_filter_pushdown_enabled", "false")
-          .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
-          .config(core::QueryConfig::kTableScanScaledProcessingEnabled, "false")
-          .maxDrivers(4)
-          .splits(scanId, makeCudfHiveConnectorSplits(files))
-          .assertResults(
-              "SELECT t.c0, t.c1 FROM t JOIN u "
-              "ON t.c0 = u.c0 AND t.c1 = u.c1");
-  const auto disabledStats = toPlanStats(disabledTask->taskStats());
-  EXPECT_EQ(disabledStats.at(scanId).outputRows, kSplits * probe->size());
-  EXPECT_EQ(
-      disabledStats.at(joinId).customStats.count("dynamicFiltersProduced"), 0);
+  for (const auto* disabled :
+       {"hash_probe_dynamic_filter_pushdown_enabled",
+        CudfConfig::kCudfDynamicFilterEnabled}) {
+    SCOPED_TRACE(disabled);
+    auto disabledTask =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .config(disabled, false)
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+            .config(
+                core::QueryConfig::kTableScanScaledProcessingEnabled, "false")
+            .maxDrivers(4)
+            .splits(scanId, makeCudfHiveConnectorSplits(files))
+            .assertResults(
+                "SELECT t.c0, t.c1 FROM t JOIN u "
+                "ON t.c0 = u.c0 AND t.c1 = u.c1");
+    const auto disabledStats = toPlanStats(disabledTask->taskStats());
+    EXPECT_EQ(disabledStats.at(scanId).outputRows, kSplits * probe->size());
+    EXPECT_EQ(
+        disabledStats.at(joinId).customStats.count("dynamicFiltersProduced"),
+        0);
+    EXPECT_EQ(
+        disabledStats.at(joinId).customStats.count(
+            "cudfDynamicFiltersConstructed"),
+        0);
+  }
 }
 
 TEST_F(TableScanTest, integerDynamicFilterPreservesKeyWidth) {
@@ -4045,22 +4061,31 @@ TEST_F(TableScanTest, dynamicFilterExactLimitCountsDistinctKeys) {
                   {"p_key"}, {"b_key"}, buildPlan, "", {"p_key"}, joinType)
               .capturePlanNodeId(joinId)
               .planNode();
-      auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
-                      .maxDrivers(1)
-                      .splits(scanId, makeCudfHiveConnectorSplits({file}))
-                      .assertResults(
-                          joinType == core::JoinType::kInner
-                              ? "SELECT p_key FROM t JOIN u ON p_key=b_key"
-                              : "SELECT p_key FROM t WHERE EXISTS "
-                                "(SELECT 1 FROM u WHERE p_key=b_key)");
-      const auto stats = toPlanStats(task->taskStats());
-      EXPECT_GT(
-          stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 0);
-      EXPECT_EQ(
-          stats.at(joinId).customStats.count("replacedWithDynamicFilterRows") !=
-              0,
-          joinType == core::JoinType::kLeftSemiFilter &&
-              distinctKeys <= 10'000);
+      for (std::optional<int32_t> limit :
+           {std::optional<int32_t>{},
+            std::optional<int32_t>{0},
+            std::optional<int32_t>{10'001}}) {
+        SCOPED_TRACE(limit.value_or(10'000));
+        AssertQueryBuilder query(plan, duckDbQueryRunner_);
+        if (limit) {
+          query.config(CudfConfig::kCudfDynamicFilterMaxDistinctKeys, *limit);
+        }
+        auto task = query.maxDrivers(1)
+                        .splits(scanId, makeCudfHiveConnectorSplits({file}))
+                        .assertResults(
+                            joinType == core::JoinType::kInner
+                                ? "SELECT p_key FROM t JOIN u ON p_key=b_key"
+                                : "SELECT p_key FROM t WHERE EXISTS "
+                                  "(SELECT 1 FROM u WHERE p_key=b_key)");
+        const auto stats = toPlanStats(task->taskStats());
+        EXPECT_GT(
+            stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 0);
+        EXPECT_EQ(
+            stats.at(joinId).customStats.count(
+                "replacedWithDynamicFilterRows") != 0,
+            joinType == core::JoinType::kLeftSemiFilter &&
+                distinctKeys <= limit.value_or(10'000));
+      }
     }
   }
 }

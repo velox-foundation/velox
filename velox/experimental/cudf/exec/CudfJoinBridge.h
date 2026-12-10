@@ -56,10 +56,11 @@ struct CudfJoinBuildResult {
 struct CudfHashJoinBuildData {
   std::vector<std::shared_ptr<cudf::table>> tables;
   std::vector<std::shared_ptr<cudf::hash_join>> joins;
-  /// Complete single-key predicate that can replace the join. Inner joins
-  /// require unique build keys; left semi filters may have duplicates.
-  /// Null for retained joins or disabled filters.
-  common::FilterPtr replacementFilter;
+  /// Indexed by join key position. A null entry has no usable integer bounds.
+  /// Empty when the build did not produce any filters.
+  std::vector<common::FilterPtr> filters;
+  /// A single exact filter may replace the join after successful pushdown.
+  bool canReplaceJoin{false};
 };
 
 /// The single concatenated build-side table.

@@ -50,6 +50,10 @@ struct CudfConfig {
       "cudf.batch_size_min_bytes"};
   static constexpr const char* kCudfBatchSizeMaxThreshold{
       "cudf.batch_size_max_threshold"};
+  static constexpr const char* kCudfDynamicFilterEnabled{
+      "cudf.dynamic_filter_enabled"};
+  static constexpr const char* kCudfDynamicFilterMaxDistinctKeys{
+      "cudf.dynamic_filter_max_distinct_keys"};
   static constexpr const char* kCudfConcatOptimizationEnabled{
       "cudf.concat_optimization_enabled"};
   static constexpr const char* kCudfStreamingGroupbyEnabled{
@@ -80,6 +84,10 @@ struct CudfConfig {
   /// properties of every catalog it reads; see 'cudf.enabled' in
   /// docs/configs.rst for why, and for what setting only one of them does.
   bool enabled{true};
+
+  /// Process defaults. Each query can override these for cuDF hash joins.
+  bool dynamicFilterEnabled{true};
+  int32_t dynamicFilterMaxDistinctKeys{10'000};
 
   /// Enable debug printing.
   bool debugEnabled{false};

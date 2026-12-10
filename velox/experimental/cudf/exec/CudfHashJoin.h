@@ -141,10 +141,6 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   struct ReadStream;
   ReadStream* findReadStream(cuda::stream_ref stream);
 
-  // Builds a supported integer dynamic filter from a build key.
-  std::shared_ptr<common::Filter> makeIntegerDynamicFilter(
-      column_index_t keyIndex);
-
   // Publishes build-side filters through the existing Driver protocol.
   void pushdownDynamicFilters();
 
