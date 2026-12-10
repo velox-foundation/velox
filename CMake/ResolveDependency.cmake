@@ -52,7 +52,9 @@ endmacro()
 # velox_resolve_dependency(dependency_name [...] )
 #
 # [...]: the macro will pass all arguments after DEPENDENCY_NAME on to
-# find_package. ${dependency_name}_SOURCE is expected to be set to either AUTO,
+# find_package. The COMPONENTS list is also set as
+# ${dependency_name}_COMPONENTS for a bundled build module to read.
+# ${dependency_name}_SOURCE is expected to be set to either AUTO,
 # SYSTEM or BUNDLED. If ${dependency_name}_SOURCE is AUTO it will try to find
 # the corresponding package via find_package and if not found it will call the
 # build_dependency macro to download and build the third party dependency. If
@@ -69,13 +71,7 @@ macro(velox_resolve_dependency dependency_name)
   set(find_package_args ${dependency_name} ${ARGN})
   list(REMOVE_ITEM find_package_args REQUIRED QUIET)
 
-  # find_package() consumes COMPONENTS itself, but a BUNDLED source build runs a
-  # plain add_subdirectory()/FetchContent module that never sees these
-  # arguments. Forward the request as ${dependency_name}_COMPONENTS so the module
-  # (e.g. resolve_dependency_modules/boost) can configure the matching libraries
-  # instead of keeping its own copy of the list. OPTIONAL_COMPONENTS is parsed
-  # only so it does not fall through into COMPONENTS; a bundled build has no
-  # notion of an optional component.
+  # OPTIONAL_COMPONENTS is a keyword only so its values stay out of COMPONENTS.
   cmake_parse_arguments("${dependency_name}_ARG" "" "" "COMPONENTS;OPTIONAL_COMPONENTS" ${ARGN})
   set(${dependency_name}_COMPONENTS ${${dependency_name}_ARG_COMPONENTS})
 

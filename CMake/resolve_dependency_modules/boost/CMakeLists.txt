@@ -49,12 +49,7 @@ FetchContent_Declare(
   URL_HASH ${VELOX_BOOST_BUILD_SHA256_CHECKSUM}
 )
 
-# Compiled Boost libraries are requested by the top-level project through
-# velox_resolve_dependency(Boost COMPONENTS ...) and forwarded here as
-# Boost_COMPONENTS. Seed them so Boost's own CMake build configures the matching
-# library targets (Boost::context, Boost::regex, ...) that the dependency chain
-# (folly, wangle, fbthrift) links against. The header-only libraries below are
-# always required and are consumed through the Boost::headers alias instead.
+# Build the compiled libraries that velox_resolve_dependency(Boost COMPONENTS ...) requested.
 list(APPEND BOOST_INCLUDE_LIBRARIES ${Boost_COMPONENTS})
 
 # Configure the file before adding the header only libs
@@ -87,7 +82,4 @@ list(TRANSFORM BOOST_HEADER_ONLY PREPEND Boost::)
 target_link_libraries(boost_headers INTERFACE ${BOOST_HEADER_ONLY})
 add_library(Boost::headers ALIAS boost_headers)
 # FBThriftTargets.cmake links Boost::boost, which Boost's CMake build lacks.
-# Alias boost_headers since CMake cannot alias the Boost::headers ALIAS.
-if(NOT TARGET Boost::boost)
-  add_library(Boost::boost ALIAS boost_headers)
-endif()
+add_library(Boost::boost ALIAS boost_headers)
