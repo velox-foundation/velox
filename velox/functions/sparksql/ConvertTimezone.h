@@ -17,7 +17,7 @@
 
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/Macros.h"
-#include "velox/functions/sparksql/TimestampUtils.h"
+#include "velox/functions/lib/DateTimeUtil.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::functions::sparksql {
@@ -93,8 +93,7 @@ struct ConvertTimezoneFunction {
       const tz::TimeZone* sourceTimeZone,
       const tz::TimeZone* targetTimeZone,
       const arg_type<TimestampUtc>& sourceTs) {
-    result = sourceTs;
-    toGMTWithGapCorrection(result, *sourceTimeZone);
+    result = toGMTWithGapCorrection(sourceTs, *sourceTimeZone);
     result.toTimezone(*targetTimeZone);
   }
 

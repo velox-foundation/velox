@@ -21,9 +21,9 @@
 
 #include "velox/common/EnumDefine.h"
 #include "velox/common/base/VeloxException.h"
+#include "velox/functions/lib/DateTimeUtil.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
-#include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -214,7 +214,7 @@ StringView SparkCastHooks::removeWhiteSpaces(const StringView& view) const {
 void SparkCastHooks::castDateTimestampToGMT(
     Timestamp& timestamp,
     const tz::TimeZone& timeZone) const {
-  toGMTWithGapCorrection(timestamp, timeZone);
+  timestamp = toGMTWithGapCorrection(timestamp, timeZone);
 }
 
 bool SparkCastHooks::isDateOverflowForTimestampUtc(int64_t days) const {

@@ -19,10 +19,10 @@
 #include <boost/algorithm/string.hpp>
 
 #include "velox/functions/lib/DateTimeFormatter.h"
+#include "velox/functions/lib/DateTimeUtil.h"
 #include "velox/functions/lib/TimeUtils.h"
 #include "velox/functions/sparksql/AnsiMode.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
-#include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
@@ -175,9 +175,9 @@ struct UnixTimestampParseFunction {
       ansiUserFail(ansiEnabled_, "{}", dateTimeResult.error().message());
       return false;
     }
-    toGMTWithGapCorrection(
-        (*dateTimeResult).timestamp, *getTimeZone(*dateTimeResult));
-    result = (*dateTimeResult).timestamp.getSeconds();
+    result = toGMTWithGapCorrection(
+                 (*dateTimeResult).timestamp, *getTimeZone(*dateTimeResult))
+                 .getSeconds();
     return true;
   }
 
@@ -260,15 +260,16 @@ struct UnixTimestampParseWithFormatFunction
       ansiUserFail(this->ansiEnabled_, "{}", dateTimeResult.error().message());
       return false;
     }
-    toGMTWithGapCorrection(
-        (*dateTimeResult).timestamp, *this->getTimeZone(*dateTimeResult));
-    result = (*dateTimeResult).timestamp.getSeconds();
+    result =
+        toGMTWithGapCorrection(
+            (*dateTimeResult).timestamp, *this->getTimeZone(*dateTimeResult))
+            .getSeconds();
     return true;
   }
 
   FOLLY_ALWAYS_INLINE void call(int64_t& result, const arg_type<Date>& input) {
-    auto timestamp = Timestamp::fromDate(input);
-    toGMTWithGapCorrection(timestamp, *this->sessionTimeZone_);
+    const auto timestamp = toGMTWithGapCorrection(
+        Timestamp::fromDate(input), *this->sessionTimeZone_);
 
     int64_t seconds = timestamp.getSeconds();
     // Spark converts days as microseconds and then divide it by 10e6 to get
@@ -382,13 +383,12 @@ struct ToUtcTimestampFunction {
       out_type<Timestamp>& result,
       const arg_type<Timestamp>& timestamp,
       const arg_type<Varchar>& timezone) {
-    result = timestamp;
     const auto* fromTimezone = timeZone_ != nullptr
         ? timeZone_
         : tz::locateZone(std::string_view(timezone), false);
     VELOX_USER_CHECK_NOT_NULL(
         fromTimezone, "Unknown time zone: '{}'", timezone);
-    toGMTWithGapCorrection(result, *fromTimezone);
+    result = toGMTWithGapCorrection(timestamp, *fromTimezone);
   }
 
  private:
@@ -473,9 +473,8 @@ struct GetTimestampFunction {
     if (dateTimeResult.hasError()) {
       return false;
     }
-    toGMTWithGapCorrection(
+    result = toGMTWithGapCorrection(
         (*dateTimeResult).timestamp, *getTimeZone(*dateTimeResult));
-    result = (*dateTimeResult).timestamp;
     return true;
   }
 
@@ -1224,8 +1223,8 @@ struct MonthsBetweenFunction {
     if (sessionTimeZone_ == nullptr) {
       return timeOfDay;
     }
-    Timestamp startOfDay(localSeconds - timeOfDay, 0);
-    toGMTWithGapCorrection(startOfDay, *sessionTimeZone_);
+    const auto startOfDay = toGMTWithGapCorrection(
+        Timestamp(localSeconds - timeOfDay, 0), *sessionTimeZone_);
     return timestamp.getSeconds() - startOfDay.getSeconds();
   }
 

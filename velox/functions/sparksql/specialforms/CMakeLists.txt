@@ -38,6 +38,7 @@ velox_link_libraries(
   fmt::fmt
   velox_spark_java_floating_decimal
   velox_spark_query_config
+  velox_date_time_util
   velox_functions_lib
   velox_functions_json
   velox_expression
