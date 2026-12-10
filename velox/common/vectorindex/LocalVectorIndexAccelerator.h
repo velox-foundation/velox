@@ -83,21 +83,13 @@ class LocalVectorIndexAccelerator {
       const Embeddings& embeddings,
       std::span<const int64_t> ids) const = 0;
 
-  // Fits one group of normalized vectors. Writes cluster IDs when the
-  // assignments span is nonempty. Otherwise returns the fitted centroids.
-  using KMeansTrainer = folly::FunctionRef<std::vector<float>(
-      int32_t dimension,
-      int64_t numClusters,
-      const float* points,
-      int64_t numPoints,
-      std::span<int64_t> assignments)>;
-
-  /// Runs the entire one- or two-level training operation synchronously, using
-  /// the trainer for each fit. The size of the full group determines whether
-  /// to train on the device. Returns nullopt to retry the operation on CPU.
+  /// Runs the one- or two-level FAISS training operation synchronously, using
+  /// a device index to assign embeddings to centroids. Returns nullopt if the
+  /// accelerator declines training or the operation needs to retry on CPU.
   virtual std::optional<std::vector<float>> trainCentroids(
       int64_t /*numEmbeddings*/,
-      folly::FunctionRef<std::vector<float>(KMeansTrainer)> /*train*/) const {
+      int32_t /*dimension*/,
+      folly::FunctionRef<std::vector<float>(faiss::Index&)> /*train*/) const {
     return std::nullopt;
   }
 };

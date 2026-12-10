@@ -110,10 +110,10 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   /// centroids are the embeddings. For kCosine, training uses spherical
   /// k-means with inner product and unit-normalized centroids.
   ///
-  /// Runs on the CPU with 'numThreads' threads if 'accelerator' is null or
-  /// declines training. CPU training is reproducible for the same ordered
-  /// embeddings and thread count. Parallel floating-point sums in GPU training
-  /// can yield different centroids for the same input.
+  /// Uses 'numThreads' CPU threads. The accelerator can assign embeddings to
+  /// centroids on the device. CPU training is reproducible for the same
+  /// ordered embeddings and thread count. Assignment scores can round
+  /// differently across devices and affect the resulting centroids.
   ///
   /// More than 'options.maxFlatClusters' clusters train in two levels: about
   /// sqrt('numClusters') coarse clusters, then within each a share of

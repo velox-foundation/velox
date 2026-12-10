@@ -17,11 +17,15 @@
 
 #include <map>
 
+#include <faiss/IndexFlat.h>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
 #include "velox/common/vectorindex/LocalVectorIndexAccelerator.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/Task.h"
+#include "velox/exec/tests/VectorSearchTestAccelerator.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
@@ -43,6 +47,10 @@ using TrainStats = common::vectorindex::FaissLocalVectorIndex::TrainStats;
 
 class VectorIndexTrainTest : public AggregationTestBase {
  protected:
+  static void installTestAccelerator(exec::Task& task) {
+    exec::test::addVectorSearchTestAccelerator(*task.queryCtx());
+  }
+
   // Runs vector_index_train(c0, c1, 'numClusters', 'cosine', <no options>)
   // over 'data',
   // grouped by c2 if 'groupBy', in every plan shape AggregationTester covers.
@@ -63,6 +71,7 @@ class VectorIndexTrainTest : public AggregationTestBase {
                     : std::vector<std::string>{})
         .aggregates({aggregate(numClusters)})
         .assertResults([&](AssertQueryBuilder& builder) {
+          builder.beforeTaskStart(installTestAccelerator);
           std::shared_ptr<exec::Task> task;
           auto result = builder.copyResults(pool(), task);
           std::map<Variant, std::string> codecs;
@@ -129,21 +138,15 @@ TEST_F(VectorIndexTrainTest, usesQueryAccelerator) {
 
     std::optional<std::vector<float>> trainCentroids(
         int64_t numEmbeddings,
-        folly::FunctionRef<std::vector<float>(KMeansTrainer)> train)
+        int32_t dimension,
+        folly::FunctionRef<std::vector<float>(faiss::Index&)> train)
         const override {
       EXPECT_EQ(numEmbeddings, 3);
-      return train([](int32_t dimension,
-                      int64_t numClusters,
-                      const float*,
-                      int64_t numPoints,
-                      std::span<int64_t> assignments) {
-        EXPECT_EQ(dimension, 2);
-        EXPECT_EQ(numClusters, 1);
-        EXPECT_EQ(numPoints, 3);
-        EXPECT_TRUE(assignments.empty());
-        // Distinguish the accelerator's result from the CPU fit.
-        return std::vector<float>{0, 1};
-      });
+      EXPECT_EQ(dimension, 2);
+      faiss::IndexFlatIP index(dimension);
+      EXPECT_THAT(train(index), testing::ElementsAre(1.0f, 0.0f));
+      // Distinguish the accelerator's result from the CPU fit.
+      return std::vector<float>{0, 1};
     }
   };
 
@@ -205,8 +208,7 @@ TEST_F(VectorIndexTrainTest, clusters) {
 // holds gives the same codec whatever the order of its rows.
 TEST_F(VectorIndexTrainTest, manyEmbeddings) {
   constexpr int32_t kSize{20'000};
-  // Use axis vectors so that even parallel sums are exact. This isolates the
-  // effect of row order on the codec from floating-point rounding in k-means.
+  // Embedding i points near (1, 0) for even i and near (0, 1) for odd i.
   const auto makeData = [&](bool reverse) {
     const auto rowAt = [&](auto row) {
       return reverse ? kSize - 1 - row : row;
@@ -216,7 +218,9 @@ TEST_F(VectorIndexTrainTest, manyEmbeddings) {
             kSize,
             [](auto) { return 2; },
             [&](auto index) {
-              return index % 2 == rowAt(index / 2) % 2 ? 1.0f : 0.0f;
+              const auto i = rowAt(index / 2);
+              const float small = 0.001f * (i % 7);
+              return index % 2 == i % 2 ? 1.0f : small;
             }),
         makeFlatVector<int64_t>(kSize, rowAt),
     });
@@ -226,8 +230,8 @@ TEST_F(VectorIndexTrainTest, manyEmbeddings) {
     const auto [x, xScore] = nearest(clusters, {1, 0});
     const auto [y, yScore] = nearest(clusters, {0, 1});
     EXPECT_NE(x, y);
-    EXPECT_FLOAT_EQ(1, xScore);
-    EXPECT_FLOAT_EQ(1, yScore);
+    EXPECT_NEAR(1, xScore, 1e-5);
+    EXPECT_NEAR(1, yScore, 1e-5);
   };
   EXPECT_EQ(
       testTrain(makeData(false), /*numClusters=*/2, /*groupBy=*/false, verify),
@@ -307,6 +311,7 @@ TEST_F(VectorIndexTrainTest, codecOptions) {
     std::shared_ptr<exec::Task> task;
     const auto result =
         AssertQueryBuilder(plan)
+            .beforeTaskStart(installTestAccelerator)
             .config(core::QueryConfig::kVectorIndexTrainThreads, numThreads)
             .copyResults(pool(), task);
     EXPECT_EQ(

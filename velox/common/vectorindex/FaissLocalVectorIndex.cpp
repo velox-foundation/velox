@@ -235,20 +235,19 @@ namespace {
 // Clusters 'numPoints' points of 'dimension' floats at 'points', normalized
 // to length 1, into 'numClusters' clusters, at most 'numPoints', with
 // spherical k-means. Returns the centroids or writes nearest centroid IDs.
-std::vector<float> cpuSphericalKMeans(
-    int32_t dimension,
+std::vector<float> sphericalKMeans(
+    faiss::Index& index,
     int64_t numClusters,
     const float* points,
     int64_t numPoints,
     std::span<int64_t> assignments) {
-  faiss::IndexFlatIP index(dimension);
   faiss::ClusteringParameters parameters;
   parameters.spherical = true;
   // The caller chooses the training points, so FAISS neither samples them nor
   // warns that there are few per centroid.
   parameters.min_points_per_centroid = 1;
   parameters.max_points_per_centroid = std::numeric_limits<int>::max();
-  faiss::Clustering clustering(dimension, numClusters, parameters);
+  faiss::Clustering clustering(index.d, numClusters, parameters);
   clustering.train(numPoints, points, index);
   if (!assignments.empty()) {
     std::vector<float> scores(numPoints);
@@ -258,7 +257,11 @@ std::vector<float> cpuSphericalKMeans(
   return std::move(clustering.centroids);
 }
 
-using KMeansTrainer = LocalVectorIndexAccelerator::KMeansTrainer;
+using KMeansTrainer = folly::FunctionRef<std::vector<float>(
+    int64_t numClusters,
+    const float* points,
+    int64_t numPoints,
+    std::span<int64_t> assignments)>;
 
 // Trains 'numClusters' centroids, fewer than 'embeddings', in two levels (see
 // FaissLocalVectorIndex::trainCentroids).
@@ -272,7 +275,7 @@ std::vector<float> twoLevelSphericalKMeans(
   const auto numCoarse =
       static_cast<int64_t>(std::ceil(std::sqrt(numClusters)));
   std::vector<int64_t> assignment(numPoints);
-  train(dimension, numCoarse, embeddings.data(), numPoints, assignment);
+  train(numCoarse, embeddings.data(), numPoints, assignment);
 
   // Groups the embeddings by coarse cluster, in their order within each.
   std::vector<int64_t> offsets(numCoarse + 1, 0);
@@ -304,7 +307,6 @@ std::vector<float> twoLevelSphericalKMeans(
     const auto share = boundary(i + 1) - boundary(i);
     if (share > 0) {
       fine[i] = train(
-          dimension,
           share,
           grouped.data() + offsets[i] * dimension,
           offsets[i + 1] - offsets[i],
@@ -336,7 +338,7 @@ std::vector<float> twoLevelSphericalKMeans(
       std::rethrow_exception(error);
     }
   } else {
-    // GPU training reuses the same cuVS resources for each group.
+    // GPU training reuses the same assignment index for each group.
     for (int64_t i = 0; i < numCoarse; ++i) {
       trainFine(i);
     }
@@ -380,28 +382,41 @@ std::vector<float> FaissLocalVectorIndex::trainCentroids(
   RuntimeStatWallTimer timer{TrainStats::kWallNanos};
   switch (metric) {
     case VectorIndexMetric::kCosine: {
+      const auto dimension = embeddings.dimension();
       const auto train = [&](KMeansTrainer trainer, bool parallelFineTraining) {
         return twoLevel
             ? twoLevelSphericalKMeans(
                   numClusters, embeddings, trainer, parallelFineTraining)
-            : trainer(
-                  embeddings.dimension(),
-                  numClusters,
-                  embeddings.data(),
-                  embeddings.size(),
-                  {});
+            : trainer(numClusters, embeddings.data(), embeddings.size(), {});
       };
+      FaissThreads threads{numThreads};
       if (accelerator) {
         auto centroids = accelerator->trainCentroids(
-            embeddings.size(), [&](KMeansTrainer trainer) {
-              return train(trainer, /*parallelFineTraining=*/false);
+            embeddings.size(), dimension, [&](faiss::Index& index) {
+              return train(
+                  [&](int64_t clusters,
+                      const float* points,
+                      int64_t numPoints,
+                      std::span<int64_t> assignments) {
+                    return sphericalKMeans(
+                        index, clusters, points, numPoints, assignments);
+                  },
+                  /*parallelFineTraining=*/false);
             });
         if (centroids) {
           return std::move(*centroids);
         }
       }
-      FaissThreads threads{numThreads};
-      return train(cpuSphericalKMeans, true);
+      return train(
+          [&](int64_t clusters,
+              const float* points,
+              int64_t numPoints,
+              std::span<int64_t> assignments) {
+            faiss::IndexFlatIP index(dimension);
+            return sphericalKMeans(
+                index, clusters, points, numPoints, assignments);
+          },
+          /*parallelFineTraining=*/true);
     }
   }
   VELOX_UNREACHABLE();

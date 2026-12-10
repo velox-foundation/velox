@@ -72,10 +72,6 @@ if(${VELOX_ENABLE_DUCKDB})
   add_subdirectory(duckdb)
 endif()
 
-if(VELOX_ENABLE_FAISS AND VELOX_ENABLE_FAISS_GPU)
-  add_subdirectory(experimental/cuvs)
-endif()
-
 if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
   add_subdirectory(experimental/gpu)
   if(${VELOX_ENABLE_CUDF})

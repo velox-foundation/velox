@@ -1135,12 +1135,14 @@ These functions are available when Velox is built with FAISS
 
     Rows with a null ``embedding`` or ``id`` are ignored. The k-means runs over
     all of the group's embeddings, so a large group is best sampled first.
-    CPU FAISS is the default. In a build with ``VELOX_ENABLE_FAISS_GPU``, a
-    host can opt a query into cuVS by installing a GPU
+    FAISS trains the centroids on the CPU by default. In a build with
+    ``VELOX_ENABLE_FAISS_GPU``, a host can opt a query into GPU assignment of
+    embeddings to centroids by installing a GPU
     ``LocalVectorIndexAccelerator`` on its ``QueryCtx`` with GPU builds enabled.
-    The accelerator's device and minimum build size apply to training. GPU
-    results can vary between runs with the same input. CPU training uses the
-    ``vector_index_train_threads`` session property, 1 by default.
+    The accelerator's device and minimum build size apply to training. FAISS
+    uses cuVS for assignments on supported GPUs and updates the centroids on
+    the CPU in both modes. The ``vector_index_train_threads`` session property
+    sets the number of CPU threads, 1 by default.
 
     Example::
 

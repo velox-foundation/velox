@@ -626,8 +626,9 @@ jobs:
               - 'velox/exec/VectorSearch*'
               - 'velox/exec/tests/VectorSearch*'
               - 'velox/experimental/cudf/exec/ToCudf.*'
-              - 'velox/experimental/cuvs/**'
               - 'velox/functions/prestosql/aggregates/VectorIndex*'
+              - 'velox/functions/prestosql/aggregates/tests/CMakeLists.txt'
+              - 'velox/functions/prestosql/aggregates/tests/VectorIndexTrainTest.cpp'
 
       - name: Install cuVS Build Dependencies
         # The bundled cuVS needs Python 3.10 or later, and the image has 3.9.
@@ -679,7 +680,7 @@ jobs:
           ccache -sz
           make release \
             EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS[*]}" \
-            TARGETS="faiss velox_vector_index_test velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest"
+            TARGETS="faiss velox_vector_index_test velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest velox_aggregates_VectorIndexTrainGpuTest"
           ccache -s
 
       - name: Package FAISS GPU Tests
@@ -688,6 +689,7 @@ jobs:
           tests=(
             _build/release/velox/common/vectorindex/tests/velox_vector_index_gpu_test
             _build/release/velox/exec/tests/velox_exec_VectorSearchJoinGpuTest
+            _build/release/velox/functions/prestosql/aggregates/tests/velox_aggregates_VectorIndexTrainGpuTest
           )
           mkdir -p "$GPU_TEST_DIR/lib"
           cp "${tests[@]}" "$GPU_TEST_DIR/"
@@ -738,7 +740,7 @@ jobs:
           cd faiss-gpu-tests
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           status=0
-          for test in velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest; do
+          for test in velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest velox_aggregates_VectorIndexTrainGpuTest; do
             echo "::group::$test"
             ./"$test" || status=1
             echo "::endgroup::"

@@ -60,9 +60,7 @@ class GpuFaissDevice {
   /// Returns the FAISS resources. FAISS does not make them thread-safe, so
   /// hold mutex() while using them or an index made with them, including
   /// while destroying the index.
-  faiss::gpu::StandardGpuResources& resources() {
-    return *resources_;
-  }
+  faiss::gpu::StandardGpuResources& resources();
 
   std::mutex& mutex() {
     return mutex_;
@@ -72,7 +70,7 @@ class GpuFaissDevice {
   explicit GpuFaissDevice(int32_t id);
 
   const int32_t id_;
-  const std::unique_ptr<faiss::gpu::StandardGpuResources> resources_;
+  std::unique_ptr<faiss::gpu::StandardGpuResources> resources_;
   std::mutex mutex_;
 };
 

@@ -30,6 +30,7 @@
 #include <faiss/IndexScalarQuantizer.h>
 #include <faiss/gpu/GpuCloner.h>
 #include <faiss/gpu/GpuIndexCagra.h>
+#include <faiss/gpu/GpuIndexFlat.h>
 #include <faiss/gpu/GpuIndexIVFFlat.h>
 #include <faiss/gpu/GpuIndexIVFScalarQuantizer.h>
 #include <faiss/gpu/StandardGpuResources.h>
@@ -45,7 +46,6 @@
 #include "velox/common/vectorindex/GpuFaissDevice.h"
 #include "velox/common/vectorindex/GpuFaissIndex.h"
 #include "velox/common/vectorindex/LocalVectorIndex.h"
-#include "velox/experimental/cuvs/CuvsKMeans.h"
 
 namespace facebook::velox::common::vectorindex {
 namespace {
@@ -345,7 +345,8 @@ class GpuAccelerator : public LocalVectorIndexAccelerator {
 
   std::optional<std::vector<float>> trainCentroids(
       int64_t numEmbeddings,
-      folly::FunctionRef<std::vector<float>(KMeansTrainer)> train)
+      int32_t dimension,
+      folly::FunctionRef<std::vector<float>(faiss::Index&)> train)
       const override {
     if (!canBuild(numEmbeddings)) {
       return std::nullopt;
@@ -353,18 +354,12 @@ class GpuAccelerator : public LocalVectorIndexAccelerator {
     const std::lock_guard<std::mutex> lock(device_->mutex());
     try {
       faiss::gpu::DeviceScope scope(device_->id());
-      auto trainer = cuvs_velox::CuvsKMeans::create();
-      if (!trainer) {
-        return std::nullopt;
-      }
-      return train([&](int32_t dimension,
-                       int64_t numClusters,
-                       const float* points,
-                       int64_t numPoints,
-                       std::span<int64_t> assignments) {
-        return trainer->train(
-            dimension, numClusters, points, numPoints, assignments);
-      });
+      faiss::gpu::GpuIndexFlatConfig config;
+      config.device = device_->id();
+      config.use_cuvs = true;
+      faiss::gpu::GpuIndexFlatIP index(
+          &device_->resources(), dimension, config);
+      return train(index);
     } catch (const rmm::out_of_memory& error) {
       LOG_EVERY_N(WARNING, kWarningInterval)
           << "Retrying centroid training on CPU after GPU allocation failure. "

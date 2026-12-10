@@ -32,13 +32,19 @@
 #include <faiss/IndexIDMap.h>
 #include <faiss/IndexIVF.h>
 #include <faiss/IndexIVFFlat.h>
+#include <faiss/gpu/GpuIndexFlat.h>
 #include <faiss/gpu/GpuIndexIVFFlat.h>
 #include <faiss/gpu/StandardGpuResources.h>
+#include <faiss/gpu/utils/DeviceUtils.h>
 #include <faiss/impl/zerocopy_io.h>
 #include <faiss/index_io.h>
 #include <faiss/invlists/InvertedLists.h>
+#include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <rmm/error.hpp>
+#include <rmm/mr/callback_memory_resource.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -486,6 +492,63 @@ TEST_F(GpuLocalVectorIndexTest, buildOff) {
       build(VectorIndexKind::kIvfFlat, accelerator({.build = false}).get());
   // Without a GPU build, the bytes are the CPU build's.
   EXPECT_EQ(build(VectorIndexKind::kIvfFlat), withGpu);
+}
+
+TEST(GpuLocalVectorIndexTrainingTest, retriesAfterGpuAllocationFailure) {
+  if (GpuFaissDevice::numDevices() == 0) {
+    GTEST_SKIP() << "No CUDA device";
+  }
+  constexpr int32_t kDevice = 0;
+  constexpr int32_t kDimension = 2;
+  constexpr int64_t kRows = 4;
+  const std::vector<float> values{1, 0, 0, 1, 1, 0, 0, 1};
+  const Embeddings embeddings(values, kDimension);
+  const auto train = [&](const LocalVectorIndexAccelerator* accelerator) {
+    return FaissLocalVectorIndex::trainCentroids(
+        VectorIndexMetric::kCosine, 2, embeddings, {}, 1, accelerator);
+  };
+  const auto cpu = train(nullptr);
+
+  GpuFaissDevice::releaseAll();
+  const auto gpu = makeGpuLocalVectorIndexAccelerator({.build = true});
+  const auto searchOnly = makeGpuLocalVectorIndexAccelerator({});
+  const auto largeGroupsOnly = makeGpuLocalVectorIndexAccelerator(
+      {.build = true, .minBuildSize = kRows + 1});
+  faiss::gpu::DeviceScope scope(kDevice);
+  {
+    bool attemptedAllocation = false;
+    auto previous = rmm::mr::set_current_device_resource(
+        rmm::mr::callback_memory_resource(
+            [&](cuda::stream_ref, size_t, size_t, void*) -> void* {
+              attemptedAllocation = true;
+              throw rmm::out_of_memory("injected GPU allocation failure");
+            },
+            [](cuda::stream_ref, void*, size_t, size_t, void*) {}));
+    SCOPE_EXIT {
+      rmm::mr::set_current_device_resource(std::move(previous));
+    };
+
+    EXPECT_EQ(train(searchOnly.get()), cpu);
+    EXPECT_EQ(train(largeGroupsOnly.get()), cpu);
+    EXPECT_FALSE(attemptedAllocation);
+    EXPECT_EQ(train(gpu.get()), cpu);
+    EXPECT_TRUE(attemptedAllocation);
+  }
+
+  // The same accelerator can use the GPU again after initialization failed.
+  const auto gpuResult =
+      gpu->trainCentroids(kRows, kDimension, [&](faiss::Index& index) {
+        const auto& flat = dynamic_cast<faiss::gpu::GpuIndexFlatIP&>(index);
+        EXPECT_EQ(flat.getDevice(), kDevice);
+        index.add(2, values.data());
+        std::vector<float> scores(2);
+        std::vector<faiss::idx_t> labels(2);
+        index.search(2, values.data(), 1, scores.data(), labels.data());
+        EXPECT_THAT(labels, testing::ElementsAre(0, 1));
+        return scores;
+      });
+  ASSERT_TRUE(gpuResult.has_value());
+  EXPECT_THAT(*gpuResult, testing::ElementsAre(1, 1));
 }
 
 // The score of a returned id is the cosine of that embedding, larger first,

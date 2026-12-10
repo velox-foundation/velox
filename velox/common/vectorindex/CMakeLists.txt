@@ -94,7 +94,6 @@ if(VELOX_ENABLE_FAISS)
       velox_vector_index_gpu
       velox_vector_index
       velox_faiss_gpu
-      velox_cuvs_kmeans
       velox_exception
       FAISS::faiss
       glog::glog
