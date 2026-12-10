@@ -51,6 +51,11 @@ newer. If the variable is not set, CMake picks the compiler's default, which is
 SM 52 for CUDA 12.9, and the configure fails with an error naming the
 architecture.
 
+With `CudfConfig::vectorSearchEnabled`, `registerCudf()` creates a GPU
+accelerator for local vector indexes. A host passes it to each query with
+`addVectorSearchAccelerator(queryCtx)`, which skips queries with
+`cudf.enabled=false`.
+
 ### Configuring Velox-cuDF
 
 Velox-cuDF provides several configuration properties to control GPU execution behavior, memory management, and debugging. These configurations are available when compiled with cuDF support and can be set via Velox's configuration system. For a complete list of cuDF-specific configuration properties and their descriptions, see the [Cudf-specific Configuration section](https://velox-lib.io/docs/configs.html#cudf-specific-configuration-experimental) in the Velox configuration documentation.
