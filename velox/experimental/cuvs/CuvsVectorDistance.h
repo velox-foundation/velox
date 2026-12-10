@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -34,20 +35,34 @@ namespace detail {
 
 enum class VectorDistanceMetric { kCosine, kDotProduct, kL2Squared };
 
+struct HostValidityMask {
+  std::span<const std::byte> bytes;
+  int64_t bitOffset{0};
+};
+
 struct FloatMatrix {
   std::span<const float> values;
   int64_t rows;
+  HostValidityMask rowValidity{};
+  HostValidityMask elementValidity{};
+
+  bool hasValidity() const {
+    return !rowValidity.bytes.empty() || !elementValidity.bytes.empty();
+  }
 };
 
 bool hasCudaDevice();
 
-// Returns false if device allocation fails, so the caller can retry on CPU.
+// A masked call writes one validity bit per score. A score is only defined
+// when its bit is set. Pass an empty validity span for inputs without masks.
+// Returns false if device allocation fails.
 bool tryCuvsVectorDistance(
     VectorDistanceMetric metric,
     FloatMatrix left,
     FloatMatrix right,
     int64_t width,
-    std::span<float> scores);
+    std::span<float> scores,
+    std::span<uint32_t> validity);
 
 } // namespace detail
 } // namespace facebook::velox::functions::prestosql

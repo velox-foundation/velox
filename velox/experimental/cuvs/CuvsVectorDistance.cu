@@ -23,6 +23,10 @@
 #include <raft/util/cudart_utils.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/error.hpp>
+#include <raft/linalg/init.cuh>
+
+#include <optional>
 
 namespace facebook::velox::functions::prestosql::detail {
 namespace {
@@ -40,6 +44,45 @@ cuvs::distance::DistanceType distanceType(VectorDistanceMetric metric) {
   RAFT_FAIL("Unknown vector distance metric");
 }
 
+size_t maskWords(HostValidityMask mask) {
+  return (mask.bytes.size() + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+}
+
+std::optional<cuvs::distance::BitmaskView> uploadMask(
+    HostValidityMask mask,
+    uint32_t*& destination,
+    cuda::stream_ref stream) {
+  if (mask.bytes.empty()) {
+    return std::nullopt;
+  }
+
+  auto* start = destination;
+  const auto words = maskWords(mask);
+  destination += words;
+  if (mask.bytes.size() % sizeof(uint32_t) != 0) {
+    // cuVS loads whole words, including the tail of the last word.
+    static constexpr uint32_t kZero = 0;
+    raft::update_device(destination - 1, &kZero, 1, stream);
+  }
+  raft::update_device(
+      reinterpret_cast<std::byte*>(start),
+      mask.bytes.data(),
+      mask.bytes.size(),
+      stream);
+  return cuvs::distance::BitmaskView{
+      raft::make_device_vector_view<const uint32_t, int64_t>(start, words),
+      mask.bitOffset};
+}
+
+cuvs::distance::InputValidity uploadValidity(
+    const FloatMatrix& matrix,
+    uint32_t*& destination,
+    cuda::stream_ref stream) {
+  return {
+      uploadMask(matrix.rowValidity, destination, stream),
+      uploadMask(matrix.elementValidity, destination, stream)};
+}
+
 } // namespace
 
 bool hasCudaDevice() {
@@ -52,7 +95,8 @@ bool tryCuvsVectorDistance(
     FloatMatrix left,
     FloatMatrix right,
     int64_t width,
-    std::span<float> scores) {
+    std::span<float> scores,
+    std::span<uint32_t> validity) {
   try {
     rmm::cuda_stream ownedStream;
     const cuda::stream_ref stream{ownedStream.value()};
@@ -60,6 +104,11 @@ bool tryCuvsVectorDistance(
     raft::resource::set_cuda_stream(resources, stream);
     rmm::device_uvector<float> deviceValues(
         left.values.size() + right.values.size() + scores.size(), stream);
+    rmm::device_uvector<uint32_t> deviceMasks(
+        maskWords(left.rowValidity) + maskWords(left.elementValidity) +
+            maskWords(right.rowValidity) + maskWords(right.elementValidity) +
+            validity.size(),
+        stream);
     auto* x = deviceValues.data();
     auto* y = x + left.values.size();
     auto* out = y + right.values.size();
@@ -70,14 +119,34 @@ bool tryCuvsVectorDistance(
         raft::update_device(
             y, right.values.data(), right.values.size(), stream);
       }
-      cuvs::distance::rowwise_distance(
-          resources,
-          raft::make_device_matrix_view<const float, int64_t>(
-              x, left.rows, width),
-          raft::make_device_matrix_view<const float, int64_t>(
-              y, right.rows, width),
-          raft::make_device_vector_view<float, int64_t>(out, scores.size()),
-          distanceType(metric));
+      const auto xView = raft::make_device_matrix_view<const float, int64_t>(
+          x, left.rows, width);
+      const auto yView = raft::make_device_matrix_view<const float, int64_t>(
+          y, right.rows, width);
+      const auto outView =
+          raft::make_device_vector_view<float, int64_t>(out, scores.size());
+      if (validity.empty()) {
+        cuvs::distance::rowwise_distance(
+            resources, xView, yView, outView, distanceType(metric));
+      } else {
+        // cuVS leaves scores for invalid rows untouched. Initialize them
+        // before copying the entire score buffer back to the host.
+        raft::linalg::zero(out, static_cast<int>(scores.size()), stream.get());
+        auto* mask = deviceMasks.data();
+        const auto xValidity = uploadValidity(left, mask, stream);
+        const auto yValidity = uploadValidity(right, mask, stream);
+        cuvs::distance::rowwise_distance(
+            resources,
+            xView,
+            yView,
+            outView,
+            distanceType(metric),
+            xValidity,
+            yValidity,
+            raft::make_device_vector_view<uint32_t, int64_t>(
+                mask, validity.size()));
+        raft::update_host(validity.data(), mask, validity.size(), stream);
+      }
       raft::update_host(scores.data(), out, scores.size(), stream);
       raft::resource::sync_stream(resources);
     } catch (...) {

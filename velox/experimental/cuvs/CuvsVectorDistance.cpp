@@ -16,12 +16,15 @@
 
 #include "velox/experimental/cuvs/CuvsVectorDistance.h"
 
+#include "velox/common/base/BitUtil.h"
 #include "velox/functions/Registerer.h"
 #include "velox/functions/prestosql/DistanceFunctions.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <new>
 #include <optional>
 #include <type_traits>
@@ -34,60 +37,248 @@ namespace {
 using detail::VectorDistanceMetric;
 
 template <typename T>
-struct DenseArrays {
-  std::span<const T> values;
-  int64_t rows;
-  int64_t width;
+struct ArrayInput {
+  const ArrayVector* arrays;
+  const FlatVector<T>* elements;
+  std::optional<vector_size_t> constantRow;
+
+  vector_size_t index(vector_size_t row) const {
+    return constantRow.value_or(row);
+  }
+
+  bool hasRowNullMask() const {
+    return !constantRow && arrays->mayHaveNulls();
+  }
+
+  std::optional<vector_size_t> firstWidth(const SelectivityVector& rows) const {
+    const auto first = index(rows.begin());
+    if (!hasRowNullMask() || !arrays->isNullAt(first)) {
+      return arrays->sizeAt(first);
+    }
+
+    std::optional<vector_size_t> width;
+    rows.testSelected([&](vector_size_t row) {
+      if (arrays->isNullAt(row)) {
+        return true;
+      }
+      width = arrays->sizeAt(row);
+      return false;
+    });
+    return width;
+  }
 };
 
 template <typename T>
-std::optional<DenseArrays<T>>
-denseArrays(const VectorPtr& arg, vector_size_t begin, vector_size_t end) {
-  const bool constant = arg->isConstantEncoding();
+std::optional<ArrayInput<T>> arrayInput(
+    const VectorPtr& arg,
+    vector_size_t row) {
+  std::optional<vector_size_t> constantRow;
   const auto* arrays = arg->as<ArrayVector>();
-  if (constant) {
-    if (arg->isNullAt(begin)) {
+  if (arg->isConstantEncoding()) {
+    if (arg->isNullAt(row)) {
       return std::nullopt;
     }
     arrays = arg->wrappedVector()->as<ArrayVector>();
-    begin = arg->wrappedIndex(begin);
-    end = begin + 1;
+    constantRow = arg->wrappedIndex(row);
   }
   if (!arrays) {
     return std::nullopt;
   }
-
-  const auto* values = arrays->elements()->as<FlatVector<T>>();
-  const int64_t width = arrays->sizeAt(begin);
-  const int64_t offset = arrays->offsetAt(begin);
-  const int64_t elements = (end - begin) * width;
-  if (!values || values->mayHaveNulls() || width < 0 || offset < 0 ||
-      offset + elements > values->size()) {
+  const auto* elements = arrays->elements()->as<FlatVector<T>>();
+  if (!elements) {
     return std::nullopt;
   }
-  for (auto row = begin + 1; row < end; ++row) {
-    if (arrays->sizeAt(row) != width ||
-        arrays->offsetAt(row) != offset + (row - begin) * width) {
+  return ArrayInput<T>{arrays, elements, constantRow};
+}
+
+detail::HostValidityMask
+validityMask(const uint64_t* mask, int64_t begin, int64_t size) {
+  if (!mask || size == 0) {
+    return {};
+  }
+  // Velox and cuVS both use least-significant-bit-first validity masks.
+  const auto bitOffset = begin % 8;
+  const auto* start = reinterpret_cast<const std::byte*>(mask) + begin / 8;
+  return {{start, static_cast<size_t>((bitOffset + size + 7) / 8)}, bitOffset};
+}
+
+struct DenseRange {
+  vector_size_t firstRow;
+  int64_t rows;
+  int64_t offset;
+};
+
+template <typename T>
+std::optional<DenseRange> denseRange(
+    const ArrayInput<T>& input,
+    const SelectivityVector& rows,
+    vector_size_t selectedCount,
+    int64_t width) {
+  if (!input.constantRow && selectedCount != rows.end() - rows.begin()) {
+    return std::nullopt;
+  }
+  const auto first = input.index(rows.begin());
+  const auto end = input.constantRow ? first + 1 : rows.end();
+  const bool hasRowNullMask = input.hasRowNullMask();
+  if (hasRowNullMask && input.arrays->isNullAt(first)) {
+    return std::nullopt;
+  }
+  const int64_t offset = input.arrays->offsetAt(first);
+  if (offset < 0 || offset + (end - first) * width > input.elements->size()) {
+    return std::nullopt;
+  }
+  for (auto row = first + 1; row < end; ++row) {
+    if ((hasRowNullMask && input.arrays->isNullAt(row)) ||
+        input.arrays->sizeAt(row) != width ||
+        input.arrays->offsetAt(row) != offset + (row - first) * width) {
       return std::nullopt;
     }
   }
-  const auto data = elements == 0
-      ? std::span<const T>{}
-      : std::span<const T>(values->rawValues() + offset, elements);
-  return DenseArrays<T>{data, end - begin, width};
+  return DenseRange{first, end - first, offset};
+}
+
+struct MatrixStorage {
+  std::vector<float> values;
+  std::vector<uint64_t> rowValidity;
+  std::vector<uint64_t> elementValidity;
+};
+
+template <typename T>
+void copyElements(
+    const FlatVector<T>& elements,
+    vector_size_t offset,
+    std::span<float> destination) {
+  if (destination.empty()) {
+    return;
+  }
+  const auto* source = elements.rawValues() + offset;
+  if constexpr (std::is_same_v<T, float>) {
+    std::memcpy(destination.data(), source, destination.size_bytes());
+  } else {
+    // The CPU FAISS overload for DOUBLE also casts each input to float.
+    if (const auto* mask = elements.rawNulls()) {
+      const auto end = offset + static_cast<vector_size_t>(destination.size());
+      bits::forEachSetBit(mask, offset, end, [&](vector_size_t index) {
+        const auto i = index - offset;
+        destination[i] = static_cast<float>(source[i]);
+      });
+    } else {
+      std::copy_n(source, destination.size(), destination.data());
+    }
+  }
 }
 
 template <typename T>
-detail::FloatMatrix asFloatMatrix(
-    const DenseArrays<T>& arrays,
-    std::vector<float>& storage) {
-  if constexpr (std::is_same_v<T, float>) {
-    return {arrays.values, arrays.rows};
-  } else {
-    // The CPU FAISS overload for DOUBLE also casts each input to float.
-    storage.assign(arrays.values.begin(), arrays.values.end());
-    return {storage, arrays.rows};
+detail::FloatMatrix denseMatrix(
+    const ArrayInput<T>& input,
+    const DenseRange& range,
+    int64_t width,
+    MatrixStorage& storage) {
+  detail::FloatMatrix matrix{
+      {},
+      range.rows,
+      validityMask(input.arrays->rawNulls(), range.firstRow, range.rows),
+      validityMask(
+          input.elements->rawNulls(), range.offset, range.rows * width)};
+  const auto size = range.rows * width;
+  if (size == 0) {
+    return matrix;
   }
+  if constexpr (std::is_same_v<T, float>) {
+    matrix.values = {
+        input.elements->rawValues() + range.offset, static_cast<size_t>(size)};
+  } else {
+    if (!matrix.elementValidity.bytes.empty()) {
+      storage.values.resize(size);
+      copyElements(*input.elements, range.offset, storage.values);
+    } else {
+      const auto* start = input.elements->rawValues() + range.offset;
+      storage.values.assign(start, start + size);
+    }
+    matrix.values = storage.values;
+  }
+  return matrix;
+}
+
+// NULL arrays can leave holes in the selection or occupy no element storage.
+// Pack the selected rows in order to give cuVS a fixed-width matrix.
+template <typename T>
+std::optional<detail::FloatMatrix> packMatrix(
+    const ArrayInput<T>& input,
+    const SelectivityVector& rows,
+    vector_size_t selectedCount,
+    int64_t width,
+    MatrixStorage& storage) {
+  const auto rowCount = input.constantRow ? 1 : selectedCount;
+  const auto elementCount = rowCount * width;
+  if (elementCount > std::numeric_limits<vector_size_t>::max()) {
+    return std::nullopt;
+  }
+
+  // Validate before allocating space for a fixed-width copy of the batch.
+  const auto fits = [&](vector_size_t row) {
+    if (input.arrays->isNullAt(row)) {
+      return true;
+    }
+    const int64_t offset = input.arrays->offsetAt(row);
+    return input.arrays->sizeAt(row) == width && offset >= 0 &&
+        offset + width <= input.elements->size();
+  };
+  const auto fixedWidth =
+      input.constantRow ? fits(*input.constantRow) : rows.testSelected(fits);
+  if (!fixedWidth) {
+    return std::nullopt;
+  }
+
+  storage.values.resize(elementCount);
+  if (input.hasRowNullMask()) {
+    storage.rowValidity.resize(bits::nwords(rowCount));
+  }
+  const auto* sourceMask = input.elements->rawNulls();
+  if (sourceMask && elementCount > 0) {
+    storage.elementValidity.resize(bits::nwords(elementCount));
+  }
+
+  vector_size_t position = 0;
+  const auto appendRow = [&](vector_size_t row) {
+    const auto index = position++;
+    if (input.arrays->isNullAt(row)) {
+      return;
+    }
+    const auto offset = input.arrays->offsetAt(row);
+    if (!storage.rowValidity.empty()) {
+      bits::setBit(storage.rowValidity.data(), index);
+    }
+    copyElements(
+        *input.elements,
+        offset,
+        std::span(storage.values).subspan(index * width, width));
+    if (!storage.elementValidity.empty()) {
+      bits::copyBits(
+          sourceMask,
+          offset,
+          storage.elementValidity.data(),
+          index * width,
+          width);
+    }
+  };
+  if (input.constantRow) {
+    appendRow(*input.constantRow);
+  } else {
+    rows.applyToSelected(appendRow);
+  }
+  return detail::FloatMatrix{
+      storage.values,
+      rowCount,
+      validityMask(
+          storage.rowValidity.empty() ? nullptr : storage.rowValidity.data(),
+          0,
+          rowCount),
+      validityMask(
+          storage.elementValidity.empty() ? nullptr
+                                          : storage.elementValidity.data(),
+          0,
+          elementCount)};
 }
 
 template <typename T>
@@ -117,26 +308,53 @@ class CuvsVectorDistance final : public exec::VectorFunction {
       exec::EvalCtx& context,
       VectorPtr& result) const {
     const auto begin = rows.begin();
-    const auto end = rows.end();
-    const auto size = end - begin;
-    if (size <= 0 || rows.countSelected() != size) {
+    const auto size = rows.end() - begin;
+    if (size <= 0) {
+      return false;
+    }
+    const auto left = arrayInput<T>(args[0], begin);
+    const auto right = arrayInput<T>(args[1], begin);
+    if (!left || !right) {
       return false;
     }
 
-    const auto left = denseArrays<T>(args[0], begin, end);
-    const auto right = denseArrays<T>(args[1], begin, end);
-    if (!left || !right || left->width != right->width) {
+    const auto rightWidth = right->firstWidth(rows);
+    const int64_t width =
+        left->firstWidth(rows).value_or(rightWidth.value_or(0));
+    if (width < 0 || (rightWidth && width != *rightWidth)) {
+      return false;
+    }
+    const auto selectedCount = rows.countSelected();
+    const auto leftRange = denseRange(*left, rows, selectedCount, width);
+    const auto rightRange = denseRange(*right, rows, selectedCount, width);
+    const bool packed = !leftRange || !rightRange;
+    if (packed && !left->hasRowNullMask() && !right->hasRowNullMask()) {
       return false;
     }
 
     std::vector<float> scores;
+    std::vector<uint32_t> validity;
     try {
-      std::vector<float> leftStorage;
-      std::vector<float> rightStorage;
-      const auto x = asFloatMatrix(*left, leftStorage);
-      const auto y = asFloatMatrix(*right, rightStorage);
-      scores.resize(std::max(x.rows, y.rows));
-      if (!detail::tryCuvsVectorDistance(metric_, x, y, left->width, scores)) {
+      MatrixStorage leftStorage, rightStorage;
+      const auto x = leftRange
+          ? denseMatrix(*left, *leftRange, width, leftStorage)
+          : packMatrix(*left, rows, selectedCount, width, leftStorage);
+      if (!x) {
+        return false;
+      }
+      const auto y = rightRange
+          ? denseMatrix(*right, *rightRange, width, rightStorage)
+          : packMatrix(*right, rows, selectedCount, width, rightStorage);
+      if (!y) {
+        return false;
+      }
+
+      scores.resize(std::max(x->rows, y->rows));
+      if (x->hasValidity() || y->hasValidity()) {
+        validity.resize((scores.size() + 31) / 32);
+      }
+      if (!detail::tryCuvsVectorDistance(
+              metric_, *x, *y, width, scores, validity)) {
         return false;
       }
     } catch (const std::bad_alloc&) {
@@ -144,19 +362,31 @@ class CuvsVectorDistance final : public exec::VectorFunction {
     }
 
     context.ensureWritable(rows, outputType, result);
-    auto* values = result->as<FlatVector<T>>()->mutableRawValues() + begin;
+    auto* values = result->as<FlatVector<T>>()->mutableRawValues();
     const bool cosine = metric_ == VectorDistanceMetric::kCosine;
-    if (scores.size() == 1) {
-      // Two constant operands produce one score for the whole selection.
-      std::fill_n(values, size, cosine ? 1.0f - scores[0] : scores[0]);
-    } else if (cosine) {
-      std::transform(scores.begin(), scores.end(), values, [](float distance) {
-        return 1.0f - distance;
-      });
-    } else {
-      std::copy(scores.begin(), scores.end(), values);
-    }
     result->clearNulls(rows);
+    if (packed || !validity.empty()) {
+      size_t index = 0;
+      rows.applyToSelected([&](vector_size_t row) {
+        const auto score = scores.size() == 1 ? 0 : index++;
+        if (!validity.empty() &&
+            ((validity[score / 32] >> (score % 32)) & 1) == 0) {
+          result->setNull(row, true);
+        } else {
+          values[row] = cosine ? 1.0f - scores[score] : scores[score];
+        }
+      });
+    } else if (scores.size() == 1) {
+      // Two constant operands produce one score for the whole selection.
+      std::fill_n(values + begin, size, cosine ? 1.0f - scores[0] : scores[0]);
+    } else if (cosine) {
+      std::transform(
+          scores.begin(), scores.end(), values + begin, [](float distance) {
+            return 1.0f - distance;
+          });
+    } else {
+      std::copy(scores.begin(), scores.end(), values + begin);
+    }
     return true;
   }
 

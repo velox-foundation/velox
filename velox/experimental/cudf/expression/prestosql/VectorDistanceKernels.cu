@@ -26,6 +26,7 @@
 
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/stream_view.hpp>
+#include <raft/linalg/init.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
 
@@ -128,8 +129,9 @@ __global__ void inspectRows(
     if (lane == 0) {
       sizes[row] = size;
       valid[row] = size >= 0;
-      if (size == 0) {
-        output[row] = static_cast<T>(nanf(""));
+      // Initialize the scores that the packed distance calls will skip.
+      if (size <= 0) {
+        output[row] = size == 0 ? static_cast<T>(nanf("")) : T{0};
       }
     }
   }
@@ -311,6 +313,8 @@ bool tryDenseDistance(
       inputValidity(right, rightRows, layout.rightStart, layout.width);
   if (xValidity.rows || xValidity.elements || yValidity.rows ||
       yValidity.elements) {
+    // cuVS leaves invalid scores untouched, and the column can be copied whole.
+    raft::linalg::zero(out.data_handle(), rows, stream.get());
     auto mask = cudf::create_null_mask(
         rows, cudf::mask_state::UNINITIALIZED, stream, withTempMr(mr));
     auto outValidity =
