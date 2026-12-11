@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
+#include "velox/experimental/cudf/exec/CudfJoinBridge.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 
@@ -102,6 +103,86 @@ core::PlanNodePtr countStarOverZeroColumnHashJoinPlan(
       .partialAggregation({}, {"count(*)"})
       .finalAggregation()
       .planNode();
+}
+
+TEST_F(HashJoinTest, buildPublishesIntegerFilters) {
+  using namespace facebook::velox::cudf_velox;
+  auto probe = makeRowVector(
+      {"p", "other"},
+      {makeFlatVector<int64_t>({2}), makeFlatVector<int64_t>({2})});
+  auto build = makeNamedRowVector("b", makeFlatVector<int64_t>({2, 8}));
+  struct TestCase {
+    bool enabled;
+    int32_t limit;
+    bool repeatBuildKey;
+    bool expectExact;
+  };
+  for (const auto& test : std::vector<TestCase>{
+           {true, 2, false, true},
+           {true, 1, false, false},
+           {true, 0, false, false},
+           {true, 2, true, false},
+           {false, 2, false, false}}) {
+    SCOPED_TRACE(
+        fmt::format(
+            "enabled={}, limit={}, repeat={}",
+            test.enabled,
+            test.limit,
+            test.repeatBuildKey));
+    PlanBuilder builder(pool_.get());
+    core::PlanNodeId joinId;
+    std::vector<std::string> leftKeys{"p"};
+    std::vector<std::string> rightKeys{"b"};
+    if (test.repeatBuildKey) {
+      leftKeys.push_back("other");
+      rightKeys.push_back("b");
+    }
+    auto plan = builder.values({probe})
+                    .hashJoin(
+                        leftKeys,
+                        rightKeys,
+                        builder.newPlan().values({build}).planNode(),
+                        "",
+                        {"p"})
+                    .capturePlanNodeId(joinId)
+                    .planFragment();
+    auto queryCtx = core::QueryCtx::create(
+        driverExecutor_.get(),
+        core::QueryConfig{
+            {{CudfConfig::kCudfDynamicFilterEnabled,
+              test.enabled ? "true" : "false"},
+             {CudfConfig::kCudfDynamicFilterMaxDistinctKeys,
+              std::to_string(test.limit)}}});
+    auto task = Task::create(
+        "buildFilters",
+        std::move(plan),
+        0,
+        queryCtx,
+        Task::ExecutionMode::kSerial);
+    ASSERT_NE(task->next(), nullptr);
+    auto bridge = checkedPointerCast<CudfHashJoinBridge>(
+        task->getCustomJoinBridge(kUngroupedGroupId, joinId));
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    const auto result = bridge->dataOrFuture(&future);
+    ASSERT_TRUE(result.has_value());
+    const auto& filters = result->payload.dynamicFilters;
+    EXPECT_EQ(filters.canReplaceJoin, test.expectExact);
+    if (test.enabled) {
+      ASSERT_EQ(filters.byKey.size(), leftKeys.size());
+      ASSERT_NE(filters.byKey.front(), nullptr);
+      const auto& filter = filters.byKey.front();
+      EXPECT_TRUE(filter->testInt64(2));
+      EXPECT_TRUE(filter->testInt64(8));
+      EXPECT_FALSE(filter->testInt64(1));
+      EXPECT_EQ(filter->testInt64(4), !test.expectExact);
+      if (test.repeatBuildKey) {
+        EXPECT_EQ(filters.byKey[0], filters.byKey[1]);
+      }
+    } else {
+      EXPECT_TRUE(filters.byKey.empty());
+    }
+    EXPECT_EQ(task->next(), nullptr);
+  }
 }
 
 TEST_F(HashJoinTest, countStarOverInnerJoinWithZeroColumnOutput) {
