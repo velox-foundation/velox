@@ -3654,6 +3654,8 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsReusingBuffers) {
   auto [writer, reader] = createWriterReader(
       {input}, pool(), dataIoStats_, metadataIoStats_, config);
   auto schema = asRowType(input->type());
+  // Clang 15 rejects a lambda that captures a structured binding.
+  const auto& fileReader = reader;
 
   auto makeRowReader = [&](std::string_view filteredColumn,
                            std::unique_ptr<common::Filter> filter) {
@@ -3666,7 +3668,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsReusingBuffers) {
     RowReaderOptions rowReaderOptions;
     rowReaderOptions.setScanSpec(scanSpec);
     rowReaderOptions.setPreserveFlatMapsInMemory(true);
-    return reader->createRowReader(rowReaderOptions);
+    return fileReader->createRowReader(rowReaderOptions);
   };
   auto loadFlatMaps = [](const VectorPtr& batch) {
     auto* row = batch->asUnchecked<RowVector>();

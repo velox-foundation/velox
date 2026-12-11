@@ -24,7 +24,6 @@
 
 #include <folly/Benchmark.h>
 #include <folly/Random.h>
-#include <folly/container/irange.h>
 #include <folly/portability/GFlags.h>
 
 #include <iostream>
@@ -104,7 +103,7 @@ class TestStringSearch {
   template <ALG alg>
   void runSearching(size_t iters) const {
     if constexpr (alg == SIMD) {
-      for (const auto _ : folly::irange(iters)) {
+      for (size_t i = 0; i < iters; ++i) {
         doNotOptimizeAway(
             simd::simdStrstr(
                 heyStack_.data(),
@@ -113,18 +112,18 @@ class TestStringSearch {
                 needle_.size()));
       }
     } else if constexpr (alg == STD) {
-      for (const auto _ : folly::irange(iters)) {
+      for (size_t i = 0; i < iters; ++i) {
         doNotOptimizeAway(
             std::string_view(heyStack_.data(), heyStack_.size())
                 .find(std::string_view(needle_.data(), needle_.size())));
       }
     } else if constexpr (alg == BOYER_MOORE) {
-      for (const auto _ : folly::irange(iters)) {
+      for (size_t i = 0; i < iters; ++i) {
         doNotOptimizeAway(
             std::search(heyStack_.begin(), heyStack_.end(), searcher_));
       }
     } else if constexpr (alg == KMP) {
-      for (const auto _ : folly::irange(iters)) {
+      for (size_t i = 0; i < iters; ++i) {
         doNotOptimizeAway(
             kmpSearcher_.search(heyStack_.data(), heyStack_.size()));
       }

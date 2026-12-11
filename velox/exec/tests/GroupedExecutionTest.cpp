@@ -701,8 +701,10 @@ TEST_F(GroupedExecutionTest, mixedGroupedNoProbeGroups) {
       /*numGroups=*/1);
   std::atomic<uint64_t> numRows{0};
   auto consumer = rowCountingConsumer(numRows);
-  auto [task, spillDirectory] =
+  // Clang 15 rejects a lambda that captures a structured binding.
+  auto taskAndSpillDirectory =
       createMixedGroupedTask("no-probe-groups", mixedPlan, consumer);
+  auto& task = taskAndSpillDirectory.first;
   SCOPE_EXIT {
     task->requestCancel().wait();
   };
@@ -741,8 +743,10 @@ TEST_F(GroupedExecutionTest, mixedGroupedDelayedNoMoreSplits) {
     std::atomic<uint64_t> numRows{0};
     auto consumer = rowCountingConsumer(numRows);
     TestScopedSpillInjection spillInjection(triggerSpill ? 100 : 0);
-    auto [task, spillDirectory] =
+    // Clang 15 rejects a lambda that captures a structured binding.
+    auto taskAndSpillDirectory =
         createMixedGroupedTask("delayed-no-more-splits", mixedPlan, consumer);
+    auto& task = taskAndSpillDirectory.first;
     SCOPE_EXIT {
       task->requestCancel().wait();
     };
