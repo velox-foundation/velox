@@ -176,6 +176,57 @@ TEST_F(VectorWindowPartitionTest, computesPeerBuffersAfterRemoval) {
   EXPECT_EQ(peerBounds.second, 5);
 }
 
+TEST_F(VectorWindowPartitionTest, reusesPeerEndAcrossOutputBatches) {
+  auto firstBlock = makeRowVector({makeFlatVector<int32_t>({10, 10, 10, 10})});
+  auto partition = makePartition({0}, {{0, core::SortOrder{true, true}}});
+  partition.addRows(firstBlock, 0, firstBlock->size());
+
+  std::vector<vector_size_t> peerStarts(1);
+  std::vector<vector_size_t> peerEnds(1);
+  auto peerBounds = partition.computePeerBuffers(
+      0, 1, 0, 0, peerStarts.data(), peerEnds.data());
+
+  EXPECT_THAT(peerStarts, ::testing::ElementsAre(0));
+  EXPECT_THAT(peerEnds, ::testing::ElementsAre(3));
+  EXPECT_EQ(peerBounds.first, 0);
+  EXPECT_EQ(peerBounds.second, 4);
+
+  // Continues within the cached peer interval with no newly buffered rows.
+  partition.removeProcessedRows(1);
+  peerBounds = partition.computePeerBuffers(
+      1,
+      2,
+      peerBounds.first,
+      peerBounds.second,
+      peerStarts.data(),
+      peerEnds.data());
+
+  EXPECT_THAT(peerStarts, ::testing::ElementsAre(0));
+  EXPECT_THAT(peerEnds, ::testing::ElementsAre(3));
+  EXPECT_EQ(peerBounds.first, 0);
+  EXPECT_EQ(peerBounds.second, 4);
+
+  // Appends one more peer followed by a new sort key that closes the group.
+  partition.removeProcessedRows(1);
+  auto secondBlock = makeRowVector({makeFlatVector<int32_t>({10, 20})});
+  partition.addRows(secondBlock, 0, secondBlock->size());
+
+  peerStarts.resize(4);
+  peerEnds.resize(4);
+  peerBounds = partition.computePeerBuffers(
+      2,
+      6,
+      peerBounds.first,
+      peerBounds.second,
+      peerStarts.data(),
+      peerEnds.data());
+
+  EXPECT_THAT(peerStarts, ::testing::ElementsAre(0, 0, 0, 5));
+  EXPECT_THAT(peerEnds, ::testing::ElementsAre(4, 4, 4, 5));
+  EXPECT_EQ(peerBounds.first, 5);
+  EXPECT_EQ(peerBounds.second, 6);
+}
+
 TEST_F(VectorWindowPartitionTest, previousRowDoesNotRetainProcessedInput) {
   auto partition = makePartition({0}, {{0, core::SortOrder{true, true}}});
 
