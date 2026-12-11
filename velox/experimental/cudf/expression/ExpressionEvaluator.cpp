@@ -2955,6 +2955,20 @@ std::shared_ptr<CudfFunction> createCudfFunction(
   return nullptr;
 }
 
+void registerRoundFunction(
+    const std::string& name,
+    const std::vector<exec::FunctionSignaturePtr>& signatures) {
+  registerCudfFunction(
+      name,
+      [](const std::string&,
+         const core::TypedExprPtr& expr,
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
+        return std::make_shared<RoundFunction>(expr, pool);
+      },
+      signatures);
+}
+
 bool registerBuiltinFunctions(const std::string& prefix) {
   using exec::FunctionSignatureBuilder;
 
@@ -3055,14 +3069,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .argumentType("T")
            .build()});
 
-  registerCudfFunction(
+  registerRoundFunction(
       prefix + "round",
-      [](const std::string&,
-         const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool,
-         const core::QueryConfig&) {
-        return std::make_shared<RoundFunction>(expr, pool);
-      },
       {FunctionSignatureBuilder()
            .integerVariable("p")
            .integerVariable("s")
@@ -3110,15 +3118,6 @@ bool registerBuiltinFunctions(const std::string& prefix) {
        FunctionSignatureBuilder()
            .returnType("bigint")
            .argumentType("bigint")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("double")
-           .argumentType("double")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("double")
-           .argumentType("double")
            .constantArgumentType("integer")
            .build()});
 

@@ -64,7 +64,7 @@ void registerMathFunctions(const std::string& prefix) {
   registerFunction<PowerFunction, double, double, double>({prefix + "power"});
   registerFunction<RIntFunction, double, double>({prefix + "rint"});
   registerUnaryIntegral<IntegralRoundFunction>({prefix + "round"});
-  registerUnaryFloatingPoint<RoundFunction>({prefix + "round"});
+  registerUnaryFloatingPoint<sparksql::RoundFunction>({prefix + "round"});
   registerFunction<IntegralRoundFunction, int8_t, int8_t, int32_t>(
       {prefix + "round"});
   registerFunction<IntegralRoundFunction, int16_t, int16_t, int32_t>(
@@ -73,8 +73,10 @@ void registerMathFunctions(const std::string& prefix) {
       {prefix + "round"});
   registerFunction<IntegralRoundFunction, int64_t, int64_t, int32_t>(
       {prefix + "round"});
-  registerFunction<RoundFunction, double, double, int32_t>({prefix + "round"});
-  registerFunction<RoundFunction, float, float, int32_t>({prefix + "round"});
+  registerFunction<sparksql::RoundFunction, double, double, int32_t>(
+      {prefix + "round"});
+  registerFunction<sparksql::RoundFunction, float, float, int32_t>(
+      {prefix + "round"});
   registerFunction<UnHexFunction, Varbinary, Varchar>({prefix + "unhex"});
   // In Spark only long, double, and decimal have ceil/floor
   registerFunction<sparksql::CeilFunction, int64_t, int64_t>({prefix + "ceil"});

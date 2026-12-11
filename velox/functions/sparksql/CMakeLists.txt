@@ -35,6 +35,7 @@ add_subdirectory(coercion)
 add_subdirectory(specialforms)
 velox_add_library(
   velox_functions_spark_impl
+  Arithmetic.cpp
   ArrayGetFunction.cpp
   ArraySort.cpp
   AssertNotNull.cpp
@@ -149,6 +150,7 @@ velox_link_libraries(
   velox_functions_spark_specialforms
   velox_functions_util
   velox_spark_java_floating_decimal
+  FastFloat::fast_float
   Folly::folly
   simdjson::simdjson
 )

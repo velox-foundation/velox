@@ -4258,7 +4258,7 @@ TEST_F(CudfFilterProjectTest, andAndAndWithDecimalDivideBelowExpr) {
   facebook::velox::test::assertEqualVectors(expected, result);
 }
 
-TEST_F(CudfSimpleFilterProjectTest, roundDouble) {
+TEST_F(CudfPrestoFunctionTest, roundDouble) {
   parse::ParseOptions options;
   options.parseIntegerAsBigint = false;
 

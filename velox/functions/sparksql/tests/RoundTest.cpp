@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <cmath>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
@@ -23,8 +25,8 @@ namespace {
 
 using velox::test::assertEqualVectors;
 
-class IntegralRoundTest : public SparkFunctionBaseTest,
-                          public testing::WithParamInterface<bool> {
+class RoundTest : public SparkFunctionBaseTest,
+                  public testing::WithParamInterface<bool> {
  protected:
   void SetUp() override {
     SparkFunctionBaseTest::SetUp();
@@ -46,6 +48,25 @@ class IntegralRoundTest : public SparkFunctionBaseTest,
             makeRowVector(
                 {makeFlatVector<T, 0>(rows),
                  makeFlatVector<int32_t, 1>(rows)})));
+  }
+
+  template <typename T>
+  void checkFloatingPointRows(
+      const std::vector<std::tuple<T, int32_t, T>>& rows) {
+    auto input = makeRowVector(
+        {makeFlatVector<T, 0>(rows), makeFlatVector<int32_t, 1>(rows)});
+    auto expectedValues = makeFlatVector<T, 2>(rows);
+    assertEqualVectors(expectedValues, evaluate("round(c0, c1)", input));
+    assertEqualVectors(
+        expectedValues,
+        evaluateSimplified<SimpleVector<T>>("round(c0, c1)", input));
+    for (const auto& [value, scale, expected] : rows) {
+      SCOPED_TRACE(fmt::format("value {}, scale {}", value, scale));
+      EXPECT_EQ(
+          (evaluateOnce<T, T>(
+              fmt::format("round(c0, cast({} as integer))", scale), value)),
+          expected);
+    }
   }
 
   template <typename T>
@@ -132,21 +153,21 @@ class IntegralRoundTest : public SparkFunctionBaseTest,
   }
 };
 
-TEST_P(IntegralRoundTest, halfUpAndIdentity) {
+TEST_P(RoundTest, halfUpAndIdentity) {
   checkCommon<int8_t>();
   checkCommon<int16_t>();
   checkCommon<int32_t>();
   checkCommon<int64_t>();
 }
 
-TEST_P(IntegralRoundTest, int32MinScale) {
+TEST_P(RoundTest, int32MinScale) {
   checkMinimumScale<int8_t>();
   checkMinimumScale<int16_t>();
   checkMinimumScale<int32_t>();
   checkMinimumScale<int64_t>();
 }
 
-TEST_P(IntegralRoundTest, narrowOverflow) {
+TEST_P(RoundTest, narrowOverflow) {
   checkOverflow<int8_t>(127, -1, -126);
   checkOverflow<int8_t>(-128, -1, 126);
   checkOverflow<int16_t>(32'767, -1, -32'766);
@@ -159,7 +180,7 @@ TEST_P(IntegralRoundTest, narrowOverflow) {
       -9'223'372'036'854'775'807LL - 1, -1, 9'223'372'036'854'775'806LL);
 }
 
-TEST_P(IntegralRoundTest, coarseScales) {
+TEST_P(RoundTest, coarseScales) {
   checkRows<int8_t>({
       {127, -2, 100},
       {-128, -2, -100},
@@ -198,7 +219,178 @@ TEST_P(IntegralRoundTest, coarseScales) {
       -5'000'000'000'000'000'000LL, -19, 8'446'744'073'709'551'616LL);
 }
 
-TEST_P(IntegralRoundTest, tryAndEncodings) {
+TEST_P(RoundTest, floatingPointScales) {
+  const auto checkPositiveScales = [this]<typename T>() {
+    checkFloatingPointRows<T>({
+        {T{1.25}, 1, static_cast<T>(1.3)},
+        {T{-1.25}, 1, static_cast<T>(-1.3)},
+        {T{1.125}, 1, static_cast<T>(1.1)},
+        {T{-1.125}, 1, static_cast<T>(-1.1)},
+        {T{12.125}, 2, static_cast<T>(12.13)},
+        {T{-12.125}, 2, static_cast<T>(-12.13)},
+    });
+  };
+  checkPositiveScales.template operator()<float>();
+  checkPositiveScales.template operator()<double>();
+
+  const auto maximum = std::numeric_limits<double>::max();
+  checkFloatingPointRows<double>({
+      {0.575, 2, 0.58},
+      {-0.575, 2, -0.58},
+      {std::nextafter(0.575, 0.0), 2, 0.57},
+      {std::nextafter(-0.575, 0.0), 2, -0.57},
+      {-2.0392727294863864, 15, -2.039272729486386},
+      {2.0392727294863864, 15, 2.039272729486386},
+      {2.5749999999999997e21, -19, 2.57e21},
+      {-2.5749999999999997e21, -19, -2.57e21},
+      {1.26e-24, 24, 1e-24},
+      {-1.26e-24, 24, -1e-24},
+      {1.26e-50, 50, 1e-50},
+      {-1.26e-50, 50, -1e-50},
+      {1.26e-22, 22, 1e-22},
+      {1.26e-23, 23, 1e-23},
+      {1.26e-308, 308, 1e-308},
+      {std::nextafter(25.0, 0.0), -1, 20.0},
+      {std::nextafter(-25.0, 0.0), -1, -20.0},
+      {std::nextafter(0x1p56, 0.0), -1, std::nextafter(0x1p56, 0.0)},
+      {0x1p56, -1, 0x1p56},
+      {std::nextafter(0x1p56, maximum), -1, std::nextafter(0x1p56, maximum)},
+      {maximum, -6, maximum},
+      {-maximum, -6, -maximum},
+      {maximum, -308, std::numeric_limits<double>::infinity()},
+      {-maximum, -308, -std::numeric_limits<double>::infinity()},
+      {maximum, std::numeric_limits<int32_t>::min(), 0.0},
+  });
+}
+
+TEST_P(RoundTest, floatingPointCoarseScales) {
+  const std::vector<std::tuple<double, int32_t, double>> cases{
+      {std::nextafter(1.35e24, 0.0), -23, 1.3e24},
+      {1.35e24, -23, 1.4e24},
+      {std::nextafter(1.35e24, INFINITY), -23, 1.4e24},
+      {std::nextafter(6.05e210, 0.0), -209, 6.0e210},
+      {6.05e210, -209, 6.1e210},
+      {std::nextafter(6.05e210, INFINITY), -209, 6.1e210},
+      {std::nextafter(4.5e201, 0.0), -201, 4.0e201},
+      {4.5e201, -201, 5.0e201},
+      {std::nextafter(4.5e201, INFINITY), -201, 5.0e201},
+      {2.5e23, -23, 3e23},
+      {5e22, -23, 0.0},
+      {std::nextafter(5e22, INFINITY), -23, 1e23},
+      {1e23, -23, 1e23},
+      {9.5e24, -24, 1e25},
+      {9.99e307, -308, 1e308},
+      {std::nextafter(1.75e308, 0.0), -307, 1.7e308},
+      {1.75e308, -307, INFINITY},
+      {std::numeric_limits<double>::max(), -309, 0.0},
+      {std::numeric_limits<double>::max(),
+       std::numeric_limits<int32_t>::min(),
+       0.0},
+      {1.0, -23, 0.0},
+  };
+  std::vector<std::tuple<double, int32_t, double>> rows;
+  for (const auto& [value, scale, expected] : cases) {
+    rows.emplace_back(value, scale, expected);
+    rows.emplace_back(-value, scale, -expected);
+  }
+  checkFloatingPointRows(rows);
+  checkFloatingPointRows<float>({
+      {1.35e24f, -23, 1.4e24f},
+      {-1.35e24f, -23, -1.4e24f},
+      {std::numeric_limits<float>::max(), -38, 3e38f},
+  });
+}
+
+TEST_P(RoundTest, floatingPointExtremePositiveScales) {
+  const auto check = [this]<typename T>() {
+    auto values = makeNullableFlatVector<T>(
+        {std::numeric_limits<T>::denorm_min(),
+         -std::numeric_limits<T>::denorm_min(),
+         T{2.5},
+         T{-2.5},
+         std::numeric_limits<T>::infinity(),
+         -std::numeric_limits<T>::infinity(),
+         std::numeric_limits<T>::quiet_NaN(),
+         std::nullopt});
+    for (const int32_t scale :
+         {309, 323, 324, std::numeric_limits<int32_t>::max()}) {
+      SCOPED_TRACE(scale);
+      auto expected = makeNullableFlatVector<T>(
+          {std::is_same_v<T, double> && scale < 324
+               ? T{0}
+               : std::numeric_limits<T>::denorm_min(),
+           std::is_same_v<T, double> && scale < 324
+               ? T{0}
+               : -std::numeric_limits<T>::denorm_min(),
+           T{2.5},
+           T{-2.5},
+           std::numeric_limits<T>::infinity(),
+           -std::numeric_limits<T>::infinity(),
+           std::numeric_limits<T>::quiet_NaN(),
+           std::nullopt});
+      assertEqualVectors(
+          expected,
+          evaluate(
+              fmt::format("round(c0, cast({} as integer))", scale),
+              makeRowVector({values})));
+      assertEqualVectors(
+          expected,
+          evaluate(
+              "round(c0, c1)",
+              makeRowVector(
+                  {values,
+                   makeFlatVector<int32_t>(
+                       values->size(), [scale](auto) { return scale; })})));
+    }
+  };
+  check.template operator()<float>();
+  check.template operator()<double>();
+  checkFloatingPointRows<double>({
+      {1.26e-310, 311, 1.3e-310},
+      {-1.26e-310, 311, -1.3e-310},
+      {2.5e-309, 309, 3.0e-309},
+      {-2.5e-309, 309, -3.0e-309},
+      {std::numeric_limits<double>::denorm_min(), 323, 0.0},
+      {1.5e-323, 323, 2e-323},
+      {-1.5e-323, 323, -2e-323},
+      {5 * std::numeric_limits<double>::denorm_min(), 323, 3e-323},
+      {-5 * std::numeric_limits<double>::denorm_min(), 323, -3e-323},
+      {std::numeric_limits<double>::denorm_min(),
+       324,
+       std::numeric_limits<double>::denorm_min()},
+      {1e-300, 309, 1e-300},
+      {1e-308, 309, 1e-308},
+      {std::nextafter(0x1p-970, 0.0), 309, std::nextafter(0x1p-970, 0.0)},
+      {0x1p-970, 309, 0x1p-970},
+      {0x1p-324, 323, 0x1p-324},
+  });
+}
+
+TEST_P(RoundTest, floatingPointZeroSigns) {
+  for (const auto value : {-0.0, -0.1}) {
+    const auto result =
+        evaluateOnce<double, double>("round(c0)", value).value();
+    EXPECT_EQ(result, 0.0);
+    EXPECT_FALSE(std::signbit(result));
+    const auto realResult =
+        evaluateOnce<float, float>("round(c0)", static_cast<float>(value))
+            .value();
+    EXPECT_EQ(realResult, 0.0f);
+    EXPECT_FALSE(std::signbit(realResult));
+  }
+  for (const auto& [value, scale] : std::vector<std::pair<double, int32_t>>{
+           {-5e22, -23},
+           {-std::numeric_limits<double>::denorm_min(), 323},
+           {-0.0, std::numeric_limits<int32_t>::max()}}) {
+    const auto result =
+        evaluateOnce<double, double, int32_t>("round(c0, c1)", value, scale)
+            .value();
+    EXPECT_EQ(result, 0.0);
+    EXPECT_FALSE(std::signbit(result));
+  }
+}
+
+TEST_P(RoundTest, tryAndEncodings) {
   auto values =
       makeNullableFlatVector<int8_t>({25, 127, 35, -128, -25, std::nullopt});
   auto scales = makeFlatVector<int32_t>({-1, -1, -2, -1, 0, -1});
@@ -251,7 +443,7 @@ TEST_P(IntegralRoundTest, tryAndEncodings) {
               {makeConstant<int8_t>(127, 3), makeConstant<int32_t>(-1, 3)})));
 }
 
-TEST_P(IntegralRoundTest, ansiCapturedAtInitialization) {
+TEST_P(RoundTest, ansiCapturedAtInitialization) {
   auto input = makeRowVector(
       {makeFlatVector<int8_t>({127, 25}), makeFlatVector<int32_t>({-1, -1})});
   auto expression =
@@ -268,10 +460,7 @@ TEST_P(IntegralRoundTest, ansiCapturedAtInitialization) {
       evaluate("try(round(c0, c1))", input));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    SessionModes,
-    IntegralRoundTest,
-    testing::Values(false, true));
+INSTANTIATE_TEST_SUITE_P(SessionModes, RoundTest, testing::Values(false, true));
 
 } // namespace
 } // namespace facebook::velox::functions::sparksql::test
