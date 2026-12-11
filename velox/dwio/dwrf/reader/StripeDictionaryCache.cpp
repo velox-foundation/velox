@@ -41,6 +41,11 @@ void StripeDictionaryCache::registerIntDictionary(
       encodingKey, std::make_unique<DictionaryEntry>(std::move(dictGen)));
 }
 
+bool StripeDictionaryCache::hasIntDictionary(
+    const EncodingKey& encodingKey) const {
+  return intDictionaryFactories_.contains(encodingKey);
+}
+
 BufferPtr StripeDictionaryCache::getIntDictionary(
     const EncodingKey& encodingKey) {
   return intDictionaryFactories_.at(encodingKey)->getDictionaryBuffer(pool_);

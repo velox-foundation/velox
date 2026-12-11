@@ -122,6 +122,13 @@ StripeStreamsBase::getIntDictionaryInitializerForNode(
       : getEncodingOrc(dictEncodingKey).dictionarysize();
   // Try fetching shared dictionary streams instead.
   if (!dictDataStream) {
+    dictEncodingKey = EncodingKey(encodingKey.node(), 0);
+    // Another key of this flat map already fetched the shared dictionary.
+    if (stripeDictionaryCache_->hasIntDictionary(dictEncodingKey)) {
+      return [&dictCache = *stripeDictionaryCache_, dictEncodingKey]() {
+        return dictCache.getIntDictionary(dictEncodingKey);
+      };
+    }
     // Get the label of the top level column, since this dictionary is shared by
     // the entire column.
     auto label = streamLabels.label();
@@ -130,7 +137,6 @@ StripeStreamsBase::getIntDictionaryInitializerForNode(
       // Ex: "/5/1759392083" -> "/5"
       label = label.substr(0, label.find('/', 1));
     }
-    dictEncodingKey = EncodingKey(encodingKey.node(), 0);
     dictDataSi = StripeStreamsUtil::getStreamForKind(
         *this,
         dictEncodingKey,
