@@ -102,6 +102,27 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS}
 )
 
+# bits::countBits and bits::forEachWord on the device. gpu_shadows/ must precede
+# the Velox root, and --diag-error=20011 fails the build on host-only calls from
+# device code.
+velox_add_cudf_test(
+  NAME velox_cudf_bit_util_device_test
+  SOURCES BitUtilDeviceTest.cu
+  LIBS cudf::cudf Folly::folly
+)
+set_target_properties(velox_cudf_bit_util_device_test PROPERTIES CUDA_STANDARD 20)
+target_include_directories(
+  velox_cudf_bit_util_device_test
+  BEFORE
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../functions/gpu_shadows
+)
+target_compile_options(
+  velox_cudf_bit_util_device_test
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=20011>
+)
+
 velox_add_cudf_test(
   NAME velox_cudf_config_test
   SOURCES Main.cpp ConfigTest.cpp
@@ -166,6 +187,27 @@ add_library(velox_cudf_gpu_shadow_compile_test OBJECT GpuShadowCompileTest.cu)
 set_target_properties(velox_cudf_gpu_shadow_compile_test PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 velox_cudf_use_gpu_shadows(velox_cudf_gpu_shadow_compile_test)
 target_link_libraries(velox_cudf_gpu_shadow_compile_test PRIVATE Folly::folly fmt::fmt)
+
+# GPU SFI registry, on the host: the launchers are stand-ins that are never
+# invoked.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_function_registry_test
+  SOURCES GpuFunctionRegistryTest.cpp
+  LIBS velox_cudf_gpu_function_bridge velox_function_registry velox_functions_prestosql
+)
+
+# GPU SFI semantics, on the device. Compiled against the GPU shadows like the
+# registrations, so it instantiates the same functions.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_function_semantics_test
+  SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu
+  LIBS cudf::cudf fmt::fmt
+)
+set_target_properties(
+  velox_cudf_gpu_function_semantics_test
+  PROPERTIES CUDA_SEPARABLE_COMPILATION OFF
+)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_function_semantics_test)
 
 velox_add_cudf_test(
   NAME velox_cudf_enforce_single_row_test
