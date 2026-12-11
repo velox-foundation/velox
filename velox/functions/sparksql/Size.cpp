@@ -15,53 +15,12 @@
  */
 #include "velox/functions/sparksql/Size.h"
 
-#include "velox/core/QueryConfig.h"
-
-#include "velox/expression/DecodedArgs.h"
 #include "velox/expression/VectorFunction.h"
-#include "velox/functions/Macros.h"
-#include "velox/functions/Registerer.h"
+#include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatMapVector.h"
 
 namespace facebook::velox::functions::sparksql {
 namespace {
-
-template <typename TExecParams>
-struct Size {
-  VELOX_DEFINE_FUNCTION_TYPES(TExecParams);
-
-  template <typename TInput>
-  FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& /*config*/,
-      const TInput* /*input*/,
-      const bool* legacySizeOfNull) {
-    if (legacySizeOfNull == nullptr) {
-      VELOX_USER_FAIL("Constant legacySizeOfNull is expected.");
-    }
-    legacySizeOfNull_ = *legacySizeOfNull;
-  }
-
-  template <typename TInput>
-  FOLLY_ALWAYS_INLINE bool callNullable(
-      int32_t& out,
-      const TInput* input,
-      const bool* /*legacySizeOfNull*/) {
-    if (input == nullptr) {
-      if (legacySizeOfNull_) {
-        out = -1;
-        return true;
-      }
-      return false;
-    }
-    out = input->size();
-    return true;
-  }
-
- private:
-  // If true, returns -1 for null input. Otherwise, returns null.
-  bool legacySizeOfNull_;
-};
 
 void countFlatMapSizes(
     const FlatMapVector& flatMap,
@@ -78,77 +37,154 @@ void countFlatMapSizes(
   }
 }
 
-// size() of a map, also for flat maps, whose rows count the keys present in
-// them.
-class MapSizeFunction : public exec::VectorFunction {
+// Computes ARRAY and MAP sizes with the legacy-null policy fixed at creation.
+class SizeFunction final : public exec::VectorFunction {
  public:
+  explicit SizeFunction(bool legacySizeOfNull)
+      : legacySizeOfNull_(legacySizeOfNull) {}
+
   void apply(
       const SelectivityVector& rows,
       std::vector<VectorPtr>& args,
-      const TypePtr& /*outputType*/,
+      const TypePtr& outputType,
       exec::EvalCtx& context,
       VectorPtr& result) const override {
-    VELOX_CHECK(
-        args[1]->isConstantEncoding(),
-        "Constant legacySizeOfNull is expected.");
-    const bool legacySizeOfNull =
-        args[1]->asUnchecked<ConstantVector<bool>>()->valueAt(0);
-    exec::DecodedArgs decodedArgs(rows, {args[0]}, context);
-    const auto* decoded = decodedArgs.at(0);
+    VELOX_CHECK_EQ(args.size(), 2);
+    const auto& input = args[0];
+
+    context.ensureWritable(rows, outputType, result);
+    auto* rawResult =
+        result->asUnchecked<FlatVector<int32_t>>()->mutableRawValues();
+    result->clearNulls(rows);
+
+    if (input->encoding() == VectorEncoding::Simple::ARRAY ||
+        input->encoding() == VectorEncoding::Simple::MAP) {
+      const auto* rawSizes = input->asUnchecked<ArrayVectorBase>()->rawSizes();
+      applySizes(
+          rows,
+          input->rawNulls(),
+          [rawSizes](vector_size_t row) { return rawSizes[row]; },
+          rawResult,
+          *result);
+      return;
+    }
+
+    exec::LocalDecodedVector decoded(context, *input, rows);
     const auto* base = decoded->base();
-
-    context.ensureWritable(rows, INTEGER(), result);
-    auto* flatResult = result->asFlatVector<int32_t>();
-    flatResult->clearNulls(rows);
-    auto* rawSizes = flatResult->mutableRawValues();
-    exec::LocalSelectivityVector nonNullRowsHolder(context);
-    const SelectivityVector* nonNullRows = &rows;
-    if (decoded->mayHaveNulls()) {
-      nonNullRowsHolder.get(rows);
-      nonNullRowsHolder->deselectNulls(
-          decodedArgs.at(0)->nulls(&rows), rows.begin(), rows.end());
-      nonNullRows = nonNullRowsHolder.get();
+    const auto* collection = base->as<ArrayVectorBase>();
+    const auto* rawSizes = collection ? collection->rawSizes() : nullptr;
+    const auto* flatMap = base->as<FlatMapVector>();
+    // Typed null constants need not have a collection base.
+    if (collection == nullptr &&
+        !(decoded->isConstantMapping() && decoded->isNullAt(0))) {
+      VELOX_CHECK_NOT_NULL(
+          flatMap,
+          "Unsupported base vector encoding for Spark size: {}",
+          base->encoding());
     }
-    if (base->encoding() == VectorEncoding::Simple::FLAT_MAP) {
-      countFlatMapSizes(
-          *base->asUnchecked<FlatMapVector>(),
-          *nonNullRows,
-          *decoded,
-          rawSizes);
-    } else {
-      const auto* map = base->asUnchecked<MapVector>();
-      nonNullRows->applyToSelected([&](vector_size_t row) {
-        rawSizes[row] = map->sizeAt(decoded->index(row));
-      });
+    const auto* rawNulls = decoded->nulls(&rows);
+    if (flatMap != nullptr) {
+      exec::LocalSelectivityVector nonNullRowsHolder(context);
+      const SelectivityVector* nonNullRows = &rows;
+      if (rawNulls != nullptr) {
+        nonNullRowsHolder.get(rows);
+        nonNullRowsHolder->deselectNulls(rawNulls, rows.begin(), rows.end());
+        nonNullRows = nonNullRowsHolder.get();
+      }
+      countFlatMapSizes(*flatMap, *nonNullRows, *decoded, rawResult);
+      if (rawNulls == nullptr) {
+        return;
+      }
     }
+    applySizes(
+        rows,
+        rawNulls,
+        [&](vector_size_t row) {
+          return rawSizes ? rawSizes[decoded->index(row)] : rawResult[row];
+        },
+        rawResult,
+        *result);
+  }
 
-    if (decoded->mayHaveNulls()) {
+ private:
+  template <typename TSizeAt>
+  void applySizes(
+      const SelectivityVector& rows,
+      const uint64_t* rawNulls,
+      const TSizeAt& sizeAt,
+      int32_t* rawResult,
+      BaseVector& result) const {
+    auto* rawResultNulls =
+        rawNulls && !legacySizeOfNull_ ? result.mutableRawNulls() : nullptr;
+    const auto apply = [&]<bool mayHaveNulls>() {
       rows.applyToSelected([&](vector_size_t row) {
-        if (decoded->isNullAt(row)) {
-          if (legacySizeOfNull) {
-            rawSizes[row] = -1;
-          } else {
-            flatResult->setNull(row, true);
+        if constexpr (mayHaveNulls) {
+          if (bits::isBitNull(rawNulls, row)) {
+            if (legacySizeOfNull_) {
+              rawResult[row] = -1;
+            } else {
+              bits::setNull(rawResultNulls, row);
+            }
+            return;
           }
         }
+        rawResult[row] = sizeAt(row);
       });
+    };
+    if (rawNulls) {
+      apply.template operator()<true>();
+    } else {
+      apply.template operator()<false>();
     }
   }
+
+  // If true, returns -1 for null input. Otherwise, returns null.
+  const bool legacySizeOfNull_;
 };
+
+std::vector<std::shared_ptr<exec::FunctionSignature>> sizeSignatures() {
+  return {
+      exec::FunctionSignatureBuilder()
+          .typeVariable("T")
+          .returnType("integer")
+          .argumentType("array(T)")
+          .constantArgumentType("boolean")
+          .build(),
+      exec::FunctionSignatureBuilder()
+          .typeVariable("K")
+          .typeVariable("V")
+          .returnType("integer")
+          .argumentType("map(K,V)")
+          .constantArgumentType("boolean")
+          .build()};
+}
+
+std::shared_ptr<exec::VectorFunction> makeSize(
+    const std::string& name,
+    const std::vector<exec::VectorFunctionArg>& inputArgs,
+    const core::QueryConfig& /*config*/) {
+  try {
+    VELOX_CHECK_EQ(inputArgs.size(), 2);
+    const auto& legacySizeOfNull = inputArgs[1].constantValue;
+    VELOX_CHECK_NOT_NULL(legacySizeOfNull);
+    VELOX_USER_CHECK(
+        !legacySizeOfNull->isNullAt(0),
+        "legacySizeOfNull must be a non-null constant boolean: {}",
+        name);
+    return std::make_shared<SizeFunction>(
+        legacySizeOfNull->asUnchecked<ConstantVector<bool>>()->valueAt(0));
+  } catch (...) {
+    return std::make_shared<exec::AlwaysFailingVectorFunction>(
+        std::current_exception());
+  }
+}
 } // namespace
 
 void registerSize(const std::string& prefix) {
-  registerFunction<Size, int32_t, Array<Any>, bool>({prefix + "size"});
-  exec::registerVectorFunction(
+  exec::registerStatefulVectorFunction(
       prefix + "size",
-      {exec::FunctionSignatureBuilder()
-           .typeVariable("K")
-           .typeVariable("V")
-           .returnType("integer")
-           .argumentType("map(K,V)")
-           .constantArgumentType("boolean")
-           .build()},
-      std::make_unique<MapSizeFunction>(),
+      sizeSignatures(),
+      makeSize,
       exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build());
 }
 
