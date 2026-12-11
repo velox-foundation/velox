@@ -184,6 +184,77 @@ Expected<T> doCastToFloatingPoint(const StringView& data, bool lenientInfNan) {
   return result;
 }
 
+// Removes the leading and trailing bytes 0x01 through 0x20 and Unicode white
+// spaces from the 'length' bytes at 'data'.
+std::string_view trimWhiteSpace(const char* data, size_t length) {
+  if (length == 0) {
+    return std::string_view(data, 0);
+  }
+
+  int startIndex = 0;
+  int endIndex = length - 1;
+  const auto end = data + length;
+  int size = 0;
+
+  // We need to trim unicode chars and control chars
+  // from left side of the string.
+  for (auto i = 0; i < length;) {
+    size = 0;
+    auto isWhiteSpaceOrControlChar = false;
+
+    if (data[i] & 0x80) {
+      // Unicode - only check for whitespace.
+      auto codePoint = utf8proc_codepoint(data + i, end, size);
+      isWhiteSpaceOrControlChar =
+          velox::functions::stringImpl::isUnicodeWhiteSpace(codePoint);
+    } else {
+      // Ascii - Check for both whitespace and control chars
+      isWhiteSpaceOrControlChar =
+          velox::functions::stringImpl::isAsciiWhiteSpace(data[i]) ||
+          (data[i] > 0 && data[i] < 32);
+    }
+
+    if (!isWhiteSpaceOrControlChar) {
+      startIndex = i;
+      break;
+    }
+
+    i += size > 0 ? size : 1;
+  }
+
+  // Trim whitespace from right side.
+  for (int i = length - 1; i >= startIndex; i--) {
+    size = 0;
+    auto isWhiteSpaceOrControlChar = false;
+
+    if (data[i] & 0x80) {
+      // Unicode - only check for whitespace.
+      utf8proc_int32_t codePoint;
+      // Find the right codepoint
+      while ((codePoint = utf8proc_codepoint(data + i, end, size)) < 0 &&
+             i > startIndex) {
+        i--;
+      }
+      isWhiteSpaceOrControlChar =
+          velox::functions::stringImpl::isUnicodeWhiteSpace(codePoint);
+    } else {
+      // Ascii - check if control char or whitespace
+      isWhiteSpaceOrControlChar =
+          velox::functions::stringImpl::isAsciiWhiteSpace(data[i]) ||
+          (data[i] > 0 && data[i] < 32);
+    }
+
+    if (!isWhiteSpaceOrControlChar) {
+      endIndex = i;
+      break;
+    }
+  }
+
+  // If we end on a unicode char make sure we add that to the end.
+  auto charSize = size > 0 ? size : 1;
+  return std::string_view(data + startIndex, endIndex - startIndex + charSize);
+}
+
 } // namespace
 
 Expected<float> PrestoCastHooks::castStringToReal(
@@ -196,8 +267,13 @@ Expected<double> PrestoCastHooks::castStringToDouble(
   return doCastToFloatingPoint<double>(data, lenientInfNan_);
 }
 
-StringView PrestoCastHooks::removeWhiteSpaces(const StringView& view) const {
-  return view;
+StringView PrestoCastHooks::removeWhiteSpaces(
+    const StringView& view,
+    const TypePtr& toType) const {
+  if (!toType->isIntegral()) {
+    return view;
+  }
+  return StringView(trimWhiteSpace(view.data(), view.size()));
 }
 
 const TimestampToStringOptions& PrestoCastHooks::timestampToStringOptions()

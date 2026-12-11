@@ -452,15 +452,16 @@ constexpr std::string_view kFloatingPointCastTrimCharacters{
     "\t\n\v\f\r\x1c\x1d\x1e\x1f "};
 
 // Casts a string to the integral type T, whose maximum is kMax, with the rules
-// of the Presto cast (util::trimWhiteSpace() and folly::tryTo()): after ASCII
-// whitespace and control characters, bytes 1 to 32, are dropped from both
-// ends, an optional sign and digits whose magnitude is at most kMax, or kMax +
-// 1 when negative. A non-ASCII byte anywhere rejects the string, as on the
-// CPU, where PrestoCastPolicy::throwOnUnicode fails the cast before
-// util::trimWhiteSpace() would drop Unicode whitespace; that is a stopgap
-// (https://github.com/facebookincubator/velox/issues/10803) and this kernel
-// must trim Unicode whitespace once the CPU does. Writes the value and whether
-// the string is one. makePrestoIntegralUdf() defines T and kMax ahead of it.
+// of the Presto cast (PrestoCastHooks::removeWhiteSpaces() and folly::tryTo()):
+// after ASCII whitespace and control characters, bytes 1 to 32, are dropped
+// from both ends, an optional sign and digits whose magnitude is at most kMax,
+// or kMax + 1 when negative. A non-ASCII byte anywhere rejects the string, as
+// on the CPU, where PrestoCastPolicy::throwOnUnicode fails the cast before
+// PrestoCastHooks::removeWhiteSpaces() would drop Unicode whitespace; that is a
+// stopgap (https://github.com/facebookincubator/velox/issues/10803) and this
+// kernel must trim Unicode whitespace once the CPU does. Writes the value and
+// whether the string is one. makePrestoIntegralUdf() defines T and kMax ahead
+// of it.
 constexpr std::string_view kPrestoIntegralUdf = R"***(
 __device__ void presto_integral(T* value, bool* valid, cudf::string_view s) {
   unsigned char const* d = reinterpret_cast<unsigned char const*>(s.data());

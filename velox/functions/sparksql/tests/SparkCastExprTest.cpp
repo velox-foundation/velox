@@ -194,6 +194,29 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
     assertCast("spark_legacy_cast", toType, input, error);
   }
 
+  // Checks that casts from strings remove the bytes 0x00 through 0x20 from both
+  // ends, and no other characters. Casts of 'value' with NUL and 0x01 around it
+  // return 'expected', a single row. DEL (0x7F) or the Unicode space EN QUAD
+  // (U+2000) at either end makes the string invalid.
+  void testTrimming(const std::string& value, const VectorPtr& expected) {
+    for (const auto& input : {"\0"s + value + "\x01", "\x01" + value + "\0"s}) {
+      SCOPED_TRACE(input);
+      testAllModes(makeFlatVector<std::string>({input}), expected);
+    }
+
+    const auto& toType = expected->type();
+    for (const auto* untrimmed : {"\x7F", "\xE2\x80\x80"}) {
+      for (const auto& input : {untrimmed + value, value + untrimmed}) {
+        SCOPED_TRACE(input);
+        testInvalid(
+            makeFlatVector<std::string>({input}),
+            toType,
+            fmt::format(
+                "Cannot cast VARCHAR '{}' to {}", input, toType->toString()));
+      }
+    }
+  }
+
   // Returns a string of 'numZeros' zeros, used to build long decimal values.
   static std::string zeros(uint32_t numZeros) {
     return std::string(numZeros, '0');
@@ -1364,6 +1387,10 @@ TEST_F(SparkCastExprTest, stringToBool) {
       makeFlatVector<std::string>(
           {" true", "false ", " 1 ", "  yes  ", "  no  "}),
       makeFlatVector<bool>({true, false, true, true, false}));
+  testTrimming("true", makeFlatVector<bool>({true}));
+  // 't' with DEL or EN QUAD has the length of 'no' or 'true', so the parser
+  // compares the boundary bytes with letters.
+  testTrimming("t", makeFlatVector<bool>({true}));
 
   // NULL values should remain NULL.
   testAllModes(
@@ -1436,6 +1463,7 @@ TEST_F(SparkCastExprTest, stringToIntegral) {
     testAllModes(input, makeFlatVector<int32_t>({123}));
     testAllModes(input, makeFlatVector<int64_t>({123}));
   }
+  testTrimming("123", makeFlatVector<int32_t>({123}));
 
   // Legacy casts drop the fractional part.
   for (const auto& [value, legacy] :
@@ -1556,6 +1584,7 @@ TEST_F(SparkCastExprTest, stringToRealDouble) {
         makeFlatVector<std::string>(
             {"\n\f\r\t\n\u001F 123.0\u000B\u001C\u001D\u001E"}),
         makeFlatVector<T>({123.0}));
+    testTrimming("1.5", makeFlatVector<T>({1.5}));
 
     // Signed zeros: value equality does not distinguish +0 from -0, so assert
     // the sign bit explicitly.
@@ -1764,6 +1793,8 @@ TEST_F(SparkCastExprTest, stringToDecimal) {
            -30'000,
            -30'000},
           DECIMAL(12, 2)));
+  testTrimming("1.23", makeFlatVector<int64_t>({123}, DECIMAL(12, 2)));
+  testTrimming("1.23", makeFlatVector<int128_t>({1}, DECIMAL(38, 0)));
 
   // Invalid strings and values that overflow the target precision and scale,
   // with the reason in the ANSI error.
@@ -1863,6 +1894,9 @@ TEST_F(SparkCastExprTest, stringToTimestamp) {
           Timestamp(946'729'316, 0),
           Timestamp(946'729'316, 0),
       }));
+  testTrimming(
+      "2015-03-18 12:03:17",
+      makeFlatVector<Timestamp>({Timestamp(1'426'680'197, 0)}));
 
   // Invalid strings.
   for (const auto* value : {
@@ -1966,6 +2000,10 @@ TEST_F(SparkCastExprTest, stringToTimestampUtc) {
            Timestamp(1'426'636'800, 0),
            Timestamp(1'426'636'800, 0)},
           TIMESTAMP_UTC()));
+  testTrimming(
+      "2015-03-18 12:03:17",
+      makeFlatVector<Timestamp>(
+          {Timestamp(1'426'680'197, 0)}, TIMESTAMP_UTC()));
 
   testInvalid(
       makeFlatVector<std::string>({"INVALID"}),
@@ -2017,6 +2055,7 @@ TEST_F(SparkCastExprTest, stringToDate) {
       makeFlatVector<int32_t>(
           {3'789'391, 16'436, 16'495, 16'512, 16'512, 16'512, 16'512, 16'512},
           DATE()));
+  testTrimming("2015-03-18", makeFlatVector<int32_t>({16'512}, DATE()));
 
   for (const auto* value : {
            "2012-Oct-23", // Invalid format.
@@ -2063,6 +2102,8 @@ TEST_F(SparkCastExprTest, stringToTime) {
            45'045'000'000,
            45'000'000'000},
           TIME_MICRO_UTC()));
+  testTrimming(
+      "12:30:45", makeFlatVector<int64_t>({45'045'000'000}, TIME_MICRO_UTC()));
 
   for (const auto* value : {
            "24:00:00",

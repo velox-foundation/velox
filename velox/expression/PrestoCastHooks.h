@@ -59,8 +59,11 @@ class PrestoCastHooks : public CastHooks {
   // cast_string_to_floating_point_lenient_inf_nan query config is set.
   Expected<double> castStringToDouble(const StringView& data) const override;
 
-  // Returns the input as is.
-  StringView removeWhiteSpaces(const StringView& view) const override;
+  // Removes the leading and trailing bytes 0x01 through 0x20 and Unicode white
+  // spaces from strings cast to TINYINT, SMALLINT, INTEGER or BIGINT. Returns
+  // other strings as is.
+  StringView removeWhiteSpaces(const StringView& view, const TypePtr& toType)
+      const override;
 
   // Returns cast options following 'isLegacyCast' and session timezone.
   const TimestampToStringOptions& timestampToStringOptions() const override;

@@ -80,7 +80,9 @@ struct Converter {
 /// allows 'y, n, yes, no' and their upper case equivalents.
 template <typename TPolicy>
 Expected<bool> castToBoolean(const char* data, size_t len) {
-  const auto& TU = static_cast<int (*)(int)>(std::toupper);
+  const auto TU = [](char c) {
+    return std::toupper(static_cast<unsigned char>(c));
+  };
 
   if (len == 1) {
     auto character = TU(data[0]);
@@ -245,11 +247,6 @@ struct Converter<TypeKind::BOOLEAN, void, TPolicy> {
   }
 };
 
-/// Presto compatible trim of whitespace. This also trims
-/// control characters from both front and back and returns
-/// a StringView of the trimmed string.
-std::string_view trimWhiteSpace(const char* data, size_t length);
-
 /// To TINYINT, SMALLINT, INTEGER, BIGINT, and HUGEINT converter.
 template <TypeKind KIND, typename TPolicy>
 struct Converter<
@@ -303,7 +300,7 @@ struct Converter<
             break;
           }
         }
-        if (!std::isdigit(v[index])) {
+        if (!std::isdigit(static_cast<unsigned char>(v[index]))) {
           return folly::makeUnexpected(
               Status::UserError("Encountered a non-digit character"));
         }
@@ -321,7 +318,7 @@ struct Converter<
             break;
           }
         }
-        if (!std::isdigit(v[index])) {
+        if (!std::isdigit(static_cast<unsigned char>(v[index]))) {
           return folly::makeUnexpected(
               Status::UserError("Encountered a non-digit character"));
         }
@@ -339,8 +336,7 @@ struct Converter<
     if constexpr (TPolicy::truncate) {
       return convertStringToInt(v);
     } else {
-      auto trimmed = trimWhiteSpace(v.data(), v.size());
-      return detail::callFollyTo<T>(trimmed);
+      return detail::callFollyTo<T>(v);
     }
   }
 
@@ -348,8 +344,7 @@ struct Converter<
     if constexpr (TPolicy::truncate) {
       return convertStringToInt(std::string_view(v));
     } else {
-      auto trimmed = trimWhiteSpace(v.data(), v.size());
-      return detail::callFollyTo<T>(trimmed);
+      return detail::callFollyTo<T>(std::string_view(v));
     }
   }
 
@@ -357,8 +352,7 @@ struct Converter<
     if constexpr (TPolicy::truncate) {
       return convertStringToInt(v);
     } else {
-      auto trimmed = trimWhiteSpace(v.data(), v.length());
-      return detail::callFollyTo<T>(trimmed);
+      return detail::callFollyTo<T>(v);
     }
   }
 

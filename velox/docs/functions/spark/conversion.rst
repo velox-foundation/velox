@@ -40,6 +40,30 @@ behavior for supported cast pairs regardless of the session ANSI setting.
 ``spark_legacy_cast`` applies non-ANSI Spark cast behavior regardless of the
 session ANSI setting.
 
+String boundary trimming
+------------------------
+
+Casts from strings to integral, floating-point, DECIMAL, BOOLEAN, DATE,
+TIMESTAMP, TIMESTAMP_NTZ and TIME types remove the bytes ``0x00`` through
+``0x20``, which are the C0 control characters and the space, from both ends of
+the string before parsing. Other characters at the ends are not removed, so DEL
+(``0x7F``) or a Unicode space such as ``U+2000`` at either end makes the string
+invalid.
+
+::
+
+  SELECT cast('\t 123 \n' as int); -- 123
+  SELECT cast('123\u007F' as int); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast('\u2000123' as int); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+
+.. note::
+   This matches Spark 5.0 and later (`SPARK-59182`_). Earlier Spark versions
+   also remove DEL from both ends in casts to integral, BOOLEAN, DATE,
+   TIMESTAMP, TIMESTAMP_NTZ and TIME types, and return 123 for
+   ``cast('123\u007F' as int)``.
+
+.. _SPARK-59182: https://issues.apache.org/jira/browse/SPARK-59182
+
 Cast from UNKNOWN Type
 ----------------------
 
@@ -408,8 +432,6 @@ For the last two patterns, the trailing ``*`` can represent none or any sequence
   * "1970-01-01 123"
   * "1970-01-01 (BC)"
 
-All leading and trailing UTF8 white-spaces will be trimmed before cast.
-
 When ANSI mode is enabled, casting from invalid input values throws an error.
 When ANSI mode is disabled, casting from invalid input values returns NULL.
 
@@ -472,7 +494,6 @@ Supported format is ``H:m[:s[.SSSSSS]]`` where:
   * ``s`` is an optional second (0-59); omitted seconds default to zero
   * ``SSSSSS`` is optional fractional seconds (0-999999, up to microseconds)
 
-All leading and trailing UTF8 white-spaces are trimmed before casting.
 Velox represents Spark ``TIME`` using ``TIME MICRO UTC``, whose values are
 stored as microseconds since midnight (0 to 86,399,999,999).
 
@@ -510,7 +531,6 @@ From varchar
 *(ANSI compliant)*
 
 Casting varchar to a decimal of given precision and scale is allowed.
-The behavior is similar with Presto except Spark allows leading and trailing white-spaces in input varchars.
 
 When ANSI mode is enabled, casting from an invalid input value or a value that
 overflows the target precision and scale throws an error. Otherwise, such casts
@@ -753,7 +773,7 @@ Casting from strings to timestamp uses Spark-compatible timestamp parsing.
 The parser accepts date-only values, both ``' '`` and ``'T'`` as date-time
 separators, fractional seconds, and leading or trailing spaces. Both ``' '``
 and ``'T'`` date-time separators must be followed immediately by a digit.
-Outer whitespace is trimmed before the parser runs, so a bare trailing
+Trailing spaces are removed before the parser runs, so a bare trailing
 separator such as ``"2015-03-18 "`` is handled as a date-only value.
 
 Casting from invalid strings returns NULL when ANSI mode is disabled and throws
@@ -836,7 +856,6 @@ Casting a string to timestamp_utc parses the input as a local timestamp,
 not subject to session timezone adjustment.
 Any timezone suffix in the string is accepted but ignored — only the
 parsed timestamp is stored.
-Leading and trailing whitespace is stripped before parsing.
 
 Valid examples
 

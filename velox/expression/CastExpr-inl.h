@@ -230,12 +230,27 @@ void CastExpr::applyCastKernel(
       return;
     }
 
-    // Optimize empty input strings casting by avoiding throwing exceptions.
     if constexpr (is_string_kind(FromKind)) {
+      // Rejects Unicode characters before removeWhiteSpaces can remove Unicode
+      // white spaces from either end.
+      if constexpr (
+          ToKind == TypeKind::TINYINT || ToKind == TypeKind::SMALLINT ||
+          ToKind == TypeKind::INTEGER || ToKind == TypeKind::BIGINT ||
+          ToKind == TypeKind::HUGEINT) {
+        if constexpr (TPolicy::throwOnUnicode) {
+          if (!functions::stringCore::isAscii(
+                  inputRowValue.data(), inputRowValue.size())) {
+            VELOX_USER_FAIL(
+                "Unicode characters are not supported for conversion to integer types");
+          }
+        }
+      }
       if constexpr (
           TypeTraits<ToKind>::isPrimitiveType &&
           TypeTraits<ToKind>::isFixedWidth) {
-        inputRowValue = hooks_->removeWhiteSpaces(inputRowValue);
+        inputRowValue =
+            hooks_->removeWhiteSpaces(inputRowValue, result->type());
+        // Optimize empty input strings casting by avoiding throwing exceptions.
         if (inputRowValue.size() == 0) {
           setError("Empty string");
           return;
@@ -258,19 +273,6 @@ void CastExpr::applyCastKernel(
         const auto castResult = hooks_->castStringToDouble(inputRowValue);
         setResultOrStatus(castResult, row);
         return;
-      }
-
-      if constexpr (
-          ToKind == TypeKind::TINYINT || ToKind == TypeKind::SMALLINT ||
-          ToKind == TypeKind::INTEGER || ToKind == TypeKind::BIGINT ||
-          ToKind == TypeKind::HUGEINT) {
-        if constexpr (TPolicy::throwOnUnicode) {
-          if (!functions::stringCore::isAscii(
-                  inputRowValue.data(), inputRowValue.size())) {
-            VELOX_USER_FAIL(
-                "Unicode characters are not supported for conversion to integer types");
-          }
-        }
       }
     }
 
@@ -412,7 +414,7 @@ void CastExpr::applyVarcharToDecimalCastKernel(
   rows.applyToSelected([&](auto row) {
     T decimalValue;
     const auto status = DecimalUtil::castFromString<T>(
-        hooks_->removeWhiteSpaces(sourceVector->valueAt(row)),
+        hooks_->removeWhiteSpaces(sourceVector->valueAt(row), toType),
         toPrecisionScale.first,
         toPrecisionScale.second,
         decimalValue);
