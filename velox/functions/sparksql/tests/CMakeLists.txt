@@ -97,6 +97,7 @@ add_executable(
   SubfieldFilterParserTest.cpp
   ToJsonTest.cpp
   ToPrettyStringTest.cpp
+  ToTimestampNtzTest.cpp
   TransformKeysTest.cpp
   TransformTest.cpp
   TransformValuesTest.cpp
