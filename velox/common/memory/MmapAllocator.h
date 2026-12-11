@@ -114,6 +114,10 @@ class MmapAllocator : public MemoryAllocator {
     return mallocReservedBytes_;
   }
 
+  /// Returns the size class or whole pages that a request of 'bytes' takes,
+  /// or 'bytes' if it is delegated to malloc.
+  uint64_t chargedBytes(uint64_t bytes) const override;
+
   size_t totalUsedBytes() const override {
     return numMallocBytes() + AllocationTraits::pageBytes(numAllocated_);
   }
@@ -393,7 +397,7 @@ class MmapAllocator : public MemoryAllocator {
   // advises them away. Returns the number of pages advised away.
   MachinePageCount adviseAway(MachinePageCount target);
 
-  bool useMalloc(uint64_t bytes);
+  bool useMalloc(uint64_t bytes) const;
 
   const Kind kind_;
 

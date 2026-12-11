@@ -48,7 +48,11 @@ bool MmapAllocator::isPageSizeSupported() {
 }
 
 MmapAllocator::MmapAllocator(const Options& options)
-    : MemoryAllocator(options.largestSizeClass),
+    : MemoryAllocator(
+          options.largestSizeClass,
+          options.maxMallocBytes == 0
+              ? 0
+              : static_cast<uint64_t>(options.maxMallocBytes) + 1),
       kind_(MemoryAllocator::Kind::kMmap),
       useMmapArena_(options.useMmapArena),
       onMap_(options.onMap),
@@ -578,6 +582,17 @@ void* MmapAllocator::allocateBytesWithoutRetry(
   return data;
 }
 
+uint64_t MmapAllocator::chargedBytes(uint64_t bytes) const {
+  if (useMalloc(bytes)) {
+    return bytes;
+  }
+  if (bytes <= AllocationTraits::pageBytes(sizeClassSizes_.back())) {
+    return AllocationTraits::pageBytes(
+        roundUpToSizeClassSize(bytes, sizeClassSizes_));
+  }
+  return AllocationTraits::pageBytes(AllocationTraits::numPages(bytes));
+}
+
 void MmapAllocator::freeBytes(void* p, uint64_t bytes) noexcept {
   if (useMalloc(bytes)) {
     ::free(p); // NOLINT
@@ -1057,7 +1072,7 @@ bool MmapAllocator::checkConsistency() const {
   return numErrors == 0;
 }
 
-bool MmapAllocator::useMalloc(uint64_t bytes) {
+bool MmapAllocator::useMalloc(uint64_t bytes) const {
   return (maxMallocBytes_ != 0) && (bytes <= maxMallocBytes_);
 }
 

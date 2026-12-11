@@ -545,10 +545,11 @@ void* MemoryPoolImpl::allocate(
 
   CHECK_AND_INC_MEM_OP_STATS(this, Allocs);
   const auto alignedSize = sizeAlign(size);
-  reserve(alignedSize);
+  const auto charged = chargedSize(alignedSize);
+  reserve(charged);
   void* buffer = allocator_->allocateBytes(alignedSize, alignment_);
   if (buffer == nullptr) [[unlikely]] {
-    release(alignedSize);
+    release(charged);
     handleAllocationFailure(
         fmt::format(
             "{} failed with {} from {} {}",
@@ -572,10 +573,11 @@ void* MemoryPoolImpl::allocateZeroFilled(int64_t numEntries, int64_t sizeEach) {
   CHECK_AND_INC_MEM_OP_STATS(this, Allocs);
   const auto size = sizeEach * numEntries;
   const auto alignedSize = sizeAlign(size);
-  reserve(alignedSize);
+  const auto charged = chargedSize(alignedSize);
+  reserve(charged);
   void* buffer = allocator_->allocateZeroFilled(alignedSize);
   if (buffer == nullptr) [[unlikely]] {
-    release(alignedSize);
+    release(charged);
     handleAllocationFailure(
         fmt::format(
             "{} failed with {} entries and {} each from {} {}",
@@ -593,7 +595,8 @@ void* MemoryPoolImpl::reallocate(void* p, int64_t size, int64_t newSize) {
   CHECK_AND_INC_MEM_OP_STATS(this, Allocs);
   const auto alignedNewSize = sizeAlign(newSize);
   const auto alignedOldSize = sizeAlign(size);
-  reserve(alignedNewSize);
+  const auto chargedNewSize = chargedSize(alignedNewSize);
+  reserve(chargedNewSize);
 
   // Two fully separate branches are kept here intentionally so the legacy
   // path can be deleted as a single block once the in-place path is rolled
@@ -604,7 +607,7 @@ void* MemoryPoolImpl::reallocate(void* p, int64_t size, int64_t newSize) {
     void* const newP = allocator_->reallocateBytes(
         p, alignedOldSize, alignedNewSize, alignment_);
     if (newP == nullptr) {
-      release(alignedNewSize);
+      release(chargedNewSize);
       handleAllocationFailure(
           fmt::format(
               "{} failed with new {} and old {} from {} {}",
@@ -617,7 +620,7 @@ void* MemoryPoolImpl::reallocate(void* p, int64_t size, int64_t newSize) {
     if (p != nullptr) {
       INC_MEM_OP_STATS(Frees);
       DEBUG_RECORD_FREE(p, size);
-      release(alignedOldSize);
+      release(chargedSize(alignedOldSize));
     }
     DEBUG_RECORD_ALLOC(this, newP, newSize);
     return newP;
@@ -626,7 +629,7 @@ void* MemoryPoolImpl::reallocate(void* p, int64_t size, int64_t newSize) {
   // Legacy path: allocate new + memcpy + free old.
   void* const newP = allocator_->allocateBytes(alignedNewSize, alignment_);
   if (newP == nullptr) [[unlikely]] {
-    release(alignedNewSize);
+    release(chargedNewSize);
     handleAllocationFailure(
         fmt::format(
             "{} failed with new {} and old {} from {} {}",
@@ -649,7 +652,7 @@ void MemoryPoolImpl::free(void* p, int64_t size) {
   const auto alignedSize = sizeAlign(size);
   DEBUG_RECORD_FREE(p, size);
   allocator_->freeBytes(p, alignedSize);
-  release(alignedSize);
+  release(chargedSize(alignedSize));
 }
 
 void* MemoryPoolImpl::allocateAligned(int64_t size, uint32_t alignment) {
@@ -660,10 +663,11 @@ void* MemoryPoolImpl::allocateAligned(int64_t size, uint32_t alignment) {
       alignment);
   const auto alignedSize = sizeAlign(size, alignment);
   CHECK_AND_INC_MEM_OP_STATS(this, Allocs);
-  reserve(alignedSize);
+  const auto charged = chargedSize(alignedSize);
+  reserve(charged);
   void* buffer = allocator_->allocateBytes(alignedSize, alignment);
   if (buffer == nullptr) [[unlikely]] {
-    release(alignedSize);
+    release(charged);
     VELOX_MEM_ALLOC_ERROR(
         fmt::format(
             "allocateAligned failed with {} aligned to {} from {} {}",
@@ -683,7 +687,7 @@ void MemoryPoolImpl::freeAligned(
   CHECK_AND_INC_MEM_OP_STATS(this, Frees);
   const auto alignedSize = sizeAlign(size, alignment);
   allocator_->freeBytes(buffer, alignedSize);
-  release(alignedSize);
+  release(chargedSize(alignedSize));
 }
 
 bool MemoryPoolImpl::transferTo(MemoryPool* dest, void* buffer, uint64_t size) {
@@ -697,13 +701,13 @@ bool MemoryPoolImpl::transferTo(MemoryPool* dest, void* buffer, uint64_t size) {
   }
 
   CHECK_AND_INC_MEM_OP_STATS(destImpl, Allocs);
-  const auto alignedSize = sizeAlign(size);
-  destImpl->reserve(alignedSize);
+  const auto charged = chargedSize(sizeAlign(size));
+  destImpl->reserve(charged);
   DEBUG_RECORD_ALLOC(destImpl, buffer, size);
 
   CHECK_AND_INC_MEM_OP_STATS(this, Frees);
   DEBUG_RECORD_FREE(buffer, size);
-  release(alignedSize);
+  release(charged);
 
   return true;
 }

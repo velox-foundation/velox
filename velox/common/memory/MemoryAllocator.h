@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_set>
@@ -411,6 +412,20 @@ class MemoryAllocator : public std::enable_shared_from_this<MemoryAllocator> {
     return sizeClassSizes_;
   }
 
+  /// Returns the bytes that allocateBytes(), allocateZeroFilled() and
+  /// reallocateBytes() add to totalUsedBytes() for a request of 'bytes', and
+  /// that freeBytes() of 'bytes' removes. MemoryPool reserves and releases this
+  /// amount for each of these calls, so an override must match them.
+  virtual uint64_t chargedBytes(uint64_t bytes) const {
+    return bytes;
+  }
+
+  /// Returns a size below which chargedBytes() returns its argument, so that
+  /// callers on hot paths can skip the virtual call.
+  uint64_t exactChargeLimit() const {
+    return exactChargeLimit_;
+  }
+
   /// Returns the total number of used bytes by this allocator
   virtual size_t totalUsedBytes() const = 0;
 
@@ -485,8 +500,11 @@ class MemoryAllocator : public std::enable_shared_from_this<MemoryAllocator> {
       std::function<int64_t()> ioVolume = nullptr);
 
  protected:
-  MemoryAllocator(MachinePageCount largestSizeClassPages = 256)
-      : sizeClassSizes_(makeSizeClassSizes(largestSizeClassPages)) {}
+  MemoryAllocator(
+      MachinePageCount largestSizeClassPages = 256,
+      uint64_t exactChargeLimit = std::numeric_limits<uint64_t>::max())
+      : sizeClassSizes_(makeSizeClassSizes(largestSizeClassPages)),
+        exactChargeLimit_(exactChargeLimit) {}
 
   static std::vector<MachinePageCount> makeSizeClassSizes(
       MachinePageCount largest);
@@ -577,6 +595,10 @@ class MemoryAllocator : public std::enable_shared_from_this<MemoryAllocator> {
   // of increasing size.
   const std::vector<MachinePageCount>
       sizeClassSizes_{1, 2, 4, 8, 16, 32, 64, 128, 256};
+
+  // A subclass that overrides chargedBytes() passes the smallest size it
+  // changes.
+  const uint64_t exactChargeLimit_;
 
   // Tracks the number of allocated pages. Allocated pages are the memory
   // pages that are currently being used.
