@@ -17,6 +17,7 @@
 #include <folly/init/Init.h>
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
+#include <chrono>
 #include <unordered_set>
 
 #include "velox/dwio/parquet/RegisterParquetWriter.h"
@@ -47,6 +48,16 @@ DEFINE_string(
     "If specified, Fuzzer will only choose functions from "
     "this comma separated list of function names "
     "(e.g: --only \"min\" or --only \"sum,avg\").");
+
+DEFINE_uint32(
+    req_timeout_ms,
+    std::chrono::milliseconds(
+        facebook::velox::functions::sparksql::fuzzer::SparkQueryRunner::
+            kDefaultQueryTimeout)
+        .count(),
+    "Timeout in milliseconds for queries and session config requests sent to "
+    "the Spark Connect server. A query that times out is interrupted and its "
+    "results are not verified. Example: --req_timeout_ms=600000");
 
 DEFINE_int64(allocator_capacity, 8L << 30, "Allocator capacity in bytes.");
 
@@ -155,7 +166,12 @@ int main(int argc, char** argv) {
       facebook::velox::memory::memoryManager()->addRootPool()};
   auto sparkQueryRunner = std::make_unique<
       facebook::velox::functions::sparksql::fuzzer::SparkQueryRunner>(
-      rootPool.get(), "localhost:15002", "fuzzer", "aggregate", queryConfigs);
+      rootPool.get(),
+      "localhost:15002",
+      "fuzzer",
+      "aggregate",
+      queryConfigs,
+      std::chrono::milliseconds(FLAGS_req_timeout_ms));
 
   using Runner = facebook::velox::exec::test::AggregationFuzzerRunner;
   using Options = facebook::velox::exec::test::AggregationFuzzerOptions;

@@ -205,7 +205,7 @@ All fuzzers support a number of powerful command line arguments.
 
 * ``--presto_url``: Presto coordinator URI along with port.
 
-* ``--req_timeout_ms``: Timeout in milliseconds for HTTP requests made to the reference DB, such as Presto.
+* ``--req_timeout_ms``: Timeout in milliseconds for requests made to the reference DB, such as Presto or Spark.
 
 In addition, Window Fuzzer supports verifying window query results against reference DB:
 

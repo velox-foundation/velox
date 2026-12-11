@@ -79,3 +79,75 @@ the results from Velox and Spark are compared to check for any differences. If t
 match, it indicates that Velox is producing the correct output. If the results differ, it
 suggests a potential issue in Velox that needs to be investigated. You can trigger its test
 referring to :doc:`Fuzzer <fuzzer>`.
+
+SQL Generation
+--------------
+
+The Spark Query Runner converts Velox plans that consist of Values, Project,
+single-step Aggregation and Window nodes to Spark SQL. Expressions are translated
+to the Spark SQL equivalents, e.g. ``add(a, b)`` becomes ``(a + b)``,
+``like(s, p, e)`` becomes ``(s LIKE p ESCAPE e)`` and ``first_ignore_null(x)``
+becomes ``first(x, true)``. ``like(s, p)`` has no escape character, so the
+backslashes in ``p`` are doubled for Spark SQL, which escapes with a backslash by
+default. Constants become literals of the same type, e.g. ``CAST(-5 AS INT)`` and
+``timestamp_micros(1000L)``. Other functions are called by their names. Plans,
+expressions, types and values that cannot be expressed in Spark SQL with the same
+semantics, e.g. nondeterministic functions, partial aggregations, sorted
+aggregations, RANGE frames with offsets, intervals day to second, HUGEINT and
+timestamps with nanoseconds, are reported as not supported by the reference DB.
+``isConstantExprSupported`` returns false for such constants, so the expression
+fuzzer generates them as columns.
+
+The input data is written to Parquet files, which Spark reads as temporary views.
+Spark cannot read struct fields with empty or case-insensitively duplicate names,
+so the fields of such structs are named ``col1``, ``col2``, etc. in the files and
+in the generated SQL. ``to_json`` of such structs is reported as not supported,
+because Spark would write the new names as JSON keys. Year-month intervals are
+written as the number of months and converted back by ``make_ym_interval``.
+
+Error Handling
+--------------
+
+The input of a query is written to Parquet files, which Spark reads through temporary
+views. Spark errors from creating these views and from running the query are classified
+by the Java exception class, the error condition and the SQLSTATE that Spark Connect
+reports for them, and handled as follows.
+
+* Not supported by the reference DB, so the results are not verified: analysis errors
+  (``AnalysisException``, including legacy errors that have no SQLSTATE, and SQLSTATE
+  class 42), unsupported features (class 0A), resource limit errors (classes 53 and
+  54), Spark internal errors (class XX) and fatal JVM errors, e.g.
+  ``OutOfMemoryError``. These errors mean that Spark cannot run the query.
+* Reported as a reference query failure: the other errors, e.g. division by zero with
+  ANSI mode enabled. So are the errors with SQLSTATE 42K0B that Spark raises for
+  datetime patterns and strings while evaluating expressions, e.g.
+  ``INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION`` for the
+  week-based pattern ``YYYY``, and the analysis errors
+  ``INVALID_FORMAT.ESC_IN_THE_MIDDLE`` and ``INVALID_FORMAT.ESC_AT_THE_END`` that Spark
+  raises for invalid escapes in LIKE patterns while evaluating expressions.
+* Fails the test: a parse error, which means that the SQL generated from the Velox plan
+  is invalid, and the errors that make every query fail: Spark cannot find the input
+  files (``PATH_NOT_FOUND``), e.g. because it runs on another host than the Spark Query
+  Runner, and the SparkContext is stopped or shut down.
+
+These cases are reported as not supported as well:
+
+* The Velox plan cannot be converted to Spark SQL.
+* The input cannot be written to Parquet, e.g. timestamps out of the microsecond range.
+* The results have a type that cannot be converted from Arrow, e.g. day-time intervals.
+* The query runs longer than the timeout and is interrupted. The aggregation fuzzer sets
+  the timeout with ``--req_timeout_ms``, which is 5 minutes by default.
+* gRPC reports ``RESOURCE_EXHAUSTED``, e.g. for a result batch larger than the 128 MiB
+  message size limit.
+
+The test fails if the Spark session configs cannot be set, the Spark Connect server
+cannot be reached or rejects the requests, or a query that runs longer than the timeout
+cannot be interrupted.
+
+Unsupported and failed queries are logged with the ``Spark query`` prefix, and plans
+that cannot be converted to Spark SQL are logged with the plan.
+
+In local mode, a task that runs out of memory kills the whole Spark Connect server.
+Running Spark in local-cluster mode, e.g. with ``spark.master local-cluster[1,4,3072]``
+and ``spark.executor.memory 2g``, runs the tasks in a separate executor JVM, which is
+relaunched after such a failure.
