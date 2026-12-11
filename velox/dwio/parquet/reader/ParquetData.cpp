@@ -99,6 +99,7 @@ bool ParquetData::rowGroupMatches(
     auto columnStats = columnChunk.getColumnStatistics(
         type_->type(),
         rowGroup.numRows(),
+        fileMetaDataPtr_.hasTypeDefinedColumnOrder(column),
         type_->convertedType_,
         type_->logicalType_);
     return testFilter(filter, columnStats.get(), rowGroup.numRows(), type);

@@ -483,6 +483,7 @@ class TestStatistics : public PrimitiveTypedTest<TestType> {
     auto columnStats = columnChunk.getColumnStatistics(
         parquetType.type(),
         rowGroup.numRows(),
+        reader.fileMetaData().hasTypeDefinedColumnOrder(0),
         parquetType.convertedType_,
         parquetType.logicalType_);
     EXPECT_EQ(numValues - nullCount, columnStats->getNumberOfValues());

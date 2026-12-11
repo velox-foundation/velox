@@ -50,12 +50,25 @@ class ColumnChunkMetaDataPtr {
   bool hasIndexPage() const;
 
   /// Return the ColumnChunk statistics. Timestamp columns require
-  /// convertedType and logicalType to produce min/max statistics.
+  /// convertedType and logicalType to produce min/max statistics. Byte columns
+  /// expose string bounds only when 'hasTypeDefinedColumnOrder' is true and the
+  /// column annotations imply unsigned byte order. This overload reports an
+  /// unknown column order and therefore conservatively omits string bounds.
   std::unique_ptr<dwio::common::ColumnStatistics> getColumnStatistics(
       const TypePtr type,
       int64_t numRows,
       std::optional<thrift::ConvertedType> convertedType = std::nullopt,
       const std::optional<thrift::LogicalType>& logicalType = std::nullopt);
+
+  /// Same as above, given whether the column is declared to be ordered by its
+  /// type. All arguments are required so that 'hasTypeDefinedColumnOrder' is
+  /// never silently defaulted.
+  std::unique_ptr<dwio::common::ColumnStatistics> getColumnStatistics(
+      const TypePtr type,
+      int64_t numRows,
+      bool hasTypeDefinedColumnOrder,
+      std::optional<thrift::ConvertedType> convertedType,
+      const std::optional<thrift::LogicalType>& logicalType);
 
   /// Return the Column Metadata Statistics Min Value
   std::string getColumnMetadataStatsMinValue();
@@ -176,6 +189,10 @@ class FileMetaDataPtr {
 
   /// The number of row groups in the file.
   int numRowGroups() const;
+
+  /// Returns whether the leaf column declares type-defined statistics ordering.
+  /// Uses the column chunk index, not the schema node id.
+  bool hasTypeDefinedColumnOrder(uint32_t column) const;
 
   /// Return the RowGroupMetaData pointer of the corresponding row group index.
   RowGroupMetaDataPtr rowGroup(int index) const;

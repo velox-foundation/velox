@@ -2497,25 +2497,9 @@ class BytesValues final : public Filter {
   /// @param values List of values that pass the filter. Must contain at least
   /// one entry.
   /// @param nullAllowed Null values are passing the filter if true.
-  BytesValues(const std::vector<std::string>& values, bool nullAllowed)
-      : Filter(true, nullAllowed, FilterKind::kBytesValues) {
-    VELOX_CHECK(!values.empty(), "values must not be empty");
+  BytesValues(const std::vector<std::string>& values, bool nullAllowed);
 
-    for (const auto& value : values) {
-      lengths_.insert(value.size());
-      values_.insert(value);
-    }
-
-    lower_ = *std::min_element(values_.begin(), values_.end());
-    upper_ = *std::max_element(values_.begin(), values_.end());
-  }
-
-  BytesValues(const BytesValues& other, bool nullAllowed)
-      : Filter(true, nullAllowed, FilterKind::kBytesValues),
-        lower_(other.lower_),
-        upper_(other.upper_),
-        values_(other.values_),
-        lengths_(other.lengths_) {}
+  BytesValues(const BytesValues& other, bool nullAllowed);
 
   folly::dynamic serialize() const override;
 
@@ -2557,6 +2541,10 @@ class BytesValues final : public Filter {
   std::string upper_;
   folly::F14FastSet<std::string> values_;
   folly::F14FastSet<uint32_t> lengths_;
+  // Hold the values again in ascending order for range tests to binary search.
+  // The set is unordered, and a vector of views into it would break when a copy
+  // or clone rebuilds the set, so this costs one extra copy of every value.
+  std::vector<std::string> sortedValues_;
 };
 
 /// Represents a combination of two of more range filters on integral types with
@@ -2666,7 +2654,9 @@ class MultiRange final : public Filter {
   /// @param ranges List of range filters. Must contain at least two entries.
   /// All entries must support the same data types.
   /// @param nullAllowed Null values are passing the filter if true. nullAllowed
-  /// flags in the 'ranges' filters are ignored.
+  /// flags in the 'ranges' filters are ignored: 'testBytesRange' gets the NULL
+  /// decision from this filter alone. The other 'test*Range' methods still
+  /// forward 'hasNull' to the children.
   /// TODO: remove redundant param `nanAllowed` after presto removes the use of
   /// this param. For now, we set a default value to avoid breaking presto.
   MultiRange(

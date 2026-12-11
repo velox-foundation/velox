@@ -2042,6 +2042,7 @@ std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
     auto rowGroupStats = columnChunk.getColumnStatistics(
         parquetNode.type(),
         rowGroup.numRows(),
+        fileMetaData.hasTypeDefinedColumnOrder(parquetNode.column()),
         parquetNode.convertedType_,
         parquetNode.logicalType_);
     builder->merge(*rowGroupStats);

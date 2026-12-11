@@ -2565,6 +2565,91 @@ TEST_F(TestReader, alwaysTrueFilterKeepsNulls) {
   }
 }
 
+TEST_F(TestReader, varcharInRowGroupPruning) {
+  constexpr vector_size_t kStride = 1'000;
+  const std::vector<std::string> values{
+      "ant", "bee", "maple", "oak", "yak", "zebra"};
+  auto strings = makeFlatVector<std::string>(
+      3 * kStride,
+      [&](auto row) { return values[2 * (row / kStride) + row % 2]; },
+      [&](auto row) {
+        return row >= kStride && row < 2 * kStride && row % 10 == 0;
+      });
+  auto input = makeRowVector(
+      {makeFlatVector<int64_t>(3 * kStride, std::identity{}), strings});
+  auto schema = asRowType(input->type());
+
+  for (bool dictionary : {false, true}) {
+    SCOPED_TRACE(dictionary);
+    auto config = std::make_shared<dwrf::Config>();
+    config->set(dwrf::Config::ROW_INDEX_STRIDE, uint32_t{kStride});
+    config->set(dwrf::Config::STRING_DICTIONARY_ENCODING_ENABLED, dictionary);
+    auto [writer, reader] = createWriterReader(
+        {input},
+        pool(),
+        dataIoStats_,
+        metadataIoStats_,
+        config,
+        E2EWriterTestUtil::simpleFlushPolicyFactory(false));
+    ASSERT_EQ(reader->getNumberOfStripes(), 1);
+
+    for (bool nullAllowed : {false, true}) {
+      SCOPED_TRACE(nullAllowed);
+      for (bool multiRange : {false, true}) {
+        SCOPED_TRACE(multiRange);
+        std::unique_ptr<common::Filter> filter =
+            std::make_unique<common::BytesValues>(
+                std::vector<std::string>{"bee", "yak"},
+                multiRange || nullAllowed);
+        if (multiRange) {
+          // Only the outer filter's null flag controls an OR's null handling.
+          std::vector<std::unique_ptr<common::Filter>> filters;
+          filters.push_back(std::move(filter));
+          filters.push_back(
+              std::make_unique<common::BytesRange>(
+                  "walnut", false, false, "walnut", false, false, false));
+          filter = std::make_unique<common::MultiRange>(
+              std::move(filters), nullAllowed);
+        }
+        auto spec = std::make_shared<common::ScanSpec>("<root>");
+        spec->addAllChildFields(*schema);
+        spec->childByName("c1")->setFilter(std::move(filter));
+        RowReaderOptions options;
+        options.setScanSpec(spec);
+        auto rowReader = reader->createRowReader(options);
+        auto output = BaseVector::create(schema, 0, pool());
+        std::vector<int64_t> actual;
+        while (rowReader->next(256, output)) {
+          auto* rows = output->as<RowVector>();
+          DecodedVector ids(*rows->childAt(0));
+          DecodedVector names(*rows->childAt(1));
+          for (vector_size_t i = 0; i < rows->size(); ++i) {
+            const auto id = ids.valueAt<int64_t>(i);
+            actual.push_back(id);
+            ASSERT_EQ(names.isNullAt(i), strings->isNullAt(id));
+            if (!names.isNullAt(i)) {
+              EXPECT_EQ(names.valueAt<StringView>(i), strings->valueAt(id));
+            }
+          }
+        }
+        std::vector<int64_t> expected;
+        for (vector_size_t i = 0; i < input->size(); ++i) {
+          if (strings->isNullAt(i) ? nullAllowed
+                                   : (strings->valueAt(i) == "bee" ||
+                                      strings->valueAt(i) == "yak")) {
+            expected.push_back(i);
+          }
+        }
+        EXPECT_EQ(actual, expected);
+        RuntimeStats stats;
+        rowReader->updateRuntimeStats(stats);
+        // The middle stride overlaps [bee, yak], but has no IN candidates.
+        EXPECT_EQ(stats.skippedStrides, nullAllowed ? 0 : 1);
+      }
+    }
+  }
+}
+
 TEST_F(TestReader, alwaysTrueFilterWithRangeFilter) {
   constexpr vector_size_t kSize{1'000};
   auto input = makeRowVector({

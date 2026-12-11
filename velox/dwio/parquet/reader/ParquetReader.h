@@ -139,6 +139,11 @@ class ParquetReader : public dwio::common::Reader {
 
   std::optional<uint64_t> numberOfRows() const override;
 
+  /// String columns report min/max only when the file declares a type-defined
+  /// column order and the column annotations imply byte order. Files written
+  /// with only the deprecated min/max fields therefore return no bounds, which
+  /// also affects consumers outside row group pruning, such as
+  /// 'estimateColumnSize'.
   std::unique_ptr<dwio::common::ColumnStatistics> columnStatistics(
       uint32_t index) const override;
 

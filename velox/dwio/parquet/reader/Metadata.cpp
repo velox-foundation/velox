@@ -217,22 +217,6 @@ inline std::optional<int64_t> getMax(
                                 : std::nullopt);
 }
 
-template <>
-inline std::optional<std::string> getMin(
-    const thrift::Statistics& columnChunkStats) {
-  return columnChunkStats.min_value()
-      ? columnChunkStats.min_value().to_optional()
-      : columnChunkStats.min().to_optional();
-}
-
-template <>
-inline std::optional<std::string> getMax(
-    const thrift::Statistics& columnChunkStats) {
-  return columnChunkStats.max_value()
-      ? columnChunkStats.max_value().to_optional()
-      : columnChunkStats.max().to_optional();
-}
-
 std::optional<Timestamp> integerToTimestamp(
     std::optional<int64_t> value,
     std::optional<thrift::ConvertedType> convertedType,
@@ -266,11 +250,56 @@ std::optional<Timestamp> integerToTimestamp(
   return Timestamp::fromMicros(value.value());
 }
 
+namespace {
+
+// Returns true if the boundaries of a column chunk of 'physicalType' with the
+// given annotations are ordered as unsigned byte sequences. Only binary
+// physical types qualify, and FIXED_LEN_BYTE_ARRAY can carry numeric semantics,
+// for example FLOAT16, whose order disagrees with byte order.
+bool hasByteOrder(
+    thrift::Type physicalType,
+    std::optional<thrift::ConvertedType> convertedType,
+    const std::optional<thrift::LogicalType>& logicalType) {
+  if (physicalType != thrift::Type::BYTE_ARRAY &&
+      physicalType != thrift::Type::FIXED_LEN_BYTE_ARRAY) {
+    return false;
+  }
+  if (logicalType) {
+    switch (logicalType->getType()) {
+      case thrift::LogicalType::Type::STRING:
+      case thrift::LogicalType::Type::ENUM:
+      case thrift::LogicalType::Type::JSON:
+      case thrift::LogicalType::Type::BSON:
+      case thrift::LogicalType::Type::UUID:
+        break;
+      default:
+        // Unrecognized annotations deserialize to an empty union. Their
+        // type-defined order need not be byte order (e.g. FLOAT16).
+        return false;
+    }
+  }
+  if (convertedType) {
+    switch (*convertedType) {
+      case thrift::ConvertedType::UTF8:
+      case thrift::ConvertedType::ENUM:
+      case thrift::ConvertedType::JSON:
+      case thrift::ConvertedType::BSON:
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
 std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
     const thrift::Statistics& columnChunkStats,
     const velox::Type& type,
     uint64_t numRowsInRowGroup,
     thrift::Type physicalType,
+    bool hasTypeDefinedColumnOrder,
     std::optional<thrift::ConvertedType> convertedType,
     const std::optional<thrift::LogicalType>& logicalType) {
   std::optional<uint64_t> nullCount =
@@ -341,15 +370,38 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
           getMax<double>(columnChunkStats),
           std::nullopt);
     case TypeKind::VARCHAR:
-    case TypeKind::VARBINARY:
+    case TypeKind::VARBINARY: {
+      std::optional<std::string> minimum;
+      std::optional<std::string> maximum;
+      // Deprecated min/max may use signed byte ordering, so they are not
+      // trusted. The trade-off is that files written with only the deprecated
+      // fields, such as old parquet-mr versions and some Hive writers, expose
+      // no string bounds and lose row group pruning for these columns.
+      //
+      // Modern bounds additionally require a source type whose type-defined
+      // order is unsigned byte order.
+      if (hasTypeDefinedColumnOrder &&
+          hasByteOrder(physicalType, convertedType, logicalType)) {
+        minimum = columnChunkStats.min_value().to_optional();
+        maximum = columnChunkStats.max_value().to_optional();
+        // Defensive: a writer that ordered even these bounds as signed bytes
+        // leaves them reversed once the values straddle 0x80 in the first
+        // differing byte. Dropping such bounds keeps them from pruning rows
+        // away.
+        if (minimum && maximum && *minimum > *maximum) {
+          minimum.reset();
+          maximum.reset();
+        }
+      }
       return std::make_unique<dwio::common::StringColumnStatistics>(
           valueCount,
           hasNull,
           std::nullopt,
           std::nullopt,
-          getMin<std::string>(columnChunkStats),
-          getMax<std::string>(columnChunkStats),
+          std::move(minimum),
+          std::move(maximum),
           std::nullopt);
+    }
     case TypeKind::TIMESTAMP:
       if ((physicalType == thrift::Type::INT32 &&
            convertedType == thrift::ConvertedType::DATE) ||
@@ -450,6 +502,16 @@ ColumnChunkMetaDataPtr::getColumnStatistics(
     int64_t numRows,
     std::optional<thrift::ConvertedType> convertedType,
     const std::optional<thrift::LogicalType>& logicalType) {
+  return getColumnStatistics(type, numRows, false, convertedType, logicalType);
+}
+
+std::unique_ptr<dwio::common::ColumnStatistics>
+ColumnChunkMetaDataPtr::getColumnStatistics(
+    const TypePtr type,
+    int64_t numRows,
+    bool hasTypeDefinedColumnOrder,
+    std::optional<thrift::ConvertedType> convertedType,
+    const std::optional<thrift::LogicalType>& logicalType) {
   VELOX_CHECK(hasStatistics());
   const auto& metaData =
       apache::thrift::can_throw(*thriftColumnChunkPtr(ptr_)->meta_data());
@@ -458,6 +520,7 @@ ColumnChunkMetaDataPtr::getColumnStatistics(
       *type,
       numRows,
       apache::thrift::can_throw(*metaData.type()),
+      hasTypeDefinedColumnOrder,
       convertedType,
       logicalType);
 }
@@ -629,6 +692,12 @@ int64_t FileMetaDataPtr::numRows() const {
 
 int FileMetaDataPtr::numRowGroups() const {
   return thriftFileMetaDataPtr(ptr_)->row_groups()->size();
+}
+
+bool FileMetaDataPtr::hasTypeDefinedColumnOrder(uint32_t column) const {
+  auto orders = thriftFileMetaDataPtr(ptr_)->column_orders();
+  return orders.has_value() && column < orders->size() &&
+      orders->at(column).getType() == thrift::ColumnOrder::Type::TYPE_ORDER;
 }
 
 int64_t FileMetaDataPtr::keyValueMetadataSize() const {

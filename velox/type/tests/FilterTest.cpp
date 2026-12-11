@@ -20,6 +20,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 
 #include <velox/type/DecimalUtil.h>
 #include "velox/common/base/tests/GTestUtils.h"
@@ -1460,6 +1461,32 @@ TEST(FilterTest, negatedBytesRange) {
   EXPECT_TRUE(filter_with_null_copy->testNull());
 }
 
+TEST(FilterTest, negatedBytesRangeMissingBounds) {
+  for (bool exclusive : {false, true}) {
+    for (bool nullAllowed : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format("exclusive={}, nullAllowed={}", exclusive, nullAllowed));
+      NegatedBytesRange above(
+          "", true, false, "m", false, exclusive, nullAllowed);
+      NegatedBytesRange below(
+          "m", false, exclusive, "", true, false, nullAllowed);
+      EXPECT_FALSE(above.testBytesRange(std::nullopt, "k", false));
+      EXPECT_TRUE(above.testBytesRange(std::nullopt, "z", false));
+      EXPECT_EQ(above.testBytesRange(std::nullopt, "m", false), exclusive);
+      EXPECT_FALSE(below.testBytesRange("z", std::nullopt, false));
+      EXPECT_TRUE(below.testBytesRange("k", std::nullopt, false));
+      EXPECT_EQ(below.testBytesRange("m", std::nullopt, false), exclusive);
+      EXPECT_TRUE(above.testBytesRange("k", std::nullopt, false));
+      EXPECT_TRUE(below.testBytesRange(std::nullopt, "z", false));
+      for (const auto* filter : {&above, &below}) {
+        EXPECT_TRUE(filter->testBytesRange(std::nullopt, std::nullopt, false));
+      }
+      EXPECT_EQ(above.testBytesRange(std::nullopt, "k", true), nullAllowed);
+      EXPECT_EQ(below.testBytesRange("z", std::nullopt, true), nullAllowed);
+    }
+  }
+}
+
 TEST(FilterTest, bytesValues) {
   // The filter has values of size on either side of 8 bytes.
   std::vector<std::string> values({"Igne", "natura", "renovitur", "integra."});
@@ -1496,6 +1523,155 @@ TEST(FilterTest, bytesValues) {
   EXPECT_TRUE(filter->testBytesRange(std::nullopt, "Igne", false));
   EXPECT_TRUE(filter->testBytesRange(std::nullopt, "ocean", false));
   EXPECT_FALSE(filter->testBytesRange(std::nullopt, "Banana", false));
+}
+
+TEST(FilterTest, bytesValuesRange) {
+  {
+    SCOPED_TRACE("gap");
+    BytesValues filter({"10", "90"}, false);
+    EXPECT_FALSE(filter.testBytesRange("40", "50", false));
+    EXPECT_FALSE(filter.testBytesRange("40", "50", true));
+    EXPECT_TRUE(filter.testBytesRange("10", "50", false));
+    EXPECT_TRUE(filter.testBytesRange("40", "90", false));
+    EXPECT_TRUE(filter.testBytesRange("00", "99", false));
+    EXPECT_TRUE(filter.testBytesRange("10", "10", false));
+    EXPECT_FALSE(filter.testBytesRange("40", "40", false));
+
+    // Missing bounds retain the existing conservative behavior.
+    EXPECT_TRUE(filter.testBytesRange("40", std::nullopt, false));
+    EXPECT_TRUE(filter.testBytesRange(std::nullopt, "50", false));
+    EXPECT_TRUE(filter.testBytesRange(std::nullopt, std::nullopt, false));
+    EXPECT_FALSE(filter.testBytesRange("91", std::nullopt, false));
+    EXPECT_FALSE(filter.testBytesRange(std::nullopt, "09", false));
+
+    BytesValues nullableFilter({"10", "90"}, true);
+    EXPECT_TRUE(nullableFilter.testBytesRange("40", "50", true));
+    EXPECT_FALSE(nullableFilter.testBytesRange("40", "50", false));
+  }
+  {
+    SCOPED_TRACE("binary");
+    BytesValues filter({"", "a", "aa", std::string("a\0z", 3), "\x80"}, false);
+    EXPECT_TRUE(filter.testBytesRange("", "0", false));
+    EXPECT_TRUE(filter.testBytesRange("a", "a0", false));
+    EXPECT_TRUE(filter.testBytesRange("a0", "aa", false));
+    EXPECT_FALSE(filter.testBytesRange("a0", "a9", false));
+    EXPECT_TRUE(filter.testBytesRange(
+        std::string_view("a\0y", 3), std::string_view("a\0z", 3), false));
+    EXPECT_FALSE(filter.testBytesRange(
+        std::string_view("a\0x", 3), std::string_view("a\0y", 3), false));
+    EXPECT_TRUE(filter.testBytesRange("\x7f", "\x80", false));
+    EXPECT_FALSE(filter.testBytesRange("b", "\x7f", false));
+  }
+  {
+    SCOPED_TRACE("large");
+    std::vector<std::string> values;
+    for (int i = 0; i < 1'000; ++i) {
+      values.push_back(fmt::format("a{:04}", i));
+      values.push_back(fmt::format("z{:04}", i));
+    }
+    std::reverse(values.begin(), values.end());
+    values.push_back(values.front());
+    BytesValues filter(values, false);
+    EXPECT_FALSE(filter.testBytesRange("m", "n", false));
+    EXPECT_TRUE(filter.testBytesRange("a0999", "m", false));
+    EXPECT_TRUE(filter.testBytesRange("n", "z0000", false));
+  }
+}
+
+TEST(FilterTest, bytesMultiRangeNulls) {
+  for (const bool nullAllowed : {false, true}) {
+    // The children allow NULLs, yet the NULL decision comes from the outer
+    // filter alone: a child's 'nullAllowed' must not change any answer here.
+    for (const bool childNullAllowed : {false, true}) {
+      std::vector<std::unique_ptr<Filter>> children;
+      children.push_back(
+          std::make_unique<BytesValues>(
+              std::vector<std::string>{"a", "z"}, childNullAllowed));
+      children.push_back(
+          std::make_unique<BytesValues>(
+              std::vector<std::string>{"q", "zz"}, childNullAllowed));
+      MultiRange filter(std::move(children), nullAllowed);
+      EXPECT_EQ(filter.testBytesRange("m", "n", true), nullAllowed);
+      EXPECT_FALSE(filter.testBytesRange("m", "n", false));
+      EXPECT_TRUE(filter.testBytesRange("a", "b", false));
+      EXPECT_TRUE(filter.testBytesRange("p", "r", false));
+      // No IN value falls in this range, so only the outer NULL flag decides.
+      EXPECT_EQ(filter.testBytesRange("b", "c", true), nullAllowed);
+    }
+  }
+}
+
+TEST(FilterTest, bytesValuesRangeLifetime) {
+  const std::string prefix(128, 'x');
+  std::unique_ptr<Filter> cloned;
+  std::unique_ptr<Filter> nullable;
+  std::unique_ptr<BytesValues> copied;
+  std::unique_ptr<Filter> merged;
+  {
+    BytesValues original({prefix + "a", prefix + "z"}, false);
+    cloned = original.clone();
+    nullable = original.clone(true);
+    copied = std::make_unique<BytesValues>(original);
+    BytesValues other({prefix + "a", prefix + "z", prefix + "zz"}, false);
+    merged = original.mergeWith(&other);
+  }
+  for (const auto* filter : std::vector<const Filter*>{
+           cloned.get(), nullable.get(), copied.get(), merged.get()}) {
+    EXPECT_FALSE(filter->testBytesRange(prefix + "m", prefix + "n", false));
+    EXPECT_TRUE(filter->testBytesRange(prefix + "a", prefix + "n", false));
+    EXPECT_TRUE(filter->testBytes((prefix + "z").data(), prefix.size() + 1));
+  }
+  EXPECT_TRUE(nullable->testBytesRange(prefix + "m", prefix + "n", true));
+  auto noNull = nullable->clone(false);
+  nullable.reset();
+  EXPECT_FALSE(noNull->testBytesRange(prefix + "m", prefix + "n", true));
+}
+
+TEST(FilterTest, bytesValuesRangeRandomized) {
+  std::mt19937 generator(587);
+  auto randomBytes = [&]() {
+    std::string value(generator() % 24, '\0');
+    for (auto& byte : value) {
+      byte = static_cast<char>(generator() % 256);
+    }
+    return value;
+  };
+  // Independent unsigned-byte lexicographic comparison for the reference scan.
+  auto less = [](const std::string& left, const std::string& right) {
+    return std::lexicographical_compare(
+        left.begin(),
+        left.end(),
+        right.begin(),
+        right.end(),
+        [](unsigned char leftByte, unsigned char rightByte) {
+          return leftByte < rightByte;
+        });
+  };
+  for (int iteration = 0; iteration < 200; ++iteration) {
+    std::vector<std::string> values;
+    const auto count = 1 + generator() % 150;
+    for (size_t i = 0; i < count; ++i) {
+      values.push_back(randomBytes());
+    }
+    values.push_back(values.front());
+    for (bool nullAllowed : {false, true}) {
+      BytesValues filter(values, nullAllowed);
+      for (int range = 0; range < 100; ++range) {
+        auto min = randomBytes();
+        auto max = range % 5 == 0 ? min : randomBytes();
+        if (less(max, min)) {
+          std::swap(min, max);
+        }
+        const bool hasNull = range % 2 == 0;
+        bool expected = nullAllowed && hasNull;
+        for (const auto& value : values) {
+          expected |= !less(value, min) && !less(max, value);
+        }
+        ASSERT_EQ(filter.testBytesRange(min, max, hasNull), expected)
+            << "iteration=" << iteration << " range=" << range;
+      }
+    }
+  }
 }
 
 TEST(FilterTest, negatedBytesValues) {

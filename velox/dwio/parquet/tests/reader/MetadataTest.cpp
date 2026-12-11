@@ -131,6 +131,140 @@ TEST(MetadataTest, columnChunkAccountsStatisticsHeapOnly) {
   EXPECT_EQ(estimateColumnSize(column), expected);
 }
 
+TEST(MetadataTest, stringStatisticsRequireTrustedBounds) {
+  struct Case {
+    std::optional<std::string> min;
+    std::optional<std::string> max;
+    bool typeOrder;
+    std::optional<std::string> expectedMin;
+    std::optional<std::string> expectedMax;
+  };
+  const std::vector<Case> cases = {
+      {"m", "n", true, "m", "n"},
+      {"m", "n", false, std::nullopt, std::nullopt},
+      {std::nullopt, std::nullopt, true, std::nullopt, std::nullopt},
+      {"n", "m", true, std::nullopt, std::nullopt},
+      {"", "n", true, "", "n"},
+      {"m", std::nullopt, true, "m", std::nullopt},
+      {std::nullopt, "n", true, std::nullopt, "n"},
+  };
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    for (const auto physicalType :
+         {thrift::Type::BYTE_ARRAY, thrift::Type::FIXED_LEN_BYTE_ARRAY}) {
+      for (const auto& testCase : cases) {
+        thrift::ColumnChunk column;
+        auto& metadata = column.meta_data().ensure();
+        metadata.type() = physicalType;
+        auto& stats = metadata.statistics().ensure();
+        stats.min() = "legacy-min";
+        stats.max() = "legacy-max";
+        stats.null_count() = 1;
+        if (testCase.min) {
+          stats.min_value() = *testCase.min;
+        }
+        if (testCase.max) {
+          stats.max_value() = *testCase.max;
+        }
+        auto result = ColumnChunkMetaDataPtr(&column).getColumnStatistics(
+            type, 3, testCase.typeOrder, std::nullopt, std::nullopt);
+        const auto* strings =
+            dynamic_cast<const dwio::common::StringColumnStatistics*>(
+                result.get());
+        ASSERT_NE(strings, nullptr);
+        EXPECT_EQ(strings->getMinimum(), testCase.expectedMin);
+        EXPECT_EQ(strings->getMaximum(), testCase.expectedMax);
+        EXPECT_EQ(strings->getNumberOfValues(), 2);
+        EXPECT_EQ(strings->hasNull(), true);
+      }
+    }
+  }
+}
+
+TEST(MetadataTest, stringStatisticsRequireByteOrder) {
+  thrift::ColumnChunk column;
+  auto& metadata = column.meta_data().ensure();
+  metadata.type() = thrift::Type::BYTE_ARRAY;
+  auto& stats = metadata.statistics().ensure();
+  stats.min_value() = "a";
+  stats.max_value() = "z";
+  stats.null_count() = 1;
+  auto check = [&](std::optional<thrift::ConvertedType> converted,
+                   const std::optional<thrift::LogicalType>& logical,
+                   bool expected) {
+    for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+      auto result = ColumnChunkMetaDataPtr(&column).getColumnStatistics(
+          type, 3, true, converted, logical);
+      const auto* strings =
+          dynamic_cast<const dwio::common::StringColumnStatistics*>(
+              result.get());
+      ASSERT_NE(strings, nullptr);
+      EXPECT_EQ(strings->getMinimum().has_value(), expected);
+      EXPECT_EQ(strings->getMaximum().has_value(), expected);
+      EXPECT_EQ(strings->getNumberOfValues(), 2);
+      EXPECT_EQ(strings->hasNull(), true);
+    }
+  };
+  check(std::nullopt, std::nullopt, true);
+  for (auto converted :
+       {thrift::ConvertedType::UTF8,
+        thrift::ConvertedType::ENUM,
+        thrift::ConvertedType::JSON,
+        thrift::ConvertedType::BSON}) {
+    check(converted, std::nullopt, true);
+  }
+  for (auto converted :
+       {thrift::ConvertedType::DECIMAL, thrift::ConvertedType::INTERVAL}) {
+    check(converted, std::nullopt, false);
+  }
+  thrift::LogicalType logical;
+  // A present but empty union can represent an unknown logical annotation.
+  check(std::nullopt, logical, false);
+  check(thrift::ConvertedType::UTF8, logical, false);
+  logical.set_STRING();
+  check(thrift::ConvertedType::UTF8, logical, true);
+  check(thrift::ConvertedType::DECIMAL, logical, false);
+  logical.set_ENUM();
+  check(std::nullopt, logical, true);
+  logical.set_JSON();
+  check(std::nullopt, logical, true);
+  logical.set_BSON();
+  check(std::nullopt, logical, true);
+  logical.set_UUID();
+  metadata.type() = thrift::Type::FIXED_LEN_BYTE_ARRAY;
+  check(std::nullopt, logical, true);
+  logical.set_DECIMAL();
+  check(std::nullopt, logical, false);
+  logical.set_UNKNOWN();
+  check(std::nullopt, logical, false);
+}
+
+TEST(MetadataTest, stringStatisticsWithoutColumnOrder) {
+  thrift::ColumnChunk column;
+  auto& metadata = column.meta_data().ensure();
+  metadata.type() = thrift::Type::BYTE_ARRAY;
+  auto& stats = metadata.statistics().ensure();
+  stats.min_value() = "a";
+  stats.max_value() = "z";
+  thrift::LogicalType logical;
+  logical.set_STRING();
+  for (auto includeAnnotations : {false, true}) {
+    auto columnPtr = ColumnChunkMetaDataPtr(&column);
+    auto result = includeAnnotations
+        ? columnPtr.getColumnStatistics(
+              VARCHAR(),
+              3,
+              /*hasTypeDefinedColumnOrder=*/false,
+              thrift::ConvertedType::UTF8,
+              logical)
+        : columnPtr.getColumnStatistics(VARCHAR(), 3);
+    const auto* strings =
+        dynamic_cast<const dwio::common::StringColumnStatistics*>(result.get());
+    ASSERT_NE(strings, nullptr);
+    EXPECT_FALSE(strings->getMinimum().has_value());
+    EXPECT_FALSE(strings->getMaximum().has_value());
+  }
+}
+
 // Statistics with no isset must contribute nothing beyond sizeof(CC).
 TEST(MetadataTest, columnChunkSkipsStatisticsWhenNotSet) {
   thrift::ColumnChunk column;
