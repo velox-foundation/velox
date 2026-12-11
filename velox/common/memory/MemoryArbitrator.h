@@ -329,20 +329,26 @@ class MemoryReclaimer {
   static uint64_t run(const std::function<int64_t()>& func, Stats& stats);
 
   /// Invoked by the memory arbitrator before entering the memory arbitration
-  /// processing. The default implementation does nothing but user can override
-  /// this if needs. For example, an operator memory reclaimer needed to put the
-  /// associated driver execution into suspension state so that the task which
-  /// initiates the memory arbitration request, can be paused for memory
-  /// reclamation during the memory arbitration processing.
+  /// processing, and by MemoryPoolSuspendedSection before a call that blocks
+  /// outside of Velox. The default implementation does nothing but user can
+  /// override this if needs. For example, an operator memory reclaimer needed
+  /// to put the associated driver execution into suspension state so that the
+  /// task which initiates the memory arbitration request, can be paused for
+  /// memory reclamation during the memory arbitration processing.
+  ///
+  /// NOTE: an implementation may only suspend the calling driver. It must not
+  /// assume that memory arbitration is in progress.
   virtual void enterArbitration() {}
 
   /// Invoked by the memory arbitrator after finishes the memory arbitration
-  /// processing and is used in pair with 'enterArbitration'. For example, an
-  /// operator memory pool needs to moves the associated driver execution out of
-  /// the suspension state.
+  /// processing, and by MemoryPoolSuspendedSection after the blocking call. It
+  /// is used in pair with 'enterArbitration'. For example, an operator memory
+  /// pool needs to moves the associated driver execution out of the suspension
+  /// state.
   ///
   /// NOTE: it is guaranteed to be called also on failure path if
-  /// enterArbitration has been called.
+  /// enterArbitration has been called. An implementation may only resume the
+  /// calling driver. It must not assume that memory arbitration is in progress.
   virtual void leaveArbitration() noexcept {}
 
   /// Invoked by upper layer reclaimer, to return the priority of this
@@ -509,6 +515,32 @@ class MemoryPoolArbitrationSection {
   explicit MemoryPoolArbitrationSection(MemoryPool* pool);
 
   ~MemoryPoolArbitrationSection();
+
+ private:
+  MemoryPool* const pool_;
+};
+
+/// Object used to suspend the calling driver thread while it blocks outside of
+/// Velox, e.g. in a synchronous storage read, so that memory arbitration can
+/// pause its task in the meantime. 'pool' is the memory pool of the operator
+/// making the blocking call. Like MemoryPoolArbitrationSection, this is a noop
+/// off a driver thread or if 'pool' has no reclaimer.
+///
+/// NOTE: the code in the section can run while the task is paused, so it must
+/// not touch state that memory reclamation can access. It also must not hold
+/// anything another driver of the task may wait on, as leaving the section
+/// waits for a paused task to resume.
+class MemoryPoolSuspendedSection {
+ public:
+  explicit MemoryPoolSuspendedSection(MemoryPool* pool);
+
+  ~MemoryPoolSuspendedSection();
+
+  MemoryPoolSuspendedSection(const MemoryPoolSuspendedSection&) = delete;
+  MemoryPoolSuspendedSection& operator=(const MemoryPoolSuspendedSection&) =
+      delete;
+  MemoryPoolSuspendedSection(MemoryPoolSuspendedSection&&) = delete;
+  MemoryPoolSuspendedSection& operator=(MemoryPoolSuspendedSection&&) = delete;
 
  private:
   MemoryPool* const pool_;

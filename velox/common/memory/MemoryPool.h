@@ -565,14 +565,16 @@ class MemoryPool : public std::enable_shared_from_this<MemoryPool> {
 
   static size_t getPreferredSize(size_t size);
 
-  /// Invoked by the memory arbitrator to enter memory arbitration processing.
-  /// It is a noop if 'reclaimer' is not set, otherwise invoke the reclaimer's
-  /// corresponding method.
+  /// Invoked by the memory arbitrator to enter memory arbitration processing,
+  /// and by MemoryPoolSuspendedSection before a call that blocks outside of
+  /// Velox. It is a noop if 'reclaimer' is not set, otherwise invoke the
+  /// reclaimer's corresponding method.
   virtual void enterArbitration() = 0;
 
-  /// Invoked by the memory arbitrator to leave memory arbitration processing.
-  /// It is a noop if 'reclaimer' is not set, otherwise invoke the reclaimer's
-  /// corresponding method.
+  /// Invoked by the memory arbitrator to leave memory arbitration processing,
+  /// and by MemoryPoolSuspendedSection after the blocking call. It is a noop if
+  /// 'reclaimer' is not set, otherwise invoke the reclaimer's corresponding
+  /// method.
   virtual void leaveArbitration() noexcept = 0;
 
   /// Invoked to free up to the specified amount of free memory by reducing
@@ -641,6 +643,7 @@ class MemoryPool : public std::enable_shared_from_this<MemoryPool> {
   friend class MemoryArbitrator;
   friend class velox::memory::TestArbitrator;
   friend class MemoryPoolArbitrationSection;
+  friend class MemoryPoolSuspendedSection;
   friend class ArbitrationParticipant;
 };
 

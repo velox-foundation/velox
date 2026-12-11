@@ -16,7 +16,10 @@
 
 #include "velox/dwio/common/DirectBufferedInput.h"
 
+#include <folly/container/F14Set.h>
+
 #include "velox/common/memory/Allocation.h"
+#include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/DirectInputStream.h"
 
@@ -124,6 +127,15 @@ bool lessThan(const LoadRequest* left, const LoadRequest* right) {
 void DirectBufferedInput::load(const LogType /*unused*/) {
   // After load, new requests cannot be merged into pre-load ones.
   auto requests = std::move(requests_);
+  // A stream destroyed after enqueue() leaves its request behind, and a later
+  // stream can get its address. Only the latest request for an address maps
+  // that address to its load.
+  folly::F14FastSet<const SeekableInputStream*> streams;
+  for (auto it = requests.rbegin(); it != requests.rend(); ++it) {
+    if (!streams.insert(it->stream).second) {
+      it->stream = nullptr;
+    }
+  }
   std::vector<LoadRequest*> storageLoad[2];
   for (auto& request : requests) {
     cache::TrackingData trackingData;
@@ -231,7 +243,9 @@ void DirectBufferedInput::readRegion(
   coalescedLoads_.push_back(load);
   streamToCoalescedLoad_.withWLock([&](auto& loads) {
     for (auto& request : requests) {
-      loads[request->stream] = load;
+      if (request->stream != nullptr) {
+        loads[request->stream] = load;
+      }
     }
   });
 }
@@ -365,18 +379,19 @@ void DirectBufferedInput::preload() {
   preloadData_.emplace();
   preloadData_->size = fileSize_;
   uint64_t storageReadUs{0};
-  {
+  if (fileSize_ <= kTinySize) {
+    preloadData_->tinyData.resize(fileSize_);
+    memory::MemoryPoolSuspendedSection suspendedSection(pool_);
     MicrosecondWallTimer timer(&storageReadUs);
-    if (fileSize_ <= kTinySize) {
-      preloadData_->tinyData.resize(fileSize_);
-      input_->read(preloadData_->tinyData.data(), fileSize_, 0, LogType::FILE);
-    } else {
-      const auto numPages = memory::AllocationTraits::numPages(fileSize_);
-      pool_->allocateNonContiguous(numPages, preloadData_->data);
-      std::vector<folly::Range<char*>> buffers;
-      appendRanges(preloadData_->data, fileSize_, buffers);
-      input_->read(buffers, 0, LogType::FILE);
-    }
+    input_->read(preloadData_->tinyData.data(), fileSize_, 0, LogType::FILE);
+  } else {
+    const auto numPages = memory::AllocationTraits::numPages(fileSize_);
+    pool_->allocateNonContiguous(numPages, preloadData_->data);
+    std::vector<folly::Range<char*>> buffers;
+    appendRanges(preloadData_->data, fileSize_, buffers);
+    memory::MemoryPoolSuspendedSection suspendedSection(pool_);
+    MicrosecondWallTimer timer(&storageReadUs);
+    input_->read(buffers, 0, LogType::FILE);
   }
   ioStatistics_->read().increment(fileSize_);
   ioStatistics_->incRawBytesRead(fileSize_);
@@ -440,6 +455,7 @@ std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
 
   uint64_t usecs{0};
   {
+    memory::MemoryPoolSuspendedSection suspendedSection(pool_);
     MicrosecondWallTimer timer(&usecs);
     input_->read(buffers, requests_[0].region.offset, LogType::FILE);
   }
