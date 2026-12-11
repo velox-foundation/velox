@@ -17,6 +17,7 @@
 #include "velox/common/vectorindex/GpuLocalVectorIndex.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -39,6 +40,9 @@
 #include <faiss/invlists/InvertedLists.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <raft/util/cudart_utils.hpp>
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_uvector.hpp>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -181,6 +185,53 @@ TEST_F(GpuLocalVectorIndexDeathTest, acceleratedIndexAtExit) {
       },
       testing::ExitedWithCode(EXIT_SUCCESS),
       "");
+}
+
+TEST_F(GpuLocalVectorIndexTest, deviceSearchOrdersInputsAndResults) {
+  const std::array<float, 4> values{1, 0, 0, 1};
+  const std::array<int64_t, 2> ids{-7, std::numeric_limits<int64_t>::max()};
+  faiss::IndexFlatIP flat(2);
+  faiss::IndexIDMap cpu(&flat);
+  cpu.add_with_ids(ids.size(), values.data(), ids.data());
+
+  auto gpu = gpu_->load(VectorIndexKind::kFlat, cpu);
+  ASSERT_NE(gpu, nullptr);
+  EXPECT_FALSE(gpu->prepareDeviceSearch(0));
+  EXPECT_FALSE(gpu->prepareDeviceSearch(3));
+  ASSERT_TRUE(gpu->prepareDeviceSearch(1));
+
+  struct Probe {
+    rmm::cuda_stream stream;
+    rmm::device_uvector<float> query{2, stream};
+    rmm::device_uvector<int64_t> id{1, stream};
+    rmm::device_uvector<float> score{1, stream};
+    int64_t resultId{-1};
+    float resultScore{0};
+  };
+  std::array<Probe, 2> probes;
+  for (size_t i = 0; i < probes.size(); ++i) {
+    auto& probe = probes[i];
+    const cuda::stream_ref stream = probe.stream;
+    raft::update_device(probe.query.data(), values.data() + 2 * i, 2, stream);
+    ASSERT_TRUE(gpu->searchDevice(
+        probe.query.data(),
+        1,
+        1,
+        probe.id.data(),
+        probe.score.data(),
+        stream.get()));
+    raft::update_host(&probe.resultId, probe.id.data(), 1, stream);
+    raft::update_host(&probe.resultScore, probe.score.data(), 1, stream);
+  }
+
+  // Dropping the index while the callers still have work queued is safe.
+  gpu.reset();
+  for (size_t i = 0; i < probes.size(); ++i) {
+    auto& probe = probes[i];
+    probe.stream.synchronize();
+    EXPECT_EQ(probe.resultId, ids[i]);
+    EXPECT_FLOAT_EQ(probe.resultScore, 1.0f);
+  }
 }
 
 TEST_F(GpuLocalVectorIndexTest, searchMatchesCpu) {

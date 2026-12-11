@@ -20,6 +20,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -36,10 +37,14 @@
 #include <faiss/gpu/utils/DeviceUtils.h>
 #include <faiss/invlists/InvertedLists.h>
 #include <glog/logging.h>
+#include <raft/core/stream_view.hpp>
+#include <raft/util/cudart_utils.hpp>
+#include <rmm/device_uvector.hpp>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/vectorindex/GpuFaissDevice.h"
 #include "velox/common/vectorindex/GpuFaissIndex.h"
+#include "velox/common/vectorindex/GpuLocalVectorIndexKernels.h"
 #include "velox/common/vectorindex/LocalVectorIndex.h"
 
 namespace facebook::velox::common::vectorindex {
@@ -82,10 +87,18 @@ class ClonedIndex : public LocalVectorIndexAccelerator::Index {
         maxK_{maxK},
         translatePadding_{translatePadding},
         efSearch_{efSearch},
-        cagraDegree_{cagraDegree} {}
+        cagraDegree_{cagraDegree} {
+    // FAISS's ID map translates results on the host. Device searches call
+    // the inner index and translate the IDs on the GPU.
+    idMap_ = dynamic_cast<const faiss::IndexIDMap*>(index_.get());
+    gpuIndex_ = dynamic_cast<faiss::gpu::GpuIndex*>(
+        idMap_ == nullptr ? index_.get() : idMap_->index);
+  }
 
   ~ClonedIndex() override {
     const std::lock_guard<std::mutex> lock(device_->mutex());
+    faiss::gpu::DeviceScope scope(device_->id());
+    deviceIds_.reset();
     index_.reset();
   }
 
@@ -185,13 +198,96 @@ class ClonedIndex : public LocalVectorIndexAccelerator::Index {
     return true;
   }
 
+  bool prepareDeviceSearch(int64_t k) const override {
+    if (!supportsDeviceSearch(k)) {
+      return false;
+    }
+    if (idMap_ == nullptr) {
+      return true;
+    }
+    const std::lock_guard<std::mutex> lock(device_->mutex());
+    if (!deviceIds_) {
+      try {
+        faiss::gpu::DeviceScope scope(device_->id());
+        const auto stream = cuda::stream_ref{
+            device_->resources().getDefaultStream(device_->id())};
+        rmm::device_uvector<int64_t> ids(idMap_->id_map.size(), stream);
+        raft::update_device(
+            ids.data(), idMap_->id_map.data(), ids.size(), stream);
+        // The copy reads from the host ID map, including if the caller
+        // immediately drops this index after preparing it.
+        raft::stream_view{stream}.synchronize();
+        deviceIds_.emplace(std::move(ids));
+      } catch (const std::exception& e) {
+        LOG_EVERY_N(WARNING, kWarningInterval)
+            << "Local vector index cannot prepare device search: " << e.what();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool searchDevice(
+      const float* queries,
+      int64_t numQueries,
+      int64_t k,
+      int64_t* ids,
+      float* scores,
+      void* stream) const override {
+    if (!supportsDeviceSearch(k)) {
+      return false;
+    }
+    const std::lock_guard<std::mutex> lock(device_->mutex());
+    if (idMap_ != nullptr && !deviceIds_) {
+      return false;
+    }
+    if (numQueries == 0) {
+      return true;
+    }
+    faiss::gpu::DeviceScope scope(device_->id());
+    const auto callerStream = static_cast<cudaStream_t>(stream);
+    const auto faissStream =
+        device_->resources().getDefaultStream(device_->id());
+    if (callerStream != faissStream) {
+      faiss::gpu::streamWait({faissStream}, {callerStream});
+    }
+    try {
+      gpuIndex_->search(numQueries, queries, k, scores, ids);
+      if (deviceIds_ || translatePadding_) {
+        translateSearchLabels(
+            ids,
+            numQueries * k,
+            deviceIds_ ? deviceIds_->data() : nullptr,
+            index_->ntotal,
+            translatePadding_,
+            faissStream);
+      }
+      if (callerStream != faissStream) {
+        faiss::gpu::streamWait({callerStream}, {faissStream});
+      }
+    } catch (...) {
+      // The caller can release its buffers when the failed search unwinds.
+      raft::stream_view{cuda::stream_ref{faissStream}}.synchronize_no_throw();
+      throw;
+    }
+    return true;
+  }
+
  private:
+  bool supportsDeviceSearch(int64_t k) const {
+    return gpuIndex_ != nullptr && efSearch_ == 0 && k >= 1 && k <= maxK_ &&
+        k <= index_->ntotal;
+  }
+
   const std::shared_ptr<GpuFaissDevice> device_;
   std::unique_ptr<faiss::Index> index_;
   const int64_t maxK_;
   const bool translatePadding_;
   const size_t efSearch_;
   const size_t cagraDegree_;
+  const faiss::IndexIDMap* idMap_{nullptr};
+  faiss::gpu::GpuIndex* gpuIndex_{nullptr};
+  mutable std::optional<rmm::device_uvector<int64_t>> deviceIds_;
 };
 
 // Trains 'cpu' on the device, adds the embeddings, and copies the trained

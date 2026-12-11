@@ -17,6 +17,7 @@
 #include "velox/common/vectorindex/GpuFaissDevice.h"
 
 #include <exception>
+#include <utility>
 #include <vector>
 
 #include <faiss/gpu/StandardGpuResources.h>
@@ -83,12 +84,20 @@ void GpuFaissDevice::releaseAll() {
   }
 }
 
-GpuFaissDevice::GpuFaissDevice(int32_t id)
-    : id_{id},
-      resources_{std::make_unique<faiss::gpu::StandardGpuResources>()} {
-  resources_->setTempMemory(kTempMemoryBytes);
-}
+GpuFaissDevice::GpuFaissDevice(int32_t id) : id_{id} {}
 
 GpuFaissDevice::~GpuFaissDevice() = default;
+
+faiss::gpu::StandardGpuResources& GpuFaissDevice::resources() {
+  if (!resources_) {
+    // An allocation failure during FAISS initialization can leave an
+    // incomplete provider. Publish it only after initialization succeeds.
+    auto resources = std::make_unique<faiss::gpu::StandardGpuResources>();
+    resources->setTempMemory(kTempMemoryBytes);
+    resources->getResources()->initializeForDevice(id_);
+    resources_ = std::move(resources);
+  }
+  return *resources_;
+}
 
 } // namespace facebook::velox::common::vectorindex

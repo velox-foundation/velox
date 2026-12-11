@@ -88,7 +88,13 @@ if(VELOX_ENABLE_FAISS)
   )
 
   if(VELOX_ENABLE_FAISS_GPU)
-    velox_add_library(velox_vector_index_gpu GpuLocalVectorIndex.cpp HEADERS GpuLocalVectorIndex.h)
+    velox_add_library(
+      velox_vector_index_gpu
+      GpuLocalVectorIndex.cpp
+      GpuLocalVectorIndexKernels.cu
+      HEADERS
+      GpuLocalVectorIndex.h
+    )
 
     velox_link_libraries(
       velox_vector_index_gpu

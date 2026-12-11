@@ -56,6 +56,29 @@ class LocalVectorIndexAccelerator {
         int64_t k,
         std::span<int64_t> ids,
         std::span<float> scores) const = 0;
+
+    /// Checks the requested neighbor count and prepares any data needed to
+    /// search device buffers. Returns false if this path cannot be used.
+    virtual bool prepareDeviceSearch(int64_t /*k*/) const {
+      return false;
+    }
+
+    /// Searches device buffers on this index's device after a successful
+    /// prepareDeviceSearch(k). Inputs and outputs stay alive on 'stream', the
+    /// caller's CUDA stream, until the work completes. Each output has
+    /// 'numQueries * k' entries. A row's results may appear in any order.
+    /// Missing labels are kPaddingId and callers must ignore their scores.
+    /// Returns false before submitting a search if it is unsupported. A failure
+    /// during the search propagates to the caller.
+    virtual bool searchDevice(
+        const float* /*queries*/,
+        int64_t /*numQueries*/,
+        int64_t /*k*/,
+        int64_t* /*ids*/,
+        float* /*scores*/,
+        void* /*stream*/) const {
+      return false;
+    }
   };
 
   virtual ~LocalVectorIndexAccelerator() = default;
