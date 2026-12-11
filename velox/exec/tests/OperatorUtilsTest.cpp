@@ -16,6 +16,7 @@
 #include "velox/exec/OperatorUtils.h"
 #include <gtest/gtest.h>
 #include <string_view>
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/PageBeforeGuard.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/Operator.h"
@@ -604,6 +605,54 @@ TEST_F(OperatorUtilsTest, gatherCopyOpaqueAndUnknown) {
   for (vector_size_t i{0}; i < 3; ++i) {
     EXPECT_TRUE(target->childAt(1)->isNullAt(i));
   }
+}
+
+TEST_F(OperatorUtilsTest, gatherCopyNoAllocContract) {
+  struct Payload {
+    int value{0};
+  };
+  EXPECT_TRUE(canGatherCopyNoAlloc(ROW({BIGINT(), VARCHAR()})));
+  EXPECT_FALSE(canGatherCopyNoAlloc(ROW({BIGINT(), ARRAY(INTEGER())})));
+  EXPECT_FALSE(canGatherCopyNoAlloc(ROW({OPAQUE<Payload>()})));
+  EXPECT_FALSE(canGatherCopyNoAlloc(ROW({UNKNOWN()})));
+
+  const std::string longStr(32, 'x');
+  auto flatBatch = makeRowVector({
+      makeNullableFlatVector<int64_t>({10, std::nullopt}),
+      makeNullableFlatVector<std::string>({longStr, std::nullopt}),
+  });
+  auto constBatch = makeRowVector({
+      BaseVector::createConstant(BIGINT(), int64_t{42}, 2, pool()),
+      makeFlatVector<std::string>({longStr, "short"}),
+  });
+
+  const std::vector<IdentityProjection> columnMap = {{0, 0}, {1, 1}};
+  std::vector<const RowVector*> constSources = {constBatch.get()};
+  std::vector<vector_size_t> indices = {0, 1};
+  auto target =
+      BaseVector::create<RowVector>(ROW({BIGINT(), VARCHAR()}), 2, pool());
+  EXPECT_FALSE(
+      prepareGatherCopyNoAlloc(target.get(), 1, constSources, columnMap));
+
+  std::vector<const RowVector*> flatSources = {
+      flatBatch.get(), flatBatch.get()};
+  // Calling gatherCopyNoAlloc before prepareGatherCopyNoAlloc when nulls are
+  // present must fail loudly rather than allocating from pool().
+  VELOX_ASSERT_THROW(
+      gatherCopyNoAlloc(target.get(), 0, 2, flatSources, indices, columnMap),
+      "Target null bitmap must be pre-allocated before gatherCopyNoAlloc");
+
+  ASSERT_TRUE(
+      prepareGatherCopyNoAlloc(target.get(), 2, flatSources, columnMap));
+  const auto usedBytesBefore{pool()->usedBytes()};
+  gatherCopyNoAlloc(target.get(), 0, 2, flatSources, indices, columnMap);
+  EXPECT_EQ(pool()->usedBytes(), usedBytesBefore);
+  EXPECT_EQ(target->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 10);
+  EXPECT_TRUE(target->childAt(0)->isNullAt(1));
+  EXPECT_EQ(
+      target->childAt(1)->asFlatVector<StringView>()->valueAt(0),
+      StringView(longStr));
+  EXPECT_TRUE(target->childAt(1)->isNullAt(1));
 }
 
 TEST_F(OperatorUtilsTest, gatherMerge) {

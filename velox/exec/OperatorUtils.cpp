@@ -26,8 +26,12 @@ namespace facebook::velox::exec {
 
 namespace {
 
-template <TypeKind kind>
-void scalarGatherCopy(
+bool isScalarFlatGatherType(const TypePtr& type) {
+  return type->isPrimitiveType() && type->kind() != TypeKind::UNKNOWN;
+}
+
+template <TypeKind kind, bool kAllowAlloc>
+void scalarGatherCopyImpl(
     BaseVector* target,
     vector_size_t targetIndex,
     vector_size_t count,
@@ -35,10 +39,19 @@ void scalarGatherCopy(
     const std::vector<vector_size_t>& sourceIndices,
     column_index_t sourceColumnChannel) {
   VELOX_DCHECK(target->isFlatEncoding());
+  VELOX_DCHECK_LE(targetIndex + count, target->size());
 
   using T = typename TypeTraits<kind>::NativeType;
   auto* flatVector = target->template asUnchecked<FlatVector<T>>();
   uint64_t* rawNulls{nullptr};
+  if constexpr (!kAllowAlloc) {
+    VELOX_CHECK_NOT_NULL(flatVector->values());
+    VELOX_CHECK(flatVector->values()->isMutable());
+    if (target->nulls() != nullptr) {
+      VELOX_CHECK(target->nulls()->isMutable());
+      rawNulls = target->nulls()->asMutable<uint64_t>();
+    }
+  }
   const RowVector* lastRowVector{nullptr};
   const FlatVector<T>* sourceColumn{nullptr};
   const uint64_t* sourceNulls{nullptr};
@@ -51,8 +64,9 @@ void scalarGatherCopy(
     VELOX_DCHECK(!rowVector->mayHaveNulls());
     if (rowVector != lastRowVector) {
       lastRowVector = rowVector;
-      sourceColumn = rowVector->childAt(sourceColumnChannel)
-                         ->template asUnchecked<FlatVector<T>>();
+      const auto& sourceChild = rowVector->childAt(sourceColumnChannel);
+      VELOX_CHECK_EQ(sourceChild->encoding(), VectorEncoding::Simple::FLAT);
+      sourceColumn = sourceChild->template asUnchecked<FlatVector<T>>();
       sourceNulls = sourceColumn->rawNulls();
       sourceAllNull = (sourceColumn->values() == nullptr);
     }
@@ -61,7 +75,12 @@ void scalarGatherCopy(
     if (sourceAllNull ||
         (sourceNulls != nullptr && bits::isBitNull(sourceNulls, sourceIndex))) {
       if (rawNulls == nullptr) [[unlikely]] {
-        rawNulls = target->mutableRawNulls();
+        if constexpr (kAllowAlloc) {
+          rawNulls = target->mutableRawNulls();
+        } else {
+          VELOX_FAIL(
+              "Target null bitmap must be pre-allocated before gatherCopyNoAlloc");
+        }
       }
       bits::setNull(rawNulls, targetIndex + i, true);
       continue;
@@ -77,6 +96,30 @@ void scalarGatherCopy(
       flatVector->set(targetIndex + i, sourceColumn->valueAt(sourceIndex));
     }
   }
+}
+
+template <TypeKind kind>
+void scalarGatherCopy(
+    BaseVector* target,
+    vector_size_t targetIndex,
+    vector_size_t count,
+    const std::vector<const RowVector*>& sources,
+    const std::vector<vector_size_t>& sourceIndices,
+    column_index_t sourceColumnChannel) {
+  scalarGatherCopyImpl<kind, true>(
+      target, targetIndex, count, sources, sourceIndices, sourceColumnChannel);
+}
+
+template <TypeKind kind>
+void scalarGatherCopyNoAlloc(
+    BaseVector* target,
+    vector_size_t targetIndex,
+    vector_size_t count,
+    const std::vector<const RowVector*>& sources,
+    const std::vector<vector_size_t>& sourceIndices,
+    column_index_t sourceColumnChannel) {
+  scalarGatherCopyImpl<kind, false>(
+      target, targetIndex, count, sources, sourceIndices, sourceColumnChannel);
 }
 
 void complexGatherCopy(
@@ -103,8 +146,7 @@ void gatherCopy(
     const std::vector<vector_size_t>& sourceIndices,
     column_index_t sourceChannel) {
   bool flattenSources{
-      target->isFlatEncoding() && target->type()->isPrimitiveType() &&
-      target->typeKind() != TypeKind::UNKNOWN};
+      target->isFlatEncoding() && isScalarFlatGatherType(target->type())};
   if (flattenSources) {
     const RowVector* lastSource{nullptr};
     for (vector_size_t i{0}; i < count; ++i) {
@@ -493,6 +535,95 @@ void gatherCopy(
           sourceIndices,
           i);
     }
+  }
+}
+
+bool canGatherCopyNoAlloc(const RowTypePtr& rowType) {
+  VELOX_CHECK_NOT_NULL(rowType);
+  for (uint32_t i{0}; i < rowType->size(); ++i) {
+    if (!isScalarFlatGatherType(rowType->childAt(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool prepareGatherCopyNoAlloc(
+    RowVector* target,
+    vector_size_t count,
+    const std::vector<const RowVector*>& sources,
+    const std::vector<IdentityProjection>& columnMap) {
+  VELOX_CHECK_NOT_NULL(target);
+  VELOX_CHECK_GE(count, 0);
+  if (count == 0) {
+    return true;
+  }
+  VELOX_CHECK_LE(count, sources.size());
+  VELOX_CHECK_LE(count, target->size());
+
+  std::vector<bool> needNulls(target->type()->size(), false);
+  folly::F14FastSet<const RowVector*> seenSources;
+  const RowVector* lastSource{nullptr};
+  for (vector_size_t i{0}; i < count; ++i) {
+    const RowVector* source = sources[i];
+    if (source == nullptr) {
+      return false;
+    }
+    if (source == lastSource || !seenSources.insert(source).second) {
+      lastSource = source;
+      continue;
+    }
+    lastSource = source;
+    if (source->mayHaveNulls()) {
+      return false;
+    }
+    for (const auto& projection : columnMap) {
+      const auto& sourceChild = source->childAt(projection.inputChannel);
+      if (sourceChild->encoding() != VectorEncoding::Simple::FLAT) {
+        return false;
+      }
+      if (sourceChild->mayHaveNulls() || sourceChild->values() == nullptr) {
+        needNulls[projection.outputChannel] = true;
+      }
+    }
+  }
+
+  for (const auto& projection : columnMap) {
+    if (needNulls[projection.outputChannel]) {
+      target->childAt(projection.outputChannel)->mutableRawNulls();
+    }
+  }
+  return true;
+}
+
+void gatherCopyNoAlloc(
+    RowVector* target,
+    vector_size_t targetIndex,
+    vector_size_t count,
+    const std::vector<const RowVector*>& sources,
+    const std::vector<vector_size_t>& sourceIndices,
+    const std::vector<IdentityProjection>& columnMap) {
+  VELOX_CHECK_NOT_NULL(target);
+  VELOX_CHECK_GE(count, 0);
+  if (count == 0) [[unlikely]] {
+    return;
+  }
+  VELOX_CHECK_LE(count, sources.size());
+  VELOX_CHECK_LE(count, sourceIndices.size());
+  VELOX_CHECK_LE(targetIndex + count, target->size());
+  for (const auto& projection : columnMap) {
+    auto* targetChild = target->childAt(projection.outputChannel).get();
+    VELOX_CHECK(targetChild->isFlatEncoding());
+    VELOX_CHECK(isScalarFlatGatherType(targetChild->type()));
+    VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
+        scalarGatherCopyNoAlloc,
+        targetChild->type()->kind(),
+        targetChild,
+        targetIndex,
+        count,
+        sources,
+        sourceIndices,
+        projection.inputChannel);
   }
 }
 
