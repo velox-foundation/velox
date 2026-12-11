@@ -28,6 +28,7 @@
 #include "velox/experimental/cudf/expression/AstExpression.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/JitExpression.h"
+#include "velox/experimental/cudf/functions/GpuSfiExpression.h"
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #endif
@@ -497,6 +498,18 @@ void registerCudf() {
     registerJitEvaluator(CudfConfig::getInstance().jitExpressionPriority);
   }
 
+  // The GPU SFI registrations say which calls depend on the session time zone,
+  // and the selection needs that whether or not the evaluator is enabled: with
+  // it off, such a call must stay on the CPU rather than go to an evaluator
+  // that reads TIMESTAMP as UTC. So the sensitivity is registered regardless;
+  // only the evaluator is optional.
+  registerGpuSfiSessionTimeZoneSensitivity();
+  if (CudfConfig::getInstance().gpuSfiExpressionEnabled) {
+    // Evaluates the functions registerPrestoFunctions() or
+    // registerSparkFunctions() register, so each dialect gets its own.
+    registerGpuSfiEvaluator(CudfConfig::getInstance().gpuSfiExpressionPriority);
+  }
+
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
   // Registered last, after the memory resources and driver adapter it relies
   // on, so a registerCudf() that fails part way leaves no kUcx behind.
@@ -602,6 +615,18 @@ void CudfConfig::initialize(
   if (config.find(kCudfAstExpressionPriority) != config.end()) {
     astExpressionPriority =
         folly::to<int32_t>(config[kCudfAstExpressionPriority]);
+  }
+  if (config.find(kCudfJitExpressionPriority) != config.end()) {
+    jitExpressionPriority =
+        folly::to<int32_t>(config[kCudfJitExpressionPriority]);
+  }
+  if (config.find(kCudfGpuSfiExpressionEnabled) != config.end()) {
+    gpuSfiExpressionEnabled =
+        folly::to<bool>(config[kCudfGpuSfiExpressionEnabled]);
+  }
+  if (config.find(kCudfGpuSfiExpressionPriority) != config.end()) {
+    gpuSfiExpressionPriority =
+        folly::to<int32_t>(config[kCudfGpuSfiExpressionPriority]);
   }
   if (config.find(kCudfAllowCpuFallback) != config.end()) {
     allowCpuFallback = folly::to<bool>(config[kCudfAllowCpuFallback]);

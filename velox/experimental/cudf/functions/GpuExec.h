@@ -15,9 +15,10 @@
  */
 #pragma once
 
-#include "velox/experimental/cudf/types/GpuTimestamp.cuh"
+#include "velox/experimental/cudf/types/GpuCustomTypeView.cuh"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace facebook::velox {
 template <typename P, typename S>
@@ -30,9 +31,22 @@ struct IntervalYearMonth;
 struct Time;
 struct TimeMicroUtc;
 struct Timestamp;
+struct StringView;
+struct Varchar;
+template <typename T>
+struct Variadic;
+template <typename T>
+struct Constant;
+template <typename T, bool providesCustomComparison>
+struct CustomType;
 } // namespace facebook::velox
 
 namespace facebook::velox::cudf_velox::gpu_sfi {
+
+/// Declared, not included: the resolver only names it, and its definition
+/// pulls in the cudf headers.
+template <typename T>
+class GpuVariadicView;
 
 namespace detail {
 
@@ -91,6 +105,8 @@ struct resolver<Time> {
   using null_free_in_type = int64_t;
 };
 
+/// Velox's own Timestamp, as on the CPU: its members are device-callable, and
+/// the adapter converts a cuDF column's one integer per row to and from it.
 template <>
 struct resolver<TimeMicroUtc> {
   using in_type = int64_t;
@@ -100,9 +116,49 @@ struct resolver<TimeMicroUtc> {
 
 template <>
 struct resolver<Timestamp> {
-  using in_type = GpuTimestamp;
-  using out_type = GpuTimestamp;
-  using null_free_in_type = GpuTimestamp;
+  using in_type = Timestamp;
+  using out_type = Timestamp;
+  using null_free_in_type = Timestamp;
+};
+
+/// Velox's own StringView, as on the CPU. Only a constant VARCHAR argument is
+/// supported, read by initialize() on the host; a kernel hands a body an empty
+/// view, since it cannot read a strings column. There is no out_type: a kernel
+/// cannot write one either.
+template <>
+struct resolver<Varchar> {
+  using in_type = StringView;
+  using out_type = void;
+  using null_free_in_type = StringView;
+};
+
+/// A constant argument resolves as its underlying type; the registration marks
+/// it constant in the signature so that only a literal binds to it.
+template <typename T>
+struct resolver<Constant<T>> : resolver<T> {};
+
+/// A custom type resolves to its physical type, so TimestampWithTimezone is
+/// the packed int64 the column holds. As on the CPU, one with a custom
+/// comparison arrives in a view a body dereferences with operator*, and whose
+/// comparisons follow the type's order. A result is always the physical type.
+template <typename T, bool providesCustomComparison>
+struct resolver<CustomType<T, providesCustomComparison>> {
+  using in_type = std::conditional_t<
+      providesCustomComparison,
+      GpuCustomTypeView<T>,
+      typename resolver<typename T::type>::in_type>;
+  using out_type = typename resolver<typename T::type>::out_type;
+  using null_free_in_type = in_type;
+};
+
+/// A variadic pack resolves to a view over its element type. Only in_type is
+/// meaningful: a pack is never a return type, and the view reports nullity per
+/// element.
+template <typename T>
+struct resolver<Variadic<T>> {
+  using in_type = GpuVariadicView<typename resolver<T>::in_type>;
+  using out_type = void;
+  using null_free_in_type = in_type;
 };
 
 } // namespace detail

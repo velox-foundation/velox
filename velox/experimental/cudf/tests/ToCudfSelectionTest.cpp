@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/tests/utils/CustomComparisonKeys.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TestValue.h"
@@ -502,7 +503,10 @@ DEBUG_ONLY_TEST_F(ToCudfSelectionTest, fromVeloxUsesInputTypeForZeroColumns) {
   EXPECT_THAT(fromVeloxTypes, testing::Each(ROW({}, {})->toString()));
 }
 
-TEST_F(ToCudfSelectionTest, prestoDateAddTimestampFallsBack) {
+// GPU SFI runs Velox's own date_add over TIMESTAMP, so the projection stays on
+// the GPU. Without GPU SFI the call stays on the CPU; see
+// CudfExpressionSelectionTest.sensitiveCallsStayOnTheCpuWithoutGpuSfi.
+TEST_F(ToCudfSelectionTest, prestoDateAddTimestampUsesGpuSfi) {
   auto input = makeRowVector(
       {"amount", "event_ts"},
       {makeFlatVector<int64_t>({1, 2, -1, 13}),
@@ -521,11 +525,14 @@ TEST_F(ToCudfSelectionTest, prestoDateAddTimestampFallsBack) {
   std::shared_ptr<Task> task;
   AssertQueryBuilder(plan).config("cudf.enabled", true).countResults(task);
 
-  ASSERT_FALSE(wasCudfFilterProjectUsed(task));
-  ASSERT_TRUE(wasDefaultFilterProjectUsed(task));
+  ASSERT_TRUE(wasCudfFilterProjectUsed(task));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
 }
 
-TEST_F(ToCudfSelectionTest, prestoDateTruncTimestampAdjustTimezoneFallsBack) {
+// GPU SFI runs Velox's own date_trunc, which applies the session time zone,
+// so the projection stays on the GPU. Without GPU SFI the call stays on the
+// CPU; see CudfExpressionSelectionTest.sensitiveCallsStayOnTheCpuWithoutGpuSfi.
+TEST_F(ToCudfSelectionTest, prestoDateTruncTimestampAdjustTimezoneUsesGpuSfi) {
   auto input = makeNamedRowVector(
       "event_ts",
       makeFlatVector<Timestamp>(
@@ -543,8 +550,8 @@ TEST_F(ToCudfSelectionTest, prestoDateTruncTimestampAdjustTimezoneFallsBack) {
       .config(QueryConfig::kAdjustTimestampToTimezone, "true")
       .countResults(task);
 
-  ASSERT_FALSE(wasCudfFilterProjectUsed(task));
-  ASSERT_TRUE(wasDefaultFilterProjectUsed(task));
+  ASSERT_TRUE(wasCudfFilterProjectUsed(task));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
 }
 
 TEST_F(ToCudfSelectionTest, prestoDateTruncSubHourAdjustTimezoneUsesCudf) {
@@ -571,9 +578,11 @@ TEST_F(ToCudfSelectionTest, prestoDateTruncSubHourAdjustTimezoneUsesCudf) {
   ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
 }
 
+// A comparison above date_trunc runs with it on GPU SFI under a session time
+// zone, and returns the CPU's result.
 TEST_F(
     ToCudfSelectionTest,
-    nestedPrestoDateTruncTimestampAdjustTimezoneFallsBack) {
+    nestedPrestoDateTruncTimestampAdjustTimezoneUsesGpuSfi) {
   auto input = makeNamedRowVector(
       "event_ts",
       makeFlatVector<Timestamp>(
@@ -590,15 +599,21 @@ TEST_F(
   ASSERT_TRUE(wasCudfFilterProjectUsed(cudfTask));
   ASSERT_FALSE(wasDefaultFilterProjectUsed(cudfTask));
 
-  std::shared_ptr<Task> fallbackTask;
-  AssertQueryBuilder(plan)
-      .config("cudf.enabled", true)
-      .config(QueryConfig::kSessionTimezone, "Asia/Kolkata")
-      .config(QueryConfig::kAdjustTimestampToTimezone, "true")
-      .countResults(fallbackTask);
-
-  ASSERT_FALSE(wasCudfFilterProjectUsed(fallbackTask));
-  ASSERT_TRUE(wasDefaultFilterProjectUsed(fallbackTask));
+  std::shared_ptr<Task> cpuTask;
+  const auto expected =
+      AssertQueryBuilder(plan)
+          .config("cudf.enabled", false)
+          .config(QueryConfig::kSessionTimezone, "Asia/Kolkata")
+          .config(QueryConfig::kAdjustTimestampToTimezone, "true")
+          .copyResults(pool(), cpuTask);
+  ASSERT_TRUE(wasDefaultFilterProjectUsed(cpuTask));
+  auto zonedTask = AssertQueryBuilder(plan)
+                       .config("cudf.enabled", true)
+                       .config(QueryConfig::kSessionTimezone, "Asia/Kolkata")
+                       .config(QueryConfig::kAdjustTimestampToTimezone, "true")
+                       .assertResults(expected);
+  ASSERT_TRUE(wasCudfFilterProjectUsed(zonedTask));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(zonedTask));
 }
 
 TEST_F(ToCudfSelectionTest, prestoDateTruncDateAdjustTimezoneUsesCudf) {
@@ -1103,6 +1118,83 @@ TEST_F(ToCudfSelectionTest, aggregationOverUnsupportedProjectionUsesCudf) {
             .countResults(task),
         2);
     expectMixedPlacement(task);
+  }
+}
+
+// A TIMESTAMP WITH TIME ZONE column that a FilterProject only carries keeps
+// the operator on the GPU; nothing compares its values.
+TEST_F(ToCudfSelectionTest, customComparisonColumnPassesThroughOnGpu) {
+  auto input = makeRowVector(
+      {"k", "tz"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<int64_t>(
+           {pack(0, 0), pack(1'000, 1'825), pack(2'000, 0)},
+           TIMESTAMP_WITH_TIME_ZONE())});
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .filter("k > 1")
+                  .project({"k + 10 AS k10", "tz"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {"k10", "tz"},
+      {makeFlatVector<int64_t>({12, 13}),
+       makeFlatVector<int64_t>(
+           {pack(1'000, 1'825), pack(2'000, 0)}, TIMESTAMP_WITH_TIME_ZONE())});
+
+  auto task = AssertQueryBuilder(plan)
+                  .config("cudf.enabled", true)
+                  .assertResults(expected);
+  EXPECT_TRUE(wasCudfFilterProjectUsed(task));
+  EXPECT_FALSE(wasDefaultFilterProjectUsed(task));
+}
+
+// Aggregates and window functions that order a TIMESTAMP WITH TIME ZONE
+// argument must stay on the CPU, since cuDF would reduce the packed bits where
+// Velox keeps the first encoding seen; count ignores the value and keeps
+// running on the GPU.
+TEST_F(ToCudfSelectionTest, customComparisonArgumentsFallBack) {
+  cudf_velox::test_utils::CustomComparisonKeys keys(pool());
+  auto data = keys.makeRows(2);
+
+  struct TestCase {
+    std::string name;
+    core::PlanNodePtr plan;
+    std::string_view cpuOperator;
+    std::string cudfOperator;
+  };
+  for (const auto& function : {"min", "max", "count"}) {
+    const auto call = std::string(function) + "(k)";
+    const std::vector<TestCase> testCases = {
+        {"reduce",
+         PlanBuilder().values({data}).singleAggregation({}, {call}).planNode(),
+         OperatorType::kAggregation,
+         "CudfReduce"},
+        {"groupBy",
+         PlanBuilder()
+             .values({data})
+             .singleAggregation({"g"}, {call})
+             .planNode(),
+         OperatorType::kAggregation,
+         "CudfGroupby"},
+        {"window",
+         PlanBuilder()
+             .values({data})
+             .window(
+                 {call +
+                  " over (partition by g rows between unbounded preceding "
+                  "and unbounded following) as w"})
+             .planNode(),
+         OperatorType::kWindow,
+         "CudfWindow"},
+    };
+    for (const auto& testCase : testCases) {
+      SCOPED_TRACE(call + " " + testCase.name);
+      if (call == "count(k)") {
+        keys.assertRunsOnGpu(testCase.plan, testCase.cudfOperator);
+      } else {
+        keys.assertFallsBackToCpu(testCase.plan, testCase.cpuOperator);
+      }
+    }
   }
 }
 

@@ -18,6 +18,8 @@
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/tests/utils/CpuErrorParity.h"
+#include "velox/experimental/cudf/tests/utils/CustomComparisonKeys.h"
 
 #include "folly/synchronization/EventCount.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -28,6 +30,7 @@
 #include "velox/exec/HashBuild.h"
 #include "velox/exec/HashJoinBridge.h"
 #include "velox/exec/HashProbe.h"
+#include "velox/exec/OperatorType.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
@@ -689,6 +692,43 @@ TEST_P(MultiThreadedHashJoinTest, allTypes) {
       .referenceQuery(
           "SELECT t_k0, t_k1, t_k2, t_k3, t_k4, t_k5, t_k6, t_data, u_k0, u_k1, u_k2, u_k3, u_k4, u_k5, u_k6, u_data FROM t, u WHERE t_k0 = u_k0 AND t_k1 = u_k1 AND t_k2 = u_k2 AND t_k3 = u_k3 AND t_k4 = u_k4 AND t_k5 = u_k5 AND t_k6 = u_k6")
       .run();
+}
+
+// cuDF would hash the two zone encodings of one instant to different keys, so
+// the join must stay on the CPU.
+TEST_F(HashJoinTest, customComparisonKeyFallsBackToCpu) {
+  cudf_velox::test_utils::CustomComparisonKeys keys(pool());
+  auto probe = keys.makeRowsInZone(
+      {"t_k", "t_v"}, "America/Los_Angeles", {1, 2, 3}, {1, 2, 3});
+  auto build =
+      keys.makeRowsInZone({"u_k", "u_v"}, "UTC", {1, 2, 4}, {10, 20, 40});
+
+  struct TestCase {
+    core::JoinType joinType;
+    std::vector<std::string> outputLayout;
+  };
+  const std::vector<TestCase> testCases = {
+      {core::JoinType::kInner, {"t_v", "u_v"}},
+      {core::JoinType::kLeft, {"t_v", "u_v"}},
+      {core::JoinType::kLeftSemiFilter, {"t_v"}},
+      {core::JoinType::kAnti, {"t_v"}},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(core::JoinTypeName::toName(testCase.joinType));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    keys.assertFallsBackToCpu(
+        PlanBuilder(planNodeIdGenerator)
+            .values({probe})
+            .hashJoin(
+                {"t_k"},
+                {"u_k"},
+                PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+                "",
+                testCase.outputLayout,
+                testCase.joinType)
+            .planNode(),
+        exec::OperatorType::kHashProbe);
+  }
 }
 
 TEST_P(MultiThreadedHashJoinTest, filter) {
@@ -9755,6 +9795,36 @@ TEST_F(HashJoinTest, mixedGroupedExecution) {
           .numConcurrentSplitGroups(1)
           .countResults(),
       0);
+}
+
+// A device check that fails in a join filter raises Velox's error. Decimal
+// division puts the filter on GPU SFI, since the AST evaluator does not take
+// decimals.
+TEST_F(HashJoinTest, declinedRowInAJoinFilterRaisesTheCpuError) {
+  auto probe = makeRowVector(
+      {"k", "t_val"},
+      {makeFlatVector<int32_t>({1, 2}),
+       makeFlatVector<int64_t>({100, 200}, DECIMAL(10, 2))});
+  auto build = makeRowVector(
+      {"u_k", "u_val"},
+      {makeFlatVector<int32_t>({1, 2}),
+       makeFlatVector<int64_t>({5, 0}, DECIMAL(10, 2))});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan =
+      PlanBuilder(planNodeIdGenerator)
+          .values({probe})
+          .hashJoin(
+              {"k"},
+              {"u_k"},
+              PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+              "cast(t_val / u_val as double) > 1.0",
+              {"k"},
+              core::JoinType::kInner)
+          .planNode();
+
+  // The row that pairs 200 with 0 divides by zero.
+  cudf_velox::test_utils::assertGpuRaisesCpuError(plan, pool());
 }
 
 } // namespace
