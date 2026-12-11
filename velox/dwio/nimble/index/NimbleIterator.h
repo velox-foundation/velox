@@ -39,6 +39,8 @@ class MemoryPool;
 
 namespace facebook::nimble {
 
+class DecompressionCache;
+struct DecompressionCacheCounters;
 class NimbleIndexProjector;
 
 namespace index {
@@ -133,6 +135,14 @@ class NimbleIterator {
     /// stream's chunks returns views. A point lookup decodes one row of each
     /// stream, so it returns views only in chunks of at most four rows.
     bool zeroCopyStrings{false};
+
+    /// Optional shared decompression cache for compressed stream chunks and
+    /// encoded payloads.
+    std::shared_ptr<DecompressionCache> decompressionCache{};
+
+    /// Optional per-iterator counters updated during decompression-cache
+    /// lookups and insertions.
+    std::shared_ptr<DecompressionCacheCounters> decompressionCacheCounters{};
   };
 
   /// Creates an iterator over the output entries that 'entryDecoder' decodes
