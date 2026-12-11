@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <span>
 #include <tuple>
 
 #include <faiss/Clustering.h>
@@ -37,6 +38,7 @@
 #include <faiss/impl/zerocopy_io.h>
 #include <faiss/index_io.h>
 #include <faiss/invlists/InvertedLists.h>
+#include <folly/Function.h>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/RuntimeMetrics.h"
@@ -131,6 +133,17 @@ std::unique_ptr<faiss::Index> makeIndex(
       graph->hnsw.efSearch = options.efSearch.value_or(kDefaultEfSearch);
       return withIds(std::move(graph));
     }
+    case VectorIndexKind::kCagra: {
+      // Stored as IndexHNSWCagra, wrapped so the embeddings keep their ids. A
+      // device build stores only the CAGRA graph, as level 0. The CPU build
+      // adds the embeddings to an HNSW graph, whose level 0 the GPU reads as
+      // a CAGRA graph.
+      auto graph = std::make_unique<faiss::IndexHNSWCagra>(
+          dimension, options.m.value_or(kDefaultM), metric);
+      graph->hnsw.efConstruction = kDefaultEfConstruction;
+      graph->hnsw.efSearch = options.efSearch.value_or(kDefaultEfSearch);
+      return withIds(std::move(graph));
+    }
   }
   VELOX_UNREACHABLE();
 }
@@ -140,6 +153,9 @@ std::unique_ptr<faiss::Index> makeIndex(
 // error for any other FAISS index.
 std::pair<VectorIndexKind, faiss::Index*> classify(faiss::Index* index) {
   if (auto* idMap = dynamic_cast<faiss::IndexIDMap*>(index)) {
+    if (dynamic_cast<faiss::IndexHNSWCagra*>(idMap->index)) {
+      return {VectorIndexKind::kCagra, idMap->index};
+    }
     if (dynamic_cast<faiss::IndexHNSWSQ*>(idMap->index)) {
       return {VectorIndexKind::kHnswSq, idMap->index};
     }
@@ -185,7 +201,8 @@ void FaissLocalVectorIndex::build(
     const LocalVectorIndexOptions& options,
     const Embeddings& embeddings,
     std::span<const int64_t> ids,
-    folly::FunctionRef<void(std::string_view)> write) {
+    folly::FunctionRef<void(std::string_view)> write,
+    const LocalVectorIndexAccelerator* accelerator) {
   VELOX_CHECK_EQ(ids.size(), embeddings.size());
   VELOX_USER_CHECK(
       std::find(ids.begin(), ids.end(), kPaddingId) == ids.end(),
@@ -200,8 +217,11 @@ void FaissLocalVectorIndex::build(
           options,
           embeddings.size(),
           embeddings.dimension());
-      index->train(embeddings.size(), embeddings.data());
-      index->add_with_ids(embeddings.size(), embeddings.data(), ids.data());
+      if (accelerator == nullptr ||
+          !accelerator->build(kind, *index, embeddings, ids)) {
+        index->train(embeddings.size(), embeddings.data());
+        index->add_with_ids(embeddings.size(), embeddings.data(), ids.data());
+      }
       CallbackWriter writer(write);
       faiss::write_index(index.get(), &writer);
       return;
@@ -214,50 +234,53 @@ namespace {
 
 // Clusters 'numPoints' points of 'dimension' floats at 'points', normalized
 // to length 1, into 'numClusters' clusters, at most 'numPoints', with
-// spherical k-means. Returns the centroids one after another.
+// spherical k-means. Returns the centroids or writes nearest centroid IDs.
 std::vector<float> sphericalKMeans(
-    int32_t dimension,
+    faiss::Index& index,
     int64_t numClusters,
     const float* points,
-    int64_t numPoints) {
+    int64_t numPoints,
+    std::span<int64_t> assignments) {
   faiss::ClusteringParameters parameters;
   parameters.spherical = true;
   // The caller chooses the training points, so FAISS neither samples them nor
   // warns that there are few per centroid.
   parameters.min_points_per_centroid = 1;
   parameters.max_points_per_centroid = std::numeric_limits<int>::max();
-  faiss::Clustering clustering(dimension, numClusters, parameters);
-  faiss::IndexFlatIP index(dimension);
+  faiss::Clustering clustering(index.d, numClusters, parameters);
   clustering.train(numPoints, points, index);
+  if (!assignments.empty()) {
+    std::vector<float> scores(numPoints);
+    index.search(numPoints, points, 1, scores.data(), assignments.data());
+    return {};
+  }
   return std::move(clustering.centroids);
 }
+
+using KMeansTrainer = folly::FunctionRef<std::vector<float>(
+    int64_t numClusters,
+    const float* points,
+    int64_t numPoints,
+    std::span<int64_t> assignments)>;
 
 // Trains 'numClusters' centroids, fewer than 'embeddings', in two levels (see
 // FaissLocalVectorIndex::trainCentroids).
 std::vector<float> twoLevelSphericalKMeans(
     int64_t numClusters,
-    const Embeddings& embeddings) {
+    const Embeddings& embeddings,
+    KMeansTrainer train,
+    bool parallelFineTraining) {
   const auto dimension = embeddings.dimension();
   const auto numPoints = embeddings.size();
-  const auto coarse = sphericalKMeans(
-      dimension,
-      static_cast<int64_t>(std::ceil(std::sqrt(numClusters))),
-      embeddings.data(),
-      numPoints);
-  const int64_t numCoarse = coarse.size() / dimension;
-
-  std::vector<faiss::idx_t> assignment(numPoints);
-  {
-    std::vector<float> scores(numPoints);
-    faiss::IndexFlatIP index(dimension);
-    index.add(numCoarse, coarse.data());
-    index.search(
-        numPoints, embeddings.data(), 1, scores.data(), assignment.data());
-  }
+  const auto numCoarse =
+      static_cast<int64_t>(std::ceil(std::sqrt(numClusters)));
+  std::vector<int64_t> assignment(numPoints);
+  train(numCoarse, embeddings.data(), numPoints, assignment);
 
   // Groups the embeddings by coarse cluster, in their order within each.
   std::vector<int64_t> offsets(numCoarse + 1, 0);
   for (auto cluster : assignment) {
+    VELOX_CHECK(0 <= cluster && cluster < numCoarse);
     ++offsets[cluster + 1];
   }
   std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
@@ -279,39 +302,46 @@ std::vector<float> twoLevelSphericalKMeans(
   const auto boundary = [&](int64_t i) {
     return numClusters * offsets[i] / numPoints;
   };
-  // Threads take coarse clusters one at a time because their sizes differ.
-  // An exception must not leave the parallel region, so the first one stops
-  // the others and is rethrown after it.
   std::vector<std::vector<float>> fine(numCoarse);
-  std::atomic<int64_t> nextCluster{0};
-  std::exception_ptr error;
-  std::mutex errorMutex;
+  const auto trainFine = [&](int64_t i) {
+    const auto share = boundary(i + 1) - boundary(i);
+    if (share > 0) {
+      fine[i] = train(
+          share,
+          grouped.data() + offsets[i] * dimension,
+          offsets[i + 1] - offsets[i],
+          {});
+    }
+  };
+  if (parallelFineTraining) {
+    // CPU workers take coarse clusters one at a time because they differ in
+    // size. The first exception stops them and is rethrown after the region.
+    std::atomic<int64_t> nextCluster{0};
+    std::exception_ptr error;
+    std::mutex errorMutex;
 #pragma omp parallel
-  {
-    // Each thread trains its coarse clusters on itself alone.
-    FaissThreads singleThreaded{1};
-    for (auto i = nextCluster++; i < numCoarse; i = nextCluster++) {
-      const auto share = boundary(i + 1) - boundary(i);
-      if (share == 0) {
-        continue;
-      }
-      try {
-        fine[i] = sphericalKMeans(
-            dimension,
-            share,
-            grouped.data() + offsets[i] * dimension,
-            offsets[i + 1] - offsets[i]);
-      } catch (...) {
-        std::lock_guard<std::mutex> lock(errorMutex);
-        if (!error) {
-          error = std::current_exception();
+    {
+      FaissThreads singleThreaded{1};
+      for (auto i = nextCluster++; i < numCoarse; i = nextCluster++) {
+        try {
+          trainFine(i);
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(errorMutex);
+          if (!error) {
+            error = std::current_exception();
+          }
+          nextCluster = numCoarse;
         }
-        nextCluster = numCoarse;
       }
     }
-  }
-  if (error) {
-    std::rethrow_exception(error);
+    if (error) {
+      std::rethrow_exception(error);
+    }
+  } else {
+    // GPU training reuses the same assignment index for each group.
+    for (int64_t i = 0; i < numCoarse; ++i) {
+      trainFine(i);
+    }
   }
 
   std::vector<float> centroids;
@@ -331,7 +361,8 @@ std::vector<float> FaissLocalVectorIndex::trainCentroids(
     int64_t numClusters,
     const Embeddings& embeddings,
     const CodecOptions& options,
-    int32_t numThreads) {
+    int32_t numThreads,
+    const LocalVectorIndexAccelerator* accelerator) {
   VELOX_CHECK_GT(numClusters, 0);
   VELOX_CHECK_GT(numThreads, 0);
   if (numClusters >= embeddings.size()) {
@@ -349,15 +380,44 @@ std::vector<float> FaissLocalVectorIndex::trainCentroids(
   }
 
   RuntimeStatWallTimer timer{TrainStats::kWallNanos};
-  FaissThreads threads{numThreads};
   switch (metric) {
-    case VectorIndexMetric::kCosine:
-      return twoLevel ? twoLevelSphericalKMeans(numClusters, embeddings)
-                      : sphericalKMeans(
-                            embeddings.dimension(),
-                            numClusters,
-                            embeddings.data(),
-                            embeddings.size());
+    case VectorIndexMetric::kCosine: {
+      const auto dimension = embeddings.dimension();
+      const auto train = [&](KMeansTrainer trainer, bool parallelFineTraining) {
+        return twoLevel
+            ? twoLevelSphericalKMeans(
+                  numClusters, embeddings, trainer, parallelFineTraining)
+            : trainer(numClusters, embeddings.data(), embeddings.size(), {});
+      };
+      FaissThreads threads{numThreads};
+      if (accelerator) {
+        auto centroids = accelerator->trainCentroids(
+            embeddings.size(), dimension, [&](faiss::Index& index) {
+              return train(
+                  [&](int64_t clusters,
+                      const float* points,
+                      int64_t numPoints,
+                      std::span<int64_t> assignments) {
+                    return sphericalKMeans(
+                        index, clusters, points, numPoints, assignments);
+                  },
+                  /*parallelFineTraining=*/false);
+            });
+        if (centroids) {
+          return std::move(*centroids);
+        }
+      }
+      return train(
+          [&](int64_t clusters,
+              const float* points,
+              int64_t numPoints,
+              std::span<int64_t> assignments) {
+            faiss::IndexFlatIP index(dimension);
+            return sphericalKMeans(
+                index, clusters, points, numPoints, assignments);
+          },
+          /*parallelFineTraining=*/true);
+    }
   }
   VELOX_UNREACHABLE();
 }
@@ -387,7 +447,8 @@ int64_t FaissLocalVectorIndex::size(std::string_view bytes) {
 FaissLocalVectorIndex::FaissLocalVectorIndex(
     std::string_view bytes,
     VectorIndexMetric metric,
-    const LocalVectorIndexOptions& searchOptions) {
+    const LocalVectorIndexOptions& searchOptions,
+    const LocalVectorIndexAccelerator* accelerator) {
   VELOX_CHECK(
       !searchOptions.nlist.has_value(),
       "Local vector index search options may not set nlist");
@@ -431,6 +492,9 @@ FaissLocalVectorIndex::FaissLocalVectorIndex(
     dynamic_cast<faiss::IndexHNSW*>(index)->hnsw.efSearch =
         *searchOptions.efSearch;
   }
+  if (accelerator != nullptr) {
+    accelerated_ = accelerator->load(kind_, *index_);
+  }
 }
 
 FaissLocalVectorIndex::~FaissLocalVectorIndex() = default;
@@ -460,6 +524,10 @@ void FaissLocalVectorIndex::search(
   VELOX_CHECK_EQ(ids.size(), queries.size() * k);
   VELOX_CHECK_EQ(scores.size(), queries.size() * k);
   FaissThreads singleThreaded{1};
+  if (accelerated_ != nullptr &&
+      accelerated_->search(queries, k, ids, scores)) {
+    return;
+  }
   const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(index_.get());
   if (ivf == nullptr) {
     index_->search(
@@ -497,29 +565,38 @@ namespace {
 
 class FaissReader : public LocalVectorIndexReader {
  public:
-  FaissReader(VectorIndexMetric metric, LocalVectorIndexOptions searchOptions)
-      : metric_{metric}, searchOptions_{std::move(searchOptions)} {}
+  FaissReader(
+      VectorIndexMetric metric,
+      LocalVectorIndexOptions searchOptions,
+      std::shared_ptr<const LocalVectorIndexAccelerator> accelerator)
+      : metric_{metric},
+        searchOptions_{std::move(searchOptions)},
+        accelerator_{std::move(accelerator)} {}
 
   std::unique_ptr<LocalVectorIndex> open(
       std::string_view bytes) const override {
     return std::make_unique<FaissLocalVectorIndex>(
-        bytes, metric_, searchOptions_);
+        bytes, metric_, searchOptions_, accelerator_.get());
   }
 
  private:
   const VectorIndexMetric metric_;
   const LocalVectorIndexOptions searchOptions_;
+  const std::shared_ptr<const LocalVectorIndexAccelerator> accelerator_;
 };
 
 class FaissFormat : public LocalVectorIndexFormat {
  public:
   std::unique_ptr<LocalVectorIndexReader> makeReader(
       VectorIndexMetric metric,
-      const LocalVectorIndex::SearchOptions& searchOptions) const override {
+      const LocalVectorIndex::SearchOptions& searchOptions,
+      std::shared_ptr<const LocalVectorIndexAccelerator> accelerator)
+      const override {
     return std::make_unique<FaissReader>(
         metric,
         LocalVectorIndexOptions::parseSearch(
-            {searchOptions.begin(), searchOptions.end()}));
+            {searchOptions.begin(), searchOptions.end()}),
+        std::move(accelerator));
   }
 };
 
