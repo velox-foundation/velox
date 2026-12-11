@@ -251,6 +251,21 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS}
 )
 
+# cuDF MarkDistinct Fuzzer (CPU fallback enabled): unsupported operators fall
+# back to CPU.
+add_executable(velox_cudf_mark_distinct_fuzzer MarkDistinctFuzzerRunner.cpp)
+set_target_properties(
+  velox_cudf_mark_distinct_fuzzer
+  PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CUDF_TESTS_OUTPUT_DIR}
+)
+target_link_libraries(
+  velox_cudf_mark_distinct_fuzzer
+  velox_mark_distinct_fuzzer_lib
+  velox_aggregates
+  velox_cudf_exec
+  velox_cudf_fuzzer_setup
+)
+
 velox_add_cudf_test(
   NAME velox_cudf_nested_loop_join_test
   SOURCES Main.cpp NestedLoopJoinTest.cpp
@@ -375,6 +390,22 @@ velox_add_cudf_test(
   NAME velox_cudf_window_test
   SOURCES Main.cpp WindowTest.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_window
+)
+
+# cuDF Join Fuzzer (CPU fallback enabled): unsupported operators fall back
+# to CPU transparently.
+add_executable(velox_cudf_join_fuzzer JoinFuzzerRunner.cpp)
+set_target_properties(
+  velox_cudf_join_fuzzer
+  PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CUDF_TESTS_OUTPUT_DIR}
+)
+target_link_libraries(
+  velox_cudf_join_fuzzer
+  velox_join_fuzzer_lib
+  velox_cudf_exec
+  velox_cudf_fuzzer_setup
+  velox_functions_prestosql
+  velox_presto_serializer
 )
 
 add_subdirectory(iceberg)
