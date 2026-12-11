@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -154,6 +155,12 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
     return accelerated_ != nullptr;
   }
 
+  /// Reuses the existing accelerator's copy or loads one on demand for a
+  /// probe with device buffers. The query supplies the same accelerator to
+  /// this method and to the index reader.
+  const LocalVectorIndexAccelerator::Index* deviceIndexForProbe(
+      const LocalVectorIndexAccelerator& accelerator) const;
+
   int32_t dimension() const override;
 
   int64_t size() const override;
@@ -169,6 +176,8 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   VectorIndexKind kind_;
   // Refers to 'index_', so it is declared after it to be destroyed first.
   std::unique_ptr<LocalVectorIndexAccelerator::Index> accelerated_;
+  mutable std::once_flag deviceProbeOnce_;
+  mutable std::unique_ptr<LocalVectorIndexAccelerator::Index> deviceProbe_;
 };
 
 } // namespace facebook::velox::common::vectorindex

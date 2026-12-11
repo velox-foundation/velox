@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include <faiss/IndexFlat.h>
 #include <faiss/IndexHNSW.h>
 #include <faiss/IndexIDMap.h>
 #include <faiss/IndexIVFFlat.h>
@@ -275,8 +276,9 @@ class ClonedIndex : public LocalVectorIndexAccelerator::Index {
 
  private:
   bool supportsDeviceSearch(int64_t k) const {
-    return gpuIndex_ != nullptr && efSearch_ == 0 && k >= 1 && k <= maxK_ &&
-        k <= index_->ntotal;
+    return gpuIndex_ != nullptr &&
+        dynamic_cast<const faiss::gpu::GpuIndexCagra*>(gpuIndex_) == nullptr &&
+        k >= 1 && k <= maxK_ && k <= index_->ntotal;
   }
 
   const std::shared_ptr<GpuFaissDevice> device_;
@@ -362,6 +364,23 @@ class GpuAccelerator : public LocalVectorIndexAccelerator {
         kind == VectorIndexKind::kHnswSq) {
       return nullptr;
     }
+    return loadIndex(kind, index);
+  }
+
+  std::unique_ptr<Index> loadForDeviceProbe(
+      VectorIndexKind kind,
+      const faiss::Index& index) const override {
+    if (kind == VectorIndexKind::kCagra ||
+        (kind == VectorIndexKind::kHnswSq && index.ntotal > 4)) {
+      return nullptr;
+    }
+    return loadIndex(kind, index);
+  }
+
+ private:
+  std::unique_ptr<Index> loadIndex(
+      VectorIndexKind kind,
+      const faiss::Index& index) const {
     const faiss::IndexHNSWCagra* cagra = nullptr;
     if (kind == VectorIndexKind::kCagra) {
       cagra = &dynamic_cast<const faiss::IndexHNSWCagra&>(
@@ -379,7 +398,21 @@ class GpuAccelerator : public LocalVectorIndexAccelerator {
     const std::lock_guard<std::mutex> lock(device_->mutex());
     try {
       faiss::gpu::DeviceScope scope(device_->id());
-      auto copy = cloneCuvsIndex(device_->resources(), device_->id(), index);
+      auto& resources = device_->resources();
+      std::unique_ptr<faiss::Index> copy;
+      if (kind == VectorIndexKind::kHnswSq) {
+        // An exhaustive search of a tiny graph uses its reconstructed
+        // vectors and keeps the same stored IDs.
+        const auto& map = dynamic_cast<const faiss::IndexIDMap&>(index);
+        std::vector<float> values(index.ntotal * index.d);
+        map.index->reconstruct_n(0, index.ntotal, values.data());
+        faiss::IndexFlat flat(index.d, index.metric_type);
+        faiss::IndexIDMap mappedFlat(&flat);
+        mappedFlat.add_with_ids(index.ntotal, values.data(), map.id_map.data());
+        copy = cloneCuvsIndex(resources, device_->id(), mappedFlat);
+      } else {
+        copy = cloneCuvsIndex(resources, device_->id(), index);
+      }
       return std::make_unique<ClonedIndex>(
           device_,
           std::move(copy),
@@ -394,6 +427,7 @@ class GpuAccelerator : public LocalVectorIndexAccelerator {
     }
   }
 
+ public:
   bool build(
       VectorIndexKind kind,
       faiss::Index& index,

@@ -457,6 +457,18 @@ FaissLocalVectorIndex::FaissLocalVectorIndex(
 
 FaissLocalVectorIndex::~FaissLocalVectorIndex() = default;
 
+const LocalVectorIndexAccelerator::Index*
+FaissLocalVectorIndex::deviceIndexForProbe(
+    const LocalVectorIndexAccelerator& accelerator) const {
+  if (accelerated_) {
+    return accelerated_.get();
+  }
+  std::call_once(deviceProbeOnce_, [&] {
+    deviceProbe_ = accelerator.loadForDeviceProbe(kind_, *index_);
+  });
+  return deviceProbe_.get();
+}
+
 VectorIndexKind FaissLocalVectorIndex::kind() const {
   return kind_;
 }

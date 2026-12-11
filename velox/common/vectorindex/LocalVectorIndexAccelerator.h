@@ -90,6 +90,14 @@ class LocalVectorIndexAccelerator {
       VectorIndexKind kind,
       const faiss::Index& index) const = 0;
 
+  /// Optionally makes a device copy for a probe that already holds its inputs
+  /// and outputs on the device, even if load() declined a host-buffer search.
+  virtual std::unique_ptr<Index> loadForDeviceProbe(
+      VectorIndexKind /*kind*/,
+      const faiss::Index& /*index*/) const {
+    return nullptr;
+  }
+
   /// Trains 'index', an empty local index of 'kind' as
   /// FaissLocalVectorIndex::build() makes it, on 'embeddings', then adds them
   /// with 'ids'. Returns false, leaving 'index' empty, to have build() train
