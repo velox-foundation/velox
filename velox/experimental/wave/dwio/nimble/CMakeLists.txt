@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_wave_nimble NimbleFormatReader.cpp NimbleSplitReader.cpp NimbleStream.cpp)
+add_library(
+  velox_wave_nimble
+  NimbleBlobDecoder.cpp
+  NimbleFormatReader.cpp
+  NimbleSplitReader.cpp
+  NimbleStream.cpp
+)
 
 target_link_libraries(
   velox_wave_nimble
@@ -28,6 +34,7 @@ target_link_libraries(
   nimble_encodings
   nimble_velox_schema_reader
   nimble_velox_selective
+  nimble_stream_data_parser
   Folly::folly
   fmt::fmt
   gflags::gflags

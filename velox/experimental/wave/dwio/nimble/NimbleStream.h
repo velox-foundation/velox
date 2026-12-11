@@ -45,11 +45,32 @@ struct NimbleStream {
       bool isNulls,
       NimbleStream& result);
 
+  /// Parses one stream of a Nimble serializer batch into 'result': a single
+  /// encoding with varint row counts in its prefixes and no chunk header. The
+  /// result has one chunk.
+  static void parseSerialized(
+      std::string_view data,
+      memory::MemoryPool* pool,
+      NimbleStream& result);
+
   /// Offset of 'decompressed' from the start of the stream on device. Node
   /// offsets into decompressed payloads include this.
   int64_t decompressedOffset() const {
     return bits::roundUp(streamSize, sizeof(int64_t));
   }
+
+  /// Returns the prepare function of node 'nodeIdx' and its template
+  /// arguments after the block size, e.g. "prepareRunEnds, NFbw<uint32_t>".
+  /// 'nodeIdx' may also be one of the GpuDecode::Nimble node constants. See
+  /// DecodeSignature::call().
+  std::string prepareFunction(int32_t nodeIdx) const;
+
+  /// Returns the size of the aux data that the prepare op of 'node' makes.
+  int32_t auxBytes(const NimbleNode& node) const;
+
+  /// Size of the aux data of a Nullable or MainlyConstant node of 'numRows'
+  /// rows. See RankBitmap.
+  static int32_t rankBitmapSize(int32_t numRows);
 
   /// Returns the accessor types of the chunks as a comma separated list. The
   /// shape of a chunk is the position of its accessor in the list.

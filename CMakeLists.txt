@@ -1004,8 +1004,8 @@ endif()
 # BUNDLED build of both succeeds. Nothing between here and add_subdirectory()
 # needs these targets.
 if(VELOX_ENABLE_NIMBLE)
-  # Nimble is the only consumer of both, so they are resolved here rather than
-  # unconditionally. FlatBuffers supplies both the runtime library and the flatc
+  # Nimble is the only consumer of FlatBuffers, so it is resolved here rather
+  # than unconditionally. FlatBuffers supplies both the runtime library and the flatc
   # code generator that turns Nimble's .fbs schemas into C++ headers. Nimble's
   # third dependency, FSST, is vendored under velox/external/fsst instead.
   velox_set_source(flatbuffers)
@@ -1022,7 +1022,10 @@ if(VELOX_ENABLE_NIMBLE)
   # the flatbuffers::flatc target or the flatc target, whichever the resolved
   # package provides.
   include(BuildFlatBuffers)
+endif()
 
+# Nimble and Wave's GPU OpenZL decoder (velox/experimental/openzl) need OpenZL.
+if(VELOX_ENABLE_NIMBLE OR VELOX_ENABLE_WAVE)
   velox_set_source(openzl)
   velox_resolve_dependency(openzl)
   # A bundled build exposes the bare target names while find_package() exposes

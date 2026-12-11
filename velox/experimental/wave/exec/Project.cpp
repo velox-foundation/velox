@@ -79,6 +79,40 @@ std::vector<AdvanceResult> Project::canAdvance(WaveStream& stream) {
   return {};
 }
 
+std::vector<AdvanceResult> Project::finish(WaveStream& stream) {
+  for (int32_t i = levels_.size() - 1; i >= 0; --i) {
+    auto& level = levels_[i];
+    for (auto j = 0; j < level.size(); ++j) {
+      auto advance = level[j]->finish(stream, j);
+      if (advance.empty()) {
+        continue;
+      }
+      advance.nthLaunch = i;
+      auto& controls = stream.launchControls(id_);
+      if (advance.numRows > 0 && i < controls.size()) {
+        // schedule() continues at the level with a continuable program.
+        controls[i]->programInfo[j].advance = advance;
+      }
+      return {advance};
+    }
+  }
+  return {};
+}
+
+bool Project::needsRetry(WaveStream& stream) const {
+  for (auto& level : levels_) {
+    for (auto& program : level) {
+      for (auto& instruction : program->instructions()) {
+        auto* varlen = dynamic_cast<const AbstractVarlen*>(instruction.get());
+        if (varlen && varlen->needsRetry(stream)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 void Project::callUpdateStatus(
     WaveStream& stream,
     const std::vector<WaveStream*>& otherStreams,
@@ -133,6 +167,10 @@ void Project::schedule(WaveStream& stream, int32_t maxRows) {
           LaunchControl* inputControl = nullptr;
           if (!isSource()) {
             inputControl = driver_->inputControl(stream, id_);
+          } else if (levelIdx > 0) {
+            // The levels after the source process its rows and share its
+            // statuses, so that the host sees the statuses of all levels.
+            inputControl = controls[0].get();
           }
           auto control = stream.prepareProgramLaunch(
               id_,
