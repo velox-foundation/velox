@@ -10662,6 +10662,33 @@ TEST_F(WriterTest, flatmapColumnsKeysEmptyData) {
   }
 }
 
+#ifndef NDEBUG
+// The writer reserves the empty string as a placeholder for FlatMaps with no
+// keys. Optimized builds can write a real empty-string key, making it
+// indistinguishable from the placeholder if it is the only key on disk.
+TEST_F(WriterTest, flatMapRejectsEmptyStringKey) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"m"},
+      {vectorMaker.mapVector<velox::StringView, int32_t>(
+          /*size=*/1,
+          /*sizeAt=*/[](auto) { return 1; },
+          /*keyAt=*/[](auto, auto) { return velox::StringView(""); },
+          /*valueAt=*/[](auto, auto) { return 5; })});
+
+  std::string file;
+  nimble::WriterOptions options;
+  options.flatMapColumns["m"] = {};
+  nimble::Writer writer(
+      input->type(),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *rootPool_,
+      std::move(options));
+  NIMBLE_ASSERT_THROW(
+      writer.write(input), "String key cannot be empty for flatmap");
+}
+#endif
+
 TEST_F(WriterTest, flatmapColumnsKeysUnknownKeyRejection) {
   // Pre-register 5 keys, write 100 rows. Last row includes an unknown key.
   velox::test::VectorMaker vectorMaker{leafPool_.get()};
