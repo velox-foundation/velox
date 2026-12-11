@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_executable(velox_spark_query_runner_test SparkQueryRunnerTest.cpp)
+add_executable(velox_spark_query_runner_test SparkErrorClassifierTest.cpp SparkQueryRunnerTest.cpp)
 
 add_test(
   NAME velox_spark_query_runner_test
@@ -30,7 +30,10 @@ target_link_libraries(
     velox_dwio_parquet_writer
     velox_parse_utils
     velox_vector_test_lib
+    GTest::gmock
     GTest::gtest
     GTest::gtest_main
     Folly::folly
+    gRPC::grpc++
+    arrow
 )

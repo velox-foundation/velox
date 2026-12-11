@@ -15,10 +15,15 @@
  */
 #pragma once
 
+#include <chrono>
+#include <unordered_map>
+
 #include "grpc++/channel.h" // @manual
 #include "grpc++/client_context.h" // @manual
 #include "grpc++/create_channel.h" // @manual
 #include "grpc++/security/credentials.h" // @manual
+#include "grpc++/support/status.h" // @manual
+#include "velox/common/base/Status.h"
 #include "velox/common/fuzzer/Utils.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/exec/fuzzer/ReferenceQueryRunner.h"
@@ -30,21 +35,32 @@ namespace facebook::velox::functions::sparksql::fuzzer {
 using facebook::velox::fuzzer::DataSpec;
 
 /// Query runner that uses Spark as a reference database. It converts Velox
-/// query plan to Spark SQL and executes it in Spark. The results are returned
-/// as Velox compatible format.
+/// query plan to Spark SQL and executes it in Spark through Spark Connect. The
+/// input is written to Parquet files, which Spark reads through temporary
+/// views, and the results are returned as Velox compatible format. Unsupported
+/// and failed queries are logged with the 'Spark query' prefix.
 class SparkQueryRunner : public velox::exec::test::ReferenceQueryRunner {
  public:
+  /// Query timeout for callers that do not need a specific one, e.g. the
+  /// default of --req_timeout_ms in the Spark aggregation fuzzer.
+  static constexpr std::chrono::seconds kDefaultQueryTimeout{300};
+
   /// @param coordinatorUri Spark connect server endpoint, e.g. localhost:15002.
   /// @param queryConfigs Velox query configs. ANSI mode ('spark.ansi_enabled')
   /// and the session timezone ('session_timezone') are set from them in the
   /// Spark session before each query, so that Spark runs queries with the same
   /// settings as Velox instead of the Spark server defaults.
+  /// @param queryTimeout Maximum time a query is allowed to run. A query that
+  /// exceeds it is interrupted and reported as kReferenceQueryUnsupported.
   SparkQueryRunner(
       memory::MemoryPool* pool,
       const std::string& coordinatorUri,
       const std::string& userId,
       const std::string& userName,
-      const std::unordered_map<std::string, std::string>& queryConfigs);
+      const std::unordered_map<std::string, std::string>& queryConfigs,
+      std::chrono::milliseconds queryTimeout);
+
+  ~SparkQueryRunner() override;
 
   RunnerType runnerType() const override {
     return RunnerType::kSparkQueryRunner;
@@ -57,7 +73,8 @@ class SparkQueryRunner : public velox::exec::test::ReferenceQueryRunner {
 
   /// Converts Velox query plan to Spark SQL. Supports Values -> Aggregation.
   /// Values node is converted into reading from 'tmp' table.
-  /// @return std::nullopt for unsupported cases.
+  /// @return std::nullopt for unsupported cases, which are logged with the
+  /// plan.
   std::optional<std::string> toSql(
       const velox::core::PlanNodePtr& plan) override;
 
@@ -72,13 +89,30 @@ class SparkQueryRunner : public velox::exec::test::ReferenceQueryRunner {
 
   /// Similar to 'execute' but returns results in RowVector format.
   /// Caller should ensure 'supportsVeloxVectorResults' returns true.
+  ///
+  /// Reports kReferenceQueryUnsupported if the runner cannot exchange the query
+  /// or its data with Spark: the plan cannot be converted to Spark SQL, the
+  /// input cannot be written to Parquet, e.g. timestamps out of the microsecond
+  /// range or structs without fields, or the results have a type that cannot
+  /// be imported from Arrow, e.g. day-time intervals. Spark errors from
+  /// creating the input views and from running the query are reported as
+  /// classifySparkError describes. A query that exceeds the timeout is
+  /// interrupted and reported as kReferenceQueryUnsupported, and so is a gRPC
+  /// RESOURCE_EXHAUSTED error, e.g. for a result batch larger than the 128 MiB
+  /// message size limit.
+  ///
+  /// Throws if the Spark session configs cannot be set, if the Spark Connect
+  /// server cannot be reached or rejects the requests (UNAVAILABLE,
+  /// UNAUTHENTICATED, PERMISSION_DENIED, UNIMPLEMENTED or CANCELLED), if a
+  /// query that exceeds the timeout cannot be interrupted, and for the errors
+  /// that classifySparkError throws for.
   std::pair<
       std::optional<std::vector<RowVectorPtr>>,
       exec::test::ReferenceQueryErrorCode>
   executeAndReturnVector(const core::PlanNodePtr& plan) override;
 
   /// Executes Spark SQL query and returns the results. Tables referenced by
-  /// the query must already exist.
+  /// the query must already exist. Throws if the query fails.
   std::vector<velox::RowVectorPtr> execute(const std::string& sql) override;
 
   bool supportsVeloxVectorResults() const override {
@@ -88,28 +122,60 @@ class SparkQueryRunner : public velox::exec::test::ReferenceQueryRunner {
  private:
   using ReferenceQueryRunner::toSql;
 
+  // Results of a Spark query, or its error.
+  struct QueryResult {
+    // Empty if the query failed.
+    std::vector<velox::RowVectorPtr> data;
+    // Empty if the query succeeded.
+    std::optional<exec::test::ReferenceQueryErrorCode> errorCode;
+    // Describes why the query failed. Empty if the query succeeded.
+    std::string errorMessage;
+  };
+
+  // Executes 'sql' and returns the results or the classified error. Results
+  // with a type that cannot be imported from Arrow are reported as
+  // kReferenceQueryUnsupported. Throws if the Spark Connect server cannot be
+  // reached, if a query that timed out cannot be interrupted, for other errors
+  // from importing the results, and for the errors that classifySparkError
+  // throws for.
+  QueryResult executeQuery(const std::string& sql);
+
+  // Interrupts all running operations of the session. Returns the status of
+  // the Interrupt request.
+  grpc::Status interruptSession();
+
+  // Returns the user of the requests, from 'userId_' and 'userName_'.
+  spark::connect::UserContext userContext() const;
+
   // Generates a random UUID string for Spark. It must be of the format
   // '00112233-4455-6677-8899-aabbccddeeff'.
-  std::string generateUUID();
+  static std::string generateUUID();
 
   velox::memory::MemoryPool* pool() {
     return pool_.get();
   }
 
   // Reads the arrow IPC-format string data with arrow IPC reader and convert
-  // them into Velox RowVectors.
-  std::vector<velox::RowVectorPtr> readArrowData(const std::string& data);
+  // them into Velox RowVectors. Returns an error if the data has a type that
+  // cannot be imported from Arrow, e.g. a day-time interval. Throws for other
+  // errors, e.g. bugs in the runner, which fuzzers must not skip as
+  // unsupported.
+  Expected<std::vector<velox::RowVectorPtr>> readArrowData(
+      const std::string& data);
 
   // Sets 'sessionConfigs_' in the Spark session through the Config RPC.
   void setSessionConfigs();
 
-  google::protobuf::Arena arena_;
   const std::string userId_;
   const std::string userName_;
   const std::string sessionId_;
+  const std::chrono::milliseconds queryTimeout_;
   // Spark session configs derived from the Velox query configs, e.g.
   // {"spark.sql.ansi.enabled", "false"}.
   const std::vector<std::pair<std::string, std::string>> sessionConfigs_;
+  // Whether a Config RPC has succeeded, which creates the Spark session. The
+  // session is released when the runner is destroyed.
+  bool sessionStarted_{false};
   // Used to make gRPC calls to the SparkConnectService.
   std::unique_ptr<spark::connect::SparkConnectService::Stub> stub_;
   std::shared_ptr<velox::memory::MemoryPool> pool_;

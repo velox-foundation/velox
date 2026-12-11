@@ -83,10 +83,12 @@ if(VELOX_ENABLE_PARQUET)
     velox_spark_query_runner
     ${PROTO_SRCS}
     ${GRPC_SRCS}
+    SparkErrorClassifier.cpp
     SparkQueryRunner.cpp
     SparkQueryRunnerToSqlPlanNodeVisitor.cpp
     # Headers listed as sources (not FILE_SET) because they include generated
     # proto files that only exist after the custom_command runs.
+    SparkErrorClassifier.h
     SparkQueryRunner.h
     SparkQueryRunnerToSqlPlanNodeVisitor.h
   )
