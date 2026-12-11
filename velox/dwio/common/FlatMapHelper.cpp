@@ -15,10 +15,41 @@
  */
 
 #include "velox/dwio/common/FlatMapHelper.h"
+
+#include <folly/container/F14Set.h>
+
 #include "velox/dwio/common/exception/Exceptions.h"
 #include "velox/vector/DictionaryVector.h"
 
 namespace facebook::velox::dwio::common::flatmap {
+namespace {
+
+// Describes capacity requirements without slicing vectors or their buffers.
+struct VectorRange {
+  const BaseVector* vector;
+  vector_size_t offset;
+  vector_size_t size;
+};
+
+std::vector<VectorRange> wholeVectorRanges(
+    const std::vector<const BaseVector*>& vectors) {
+  std::vector<VectorRange> ranges;
+  ranges.reserve(vectors.size());
+  for (auto* vector : vectors) {
+    VELOX_CHECK_NOT_NULL(vector);
+    ranges.push_back({vector, 0, vector->size()});
+  }
+  return ranges;
+}
+
+void initializeVectorFromRanges(
+    VectorPtr& vector,
+    const TypePtr& type,
+    memory::MemoryPool& pool,
+    const std::vector<VectorRange>& ranges);
+
+} // namespace
+
 namespace detail {
 
 void reset(
@@ -57,49 +88,59 @@ void initializeStringVector(
     VectorPtr& vector,
     const TypePtr& type,
     memory::MemoryPool& pool,
-    const std::vector<const BaseVector*>& vectors) {
+    const std::vector<VectorRange>& ranges) {
   vector_size_t size = 0;
   bool hasNulls = false;
   std::vector<BufferPtr> buffers;
-  for (auto vec : vectors) {
-    size += vec->size();
-    hasNulls = hasNulls || vec->mayHaveNulls();
-    auto flatVector =
-        dynamic_cast<const FlatVector<StringView>*>(vec->wrappedVector());
+  folly::F14FastSet<const BaseVector*> sources;
+  for (const auto& range : ranges) {
+    auto* sourceVector = range.vector;
+    size += range.size;
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
+    auto flatVector = dynamic_cast<const FlatVector<StringView>*>(
+        sourceVector->wrappedVector());
     if (flatVector) {
-      for (auto& buffer : flatVector->stringBuffers()) {
-        buffers.push_back(buffer);
+      if (sources.insert(flatVector).second) {
+        for (const auto& buffer : flatVector->stringBuffers()) {
+          buffers.push_back(buffer);
+        }
       }
     } else {
       DWIO_ENSURE(
-          vec->isConstantEncoding() && vec->mayHaveNulls(),
+          sourceVector->isConstantEncoding() && sourceVector->mayHaveNulls(),
           "Unsupported encoding");
     }
   }
-  initializeFlatVector<StringView>(
-      vector, pool, type, size, hasNulls, std::move(buffers));
+  initializeFlatVector<StringView>(vector, pool, type, size, hasNulls);
+  auto* flatVector = vector->asFlatVector<StringView>();
+  for (const auto& buffer : buffers) {
+    flatVector->addStringBuffer(buffer);
+  }
 }
 
 } // namespace detail
 
+namespace {
+
 // initialize flat vector that can fit all the vectors appended
 template <TypeKind K>
-void initializeFlatVector(
+void initializeScalarVector(
     VectorPtr& vector,
     memory::MemoryPool& pool,
     const TypePtr& type,
-    const std::vector<const BaseVector*>& vectors) {
+    const std::vector<VectorRange>& ranges) {
   using NativeType = typename velox::TypeTraits<K>::NativeType;
   vector_size_t size = 0;
   bool hasNulls = false;
-  for (auto vec : vectors) {
-    if (!dynamic_cast<const FlatVector<NativeType>*>(vec)) {
+  for (const auto& range : ranges) {
+    auto* sourceVector = range.vector;
+    if (!dynamic_cast<const FlatVector<NativeType>*>(sourceVector)) {
       DWIO_ENSURE(
-          vec->isConstantEncoding() && vec->mayHaveNulls(),
+          sourceVector->isConstantEncoding() && sourceVector->mayHaveNulls(),
           "Unsupported encoding");
     }
-    size += vec->size();
-    hasNulls = hasNulls || vec->mayHaveNulls();
+    size += range.size;
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
   }
   initializeFlatVector<NativeType>(vector, pool, type, size, hasNulls);
 }
@@ -109,8 +150,8 @@ void initializeVectorImpl(
     VectorPtr& vector,
     const TypePtr& type,
     memory::MemoryPool& pool,
-    const std::vector<const BaseVector*>& vectors) {
-  initializeFlatVector<K>(vector, pool, type, vectors);
+    const std::vector<VectorRange>& ranges) {
+  initializeScalarVector<K>(vector, pool, type, ranges);
 }
 
 template <>
@@ -118,8 +159,8 @@ void initializeVectorImpl<TypeKind::VARCHAR>(
     VectorPtr& vector,
     const TypePtr& type,
     memory::MemoryPool& pool,
-    const std::vector<const BaseVector*>& vectors) {
-  detail::initializeStringVector(vector, type, pool, vectors);
+    const std::vector<VectorRange>& ranges) {
+  detail::initializeStringVector(vector, type, pool, ranges);
 }
 
 template <>
@@ -127,49 +168,77 @@ void initializeVectorImpl<TypeKind::VARBINARY>(
     VectorPtr& vector,
     const TypePtr& type,
     memory::MemoryPool& pool,
-    const std::vector<const BaseVector*>& vectors) {
-  detail::initializeStringVector(vector, type, pool, vectors);
+    const std::vector<VectorRange>& ranges) {
+  detail::initializeStringVector(vector, type, pool, ranges);
 }
 
-namespace {
-void addVector(
-    std::vector<const BaseVector*>& vectors,
-    const BaseVector* vector) {
-  if (vector && vector->size()) {
-    vectors.push_back(vector);
+void addVectorRange(
+    std::vector<VectorRange>& ranges,
+    const BaseVector* vector,
+    vector_size_t offset,
+    vector_size_t size) {
+  if (vector && size > 0) {
+    ranges.push_back({vector, offset, size});
   }
 }
-} // namespace
+
+// Collects child ranges for capacity and buffer ownership, using the whole
+// child when all parent rows are included.
+template <typename T>
+void addChildRanges(
+    std::vector<VectorRange>& ranges,
+    const BaseVector* child,
+    const T& parent,
+    vector_size_t offset,
+    vector_size_t size) {
+  if (!child) {
+    return;
+  }
+  if (offset == 0 && size == parent.size()) {
+    addVectorRange(ranges, child, 0, child->size());
+    return;
+  }
+  for (auto i = offset; i < offset + size; ++i) {
+    if (!parent.isNullAt(i)) {
+      addVectorRange(ranges, child, parent.offsetAt(i), parent.sizeAt(i));
+    }
+  }
+}
 
 template <>
 void initializeVectorImpl<TypeKind::ARRAY>(
     VectorPtr& vector,
     const TypePtr& type,
     memory::MemoryPool& pool,
-    const std::vector<const BaseVector*>& vectors) {
+    const std::vector<VectorRange>& ranges) {
   vector_size_t size = 0;
   bool hasNulls = false;
-  std::vector<const BaseVector*> elements;
-  std::vector<velox::VectorPtr> dummyElements;
-  for (auto vec : vectors) {
-    size += vec->size();
-    hasNulls = hasNulls || vec->mayHaveNulls();
-    if (auto array = dynamic_cast<const ArrayVector*>(vec)) {
-      addVector(elements, array->elements().get());
+  std::vector<VectorRange> elements;
+  for (const auto& range : ranges) {
+    auto* sourceVector = range.vector;
+    size += range.size;
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
+    if (auto array = dynamic_cast<const ArrayVector*>(sourceVector)) {
+      addChildRanges(
+          elements, array->elements().get(), *array, range.offset, range.size);
     } else if (
-        auto dict =
-            dynamic_cast<const DictionaryVector<velox::ComplexType>*>(vec)) {
-      // Now add new dummy vectors in elements with the size of the
-      // dictionary vectors.
-      // ASSUMPTION: that there are no nesting of dictionary encoding.
-      auto dummyElement = BaseVector::createNullConstant(
-          type->asArray().elementType(), dict->size(), &pool);
-      addVector(elements, dummyElement.get());
-      // Keep the dummy element vectors alive.
-      dummyElements.emplace_back(std::move(dummyElement));
+        auto dict = dynamic_cast<const DictionaryVector<velox::ComplexType>*>(
+            sourceVector)) {
+      auto array = dict->wrappedVector()->as<ArrayVector>();
+      for (auto i = range.offset; i < range.offset + range.size; ++i) {
+        if (dict->isNullAt(i)) {
+          continue;
+        }
+        auto index = dict->wrappedIndex(i);
+        addVectorRange(
+            elements,
+            array->elements().get(),
+            array->offsetAt(index),
+            array->sizeAt(index));
+      }
     } else {
       DWIO_ENSURE(
-          vec->isConstantEncoding() && vec->mayHaveNulls(),
+          sourceVector->isConstantEncoding() && sourceVector->mayHaveNulls(),
           "Unsupported encoding");
     }
   }
@@ -201,35 +270,35 @@ void initializeVectorImpl<TypeKind::ARRAY>(
   }
   origElementsVector.reset();
 
-  if (elements.size() > 0) {
-    initializeVector(
-        vector->as<ArrayVector>()->elements(),
-        type->asArray().elementType(),
-        pool,
-        elements);
-  }
+  initializeVectorFromRanges(
+      vector->as<ArrayVector>()->elements(),
+      type->asArray().elementType(),
+      pool,
+      elements);
 }
 
-void initializeMapVector(
+void initializeMapVectorImpl(
     VectorPtr& vector,
     const TypePtr& type,
     memory::MemoryPool& pool,
-    const std::vector<const BaseVector*>& vectors,
+    const std::vector<VectorRange>& ranges,
     std::optional<vector_size_t> sizeOverride) {
   vector_size_t size = 0;
   bool hasNulls = false;
-  std::vector<const BaseVector*> keys;
-  std::vector<const BaseVector*> values;
-  for (auto vec : vectors) {
-    VELOX_CHECK_NOT_NULL(vec);
-    size += vec->size();
-    hasNulls = hasNulls || vec->mayHaveNulls();
-    if (auto map = dynamic_cast<const MapVector*>(vec)) {
-      addVector(keys, map->mapKeys().get());
-      addVector(values, map->mapValues().get());
+  std::vector<VectorRange> keys;
+  std::vector<VectorRange> values;
+  for (const auto& range : ranges) {
+    auto* sourceVector = range.vector;
+    size += range.size;
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
+    if (auto map = dynamic_cast<const MapVector*>(sourceVector)) {
+      addChildRanges(
+          keys, map->mapKeys().get(), *map, range.offset, range.size);
+      addChildRanges(
+          values, map->mapValues().get(), *map, range.offset, range.size);
     } else {
       DWIO_ENSURE(
-          vec->isConstantEncoding() && vec->mayHaveNulls(),
+          sourceVector->isConstantEncoding() && sourceVector->mayHaveNulls(),
           "Unsupported encoding");
     }
   }
@@ -274,12 +343,10 @@ void initializeMapVector(
 
   auto& mapType = type->asMap();
   auto& mapVector = dynamic_cast<MapVector&>(*vector);
-  if (keys.size() > 0) {
-    initializeVector(mapVector.mapKeys(), mapType.keyType(), pool, keys);
-  }
-  if (values.size() > 0) {
-    initializeVector(mapVector.mapValues(), mapType.valueType(), pool, values);
-  }
+  initializeVectorFromRanges(
+      mapVector.mapKeys(), mapType.keyType(), pool, keys);
+  initializeVectorFromRanges(
+      mapVector.mapValues(), mapType.valueType(), pool, values);
 }
 
 template <>
@@ -287,8 +354,8 @@ void initializeVectorImpl<TypeKind::MAP>(
     VectorPtr& vector,
     const TypePtr& type,
     memory::MemoryPool& pool,
-    const std::vector<const BaseVector*>& vectors) {
-  initializeMapVector(vector, type, pool, vectors);
+    const std::vector<VectorRange>& ranges) {
+  initializeMapVectorImpl(vector, type, pool, ranges, std::nullopt);
 }
 
 template <>
@@ -296,17 +363,19 @@ void initializeVectorImpl<TypeKind::ROW>(
     VectorPtr& vector,
     const TypePtr& type,
     memory::MemoryPool& pool,
-    const std::vector<const BaseVector*>& vectors) {
+    const std::vector<VectorRange>& ranges) {
   vector_size_t size = 0;
   bool hasNulls = false;
   auto& rowType = type->asRow();
-  std::vector<std::vector<const BaseVector*>> fields{rowType.size()};
-  for (auto vec : vectors) {
-    size += vec->size();
-    hasNulls = hasNulls || vec->mayHaveNulls();
-    auto& row = dynamic_cast<const RowVector&>(*vec);
+  std::vector<std::vector<VectorRange>> fields{rowType.size()};
+  for (const auto& range : ranges) {
+    auto* sourceVector = range.vector;
+    size += range.size;
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
+    auto& row = dynamic_cast<const RowVector&>(*sourceVector);
     for (size_t col = 0; col < rowType.size(); ++col) {
-      fields.at(col).push_back(row.childAt(col).get());
+      fields.at(col).push_back(
+          {row.childAt(col).get(), range.offset, range.size});
     }
   }
 
@@ -347,9 +416,37 @@ void initializeVectorImpl<TypeKind::ROW>(
 
   auto& rowVector = dynamic_cast<RowVector&>(*vector);
   for (size_t col = 0; col < rowType.size(); ++col) {
-    initializeVector(
+    initializeVectorFromRanges(
         rowVector.childAt(col), rowType.childAt(col), pool, fields.at(col));
   }
+}
+
+void initializeVectorFromRanges(
+    VectorPtr& vector,
+    const TypePtr& type,
+    memory::MemoryPool& pool,
+    const std::vector<VectorRange>& ranges) {
+  // Preserve read-string-as-row types when there are no source ranges.
+  const auto resultType = ranges.empty() && vector ? vector->type() : type;
+  VELOX_DYNAMIC_TYPE_DISPATCH(
+      initializeVectorImpl,
+      resultType->kind(),
+      vector,
+      resultType,
+      pool,
+      ranges);
+}
+
+} // namespace
+
+void initializeMapVector(
+    VectorPtr& vector,
+    const TypePtr& type,
+    memory::MemoryPool& pool,
+    const std::vector<const BaseVector*>& vectors,
+    std::optional<vector_size_t> sizeOverride) {
+  initializeMapVectorImpl(
+      vector, type, pool, wholeVectorRanges(vectors), sizeOverride);
 }
 
 void initializeVector(
@@ -357,8 +454,7 @@ void initializeVector(
     const TypePtr& type,
     memory::MemoryPool& pool,
     const std::vector<const BaseVector*>& vectors) {
-  VELOX_DYNAMIC_TYPE_DISPATCH(
-      initializeVectorImpl, type->kind(), vector, type, pool, vectors);
+  initializeVectorFromRanges(vector, type, pool, wholeVectorRanges(vectors));
 }
 
 // copy nulls from source to target, return number of nulls copied
@@ -579,29 +675,35 @@ void copyImpl<TypeKind::ARRAY>(
     auto dictSrc =
         static_cast<const DictionaryVector<velox::ComplexType>*>(&source);
 
-    copyNulls(tgt, targetIndex, *dictSrc, sourceIndex, count);
-    // TODO: copying offsets. Do we look up the offsets or do we
-    // just materialize one by one? I think copyOne pattern is correct,
-    // but we need an efficient way to iterate the nulls.
+    tgt.BaseVector::resize(targetIndex + count, false);
     auto tgtNulls = const_cast<uint64_t*>(tgt.rawNulls());
     auto tgtOffsets = const_cast<vector_size_t*>(tgt.rawOffsets());
     auto tgtSizes = const_cast<vector_size_t*>(tgt.rawSizes());
     auto childOffset = nextChildOffset(tgt, targetIndex);
-    auto alphabet = dictSrc->valueVector()->as<ArrayVector>();
+    auto alphabet = dictSrc->wrappedVector()->as<ArrayVector>();
     for (auto idx = 0; idx < count; ++idx) {
-      // auto isNull = copyNull(tgt, targetIndex, source, sourceIndex);
-      auto isNull = bits::isBitNull(tgtNulls, sourceIndex + idx);
+      auto isNull = dictSrc->isNullAt(sourceIndex + idx);
+      if (tgtNulls) {
+        bits::setNull(tgtNulls, targetIndex + idx, isNull);
+      }
       if (isNull) {
         tgtOffsets[targetIndex + idx] = childOffset;
         tgtSizes[targetIndex + idx] = 0;
       } else {
         auto wrappedIndex = dictSrc->wrappedIndex(sourceIndex + idx);
-        // NOTE: it should not make sense for alphabet to have null rows, so
-        // we don't need to do additional null checks or worry about overrides.
-        copyOne(type, tgt, targetIndex + idx, *alphabet, wrappedIndex);
         tgtOffsets[targetIndex + idx] = childOffset;
-        tgtSizes[targetIndex + idx] = alphabet->sizeAt(wrappedIndex);
-        childOffset += tgtSizes[targetIndex + idx];
+        auto size = alphabet->sizeAt(wrappedIndex);
+        tgtSizes[targetIndex + idx] = size;
+        if (size > 0) {
+          copy(
+              type->asArray().elementType(),
+              *tgt.elements(),
+              childOffset,
+              *alphabet->elements(),
+              alphabet->offsetAt(wrappedIndex),
+              size);
+        }
+        childOffset += size;
       }
     }
     return;
@@ -850,47 +952,7 @@ void copyOneImpl<TypeKind::ARRAY>(
     vector_size_t targetIndex,
     const BaseVector& source,
     vector_size_t sourceIndex) {
-  auto& tgt = static_cast<ArrayVector&>(target);
-  if (source.isConstantEncoding()) {
-    // We already checked in initializeVector that constant source
-    // vectors are constant null vectors.
-    copyOffsetFromConstInput(tgt, targetIndex, source, sourceIndex);
-    return;
-  }
-
-  if (source.encoding() == VectorEncoding::Simple::DICTIONARY) {
-    auto dictSrc =
-        static_cast<const DictionaryVector<velox::ComplexType>*>(&source);
-
-    auto tgtOffsets = const_cast<vector_size_t*>(tgt.rawOffsets());
-    auto tgtSizes = const_cast<vector_size_t*>(tgt.rawSizes());
-    auto childOffset = nextChildOffset(tgt, targetIndex);
-    auto alphabet = dictSrc->valueVector()->as<ArrayVector>();
-    auto wrappedIndex = dictSrc->wrappedIndex(sourceIndex);
-
-    auto isNull = copyNull(tgt, targetIndex, *dictSrc, sourceIndex);
-    if (!isNull) {
-      copyOne(type, tgt, targetIndex, *alphabet, wrappedIndex);
-    }
-    tgtOffsets[targetIndex] = childOffset;
-    tgtSizes[targetIndex] = isNull ? 0 : alphabet->sizeAt(wrappedIndex);
-    return;
-  }
-  auto& src = static_cast<const ArrayVector&>(source);
-  vector_size_t childOffset = 0;
-  auto size = copyOffset(tgt, targetIndex, src, sourceIndex, childOffset);
-  if (size > 0) {
-    auto& arrayType = static_cast<const ArrayType&>(*type);
-    // we assume child values are placed continuously in the source vector,
-    // which is the case if it's produced by the column reader
-    copy(
-        arrayType.elementType(),
-        *tgt.elements(),
-        childOffset,
-        *src.elements(),
-        src.rawOffsets()[sourceIndex],
-        size);
-  }
+  copyImpl<TypeKind::ARRAY>(type, target, targetIndex, source, sourceIndex, 1);
 }
 
 template <>
