@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cuvs/CuvsVectorDistance.h"
 
+#include <folly/Function.h>
 #include <folly/ScopeGuard.h>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <rmm/error.hpp>
@@ -40,6 +41,31 @@ namespace {
 constexpr vector_size_t kRows = 1024;
 constexpr vector_size_t kWidth = 512;
 
+void withGpuAllocationCounter(
+    int& allocations,
+    folly::FunctionRef<void()> check,
+    folly::FunctionRef<void(int)> beforeAllocate = {}) {
+  rmm::mr::cuda_memory_resource upstream;
+  auto previousResource = rmm::mr::set_current_device_resource(
+      rmm::mr::callback_memory_resource(
+          [&](cuda::stream_ref stream, size_t bytes, size_t alignment, void*) {
+            ++allocations;
+            if (beforeAllocate) {
+              beforeAllocate(allocations);
+            }
+            return upstream.allocate(stream, bytes, alignment);
+          },
+          [&](cuda::stream_ref stream,
+              void* ptr,
+              size_t bytes,
+              size_t alignment,
+              void*) { upstream.deallocate(stream, ptr, bytes, alignment); }));
+  SCOPE_EXIT {
+    rmm::mr::set_current_device_resource(std::move(previousResource));
+  };
+  check();
+}
+
 class CuvsVectorDistanceTest : public test::FunctionBaseTest {
  protected:
   static void SetUpTestCase() {
@@ -51,7 +77,7 @@ class CuvsVectorDistanceTest : public test::FunctionBaseTest {
   void checkGpuErrorFallback();
 
   template <typename T>
-  void checkMetrics() {
+  void checkMetrics(const int* gpuAllocations) {
     auto left = makeArrayVector<T>(
         kRows,
         [](auto) { return kWidth; },
@@ -65,11 +91,17 @@ class CuvsVectorDistanceTest : public test::FunctionBaseTest {
     auto literal = BaseVector::wrapInConstant(kRows, 0, right);
 
     const auto check = [&](const RowVectorPtr& input, bool broadcast) {
-      const auto cosine =
-          evaluate<SimpleVector<T>>("cosine_similarity(c0, c1)", input);
-      const auto dot = evaluate<SimpleVector<T>>("dot_product(c0, c1)", input);
-      const auto squaredDistance =
-          evaluate<SimpleVector<T>>("l2_squared(c0, c1)", input);
+      const auto run = [&](const char* sql) {
+        const int before = gpuAllocations != nullptr ? *gpuAllocations : 0;
+        const auto result = evaluate<SimpleVector<T>>(sql, input);
+        if (gpuAllocations != nullptr) {
+          EXPECT_GT(*gpuAllocations, before) << sql;
+        }
+        return result;
+      };
+      const auto cosine = run("cosine_similarity(c0, c1)");
+      const auto dot = run("dot_product(c0, c1)");
+      const auto squaredDistance = run("l2_squared(c0, c1)");
       for (auto row = 0; row < kRows; ++row) {
         const auto value = !broadcast || row % kWidth == 0 ? -3 : 1;
         ASSERT_FALSE(cosine->isNullAt(row));
@@ -87,8 +119,18 @@ class CuvsVectorDistanceTest : public test::FunctionBaseTest {
 };
 
 TEST_F(CuvsVectorDistanceTest, metricsAndBroadcast) {
-  checkMetrics<float>();
-  checkMetrics<double>();
+  int allocations = 0;
+  const bool hasGpu = detail::hasCudaDevice();
+  const auto check = [&] {
+    const auto* gpuAllocations = hasGpu ? &allocations : nullptr;
+    checkMetrics<float>(gpuAllocations);
+    checkMetrics<double>(gpuAllocations);
+  };
+  if (hasGpu) {
+    withGpuAllocationCounter(allocations, check);
+  } else {
+    check();
+  }
 }
 
 TEST_F(CuvsVectorDistanceTest, cosineRoundingAndNaNs) {
@@ -341,26 +383,6 @@ void CuvsVectorDistanceTest::checkGpuErrorFallback() {
       std::vector<std::vector<std::optional<float>>>{
           {1, 0}, {1, std::nullopt}});
   const auto right = makeArrayVector<float>({{1e-9f, 1}, {1e-9f, 1}});
-  rmm::mr::cuda_memory_resource upstream;
-  int allocations = 0;
-  auto previousResource = rmm::mr::set_current_device_resource(
-      rmm::mr::callback_memory_resource(
-          [&](cuda::stream_ref stream, size_t bytes, size_t alignment, void*) {
-            // The first allocation holds the operands and scores.
-            if (++allocations == 2) {
-              throw Error("injected GPU mask allocation failure");
-            }
-            return upstream.allocate(stream, bytes, alignment);
-          },
-          [&](cuda::stream_ref stream,
-              void* ptr,
-              size_t bytes,
-              size_t alignment,
-              void*) { upstream.deallocate(stream, ptr, bytes, alignment); }));
-  SCOPE_EXIT {
-    rmm::mr::set_current_device_resource(std::move(previousResource));
-  };
-
   const auto input = makeRowVector({left, right});
   auto expression =
       compileExpression("cosine_similarity(c0, c1)", input->rowType());
@@ -373,12 +395,23 @@ void CuvsVectorDistanceTest::checkGpuErrorFallback() {
     EXPECT_TRUE(scores->isNullAt(1));
   };
 
-  // CPU FAISS retains this similarity. cuVS rounds it to zero when Velox
-  // converts the cosine distance back to similarity.
-  check(1e-9f);
-  EXPECT_EQ(allocations, 2);
-  check(0.0f);
-  EXPECT_EQ(allocations, 4);
+  int allocations = 0;
+  withGpuAllocationCounter(
+      allocations,
+      [&] {
+        // CPU FAISS retains this similarity. cuVS rounds it to zero when Velox
+        // converts the cosine distance back to similarity.
+        check(1e-9f);
+        EXPECT_EQ(allocations, 2);
+        check(0.0f);
+        EXPECT_EQ(allocations, 4);
+      },
+      [](int count) {
+        // The first allocation holds the operands and scores.
+        if (count == 2) {
+          throw Error("injected GPU mask allocation failure");
+        }
+      });
 }
 
 TEST_F(CuvsVectorDistanceTest, fallsBackOnMaskAllocationFailure) {

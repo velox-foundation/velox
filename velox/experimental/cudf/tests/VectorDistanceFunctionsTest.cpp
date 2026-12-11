@@ -220,6 +220,12 @@ TEST_F(CudfVectorDistanceFunctionsTest, guardedSizeMismatchKeepsDistanceOnCpu) {
             makeTypedExpr(sql, rowType), execCtx_.queryCtx(), pool()))
         << sql;
   }
+  // The IF condition is evaluated for every row.
+  EXPECT_TRUE(
+      cudf_velox::canExprRunOnGpu(
+          makeTypedExpr("if(dot_product(c0, c1) > 0.0, 1.0, 0.0)", rowType),
+          execCtx_.queryCtx(),
+          pool()));
 
   auto ifExprSet = compileExpression(guardedSqls[0], rowType);
   auto ifResult =
@@ -428,6 +434,16 @@ TEST_F(CudfVectorDistanceFunctionsTest, literalNaN) {
     assertMatchesCpu(fmt::format("{}(c0, {})", function, kLiteral), input);
     assertMatchesCpu(fmt::format("{}({}, c0)", function, kLiteral), input);
   }
+}
+
+TEST_F(CudfVectorDistanceFunctionsTest, literalWithNullElementStaysOnCpu) {
+  const auto rowType = ROW({"c0"}, {ARRAY(REAL())});
+  EXPECT_FALSE(
+      cudf_velox::canExprRunOnGpu(
+          makeTypedExpr(
+              "dot_product(c0, ARRAY[REAL '1', CAST(NULL AS REAL)])", rowType),
+          execCtx_.queryCtx(),
+          pool()));
 }
 
 TEST_F(CudfVectorDistanceFunctionsTest, cosineSimilarityRoundsNearZero) {
