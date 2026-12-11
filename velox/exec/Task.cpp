@@ -2101,6 +2101,12 @@ bool Task::addSplitLocked(
   }
   VELOX_CHECK(
       !barrierRequested_, "Can't add new split under barrier processing");
+  if (it != splitsState.groupSplitsStores.end() && it->second != nullptr) {
+    VELOX_CHECK_NOT_NULL(
+        dynamic_cast<QueueSplitsStore*>(it->second.get()),
+        "Cannot add a split to a split group with a custom split store: {}",
+        groupId);
+  }
 
   ++taskStats_.numTotalSplits;
   ++taskStats_.numQueuedSplits;
@@ -2248,6 +2254,47 @@ void Task::setSplitsStore(
   auto& splitsStore = splitsState.groupSplitsStores[kUngroupedGroupId];
   VELOX_CHECK_NULL(splitsStore);
   setSplitsStore(splitsStore, std::move(newSplitsStore));
+}
+
+void Task::setSplitsStores(
+    uint32_t splitGroupId,
+    std::vector<std::pair<core::PlanNodeId, std::unique_ptr<SplitsStore>>>
+        stores) {
+  std::lock_guard<std::timed_mutex> lk(mutex_);
+  folly::F14FastSet<core::PlanNodeId> planNodeIds;
+  for (const auto& [planNodeId, _] : stores) {
+    VELOX_CHECK(
+        planFragment_.leafNodeRunsGroupedExecution(planNodeId),
+        "Node does not run grouped execution: {}",
+        planNodeId);
+    VELOX_CHECK(
+        planNodeIds.insert(planNodeId).second,
+        "Node has more than one split store: {}",
+        planNodeId);
+    auto& groupStores =
+        getPlanNodeSplitsStateLocked(planNodeId).groupSplitsStores;
+    const auto it = groupStores.find(splitGroupId);
+    VELOX_CHECK(
+        it == groupStores.end() || it->second == nullptr,
+        "Split group already has a split store: group {}, node {}",
+        splitGroupId,
+        planNodeId);
+  }
+  VELOX_CHECK_EQ(
+      planNodeIds.size(),
+      planFragment_.groupedExecutionLeafNodeIds.size(),
+      "Every grouped leaf node must have a split store: group {}",
+      splitGroupId);
+  for (auto& [planNodeId, newSplitsStore] : stores) {
+    setSplitsStore(
+        getPlanNodeSplitsStateLocked(planNodeId)
+            .groupSplitsStores[splitGroupId],
+        std::move(newSplitsStore));
+  }
+  if (seenSplitGroups_.emplace(splitGroupId).second) {
+    queuedSplitGroups_.push(splitGroupId);
+    ensureSplitGroupsAreBeingProcessedLocked();
+  }
 }
 
 void Task::setSplitsStore(

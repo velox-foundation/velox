@@ -42,6 +42,18 @@ void SplitsStore::addSplit(
   }
 }
 
+void SplitsStore::preloadSplit(
+    const ConnectorSplitPreloadFunc& preload,
+    const std::shared_ptr<connector::ConnectorSplit>& split) {
+  preload(split);
+  preloadingSplits_->insert(split);
+}
+
+void SplitsStore::untrackPreloadedSplit(
+    const std::shared_ptr<connector::ConnectorSplit>& split) {
+  preloadingSplits_->erase(split);
+}
+
 ContinueFuture SplitsStore::makeFuture() {
   auto [promise, future] =
       makeVeloxContinuePromiseContract("SplitsStore::makeFuture");
@@ -124,12 +136,11 @@ Split SplitsStore::getSplit(
       auto& connectorSplit = splits_[i].connectorSplit;
       if (!connectorSplit->dataSource) {
         // Initializes split->dataSource.
-        preload(connectorSplit);
-        preloadingSplits_->insert(connectorSplit);
+        preloadSplit(preload, connectorSplit);
       } else if (
           readySplitIndex == -1 && connectorSplit->dataSource->hasValue()) {
         readySplitIndex = i;
-        preloadingSplits_->erase(connectorSplit);
+        untrackPreloadedSplit(connectorSplit);
       }
     }
   }

@@ -29,6 +29,7 @@
 #include "velox/exec/DefaultOutputBufferManager.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Spill.h"
+#include "velox/exec/TableScanStatNames.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -37,6 +38,63 @@
 
 namespace facebook::velox::exec::test {
 using namespace facebook::velox::common::testutil;
+
+namespace {
+
+// A split store with its own list of splits.
+class ListSplitsStore : public SplitsStore {
+ public:
+  explicit ListSplitsStore(std::vector<Split> splits)
+      : SplitsStore(/*remoteSplit=*/false), splits_(std::move(splits)) {}
+
+  void requestBarrier(
+      uint32_t /*numDrivers*/,
+      std::vector<ContinuePromise>& /*promises*/) override {
+    VELOX_UNSUPPORTED();
+  }
+
+  bool nextSplit(
+      uint32_t /*driverId*/,
+      int maxPreloadSplits,
+      const ConnectorSplitPreloadFunc& preload,
+      Split& split,
+      ContinueFuture& /*future*/) override {
+    if (next_ == splits_.size()) {
+      split = Split();
+      return true;
+    }
+    split = std::move(splits_[next_++]);
+    if (next_ <= numPreloaded_) {
+      untrackPreloadedSplit(split.connectorSplit);
+    }
+    // Preloads the next 'maxPreloadSplits' splits as the default store does.
+    numPreloaded_ = std::max(numPreloaded_, next_);
+    while (numPreloaded_ < splits_.size() &&
+           numPreloaded_ < next_ + maxPreloadSplits) {
+      preloadSplit(preload, splits_[numPreloaded_++].connectorSplit);
+    }
+    return true;
+  }
+
+ private:
+  std::vector<Split> splits_;
+  size_t next_{0};
+
+  // The splits before this have been preloaded or given out.
+  size_t numPreloaded_{0};
+};
+
+// Returns the split stores of a split group whose one grouped leaf node is
+// 'scanId', with a ListSplitsStore of 'splits'.
+std::vector<std::pair<core::PlanNodeId, std::unique_ptr<SplitsStore>>>
+listSplitsStores(const core::PlanNodeId& scanId, std::vector<Split> splits) {
+  std::vector<std::pair<core::PlanNodeId, std::unique_ptr<SplitsStore>>> stores;
+  stores.emplace_back(
+      scanId, std::make_unique<ListSplitsStore>(std::move(splits)));
+  return stores;
+}
+
+} // namespace
 
 class GroupedExecutionTest : public virtual HiveConnectorTestBase {
  protected:
@@ -1417,5 +1475,123 @@ TEST_F(GroupedExecutionTest, allGroupSplitsReceivedBeforeTaskStart) {
   // Task must be finished at this stage.
   ASSERT_EQ(task->state(), exec::TaskState::kFinished);
   ASSERT_EQ(numSplits * 10'000, numReadRows);
+}
+
+// A split group whose splits come from a custom store runs as if its splits had
+// been added, and ends when its store has no more.
+TEST_F(GroupedExecutionTest, customSplitsStorePerGroup) {
+  auto filePath = writeToFile(makeVectors(10, 1'000));
+
+  CursorParameters params;
+  params.planNode = tableScanNode(ROW({}, {}));
+  params.maxDrivers = 2;
+  params.executionStrategy = core::ExecutionStrategy::kGrouped;
+  params.groupedExecutionLeafNodeIds.emplace(params.planNode->id());
+  params.numSplitGroups = 2;
+  params.numConcurrentSplitGroups = 1;
+  auto cursor = TaskCursor::create(params);
+  auto task = cursor->task();
+  const auto scanId = params.planNode->id();
+
+  const auto stores = [&](int32_t numSplits) {
+    std::vector<Split> splits;
+    splits.reserve(numSplits);
+    for (int32_t i = 0; i < numSplits; ++i) {
+      splits.push_back(makeHiveSplit(filePath->getPath()));
+    }
+    return listSplitsStores(scanId, std::move(splits));
+  };
+
+  task->setSplitsStores(0, stores(1));
+  VELOX_ASSERT_THROW(
+      task->addSplit(scanId, makeHiveSplitWithGroup(filePath->getPath(), 0)),
+      "Cannot add a split to a split group with a custom split store: 0");
+  cursor->start();
+  task->setSplitsStores(4, stores(2));
+  VELOX_ASSERT_THROW(
+      task->setSplitsStores(4, stores(1)),
+      fmt::format(
+          "Split group already has a split store: group 4, node {}", scanId));
+  task->noMoreSplits(scanId);
+  waitForFinishedDrivers(task, 4);
+
+  int64_t numRows{0};
+  while (cursor->moveNext()) {
+    numRows += cursor->current()->size();
+  }
+  EXPECT_EQ(task->state(), exec::TaskState::kFinished);
+  EXPECT_EQ(getCompletedSplitGroups(task), std::unordered_set<int32_t>({0, 4}));
+  EXPECT_EQ(numRows, 3 * 10'000);
+}
+
+// The stores of a split group come for all its grouped leaf nodes at once.
+TEST_F(GroupedExecutionTest, customSplitsStoresCoverEveryGroupedNode) {
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId probeScanId;
+  core::PlanNodeId buildScanId;
+  auto planFragment = PlanBuilder(planNodeIdGenerator)
+                          .tableScan(ROW("c0", BIGINT()))
+                          .capturePlanNodeId(probeScanId)
+                          .hashJoin(
+                              {"c0"},
+                              {"u0"},
+                              PlanBuilder(planNodeIdGenerator)
+                                  .tableScan(ROW("u0", BIGINT()))
+                                  .capturePlanNodeId(buildScanId)
+                                  .planNode(),
+                              "",
+                              {"c0", "u0"})
+                          .planFragment();
+  planFragment.executionStrategy = core::ExecutionStrategy::kGrouped;
+  planFragment.groupedExecutionLeafNodeIds = {probeScanId, buildScanId};
+  planFragment.numSplitGroups = 1;
+  auto task = exec::Task::create(
+      "customSplitsStoresCoverEveryGroupedNode",
+      std::move(planFragment),
+      0,
+      core::QueryCtx::create(executor_.get()),
+      Task::ExecutionMode::kParallel);
+
+  VELOX_ASSERT_THROW(
+      task->setSplitsStores(0, listSplitsStores(probeScanId, {})),
+      "Every grouped leaf node must have a split store: group 0");
+}
+
+// A custom store preloads the splits it gives out next through
+// SplitsStore::preloadSplit().
+TEST_F(GroupedExecutionTest, customSplitsStorePreloads) {
+  auto filePath = writeToFile(makeVectors(10, 1'000));
+
+  CursorParameters params;
+  params.planNode = tableScanNode(ROW({}, {}));
+  params.maxDrivers = 1;
+  params.executionStrategy = core::ExecutionStrategy::kGrouped;
+  params.groupedExecutionLeafNodeIds.emplace(params.planNode->id());
+  params.numSplitGroups = 1;
+  params.numConcurrentSplitGroups = 1;
+  params.queryConfigs[core::QueryConfig::kMaxSplitPreloadPerDriver] = "2";
+  auto cursor = TaskCursor::create(params);
+  auto task = cursor->task();
+  const auto scanId = params.planNode->id();
+
+  constexpr int32_t kNumSplits = 6;
+  std::vector<Split> splits;
+  splits.reserve(kNumSplits);
+  for (int32_t i = 0; i < kNumSplits; ++i) {
+    splits.push_back(makeHiveSplit(filePath->getPath()));
+  }
+  task->setSplitsStores(0, listSplitsStores(scanId, std::move(splits)));
+  cursor->start();
+  task->noMoreSplits(scanId);
+
+  int64_t numRows{0};
+  while (cursor->moveNext()) {
+    numRows += cursor->current()->size();
+  }
+  ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
+  EXPECT_EQ(numRows, kNumSplits * 10'000);
+  const auto stats = PlanNodeStats::extract(task->taskStats(), scanId);
+  EXPECT_EQ(
+      stats.customSum(TableScanStatNames::kPreloadedSplits), kNumSplits - 1);
 }
 } // namespace facebook::velox::exec::test
