@@ -214,8 +214,19 @@ const char* PageReader::decompressData(
     uint32_t uncompressedSize) {
   dwio::common::ensureCapacity<char>(
       decompressedData_, uncompressedSize, &pool_);
-  auto* dest = decompressedData_->asMutable<char>();
+  decompressDataInto(
+      pageData,
+      compressedSize,
+      uncompressedSize,
+      decompressedData_->asMutable<char>());
+  return decompressedData_->as<char>();
+}
 
+void PageReader::decompressDataInto(
+    const char* pageData,
+    uint32_t compressedSize,
+    uint32_t uncompressedSize,
+    char* dest) {
   switch (codec_) {
     case common::CompressionKind::CompressionKind_SNAPPY: {
       size_t actualUncompressedSize;
@@ -288,8 +299,6 @@ const char* PageReader::decompressData(
       break;
     }
   }
-
-  return decompressedData_->as<char>();
 }
 
 void PageReader::setPageRowInfo(bool forRepDef) {
@@ -518,9 +527,16 @@ void PageReader::prepareDataPageV2(const PageHeader& pageHeader, int64_t row) {
   }
 }
 
-void PageReader::readDictionaryBytes(char* dest, int32_t numBytes) {
-  if (pageData_) {
-    memcpy(dest, pageData_, numBytes);
+void PageReader::readDictionaryBytes(
+    char* dest,
+    int32_t numBytes,
+    const PageHeader& pageHeader) {
+  if (codec_ != common::CompressionKind::CompressionKind_NONE) {
+    const auto compressedSize = checkedPageSize(
+        *pageHeader.compressed_page_size(), "compressed page size");
+    const auto* source =
+        readBytes(static_cast<int32_t>(compressedSize), pageBuffer_);
+    decompressDataInto(source, compressedSize, numBytes, dest);
     return;
   }
   uint64_t readNs{0};
@@ -577,14 +593,6 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
 
   const uint32_t uncompressedPageSize = checkedPageSize(
       *pageHeader.uncompressed_page_size(), "uncompressed page size");
-  if (codec_ != common::CompressionKind::CompressionKind_NONE) {
-    const uint32_t compressedPageSize = checkedPageSize(
-        *pageHeader.compressed_page_size(), "compressed page size");
-    pageData_ =
-        readBytes(static_cast<int32_t>(compressedPageSize), pageBuffer_);
-    pageData_ =
-        decompressData(pageData_, compressedPageSize, uncompressedPageSize);
-  }
 
   auto parquetType = type_->parquetType_.value();
   switch (parquetType) {
@@ -611,7 +619,8 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
       } else {
         dictionary_.values = AlignedBuffer::allocate<char>(numBytes, &pool_);
       }
-      readDictionaryBytes(dictionary_.values->asMutable<char>(), numBytes);
+      readDictionaryBytes(
+          dictionary_.values->asMutable<char>(), numBytes, pageHeader);
       if (type_->type()->isShortDecimal() &&
           parquetType == thrift::Type::INT32) {
         auto values = dictionary_.values->asMutable<int64_t>();
@@ -645,7 +654,8 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
           uncompressedPageSize);
       auto numVeloxBytes = dictionary_.numValues * sizeof(int128_t);
       dictionary_.values = AlignedBuffer::allocate<char>(numVeloxBytes, &pool_);
-      readDictionaryBytes(dictionary_.values->asMutable<char>(), numBytes);
+      readDictionaryBytes(
+          dictionary_.values->asMutable<char>(), numBytes, pageHeader);
       // Expand the Parquet type length values to Velox type length.
       // We start from the end to allow in-place expansion.
       auto values = dictionary_.values->asMutable<int128_t>();
@@ -668,7 +678,7 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
       auto values = dictionary_.values->asMutable<StringView>();
       dictionary_.strings = AlignedBuffer::allocate<char>(numBytes, &pool_);
       auto strings = dictionary_.strings->asMutable<char>();
-      readDictionaryBytes(strings, numBytes);
+      readDictionaryBytes(strings, numBytes, pageHeader);
       auto header = strings;
       for (auto i = 0; i < dictionary_.numValues; ++i) {
         auto length = folly::loadUnaligned<int32_t>(header);
@@ -689,7 +699,7 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
             AlignedBuffer::allocate<char>(numParquetBytes, &pool_);
         auto values = dictionary_.values->asMutable<StringView>();
         auto strings = dictionary_.strings->asMutable<char>();
-        readDictionaryBytes(strings, numParquetBytes);
+        readDictionaryBytes(strings, numParquetBytes, pageHeader);
         for (auto i = 0; i < dictionary_.numValues; ++i) {
           values[i] =
               StringView(strings + (i * parquetTypeLength), parquetTypeLength);
@@ -705,7 +715,7 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
       dictionary_.values = AlignedBuffer::allocate<char>(
           std::max(numParquetBytes, numVeloxBytes), &pool_);
       auto data = dictionary_.values->asMutable<char>();
-      readDictionaryBytes(data, numParquetBytes);
+      readDictionaryBytes(data, numParquetBytes, pageHeader);
       // Parquet decimal values have a fixed typeLength_ and are in big-endian
       // layout.
       if (type_->type()->isShortDecimal()) {
