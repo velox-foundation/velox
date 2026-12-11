@@ -219,6 +219,9 @@ TEST_P(MemoryCapExceededTest, allocatorCapacityExceededError) {
            ".* reservation .used .*MB, reserved .*MB, min .*B. counters",
            ".*, frees .*, reserves .*, releases .*, collisions .*"}}};
   for (const auto& testData : testSettings) {
+    if (testData.useMmap && !memory::MmapAllocator::isPageSizeSupported()) {
+      continue;
+    }
     memory::MemoryManager::Options options;
     options.allocatorCapacity = (int64_t)testData.allocatorCapacity;
     options.useMmapAllocator = testData.useMmap;

@@ -26,6 +26,10 @@ using namespace facebook::velox::memory;
 class StreamArenaTest : public testing::Test {
  protected:
   void SetUp() override {
+    if (!MmapAllocator::isPageSizeSupported()) {
+      GTEST_SKIP() << "MmapAllocator does not support system page size "
+                   << MmapAllocator::systemPageSize();
+    }
     constexpr uint64_t kMaxMappedMemory = 64 << 20;
     MemoryManager::Options options;
     options.allocatorCapacity = kMaxMappedMemory;

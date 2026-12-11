@@ -50,6 +50,10 @@ class MemoryAllocatorTest : public testing::TestWithParam<int> {
   }
 
   void SetUp() override {
+    if (GetParam() == 0 && !MmapAllocator::isPageSizeSupported()) {
+      GTEST_SKIP() << "MmapAllocator does not support system page size "
+                   << MmapAllocator::systemPageSize();
+    }
     setupAllocator();
   }
 
@@ -2112,6 +2116,13 @@ VELOX_INSTANTIATE_TEST_SUITE_P(
 class MmapConfigTest : public testing::Test {
  public:
  protected:
+  void SetUp() override {
+    if (!MmapAllocator::isPageSizeSupported()) {
+      GTEST_SKIP() << "MmapAllocator does not support system page size "
+                   << MmapAllocator::systemPageSize();
+    }
+  }
+
   void setupAllocator() {
     constexpr int64_t kCapacityBytes = 900LL << 20; // 900MB.
     MemoryManager::Options options;

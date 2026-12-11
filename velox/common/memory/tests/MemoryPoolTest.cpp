@@ -87,6 +87,10 @@ class MemoryPoolTest : public testing::TestWithParam<TestParam> {
         isLeafThreadSafe_(GetParam().threadSafe) {}
 
   void SetUp() override {
+    if (useMmap_ && !MmapAllocator::isPageSizeSupported()) {
+      GTEST_SKIP() << "MmapAllocator does not support system page size "
+                   << MmapAllocator::systemPageSize();
+    }
     // For duration of the test, make a local MmapAllocator that will not be
     // seen by any other test.
     MemoryManager::Options options;
@@ -110,7 +114,7 @@ class MemoryPoolTest : public testing::TestWithParam<TestParam> {
   }
 
   void TearDown() override {
-    if (useCache_) {
+    if (cache_ != nullptr) {
       cache_->shutdown();
     }
   }
@@ -340,6 +344,10 @@ void testMmapMemoryAllocation(
     MachinePageCount allocPages,
     size_t allocCount,
     bool threadSafe) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    GTEST_SKIP() << "MmapAllocator does not support system page size "
+                 << MmapAllocator::systemPageSize();
+  }
   MemoryManager::Options options;
   options.allocatorCapacity = capacity;
   options.useMmapAllocator = true;
