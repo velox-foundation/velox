@@ -309,6 +309,8 @@ RowVectorPtr LocalExchange::getOutput() {
     operatorCtx_->driver()->drainOutput();
   } else {
     VELOX_CHECK(queue_->isFinished());
+    while (queue_->getVector() != nullptr) {
+    }
   }
   return nullptr;
 }
