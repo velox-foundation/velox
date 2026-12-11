@@ -157,9 +157,13 @@ class ClonedIndex : public LocalVectorIndexAccelerator::Index {
         return false;
       }
     }
-    const auto nearer =
-        [similarity = faiss::is_similarity_metric(index_->metric_type)](
-            float a, float b) { return similarity ? a > b : a < b; };
+    const bool similarity = faiss::is_similarity_metric(index_->metric_type);
+    const auto nearer = [similarity](float a, float b) {
+      return similarity ? a > b : a < b;
+    };
+    const float paddingScore = similarity
+        ? -std::numeric_limits<float>::infinity()
+        : std::numeric_limits<float>::infinity();
     std::vector<std::pair<float, int64_t>> ordered;
     for (size_t query = 0; query < queries.size(); ++query) {
       const auto inputOffset = query * gpuK;
@@ -169,7 +173,9 @@ class ClonedIndex : public LocalVectorIndexAccelerator::Index {
       for (int64_t i = 0; i < gpuK; ++i) {
         const auto id = searchIds[inputOffset + i];
         if (id == LocalVectorIndex::kPaddingId ||
-            (translatePadding_ && id == kCuvsPaddingId)) {
+            (translatePadding_ &&
+             (id == kCuvsPaddingId ||
+              searchScores[inputOffset + i] == paddingScore))) {
           continue;
         }
         if (gpuK != k || numResults != i) {
@@ -199,8 +205,8 @@ class ClonedIndex : public LocalVectorIndexAccelerator::Index {
     return true;
   }
 
-  bool prepareDeviceSearch(int64_t k) const override {
-    if (!supportsDeviceSearch(k)) {
+  bool prepareDeviceSearch(int64_t k, int32_t device) const override {
+    if (device != device_->id() || !supportsDeviceSearch(k)) {
       return false;
     }
     if (idMap_ == nullptr) {
@@ -257,10 +263,14 @@ class ClonedIndex : public LocalVectorIndexAccelerator::Index {
       if (deviceIds_ || translatePadding_) {
         translateSearchLabels(
             ids,
+            scores,
             numQueries * k,
             deviceIds_ ? deviceIds_->data() : nullptr,
             index_->ntotal,
             translatePadding_,
+            faiss::is_similarity_metric(index_->metric_type)
+                ? -std::numeric_limits<float>::infinity()
+                : std::numeric_limits<float>::infinity(),
             faissStream);
       }
       if (callerStream != faissStream) {

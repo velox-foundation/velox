@@ -42,13 +42,14 @@ std::unique_ptr<Operator> BaseVectorSearchJoinProbe::create(
 BaseVectorSearchJoinProbe::BaseVectorSearchJoinProbe(
     int32_t operatorId,
     DriverCtx* driverCtx,
-    const core::VectorSearchJoinNodePtr& joinNode)
+    const core::VectorSearchJoinNodePtr& joinNode,
+    std::string_view operatorType)
     : Operator(
           driverCtx,
           joinNode->outputType(),
           operatorId,
           joinNode->id(),
-          OperatorType::kVectorSearchJoinProbe),
+          operatorType),
       isOuterJoin_{joinNode->joinType() != core::JoinType::kInner},
       matchProbeRows_{pool()},
       matchBuildRows_{pool()},
@@ -416,8 +417,9 @@ void BaseVectorSearchJoinProbe::close() {
 VectorSearchJoinQueryProbe::VectorSearchJoinQueryProbe(
     int32_t operatorId,
     DriverCtx* driverCtx,
-    const core::VectorSearchJoinNodePtr& joinNode)
-    : BaseVectorSearchJoinProbe(operatorId, driverCtx, joinNode),
+    const core::VectorSearchJoinNodePtr& joinNode,
+    std::string_view operatorType)
+    : BaseVectorSearchJoinProbe(operatorId, driverCtx, joinNode, operatorType),
       metric_{joinNode->metric()},
       embeddingChannel_{
           joinNode->probeType()->getChildIdx(joinNode->embedding()->name())},

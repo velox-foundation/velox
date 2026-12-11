@@ -25,10 +25,12 @@ namespace facebook::velox::common::vectorindex {
 // Converts dense positions or cuVS padding to Velox index IDs in place.
 void translateSearchLabels(
     int64_t* labels,
+    const float* scores,
     int64_t size,
     const int64_t* idMap,
     int64_t indexSize,
     bool translatePadding,
+    float paddingScore,
     cudaStream_t stream);
 
 } // namespace facebook::velox::common::vectorindex

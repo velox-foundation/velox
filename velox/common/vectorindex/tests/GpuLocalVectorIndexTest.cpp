@@ -196,9 +196,10 @@ TEST_F(GpuLocalVectorIndexTest, deviceSearchOrdersInputsAndResults) {
 
   auto gpu = gpu_->load(VectorIndexKind::kFlat, cpu);
   ASSERT_NE(gpu, nullptr);
-  EXPECT_FALSE(gpu->prepareDeviceSearch(0));
-  EXPECT_FALSE(gpu->prepareDeviceSearch(3));
-  ASSERT_TRUE(gpu->prepareDeviceSearch(1));
+  EXPECT_FALSE(gpu->prepareDeviceSearch(0, 0));
+  EXPECT_FALSE(gpu->prepareDeviceSearch(3, 0));
+  EXPECT_FALSE(gpu->prepareDeviceSearch(1, 1));
+  ASSERT_TRUE(gpu->prepareDeviceSearch(1, 0));
 
   struct Probe {
     rmm::cuda_stream stream;

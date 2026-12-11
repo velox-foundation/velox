@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/exec/CudfVectorSearchJoinProbe.h"
 #include "velox/experimental/cudf/exec/CudfVectorSearchJoinProbeKernels.h"
+#include "velox/experimental/cudf/exec/GpuCapabilities.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
@@ -196,8 +197,11 @@ exec::BlockingReason CudfVectorSearchJoinProbe::isBlocked(
   if (indexes == nullptr || !prepareBuild(*indexes)) {
     // Input and output have already been wired for GPU vectors. Use the
     // original probe between conversions for this driver.
-    fallback_ = exec::BaseVectorSearchJoinProbe::create(
-        operatorId(), operatorCtx_->driverCtx(), node_);
+    fallback_ = std::make_unique<exec::VectorSearchJoinQueryProbe>(
+        operatorId(),
+        operatorCtx_->driverCtx(),
+        node_,
+        "VectorSearchJoinProbeFallback");
     fallback_->initialize();
     addRuntimeStat("vectorSearchDeviceFallback", RuntimeCounter(1));
     if (noMoreInput_) {
@@ -265,7 +269,8 @@ bool CudfVectorSearchJoinProbe::prepareBuild(
         }
         const auto k = std::min(node_->k(), index->size());
         const auto* device = index->deviceIndexForProbe(*accelerator);
-        if (!device || !device->prepareDeviceSearch(k)) {
+        if (!device ||
+            !device->prepareDeviceSearch(k, gpuCapabilities().deviceIndex)) {
           return false;
         }
         indexes_.push_back({device, k});

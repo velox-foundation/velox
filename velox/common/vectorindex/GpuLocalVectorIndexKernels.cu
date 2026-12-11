@@ -19,21 +19,29 @@
 #include <limits>
 
 #include <rmm/exec_policy.hpp>
-#include <thrust/transform.h>
+#include <thrust/tabulate.h>
 
 namespace facebook::velox::common::vectorindex {
 namespace {
 
 struct TranslateLabel {
+  const int64_t* labels;
+  const float* scores;
   const int64_t* idMap;
   int64_t indexSize;
   bool translatePadding;
+  float paddingScore;
 
-  __device__ int64_t operator()(int64_t label) const {
+  __device__ int64_t operator()(int64_t i) const {
+    const auto label = labels[i];
     if (idMap != nullptr) {
       return label >= 0 && label < indexSize ? idMap[label] : -1;
     }
-    return translatePadding && label == std::numeric_limits<int64_t>::max()
+    // A short cuVS IVF result can leave a valid-looking label at its
+    // missing-neighbor score. Translate both forms of padding.
+    return translatePadding &&
+            (label == std::numeric_limits<int64_t>::max() ||
+             scores[i] == paddingScore)
         ? -1
         : label;
   }
@@ -43,17 +51,19 @@ struct TranslateLabel {
 
 void translateSearchLabels(
     int64_t* labels,
+    const float* scores,
     int64_t size,
     const int64_t* idMap,
     int64_t indexSize,
     bool translatePadding,
+    float paddingScore,
     cudaStream_t stream) {
-  thrust::transform(
+  thrust::tabulate(
       rmm::exec_policy_nosync{cuda::stream_ref{stream}},
       labels,
       labels + size,
-      labels,
-      TranslateLabel{idMap, indexSize, translatePadding});
+      TranslateLabel{
+          labels, scores, idMap, indexSize, translatePadding, paddingScore});
 }
 
 } // namespace facebook::velox::common::vectorindex
