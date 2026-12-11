@@ -17,6 +17,9 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <functional>
+
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/CustomMemoryResource.h"
 #include "velox/common/memory/CustomMemoryResourceRegistry.h"
 #include "velox/common/memory/MallocAllocator.h"
@@ -126,6 +129,91 @@ TEST_F(CustomMemoryPoolTest, customPoolDispatchesToResourceAllocator) {
       expectedAllocator);
 }
 
+// A resource without an allocator charges memory allocated outside Velox to
+// its pools, and every allocate call fails without leaking its reservation.
+TEST_F(CustomMemoryPoolTest, accountingOnlyPool) {
+  constexpr int64_t kCapacity = 16L << 20;
+  auto resource = std::make_shared<CustomMemoryResource>(
+      CustomMemoryResource::Options{.tag = "gpu", .maxCapacity = kCapacity});
+  auto root = memoryManager()->addCustomRootPool("q-accounting.gpu", resource);
+  EXPECT_EQ(root->capacity(), kCapacity);
+  auto leaf = root->addLeafChild("leaf");
+
+  ASSERT_TRUE(leaf->maybeReserve(1024));
+  EXPECT_GT(root->reservedBytes(), 0);
+  leaf->release();
+  EXPECT_EQ(root->reservedBytes(), 0);
+
+  leaf->reportExternalAllocation(1024);
+  EXPECT_EQ(leaf->usedBytes(), 1024);
+  EXPECT_GT(root->reservedBytes(), 0);
+  leaf->reportExternalFree(1024);
+  EXPECT_EQ(leaf->usedBytes(), 0);
+  EXPECT_EQ(root->reservedBytes(), 0);
+
+  const auto expectAllocateFails = [&](const std::function<void()>& allocate) {
+    VELOX_ASSERT_RUNTIME_THROW_CODE(
+        allocate(),
+        error_code::kMemAllocError,
+        "CustomMemoryResource has no allocator (accounting-only): gpu");
+    EXPECT_EQ(leaf->usedBytes(), 0);
+    EXPECT_EQ(leaf->reservedBytes(), 0);
+    EXPECT_EQ(root->reservedBytes(), 0);
+  };
+  {
+    SCOPED_TRACE("allocate");
+    expectAllocateFails([&]() { leaf->allocate(64); });
+  }
+  {
+    SCOPED_TRACE("allocateZeroFilled");
+    expectAllocateFails([&]() { leaf->allocateZeroFilled(1, 64); });
+  }
+  {
+    SCOPED_TRACE("allocateNonContiguous");
+    Allocation allocation;
+    expectAllocateFails([&]() { leaf->allocateNonContiguous(1, allocation); });
+  }
+  {
+    SCOPED_TRACE("allocateContiguous");
+    ContiguousAllocation allocation;
+    expectAllocateFails([&]() { leaf->allocateContiguous(1, allocation); });
+  }
+}
+
+// A resource without an arbitrator grants each root pool its full capacity up
+// front, and the pool can never grow beyond it.
+TEST_F(CustomMemoryPoolTest, noArbitratorCapacityIsFixed) {
+  constexpr int64_t kCapacity = 16L << 20;
+  MemoryAllocator::Options allocatorOptions;
+  allocatorOptions.capacity = kCapacity;
+  auto resource =
+      std::make_shared<CustomMemoryResource>(CustomMemoryResource::Options{
+          .tag = "host",
+          .maxCapacity = kCapacity,
+          .allocator = std::make_shared<MallocAllocator>(allocatorOptions),
+      });
+  auto* manager = memoryManager();
+  auto defaultRoot = manager->addRootPool("q-fixed.default");
+  const auto defaultCapacity = defaultRoot->capacity();
+
+  auto root = manager->addCustomRootPool("q-fixed.host", resource);
+  EXPECT_EQ(root->capacity(), kCapacity);
+  auto leaf = root->addLeafChild("leaf");
+
+  void* buffer = leaf->allocate(1L << 20);
+  EXPECT_EQ(leaf->usedBytes(), 1L << 20);
+  leaf->free(buffer, 1L << 20);
+
+  VELOX_ASSERT_RUNTIME_THROW_CODE(
+      leaf->allocate(2 * kCapacity),
+      error_code::kMemCapExceeded,
+      "Exceeded memory pool capacity");
+  EXPECT_EQ(leaf->usedBytes(), 0);
+  EXPECT_EQ(leaf->reservedBytes(), 0);
+  EXPECT_EQ(root->capacity(), kCapacity);
+  EXPECT_EQ(defaultRoot->capacity(), defaultCapacity);
+}
+
 TEST_F(CustomMemoryPoolTest, builderRejectsBadInputs) {
   auto* manager = memoryManager();
   registry_->insert("gpu", makeResource("gpu"));
@@ -165,6 +253,25 @@ TEST_F(CustomMemoryPoolTest, addCustomPoolDirectly) {
 TEST_F(CustomMemoryPoolTest, addCustomRootPoolRejectsNullResource) {
   auto* manager = memoryManager();
   EXPECT_THROW(manager->addCustomRootPool("q.null", nullptr), VeloxUserError);
+}
+
+TEST_F(CustomMemoryPoolTest, noReclaimerFactory) {
+  MemoryAllocator::Options allocatorOptions;
+  allocatorOptions.capacity = 1L << 30;
+  auto resource =
+      std::make_shared<CustomMemoryResource>(CustomMemoryResource::Options{
+          .tag = "device",
+          .allocator = std::make_shared<MallocAllocator>(allocatorOptions),
+          .arbitrator = MemoryArbitrator::create({}),
+      });
+  auto root =
+      memoryManager()->addCustomRootPool("q-no-reclaimer.device", resource);
+  EXPECT_EQ(root->reclaimer(), nullptr);
+  auto aggregate = root->addAggregateChild("agg", resource->newReclaimer());
+  EXPECT_EQ(aggregate->reclaimer(), nullptr);
+
+  MemoryReclaimer::Stats stats;
+  EXPECT_EQ(root->reclaim(1L << 20, 0, stats), 0);
 }
 
 namespace {

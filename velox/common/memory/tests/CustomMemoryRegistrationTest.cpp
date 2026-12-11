@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/CustomMemoryResource.h"
 #include "velox/common/memory/CustomMemoryResourceRegistry.h"
@@ -66,6 +68,55 @@ TEST(CustomMemoryRegistration, constructorRejectsInvalidFields) {
   VELOX_ASSERT_THROW(
       CustomMemoryResource("tag", allocator, arbitrator, nullptr),
       "CustomMemoryResource reclaimerFactory is null for tag: tag");
+}
+
+TEST(CustomMemoryRegistration, optionsRequiresOnlyTag) {
+  CustomMemoryResource resource({.tag = "tag"});
+  EXPECT_FALSE(resource.hasAllocator());
+  EXPECT_FALSE(resource.hasArbitrator());
+  EXPECT_FALSE(resource.hasReclaimerFactory());
+  EXPECT_NE(resource.allocator(), nullptr);
+  ASSERT_NE(resource.arbitrator(), nullptr);
+  EXPECT_EQ(resource.arbitrator()->kind(), "NOOP");
+  EXPECT_EQ(resource.newReclaimer().get(), nullptr);
+  EXPECT_EQ(resource.maxCapacity(), std::numeric_limits<int64_t>::max());
+
+  VELOX_ASSERT_THROW(
+      CustomMemoryResource({.tag = ""}), "CustomMemoryResource tag is empty");
+}
+
+TEST(CustomMemoryRegistration, optionsWithAllParts) {
+  auto allocator = makeAllocator();
+  std::shared_ptr<MemoryArbitrator> arbitrator = MemoryArbitrator::create({});
+  CustomMemoryResource resource({
+      .tag = "tag",
+      .maxCapacity = 1L << 20,
+      .allocator = allocator,
+      .arbitrator = arbitrator,
+      .reclaimerFactory = makeReclaimerFactory(),
+  });
+  EXPECT_TRUE(resource.hasAllocator());
+  EXPECT_TRUE(resource.hasArbitrator());
+  EXPECT_TRUE(resource.hasReclaimerFactory());
+  EXPECT_EQ(resource.allocator(), allocator.get());
+  EXPECT_EQ(resource.arbitrator(), arbitrator.get());
+  EXPECT_NE(resource.newReclaimer().get(), nullptr);
+  EXPECT_EQ(resource.maxCapacity(), 1L << 20);
+}
+
+// A resource built without an allocator or arbitrator owns its stand-ins: they
+// are shared neither with other resources nor with the MemoryManager.
+TEST(CustomMemoryRegistration, standInsAreNotProcessDefaults) {
+  MemoryManager manager{};
+  CustomMemoryResource resource({.tag = "resource"});
+  CustomMemoryResource otherResource({.tag = "other"});
+
+  EXPECT_NE(resource.allocator(), otherResource.allocator());
+  EXPECT_NE(resource.arbitrator(), otherResource.arbitrator());
+  for (const auto* tagOnlyResource : {&resource, &otherResource}) {
+    EXPECT_NE(tagOnlyResource->allocator(), manager.allocator());
+    EXPECT_NE(tagOnlyResource->arbitrator(), manager.arbitrator());
+  }
 }
 
 TEST(CustomMemoryRegistration, insertAndFindOnIsolatedRegistry) {

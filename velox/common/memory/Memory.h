@@ -225,11 +225,13 @@ class MemoryManager {
           std::nullopt);
 
   /// Creates a root memory pool backed by 'resource'. The pool's capacity
-  /// comes from 'resource->maxCapacity'; its reclaimer comes from
-  /// 'resource->reclaimerFactory()'; its allocator and arbitrator are
-  /// borrowed from 'resource->allocator' and 'resource->arbitrator'. The
-  /// caller (typically via CustomMemoryResourceRegistry) is responsible
-  /// for keeping 'resource' alive while the pool exists.
+  /// comes from 'resource->maxCapacity()'; its reclaimer comes from
+  /// 'resource->newReclaimer()' and is null if the resource has no reclaimer
+  /// factory; its allocator and arbitrator are borrowed from
+  /// 'resource->allocator()' and 'resource->arbitrator()', which are the
+  /// resource's own stand-ins for parts it was built without. The caller
+  /// (typically via CustomMemoryResourceRegistry) is responsible for keeping
+  /// 'resource' alive while the pool exists.
   std::shared_ptr<MemoryPool> addCustomRootPool(
       const std::string& name,
       std::shared_ptr<CustomMemoryResource> resource,
