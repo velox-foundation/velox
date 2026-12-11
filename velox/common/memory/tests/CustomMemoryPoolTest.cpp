@@ -17,6 +17,9 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <functional>
+
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/CustomMemoryResource.h"
 #include "velox/common/memory/CustomMemoryResourceRegistry.h"
 #include "velox/common/memory/MallocAllocator.h"
@@ -49,6 +52,59 @@ class CustomMemoryPoolTest : public testing::Test {
   void SetUp() override {
     MemoryManager::testingSetInstance(MemoryManager::Options{});
     registry_ = CustomMemoryResourceRegistry::createRegistry(nullptr);
+  }
+
+  static constexpr int64_t kAccountingCapacity = 16L << 20;
+
+  // Pools of an accounting-only resource. Members are destroyed in reverse
+  // order: the leaf first, the resource last.
+  struct AccountingOnlyPools {
+    std::shared_ptr<CustomMemoryResource> resource;
+    std::shared_ptr<MemoryPool> root;
+    std::shared_ptr<MemoryPool> leaf;
+  };
+
+  // Builds a resource without an allocator, a root pool of
+  // 'kAccountingCapacity' named 'rootName' on 'manager', and a leaf under it.
+  static AccountingOnlyPools makeAccountingOnlyPools(
+      MemoryManager& manager,
+      const std::string& rootName) {
+    AccountingOnlyPools pools;
+    pools.resource =
+        std::make_shared<CustomMemoryResource>(CustomMemoryResource::Options{
+            .tag = "gpu", .maxCapacity = kAccountingCapacity});
+    pools.root = manager.addCustomRootPool(rootName, pools.resource);
+    pools.leaf = pools.root->addLeafChild("leaf");
+    return pools;
+  }
+
+  // Expects 'call' to fail because the pool it uses is accounting-only.
+  static void expectAccountingOnlyError(
+      const std::function<void()>& call,
+      const std::string& operation) {
+    VELOX_ASSERT_RUNTIME_THROW_CODE(
+        call(),
+        error_code::kInvalidState,
+        fmt::format(
+            "{} is not supported by an accounting-only memory pool",
+            operation));
+  }
+
+  // Expects 'call' on 'pools.leaf' to fail for 'operation' without changing
+  // the leaf's usage, reservation or counters, or the root's reservation.
+  static void expectNotSupported(
+      const AccountingOnlyPools& pools,
+      const std::string& operation,
+      const std::function<void()>& call) {
+    SCOPED_TRACE(operation);
+    const auto statsBefore = pools.leaf->stats();
+    expectAccountingOnlyError(call, operation);
+    const auto statsAfter = pools.leaf->stats();
+    EXPECT_EQ(statsAfter.numAllocs, statsBefore.numAllocs);
+    EXPECT_EQ(statsAfter.numFrees, statsBefore.numFrees);
+    EXPECT_EQ(pools.leaf->usedBytes(), 0);
+    EXPECT_EQ(pools.leaf->reservedBytes(), 0);
+    EXPECT_EQ(pools.root->reservedBytes(), 0);
   }
 
   std::shared_ptr<CustomMemoryResourceRegistry::Registry> registry_;
@@ -126,6 +182,184 @@ TEST_F(CustomMemoryPoolTest, customPoolDispatchesToResourceAllocator) {
       expectedAllocator);
 }
 
+// A resource without an allocator gives pools with no allocator, inherited by
+// every child.
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolHasNoAllocator) {
+  auto pools = makeAccountingOnlyPools(*memoryManager(), "q-none.gpu");
+  EXPECT_EQ(pools.root->capacity(), kAccountingCapacity);
+  auto aggregate = pools.root->addAggregateChild("aggregate");
+  auto grandchild = aggregate->addLeafChild("grandchild");
+  for (const auto* pool :
+       {pools.root.get(),
+        pools.leaf.get(),
+        aggregate.get(),
+        grandchild.get()}) {
+    SCOPED_TRACE(pool->name());
+    EXPECT_EQ(
+        static_cast<const MemoryPoolImpl*>(pool)->testingAllocator(), nullptr);
+  }
+  expectAccountingOnlyError([&]() { grandchild->allocate(64); }, "allocate");
+}
+
+// The pool's description names no allocator kind.
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolToString) {
+  auto pools = makeAccountingOnlyPools(*memoryManager(), "q-string.gpu");
+  EXPECT_NE(pools.leaf->toString().find("NONE"), std::string::npos);
+  EXPECT_EQ(pools.leaf->toString().find("MALLOC"), std::string::npos);
+}
+
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolReserves) {
+  auto pools = makeAccountingOnlyPools(*memoryManager(), "q-reserve.gpu");
+  ASSERT_TRUE(pools.leaf->maybeReserve(1024));
+  EXPECT_GT(pools.root->reservedBytes(), 0);
+  pools.leaf->release();
+  EXPECT_EQ(pools.root->reservedBytes(), 0);
+}
+
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolAccountsExternalMemory) {
+  auto pools = makeAccountingOnlyPools(*memoryManager(), "q-external.gpu");
+  pools.leaf->reportExternalAllocation(1024);
+  EXPECT_EQ(pools.leaf->usedBytes(), 1024);
+  EXPECT_GT(pools.root->reservedBytes(), 0);
+  pools.leaf->reportExternalFree(1024);
+  EXPECT_EQ(pools.leaf->usedBytes(), 0);
+  EXPECT_EQ(pools.root->reservedBytes(), 0);
+}
+
+// Every call that needs an allocator fails up front.
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolRejectsAllocatorCalls) {
+  auto pools = makeAccountingOnlyPools(*memoryManager(), "q-reject.gpu");
+  auto& leaf = *pools.leaf;
+  // Passed to the free calls, which fail before they use it.
+  char buffer[64];
+  Allocation allocation;
+  ContiguousAllocation contiguousAllocation;
+  expectNotSupported(pools, "allocate", [&]() { leaf.allocate(64); });
+  expectNotSupported(
+      pools, "allocateZeroFilled", [&]() { leaf.allocateZeroFilled(1, 64); });
+  expectNotSupported(
+      pools, "reallocate", [&]() { leaf.reallocate(nullptr, 0, 64); });
+  expectNotSupported(
+      pools, "allocateAligned", [&]() { leaf.allocateAligned(64, 64); });
+  expectNotSupported(pools, "allocateNonContiguous", [&]() {
+    leaf.allocateNonContiguous(1, allocation);
+  });
+  expectNotSupported(pools, "allocateContiguous", [&]() {
+    leaf.allocateContiguous(1, contiguousAllocation);
+  });
+  expectNotSupported(pools, "growContiguous", [&]() {
+    leaf.growContiguous(1, contiguousAllocation);
+  });
+  expectNotSupported(pools, "free", [&]() { leaf.free(buffer, 64); });
+  expectNotSupported(
+      pools, "freeAligned", [&]() { leaf.freeAligned(buffer, 64, 64); });
+  expectNotSupported(pools, "sizeClasses", [&]() { leaf.sizeClasses(); });
+  expectNotSupported(
+      pools, "largestSizeClass", [&]() { leaf.largestSizeClass(); });
+}
+
+// Freeing pages that an ordinary pool allocated fails and leaves them with
+// their owner.
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolRejectsFreeOfAllocation) {
+  auto owner = memoryManager()->addLeafPool("owner");
+  auto pools = makeAccountingOnlyPools(*memoryManager(), "q-free.gpu");
+  Allocation allocation;
+  owner->allocateNonContiguous(1, allocation);
+  expectNotSupported(pools, "freeNonContiguous", [&]() {
+    pools.leaf->freeNonContiguous(allocation);
+  });
+  EXPECT_FALSE(allocation.empty());
+  owner->freeNonContiguous(allocation);
+
+  ContiguousAllocation contiguousAllocation;
+  owner->allocateContiguous(1, contiguousAllocation);
+  expectNotSupported(pools, "freeContiguous", [&]() {
+    pools.leaf->freeContiguous(contiguousAllocation);
+  });
+  EXPECT_FALSE(contiguousAllocation.empty());
+  owner->freeContiguous(contiguousAllocation);
+}
+
+// An accounting-only pool never holds pages, so freeing an empty allocation is
+// a no-op.
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolIgnoresFreeOfEmptyAllocation) {
+  auto pools = makeAccountingOnlyPools(*memoryManager(), "q-empty.gpu");
+  const auto numFrees = pools.leaf->stats().numFrees;
+  Allocation allocation;
+  ContiguousAllocation contiguousAllocation;
+  pools.leaf->freeNonContiguous(allocation);
+  pools.leaf->freeContiguous(contiguousAllocation);
+  EXPECT_EQ(pools.leaf->stats().numFrees, numFrees);
+}
+
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolRefusesTransfer) {
+  auto pools = makeAccountingOnlyPools(*memoryManager(), "q-transfer.gpu");
+  auto otherLeaf = pools.root->addLeafChild("otherLeaf");
+  // Not used: the transfer is refused first.
+  char buffer[64];
+  EXPECT_FALSE(pools.leaf->transferTo(otherLeaf.get(), buffer, 64));
+}
+
+// With coreOnAllocationFailureEnabled set, a stray allocate on an
+// accounting-only pool still throws instead of dumping core.
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolWithCoreOnAllocationFailure) {
+  MemoryManager::Options options;
+  options.coreOnAllocationFailureEnabled = true;
+  MemoryManager manager{options};
+  auto pools = makeAccountingOnlyPools(manager, "q-core.gpu");
+  expectAccountingOnlyError([&]() { pools.leaf->allocate(64); }, "allocate");
+}
+
+// An accounting-only pool has no allocator, so options that also name a custom
+// allocator are rejected.
+TEST_F(CustomMemoryPoolTest, accountingOnlyPoolRejectsCustomAllocator) {
+  auto* manager = memoryManager();
+  VELOX_ASSERT_THROW(
+      std::make_shared<MemoryPoolImpl>(
+          manager,
+          "accounting-only-with-allocator",
+          MemoryPool::Kind::kAggregate,
+          nullptr,
+          nullptr,
+          MemoryPool::Options{
+              .customAllocator = manager->allocator(), .accountingOnly = true}),
+      "An accounting-only memory pool cannot have a custom allocator");
+}
+
+// A resource without an arbitrator grants each root pool its full capacity up
+// front, and the pool can never grow beyond it.
+TEST_F(CustomMemoryPoolTest, noArbitratorCapacityIsFixed) {
+  constexpr int64_t kCapacity = 16L << 20;
+  MemoryAllocator::Options allocatorOptions;
+  allocatorOptions.capacity = kCapacity;
+  auto resource =
+      std::make_shared<CustomMemoryResource>(CustomMemoryResource::Options{
+          .tag = "host",
+          .maxCapacity = kCapacity,
+          .allocator = std::make_shared<MallocAllocator>(allocatorOptions),
+      });
+  auto* manager = memoryManager();
+  auto defaultRoot = manager->addRootPool("q-fixed.default");
+  const auto defaultCapacity = defaultRoot->capacity();
+
+  auto root = manager->addCustomRootPool("q-fixed.host", resource);
+  EXPECT_EQ(root->capacity(), kCapacity);
+  auto leaf = root->addLeafChild("leaf");
+
+  void* buffer = leaf->allocate(1L << 20);
+  EXPECT_EQ(leaf->usedBytes(), 1L << 20);
+  leaf->free(buffer, 1L << 20);
+
+  VELOX_ASSERT_RUNTIME_THROW_CODE(
+      leaf->allocate(2 * kCapacity),
+      error_code::kMemCapExceeded,
+      "Exceeded memory pool capacity");
+  EXPECT_EQ(leaf->usedBytes(), 0);
+  EXPECT_EQ(leaf->reservedBytes(), 0);
+  EXPECT_EQ(root->capacity(), kCapacity);
+  EXPECT_EQ(defaultRoot->capacity(), defaultCapacity);
+}
+
 TEST_F(CustomMemoryPoolTest, builderRejectsBadInputs) {
   auto* manager = memoryManager();
   registry_->insert("gpu", makeResource("gpu"));
@@ -165,6 +399,25 @@ TEST_F(CustomMemoryPoolTest, addCustomPoolDirectly) {
 TEST_F(CustomMemoryPoolTest, addCustomRootPoolRejectsNullResource) {
   auto* manager = memoryManager();
   EXPECT_THROW(manager->addCustomRootPool("q.null", nullptr), VeloxUserError);
+}
+
+TEST_F(CustomMemoryPoolTest, noReclaimerFactory) {
+  MemoryAllocator::Options allocatorOptions;
+  allocatorOptions.capacity = 1L << 30;
+  auto resource =
+      std::make_shared<CustomMemoryResource>(CustomMemoryResource::Options{
+          .tag = "device",
+          .allocator = std::make_shared<MallocAllocator>(allocatorOptions),
+          .arbitrator = MemoryArbitrator::create({}),
+      });
+  auto root =
+      memoryManager()->addCustomRootPool("q-no-reclaimer.device", resource);
+  EXPECT_EQ(root->reclaimer(), nullptr);
+  auto aggregate = root->addAggregateChild("agg", resource->newReclaimer());
+  EXPECT_EQ(aggregate->reclaimer(), nullptr);
+
+  MemoryReclaimer::Stats stats;
+  EXPECT_EQ(root->reclaim(1L << 20, 0, stats), 0);
 }
 
 namespace {
