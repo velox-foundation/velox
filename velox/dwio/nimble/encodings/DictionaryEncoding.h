@@ -472,6 +472,20 @@ class ForwardingIndicesHook : public velox::ValueHook {
   velox::ValueHook* target_;
 };
 
+/// Decodes the indices of 'indicesEncoding' for the rows of 'rows' from
+/// 'rowIndex' on, and passes them to 'hook'. Defined in DictionaryEncoding.cpp
+/// for both densities, so that the index decoders of the fused read compile
+/// once there instead of in every file that instantiates
+/// DictionaryEncoding<T>::readWithVisitor().
+template <bool kIsDense>
+void readFusedDictionaryIndices(
+    Encoding& indicesEncoding,
+    ForwardingIndicesHook& hook,
+    velox::dwio::common::SelectiveColumnReader* reader,
+    const velox::RowSet& rows,
+    vector_size_t rowIndex,
+    ReadWithVisitorParams& params);
+
 /// Fuses index decoding with dictionary translation and filtering. Index
 /// decoders pass indices to the dictionary visitor through
 /// ForwardingIndicesHook instead of staging them in a buffer, and index batches
@@ -717,21 +731,13 @@ void DictionaryEncoding<T>::readWithVisitor(
       detail::FusedDictionaryIndicesHook<DictionaryVisitor> dictionaryHook{
           dictionaryVisitor, alphabet_.size()};
       detail::ForwardingIndicesHook indicesHook{dictionaryHook};
-      using IndicesExtract =
-          velox::dwio::common::ExtractToHook<detail::ForwardingIndicesHook>;
-      velox::common::AlwaysTrue indicesFilter;
-      DecoderVisitor<
-          int32_t,
-          velox::common::AlwaysTrue,
-          IndicesExtract,
-          V::dense>
-          indicesVisitor{
-              indicesFilter,
-              &visitor.reader(),
-              velox::RowSet(visitor.rows(), visitor.numRows()),
-              IndicesExtract(&indicesHook)};
-      indicesVisitor.setRowIndex(visitor.rowIndex());
-      callReadWithVisitor(*indicesEncoding_, indicesVisitor, params);
+      detail::readFusedDictionaryIndices<V::dense>(
+          *indicesEncoding_,
+          indicesHook,
+          &visitor.reader(),
+          velox::RowSet(visitor.rows(), visitor.numRows()),
+          visitor.rowIndex(),
+          params);
       dictionaryHook.processTrailingNulls();
       visitor.setRowIndex(dictionaryVisitor.rowIndex());
 

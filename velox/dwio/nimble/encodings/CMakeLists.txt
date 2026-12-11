@@ -30,6 +30,7 @@ add_library(
   ALPEncoding.cpp
   ALPRDEncoding.cpp
   ConstantEncoding.cpp
+  DictionaryEncoding.cpp
   EncodingSliceFactory.cpp
   FsstEncoding.cpp
   HuffmanEncoding.h
