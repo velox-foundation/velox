@@ -536,6 +536,7 @@ target_link_libraries(
   Folly::folly
   GTest::gtest
   GTest::gtest_main
+  GTest::gmock
 )
 
 velox_add_library(velox_aggregate_registry_util INTERFACE HEADERS AggregateRegistryTestUtil.h)
