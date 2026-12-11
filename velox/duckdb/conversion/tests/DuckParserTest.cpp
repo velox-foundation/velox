@@ -14,6 +14,11 @@
  * limitations under the License.
  */
 #include "velox/duckdb/conversion/DuckParser.h"
+
+#include <limits>
+
+#include <fmt/format.h>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/PlanNode.h"
 #include "velox/functions/prestosql/types/JsonRegistration.h"
@@ -154,6 +159,113 @@ TEST(DuckParserTest, aggregatesWithMasks) {
   EXPECT_EQ(
       "array_agg(\"x\") FILTER(WHERE \"m\")",
       parseAgg("array_agg(x) filter (where m)"));
+}
+
+TEST(DuckParserTest, aggregateTypedLiterals) {
+  struct TestCase {
+    std::string typeName;
+    std::string text;
+    TypePtr type;
+    Variant value;
+  };
+  for (const bool parseIntegerAsBigint : {false, true}) {
+    ParseOptions options;
+    options.parseIntegerAsBigint = parseIntegerAsBigint;
+    SCOPED_TRACE(parseIntegerAsBigint);
+    for (const auto& test : {
+             TestCase{"TINYINT", "-128", TINYINT(), Variant(int8_t{-128})},
+             TestCase{"TINYINT", "127", TINYINT(), Variant(int8_t{127})},
+             TestCase{
+                 "SMALLINT", "-32768", SMALLINT(), Variant(int16_t{-32'768})},
+             TestCase{
+                 "SMALLINT", "32767", SMALLINT(), Variant(int16_t{32'767})},
+             TestCase{
+                 "INTEGER",
+                 "-2147483648",
+                 INTEGER(),
+                 Variant(std::numeric_limits<int32_t>::min())},
+             TestCase{
+                 "INTEGER",
+                 "2147483647",
+                 INTEGER(),
+                 Variant(std::numeric_limits<int32_t>::max())},
+             TestCase{
+                 "BIGINT",
+                 "-9223372036854775808",
+                 BIGINT(),
+                 Variant(std::numeric_limits<int64_t>::min())},
+             TestCase{
+                 "BIGINT",
+                 "9223372036854775807",
+                 BIGINT(),
+                 Variant(std::numeric_limits<int64_t>::max())},
+             TestCase{"REAL", "1.25", REAL(), Variant(1.25f)},
+             TestCase{"DOUBLE", "1.25", DOUBLE(), Variant(1.25)},
+             TestCase{"BOOLEAN", "true", BOOLEAN(), Variant(true)},
+             TestCase{"BOOLEAN", "false", BOOLEAN(), Variant(false)},
+         }) {
+      for (const auto& literal : {
+               fmt::format("{} '{}'", test.typeName, test.text),
+               fmt::format("CAST('{}' AS {})", test.text, test.typeName),
+           }) {
+        SCOPED_TRACE(literal);
+        const auto call =
+            parseAggregateExpr(fmt::format("array_agg({})", literal), options);
+        const auto* constant = call->inputs()[0]->as<core::ConstantExpr>();
+        ASSERT_NE(constant, nullptr);
+        EXPECT_EQ(*test.type, *constant->type());
+        EXPECT_EQ(test.value, constant->value());
+      }
+    }
+  }
+
+  EXPECT_EQ(
+      "array_agg(DISTINCT 4) FILTER(WHERE \"m\") AS result",
+      parseAgg("array_agg(distinct INTEGER '4') filter (where m) as result"));
+  EXPECT_EQ(
+      "array_agg(4) ORDER BY \"x\" ASC NULLS LAST",
+      parseAgg("array_agg(INTEGER '4' order by x)"));
+}
+
+TEST(DuckParserTest, aggregateAndWindowCastsRemainExpressions) {
+  registerTimestampWithTimeZoneType();
+  const ParseOptions options;
+  for (const auto* expression : {
+           "CAST('+1' AS INTEGER)",
+           "CAST('001' AS INTEGER)",
+           "CAST(' 1' AS INTEGER)",
+           "CAST('1 ' AS INTEGER)",
+           "CAST('-0' AS INTEGER)",
+           "CAST('1.2' AS INTEGER)",
+           "CAST('-1.8' AS INTEGER)",
+           "CAST('1x' AS INTEGER)",
+           "CAST('invalid' AS INTEGER)",
+           "CAST('2147483648' AS INTEGER)",
+           "CAST('-2147483649' AS INTEGER)",
+           "CAST('9223372036854775808' AS BIGINT)",
+           "CAST('-9223372036854775809' AS BIGINT)",
+           "CAST('1.250' AS REAL)",
+           "CAST('1e100' AS REAL)",
+           "CAST('1e9999' AS DOUBLE)",
+           "CAST('TRUE' AS BOOLEAN)",
+           "CAST('2020-01-01' AS TIMESTAMP)",
+           "CAST('0' AS TIMESTAMP WITH TIME ZONE)",
+           "CAST('125' AS DECIMAL(5, 2))",
+           "CAST(c0 AS INTEGER)",
+           "TRY_CAST('4' AS INTEGER)",
+           "TRY_CAST('invalid' AS INTEGER)",
+       }) {
+    SCOPED_TRACE(expression);
+    const auto scalar = parseExpr(expression);
+    const auto aggregate =
+        parseAggregateExpr(fmt::format("array_agg({})", expression), options);
+    const auto window = parseWindowExpr(
+        fmt::format("first_value({}) over ()", expression), options);
+    for (const auto& input : {aggregate->inputs()[0], window->inputs()[0]}) {
+      ASSERT_NE(input->as<core::CastExpr>(), nullptr);
+      EXPECT_EQ(scalar->toString(), input->toString());
+    }
+  }
 }
 
 TEST(DuckParserTest, distinctAggregates) {
@@ -697,6 +809,27 @@ TEST(DuckParserTest, windowWithIntegerConstant) {
   auto constant = std::dynamic_pointer_cast<const core::ConstantExpr>(param);
   ASSERT_TRUE(constant != nullptr) << param->toString() << " is not a constant";
   EXPECT_EQ(*constant->type(), *INTEGER());
+
+  for (const bool parseIntegerAsBigint : {false, true}) {
+    options.parseIntegerAsBigint = parseIntegerAsBigint;
+    SCOPED_TRACE(parseIntegerAsBigint);
+    for (const auto* expression : {
+             "nth_value(x, INTEGER '3') over ()",
+             "nth_value(x, CAST('3' AS INTEGER)) over ()",
+             "lead(x, INTEGER '3', CAST('3' AS INTEGER)) over ()",
+             "lag(x, CAST('3' AS INTEGER), INTEGER '3') over ()",
+         }) {
+      SCOPED_TRACE(expression);
+      const auto call = parseWindowExpr(expression, options);
+      ASSERT_GE(call->inputs().size(), 2);
+      for (size_t i = 1; i < call->inputs().size(); ++i) {
+        const auto* input = call->inputs()[i]->as<core::ConstantExpr>();
+        ASSERT_NE(input, nullptr);
+        EXPECT_EQ(*INTEGER(), *input->type());
+        EXPECT_EQ(Variant(int32_t{3}), input->value());
+      }
+    }
+  }
 }
 
 TEST(DuckParserTest, parseScalarOrWindowExpr) {

@@ -20,6 +20,7 @@
 #include "velox/type/Variant.h"
 
 #include <algorithm>
+#include <string_view>
 
 #include <duckdb.hpp> // @manual
 #include <duckdb/parser/expression/between_expression.hpp> // @manual
@@ -36,6 +37,7 @@
 #include <duckdb/parser/parser.hpp> // @manual
 #include <duckdb/parser/parser_options.hpp> // @manual
 #include <fmt/format.h>
+#include <folly/Conv.h>
 
 namespace facebook::velox::duckdb {
 
@@ -1044,6 +1046,70 @@ bool isNullsFirst(
 
   VELOX_UNREACHABLE();
 }
+
+template <typename T>
+std::optional<Variant> tryParseCanonicalLiteral(
+    const TypePtr& type,
+    std::string_view text) {
+  const auto parsed = folly::tryTo<T>(text);
+  if (!parsed.hasValue()) {
+    return std::nullopt;
+  }
+  Variant value(parsed.value());
+  // Keep non-canonical spellings on the runtime cast path.
+  if (value.toStringAsVector(type) != text) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+std::optional<Variant> tryParseCanonicalLiteral(
+    const TypePtr& type,
+    std::string_view text) {
+  // Logical types can share physical kinds but require their own casts.
+  if (!type->isIntegral() && type != BOOLEAN() && type != REAL() &&
+      type != DOUBLE()) {
+    return std::nullopt;
+  }
+  switch (type->kind()) {
+    case TypeKind::BOOLEAN:
+      if (text == "true" || text == "false") {
+        return Variant(text == "true");
+      }
+      return std::nullopt;
+    case TypeKind::TINYINT:
+      return tryParseCanonicalLiteral<int8_t>(type, text);
+    case TypeKind::SMALLINT:
+      return tryParseCanonicalLiteral<int16_t>(type, text);
+    case TypeKind::INTEGER:
+      return tryParseCanonicalLiteral<int32_t>(type, text);
+    case TypeKind::BIGINT:
+      return tryParseCanonicalLiteral<int64_t>(type, text);
+    case TypeKind::REAL:
+      return tryParseCanonicalLiteral<float>(type, text);
+    case TypeKind::DOUBLE:
+      return tryParseCanonicalLiteral<double>(type, text);
+    default:
+      return std::nullopt;
+  }
+}
+
+void foldCanonicalLiterals(std::vector<core::ExprPtr>& inputs) {
+  for (auto& input : inputs) {
+    const auto* cast = input->as<core::CastExpr>();
+    if (cast == nullptr || cast->isTryCast()) {
+      continue;
+    }
+    const auto* constant = cast->input()->as<core::ConstantExpr>();
+    if (constant != nullptr && constant->type()->isVarchar()) {
+      if (auto value = tryParseCanonicalLiteral(
+              cast->type(), constant->value().value<TypeKind::VARCHAR>())) {
+        input = std::make_shared<const core::ConstantExpr>(
+            cast->type(), std::move(*value), input->alias());
+      }
+    }
+  }
+}
 } // namespace
 
 parse::OrderByClause parseOrderByExpr(const std::string& exprString) {
@@ -1093,9 +1159,11 @@ core::AggregateCallExprPtr parseAggregateExpr(
   }
 
   auto* call = callExpr->as<core::CallExpr>();
+  auto inputs = call->inputs();
+  foldCanonicalLiterals(inputs);
   return std::make_shared<core::AggregateCallExpr>(
       call->name(),
-      call->inputs(),
+      std::move(inputs),
       functionExpr.distinct,
       std::move(filter),
       std::move(orderBy),
@@ -1171,6 +1239,7 @@ core::WindowCallExprPtr buildWindowCallExpr(
   if (windowExpr.default_expr) {
     params.emplace_back(parseExpr(*windowExpr.default_expr, options));
   }
+  foldCanonicalLiterals(params);
 
   core::ExprPtr startValue;
   if (windowExpr.start_expr) {
