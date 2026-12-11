@@ -81,7 +81,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_aggregation_test
   SOURCES Main.cpp AggregationTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_vector_fuzzer
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_vector_fuzzer velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
@@ -100,6 +100,27 @@ velox_add_cudf_test(
   NAME velox_cudf_batch_concat_test
   SOURCES Main.cpp BatchConcatTest.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS}
+)
+
+# bits::countBits and bits::forEachWord on the device. gpu_shadows/ must precede
+# the Velox root, and --diag-error=20011 fails the build on host-only calls from
+# device code.
+velox_add_cudf_test(
+  NAME velox_cudf_bit_util_device_test
+  SOURCES BitUtilDeviceTest.cu
+  LIBS cudf::cudf Folly::folly
+)
+set_target_properties(velox_cudf_bit_util_device_test PROPERTIES CUDA_STANDARD 20)
+target_include_directories(
+  velox_cudf_bit_util_device_test
+  BEFORE
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../functions/gpu_shadows
+)
+target_compile_options(
+  velox_cudf_bit_util_device_test
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=20011>
 )
 
 velox_add_cudf_test(
@@ -148,11 +169,12 @@ velox_add_cudf_test(
 )
 velox_cudf_use_gpu_shadows(velox_cudf_decimal_arithmetic_device_test)
 
-# Host-only checks of the GpuExec type resolver and GpuTimestamp.
+# Host-only checks of the GpuExec type resolver, GpuTimestamp and the
+# custom-type view.
 velox_add_cudf_test(
   NAME velox_cudf_gpu_types_test
   SOURCES GpuTypesTest.cpp
-  LIBS Folly::folly fmt::fmt
+  LIBS Folly::folly fmt::fmt velox_type velox_type_tz
 )
 
 # Compile-only test that nvcc, with gpu_shadows/ ahead of the Velox source
@@ -166,6 +188,48 @@ add_library(velox_cudf_gpu_shadow_compile_test OBJECT GpuShadowCompileTest.cu)
 set_target_properties(velox_cudf_gpu_shadow_compile_test PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 velox_cudf_use_gpu_shadows(velox_cudf_gpu_shadow_compile_test)
 target_link_libraries(velox_cudf_gpu_shadow_compile_test PRIVATE Folly::folly fmt::fmt)
+
+# Test-only GPU simple functions over types the production registrations do
+# not cover yet, compiled as velox_cudf_gpu_simple_functions is: against the GPU
+# shadows, without separable compilation.
+add_library(velox_cudf_gpu_test_functions GpuTestFunctions.cu)
+velox_add_test_headers(velox_cudf_gpu_test_functions GpuTestFunctions.h)
+set_target_properties(
+  velox_cudf_gpu_test_functions
+  PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON
+)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_test_functions)
+target_link_libraries(
+  velox_cudf_gpu_test_functions
+  PRIVATE cudf::cudf velox_cudf_gpu_function_bridge
+)
+
+# GPU SFI registry, on the host: the launchers are stand-ins that are never
+# invoked. Resolving a call through GpuSfiExpression reaches the expression
+# stack, hence the default test libraries.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_function_registry_test
+  SOURCES GpuFunctionRegistryTest.cpp
+  LIBS
+    velox_cudf_gpu_test_functions
+    velox_cudf_gpu_function_bridge
+    velox_function_registry
+    ${CUDF_TEST_DEFAULT_LIBS}
+    velox_functions_prestosql
+)
+
+# GPU SFI semantics, on the device. Compiled against the GPU shadows like the
+# registrations, so it instantiates the same functions.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_function_semantics_test
+  SOURCES StreamDelay.cu GpuFunctionSemanticsTest.cu
+  LIBS cudf::cudf fmt::fmt
+)
+set_target_properties(
+  velox_cudf_gpu_function_semantics_test
+  PROPERTIES CUDA_SEPARABLE_COMPILATION OFF
+)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_function_semantics_test)
 
 velox_add_cudf_test(
   NAME velox_cudf_enforce_single_row_test
@@ -182,7 +246,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_filter_project_test
   SOURCES Main.cpp FilterProjectTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_test_lib
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_gpu_test_functions velox_functions_test_lib
 )
 
 velox_add_cudf_test(
@@ -212,6 +276,7 @@ velox_add_cudf_test(
     velox_vector_fuzzer
     Folly::folly
     fmt::fmt
+    velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
@@ -236,25 +301,25 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_local_merge_test
   SOURCES Main.cpp LocalMergeTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
   NAME velox_cudf_local_partition_test
   SOURCES Main.cpp LocalPartitionTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
   NAME velox_cudf_mark_distinct_test
   SOURCES Main.cpp MarkDistinctTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS}
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
   NAME velox_cudf_nested_loop_join_test
   SOURCES Main.cpp NestedLoopJoinTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_custom_types_for_testing
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_custom_types_for_testing velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
@@ -266,7 +331,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_order_by_test
   SOURCES Main.cpp OrderByTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
@@ -346,19 +411,19 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_tocudf_selection_test
   SOURCES Main.cpp ToCudfSelectionTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_vector_fuzzer
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_vector_fuzzer velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
   NAME velox_cudf_topn_test
   SOURCES Main.cpp TopNTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt velox_cudf_exec_test_lib
 )
 
 velox_add_cudf_test(
   NAME velox_cudf_topnrownumber_test
   SOURCES Main.cpp TopNRowNumberTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_window fmt::fmt
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_window fmt::fmt velox_cudf_exec_test_lib
 )
 
 # Only built when VELOX_ENABLE_UCX_EXCHANGE is on; without it the ucx-exchange
@@ -374,7 +439,7 @@ endif()
 velox_add_cudf_test(
   NAME velox_cudf_window_test
   SOURCES Main.cpp WindowTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_window
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_window velox_cudf_exec_test_lib
 )
 
 add_subdirectory(iceberg)
