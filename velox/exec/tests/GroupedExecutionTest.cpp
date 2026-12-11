@@ -19,6 +19,7 @@
 #include <utility>
 
 #include <folly/ScopeGuard.h>
+#include <folly/executors/InlineExecutor.h>
 #include <gmock/gmock.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -1371,6 +1372,56 @@ TEST_F(GroupedExecutionTest, groupedExecution) {
   EXPECT_EQ(
       std::unordered_set<int32_t>({1, 3, 5, 8}), getCompletedSplitGroups(task));
   EXPECT_EQ(numRead, numSplits * 10'000);
+}
+
+TEST_F(GroupedExecutionTest, destroyCursorOnTerminationBeforeFirstSplit) {
+  for (const auto state :
+       {TaskState::kCanceled, TaskState::kAborted, TaskState::kFailed}) {
+    SCOPED_TRACE(taskStateString(state));
+    CursorParameters params;
+    params.planNode = tableScanNode(ROW("c0", BIGINT()));
+    params.executionStrategy = core::ExecutionStrategy::kGrouped;
+    params.groupedExecutionLeafNodeIds.emplace(params.planNode->id());
+    params.numSplitGroups = 1;
+    params.queryCtx = core::QueryCtx::create(executor_.get());
+    auto cursor = TaskCursor::create(params);
+    auto deleted = cursor->task()->taskDeletionFuture();
+
+    // No split has arrived, so no driver keeps the task alive.
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    ASSERT_FALSE(cursor->moveNext(&future));
+    ASSERT_TRUE(future.valid());
+    auto resumed = std::move(future)
+                       .via(&folly::InlineExecutor::instance())
+                       .thenValue([&](auto) {
+                         cursor.reset();
+                         EXPECT_FALSE(deleted.isReady());
+                       });
+    auto cleanup = folly::makeGuard([&] {
+      cursor.reset();
+      if (resumed.valid()) {
+        resumed.wait();
+      }
+    });
+
+    switch (state) {
+      case TaskState::kCanceled:
+        cursor->task()->requestCancel().wait();
+        break;
+      case TaskState::kAborted:
+        cursor->task()->requestAbort().wait();
+        break;
+      case TaskState::kFailed:
+        cursor->task()->setError("injected task error");
+        break;
+      default:
+        VELOX_UNREACHABLE();
+    }
+
+    ASSERT_TRUE(resumed.isReady());
+    std::move(resumed).get();
+    EXPECT_TRUE(deleted.isReady());
+  }
 }
 
 TEST_F(GroupedExecutionTest, allGroupSplitsReceivedBeforeTaskStart) {

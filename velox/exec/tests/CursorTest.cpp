@@ -17,13 +17,24 @@
 #include "velox/exec/Cursor.h"
 
 #include <folly/OperationCancelled.h>
+#include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/GlobalExecutor.h>
+#include <folly/executors/InlineExecutor.h>
+#include <folly/executors/ManualExecutor.h>
+#include <folly/futures/Future.h>
 #include <folly/synchronization/Baton.h>
 #include <gmock/gmock.h>
 #include <barrier>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 
@@ -78,6 +89,102 @@ class CursorTest : public OperatorTestBase {
             .planNode();
     params.serialExecution = serialExecution;
     return params;
+  }
+
+  std::unique_ptr<TaskCursor> makeBlockedCursor(
+      folly::ManualExecutor& executor) {
+    auto params = makeParams(/*serialExecution=*/false);
+    params.queryCtx = core::QueryCtx::create(&executor);
+    params.bufferedBytes = 1;
+    auto cursor = TaskCursor::create(params);
+    cursor->start();
+    executor.drain();
+    EXPECT_THAT(
+        cursor->task()->taskStats().numBlockedDrivers,
+        testing::UnorderedElementsAre(
+            testing::Pair(BlockingReason::kWaitForConsumer, 1)));
+    return cursor;
+  }
+
+  static void assertProducerReleased(Task& task) {
+    ASSERT_TRUE(task.allDriversClosedFuture().isReady());
+    const auto& closedDrivers = task.testingDriversClosedByTask();
+    ASSERT_THAT(closedDrivers, testing::SizeIs(1));
+    EXPECT_TRUE(closedDrivers.front().expired());
+  }
+
+  void assertCursorDestroyedInlineWithOwnedExecutor(TaskState terminalState) {
+    constexpr std::chrono::seconds kTimeout{10};
+    constexpr std::string_view kErrorMessage{"injected driver error"};
+    folly::Baton<> driverEntered;
+    folly::Baton<> releaseDriver;
+    std::mutex cursorMutex;
+    auto cursor = TaskCursor::create(makeParams(/*serialExecution=*/false));
+    auto task = cursor->task();
+    auto resumed = folly::Future<folly::Unit>::makeEmpty();
+    auto destroyCursor = [&] {
+      std::unique_ptr<TaskCursor> cursorToDestroy;
+      {
+        std::lock_guard<std::mutex> lock(cursorMutex);
+        cursorToDestroy = std::move(cursor);
+      }
+      // Destroy outside the lock: closing can resume the consumer inline.
+    };
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::Driver::runInternal",
+        std::function<void(void*)>([&](void* /*unused*/) {
+          driverEntered.post();
+          releaseDriver.wait();
+          if (terminalState == TaskState::kFailed) {
+            throw std::runtime_error(std::string(kErrorMessage));
+          }
+        }));
+    bool driverReleased{false};
+    auto cleanup = folly::makeGuard([&] {
+      task->requestCancel();
+      if (!driverReleased) {
+        releaseDriver.post();
+      }
+      destroyCursor();
+      if (resumed.valid()) {
+        resumed.wait();
+      }
+    });
+
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    ASSERT_FALSE(cursor->moveNext(&future));
+    ASSERT_TRUE(future.valid());
+    ASSERT_TRUE(driverEntered.try_wait_for(kTimeout));
+    resumed = std::move(future)
+                  .via(&folly::InlineExecutor::instance())
+                  .thenValue([&](auto) {
+                    ASSERT_TRUE(task->allDriversClosedFuture().isReady());
+                    ASSERT_TRUE(task->taskCompletionFuture().isReady());
+                    destroyCursor();
+                  });
+
+    switch (terminalState) {
+      case TaskState::kCanceled:
+        EXPECT_FALSE(task->requestCancel().isReady());
+        break;
+      case TaskState::kAborted:
+        EXPECT_FALSE(task->requestAbort().isReady());
+        break;
+      case TaskState::kFailed:
+        break;
+      default:
+        VELOX_UNREACHABLE();
+    }
+    EXPECT_FALSE(resumed.isReady());
+    releaseDriver.post();
+    driverReleased = true;
+    ASSERT_TRUE(resumed.wait(kTimeout).isReady());
+    std::move(resumed).get();
+    EXPECT_EQ(cursor, nullptr);
+    EXPECT_EQ(task->state(), terminalState);
+    if (terminalState == TaskState::kFailed) {
+      EXPECT_EQ(task->errorMessage(), kErrorMessage);
+    }
   }
 
   // Drains a cursor through the non-blocking moveNext(future) protocol, waiting
@@ -213,22 +320,183 @@ TEST_F(CursorTest, setErrorConcurrentWithMoveNext) {
   VELOX_ASSERT_THROW(std::rethrow_exception(cursorError), kErrorMessage);
 }
 
-// After the task is cancelled, the parallel cursor surfaces cooperative
-// cancellation (folly::OperationCancelled) from moveNext() rather than
-// returning data.
-TEST_F(CursorTest, cancelSurfacesErrorParallel) {
-  auto params = makeParams(/*serialExecution=*/false);
-  // Blocks the producer on its first batch, so the task is still running when
-  // requestCancel() arrives. A task that finished first ignores the cancel, and
-  // moveNext() returns its output.
-  params.bufferedBytes = 1;
-  auto cursor = TaskCursor::create(params);
-  cursor->start();
+TEST_F(CursorTest, cancelReleasesBlockedProducer) {
+  folly::ManualExecutor executor;
+  auto cursor = makeBlockedCursor(executor);
+  auto cleanup = folly::makeGuard([&] {
+    cursor.reset();
+    executor.drain();
+  });
+
   cursor->task()->requestCancel().wait();
-  ASSERT_EQ(cursor->task()->state(), TaskState::kCanceled);
+  executor.drain();
+  assertProducerReleased(*cursor->task());
 
   ContinueFuture future = ContinueFuture::makeEmpty();
   EXPECT_THROW(cursor->moveNext(&future), folly::OperationCancelled);
+}
+
+TEST_F(CursorTest, abortReleasesBlockedProducer) {
+  folly::ManualExecutor executor;
+  auto cursor = makeBlockedCursor(executor);
+  auto cleanup = folly::makeGuard([&] {
+    cursor.reset();
+    executor.drain();
+  });
+
+  cursor->task()->requestAbort().wait();
+  executor.drain();
+  assertProducerReleased(*cursor->task());
+
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  VELOX_ASSERT_THROW(cursor->moveNext(&future), "Aborted for external error");
+}
+
+TEST_F(CursorTest, errorReleasesBlockedProducer) {
+  folly::ManualExecutor executor;
+  auto cursor = makeBlockedCursor(executor);
+  auto cleanup = folly::makeGuard([&] {
+    cursor.reset();
+    executor.drain();
+  });
+
+  cursor->task()->setError("injected task error");
+  executor.drain();
+  assertProducerReleased(*cursor->task());
+
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  EXPECT_THAT(
+      [&] { cursor->moveNext(&future); },
+      testing::ThrowsMessage<std::runtime_error>(
+          testing::StrEq("injected task error")));
+}
+
+TEST_F(CursorTest, cancelResumesBlockedConsumerInline) {
+  folly::ManualExecutor executor;
+  auto params = makeParams(/*serialExecution=*/false);
+  params.queryCtx = core::QueryCtx::create(&executor);
+  auto cursor = TaskCursor::create(params);
+  auto cleanup = folly::makeGuard([&] {
+    cursor.reset();
+    executor.drain();
+  });
+
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  ASSERT_FALSE(cursor->moveNext(&future));
+  ASSERT_TRUE(future.valid());
+  auto resumed =
+      std::move(future)
+          .via(&folly::InlineExecutor::instance())
+          .thenValue([cursor = cursor.get()](auto) {
+            ASSERT_TRUE(cursor->task()->allDriversClosedFuture().isReady());
+            ASSERT_TRUE(cursor->task()->taskCompletionFuture().isReady());
+            EXPECT_THROW(cursor->moveNext(), folly::OperationCancelled);
+          });
+
+  cursor->task()->requestCancel().wait();
+  ASSERT_TRUE(resumed.isReady());
+  std::move(resumed).get();
+}
+
+DEBUG_ONLY_TEST_F(CursorTest, cancelResumesConsumerAfterDriverThreadExit) {
+  constexpr std::chrono::seconds kTimeout{10};
+  for (const auto* injectionPoint :
+       {"facebook::velox::exec::Driver::runInternal",
+        "facebook::velox::exec::Driver::runInternal::addInput"}) {
+    SCOPED_TRACE(injectionPoint);
+    folly::Baton<> driverEntered;
+    folly::Baton<> releaseDriver;
+    folly::CPUThreadPoolExecutor executor(1);
+    auto params = makeParams(/*serialExecution=*/false);
+    params.queryCtx = core::QueryCtx::create(&executor);
+    auto cursor = TaskCursor::create(params);
+    SCOPED_TESTVALUE_SET(
+        injectionPoint, std::function<void(void*)>([&](void* /*unused*/) {
+          driverEntered.post();
+          releaseDriver.wait();
+        }));
+    bool driverReleased{false};
+    auto cleanup = folly::makeGuard([&] {
+      cursor->task()->requestCancel();
+      if (!driverReleased) {
+        releaseDriver.post();
+      }
+      executor.join();
+      cursor.reset();
+    });
+
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    ASSERT_FALSE(cursor->moveNext(&future));
+    ASSERT_TRUE(future.valid());
+    ASSERT_TRUE(driverEntered.try_wait_for(kTimeout));
+    auto resumed =
+        std::move(future)
+            .via(&folly::InlineExecutor::instance())
+            .thenValue([cursor = cursor.get()](auto) {
+              ASSERT_TRUE(cursor->task()->allDriversClosedFuture().isReady());
+              // An inline retry must not wait for its own driver thread to
+              // exit.
+              ASSERT_TRUE(cursor->task()->taskCompletionFuture().isReady());
+              EXPECT_THROW(cursor->moveNext(), folly::OperationCancelled);
+            });
+
+    auto cancellation = cursor->task()->requestCancel();
+    EXPECT_FALSE(cancellation.isReady());
+    EXPECT_FALSE(resumed.isReady());
+    releaseDriver.post();
+    driverReleased = true;
+    ASSERT_TRUE(std::move(cancellation).wait(kTimeout));
+    ASSERT_TRUE(resumed.wait(kTimeout).isReady());
+    std::move(resumed).get();
+  }
+}
+
+DEBUG_ONLY_TEST_F(
+    CursorTest,
+    destroyCursorInlineWithOwnedExecutorAndBusyGlobalPool) {
+  auto executor = folly::getGlobalCPUExecutor();
+  const auto numThreads = folly::getGlobalCPUExecutorCounters().numThreads;
+  std::mutex mutex;
+  std::condition_variable cv;
+  size_t numStarted{0};
+  bool released{false};
+  std::vector<folly::Future<folly::Unit>> blockers;
+  auto cleanup = folly::makeGuard([&] {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      released = true;
+    }
+    cv.notify_all();
+    for (auto& blocker : blockers) {
+      blocker.wait();
+    }
+  });
+  for (size_t i = 0; i < numThreads; ++i) {
+    blockers.push_back(folly::via(executor.get(), [&] {
+      std::unique_lock<std::mutex> lock(mutex);
+      ++numStarted;
+      cv.notify_all();
+      cv.wait(lock, [&] { return released; });
+    }));
+  }
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10), [&] {
+      return numStarted == numThreads;
+    }));
+  }
+
+  assertCursorDestroyedInlineWithOwnedExecutor(TaskState::kCanceled);
+}
+
+DEBUG_ONLY_TEST_F(CursorTest, destroyCursorInlineOnAbortWithOwnedExecutor) {
+  assertCursorDestroyedInlineWithOwnedExecutor(TaskState::kAborted);
+}
+
+DEBUG_ONLY_TEST_F(
+    CursorTest,
+    destroyCursorInlineOnWorkerErrorWithOwnedExecutor) {
+  assertCursorDestroyedInlineWithOwnedExecutor(TaskState::kFailed);
 }
 
 // The serial cursor surfaces cancellation as folly::OperationCancelled too,

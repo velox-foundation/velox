@@ -3089,6 +3089,8 @@ std::string Task::shortId(const std::string& id) {
 }
 
 ContinueFuture Task::terminate(TaskState terminalState) {
+  // Inline notification continuations can release the last external owner.
+  const auto self = shared_from_this();
   std::vector<std::shared_ptr<Driver>> offThreadDrivers;
   EventCompletionNotifier taskCompletionNotifier;
   EventCompletionNotifier stateChangeNotifier;
@@ -3951,6 +3953,9 @@ std::shared_ptr<LocalExchangeMemoryManager> Task::getLocalExchangeMemoryManager(
 }
 
 void Task::setError(const std::exception_ptr& exception) {
+  // Keep the task alive through onError_ even if termination releases its
+  // owner.
+  const auto self = shared_from_this();
   TestValue::adjust("facebook::velox::exec::Task::setError", this);
   {
     std::lock_guard<std::timed_mutex> l(mutex_);

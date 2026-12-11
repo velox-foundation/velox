@@ -397,10 +397,12 @@ class Task : public std::enable_shared_from_this<Task> {
   /// maxWaitMicros. A zero max wait means no timeout.
   ContinueFuture stateChangeFuture(uint64_t maxWaitMicros);
 
-  /// Returns a future which is realized when the task is no longer in
-  /// running state.
-  /// If the task is not in running state at the time of call, the future is
-  /// immediately realized.
+  /// Returns a future realized when the task is no longer running.
+  /// If called while running, the future may be realized before driver threads
+  /// leave the task. If called after the task stops running, the future waits
+  /// until no driver threads are counted as executing the task.
+  /// Suspended drivers are not counted. Use allDriversClosedFuture() to wait
+  /// for all drivers to close.
   ContinueFuture taskCompletionFuture();
 
   /// Returns a future which is realized when the task has been deleted, and all
