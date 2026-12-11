@@ -561,6 +561,87 @@ TEST_F(CudfBatchConcatTest, concatPreservesZeroColumnRowCountForCountStar) {
 
 // Verifies that CudfBatchConcat is inserted before the hash join probe and
 // correctly handles the 2-source HashJoinNode plan node.
+TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
+  CudfConfig::getInstance().concatOptimizationEnabled = true;
+  auto probe = makeRowVector(
+      {"p", "payload"},
+      {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({2})});
+  auto build = makeNamedRowVector("b", makeFlatVector<int64_t>({2}));
+  for (auto joinType :
+       {core::JoinType::kInner,
+        core::JoinType::kRight,
+        core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    PlanBuilder builder(pool_.get());
+    core::PlanNodeId projectId;
+    core::PlanNodeId joinId;
+    auto plan = builder.values({probe})
+                    .project({"payload AS renamed", "p + 1 AS computed"})
+                    .capturePlanNodeId(projectId)
+                    .hashJoin(
+                        {"renamed"},
+                        {"b"},
+                        builder.newPlan().values({build}).planNode(),
+                        "",
+                        {"b", "renamed", "computed"},
+                        joinType)
+                    .capturePlanNodeId(joinId)
+                    .planFragment();
+    auto task = Task::create(
+        "filterRoutes",
+        std::move(plan),
+        0,
+        core::QueryCtx::create(driverExecutor_.get()),
+        Task::ExecutionMode::kSerial);
+    ASSERT_NE(task->next(), nullptr);
+    bool sawProject = false;
+    bool sawProbe = false;
+    bool sawConcat = false;
+    task->testingVisitDrivers([&](Driver* driver) {
+      auto operators = driver->operators();
+      EXPECT_EQ(driver->pushdownFilters()->size(), operators.size());
+      for (auto* op : operators) {
+        const auto& mappings = op->identityProjections();
+        if (op->operatorType() == "CudfBatchConcat" &&
+            op->planNodeId() == joinId) {
+          sawConcat = true;
+          ASSERT_EQ(mappings.size(), 2);
+          for (column_index_t channel = 0; channel < mappings.size();
+               ++channel) {
+            EXPECT_EQ(mappings[channel].inputChannel, channel);
+            EXPECT_EQ(mappings[channel].outputChannel, channel);
+          }
+        } else if (
+            op->operatorType() == "CudfFilterProject" &&
+            op->planNodeId() == projectId) {
+          sawProject = true;
+          ASSERT_EQ(mappings.size(), 1);
+          EXPECT_EQ(mappings.front().inputChannel, 1);
+          EXPECT_EQ(mappings.front().outputChannel, 0);
+        } else if (
+            op->operatorType() == "CudfHashJoinProbe" &&
+            op->planNodeId() == joinId) {
+          sawProbe = true;
+          if (joinType == core::JoinType::kInner) {
+            ASSERT_EQ(mappings.size(), 2);
+            EXPECT_EQ(mappings[0].inputChannel, 0);
+            EXPECT_EQ(mappings[0].outputChannel, 1);
+            EXPECT_EQ(mappings[1].inputChannel, 1);
+            EXPECT_EQ(mappings[1].outputChannel, 2);
+          } else {
+            EXPECT_TRUE(mappings.empty());
+          }
+        }
+      }
+    });
+    EXPECT_TRUE(sawProject);
+    EXPECT_TRUE(sawProbe);
+    EXPECT_TRUE(sawConcat);
+    while (task->next()) {
+    }
+  }
+}
+
 TEST_F(CudfBatchConcatTest, concatBeforeHashJoinProbe) {
   updateCudfConfig(/*min=*/30, /*max=*/std::nullopt);
   CudfConfig::getInstance().concatOptimizationEnabled = true;
