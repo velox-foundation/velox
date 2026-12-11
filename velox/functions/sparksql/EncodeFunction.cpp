@@ -25,18 +25,18 @@
 #include <string_view>
 #include <utility>
 
+#include <folly/Portability.h>
 #include <folly/Range.h>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/functions/Registerer.h"
 #include "velox/functions/lib/Utf8Utils.h"
 #include "velox/functions/lib/string/StringCore.h"
+#include "velox/functions/prestosql/json/SIMDJsonWrapper.h"
 #include "velox/functions/sparksql/EncodeCharsets.h"
 
 namespace facebook::velox::functions::sparksql::detail {
 namespace {
-
-constexpr char32_t kReplacementCodePoint = 0xFFFD;
 
 constexpr std::array<std::pair<std::string_view, CharsetType>, 7>
     kStandardCharsets{{
@@ -128,17 +128,35 @@ size_t decodeCodePoint(
   return bytesConsumed;
 }
 
-size_t utf8Length(char32_t codePoint) {
-  if (codePoint <= 0x7F) {
+size_t decodeCodePointWithAsciiFastPath(
+    const char* input,
+    size_t inputSize,
+    size_t position,
+    char32_t& codePoint) {
+  const auto firstByte = static_cast<uint8_t>(input[position]);
+  if (firstByte < 0x80) {
+    codePoint = firstByte;
     return 1;
   }
-  if (codePoint <= 0x7FF) {
-    return 2;
+  return decodeCodePoint(input, inputSize, position, codePoint);
+}
+
+bool isAscii(const StringView& input) {
+  if (input.empty()) {
+    return true;
   }
-  if (codePoint <= 0xFFFF) {
-    return 3;
+  if (static_cast<uint8_t>(input.data()[0]) >= 0x80) {
+    return false;
   }
-  return 4;
+  if (input.isInline()) {
+    for (size_t i = 1; i < input.size(); ++i) {
+      if (static_cast<uint8_t>(input.data()[i]) >= 0x80) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return stringCore::isAscii(input.data(), input.size());
 }
 
 size_t writeUtf8(char32_t codePoint, char* output) {
@@ -199,45 +217,28 @@ Status unmappableCharacter(const StringView& charset) {
 }
 
 Status encodeUtf8(exec::StringWriter& result, const StringView& input) {
-  size_t outputSize{0};
-  size_t position{0};
-  bool isValid{true};
-  while (position < input.size()) {
-    char32_t codePoint;
-    const auto bytesConsumed =
-        decodeCodePoint(input.data(), input.size(), position, codePoint);
-    if (codePoint == kReplacementCodePoint &&
-        !(bytesConsumed == 3 &&
-          static_cast<unsigned char>(input.data()[position]) == 0xEF &&
-          static_cast<unsigned char>(input.data()[position + 1]) == 0xBF &&
-          static_cast<unsigned char>(input.data()[position + 2]) == 0xBD)) {
-      isValid = false;
-    }
-    outputSize += utf8Length(codePoint);
-    position += bytesConsumed;
-  }
-
-  result.resize(outputSize);
-  if (isValid) {
-    if (!input.empty()) {
-      std::memcpy(result.data(), input.data(), input.size());
-    }
+  if ((input.isInline() && isAscii(input)) ||
+      simdjson::validate_utf8(input.data(), input.size())) {
+    result.setNoCopy(input);
     return Status::OK();
   }
-
-  position = 0;
+  // Each malformed byte can expand to a three-byte replacement character.
+  result.reserve(input.size() * 3);
+  size_t position{0};
   size_t outputPosition{0};
   while (position < input.size()) {
     char32_t codePoint;
-    const auto bytesConsumed =
-        decodeCodePoint(input.data(), input.size(), position, codePoint);
+    const auto bytesConsumed = decodeCodePointWithAsciiFastPath(
+        input.data(), input.size(), position, codePoint);
     outputPosition += writeUtf8(codePoint, result.data() + outputPosition);
     position += bytesConsumed;
   }
+  result.resize(outputPosition);
   return Status::OK();
 }
 
-Status encodeSingleByte(
+template <bool copyAsciiRuns>
+FOLLY_ALWAYS_INLINE Status encodeSingleByteNonAscii(
     exec::StringWriter& result,
     const StringView& input,
     const StringView& charset,
@@ -247,6 +248,19 @@ Status encodeSingleByte(
   size_t inputPosition{0};
   size_t outputPosition{0};
   while (inputPosition < input.size()) {
+    if constexpr (copyAsciiRuns) {
+      if (static_cast<uint8_t>(input.data()[inputPosition]) < 0x80) {
+        const auto begin = inputPosition++;
+        while (inputPosition < input.size() &&
+               static_cast<uint8_t>(input.data()[inputPosition]) < 0x80) {
+          ++inputPosition;
+        }
+        const auto size = inputPosition - begin;
+        std::memcpy(result.data() + outputPosition, input.data() + begin, size);
+        outputPosition += size;
+        continue;
+      }
+    }
     char32_t codePoint;
     inputPosition +=
         decodeCodePoint(input.data(), input.size(), inputPosition, codePoint);
@@ -308,24 +322,32 @@ Status encodeLegacySingleByte(
   return Status::OK();
 }
 
-Status encodeUtf16(
+Status encodeSingleByte(
     exec::StringWriter& result,
     const StringView& input,
-    bool bigEndian,
-    bool includeBom) {
+    const StringView& charset,
+    char32_t limit,
+    bool replaceUnmappable) {
+  if (isAscii(input)) {
+    result.setNoCopy(input);
+    return Status::OK();
+  }
+  if (static_cast<uint8_t>(input.data()[0]) >= 0x80) {
+    return encodeSingleByteNonAscii<false>(
+        result, input, charset, limit, replaceUnmappable);
+  }
+  return encodeSingleByteNonAscii<true>(
+      result, input, charset, limit, replaceUnmappable);
+}
+
+template <bool bigEndian, bool includeBom>
+Status encodeUtf16(exec::StringWriter& result, const StringView& input) {
   if (input.empty()) {
     result.resize(0);
     return Status::OK();
   }
-  size_t outputSize{includeBom ? 2u : 0u};
-  size_t position{0};
-  while (position < input.size()) {
-    char32_t codePoint;
-    position +=
-        decodeCodePoint(input.data(), input.size(), position, codePoint);
-    outputSize += codePoint <= 0xFFFF ? 2 : 4;
-  }
-  result.resize(outputSize);
+  // ASCII and malformed bytes require at most one UTF-16 unit per input byte.
+  result.reserve(input.size() * 2 + (includeBom ? 2 : 0));
   size_t outputPosition{0};
   if (includeBom) {
     result.data()[outputPosition++] =
@@ -336,11 +358,12 @@ Status encodeUtf16(
   size_t inputPosition{0};
   while (inputPosition < input.size()) {
     char32_t codePoint;
-    inputPosition +=
-        decodeCodePoint(input.data(), input.size(), inputPosition, codePoint);
+    inputPosition += decodeCodePointWithAsciiFastPath(
+        input.data(), input.size(), inputPosition, codePoint);
     outputPosition +=
         writeUtf16(codePoint, result.data() + outputPosition, bigEndian);
   }
+  result.resize(outputPosition);
   return Status::OK();
 }
 
@@ -348,24 +371,17 @@ Status encodeUtf32(
     exec::StringWriter& result,
     const StringView& input,
     bool bigEndian) {
-  size_t numCodePoints{0};
+  result.reserve(input.size() * 4);
   size_t inputPosition{0};
-  while (inputPosition < input.size()) {
-    char32_t codePoint;
-    inputPosition +=
-        decodeCodePoint(input.data(), input.size(), inputPosition, codePoint);
-    ++numCodePoints;
-  }
-  result.resize(numCodePoints * 4);
-  inputPosition = 0;
   size_t outputPosition{0};
   while (inputPosition < input.size()) {
     char32_t codePoint;
-    inputPosition +=
-        decodeCodePoint(input.data(), input.size(), inputPosition, codePoint);
+    inputPosition += decodeCodePointWithAsciiFastPath(
+        input.data(), input.size(), inputPosition, codePoint);
     writeUtf32(codePoint, result.data() + outputPosition, bigEndian);
     outputPosition += 4;
   }
+  result.resize(outputPosition);
   return Status::OK();
 }
 
@@ -417,11 +433,11 @@ Status encode(
       return encodeSingleByte(
           result, input, charset, 0x100, legacyCodingErrorAction);
     case CharsetType::kUtf16:
-      return encodeUtf16(result, input, true, true);
+      return encodeUtf16<true, true>(result, input);
     case CharsetType::kUtf16BE:
-      return encodeUtf16(result, input, true, false);
+      return encodeUtf16<true, false>(result, input);
     case CharsetType::kUtf16LE:
-      return encodeUtf16(result, input, false, false);
+      return encodeUtf16<false, false>(result, input);
     case CharsetType::kUtf32:
       return encodeUtf32(result, input, true);
     case CharsetType::kLegacySingleByte:
@@ -442,7 +458,7 @@ Status encode(
 namespace facebook::velox::functions::sparksql {
 namespace {
 
-// Keeps borrowed legacy ASCII bytes alive after the input vector is released.
+// Keeps borrowed input bytes alive after the input vector is released.
 template <typename T>
 struct BorrowingEncodeFunction : EncodeFunction<T> {
   static constexpr int32_t reuse_strings_from_arg = 0;
@@ -468,18 +484,21 @@ class EncodeFunctionFactory : public EncodeFunctionFactoryBase {
       const std::vector<VectorPtr>& constantInputs,
       const core::QueryConfig& config,
       memory::MemoryPool* memoryPool) const override {
-    bool mayBorrowInput = SparkQueryConfig{config}.legacyJavaCharsets();
-    if (mayBorrowInput && !constantInputs.empty() && constantInputs[1]) {
+    bool mayBorrowInput = true;
+    if (!constantInputs.empty() && constantInputs[1]) {
       const auto& charset = constantInputs[1];
       if (charset->isNullAt(0)) {
         mayBorrowInput = false;
       } else {
         const auto resolved = detail::resolveCharset(
-            charset->as<SimpleVector<StringView>>()->valueAt(0), true);
-        mayBorrowInput =
-            resolved.type == detail::CharsetType::kLegacySingleByte &&
-            detail::single_byte::kCharsets[resolved.legacyIndex]
-                .asciiCompatible;
+            charset->as<SimpleVector<StringView>>()->valueAt(0),
+            SparkQueryConfig{config}.legacyJavaCharsets());
+        mayBorrowInput = resolved.type == detail::CharsetType::kUtf8 ||
+            resolved.type == detail::CharsetType::kUsAscii ||
+            resolved.type == detail::CharsetType::kIso8859_1 ||
+            (resolved.type == detail::CharsetType::kLegacySingleByte &&
+             detail::single_byte::kCharsets[resolved.legacyIndex]
+                 .asciiCompatible);
       }
     }
     if (mayBorrowInput) {
