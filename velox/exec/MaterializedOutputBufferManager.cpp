@@ -22,6 +22,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/exec/MaterializedPartitionedOutput.h"
+#include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Task.h"
 
 namespace facebook::velox::exec {
@@ -117,7 +118,12 @@ void MaterializedOutputBufferManager::initializeTask(
     VELOX_CHECK_EQ(numDestinations, output->numPartitions());
   }
   const auto partitions = numPartitions(*output);
-  auto sinkPool = task->pool()->addLeafChild("materialized-output");
+  // Drivers allocate row groups from this pool. Its reclaimer suspends the
+  // driver while the pool waits for the arbitrator to grow it.
+  auto sinkPool = task->pool()->addLeafChild(
+      "materialized-output",
+      /*threadSafe=*/true,
+      exec::MemoryReclaimer::create());
   auto sink = sinkFactory_(
       *output, partitions, task->taskId(), transportOptions, sinkPool.get());
   VELOX_CHECK_NOT_NULL(sink, "Exchange sink factory returned null");
