@@ -139,6 +139,31 @@ void gatherCopy(
     const std::vector<vector_size_t>& sourceIndices,
     const std::vector<IdentityProjection>& columnMap = {});
 
+/// Returns true if every column of 'rowType' is a scalar type supported by
+/// allocation-free 'gatherCopyNoAlloc' once target buffers are pre-allocated.
+bool canGatherCopyNoAlloc(const RowTypePtr& rowType);
+
+/// Verifies that 'target' and 'sources[0..count)' satisfy the flat scalar
+/// invariants for 'gatherCopyNoAlloc', and pre-allocates any required null
+/// bitmaps on 'target' on the caller thread. Returns false if any column or
+/// source batch requires 'gatherCopy' on the driver thread instead.
+bool prepareGatherCopyNoAlloc(
+    RowVector* target,
+    vector_size_t count,
+    const std::vector<const RowVector*>& sources,
+    const std::vector<IdentityProjection>& columnMap);
+
+/// Scatter copies 'count' rows into 'target' previously validated and sized by
+/// 'prepareGatherCopyNoAlloc' without allocating from 'target->pool()'. Safe to
+/// execute on a background worker thread.
+void gatherCopyNoAlloc(
+    RowVector* target,
+    vector_size_t targetIndex,
+    vector_size_t count,
+    const std::vector<const RowVector*>& sources,
+    const std::vector<vector_size_t>& sourceIndices,
+    const std::vector<IdentityProjection>& columnMap);
+
 /// Generates the system-wide unique disk spill file path for an operator. It
 /// will be the directory on fs with namespace support or common file prefix if
 /// not. It is assumed that the disk spilling file hierarchy for an operator is
