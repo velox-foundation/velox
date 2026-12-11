@@ -431,6 +431,55 @@ TEST_F(CachedBufferedInputTest, reset) {
   EXPECT_EQ(stats.numEntries, 4);
 }
 
+// A request larger than the load quantum is loaded in parts that have no
+// stream of their own. Only enqueued streams may key the coalesced loads.
+TEST_F(CachedBufferedInputTest, requestPartsHaveNoStream) {
+  constexpr int32_t kContentSize = 4 << 20; // 4MB
+  constexpr int32_t kLoadQuantum = 1 << 20; // 1MB
+  constexpr int32_t kSmallSize = 1000;
+  std::string content;
+  content.resize(kContentSize);
+  for (int32_t i = 0; i < kContentSize; ++i) {
+    content[i] = static_cast<char>('a' + (i % 26));
+  }
+  auto readFile = std::make_shared<InMemoryReadFile>(content);
+
+  io::ReaderOptions readerOptions(pool_.get());
+  readerOptions.setDataIoStats(dataIoStats_);
+  readerOptions.setMetadataIoStats(metadataIoStats_);
+  readerOptions.setLoadQuantum(kLoadQuantum);
+
+  auto& ids = fileIds();
+  CachedBufferedInput input(
+      readFile,
+      MetricsLog::voidLog(),
+      StringIdLease(ids, "requestPartsHaveNoStream"),
+      cache_.get(),
+      tracker_,
+      StringIdLease(ids, "requestPartsHaveNoStreamGroup"),
+      dataIoStats_,
+      nullptr,
+      nullptr,
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
+
+  auto large = input.enqueue({0, 3 * kLoadQuantum}, nullptr);
+  auto small = input.enqueue({3 * kLoadQuantum, kSmallSize}, nullptr);
+  input.load(LogType::TEST);
+
+  // Each part of 'large' gets its own load.
+  EXPECT_GE(input.testingCoalescedLoads().size(), 3);
+  EXPECT_EQ(input.testingStreamToCoalescedLoadSize(), 1);
+
+  auto next = getNext(*small);
+  ASSERT_TRUE(next.has_value());
+  EXPECT_EQ(next.value(), content.substr(3 * kLoadQuantum, kSmallSize));
+  next = getNext(*large);
+  ASSERT_TRUE(next.has_value());
+  EXPECT_EQ(next.value(), content.substr(0, next->size()));
+  EXPECT_EQ(input.testingStreamToCoalescedLoadSize(), 0);
+}
+
 TEST_F(CachedBufferedInputTest, duplicateRegionsShareCoalescedRead) {
   testDuplicateRegionsShareCoalescedRead(false);
 }
