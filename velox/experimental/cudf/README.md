@@ -48,6 +48,33 @@ accelerator for local vector indexes. A host passes it to each query with
 `addVectorSearchAccelerator(queryCtx)`, which skips queries with
 `cudf.enabled=false`.
 
+### Running vector search joins on the GPU
+
+With the query's local vector index accelerator installed and cuDF operator
+replacement enabled, a `VectorSearchJoin` can keep its query embeddings and
+candidate rows on the GPU. For example, one join can select clusters, a second
+can search the selected indexes, and `TopNRowNumber` can rank the candidates.
+cuDF chooses the rerank operator using the usual `TopNRowNumber` eligibility
+rules. A query that leaves its vector-search accelerator unset can still run an
+eligible rerank on the GPU.
+
+The GPU probe supports inner and left joins with the indexes on the build
+side. It supports FAISS Flat, IVF-Flat and IVF-SQ indexes, and can search an
+HNSW-SQ index of up to four embeddings using a flat copy of the reconstructed
+vectors. It supports searches without equality keys and joins on integer or
+`VARCHAR` keys. The GPU probe can load small indexes on demand. The
+`cudf.vector_search_min_index_size` threshold still applies to searches that
+transfer input and output between the host and device.
+
+The build operator opens the indexes and prepares the build rows on the CPU.
+If any index cannot support the device probe, its driver uses the CPU probe
+with conversions at the GPU pipeline boundaries and records
+`vectorSearchDeviceFallback`. A device search failure during execution fails
+the query. Probe drivers on a device enqueue searches on the same FAISS
+stream, with stream dependencies for inputs and results. FAISS shares its
+RMM-backed scratch allocation with other FAISS indexes on the device and
+configures up to 256 MiB of scratch space per device.
+
 ### Configuring Velox-cuDF
 
 Velox-cuDF provides several configuration properties to control GPU execution behavior, memory management, and debugging. These configurations are available when compiled with cuDF support and can be set via Velox's configuration system. For a complete list of cuDF-specific configuration properties and their descriptions, see the [Cudf-specific Configuration section](https://velox-lib.io/docs/configs.html#cudf-specific-configuration-experimental) in the Velox configuration documentation.

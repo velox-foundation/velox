@@ -619,6 +619,11 @@ jobs:
               - 'velox/exec/VectorSearch*'
               - 'velox/exec/tests/VectorSearch*'
               - 'velox/experimental/cudf/exec/ToCudf.*'
+              - 'velox/experimental/cudf/exec/CudfVectorSearchJoinProbe*'
+              - 'velox/experimental/cudf/exec/OperatorAdapters.cpp'
+              - 'velox/experimental/cudf/exec/VeloxCudfInterop.cpp'
+              - 'velox/experimental/cudf/tests/CMakeLists.txt'
+              - 'velox/experimental/cudf/tests/VectorSearchJoinTest.cpp'
               - 'velox/functions/prestosql/aggregates/VectorIndex*'
 
       - name: Install cuVS Build Dependencies
@@ -666,7 +671,7 @@ jobs:
           ccache -sz
           make release \
             EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS[*]}" \
-            TARGETS="velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest"
+            TARGETS="velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest velox_cudf_vector_search_join_test"
           ccache -s
 
       - name: Package FAISS GPU Tests
@@ -675,6 +680,7 @@ jobs:
           tests=(
             _build/release/velox/common/vectorindex/tests/velox_vector_index_gpu_test
             _build/release/velox/exec/tests/velox_exec_VectorSearchJoinGpuTest
+            _build/release/velox/experimental/cudf/tests/velox_cudf_vector_search_join_test
           )
           mkdir -p "$GPU_TEST_DIR/lib"
           cp "${tests[@]}" "$GPU_TEST_DIR/"
@@ -721,7 +727,7 @@ jobs:
           cd faiss-gpu-tests
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           status=0
-          for test in velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest; do
+          for test in velox_vector_index_gpu_test velox_exec_VectorSearchJoinGpuTest velox_cudf_vector_search_join_test; do
             echo "::group::$test"
             ./"$test" || status=1
             echo "::endgroup::"
