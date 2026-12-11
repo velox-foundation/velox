@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
+#include "velox/experimental/cudf/exec/CuvsSelectK.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -35,6 +36,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <thread>
 
@@ -690,6 +692,110 @@ TEST_F(VectorSearchJoinTest, queryAcceleratorControlsJoinsAndKeepsRerank) {
     EXPECT_EQ(operatorCount(*task, "CudfFromVelox"), 1);
     EXPECT_EQ(operatorCount(*task, "CudfToVelox"), 1);
   }
+}
+
+TEST_F(VectorSearchJoinTest, rerankAcrossBatchesWithUnmatchedProbe) {
+  const auto input = makeRowVector(
+      {"query", "route", "embedding"},
+      {makeFlatVector<int64_t>({7, 8}),
+       makeFlatVector<int64_t>({1, 2}),
+       makeArrayVector<float>({{1, 0}, {1, 0}})});
+  const auto indexes = makeRowVector(
+      {"partition", "metadata", "index_bytes"},
+      {makeFlatVector<int64_t>({1, 1}),
+       makeFlatVector<int64_t>({10, 20}),
+       makeFlatVector<std::string>(
+           {pack({0.6f, 0.8f, 0, 1, -1, 0}, {11, 12, 13}),
+            pack({1, 0, -0.6f, 0.8f, -1, 0}, {21, 22, 23})},
+           VARBINARY())});
+  PlanBuilder builder;
+  const auto node =
+      builder.values({input})
+          .vectorSearchJoin(
+              {"route"},
+              {"partition"},
+              builder.newPlan().values({indexes}).planNode(),
+              "embedding",
+              "index_bytes",
+              3,
+              {"query", "metadata", "neighbor", "score"},
+              "neighbor",
+              "score",
+              core::JoinType::kLeft)
+          .topNRowNumber({"query"}, {"score DESC NULLS LAST"}, 2, true)
+          .planNode();
+  const auto expected = makeRowVector(
+      {makeFlatVector<int64_t>({7, 7, 8}),
+       makeNullableFlatVector<int64_t>({20, 10, std::nullopt}),
+       makeNullableFlatVector<int64_t>({21, 11, std::nullopt}),
+       makeNullableFlatVector<float>({1, 0.6f, std::nullopt}),
+       makeFlatVector<int64_t>({1, 2, 1})});
+  const auto task =
+      run(node)
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1 << 20)
+          .config(core::QueryConfig::kMaxOutputBatchRows, 3)
+          .assertResults(expected);
+  expectDeviceProbes(*task);
+  EXPECT_EQ(operatorCount(*task, "CudfTopNRowNumber"), 1);
+}
+
+TEST_F(VectorSearchJoinTest, selectKWithUnevenPartitions) {
+  const auto stream = cudfGlobalStreamPool().get_stream();
+  const auto mr = get_output_mr();
+  const auto input = makeRowVector({
+      makeFlatVector<int64_t>({2, 1, 1, 3, 1, 1, 3}),
+      makeFlatVector<float>({-3, 0, 8, 7, -4, 2, 1}),
+      makeFlatVector<int64_t>({20, 11, 12, 30, 13, 14, 31}),
+  });
+  const auto deviceInput = with_arrow::toCudfTable(input, pool(), stream, mr);
+  for (bool selectMin : {false, true}) {
+    SCOPED_TRACE(selectMin);
+    const auto selected =
+        trySelectK(deviceInput->view(), 0, 1, 2, selectMin, stream, mr);
+    ASSERT_NE(selected, nullptr);
+    const auto output = with_arrow::toVeloxColumn(
+        selected->view(), pool(), input->type(), stream, mr);
+    const auto expected = makeRowVector({
+        makeFlatVector<int64_t>({1, 1, 2, 3, 3}),
+        makeFlatVector<float>(
+            selectMin ? std::vector<float>{-4, 0, -3, 1, 7}
+                      : std::vector<float>{8, 2, -3, 7, 1}),
+        makeFlatVector<int64_t>(
+            selectMin ? std::vector<int64_t>{13, 11, 20, 31, 30}
+                      : std::vector<int64_t>{12, 14, 20, 30, 31}),
+    });
+    facebook::velox::test::assertEqualVectors(expected, output);
+  }
+}
+
+TEST_F(VectorSearchJoinTest, selectKFallbacks) {
+  const auto stream = cudfGlobalStreamPool().get_stream();
+  const auto mr = get_output_mr();
+  const auto expectFallback = [&](const RowVectorPtr& input) {
+    const auto deviceInput = with_arrow::toCudfTable(input, pool(), stream, mr);
+    EXPECT_EQ(
+        trySelectK(deviceInput->view(), 0, 1, 1, false, stream, mr), nullptr);
+  };
+  for (auto score :
+       {std::optional<float>{},
+        std::optional{std::numeric_limits<float>::quiet_NaN()},
+        std::optional{std::numeric_limits<float>::infinity()}}) {
+    expectFallback(makeRowVector({
+        makeFlatVector<int64_t>({1, 1}),
+        makeNullableFlatVector<float>({score, 1}),
+    }));
+  }
+  expectFallback(makeRowVector({
+      makeNullableFlatVector<int64_t>({1, std::nullopt}),
+      makeFlatVector<float>({2, 1}),
+  }));
+  // One group has 64 candidates while the other 32 have one each. Padding
+  // every group to 64 entries would exceed the scratch space guard.
+  expectFallback(makeRowVector({
+      makeFlatVector<int64_t>(
+          96, [](auto row) { return std::max(0, row - 63); }),
+      makeFlatVector<float>(96, [](auto row) { return row; }),
+  }));
 }
 
 TEST_F(VectorSearchJoinTest, multiKeyLeftJoin) {
