@@ -16,6 +16,7 @@
 
 #include <folly/executors/QueuedImmediateExecutor.h>
 
+#include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/time/Timer.h"
 #include "velox/dwio/common/DirectBufferedInput.h"
 #include "velox/dwio/common/DirectInputStream.h"
@@ -185,6 +186,7 @@ void DirectInputStream::loadSync() {
       makeRanges(loadedRegion_.length, loadedData_.owned, loadedData_.tiny);
   uint64_t usecs = 0;
   {
+    memory::MemoryPoolSuspendedSection suspendedSection(bufferedInput_->pool());
     MicrosecondWallTimer timer(&usecs);
     input_->read(ranges, loadedRegion_.offset, LogType::FILE);
   }
@@ -219,16 +221,21 @@ void DirectInputStream::loadPosition() {
     if (load != nullptr) {
       folly::SemiFuture<bool> waitFuture(false);
       uint64_t loadUs = 0;
+      bool done{false};
       {
         MicrosecondWallTimer timer(&loadUs);
-        if (!load->loadOrFuture(&waitFuture)) {
-          waitFuture.wait();
-        }
-        loadedRegion_.offset = region_.offset;
-        auto loaded = load->getData(region_.offset);
-        loadedRegion_.length = loaded.requestBytes;
-        loadedData_.set(std::move(loaded), load);
+        done = load->loadOrFuture(&waitFuture);
       }
+      if (!done) {
+        memory::MemoryPoolSuspendedSection suspendedSection(
+            bufferedInput_->pool());
+        MicrosecondWallTimer timer(&loadUs);
+        waitFuture.wait();
+      }
+      loadedRegion_.offset = region_.offset;
+      auto loaded = load->getData(region_.offset);
+      loadedRegion_.length = loaded.requestBytes;
+      loadedData_.set(std::move(loaded), load);
       ioStats_->queryThreadIoLatencyUs().increment(loadUs);
       // DirectCoalescedLoad always reads from remote storage, not SSD.
       ioStats_->coalescedStorageLoadLatencyUs().increment(loadUs);

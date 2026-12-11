@@ -505,6 +505,16 @@ MemoryPoolArbitrationSection::~MemoryPoolArbitrationSection() {
   pool_->leaveArbitration();
 }
 
+MemoryPoolSuspendedSection::MemoryPoolSuspendedSection(MemoryPool* pool)
+    : pool_(pool) {
+  VELOX_CHECK_NOT_NULL(pool_);
+  pool_->enterArbitration();
+}
+
+MemoryPoolSuspendedSection::~MemoryPoolSuspendedSection() {
+  pool_->leaveArbitration();
+}
+
 bool underMemoryArbitration() {
   return memoryArbitrationContext() != nullptr;
 }
