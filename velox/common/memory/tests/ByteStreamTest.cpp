@@ -30,6 +30,10 @@ using namespace facebook::velox::memory;
 class ByteStreamTest : public testing::Test {
  protected:
   void SetUp() override {
+    if (!MmapAllocator::isPageSizeSupported()) {
+      GTEST_SKIP() << "MmapAllocator does not support system page size "
+                   << MmapAllocator::systemPageSize();
+    }
     constexpr uint64_t kMaxMappedMemory = 3ULL << 30;
     MemoryManager::Options options;
     options.useMmapAllocator = true;

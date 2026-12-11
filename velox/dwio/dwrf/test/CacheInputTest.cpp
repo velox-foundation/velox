@@ -61,6 +61,10 @@ class CacheTest : public ::testing::Test {
   }
 
   void SetUp() override {
+    if (!memory::MmapAllocator::isPageSizeSupported()) {
+      GTEST_SKIP() << "MmapAllocator does not support system page size "
+                   << memory::MmapAllocator::systemPageSize();
+    }
     // executor_ = std::make_unique<folly::IOThreadPoolExecutor>(10, 10);
     rng_.seed(1);
     ioStats_ = std::make_shared<facebook::velox::IoStats>();

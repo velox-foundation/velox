@@ -55,6 +55,15 @@ struct TestParam {
   bool checksumVerificationEnabled;
 };
 
+// Skips the calling test where MmapAllocator rejects the system page size.
+#define SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED()                             \
+  do {                                                                   \
+    if (!memory::MmapAllocator::isPageSizeSupported()) {                 \
+      GTEST_SKIP() << "MmapAllocator does not support system page size " \
+                   << memory::MmapAllocator::systemPageSize();           \
+    }                                                                    \
+  } while (false)
+
 class AsyncDataCacheTest : public ::testing::TestWithParam<TestParam> {
  public:
   static std::vector<TestParam> getTestParams() {
@@ -658,6 +667,7 @@ void AsyncDataCacheTest::loadLoop(
 }
 
 TEST_P(AsyncDataCacheTest, pin) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr int64_t kSize = 25000;
   initializeCache(1 << 20);
   auto& exec = folly::QueuedImmediateExecutor::instance();
@@ -727,6 +737,7 @@ TEST_P(AsyncDataCacheTest, pin) {
 }
 
 TEST_P(AsyncDataCacheTest, contiguousPin) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   initializeCache(1 << 20);
   auto& exec = folly::QueuedImmediateExecutor::instance();
 
@@ -849,6 +860,7 @@ TEST_P(AsyncDataCacheTest, contiguousPin) {
 }
 
 TEST_P(AsyncDataCacheTest, nonContiguousPin) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   initializeCache(1 << 20);
 
   StringIdLease file(fileIds(), std::string_view("testingfile_noncontiguous"));
@@ -944,6 +956,7 @@ TEST_P(AsyncDataCacheTest, nonContiguousPin) {
 }
 
 TEST_P(AsyncDataCacheTest, replace) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr int64_t kMaxBytes = 64 << 20;
   FLAGS_velox_exception_user_stacktrace_enabled = false;
   initializeCache(kMaxBytes);
@@ -961,6 +974,7 @@ TEST_P(AsyncDataCacheTest, replace) {
 }
 
 TEST_P(AsyncDataCacheTest, evictAccounting) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr int64_t kMaxBytes = 64 << 20;
   FLAGS_velox_exception_user_stacktrace_enabled = false;
   initializeCache(kMaxBytes);
@@ -984,6 +998,7 @@ TEST_P(AsyncDataCacheTest, evictAccounting) {
 }
 
 TEST_P(AsyncDataCacheTest, largeEvict) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr int64_t kMaxBytes = 256 << 20;
   constexpr int32_t kNumThreads = 24;
   FLAGS_velox_exception_user_stacktrace_enabled = false;
@@ -1004,6 +1019,7 @@ TEST_P(AsyncDataCacheTest, largeEvict) {
 }
 
 TEST_P(AsyncDataCacheTest, outOfCapacity) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   const int64_t kMaxBytes = 64
       << 20; // 64MB as MmapAllocator's min size is 64MB
   const int32_t kSize = 16 << 10;
@@ -1056,6 +1072,7 @@ TEST_P(AsyncDataCacheTest, invalidSsdPath) {
 }
 
 TEST_P(AsyncDataCacheTest, cacheStats) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   CacheStats stats;
   stats.tinySize = 234;
   stats.largeSize = 1024;
@@ -1172,6 +1189,7 @@ TEST_P(AsyncDataCacheTest, cacheStatsWithSsd) {
 }
 
 TEST_P(AsyncDataCacheTest, staleEntry) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 1UL << 30;
   // Disable SSD cache to test in-memory cache stale entry only.
   initializeCache(kRamBytes, 0, 0);
@@ -1214,6 +1232,7 @@ TEST_P(AsyncDataCacheTest, staleEntry) {
 }
 
 TEST_P(AsyncDataCacheTest, shrinkCache) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 128UL << 20;
   constexpr uint64_t kSsdBytes = 512UL << 20;
   constexpr int kTinyDataSize = AsyncDataCacheEntry::kTinyDataSize - 1;
@@ -1353,6 +1372,7 @@ TEST_P(AsyncDataCacheTest, shrinkCache) {
 }
 
 TEST_P(AsyncDataCacheTest, shutdown) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 16 << 20;
   constexpr uint64_t kSsdBytes = 64UL << 20;
 
@@ -1420,6 +1440,7 @@ TEST_P(AsyncDataCacheTest, shutdown) {
 }
 
 DEBUG_ONLY_TEST_P(AsyncDataCacheTest, shrinkWithSsdWrite) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 128UL << 20;
   constexpr uint64_t kSsdBytes = 512UL << 20;
   constexpr int kDataSize = 4096;
@@ -1485,6 +1506,7 @@ DEBUG_ONLY_TEST_P(AsyncDataCacheTest, shrinkWithSsdWrite) {
 }
 
 DEBUG_ONLY_TEST_P(AsyncDataCacheTest, ttl) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 32 << 20;
   constexpr uint64_t kSsdBytes = 128UL << 20;
 
@@ -1519,6 +1541,7 @@ DEBUG_ONLY_TEST_P(AsyncDataCacheTest, ttl) {
 }
 
 TEST_P(AsyncDataCacheTest, makeEvictable) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 128UL << 20;
   constexpr uint64_t kSsdBytes = 512UL << 20;
   constexpr int kDataSize = 4096;
@@ -1581,6 +1604,7 @@ TEST_P(AsyncDataCacheTest, makeEvictable) {
 }
 
 TEST_P(AsyncDataCacheTest, ssdWriteOptions) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 16UL << 20; // 16 MB
   constexpr uint64_t kSsdBytes = 64UL << 20; // 64 MB
 
@@ -1634,6 +1658,7 @@ TEST_P(AsyncDataCacheTest, ssdWriteOptions) {
 }
 
 TEST_P(AsyncDataCacheTest, ssdFlushThresholdBytes) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 16UL << 20; // 16 MB
   constexpr uint64_t kSsdBytes = 64UL << 20; // 64 MB
 
@@ -1693,6 +1718,7 @@ TEST_P(AsyncDataCacheTest, ssdFlushThresholdBytes) {
 }
 
 TEST_P(AsyncDataCacheTest, appendSsdSaveable) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 64UL << 20; // 64 MB
   constexpr uint64_t kSsdBytes = 128UL << 20; // 128 MB
 
@@ -1746,6 +1772,7 @@ TEST_P(AsyncDataCacheTest, appendSsdSaveable) {
 }
 
 TEST_P(AsyncDataCacheTest, checkpoint) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 16UL << 20; // 16 MB
   constexpr uint64_t kSsdBytes = 64UL << 20; // 64 MB
 
@@ -1770,6 +1797,7 @@ TEST_P(AsyncDataCacheTest, checkpoint) {
 // TODO: add concurrent fuzzer test.
 
 TEST_P(AsyncDataCacheTest, numShardsDefault) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 16UL << 20;
 
   initializeCache(kRamBytes);
@@ -1778,6 +1806,7 @@ TEST_P(AsyncDataCacheTest, numShardsDefault) {
 }
 
 TEST_P(AsyncDataCacheTest, numShardsInvalid) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 16UL << 20;
 
   // Non-power-of-2 should fail.
@@ -1809,6 +1838,7 @@ TEST_P(AsyncDataCacheTest, numShardsInvalid) {
 }
 
 TEST_P(AsyncDataCacheTest, findMiss) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr int64_t kRamBytes = 32 << 20;
   initializeMemoryManager(kRamBytes);
   initializeCache(kRamBytes);
@@ -1819,6 +1849,7 @@ TEST_P(AsyncDataCacheTest, findMiss) {
 }
 
 TEST_P(AsyncDataCacheTest, findHit) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr int64_t kRamBytes = 32 << 20;
   constexpr int32_t kEntrySize = 4096;
   initializeMemoryManager(kRamBytes);
@@ -1847,6 +1878,7 @@ TEST_P(AsyncDataCacheTest, findHit) {
 }
 
 TEST_P(AsyncDataCacheTest, findExclusiveWithWait) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr int64_t kRamBytes = 32 << 20;
   constexpr int32_t kEntrySize = 4096;
   initializeMemoryManager(kRamBytes);
@@ -1912,6 +1944,7 @@ TEST_P(AsyncDataCacheTest, findExclusiveWithWait) {
 }
 
 TEST_P(AsyncDataCacheTest, fuzz) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr int64_t kRamBytes = 64 << 20;
   constexpr int32_t kNumThreads = 8;
   constexpr int32_t kNumFiles = 10;
@@ -1998,6 +2031,7 @@ TEST_P(AsyncDataCacheTest, fuzz) {
 }
 
 TEST_P(AsyncDataCacheTest, dataRanges) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 64UL << 20;
   initializeCache(kRamBytes);
 
@@ -2063,6 +2097,7 @@ TEST_P(AsyncDataCacheTest, dataRanges) {
 }
 
 TEST_P(AsyncDataCacheTest, acquiredMemory) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 64UL << 20;
   initializeCache(kRamBytes);
   auto* allocator = cache_->allocator();
@@ -2133,6 +2168,7 @@ TEST_P(AsyncDataCacheTest, acquiredMemory) {
 }
 
 TEST_P(AsyncDataCacheTest, eviction) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 64UL << 20;
   initializeCache(kRamBytes);
 
@@ -2210,6 +2246,7 @@ TEST_P(AsyncDataCacheTest, eviction) {
 }
 
 TEST_P(AsyncDataCacheTest, retryAllocation) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 64UL << 20;
   initializeCache(kRamBytes);
 
@@ -2296,6 +2333,7 @@ TEST_P(AsyncDataCacheTest, retryAllocation) {
 }
 
 TEST_P(AsyncDataCacheTest, makePins) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 64UL << 20;
   initializeCache(kRamBytes);
 
@@ -2357,6 +2395,7 @@ TEST_P(AsyncDataCacheTest, makePins) {
 }
 
 TEST_P(AsyncDataCacheTest, removeFileEntries) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 64UL << 20;
   initializeCache(kRamBytes);
 
@@ -2405,6 +2444,7 @@ TEST_P(AsyncDataCacheTest, removeFileEntries) {
 }
 
 TEST_P(AsyncDataCacheTest, mixedBufferFuzz) {
+  SKIP_IF_MMAP_ALLOCATOR_UNSUPPORTED();
   constexpr uint64_t kRamBytes = 256UL << 20;
   constexpr int32_t kNumThreads = 8;
   constexpr int32_t kNumKeys = 200;
