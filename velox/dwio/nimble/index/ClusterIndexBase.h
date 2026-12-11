@@ -440,7 +440,12 @@ class ClusterIndexBase : public IndexLookup {
   // stripe of 'keyChunk' from it as getDecodedChunk() does. Sets
   // 'lowerBoundChunk' to the decoded key chunk of the lower bound, which the
   // upper bound reads when it is in the same chunk. 'lowerBoundChunk' can be
-  // null.
+  // null. A point lookup finds the rows of each key with one search in the
+  // key chunk of the key, from its first row to the row after its last row in
+  // that chunk, and leaves 'lowerBoundChunk' unset.
+  //
+  // TODO: Return the rows of a key whose run continues into the next key
+  // chunk, as a range scan does.
   LookupResult lookup(
       const LookupRequest& request,
       const std::optional<KeyChunk>& keyChunk,

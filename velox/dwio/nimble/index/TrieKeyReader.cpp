@@ -673,6 +673,16 @@ std::optional<uint32_t> TrieKeyReader::seek(
   return row == rowCount_ ? std::nullopt : std::optional<uint32_t>{row};
 }
 
+RowRange TrieKeyReader::equalRange(std::string_view value) const {
+  const auto levels = levelScratch(/*numRows=*/1, numLevels_);
+  const bool after = keyCodec_->parseKey(value, levelWidths_, levels);
+  const auto [lower, upper] = seekBounds(levels);
+
+  // A target after the keys of 'levels' is no key, so it has no rows, and its
+  // empty range is where seek() would start.
+  return RowRange(after ? upper : lower, upper);
+}
+
 std::string TrieKeyReader::get(uint32_t row) const {
   const auto levels = levelScratch(/*numRows=*/1, numLevels_);
   levelsAt(row, levels);

@@ -880,6 +880,208 @@ TEST_P(NimbleIndexProjectorTest, projectsNeighborRequestsOfOneStripe) {
       responseSizes, std::vector<vector_size_t>({1, 1, 1, 1, 1, 4, 0, 1}));
 }
 
+namespace {
+
+// Projects 'pointLookup' and 'rangeScan' under 'options' with projectors from
+// 'createProjector', serialized and as rows, and checks that they return the
+// same responses: the same slices, bytes included, the same rows and the same
+// resume keys.
+void expectSameProjections(
+    const std::function<std::unique_ptr<NimbleIndexProjector>()>&
+        createProjector,
+    const index::IndexLookup::LookupRequest& pointLookup,
+    const index::IndexLookup::LookupRequest& rangeScan,
+    const NimbleIndexProjector::Options& options) {
+  const auto serialized =
+      createProjector()->projectStreams(pointLookup, options);
+  const auto expectedSerialized =
+      createProjector()->projectStreams(rangeScan, options);
+  ASSERT_EQ(serialized.responses.size(), expectedSerialized.responses.size());
+  for (size_t i = 0; i < serialized.responses.size(); ++i) {
+    SCOPED_TRACE(fmt::format("request {}", i));
+    const auto& response = serialized.responses[i];
+    const auto& expectedResponse = expectedSerialized.responses[i];
+    EXPECT_EQ(response.resumeKey, expectedResponse.resumeKey);
+    ASSERT_EQ(response.slices.size(), expectedResponse.slices.size());
+    for (size_t slice = 0; slice < response.slices.size(); ++slice) {
+      EXPECT_TRUE(
+          folly::IOBufEqualTo{}(
+              response.slices[slice], expectedResponse.slices[slice]));
+    }
+  }
+
+  const auto rows = projectRows(*createProjector(), pointLookup, options);
+  const auto expectedRows = projectRows(*createProjector(), rangeScan, options);
+  velox::test::assertEqualVectors(expectedRows.values, rows.values);
+  ASSERT_EQ(rows.responses.size(), expectedRows.responses.size());
+  for (size_t i = 0; i < rows.responses.size(); ++i) {
+    SCOPED_TRACE(fmt::format("request {}", i));
+    EXPECT_EQ(rows.responses[i].offset, expectedRows.responses[i].offset);
+    EXPECT_EQ(rows.responses[i].size, expectedRows.responses[i].size);
+    EXPECT_EQ(rows.responses[i].resumeKey, expectedRows.responses[i].resumeKey);
+  }
+}
+
+} // namespace
+
+// A point lookup selects the rows of its key, as the range scan from the key
+// up to the next possible key does, in any key order, for missing keys, for
+// keys at the edges of stripes and under the limits.
+TEST_P(NimbleIndexProjectorTest, pointLookupsMatchRangeScansOfTheirKeys) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  writeData(
+      makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/3),
+      {"key"},
+      /*flatMapColumns=*/{},
+      /*stripeSize=*/1);
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  // The middle, last and first keys of stripes, a repeated key, a key missing
+  // from inside a stripe, the first and last keys of the file and a key past
+  // the last one.
+  const std::vector<int64_t> keys{300, 10, 198, 200, 301, 10, 0, 598, 1'000};
+  std::vector<velox::serializer::EncodedKeyBounds> keyBounds;
+  std::vector<std::string> encodedKeys;
+  for (const auto key : keys) {
+    keyBounds.push_back(makePointLookup(rowType, {"key"}, key));
+    encodedKeys.push_back(keyBounds.back().lowerKey.value());
+  }
+  const auto pointLookup =
+      index::IndexLookup::LookupRequest::pointLookup(encodedKeys);
+  const auto rangeScan =
+      index::IndexLookup::LookupRequest::rangeScan(std::move(keyBounds));
+
+  const auto rows = projectRows(*createProjector(subfields), *pointLookup, {});
+  velox::test::assertEqualVectors(
+      vectorMaker_->rowVector(
+          {"value"},
+          {vectorMaker_->flatVector<int32_t>(
+              {3'000, 100, 1'980, 2'000, 100, 0, 5'980})}),
+      rows.values);
+  std::vector<vector_size_t> responseSizes;
+  responseSizes.reserve(rows.responses.size());
+  for (const auto& response : rows.responses) {
+    responseSizes.push_back(response.size);
+  }
+  EXPECT_EQ(
+      responseSizes, std::vector<vector_size_t>({1, 1, 1, 1, 0, 1, 1, 1, 0}));
+
+  for (const auto& options : std::vector<NimbleIndexProjector::Options>{
+           {},
+           {.maxRowsPerRequest = 1},
+           {.maxRows = 3, .needResumeKey = true},
+           {.maxBytes = 1, .needResumeKey = true},
+       }) {
+    SCOPED_TRACE(
+        fmt::format(
+            "maxRows={} maxBytes={} maxRowsPerRequest={}",
+            options.maxRows,
+            options.maxBytes,
+            options.maxRowsPerRequest));
+    expectSameProjections(
+        [&] { return createProjector(subfields); },
+        *pointLookup,
+        *rangeScan,
+        options);
+  }
+}
+
+// A point lookup selects every row of a duplicate key. Cut short by
+// maxRowsPerRequest, it resumes at its key, as the range scan of the key does.
+TEST_P(NimbleIndexProjectorTest, pointLookupsSelectEveryRowOfDuplicateKeys) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  const auto makeBatch = [&](const std::vector<int64_t>& keys,
+                             const std::vector<int32_t>& values) {
+    return vectorMaker_->rowVector(
+        {"key", "value"},
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->flatVector<int32_t>(values)});
+  };
+  WriterOptions writerOptions;
+  writerOptions.encodingSelectionPolicyCreator = encodingViewSelectionPolicy();
+  writerOptions.clusterIndexConfig =
+      ClusterIndexConfigBuilder{}
+          .withKeyColumns({"key"})
+          .withSortOrders({SortOrder{.ascending = true}})
+          .withEnforceKeyOrder(true)
+          .withNoDuplicateKey(false)
+          .build();
+  writerOptions.clusterIndexKeyStreamLayout =
+      currentTestParam().keyStreamLayout;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        [](const StripeProgress& /*progress*/) { return true; });
+  };
+  // Stripe 0 holds three rows of key 1, and stripe 1 two rows of key 4.
+  writeBatches(
+      {makeBatch({0, 1, 1, 1, 2}, {0, 10, 11, 12, 20}),
+       makeBatch({3, 4, 4, 5}, {30, 40, 41, 50})},
+      std::move(writerOptions));
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+
+  const std::vector<int64_t> keys{4, 1, 2, 6};
+  std::vector<velox::serializer::EncodedKeyBounds> keyBounds;
+  std::vector<std::string> encodedKeys;
+  for (const auto key : keys) {
+    keyBounds.push_back(makePointLookup(rowType, {"key"}, key));
+    encodedKeys.push_back(keyBounds.back().lowerKey.value());
+  }
+  const auto pointLookup =
+      index::IndexLookup::LookupRequest::pointLookup(encodedKeys);
+  const auto rangeScan =
+      index::IndexLookup::LookupRequest::rangeScan(std::move(keyBounds));
+
+  {
+    const auto rows =
+        projectRows(*createProjector(subfields), *pointLookup, {});
+    velox::test::assertEqualVectors(
+        vectorMaker_->rowVector(
+            {"value"},
+            {vectorMaker_->flatVector<int32_t>({40, 41, 10, 11, 12, 20})}),
+        rows.values);
+  }
+  {
+    const auto rows = projectRows(
+        *createProjector(subfields),
+        *pointLookup,
+        {.maxRowsPerRequest = 2, .needResumeKey = true});
+    velox::test::assertEqualVectors(
+        vectorMaker_->rowVector(
+            {"value"},
+            {vectorMaker_->flatVector<int32_t>({40, 41, 10, 11, 20})}),
+        rows.values);
+    std::vector<std::optional<std::string>> resumeKeys;
+    resumeKeys.reserve(rows.responses.size());
+    for (const auto& response : rows.responses) {
+      resumeKeys.push_back(response.resumeKey);
+    }
+    // Only key 1, cut short at two of its three rows, resumes at its key.
+    EXPECT_EQ(
+        resumeKeys,
+        std::vector<std::optional<std::string>>(
+            {std::nullopt, encodedKeys[1], std::nullopt, std::nullopt}));
+  }
+
+  for (const auto& options : std::vector<NimbleIndexProjector::Options>{
+           {},
+           {.maxRowsPerRequest = 2, .needResumeKey = true},
+           {.maxRows = 4, .needResumeKey = true},
+       }) {
+    SCOPED_TRACE(
+        fmt::format(
+            "maxRows={} maxRowsPerRequest={}",
+            options.maxRows,
+            options.maxRowsPerRequest));
+    expectSameProjections(
+        [&] { return createProjector(subfields); },
+        *pointLookup,
+        *rangeScan,
+        options);
+  }
+}
+
 TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedEncodingViews) {
   auto rowType =
       ROW({"key", "value", "nullable_value"}, {BIGINT(), INTEGER(), TINYINT()});
@@ -6877,15 +7079,16 @@ TEST_P(NimbleIndexProjectorTest, stats) {
   std::vector<Subfield> subs;
   subs.emplace_back("value");
 
-  // Point lookup request should throw.
+  // A point lookup of key=15 reads the stripe of the key alone.
   {
     auto proj = createProjector(subs);
-    auto bounds = makePointLookup(rowType, {"key"}, 15);
     const auto request = index::IndexLookup::LookupRequest::pointLookup(
-        {bounds.lowerKey.value()});
-    NIMBLE_ASSERT_USER_THROW(
-        proj->projectStreams(*request, {}),
-        "Projection requires a range-scan request");
+        {makePointLookup(rowType, {"key"}, 15).lowerKey.value()});
+    proj->projectStreams(*request, {});
+
+    EXPECT_EQ(proj->stats().numReadStripes, 1);
+    EXPECT_EQ(proj->stats().numReadRows, rowsPerBatch);
+    EXPECT_EQ(proj->stats().numProjectedRows, 1);
   }
 
   // Single point lookup: key=15 is in stripe 1 (rows 10..19).

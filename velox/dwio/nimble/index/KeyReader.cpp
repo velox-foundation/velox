@@ -45,6 +45,10 @@ std::optional<uint32_t> FlatKeyReader::seek(
   return encoding_->seek(value, inclusive);
 }
 
+RowRange FlatKeyReader::equalRange(std::string_view value) const {
+  return encoding_->equalRange(value);
+}
+
 std::string FlatKeyReader::get(uint32_t row) const {
   return encoding_->get(row);
 }

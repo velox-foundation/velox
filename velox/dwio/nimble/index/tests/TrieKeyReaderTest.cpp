@@ -304,7 +304,8 @@ class TrieKeyReaderTest : public testing::Test {
 
   // Checks every read of 'index' against 'expected', the sorted packed keys of
   // its rows: get(), materialize() of sub-ranges, cursors from several rows,
-  // and both seek() forms of every key and of keys around them. Each column
+  // and both seek() forms and equalRange() of every key and of keys around
+  // them. Each column
   // packs one zero marker byte and big-endian value bytes of equal width.
   static void checkReads(
       const TrieKeyReader& index,
@@ -316,6 +317,12 @@ class TrieKeyReaderTest : public testing::Test {
         EXPECT_EQ(
             index.seek(key, inclusive), expectedSeek(expected, key, inclusive));
       }
+      EXPECT_EQ(
+          index.equalRange(key),
+          RowRange(
+              expectedSeek(expected, key, /*inclusive=*/true).value_or(numRows),
+              expectedSeek(expected, key, /*inclusive=*/false)
+                  .value_or(numRows)));
     };
     for (uint32_t row = 0; row < numRows; ++row) {
       SCOPED_TRACE(row);
@@ -639,6 +646,8 @@ TEST_F(TrieKeyReaderTest, readsAndSeeksTheKeysOfItsCodec) {
   // A longer target lands past the keys of its leading bytes.
   EXPECT_EQ(index->seek(rawKey(7, 1) + '\0', /*inclusive=*/true), 2);
   EXPECT_EQ(index->seek(rawKey(9, 2) + '\0', /*inclusive=*/true), std::nullopt);
+  // Such a target matches no row.
+  EXPECT_EQ(index->equalRange(rawKey(7, 1) + '\0'), RowRange(2, 2));
 }
 
 // The unicorn/Figtable shape: one integer column whose values repeat, so each
@@ -669,6 +678,12 @@ TEST_F(TrieKeyReaderTest, bracketsDuplicateRunsForSingleColumnKey) {
 
   EXPECT_EQ(index->seek(makeKey({5}), /*inclusive=*/true), 0);
   EXPECT_EQ(index->seek(makeKey({40}), /*inclusive=*/true), std::nullopt);
+
+  // equalRange() returns the bracket of both seeks in one search.
+  EXPECT_EQ(index->equalRange(ten), RowRange(0, 3));
+  EXPECT_EQ(index->equalRange(thirty), RowRange(4, 6));
+  EXPECT_EQ(index->equalRange(fifteen), RowRange(3, 3));
+  EXPECT_EQ(index->equalRange(makeKey({40})), RowRange(6, 6));
 }
 
 TEST_F(TrieKeyReaderTest, duplicatesAcrossInnerColumns) {
