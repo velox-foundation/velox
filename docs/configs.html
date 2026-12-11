@@ -2042,6 +2042,17 @@ var_samp, covar_samp and corr will return NaN instead of NULL when dividing by z
 point arithmetic, aligning the result with Spark. Disabled by default due to the
 significant performance regression; users sensitive to precision loss can enable it.</p></td>
 </tr>
+<tr class="row-odd"><td><p>spark.legacy_disable_map_key_normalization</p></td>
+<td><p>bool</p></td>
+<td><p>false</p></td>
+<td><p>If false, top-level <code class="docutils literal notranslate"><span class="pre">REAL</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> map keys created by Spark map-building functions, including <code class="docutils literal notranslate"><span class="pre">map</span></code>,
+<code class="docutils literal notranslate"><span class="pre">map_from_arrays</span></code>, <code class="docutils literal notranslate"><span class="pre">map_from_entries</span></code>, and <code class="docutils literal notranslate"><span class="pre">transform_keys</span></code>, are normalized before deduplication.
+Specifically, <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> is normalized to <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, and all NaN values are normalized to the canonical NaN.
+<code class="docutils literal notranslate"><span class="pre">map_from_entries</span></code> always returns the normalized keys, and the other functions return them only for a map
+that has a repeated key. If true, <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code> are distinct keys, and all NaN values are still one key.
+The flag corresponds to Spark’s <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.disableMapKeyNormalization</span></code>. <code class="docutils literal notranslate"><span class="pre">map_concat</span></code> is not
+covered: it uses the shared Presto implementation.</p></td>
+</tr>
 </tbody>
 </table>
 </section>
