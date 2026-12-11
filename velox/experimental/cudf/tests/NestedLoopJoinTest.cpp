@@ -17,8 +17,13 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/tests/utils/CpuErrorParity.h"
+#include "velox/experimental/cudf/tests/utils/CustomComparisonKeys.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
+#include "velox/exec/OperatorType.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
@@ -443,6 +448,31 @@ TEST_F(CudfNestedLoopJoinTest, multipleColumnTypes) {
                   .planNode();
 
   assertQuery(plan, "SELECT * FROM t, u");
+}
+
+// cuDF would evaluate the condition on the packed bits, so a join whose
+// condition touches such a column must stay on the CPU.
+TEST_F(CudfNestedLoopJoinTest, customComparisonKeyFallsBackToCpu) {
+  cudf_velox::test_utils::CustomComparisonKeys keys(pool());
+  auto probe = keys.makeRowsInZone(
+      {"t_k", "t_v"}, "America/Los_Angeles", {1, 2, 3}, {1, 2, 3});
+  auto build =
+      keys.makeRowsInZone({"u_k", "u_v"}, "UTC", {1, 2, 4}, {10, 20, 40});
+
+  for (const auto joinType : {core::JoinType::kInner, core::JoinType::kLeft}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    keys.assertFallsBackToCpu(
+        PlanBuilder(planNodeIdGenerator)
+            .values({probe})
+            .nestedLoopJoin(
+                PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+                "t_k = u_k",
+                {"t_v", "u_v"},
+                joinType)
+            .planNode(),
+        exec::OperatorType::kNestedLoopJoinProbe);
+  }
 }
 
 // Output column order differs from probe-first/build-second.
@@ -2035,4 +2065,32 @@ TEST_F(CudfNestedLoopJoinTest, joinBridgeOnlyForNestedLoopJoinNodes) {
       nullptr);
   EXPECT_EQ(translator.toJoinBridge(hashJoinNode), nullptr);
   EXPECT_EQ(translator.toJoinBridge(valuesNode), nullptr);
+}
+
+// A device check that fails in a nested loop join condition raises Velox's
+// error rather than dropping the row. Decimal division puts the condition on
+// GPU SFI, since the AST evaluator does not take decimals.
+TEST_F(CudfNestedLoopJoinTest, declinedRowInAJoinConditionRaisesTheCpuError) {
+  // The GPU SFI decimal functions come with the Presto registrations.
+  cudf_velox::registerPrestoFunctions(
+      cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+
+  auto probeVectors = {makeRowVector(
+      {"t_val"}, {makeFlatVector<int64_t>({100, 200}, DECIMAL(10, 2))})};
+  auto buildVectors = {makeRowVector(
+      {"u_val"}, {makeFlatVector<int64_t>({5, 0}, DECIMAL(10, 2))})};
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .planNode(),
+                      "cast(t_val / u_val as double) > 1.0",
+                      {"t_val", "u_val"})
+                  .planNode();
+
+  // Every pairing with the zero divisor fails.
+  cudf_velox::test_utils::assertGpuRaisesCpuError(plan, pool());
 }
