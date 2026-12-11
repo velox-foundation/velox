@@ -226,14 +226,18 @@ array containing a single null instead of an empty array.</p>
 <dt class="sig sig-object spark" id="corr">
 <span class="sig-name descname"><span class="pre">corr</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">double</span></span></span><a class="headerlink" href="#corr" title="Link to this definition">¶</a></dt>
 <dd><p>Returns Pearson coefficient of correlation between a set of number pairs. When the count of pairs is
-greater than or equal to 2, a non-null output will be generated.</p>
+greater than or equal to 2, a non-null output will be generated unless <code class="docutils literal notranslate"><span class="pre">x</span></code> or <code class="docutils literal notranslate"><span class="pre">y</span></code> has zero variance,
+in which case NULL is returned. This matches Spark 4.3 and later; Spark 4.2 and earlier return NaN
+when one of them has zero variance and the other contains NaN or infinity.</p>
 </dd></dl>
 
 <dl class="spark function">
 <dt class="sig sig-object spark" id="covar_samp">
 <span class="sig-name descname"><span class="pre">covar_samp</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">double</span></span></span><a class="headerlink" href="#covar_samp" title="Link to this definition">¶</a></dt>
 <dd><p>Returns the sample covariance of a set of number pairs. When the count of pairs is
-greater than or equal to 2, a non-null output will be generated.</p>
+greater than or equal to 2, a non-null output will be generated. When <code class="docutils literal notranslate"><span class="pre">x</span></code> or <code class="docutils literal notranslate"><span class="pre">y</span></code> contains
+infinity, the result can be infinity or NaN, depending on the order of the input rows. This
+matches Spark 4.3 and later; Spark 4.2 and earlier return NaN for these inputs.</p>
 </dd></dl>
 
 <dl class="spark function">
