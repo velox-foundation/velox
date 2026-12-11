@@ -1,0 +1,10 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -167,5 +167,5 @@
+ # gflags.
+ find_package(Gflags)
+-set(thrift_gflags gflags)
++set(thrift_gflags ${LIBGFLAGS_LIBRARY})
+ if (NOT LIBGFLAGS_FOUND)
+   thrift_build_local(gflags)

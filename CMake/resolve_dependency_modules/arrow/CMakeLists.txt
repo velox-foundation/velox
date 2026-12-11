@@ -106,4 +106,7 @@ if(VELOX_ENABLE_ARROW)
       IMPORTED_LOCATION ${ARROW_LIBDIR}/libarrow_testing.a
       INTERFACE_LINK_LIBRARIES ${ARROW_LIBDIR}/libarrow.a
   )
+  # Share the static codec dependencies with the installed-Arrow provider in CMake/FindArrow.cmake.
+  include(VeloxArrowCodecs)
+  velox_link_arrow_codecs(arrow arrow_testing)
 endif()

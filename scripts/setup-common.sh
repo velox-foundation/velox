@@ -122,6 +122,18 @@ function install_mvfst {
 
 function install_fbthrift {
   wget_and_untar https://github.com/facebook/fbthrift/archive/refs/tags/"${FB_OS_VERSION}".tar.gz fbthrift
+  # Export the gflags library FBThrift found, not a generic target that can
+  # resolve to a different copy when Velox consumes the installed package.
+  local patch_file
+  patch_file=$(realpath "$SCRIPT_DIR/setup-fbthrift-gflags.patch") || return 1
+  (
+    cd -P "$DEPENDENCY_DIR/fbthrift" || exit 1
+    # Apply in the release tarball, even when it is inside a Git checkout.
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    GIT_CEILING_DIRECTORIES=$(dirname "$PWD")
+    export GIT_CEILING_DIRECTORIES
+    git apply --reverse --check "$patch_file" 2>/dev/null || git apply "$patch_file"
+  ) || return 1
   cmake_install_dir fbthrift -Denable_tests=OFF -DBUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF
 }
 

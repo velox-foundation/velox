@@ -70,4 +70,7 @@ if(Arrow_FOUND AND NOT TARGET arrow)
     arrow_testing
     PROPERTIES IMPORTED_LOCATION ${ARROW_TESTING_LIB} INTERFACE_LINK_LIBRARIES ${ARROW_LIB}
   )
+  # Share the static codec dependencies with CMake/resolve_dependency_modules/arrow/CMakeLists.txt.
+  include("${CMAKE_CURRENT_LIST_DIR}/VeloxArrowCodecs.cmake")
+  velox_link_arrow_codecs(arrow arrow_testing)
 endif()
