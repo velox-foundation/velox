@@ -16,25 +16,28 @@
 #include <folly/Benchmark.h>
 #include <folly/init/Init.h>
 
-#include "glog/logging.h"
+#include <deque>
+#include <random>
+
+#include "velox/common/base/ConcurrentRuntimeStatWriter.h"
 #include "velox/exec/PrefixSort.h"
 #include "velox/exec/benchmarks/OrderByBenchmarkUtil.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
 
+DEFINE_bool(
+    fixed_width_radix,
+    common::PrefixSortConfig{}.enabledRadixSort,
+    "Use the fixed-width radix backend for eligible PrefixSort cases.");
+
 namespace {
 
 class TestCase {
  public:
-  TestCase(
-      memory::MemoryPool* pool,
-      const std::string& testName,
-      size_t numRows,
-      const RowTypePtr& rowType,
-      int numKeys)
-      : testName_(testName), numRows_(numRows), pool_(pool), rowType_(rowType) {
-    // Initialize a RowContainer that holds fuzzed rows to be sorted.
+  TestCase(memory::MemoryPool* pool, const RowVectorPtr& input, int numKeys)
+      : pool_(pool) {
+    const auto rowType = input->rowType();
     std::vector<TypePtr> keyTypes;
     std::vector<TypePtr> dependentTypes;
     for (auto i = 0; i < rowType->size(); ++i) {
@@ -45,35 +48,37 @@ class TestCase {
       }
     }
     data_ = std::make_unique<RowContainer>(keyTypes, dependentTypes, pool);
-    RowVectorPtr sortedRows =
-        OrderByBenchmarkUtil::fuzzRows(rowType, numRows, pool_);
-    storeRows(numRows, sortedRows);
+    storeRows(input->size(), input);
 
     // Initialize CompareFlags, it could be same for each key in benchmark.
     for (int i = 0; i < numKeys; ++i) {
       compareFlags_.push_back(
           {true, true, false, CompareFlags::NullHandlingMode::kNullAsValue});
     }
-  };
-
-  const std::string& testName() const {
-    return testName_;
   }
 
-  size_t numRows() const {
-    return numRows_;
+  auto sort(const common::PrefixSortConfig& config) const {
+    std::vector<char*, memory::StlAllocator<char*>> sorted(
+        rows_.begin(), rows_.end(), *pool_);
+    PrefixSort::sort(data_.get(), compareFlags_, config, pool_, sorted);
+    return sorted;
   }
 
-  const std::vector<char*>& rows() const {
-    return rows_;
-  }
-
-  RowContainer* rowContainer() const {
-    return data_.get();
-  }
-
-  const std::vector<CompareFlags>& compareFlags() const {
-    return compareFlags_;
+  void checkShortStringSort(const common::PrefixSortConfig& config) const {
+    ConcurrentRuntimeStatWriter writer;
+    RuntimeStatWriterScopeGuard guard(&writer);
+    const auto sorted = sort(config);
+    const auto stats = writer.runtimeStats();
+    VELOX_CHECK_EQ(stats.at("numPrefixSortKeys").sum, 1);
+    // A 12-byte key occupies two words followed by the row pointer.
+    VELOX_CHECK_EQ(
+        stats.contains("numFixedWidthRadixSortRows"),
+        config.enabledRadixSort &&
+            sorted.size() >= prefixsort::PrefixSortRunner::minRadixRows(24));
+    VELOX_CHECK(
+        std::is_sorted(sorted.begin(), sorted.end(), [&](char* a, char* b) {
+          return data_->compareRows(a, b, compareFlags_) < 0;
+        }));
   }
 
  private:
@@ -81,22 +86,18 @@ class TestCase {
   void storeRows(int numRows, const RowVectorPtr& data) {
     rows_.resize(numRows);
     for (auto row = 0; row < numRows; ++row) {
-      rows_[row] = rowContainer()->newRow();
+      rows_[row] = data_->newRow();
     }
     for (auto column = 0; column < data->childrenSize(); ++column) {
       DecodedVector decoded(*data->childAt(column));
-      rowContainer()->store(
-          decoded, folly::Range(rows_.data(), numRows), column);
+      data_->store(decoded, folly::Range(rows_.data(), numRows), column);
     }
   }
 
-  const std::string testName_;
-  const size_t numRows_;
   // Rows address stored in RowContainer
   std::vector<char*> rows_;
   std::unique_ptr<RowContainer> data_;
   memory::MemoryPool* const pool_;
-  const RowTypePtr rowType_;
   std::vector<CompareFlags> compareFlags_;
 };
 
@@ -113,74 +114,67 @@ static const common::PrefixSortConfig
 
 class PrefixSortBenchmark {
  public:
-  PrefixSortBenchmark(memory::MemoryPool* pool) : pool_(pool) {}
-
-  void runPrefixSort(
-      const std::vector<char*>& rows,
-      RowContainer* rowContainer,
-      const std::vector<CompareFlags>& compareFlags) {
-    // Copy rows to avoid sort rows already sorted.
-    auto sortedRows = std::vector<char*, memory::StlAllocator<char*>>(
-        rows.begin(), rows.end(), *pool_);
-    PrefixSort::sort(
-        rowContainer, compareFlags, kDefaultSortConfig, pool_, sortedRows);
+  PrefixSortBenchmark(memory::MemoryPool* pool) : pool_(pool) {
+    config_.enabledRadixSort = FLAGS_fixed_width_radix;
   }
 
-  void runStdSort(
-      const std::vector<char*>& rows,
-      RowContainer* rowContainer,
-      const std::vector<CompareFlags>& compareFlags) {
-    auto sortedRows = std::vector<char*, memory::StlAllocator<char*>>(
-        rows.begin(), rows.end(), *pool_);
-    PrefixSort::sort(
-        rowContainer, compareFlags, kStdSortConfig, pool_, sortedRows);
-  }
-
-  // Add benchmark manually to avoid writing a lot of BENCHMARK.
   void addBenchmark(
-      const std::string& testName,
+      const std::string& name,
       size_t numRows,
-      const RowTypePtr& rowType,
       int iterations,
-      int numKeys) {
-    auto testCase =
-        std::make_unique<TestCase>(pool_, testName, numRows, rowType, numKeys);
-    // Add benchmarks for std-sort and prefix-sort.
-    {
-      folly::addBenchmark(
-          __FILE__,
-          "StdSort_" + testCase->testName(),
-          [rows = testCase->rows(),
-           container = testCase->rowContainer(),
-           sortFlags = testCase->compareFlags(),
-           iterations = iterations,
-           this]() {
-            for (auto i = 0; i < iterations; ++i) {
-              runStdSort(rows, container, sortFlags);
-            }
-            return rows.size() * iterations;
-          });
-      folly::addBenchmark(
-          __FILE__,
-          "%PrefixSort",
-          [rows = testCase->rows(),
-           container = testCase->rowContainer(),
-           sortFlags = testCase->compareFlags(),
-           iterations = iterations,
-           this]() {
-            for (auto i = 0; i < iterations; ++i) {
-              runPrefixSort(rows, container, sortFlags);
-            }
-            return rows.size() * iterations;
-          });
-    }
-    testCases_.push_back(std::move(testCase));
+      int numKeys,
+      std::function<RowVectorPtr()> makeInput,
+      bool shortStrings = false) {
+    // Only materialize datasets selected by --bm_regex. Both backends share
+    // the same stored rows and start from the same pointer order.
+    auto* slot = &testCases_.emplace_back();
+    auto getCase = [=, this]() -> const TestCase& {
+      if (!*slot) {
+        folly::BenchmarkSuspender suspended;
+        *slot = std::make_unique<TestCase>(pool_, makeInput(), numKeys);
+        if (shortStrings) {
+          (*slot)->checkShortStringSort(config_);
+        }
+      }
+      return **slot;
+    };
+    auto add = [&](const std::string& label, common::PrefixSortConfig config) {
+      folly::addBenchmark(__FILE__, label, [=]() {
+        const auto& testCase = getCase();
+        for (int i = 0; i < iterations; ++i) {
+          testCase.sort(config);
+        }
+        return numRows * iterations;
+      });
+    };
+    add("StdSort_" + name, kStdSortConfig);
+    add(shortStrings ? "%PrefixSort_" + name : "%PrefixSort", config_);
   }
 
  private:
-  std::vector<std::unique_ptr<TestCase>> testCases_;
+  common::PrefixSortConfig config_{kDefaultSortConfig};
+  std::deque<std::unique_ptr<TestCase>> testCases_;
   memory::MemoryPool* pool_;
 };
+
+RowVectorPtr shortVarcharRows(
+    memory::MemoryPool* pool,
+    vector_size_t size,
+    bool commonPrefix) {
+  std::mt19937 rng(19);
+  auto strings =
+      BaseVector::create<FlatVector<StringView>>(VARCHAR(), size, pool);
+  std::string key(12, 'x');
+  for (vector_size_t i = 0; i < size; ++i) {
+    for (size_t j = commonPrefix ? 8 : 0; j < key.size(); ++j) {
+      key[j] = 'a' + rng() % 26;
+    }
+    strings->set(i, StringView(key));
+  }
+  return std::make_shared<RowVector>(
+      pool, ROW({VARCHAR()}), nullptr, size, std::vector<VectorPtr>{strings});
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -197,9 +191,31 @@ int main(int argc, char** argv) {
                                           const RowTypePtr& rowType,
                                           int iterations,
                                           int numKeys) {
-    bm.addBenchmark(testName, numRows, rowType, iterations, numKeys);
+    bm.addBenchmark(
+        testName,
+        numRows,
+        iterations,
+        numKeys,
+        [pool = leafPool.get(), rowType, numRows] {
+          return OrderByBenchmarkUtil::fuzzRows(rowType, numRows, pool);
+        });
   });
 
+  for (const auto size : {100, 1'000, 10'000, 1'000'000}) {
+    for (const bool commonPrefix : {false, true}) {
+      const auto name = fmt::format(
+          "shortVarchar12_{}_{}", commonPrefix ? "common8" : "random", size);
+      bm.addBenchmark(
+          name,
+          size,
+          1,
+          1,
+          [size, commonPrefix, pool = leafPool.get()] {
+            return shortVarcharRows(pool, size, commonPrefix);
+          },
+          true);
+    }
+  }
   folly::runBenchmarks();
   return 0;
 }

@@ -16,6 +16,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 
 #include "velox/common/base/PrefixSortConfig.h"
 #include "velox/exec/Operator.h"
@@ -77,13 +78,17 @@ struct PrefixSortLayout {
   /// for fast long compare.
   const int32_t numPaddingBytes;
 
+  /// Number of significant bytes for MSD sorting. Zero selects comparison sort.
+  const uint32_t radixKeyBytes{0};
+
   static PrefixSortLayout generate(
       const std::vector<TypePtr>& types,
       const std::vector<bool>& columnHasNulls,
       const std::vector<CompareFlags>& compareFlags,
       uint32_t maxNormalizedKeySize,
       uint32_t maxStringPrefixLength,
-      const std::vector<std::optional<uint32_t>>& maxStringLengths);
+      const std::vector<std::optional<uint32_t>>& maxStringLengths,
+      bool enabledRadixSort = false);
 
   /// Optimizes the order of sort key columns to maximize the number of prefix
   /// sort keys for acceleration. This only applies for use case which doesn't
@@ -104,107 +109,55 @@ class PrefixSort {
       const PrefixSortLayout& sortLayout,
       memory::MemoryPool* pool);
 
-  /// Follow the steps below to sort the data in RowContainer:
-  /// 1. Allocate a contiguous block of memory to store normalized keys.
-  /// 2. Extract the sort keys from the RowContainer. If the key can be
-  /// normalized, normalize it. For this kind of keys can be normalized，we
-  /// combine them with the original row address ptr and store them
-  /// together into a buffer, called 'Prefix'.
-  /// 3. Sort the prefixes data we got in step 2.
-  /// For keys can normalized(All fixed width types), we use 'memcmp' to compare
-  /// the normalized binary string.
-  /// For keys can not normalized, we use RowContainer`s compare method to
-  /// compare value.
-  /// For keys can part-normalized(Varchar, Row etc.), we will store the
-  /// normalized part and points to raw data in prefix, and custom the points
-  /// compare. The compare strategy will be defined in PrefixSortLayout as
-  /// follow-up, we treat this part as non-normalized until we implement all
-  /// fixed width types.
-  /// For complex types, e.g. ROW that can be converted to scalar types will be
-  /// supported.
-  /// 4. Extract the original row address ptr from prefixes (previously stored
-  /// them in the prefix buffer) into the input rows vector.
-  ///
-  /// @param rows The result of RowContainer::listRows(), assuming that the
-  /// caller (SortBuffer etc.) has already got the result.
+  /// Sort row pointers in place using the supplied key order.
   FOLLY_ALWAYS_INLINE static void sort(
       const RowContainer* rowContainer,
       const std::vector<CompareFlags>& compareFlags,
       const velox::common::PrefixSortConfig& config,
       memory::MemoryPool* pool,
       std::vector<char*, memory::StlAllocator<char*>>& rows) {
-    if (rowContainer->numRows() < config.minNumRows) {
-      stdSort(rows, rowContainer, compareFlags);
-      return;
-    }
-    const auto sortLayout =
-        generateSortLayout(rowContainer, compareFlags, config);
-    // All keys can not normalize, skip the binary string compare opt.
-    // Putting this outside sort-internal helps with stdSort.
-    if (!sortLayout.hasNormalizedKeys) {
-      stdSort(rows, rowContainer, compareFlags);
-      return;
-    }
-
-    PrefixSort prefixSort(rowContainer, sortLayout, pool);
-    prefixSort.sortInternal(rows);
+    sortRange(rowContainer, compareFlags, config, pool, rows);
   }
 
-  /// The std::sort won't require bytes while prefix sort may require buffers
-  /// such as prefix data. The logic is similar to the above function
-  /// PrefixSort::sort but returns the maximum buffer the sort may need.
+  static void sortRange(
+      const RowContainer* rowContainer,
+      const std::vector<CompareFlags>& compareFlags,
+      const velox::common::PrefixSortConfig& config,
+      memory::MemoryPool* pool,
+      std::span<char*> rows);
+
   static uint64_t maxRequiredBytes(
       const RowContainer* rowContainer,
       const std::vector<CompareFlags>& compareFlags,
       const velox::common::PrefixSortConfig& config,
-      memory::MemoryPool* pool);
+      memory::MemoryPool* pool) {
+    return maxRequiredBytes(
+        rowContainer, compareFlags, config, pool, rowContainer->numRows());
+  }
+
+  /// Estimates workspace for a range of numRows row pointers.
+  static uint64_t maxRequiredBytes(
+      const RowContainer* rowContainer,
+      const std::vector<CompareFlags>& compareFlags,
+      const velox::common::PrefixSortConfig& config,
+      memory::MemoryPool* pool,
+      size_t numRows);
 
   /// The runtime stats name collected for prefix sort.
   /// The number of prefix sort keys.
   static constexpr std::string_view kNumPrefixSortKeys{"numPrefixSortKeys"};
 
  private:
-  /// Fallback to stdSort when prefix sort conditions such as config and memory
-  /// are not satisfied. stdSort provides >2X performance win than std::sort for
-  /// user experienced data.
-  static void stdSort(
-      std::vector<char*, memory::StlAllocator<char*>>& rows,
-      const RowContainer* rowContainer,
-      const std::vector<CompareFlags>& compareFlags);
-
-  FOLLY_ALWAYS_INLINE static PrefixSortLayout generateSortLayout(
+  static PrefixSortLayout generateSortLayout(
       const RowContainer* rowContainer,
       const std::vector<CompareFlags>& compareFlags,
-      const velox::common::PrefixSortConfig& config) {
-    const auto keyTypes = rowContainer->keyTypes();
-    VELOX_CHECK_EQ(keyTypes.size(), compareFlags.size());
-    std::vector<std::optional<uint32_t>> maxStringLengths;
-    maxStringLengths.reserve(keyTypes.size());
-    std::vector<bool> columnHasNulls;
-    columnHasNulls.reserve(keyTypes.size());
-    for (int i = 0; i < keyTypes.size(); ++i) {
-      std::optional<uint32_t> maxStringLength = std::nullopt;
-      if (keyTypes[i]->kind() == TypeKind::VARBINARY ||
-          keyTypes[i]->kind() == TypeKind::VARCHAR) {
-        maxStringLength = rowContainer->columnStats(i).maxBytes();
-      }
-      maxStringLengths.emplace_back(maxStringLength);
-      columnHasNulls.emplace_back(rowContainer->columnHasNulls(i));
-    }
-    return PrefixSortLayout::generate(
-        keyTypes,
-        columnHasNulls,
-        compareFlags,
-        config.maxNormalizedKeyBytes,
-        config.maxStringPrefixLength,
-        maxStringLengths);
-  }
+      const velox::common::PrefixSortConfig& config);
 
   // Estimates the memory required for prefix sort such as prefix buffer and
   // swap buffer.
-  uint64_t maxRequiredBytes() const;
+  uint64_t maxRequiredBytes(size_t numRows) const;
 
-  void sortInternal(std::vector<char*, memory::StlAllocator<char*>>& rows);
+  void sortInternal(std::span<char*> rows);
 
   int compareAllNormalizedKeys(char* left, char* right);
 

@@ -15,7 +15,13 @@
  */
 #pragma once
 
+#include <folly/Portability.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 
@@ -143,6 +149,43 @@ class PrefixSortRunner {
         compare);
   }
 
+  static constexpr uint32_t kRadixMinBucketRows = 64;
+  static constexpr uint32_t kMaxRadixKeyBytes = 16;
+
+  // On Apple arm64, quicksort wins for small inputs with a single key word.
+  // After partitioning a larger input, radix still wins on smaller buckets.
+  static constexpr uint32_t minRadixRows(uint64_t entrySize) {
+    return folly::kIsApple && folly::kIsArchAArch64 && entrySize == 16
+        ? 128
+        : kRadixMinBucketRows;
+  }
+
+  /// Sorts on the leading numKeyBytes of a prefix stored as native uint64_t
+  /// words in most-significant-word order. Bytes after the key (including the
+  /// row pointer) move with the record. The first record and swap buffer must
+  /// be aligned to 8 bytes, and entrySize must be a multiple of 8 bytes.
+  /// compare is a full three-way comparator.
+  /// Set completeKey to false to resolve ties with compare at the last digit.
+  template <typename TCompare>
+  void radixSort(
+      char* start,
+      char* end,
+      uint32_t numKeyBytes,
+      TCompare compare,
+      bool completeKey = true) const {
+    VELOX_DCHECK_LE(start, end);
+    VELOX_CHECK_GT(numKeyBytes, 0);
+    VELOX_CHECK_LE(numKeyBytes, kMaxRadixKeyBytes);
+    VELOX_DCHECK_LE(((numKeyBytes + 7) / 8) * 8, entrySize_);
+    if (entrySize_ == 16) {
+      radixSortInternal<16>(start, end, 0, numKeyBytes, compare, completeKey);
+    } else if (entrySize_ == 24) {
+      radixSortInternal<24>(start, end, 0, numKeyBytes, compare, completeKey);
+    } else {
+      radixSortInternal<0>(start, end, 0, numKeyBytes, compare, completeKey);
+    }
+  }
+
   /// For testing only.
   template <typename TCompare>
   FOLLY_ALWAYS_INLINE static char* testingMedian3(
@@ -165,6 +208,113 @@ class PrefixSortRunner {
     simd::memcpy(swapBuffer_, *lhs, entrySize_);
     simd::memcpy(*lhs, *rhs, entrySize_);
     simd::memcpy(*rhs, swapBuffer_, entrySize_);
+  }
+
+  template <uint32_t kEntrySize, typename TCompare>
+  void radixSortInternal(
+      char* start,
+      char* end,
+      uint32_t depth,
+      uint32_t numKeyBytes,
+      TCompare& compare,
+      bool completeKey) const {
+    const auto stride = kEntrySize == 0 ? entrySize_ : kEntrySize;
+    const size_t numRows = (end - start) / stride;
+    if (numRows < 2) {
+      return;
+    }
+    if (numRows < (depth == 0 ? minRadixRows(stride) : kRadixMinBucketRows)) {
+      quickSort(start, end, compare);
+      return;
+    }
+
+    for (; depth < numKeyBytes; ++depth) {
+      // The logical first digit is the high byte of the first native word.
+      const auto offset =
+          std::endian::native == std::endian::little ? depth ^ 7 : depth;
+      auto digit = [offset](const char* record) {
+        return static_cast<uint8_t>(record[offset]);
+      };
+      std::array<size_t, 256> ends{};
+      for (auto* record = start; record != end; record += stride) {
+        ++ends[digit(record)];
+      }
+      if (ends[digit(start)] == numRows) {
+        // At a word boundary, find the first differing byte in one scan instead
+        // of building a histogram for each remaining common byte.
+        if (depth % 8 == 0 && numKeyBytes - depth > 2) {
+          auto loadWord = [depth](const char* record) {
+            uint64_t word;
+            std::memcpy(&word, record + depth, sizeof(word));
+            return word;
+          };
+          const auto firstWord = loadWord(start);
+          uint64_t differences = 0;
+          for (auto* record = start + stride; record != end; record += stride) {
+            differences |= loadWord(record) ^ firstWord;
+          }
+          const uint32_t commonBytes = std::countl_zero(differences) / 8;
+          // The loop increment skips the current (known common) byte.
+          depth += std::min(commonBytes, numKeyBytes - depth) - 1;
+        }
+        continue;
+      }
+
+      // Convert counts to exclusive bucket ends. next[b] is the first slot
+      // in bucket b that has not yet been filled with an element of b.
+      std::array<char*, 256> next;
+      size_t total = 0;
+      for (size_t b = 0; b < ends.size(); ++b) {
+        next[b] = start + total * stride;
+        total += ends[b];
+        ends[b] = total;
+      }
+      for (size_t b = 0; b < next.size(); ++b) {
+        auto* pos = next[b];
+        auto* bucketEnd = start + ends[b] * stride;
+        while (pos != bucketEnd) {
+          const auto target = digit(pos);
+          if (target == b) {
+            pos += stride;
+          } else {
+            auto* slot = next[target];
+            next[target] += stride;
+            if constexpr (kEntrySize != 0) {
+              char temp[kEntrySize];
+              std::memcpy(temp, pos, kEntrySize);
+              std::memcpy(pos, slot, kEntrySize);
+              std::memcpy(slot, temp, kEntrySize);
+            } else {
+              swap(
+                  detail::PrefixSortIterator(pos, stride),
+                  detail::PrefixSortIterator(slot, stride));
+            }
+          }
+        }
+      }
+
+      if (depth + 1 == numKeyBytes && completeKey) {
+        return;
+      }
+      auto* bucketStart = start;
+      for (auto bucketEndIndex : ends) {
+        auto* bucketEnd = start + bucketEndIndex * stride;
+        if (bucketEnd - bucketStart > static_cast<ptrdiff_t>(stride)) {
+          radixSortInternal<kEntrySize>(
+              bucketStart,
+              bucketEnd,
+              depth + 1,
+              numKeyBytes,
+              compare,
+              completeKey);
+        }
+        bucketStart = bucketEnd;
+      }
+      return;
+    }
+    if (!completeKey) {
+      quickSort(start, end, compare);
+    }
   }
 
   FOLLY_ALWAYS_INLINE void rangeSwap(

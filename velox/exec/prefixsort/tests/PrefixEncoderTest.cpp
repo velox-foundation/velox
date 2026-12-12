@@ -73,11 +73,18 @@ class PrefixEncoderTest : public testing::Test,
  public:
   template <typename T>
   void testEncodeNoNull(T value, char* expectedAsc, char* expectedDesc) {
-    char encoded[sizeof(T)];
-    ascNullsFirstEncoder_.encodeNoNulls(value, (char*)encoded, sizeof(T) + 1);
+    // A preceding one-byte key can place the payload at any byte boundary.
+    alignas(T) char packed[sizeof(T) + 2] = {};
+    packed[0] = packed[sizeof(T) + 1] = 42;
+    char* encoded = packed + 1;
+    ascNullsFirstEncoder_.encodeNoNulls(value, encoded, sizeof(T));
     ASSERT_EQ(std::memcmp(encoded, expectedAsc, sizeof(T)), 0);
-    descNullsFirstEncoder_.encodeNoNulls(value, (char*)encoded, sizeof(T) + 1);
+    ASSERT_EQ(packed[0], 42);
+    ASSERT_EQ(packed[sizeof(T) + 1], 42);
+    descNullsFirstEncoder_.encodeNoNulls(value, encoded, sizeof(T));
     ASSERT_EQ(std::memcmp(encoded, expectedDesc, sizeof(T)), 0);
+    ASSERT_EQ(packed[0], 42);
+    ASSERT_EQ(packed[sizeof(T) + 1], 42);
   }
 
   template <typename T>

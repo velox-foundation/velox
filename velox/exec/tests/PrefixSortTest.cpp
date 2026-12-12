@@ -17,8 +17,10 @@
 #include <fmt/ranges.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/base/ConcurrentRuntimeStatWriter.h"
 #include "velox/exec/PrefixSort.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 
 namespace facebook::velox::exec::prefixsort::test {
 namespace {
@@ -42,7 +44,8 @@ class PrefixSortTest : public exec::test::OperatorTestBase {
 
   void testPrefixSort(
       const std::vector<CompareFlags>& compareFlags,
-      const RowVectorPtr& data) {
+      const RowVectorPtr& data,
+      const common::PrefixSortConfig& config = {1024, 0, 12}) {
     const auto numRows = data->size();
     const auto expectedResult =
         generateExpectedResult(compareFlags, numRows, data);
@@ -62,27 +65,11 @@ class PrefixSortTest : public exec::test::OperatorTestBase {
     const std::shared_ptr<memory::MemoryPool> sortPool =
         rootPool_->addLeafChild("prefixsort");
     const auto maxBytes = PrefixSort::maxRequiredBytes(
-        &rowContainer,
-        compareFlags,
-        common::PrefixSortConfig{
-            1024,
-            // Set threshold to 0 to enable prefix-sort in small dataset.
-            0,
-            12},
-        sortPool.get());
+        &rowContainer, compareFlags, config, sortPool.get());
     const auto beforeBytes = sortPool->peakBytes();
     ASSERT_EQ(sortPool->peakBytes(), 0);
     // Use PrefixSort to sort rows.
-    PrefixSort::sort(
-        &rowContainer,
-        compareFlags,
-        common::PrefixSortConfig{
-            1024,
-            // Set threshold to 0 to enable prefix-sort in small dataset.
-            0,
-            12},
-        sortPool.get(),
-        rows);
+    PrefixSort::sort(&rowContainer, compareFlags, config, sortPool.get(), rows);
     ASSERT_GE(maxBytes, sortPool->peakBytes() - beforeBytes);
 
     // Extract data from the RowContainer in order.
@@ -151,6 +138,120 @@ const RowVectorPtr PrefixSortTest::generateExpectedResult(
         rows.data(), numRows, column, result->childAt(column));
   }
   return result;
+}
+
+TEST_F(PrefixSortTest, shortStringsWithTrailingZeros) {
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    auto data = makeRowVector({
+        makeNullableFlatVector<std::string_view>(
+            {std::string_view("a\0", 2),
+             "a",
+             "",
+             std::string_view("\0", 1),
+             std::nullopt},
+            type),
+        makeFlatVector<int32_t>({1, 9, 8, 2, 0}),
+    });
+    testPrefixSort({kAsc, kAsc}, data);
+    testPrefixSort({kDesc, kDesc}, data);
+  }
+}
+
+TEST_F(PrefixSortTest, oneByteKeys) {
+  const auto layout = PrefixSortLayout::generate(
+      {BOOLEAN(), TINYINT()},
+      {false, true},
+      {kAsc, kDesc},
+      3,
+      0,
+      {std::nullopt, std::nullopt});
+  EXPECT_EQ(layout.numNormalizedKeys, 2);
+  EXPECT_EQ(layout.encodeSizes, (std::vector<uint32_t>{1, 2}));
+  auto data = makeRowVector({
+      makeNullableFlatVector<bool>(
+          {true, false, true, true, false, std::nullopt}),
+      makeNullableFlatVector<int8_t>({-128, 127, -1, std::nullopt, 0, 1}),
+  });
+  testPrefixSort({kDesc, kAsc}, data);
+  testPrefixSort({kAsc, kDesc}, data);
+}
+
+TEST_F(PrefixSortTest, complexKeyFallback) {
+  auto ids = makeFlatVector<int32_t>({7, 7, 8, 6});
+  auto arrays = makeArrayVector<int32_t>({{1, 3}, {1, 2}, {}, {1, 2}});
+  auto maps =
+      makeMapVector<int32_t, int32_t>({{{1, 3}}, {{1, 2}}, {}, {{1, 2}}});
+  auto structs = makeRowVector({arrays, ids});
+  for (const VectorPtr& key : std::vector<VectorPtr>{arrays, maps, structs}) {
+    SCOPED_TRACE(key->type()->toString());
+    testPrefixSort({kAsc, kDesc}, makeRowVector({key, ids}));
+    testPrefixSort({kAsc, kDesc}, makeRowVector({ids, key}));
+  }
+}
+
+TEST_F(PrefixSortTest, customComparison) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>({1, 2, 3}, TIMESTAMP_WITH_TIME_ZONE()),
+      makeFlatVector<int32_t>({9, 2, 1}),
+  });
+  testPrefixSort({kAsc, kAsc}, data);
+}
+
+TEST_F(PrefixSortTest, validateSortFlagsBeforeDispatch) {
+  auto data = makeRowVector({makeFlatVector<int32_t>({3, 2, 1})});
+  RowContainer container({INTEGER()}, pool());
+  auto rows = storeRows(data->size(), data, &container);
+  for (const auto& config : std::vector<common::PrefixSortConfig>{
+           {16, 0, 8}, {16, 10, 8}, {0, 0, 8}}) {
+    for (const auto& flags :
+         std::vector<std::vector<CompareFlags>>{{}, {kAsc, kDesc}}) {
+      EXPECT_THROW(
+          PrefixSort::sortRange(&container, flags, config, pool(), rows),
+          VeloxException);
+      EXPECT_THROW(
+          PrefixSort::maxRequiredBytes(&container, flags, config, pool()),
+          VeloxException);
+    }
+  }
+}
+
+TEST_F(PrefixSortTest, subrange) {
+  auto data = makeRowVector(
+      {makeFlatVector<int8_t>(130, [](auto i) { return 64 - i; })});
+  RowContainer container({TINYINT()}, pool());
+  auto rows = storeRows(data->size(), data, &container);
+  const auto original = rows;
+  const std::vector<CompareFlags> flags{kAsc};
+  common::PrefixSortConfig config{16, 3, 8};
+  config.enabledRadixSort = true;
+  ConcurrentRuntimeStatWriter writer;
+  RuntimeStatWriterScopeGuard guard(&writer);
+  for (size_t count : {0, 1, 2, 4, 63, 64, 127, 128}) {
+    SCOPED_TRACE(count);
+    writer.clear();
+    rows = original;
+    auto expected = original;
+    std::reverse(expected.begin() + 1, expected.begin() + 1 + count);
+    auto sortPool = rootPool_->addLeafChild("subrange");
+    const auto estimate = PrefixSort::maxRequiredBytes(
+        &container, flags, config, sortPool.get(), count);
+    PrefixSort::sortRange(
+        &container,
+        flags,
+        config,
+        sortPool.get(),
+        std::span(rows).subspan(1, count));
+    EXPECT_EQ(rows, expected);
+    const auto stats = writer.runtimeStats();
+    if (count >= PrefixSortRunner::minRadixRows(16)) {
+      ASSERT_TRUE(stats.contains("numFixedWidthRadixSortRows"));
+      EXPECT_EQ(stats.at("numFixedWidthRadixSortRows").sum, count);
+    } else {
+      EXPECT_FALSE(stats.contains("numFixedWidthRadixSortRows"));
+    }
+    EXPECT_EQ(estimate == 0, count < config.minNumRows);
+    EXPECT_GE(estimate, sortPool->peakBytes());
+  }
 }
 
 TEST_F(PrefixSortTest, singleKey) {
@@ -404,10 +505,10 @@ TEST_F(PrefixSortTest, optimizeSortKeysOrder) {
       {ROW({BIGINT(), SMALLINT(), VARCHAR()}), {0, 1, 2}, {1, 0, 2}},
       {ROW({TINYINT(), BIGINT(), VARCHAR(), TINYINT(), INTEGER(), VARCHAR()}),
        {2, 1, 0, 4, 5, 3},
-       {4, 1, 2, 5, 0, 3}},
+       {0, 3, 4, 1, 2, 5}},
       {ROW({INTEGER(), BIGINT(), VARCHAR(), TINYINT(), INTEGER(), VARCHAR()}),
        {5, 4, 3, 2, 1, 0},
-       {4, 0, 1, 5, 2, 3}}};
+       {3, 4, 0, 1, 5, 2}}};
 
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
@@ -452,7 +553,7 @@ TEST_F(PrefixSortTest, makeSortLayoutForString) {
       sortLayoutTwoCompleteKeys.nonPrefixSortStartIndex ==
       sortLayoutTwoCompleteKeys.numNormalizedKeys);
   ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes.size(), 2);
-  ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes[0], 10);
+  ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes[0], 11);
   ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes[1], 9);
 
   // The last key type is VARBINARY, indicating that only partial data is
@@ -469,6 +570,164 @@ TEST_F(PrefixSortTest, makeSortLayoutForString) {
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes.size(), 2);
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes[0], 9);
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes[1], 9);
+}
+
+TEST_F(PrefixSortTest, uniformStringWidth) {
+  constexpr int32_t kRows = 1024;
+  const auto integers = makeFlatIdentityVector<int64_t>(kRows);
+  common::PrefixSortConfig config{16, 0, 16};
+  config.enabledRadixSort = true;
+  auto workspace = [&](const VectorPtr& key) {
+    const auto data = makeRowVector({key});
+    RowContainer container({key->type()}, pool());
+    storeRows(kRows, data, &container);
+    return PrefixSort::maxRequiredBytes(&container, {kAsc}, config, pool());
+  };
+  const auto bigintWorkspace = workspace(integers);
+  ConcurrentRuntimeStatWriter writer;
+  RuntimeStatWriterScopeGuard guard(&writer);
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    const auto eightBytes = makeFlatVector<StringView>(
+        kRows,
+        [](auto i) { return i % 2 ? "abcdefg0"_sv : "abcdefg1"_sv; },
+        nullptr,
+        type);
+    EXPECT_EQ(workspace(eightBytes), bigintWorkspace);
+    const auto sixteenBytes = makeFlatVector<StringView>(
+        kRows,
+        [](auto i) {
+          return i % 2 ? "abcdefghijklmno0"_sv : "abcdefghijklmno1"_sv;
+        },
+        nullptr,
+        type);
+    const auto nullable = makeFlatVector<StringView>(
+        kRows,
+        [](auto i) {
+          return i % 2 ? "abcdefghijklmn0"_sv : "abcdefghijklmn1"_sv;
+        },
+        nullEvery(7),
+        type);
+    for (const auto& key : {sixteenBytes, nullable}) {
+      for (const auto& flags : {kAsc, kDesc}) {
+        writer.clear();
+        testPrefixSort({flags}, makeRowVector({key}), config);
+        const auto stats = writer.runtimeStats();
+        ASSERT_TRUE(stats.contains("numFixedWidthRadixSortRows"));
+        EXPECT_EQ(stats.at("numFixedWidthRadixSortRows").sum, kRows);
+      }
+    }
+  }
+}
+
+TEST_F(PrefixSortTest, stringWidthAfterErase) {
+  constexpr int32_t kRows = 128;
+  auto ids = makeFlatIdentityVector<int64_t>(kRows + 1);
+  ConcurrentRuntimeStatWriter writer;
+  RuntimeStatWriterScopeGuard guard(&writer);
+  auto check = [&](bool empty, int nullInterval) {
+    SCOPED_TRACE(fmt::format("empty {}, nullInterval {}", empty, nullInterval));
+    auto keys = makeFlatVector<StringView>(
+        kRows + 1,
+        [&](auto i) {
+          if (i == kRows) {
+            return "longest key"_sv;
+          }
+          return empty || i % 2 ? ""_sv : StringView("\0", 1);
+        },
+        [&](auto i) {
+          return i < kRows && nullInterval != 0 && i % nullInterval == 0;
+        });
+    auto data = makeRowVector({keys, ids});
+    RowContainer container({VARCHAR(), BIGINT()}, pool());
+    auto rows = storeRows(kRows + 1, data, &container);
+    container.eraseRows(std::span(rows).last(1));
+    rows.pop_back();
+    // Empty strings need only the optional null marker alongside the BIGINT,
+    // even though the recorded maximum still includes the erased value.
+    common::PrefixSortConfig config{nullInterval == 0 ? 8u : 9u, 0, 8};
+    config.enabledRadixSort = true;
+    std::vector<CompareFlags> flags{kAsc, kDesc};
+    auto expected = rows;
+    std::sort(expected.begin(), expected.end(), [&](char* a, char* b) {
+      return container.compareRows(a, b, flags) < 0;
+    });
+    writer.clear();
+    PrefixSort::sort(&container, flags, config, pool(), rows);
+    EXPECT_EQ(rows, expected);
+    EXPECT_EQ(
+        writer.runtimeStats().contains("numFixedWidthRadixSortRows"), empty);
+  };
+  check(false, 5); // Mixed lengths, including a trailing zero.
+  check(true, 5); // Nulls and empty strings.
+  check(true, 1); // All null.
+  check(true, 0); // All empty.
+}
+
+TEST_F(PrefixSortTest, fixedWidthRadixDispatch) {
+  const auto integers = makeFlatVector<int64_t>(
+      4096, [](auto i) { return (i * 13) % 251 - 125; });
+  const auto nullable = makeFlatVector<int32_t>(
+      4096, [](auto i) { return (i * 97) % 257 - 128; }, nullEvery(7));
+  common::PrefixSortConfig config{16, 0, 12};
+  ConcurrentRuntimeStatWriter writer;
+  RuntimeStatWriterScopeGuard guard(&writer);
+  auto checkDispatch = [&](const RowVectorPtr& data, bool expectRadix) {
+    writer.clear();
+    testPrefixSort({kDesc, kAsc}, data, config);
+    const auto stats = writer.runtimeStats();
+    const auto radix = stats.find("numFixedWidthRadixSortRows");
+    if (expectRadix) {
+      ASSERT_NE(radix, stats.end());
+      EXPECT_EQ(radix->second.sum, data->size());
+    } else {
+      EXPECT_EQ(radix, stats.end());
+    }
+  };
+  const auto fixed = makeRowVector({integers, nullable});
+  checkDispatch(fixed, false);
+  config.enabledRadixSort = true;
+  checkDispatch(fixed, true);
+  config.maxNormalizedKeyBytes = 8;
+  checkDispatch(fixed, false);
+  config.maxNormalizedKeyBytes = 16;
+  const auto strings = makeFlatVector<StringView>(
+      4096, [](auto i) { return i % 3 ? "abc"_sv : "abd"_sv; });
+  checkDispatch(makeRowVector({integers, strings}), true);
+  const auto ids = makeFlatVector<int32_t>(4096, [](auto i) { return -i; });
+  const auto elevenBytes = makeFlatVector<StringView>(
+      4096, [](auto i) { return i % 2 ? "abcdefghij"_sv : "abcdefghijX"_sv; });
+  config.maxStringPrefixLength = 11;
+  checkDispatch(makeRowVector({elevenBytes, ids}), true);
+  config.maxStringPrefixLength = 10;
+  checkDispatch(makeRowVector({elevenBytes, ids}), false);
+  config.maxStringPrefixLength = 12;
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    std::vector<std::optional<std::string_view>> values;
+    for (auto i = 0; i < integers->size(); ++i) {
+      if (i % 7 == 0) {
+        values.emplace_back(std::nullopt);
+      } else {
+        values.emplace_back(i % 2 ? std::string_view("abc\0", 4) : "abc");
+      }
+    }
+    auto key = makeNullableFlatVector<std::string_view>(values, type);
+    checkDispatch(makeRowVector({key, integers}), true);
+    config.maxStringPrefixLength = 3;
+    checkDispatch(makeRowVector({key, integers}), false);
+    checkDispatch(makeRowVector({integers, key}), false);
+    config.maxStringPrefixLength = 12;
+    config.maxNormalizedKeyBytes = 13; // 8-byte integer + null byte + content.
+    checkDispatch(makeRowVector({integers, key}), false);
+    config.maxNormalizedKeyBytes = 16;
+  }
+  checkDispatch(
+      makeRowVector({integers, makeAllNullArrayVector(4096, INTEGER())}),
+      false);
+
+  config.maxNormalizedKeyBytes = 32;
+  const auto wide =
+      makeFlatVector<int64_t>(4096, [](auto i) { return i; }, nullEvery(13));
+  checkDispatch(makeRowVector({integers, wide}), false);
 }
 
 } // namespace

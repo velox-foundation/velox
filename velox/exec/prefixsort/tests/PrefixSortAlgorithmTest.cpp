@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+#include <array>
+#include <random>
+#include <tuple>
+
 #include <folly/Random.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -92,6 +96,147 @@ TEST_F(PrefixSortAlgorithmTest, testingMedian3) {
   // median we calculated.
   std::sort(data2.begin(), data2.end());
   ASSERT_EQ(median, data2[1]);
+}
+
+namespace {
+using RadixRecord = std::array<uint64_t, 3>;
+
+int compareRadixRecords(char* left, char* right) {
+  const auto& a = *reinterpret_cast<const RadixRecord*>(left);
+  const auto& b = *reinterpret_cast<const RadixRecord*>(right);
+  const auto keysA = std::tie(a[0], a[1]);
+  const auto keysB = std::tie(b[0], b[1]);
+  return (keysA > keysB) - (keysA < keysB);
+}
+} // namespace
+
+TEST_F(PrefixSortAlgorithmTest, radixSortMatchesWordOrderAndPreservesRows) {
+  std::mt19937_64 rng(42);
+  for (const auto size : {0, 1, 63, 64, 65, 255, 256, 257, 4096}) {
+    for (uint32_t width = 1; width <= 16; ++width) {
+      SCOPED_TRACE(
+          ::testing::Message() << "width=" << width << " size=" << size);
+      // Guard records also check that sorting a subrange leaves its neighbors
+      // intact.
+      std::vector<RadixRecord> rows(size + 2);
+      for (size_t i = 0; i < rows.size(); ++i) {
+        auto& row = rows[i];
+        for (uint32_t byte = 0; byte < width; ++byte) {
+          // Long common prefixes force radix into the second word.
+          if (byte == width - 1 || (width % 2 == 0 && byte == 0)) {
+            row[byte / 8] |= (rng() & 0xff) << (56 - 8 * (byte % 8));
+          }
+        }
+        row[2] = i;
+      }
+      const auto original = rows;
+      RadixRecord scratch;
+      PrefixSortRunner runner(
+          sizeof(RadixRecord), reinterpret_cast<char*>(&scratch));
+      auto* start = reinterpret_cast<char*>(rows.data() + 1);
+      runner.radixSort(
+          start,
+          start + size * sizeof(RadixRecord),
+          width,
+          compareRadixRecords);
+      EXPECT_EQ(rows.front(), original.front());
+      EXPECT_EQ(rows.back(), original.back());
+      EXPECT_TRUE(
+          std::is_sorted(
+              rows.begin() + 1,
+              rows.end() - 1,
+              [](const auto& a, const auto& b) {
+                return std::tie(a[0], a[1]) < std::tie(b[0], b[1]);
+              }));
+      std::sort(
+          rows.begin() + 1, rows.end() - 1, [](const auto& a, const auto& b) {
+            return a[2] < b[2];
+          });
+      ASSERT_EQ(rows, original);
+    }
+  }
+}
+
+TEST_F(PrefixSortAlgorithmTest, radixSortFindsOneDifferingByteInCommonWord) {
+  for (uint32_t digit = 1; digit < 16; ++digit) {
+    SCOPED_TRACE(digit);
+    std::array<RadixRecord, 256> rows{};
+    for (auto& row : rows) {
+      row[digit / 8] = uint64_t{1} << (56 - 8 * (digit % 8));
+    }
+    rows.back() = {};
+    auto expected = rows;
+    std::sort(expected.begin(), expected.end());
+    RadixRecord scratch;
+    PrefixSortRunner runner(
+        sizeof(RadixRecord), reinterpret_cast<char*>(&scratch));
+    auto* start = reinterpret_cast<char*>(rows.data());
+    runner.radixSort(
+        start, start + sizeof(rows), digit + 1, compareRadixRecords);
+    EXPECT_EQ(rows, expected);
+  }
+}
+
+TEST_F(PrefixSortAlgorithmTest, radixSortMovesDifferentEntrySizes) {
+  const auto check = []<size_t words>(size_t size) {
+    using Record = std::array<uint64_t, words>;
+    std::mt19937_64 rng(71);
+    std::vector<Record> rows(size);
+    for (auto& row : rows) {
+      std::generate(row.begin(), row.end(), [&]() { return rng(); });
+    }
+    auto sorted = rows;
+    std::sort(sorted.begin(), sorted.end());
+    Record scratch;
+    PrefixSortRunner runner(sizeof(Record), reinterpret_cast<char*>(&scratch));
+    auto* start = reinterpret_cast<char*>(rows.data());
+    runner.radixSort(
+        start, start + rows.size() * sizeof(Record), 8, [](char* a, char* b) {
+          const auto x = *reinterpret_cast<const uint64_t*>(a);
+          const auto y = *reinterpret_cast<const uint64_t*>(b);
+          return (x > y) - (x < y);
+        });
+    EXPECT_EQ(rows, sorted);
+  };
+  for (auto size : {63, 64, 65, 127, 128, 129, 2048}) {
+    check.template operator()<2>(size);
+  }
+  check.template operator()<4>(2048);
+}
+
+TEST_F(PrefixSortAlgorithmTest, radixSortFinishesPartialKeysWithComparator) {
+  std::vector<RadixRecord> rows;
+  std::mt19937_64 rng(115);
+  for (uint64_t i = 0; i < 4096; ++i) {
+    rows.push_back({(i % 3) << 56, rng(), i});
+  }
+  auto expected = rows;
+  std::sort(expected.begin(), expected.end());
+  RadixRecord scratch;
+  PrefixSortRunner runner(
+      sizeof(RadixRecord), reinterpret_cast<char*>(&scratch));
+  auto* start = reinterpret_cast<char*>(rows.data());
+  runner.radixSort(
+      start,
+      start + rows.size() * sizeof(RadixRecord),
+      8,
+      compareRadixRecords,
+      false);
+  EXPECT_EQ(rows, expected);
+}
+
+TEST_F(PrefixSortAlgorithmTest, radixSortSkipsConstantDigitsOfCompleteKey) {
+  std::array<RadixRecord, 2048> rows{};
+  RadixRecord scratch;
+  PrefixSortRunner runner(
+      sizeof(RadixRecord), reinterpret_cast<char*>(&scratch));
+  auto* start = reinterpret_cast<char*>(rows.data());
+  size_t comparisons = 0;
+  runner.radixSort(start, start + sizeof(rows), 16, [&](char*, char*) {
+    ++comparisons;
+    return 0;
+  });
+  EXPECT_EQ(comparisons, 0);
 }
 
 } // namespace facebook::velox::exec::prefixsort::test
