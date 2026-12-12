@@ -2596,7 +2596,7 @@ TEST_F(TableScanTest, remainingFilterEligibility) {
                         .endTableScan()
                         .planNode();
 
-    // A file no earlier scan read; see wasCudfScanUsed().
+    // A file no earlier scan read; see wasCudfDataSourceUsed().
     const auto filePath = TempFilePath::create();
     writeToFile(filePath->getPath(), data);
 
@@ -2660,7 +2660,7 @@ TEST_F(TableScanTest, remainingFilterEligibility) {
                               .endTableScan()
                               .planNode();
 
-    // Files no earlier scan read; see wasCudfScanUsed().
+    // Files no earlier scan read; see wasCudfDataSourceUsed().
     const auto filePaths = makeFilePaths(3);
     for (const auto& filePath : filePaths) {
       writeToFile(filePath->getPath(), data);
@@ -2714,7 +2714,7 @@ TEST_F(TableScanTest, subfieldFilterEligibility) {
                         .endTableScan()
                         .planNode();
 
-    // A file no earlier scan read; see wasCudfScanUsed().
+    // A file no earlier scan read; see wasCudfDataSourceUsed().
     const auto filePath = TempFilePath::create();
     writeToFile(filePath->getPath(), data);
 
@@ -2801,7 +2801,7 @@ TEST_F(TableScanTest, remainingFilterTimestampTimezoneEligibility) {
                         .endTableScan()
                         .planNode();
 
-    // A file no earlier scan read; see wasCudfScanUsed().
+    // A file no earlier scan read; see wasCudfDataSourceUsed().
     const auto filePath = TempFilePath::create();
     writeToFile(filePath->getPath(), data);
 
@@ -2878,7 +2878,7 @@ TEST_F(TableScanTest, remainingFilterCastFromVarcharEligibility) {
                             .endTableScan()
                             .planNode();
 
-        // A file no earlier scan read; see wasCudfScanUsed().
+        // A file no earlier scan read; see wasCudfDataSourceUsed().
         const auto filePath = TempFilePath::create();
         writeToFile(filePath->getPath(), data);
 
@@ -2983,7 +2983,7 @@ TEST_F(TableScanTest, remainingFilterLegacyCastEligibility) {
   // legacy_cast.
   const auto testParity = [&](const core::PlanNodePtr& scanPlan) {
     SCOPED_TRACE(scanPlan->toString(/*detailed=*/true));
-    // Files no earlier scan read; see wasCudfScanUsed().
+    // Files no earlier scan read; see wasCudfDataSourceUsed().
     const auto cpuFilePath = TempFilePath::create();
     writeToFile(cpuFilePath->getPath(), data);
     const auto gpuFilePath = TempFilePath::create();
@@ -3322,12 +3322,14 @@ TEST_F(TableScanTest, queryScopedConnectorEligibility) {
   EXPECT_FALSE(wasCudfScanUsed(task, scanNodeId));
 }
 
-// A query that turns cuDF off in the query config alone leaves its operators
-// on the CPU, while the connector still reads its catalog's process-wide
-// default. A scan the connector would read on the GPU fails the query with a
-// user error naming the catalog, rather than inside the CPU operator that gets
-// the GPU vectors. A scan the connector reads on the CPU anyway still runs.
-TEST_F(TableScanTest, queryConfigAloneDisablingCudf) {
+// A query with cuDF disabled keeps its operators on the CPU, while a connector
+// reads 'cudf.enabled' from its catalog's session properties. A scan whose
+// catalog resolves to enabled and that the connector would read on the GPU
+// fails the query with a user error naming the catalog, rather than inside the
+// CPU operator that gets the GPU vectors. A scan the connector reads on the
+// CPU anyway still runs. Both ways cuDF ends up disabled for a query reach the
+// error; see 'cudf.enabled' in docs/configs.rst for the two inputs.
+TEST_F(TableScanTest, cudfDisabledForQueryEligibility) {
   const auto rowType = ROW("c0", BIGINT());
   const auto data =
       makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3, 4})});
@@ -3348,40 +3350,65 @@ TEST_F(TableScanTest, queryConfigAloneDisablingCudf) {
         .planNode();
   };
 
-  // Runs 'plan' with cuDF off in the query config and nothing copied into the
-  // catalog, which this fixture leaves enabled process-wide.
+  // Runs 'plan' with cuDF disabled for the query and its catalog resolving to
+  // enabled. Each way sets one of the two from the process-wide default and
+  // the other per query: when 'queryConfigDisables', the query config turns
+  // cuDF off and the catalog reads the process-wide default, which is on;
+  // otherwise the process-wide default is off and the catalog's session
+  // property turns it back on.
   const auto run = [&](const core::PlanNodePtr& plan,
+                       bool queryConfigDisables,
                        std::shared_ptr<Task>& task) {
-    // A file no earlier scan read; see wasCudfScanUsed().
+    auto& config = CudfConfig::getInstance();
+    const bool savedEnabled = config.enabled;
+    SCOPE_EXIT {
+      config.enabled = savedEnabled;
+    };
+
+    AssertQueryBuilder builder(plan);
+    if (queryConfigDisables) {
+      config.enabled = true;
+      builder.config(CudfConfig::kCudfEnabled, false);
+    } else {
+      config.enabled = false;
+      builder.connectorSessionProperty(
+          kCudfHiveConnectorId, CudfConfig::kCudfEnabled, "true");
+    }
+
+    // A file no earlier scan read; see wasCudfDataSourceUsed().
     const auto filePath = TempFilePath::create();
     writeToFile(filePath->getPath(), data);
-    return AssertQueryBuilder(plan)
-        .config(CudfConfig::kCudfEnabled, false)
-        .splits(makeCudfHiveConnectorSplits({filePath}))
+    return builder.splits(makeCudfHiveConnectorSplits({filePath}))
         .copyResults(pool(), task);
   };
 
-  {
-    SCOPED_TRACE("scan the connector reads on the GPU");
-    std::shared_ptr<Task> task;
-    VELOX_ASSERT_USER_THROW(
-        run(makePlan("c0 % 2 = 0"), task),
-        "cudf.enabled must be false in the connector session properties of "
-        "each catalog a query reads when cuDF is disabled for the query: " +
-            std::string(kCudfHiveConnectorId));
-  }
+  for (const bool queryConfigDisables : {true, false}) {
+    SCOPED_TRACE(
+        queryConfigDisables ? "the query config turns cuDF off"
+                            : "cuDF is off process-wide and the catalog on");
 
-  {
-    SCOPED_TRACE("scan the connector reads on the CPU");
-    // The data source extracts this filter into a subfield filter the cuDF
-    // AST cannot express; see remainingFilterEligibility.
-    const auto plan = makePlan("c0 not in (1, 3)");
-    std::shared_ptr<Task> task;
-    const auto actual = run(plan, task);
-    assertEqualResults(
-        {makeRowVector({"result"}, {makeFlatVector<int64_t>({3, 5})})},
-        {actual});
-    EXPECT_FALSE(wasCudfScanUsed(task, plan->sources()[0]->id()));
+    {
+      SCOPED_TRACE("scan the connector reads on the GPU");
+      std::shared_ptr<Task> task;
+      VELOX_ASSERT_USER_THROW(
+          run(makePlan("c0 % 2 = 0"), queryConfigDisables, task),
+          "cudf.enabled must be false in the connector session properties of "
+          "each catalog a query reads when cuDF is disabled for the query: " +
+              std::string(kCudfHiveConnectorId));
+    }
+
+    {
+      SCOPED_TRACE("scan the connector reads on the CPU");
+      // The data source extracts this filter into a subfield filter the cuDF
+      // AST cannot express; see remainingFilterEligibility.
+      const auto plan = makePlan("c0 not in (1, 3)");
+      std::shared_ptr<Task> task;
+      const auto actual = run(plan, queryConfigDisables, task);
+      assertEqualResults(
+          {makeRowVector({"result"}, {makeFlatVector<int64_t>({3, 5})})},
+          {actual});
+      EXPECT_FALSE(wasCudfScanUsed(task, plan->sources()[0]->id()));
+    }
   }
 }
 
