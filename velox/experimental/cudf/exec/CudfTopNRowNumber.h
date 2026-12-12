@@ -63,11 +63,10 @@ class CudfTopNRowNumber : public CudfOperatorBase {
   void doNoMoreInput() override;
 
  private:
-  // Reduces a single input batch to rows with ranks <= limit_ per partition:
-  // sorts by partition+ordering keys, computes row_number, rank, or dense_rank
-  // locally, filters the sort permutation to ranks <= limit_, and only then
-  // gathers the full payload for the surviving rows. rank and dense_rank keep
-  // all qualifying peers, even when their number exceeds limit_.
+  // Reduces a batch to rows with ranks <= limit_ per partition. Eligible
+  // vector-search reranks use cuVS to select rows by score. The general
+  // path sorts by partition and ordering keys, computes ranks, and gathers
+  // the surviving rows. rank and dense_rank retain all qualifying peers.
   CudfVectorPtr reduceBatchToLocalCandidates(
       const CudfVectorPtr& cudfInput,
       cuda::stream_ref stream,

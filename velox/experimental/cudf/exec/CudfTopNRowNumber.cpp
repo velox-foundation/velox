@@ -19,6 +19,10 @@
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
+#ifdef VELOX_ENABLE_FAISS_GPU
+#include "velox/experimental/cudf/exec/CuvsSelectK.h"
+#endif
+
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -227,6 +231,29 @@ CudfVectorPtr CudfTopNRowNumber::reduceBatchToLocalCandidates(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
   auto inputView = cudfInput->getTableView();
+#ifdef VELOX_ENABLE_FAISS_GPU
+  const auto* search = dynamic_cast<const core::VectorSearchJoinNode*>(
+      node_->sources()[0].get());
+  if (search && search->scoreName().has_value() &&
+      node_->rankFunction() ==
+          core::TopNRowNumberNode::RankFunction::kRowNumber &&
+      partitionKeyIndices_.size() == 1 && sortKeyIndices_.size() == 1 &&
+      *search->scoreName() == node_->sortingKeys().front()->name()) {
+    auto selected = trySelectK(
+        inputView,
+        partitionKeyIndices_.front(),
+        sortKeyIndices_.front(),
+        limit_,
+        sortOrders_.front() == cudf::order::ASCENDING,
+        stream,
+        mr);
+    if (selected) {
+      const auto size = selected->num_rows();
+      return std::make_shared<CudfVector>(
+          cudfInput->pool(), inputType_, size, std::move(selected), stream);
+    }
+  }
+#endif
   auto keyTable = inputView.select(allSortKeys_);
   auto indices = cudf::stable_sorted_order(
       keyTable, allOrders_, allNullOrders_, stream, withTempMr(mr));

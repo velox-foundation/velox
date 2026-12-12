@@ -17,6 +17,7 @@
 #include "velox/exec/VectorSearchJoinProbe.h"
 
 #include "velox/common/vectorindex/Embeddings.h"
+#include "velox/common/vectorindex/LocalVectorIndexAccelerator.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/Task.h"
@@ -41,13 +42,14 @@ std::unique_ptr<Operator> BaseVectorSearchJoinProbe::create(
 BaseVectorSearchJoinProbe::BaseVectorSearchJoinProbe(
     int32_t operatorId,
     DriverCtx* driverCtx,
-    const core::VectorSearchJoinNodePtr& joinNode)
+    const core::VectorSearchJoinNodePtr& joinNode,
+    std::string_view operatorType)
     : Operator(
           driverCtx,
           joinNode->outputType(),
           operatorId,
           joinNode->id(),
-          OperatorType::kVectorSearchJoinProbe),
+          operatorType),
       isOuterJoin_{joinNode->joinType() != core::JoinType::kInner},
       matchProbeRows_{pool()},
       matchBuildRows_{pool()},
@@ -415,8 +417,9 @@ void BaseVectorSearchJoinProbe::close() {
 VectorSearchJoinQueryProbe::VectorSearchJoinQueryProbe(
     int32_t operatorId,
     DriverCtx* driverCtx,
-    const core::VectorSearchJoinNodePtr& joinNode)
-    : BaseVectorSearchJoinProbe(operatorId, driverCtx, joinNode),
+    const core::VectorSearchJoinNodePtr& joinNode,
+    std::string_view operatorType)
+    : BaseVectorSearchJoinProbe(operatorId, driverCtx, joinNode, operatorType),
       metric_{joinNode->metric()},
       embeddingChannel_{
           joinNode->probeType()->getChildIdx(joinNode->embedding()->name())},
@@ -561,13 +564,17 @@ VectorSearchJoinIndexProbe::VectorSearchJoinIndexProbe(
     : BaseVectorSearchJoinProbe(operatorId, driverCtx, joinNode),
       indexChannel_{
           joinNode->probeType()->getChildIdx(joinNode->index()->name())} {
+  const auto& queryCtx = driverCtx->task->queryCtx();
   const auto formats =
-      driverCtx->task->queryCtx()
-          ->registry<common::vectorindex::LocalVectorIndexFormats>(
-              common::vectorindex::LocalVectorIndexFormat::kRegistryKey);
+      queryCtx->registry<common::vectorindex::LocalVectorIndexFormats>(
+          common::vectorindex::LocalVectorIndexFormat::kRegistryKey);
   VELOX_CHECK_NOT_NULL(formats, "QueryCtx has no local vector index formats");
   reader_ = formats->makeReader(
-      joinNode->format(), joinNode->metric(), joinNode->searchOptions());
+      joinNode->format(),
+      joinNode->metric(),
+      joinNode->searchOptions(),
+      queryCtx->registry<common::vectorindex::LocalVectorIndexAccelerator>(
+          common::vectorindex::LocalVectorIndexAccelerator::kRegistryKey));
 }
 
 void VectorSearchJoinIndexProbe::setTable() {

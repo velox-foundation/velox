@@ -37,6 +37,12 @@
 #include "velox/experimental/cudf/exec/CudfRowNumber.h"
 #include "velox/experimental/cudf/exec/CudfTopN.h"
 #include "velox/experimental/cudf/exec/CudfTopNRowNumber.h"
+#ifdef VELOX_ENABLE_FAISS_GPU
+#include "velox/experimental/cudf/exec/CudfVectorSearchJoinProbe.h"
+
+#include "velox/common/vectorindex/FaissLocalVectorIndex.h"
+#include "velox/exec/VectorSearchJoinProbe.h"
+#endif
 #include "velox/experimental/cudf/exec/CudfWindow.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
@@ -1699,6 +1705,88 @@ class UcxPartitionedOutputAdapter : public OperatorAdapter {
 
 #endif // VELOX_ENABLE_UCX_EXCHANGE
 
+#ifdef VELOX_ENABLE_FAISS_GPU
+class VectorSearchJoinProbeAdapter : public OperatorAdapter {
+ public:
+  VectorSearchJoinProbeAdapter() : OperatorAdapter("VectorSearchJoinProbe") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return op->is<exec::VectorSearchJoinQueryProbe>();
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx) const override {
+    const auto node =
+        std::dynamic_pointer_cast<const core::VectorSearchJoinNode>(planNode);
+    const auto isSupportedKey = [](const core::FieldAccessTypedExprPtr& key) {
+      const auto& type = key->type();
+      if (containsCustomComparison(type) || type->isDecimal() ||
+          type->isDate()) {
+        return false;
+      }
+      switch (type->kind()) {
+        case TypeKind::TINYINT:
+        case TypeKind::SMALLINT:
+        case TypeKind::INTEGER:
+        case TypeKind::BIGINT:
+        case TypeKind::VARCHAR:
+          return true;
+        default:
+          return false;
+      }
+    };
+    if (!node || !node->isIndexOnBuild() ||
+        node->format() != common::vectorindex::FaissLocalVectorIndex::kFormat ||
+        (node->joinType() != core::JoinType::kInner &&
+         node->joinType() != core::JoinType::kLeft) ||
+        node->metric() != common::vectorindex::VectorIndexMetric::kCosine ||
+        ctx == nullptr ||
+        !ctx->task->queryCtx()
+             ->registry<common::vectorindex::LocalVectorIndexAccelerator>(
+                 common::vectorindex::LocalVectorIndexAccelerator::
+                     kRegistryKey)) {
+      return false;
+    }
+    return std::all_of(
+               node->leftKeys().begin(),
+               node->leftKeys().end(),
+               isSupportedKey) &&
+        std::all_of(
+               node->rightKeys().begin(),
+               node->rightKeys().end(),
+               isSupportedKey) &&
+        node->outputType()->size() != 0 &&
+        isTypeSupportedByCudf(node->sources()[0]->outputType()) &&
+        isTypeSupportedByCudf(node->outputType());
+  }
+
+  bool acceptsGpuInput() const override {
+    return true;
+  }
+
+  bool producesGpuOutput() const override {
+    return true;
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(
+        std::make_unique<CudfVectorSearchJoinProbe>(
+            operatorId,
+            ctx,
+            std::static_pointer_cast<const core::VectorSearchJoinNode>(
+                planNode)));
+    return result;
+  }
+};
+#endif
+
 /// Registration Function
 void registerAllOperatorAdapters() {
   auto& registry = OperatorAdapterRegistry::getInstance();
@@ -1714,6 +1802,9 @@ void registerAllOperatorAdapters() {
   registry.registerAdapter(std::make_unique<HashJoinProbeAdapter>());
   registry.registerAdapter(std::make_unique<NestedLoopJoinBuildAdapter>());
   registry.registerAdapter(std::make_unique<NestedLoopJoinProbeAdapter>());
+#ifdef VELOX_ENABLE_FAISS_GPU
+  registry.registerAdapter(std::make_unique<VectorSearchJoinProbeAdapter>());
+#endif
   registry.registerAdapter(std::make_unique<OrderByAdapter>());
   registry.registerAdapter(std::make_unique<TopNAdapter>());
   registry.registerAdapter(std::make_unique<TopNRowNumberAdapter>());

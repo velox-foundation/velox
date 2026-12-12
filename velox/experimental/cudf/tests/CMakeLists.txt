@@ -220,6 +220,14 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS}
 )
 
+if(VELOX_ENABLE_FAISS AND VELOX_ENABLE_FAISS_GPU)
+  velox_add_cudf_test(
+    NAME velox_cudf_vector_search_join_test
+    SOURCES Main.cpp VectorSearchJoinTest.cpp
+    LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_vector_index
+  )
+endif()
+
 velox_add_cudf_test(
   NAME velox_cudf_limit_test
   SOURCES Main.cpp LimitTest.cpp
