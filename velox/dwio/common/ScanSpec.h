@@ -657,8 +657,12 @@ bool testFilter(
 /// Returns false if the file statistics in 'reader' show that no row of the
 /// file can pass the filters in 'scanSpec'. Tests only the top-level columns
 /// the file carries. Skips columns with a constant value: their values do not
-/// come from the file.
-bool testFilters(const ScanSpec& scanSpec, const dwio::common::Reader& reader);
+/// come from the file. If supplied, 'requestedType' is the adapted projection
+/// used to create the row reader. Pruning skips fields absent from it.
+bool testFilters(
+    const ScanSpec& scanSpec,
+    const dwio::common::Reader& reader,
+    const RowType* requestedType = nullptr);
 
 } // namespace common
 } // namespace facebook::velox

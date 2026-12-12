@@ -100,7 +100,8 @@ bool ParquetData::rowGroupMatches(
         type_->type(),
         rowGroup.numRows(),
         type_->convertedType_,
-        type_->logicalType_);
+        type_->logicalType_,
+        requestedIntegerKind_);
     return testFilter(filter, columnStats.get(), rowGroup.numRows(), type);
   }
   return true;

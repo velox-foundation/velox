@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <arrow/io/memory.h>
 #include <folly/init/Init.h>
 #include <algorithm>
 #include <memory>
@@ -21,21 +22,28 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h" // @manual
 #include "velox/dwio/parquet/RegisterParquetReader.h" // @manual
 #include "velox/dwio/parquet/reader/PageReader.h" // @manual
 #include "velox/dwio/parquet/reader/ParquetReader.h" // @manual=//velox/connectors/hive:velox_hive_connector_parquet
 #include "velox/dwio/parquet/tests/reader/ParquetTableScanTestBase.h"
+#include "velox/exec/HashProbeStatNames.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/VectorHasher.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h" // @manual
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
+#include "velox/type/Filter.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
 #include "velox/connectors/hive/HiveConfig.h" // @manual=//velox/connectors/hive:velox_hive_connector_parquet
 #include "velox/dwio/parquet/writer/Writer.h" // @manual
+#include "velox/dwio/parquet/writer/arrow/ColumnWriter.h"
+#include "velox/dwio/parquet/writer/arrow/FileWriter.h"
+#include "velox/dwio/parquet/writer/arrow/Schema.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -2331,6 +2339,73 @@ TEST_F(ParquetTableScanTest, longDecimalDynamicFilterReplacement) {
       expectedKeys.size());
 }
 
+TEST_F(ParquetTableScanTest, bloomDynamicFilterSkipsSingletonRowGroup) {
+  constexpr vector_size_t kBuildRows = VectorHasher::kMaxDistinct + 1;
+  constexpr int64_t kKeyStride = 1'000'000'000'000;
+  const auto buildKeys = makeFlatVector<int64_t>(
+      kBuildRows, [](auto row) { return kKeyStride * row; });
+  const auto build = makeRowVector({"dk"}, {buildKeys});
+
+  // Use the same keys and capacity as the pushed filter to select a definite
+  // miss, since an absent build key may still be a Bloom false positive.
+  common::BigintValuesUsingBloomFilter bloom(kBuildRows, false);
+  for (vector_size_t i = 0; i < kBuildRows; ++i) {
+    bloom.insert(buildKeys->valueAt(i));
+  }
+  int64_t miss = 1;
+  while (miss < kKeyStride && bloom.testInt64(miss)) {
+    ++miss;
+  }
+  ASSERT_LT(miss, kKeyStride);
+
+  const auto probe = makeRowVector(
+      {"k"}, {makeFlatVector<int64_t>({0, 0, miss, miss, miss, kKeyStride})});
+  const auto expected =
+      makeRowVector({"k"}, {makeFlatVector<int64_t>({0, 0, kKeyStride})});
+
+  // The middle group has only the miss. The last has both a hit and a miss.
+  dwio::common::WriterOptions writerOptions;
+  writerOptions.flushPolicyFactory = []() {
+    return std::make_unique<DefaultFlushPolicy>(
+        /*rowsInRowGroup=*/2, DefaultFlushPolicy::kDefaultBytesInRowGroup);
+  };
+  const auto file = TempFilePath::create();
+  writeToParquetFile(
+      file->getPath(),
+      {probe},
+      std::move(writerOptions),
+      ParquetWriterOptions{});
+
+  PlanBuilder builder(pool_.get());
+  core::PlanNodeId probeScanId;
+  core::PlanNodeId joinId;
+  const auto plan =
+      builder.newPlan()
+          .tableScan(probe->rowType())
+          .capturePlanNodeId(probeScanId)
+          .hashJoin("k = dk", builder.newPlan().values(build).planNode(), {"k"})
+          .capturePlanNodeId(joinId)
+          .planNode();
+  const auto task =
+      AssertQueryBuilder(plan)
+          .config(
+              core::QueryConfig::kHashProbeBloomFilterPushdownMaxSize,
+              bloom.blocksByteSize())
+          .config(core::QueryConfig::kMaxSplitPreloadPerDriver, 0)
+          .split(probeScanId, makeSplit(file->getPath()))
+          .assertResults(expected);
+
+  assertDynamicFilterProduced(task, probeScanId, joinId);
+  const auto planStats = toPlanStats(task->taskStats());
+  EXPECT_EQ(
+      planStats.at(joinId).customSum(HashProbeStatNames::kBloomFilterSize),
+      bloom.blocksByteSize());
+  const auto& scanStats = planStats.at(probeScanId);
+  EXPECT_EQ(scanStats.customSum(dwio::common::kProcessedStrides), 2);
+  ASSERT_TRUE(scanStats.hasCustomStat(dwio::common::kSkippedStrides));
+  EXPECT_EQ(scanStats.customSum(dwio::common::kSkippedStrides), 1);
+}
+
 TEST_F(ParquetTableScanTest, reusedLazyVectors) {
   const std::vector<std::string> columnNames = {"a", "b"};
   std::vector<RowVectorPtr> data;
@@ -2442,6 +2517,75 @@ TEST_F(ParquetTableScanTest, statsBasedFileSkipping) {
   testFileSkipping("c2 = 'z'", 2, 0);
   // Matches both files, no files skipped.
   testFileSkipping("c0 >= 0", 0, 2);
+}
+
+TEST_F(ParquetTableScanTest, unsignedFilePruningUsesScanProjection) {
+  namespace parquet_arrow = facebook::velox::parquet::arrow;
+  using parquet_arrow::ConvertedType;
+  using parquet_arrow::Repetition;
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+
+  struct TestCase {
+    ConvertedType::type annotation;
+    int32_t value;
+    TypePtr narrowType;
+  };
+  for (const auto& [annotation, value, narrowType] :
+       {TestCase{ConvertedType::kUint8, 255, TINYINT()},
+        TestCase{ConvertedType::kUint16, 65535, SMALLINT()}}) {
+    SCOPED_TRACE(value);
+    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+        "schema",
+        Repetition::kRequired,
+        {PrimitiveNode::make(
+            "c0",
+            Repetition::kRequired,
+            parquet_arrow::Type::kInt32,
+            annotation)}));
+    auto sink = parquet_arrow::createOutputStream();
+    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(1, nullptr, nullptr, &value);
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+    const auto file = TempFilePath::create();
+    LocalWriteFile out(file->getPath(), true, false);
+    out.append(data->ToString());
+    out.close();
+
+    const auto fileSchema = ROW({"c0"}, {BIGINT()});
+    const auto project = [&](const TypePtr& type,
+                             const std::vector<std::string>& filters) {
+      return PlanBuilder(pool_.get())
+          .tableScan(ROW({"c0"}, {type}), filters, "", fileSchema)
+          .planNode();
+    };
+    const VectorPtr narrowValue = narrowType == TINYINT()
+        ? VectorPtr(makeFlatVector<int8_t>({-1}))
+        : makeFlatVector<int16_t>({-1});
+    AssertQueryBuilder(project(narrowType, {}))
+        .split(makeSplit(file->getPath()))
+        .assertResults(makeRowVector({"c0"}, {narrowValue}));
+
+    const auto expectSplit =
+        [&](const TypePtr& type, int64_t key, bool expectedSkipped) {
+          SCOPED_TRACE(key);
+          std::shared_ptr<Task> task;
+          AssertQueryBuilder(project(type, {"c0 = " + std::to_string(key)}))
+              .split(makeSplit(file->getPath()))
+              .copyResults(pool_.get(), task);
+          auto stats =
+              task->taskStats().pipelineStats[0].operatorStats[0].runtimeStats;
+          EXPECT_EQ(stats["skippedSplits"].sum, expectedSkipped);
+          EXPECT_EQ(stats["processedSplits"].sum, !expectedSkipped);
+        };
+    // The widened bounds cannot prove that the narrow value misses the file.
+    expectSplit(narrowType, -1, false);
+    expectSplit(BIGINT(), value, false);
+    expectSplit(BIGINT(), value - 1, true);
+  }
 }
 
 TEST_F(ParquetTableScanTest, fileFormatRuntimeStats) {

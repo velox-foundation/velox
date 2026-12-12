@@ -50,7 +50,8 @@ class ParquetTypeWithId : public dwio::common::TypeWithId {
       bool isRepeated,
       int32_t precision = 0,
       int32_t scale = 0,
-      int32_t typeLength = 0)
+      int32_t typeLength = 0,
+      std::optional<TypeKind> requestedKind = std::nullopt)
       : TypeWithId(type, std::move(children), id, maxId, column),
         name_(name),
         parquetType_(parquetType),
@@ -62,7 +63,8 @@ class ParquetTypeWithId : public dwio::common::TypeWithId {
         isRepeated_(isRepeated),
         precision_(precision),
         scale_(scale),
-        typeLength_(typeLength) {}
+        typeLength_(typeLength),
+        requestedKind_(requestedKind) {}
 
   bool isLeaf() const {
     // Negative column ordinal means non-leaf column.
@@ -94,6 +96,8 @@ class ParquetTypeWithId : public dwio::common::TypeWithId {
   const int32_t precision_;
   const int32_t scale_;
   const int32_t typeLength_;
+  // From ReaderOptions::fileSchema(), for file-level statistics pruning.
+  const std::optional<TypeKind> requestedKind_;
 
   // True if this is or has a non-repeated leaf.
   bool hasNonRepeatedLeaf() const;

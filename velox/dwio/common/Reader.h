@@ -393,6 +393,14 @@ class Reader {
   virtual std::unique_ptr<ColumnStatistics> columnStatistics(
       uint32_t index) const = 0;
 
+  /// Returns file-level statistics safe for pruning with the projected type.
+  /// Formats with projection-dependent decoding may omit incompatible bounds.
+  virtual std::unique_ptr<ColumnStatistics> columnStatisticsForPruning(
+      uint32_t index,
+      const Type& /*requestedType*/) const {
+    return columnStatistics(index);
+  }
+
   /**
    * Get the file schema.
    * @return file schema

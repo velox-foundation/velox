@@ -271,7 +271,9 @@ class FileSplitReader {
   // Check if the filters pass on the column statistics.  When delta update is
   // present, the corresonding filter should be disabled before calling this
   // function.
-  bool filterOnStats(dwio::common::RuntimeStats& runtimeStats) const;
+  bool filterOnStats(
+      dwio::common::RuntimeStats& runtimeStats,
+      const RowType* requestedType = nullptr) const;
 
   // Check if the fileSplit_ is empty. The split is considered empty when
   //   1) The data file is missing but the user chooses to ignore it
@@ -279,7 +281,9 @@ class FileSplitReader {
   //   3) The data in the file does not pass the filters. The test is based on
   //      the file metadata and partition key values
   // This function needs to be called after baseReader_ is created.
-  bool checkIfSplitIsEmpty(dwio::common::RuntimeStats& runtimeStats);
+  bool checkIfSplitIsEmpty(
+      dwio::common::RuntimeStats& runtimeStats,
+      const RowType* requestedType = nullptr);
 
   // Create the dwio::common::RowReader object baseRowReader_, which owns the
   // ColumnReaders that will be used to read the data

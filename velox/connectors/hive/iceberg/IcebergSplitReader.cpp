@@ -564,7 +564,7 @@ void IcebergSplitReader::prepareSplit(
   configurePostReadFilters();
   configurePartitionEnforcedFilters();
 
-  if (checkIfSplitIsEmpty(runtimeStats)) {
+  if (checkIfSplitIsEmpty(runtimeStats, rowType.get())) {
     VELOX_CHECK(emptySplit_);
     return;
   }

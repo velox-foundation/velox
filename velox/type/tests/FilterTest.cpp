@@ -843,6 +843,25 @@ TEST(FilterTest, bigintValuesUsingBloomFilter) {
   ASSERT_TRUE(nullAllowedClone->clone(false)->testingEquals(filter));
 }
 
+TEST(FilterTest, bloomFilterSingletonRange) {
+  BigintValuesUsingBloomFilter filter(4, /*nullAllowed=*/false);
+  EXPECT_FALSE(filter.testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/false));
+  EXPECT_FALSE(filter.testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/true));
+  EXPECT_TRUE(filter.testInt64Range(INT64_MIN, INT64_MAX, /*hasNull=*/false));
+  EXPECT_TRUE(filter.testInt64Range(INT64_MAX, INT64_MIN, /*hasNull=*/false));
+
+  auto nullAllowed = filter.clone(true);
+  EXPECT_FALSE(
+      nullAllowed->testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/false));
+  EXPECT_TRUE(
+      nullAllowed->testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/true));
+
+  filter.insert(INT64_MIN);
+  filter.insert(INT64_MAX);
+  EXPECT_TRUE(filter.testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/false));
+  EXPECT_TRUE(filter.testInt64Range(INT64_MAX, INT64_MAX, /*hasNull=*/false));
+}
+
 TEST(FilterTest, bigintValuesUsingBloomFilterMergeWith) {
   BigintValuesUsingBloomFilter filter(4, false);
   for (int64_t x : {2, 3, 5, 7}) {
@@ -891,6 +910,7 @@ TEST(FilterTest, bloomMergeKeepsBothFilters) {
       EXPECT_TRUE(merged->testInt64(3));
       EXPECT_TRUE(merged->testInt64(7));
       EXPECT_FALSE(merged->testInt64Range(0, 0, /*hasNull=*/false));
+      EXPECT_FALSE(merged->testInt64Range(1, 1, /*hasNull=*/false));
       EXPECT_FALSE(merged->testNull());
     }
   };
