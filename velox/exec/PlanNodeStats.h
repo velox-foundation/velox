@@ -120,6 +120,24 @@ struct PlanNodeStats {
   /// Operator-specific counters.
   std::unordered_map<std::string, RuntimeMetric> customStats;
 
+  /// Returns the operator-specific counter 'name'. Throws if there is none.
+  const RuntimeMetric& customStat(std::string_view name) const;
+
+  /// Returns the sum of the operator-specific counter 'name'. Throws if there
+  /// is none.
+  int64_t customSum(std::string_view name) const {
+    return customStat(name).sum;
+  }
+
+  /// Returns how many values were added to the operator-specific counter
+  /// 'name'. Throws if there is none.
+  uint64_t customCount(std::string_view name) const {
+    return customStat(name).count;
+  }
+
+  /// Returns true if there is an operator-specific counter 'name'.
+  bool hasCustomStat(std::string_view name) const;
+
   /// Breakdown of stats by operator type.
   std::unordered_map<std::string, std::unique_ptr<PlanNodeStats>> operatorStats;
 

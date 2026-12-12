@@ -29,8 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include <ATen/core/function_schema.h>
 #include <ATen/core/ivalue.h>
-#include <aten/src/ATen/core/function_schema.h>
 #include <torch/nativert/graph/Graph.h>
 
 #include "velox/experimental/torchwave/Registry.h"
@@ -102,6 +102,10 @@ using EventP = std::unique_ptr<facebook::velox::wave::Event>;
 /// -- so the report separates them and this is the part it can measure
 /// directly. Only accumulated under the kTiming trace bit.
 int64_t threadAllocCallUs();
+
+/// Allocator calls this thread made under ScopedAllocCall. Only counted under
+/// the kTiming trace bit.
+int64_t threadAllocCalls();
 
 /// Charges the enclosed allocator call to threadAllocCallUs. Wraps only the
 /// call itself, never the surrounding shape arithmetic.

@@ -18,8 +18,6 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergConnector.h"
 #include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergDataSource.h"
-#include "velox/experimental/cudf/exec/ToCudf.h"
-#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/connectors/hive/HiveDataSource.h"
 #include "velox/connectors/hive/iceberg/IcebergConfig.h"
@@ -39,7 +37,7 @@ namespace {
 void registerIcebergInternalFunctions(const std::string& prefix) {
   static std::once_flag registerFlag;
   std::call_once(registerFlag, [prefix]() {
-    functions::iceberg::registerFunctions(prefix);
+    functions::iceberg::registerFunctions(prefix, "velox");
   });
 }
 
@@ -63,28 +61,28 @@ std::unique_ptr<DataSource> CudfIcebergConnector::createDataSource(
     const ConnectorTableHandlePtr& tableHandle,
     const ColumnHandleMap& columnHandles,
     ConnectorQueryCtx* connectorQueryCtx) {
-  if (cudfIsRegistered() && isTypeSupportedByCudf(outputType) &&
-      CudfHiveDataSource::isSupported(
-          tableHandle, columnHandles, *connectorQueryCtx)) {
-    return std::make_unique<CudfIcebergDataSource>(
+  if (CudfHiveDataSource::cannotReadReason(
+          outputType, tableHandle, columnHandles, *connectorQueryCtx)
+          .has_value()) {
+    // Fall back to the CPU-based Iceberg data source.
+    return std::make_unique<velox::connector::hive::iceberg::IcebergDataSource>(
         outputType,
         tableHandle,
         columnHandles,
         &fileHandleFactory_,
         ioExecutor_,
         connectorQueryCtx,
-        cudfHiveConfig_,
         hiveConfig_);
   }
 
-  // Fall back to the CPU-based Iceberg data source.
-  return std::make_unique<velox::connector::hive::iceberg::IcebergDataSource>(
+  return std::make_unique<CudfIcebergDataSource>(
       outputType,
       tableHandle,
       columnHandles,
       &fileHandleFactory_,
       ioExecutor_,
       connectorQueryCtx,
+      cudfHiveConfig_,
       hiveConfig_);
 }
 
