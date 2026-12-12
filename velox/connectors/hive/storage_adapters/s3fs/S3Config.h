@@ -29,6 +29,13 @@ class ConfigBase;
 
 namespace facebook::velox::filesystems {
 
+/// Region used when none is configured and none can be inferred from the
+/// endpoint. The SDK signs this as us-east-1. It is a deterministic default,
+/// not a self-healing one: the SDK re-signs only for a region it can read from
+/// the response, and a rejected HeadObject carries none. A bucket outside
+/// us-east-1 still needs s3.endpoint.region or an endpoint naming its region.
+inline constexpr const char* kS3AwsGlobalRegion = "aws-global";
+
 /// Build config required to initialize an S3FileSystem instance.
 /// All s3 options can be set on a per-bucket basis.
 /// The bucket-specific option is set by replacing the s3. prefix on an option
@@ -176,7 +183,8 @@ class S3Config {
     return config_.find(Keys::kEndpoint)->second;
   }
 
-  /// The S3 storage endpoint region.
+  /// The S3 storage endpoint region. Falls back to the region named in the
+  /// endpoint host, then to kS3AwsGlobalRegion, so it never returns nullopt.
   std::optional<std::string> endpointRegion() const;
 
   /// Access key to use.

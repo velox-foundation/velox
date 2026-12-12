@@ -208,6 +208,11 @@ std::optional<std::string> parseAWSStandardRegionName(
 /// read itself. False when neither is set.
 bool useFipsEndpoint(const S3Config& s3Config);
 
+/// Returns the region for the STS client that assumes 's3.iam-role', or
+/// nullopt to let the SDK resolve it. The aws-global fallback is withheld:
+/// STS resolves it with FIPS to the nonexistent sts-fips.aws-global host.
+std::optional<std::string> stsRegion(const S3Config& s3Config);
+
 class S3ProxyConfigurationBuilder {
  public:
   S3ProxyConfigurationBuilder(const std::string& s3Endpoint)

@@ -132,22 +132,82 @@ TEST(S3UtilTest, isDomainExcludedFromProxy) {
 TEST(S3UtilTest, parseAWSRegion) {
   // bucket.s3.[region]
   EXPECT_EQ(
-      parseAWSStandardRegionName("foo.s3.region.amazonaws.com"), "region");
+      parseAWSStandardRegionName("foo.s3.eu-west-1.amazonaws.com"),
+      "eu-west-1");
   EXPECT_EQ(
-      parseAWSStandardRegionName("foo.s3.region.amazonaws.com/"), "region");
+      parseAWSStandardRegionName("foo.s3.eu-west-1.amazonaws.com/"),
+      "eu-west-1");
   // bucket.s3-[region]
   EXPECT_EQ(
-      parseAWSStandardRegionName("foo.s3-region.amazonaws.com"), "region");
+      parseAWSStandardRegionName("foo.s3-eu-west-1.amazonaws.com"),
+      "eu-west-1");
   EXPECT_EQ(
-      parseAWSStandardRegionName("foo.s3-region.amazonaws.com/"), "region");
+      parseAWSStandardRegionName("foo.s3-eu-west-1.amazonaws.com/"),
+      "eu-west-1");
   // service.[region]
-  EXPECT_EQ(parseAWSStandardRegionName("foo.a3-reg.amazonaws.com"), "a3-reg");
-  EXPECT_EQ(parseAWSStandardRegionName("foo.a3-reg.amazonaws.com/"), "a3-reg");
+  EXPECT_EQ(
+      parseAWSStandardRegionName("sts.us-gov-west-1.amazonaws.com"),
+      "us-gov-west-1");
+  EXPECT_EQ(
+      parseAWSStandardRegionName("sts.us-gov-west-1.amazonaws.com/"),
+      "us-gov-west-1");
+  EXPECT_EQ(
+      parseAWSStandardRegionName("bucket.s3.dualstack.us-east-1.amazonaws.com"),
+      "us-east-1");
+  // A service label in the region's position is not a region.
+  EXPECT_EQ(
+      parseAWSStandardRegionName("bucket.s3.amazonaws.com"), std::nullopt);
+  EXPECT_EQ(
+      parseAWSStandardRegionName("bucket.s3-accelerate.amazonaws.com"),
+      std::nullopt);
+  EXPECT_EQ(
+      parseAWSStandardRegionName("s3-external-1.amazonaws.com"), std::nullopt);
+  EXPECT_EQ(
+      parseAWSStandardRegionName("foo.a3-reg.amazonaws.com"), std::nullopt);
   // Not the right suffix
   EXPECT_EQ(
       parseAWSStandardRegionName("foo.a3-region.amazon.com"), std::nullopt);
   EXPECT_EQ(parseAWSStandardRegionName(""), std::nullopt);
   EXPECT_EQ(parseAWSStandardRegionName("velox"), std::nullopt);
+  // Endpoints shorter than ".amazonaws.com" are not AWS hosts. A 13-character
+  // one underflows the suffix offset to npos, which rfind also returns when the
+  // suffix is absent.
+  EXPECT_EQ(parseAWSStandardRegionName("10.0.0.1:9000"), std::nullopt);
+  EXPECT_EQ(parseAWSStandardRegionName("s3.foo.com:80"), std::nullopt);
+  EXPECT_EQ(parseAWSStandardRegionName("10.0.0.1:9000/"), std::nullopt);
+  EXPECT_EQ(parseAWSStandardRegionName("minio:9000"), std::nullopt);
+  EXPECT_EQ(parseAWSStandardRegionName("amazonaws.com"), std::nullopt);
+  EXPECT_EQ(parseAWSStandardRegionName(".amazonaws.com"), std::nullopt);
+}
+
+TEST(S3UtilTest, stsRegion) {
+  auto configFor = [](std::unordered_map<std::string, std::string> values) {
+    return S3Config(
+        "bucket", std::make_shared<config::ConfigBase>(std::move(values)));
+  };
+  // The aws-global fallback is left to the SDK.
+  EXPECT_EQ(stsRegion(configFor({})), std::nullopt);
+  EXPECT_EQ(
+      stsRegion(configFor(
+          {{S3Config::baseConfigKey(S3Config::Keys::kEndpoint),
+            "my-alias.internal.example.com"}})),
+      std::nullopt);
+  EXPECT_EQ(
+      stsRegion(configFor(
+          {{S3Config::baseConfigKey(S3Config::Keys::kEndpointRegion),
+            "aws-global"}})),
+      std::nullopt);
+  // A configured or endpoint-derived region is passed through.
+  EXPECT_EQ(
+      stsRegion(configFor(
+          {{S3Config::baseConfigKey(S3Config::Keys::kEndpointRegion),
+            "us-gov-west-1"}})),
+      "us-gov-west-1");
+  EXPECT_EQ(
+      stsRegion(configFor(
+          {{S3Config::baseConfigKey(S3Config::Keys::kEndpoint),
+            "bucket.s3.us-west-2.amazonaws.com"}})),
+      "us-west-2");
 }
 
 TEST(S3UtilTest, useFipsEndpoint) {
