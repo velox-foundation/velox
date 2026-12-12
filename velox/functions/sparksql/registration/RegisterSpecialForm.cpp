@@ -32,7 +32,8 @@ void registerSparkSpecialFormFunctions() {
 
 namespace sparksql {
 void registerSpecialFormGeneralFunctions(const std::string& prefix) {
-  exec::registerFunctionCallToSpecialForms();
+  exec::registerFunctionCallToSpecialFormsWithCase(
+      prefix + expression::kCase, prefix + "equalto");
   exec::registerFunctionCallToSpecialForm(
       MakeDecimalCallToSpecialForm::kMakeDecimal,
       std::make_unique<MakeDecimalCallToSpecialForm>());

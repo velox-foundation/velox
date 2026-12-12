@@ -493,6 +493,10 @@ TEST(DuckParserTest, ifCase) {
   EXPECT_EQ(
       "if(gt(\"a\",0),1,0)",
       parseExpr("case when a > 0 then 1 else 0 end")->toString());
+  EXPECT_EQ(
+      "if(eq(\"a\",1),1,0)",
+      parseExpr("case when (a = 1) then 1 else 0 end")->toString());
+  EXPECT_EQ("if(eq(\"a\",1),1,0)", parseExpr("if(a = 1, 1, 0)")->toString());
 }
 
 TEST(DuckParserTest, switchCase) {
@@ -511,6 +515,11 @@ TEST(DuckParserTest, switchCase) {
       "case(\"a\",1,x,5,y,z)",
       parseExpr("case a when 1 then 'x' when 5 then 'y' else 'z' end")
           ->toString());
+  EXPECT_EQ(
+      "case(\"a\",1,x,z)",
+      parseExpr("case a when 1 then 'x' else 'z' end")->toString());
+  EXPECT_EQ(
+      "case(\"a\",1,x)", parseExpr("case a when 1 then 'x' end")->toString());
 }
 
 TEST(DuckParserTest, invalid) {

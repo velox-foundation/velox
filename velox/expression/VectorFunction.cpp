@@ -222,6 +222,18 @@ getVectorFunctionWithMetadata(
     const std::vector<TypePtr>& inputTypes,
     const std::vector<VectorPtr>& constantInputs,
     const core::QueryConfig& config) {
+  return getVectorFunctionWithExpectedReturnType(
+      name, inputTypes, constantInputs, config, /*expectedReturnType=*/nullptr);
+}
+
+std::optional<
+    std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata>>
+getVectorFunctionWithExpectedReturnType(
+    const std::string& name,
+    const std::vector<TypePtr>& inputTypes,
+    const std::vector<VectorPtr>& constantInputs,
+    const core::QueryConfig& config,
+    const TypePtr& expectedReturnType) {
   if (!constantInputs.empty()) {
     VELOX_CHECK_EQ(inputTypes.size(), constantInputs.size());
   }
@@ -237,6 +249,16 @@ getVectorFunctionWithMetadata(
           exec::SignatureBinder binder(
               *signature, inputTypes, TypeCoercer::defaults());
           if (binder.tryBind()) {
+            if (expectedReturnType) {
+              const auto returnType = binder.tryResolveReturnType();
+              VELOX_USER_CHECK(
+                  returnType && expectedReturnType->equivalent(*returnType),
+                  "Expected return type {} for '{}', got {}.",
+                  expectedReturnType->toString(),
+                  name,
+                  returnType ? returnType->toString() : "<unresolved>");
+            }
+
             checkConstantArguments(
                 name, *signature, inputTypes, constantInputs);
             auto inputArgs = toVectorFunctionArgs(inputTypes, constantInputs);

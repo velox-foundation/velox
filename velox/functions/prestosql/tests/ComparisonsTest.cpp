@@ -14,11 +14,22 @@
  * limitations under the License.
  */
 #include "velox/functions/prestosql/Comparisons.h"
+#include <folly/ScopeGuard.h>
 #include <string>
+#include <type_traits>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/OptionalEmpty.h"
+#include "velox/expression/CaseExpr.h"
+#include "velox/expression/FieldReference.h"
+#include "velox/expression/RegisterSpecialForm.h"
+#include "velox/expression/SimpleFunctionRegistry.h"
+#include "velox/expression/SpecialFormRegistry.h"
+#include "velox/expression/VectorFunction.h"
+#include "velox/functions/Macros.h"
+#include "velox/functions/Registerer.h"
 #include "velox/functions/Udf.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
+#include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 #include "velox/functions/prestosql/types/IPAddressType.h"
 #include "velox/functions/prestosql/types/IPPrefixType.h"
@@ -842,6 +853,204 @@ TEST_F(ComparisonsTest, caseSignatures) {
       signatures,
       (std::unordered_set<std::string>{"(__user_T1,__user_T1,R) -> R"}));
   EXPECT_FALSE(complete);
+}
+
+TEST_F(ComparisonsTest, caseFactory) {
+  using Factory = exec::ExprPtr (*)(
+      TypePtr,
+      std::vector<exec::ExprPtr>,
+      const TypePtr&,
+      bool,
+      const core::QueryConfig&);
+  auto create = &exec::CaseExpr::create;
+  static_assert(std::is_same_v<decltype(create), Factory>);
+  static_assert(std::is_same_v<
+                decltype(&exec::registerFunctionCallToSpecialForms),
+                void (*)()>);
+  static_assert(std::is_invocable_v<
+                decltype(&exec::getVectorFunctionWithMetadata),
+                const std::string&,
+                const std::vector<TypePtr>&,
+                const std::vector<VectorPtr>&,
+                const core::QueryConfig&>);
+
+  const auto field = std::make_shared<exec::FieldReference>(
+      BIGINT(), std::vector<exec::ExprPtr>{}, "c0");
+  const auto expr = create(
+      BIGINT(), {field, field, field}, BIGINT(), false, core::QueryConfig{{}});
+  EXPECT_EQ(expr->name(), "case");
+}
+
+TEST_F(ComparisonsTest, prefixedCase) {
+  const std::string prefix = "presto.default.";
+  functions::prestosql::registerComparisonFunctions(prefix);
+  functions::prestosql::registerGeneralFunctions(prefix);
+  options_.functionPrefix = prefix;
+
+  // Require the CASE form to look up the qualified equality function.
+  const auto restoreEquality = folly::makeGuard(
+      [] { functions::prestosql::registerComparisonFunctions(); });
+  exec::vectorFunctionFactories().wlock()->erase("eq");
+  exec::mutableSimpleFunctions().removeFunction("eq");
+
+  const auto input =
+      makeRowVector({makeNullableFlatVector<int64_t>({1, 2, 3, std::nullopt})});
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({10, 20, 30, 30}),
+      evaluate("CASE c0 WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END", input));
+
+  const auto [signatures, complete] =
+      getSpecialFormSignatureStrings(prefix + "case");
+  EXPECT_EQ(
+      signatures,
+      (std::unordered_set<std::string>{"(__user_T1,__user_T1,R) -> R"}));
+  EXPECT_FALSE(complete);
+}
+
+TEST_F(ComparisonsTest, prefixedCasePreservesUnqualifiedCase) {
+  const auto restoreCase = folly::makeGuard([] {
+    exec::registerFunctionCallToSpecialForm(
+        "case", std::make_unique<exec::CaseCallToSpecialForm>());
+    exec::mutableSimpleFunctions().removeFunction("case_test_eq");
+  });
+  registerFunction<functions::EqFunction, bool, int64_t, int64_t>(
+      {"case_test_eq"});
+  exec::registerFunctionCallToSpecialForm(
+      "case", exec::makeNamedCaseCallToSpecialForm("case", "case_test_eq"));
+
+  functions::prestosql::registerGeneralFunctions("presto.default.");
+
+  const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
+  EXPECT_EQ(
+      signatures, (std::unordered_set<std::string>{"(bigint,bigint,R) -> R"}));
+  EXPECT_FALSE(complete);
+}
+
+namespace {
+template <typename T>
+struct NonBooleanCaseComparator {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void call(int64_t& result, const int64_t&, const int64_t&) {
+    result = 1;
+  }
+};
+
+class CompilationOnlyCaseComparator : public exec::VectorFunction {
+ public:
+  void apply(
+      const SelectivityVector&,
+      std::vector<VectorPtr>&,
+      const TypePtr&,
+      exec::EvalCtx&,
+      VectorPtr&) const override {
+    VELOX_FAIL("CASE comparator validation should not evaluate the function");
+  }
+};
+
+void compileCaseComparator(exec::CaseCallToSpecialForm& form) {
+  const auto field = [](const std::string& name) {
+    return std::make_shared<exec::FieldReference>(
+        BIGINT(), std::vector<exec::ExprPtr>{}, name);
+  };
+  form.constructSpecialForm(
+      BIGINT(),
+      {field("subject"), field("when_value"), field("then_value")},
+      false,
+      core::QueryConfig{{}});
+}
+} // namespace
+
+TEST_F(ComparisonsTest, caseRejectsNonBooleanSimpleComparator) {
+  const std::string name = "case_test_non_boolean_simple";
+  const auto cleanup = folly::makeGuard(
+      [&] { exec::mutableSimpleFunctions().removeFunction(name); });
+  registerFunction<NonBooleanCaseComparator, int64_t, int64_t, int64_t>({name});
+
+  auto form = exec::makeNamedCaseCallToSpecialForm("case", name);
+  VELOX_ASSERT_USER_THROW(
+      compileCaseComparator(*form),
+      "Expected return type BOOLEAN for 'case_test_non_boolean_simple', got BIGINT.");
+}
+
+TEST_F(ComparisonsTest, caseRejectsInvalidVectorComparatorBeforeFactory) {
+  const std::string name = "case_test_invalid_vector";
+  bool factoryCalled = false;
+  const auto cleanup = folly::makeGuard([&] {
+    exec::vectorFunctionFactories().wlock()->erase(name);
+    exec::mutableSimpleFunctions().removeFunction(name);
+  });
+  registerFunction<functions::EqFunction, bool, int64_t, int64_t>({name});
+
+  const auto bigintSignature = exec::FunctionSignatureBuilder()
+                                   .returnType("bigint")
+                                   .argumentType("bigint")
+                                   .argumentType("bigint")
+                                   .build();
+  const auto unresolvedSignature = exec::FunctionSignatureBuilder()
+                                       .integerVariable("p")
+                                       .returnType("decimal(p,0)")
+                                       .argumentType("bigint")
+                                       .argumentType("bigint")
+                                       .build();
+  auto form = exec::makeNamedCaseCallToSpecialForm("case", name);
+  for (const auto& [signature, actualType] :
+       std::vector<std::pair<exec::FunctionSignaturePtr, std::string>>{
+           {bigintSignature, "BIGINT"},
+           {unresolvedSignature, "<unresolved>"}}) {
+    SCOPED_TRACE(actualType);
+    ASSERT_TRUE(
+        exec::registerStatefulVectorFunction(
+            name, {signature}, [&](const auto&, const auto&, const auto&) {
+              factoryCalled = true;
+              return std::make_shared<CompilationOnlyCaseComparator>();
+            }));
+    // A matching vector overload with an invalid result must fail even when
+    // a compatible scalar overload exists.
+    VELOX_ASSERT_USER_THROW(
+        compileCaseComparator(*form),
+        fmt::format(
+            "Expected return type BOOLEAN for '{}', got {}.",
+            name,
+            actualType));
+    EXPECT_FALSE(factoryCalled);
+  }
+}
+
+TEST_F(ComparisonsTest, caseRejectsConstantComparatorArguments) {
+  const std::string simpleName = "case_test_constant_simple";
+  const std::string vectorName = "case_test_constant_vector";
+  bool factoryCalled = false;
+  const auto cleanup = folly::makeGuard([&] {
+    exec::mutableSimpleFunctions().removeFunction(simpleName);
+    exec::vectorFunctionFactories().wlock()->erase(vectorName);
+  });
+  registerFunction<functions::EqFunction, bool, int64_t, Constant<int64_t>>(
+      {simpleName});
+  ASSERT_TRUE(
+      exec::registerStatefulVectorFunction(
+          vectorName,
+          {exec::FunctionSignatureBuilder()
+               .returnType("boolean")
+               .argumentType("bigint")
+               .constantArgumentType("bigint")
+               .build()},
+          [&](const auto&, const auto&, const auto&) {
+            factoryCalled = true;
+            return std::make_shared<CompilationOnlyCaseComparator>();
+          }));
+
+  auto simpleForm = exec::makeNamedCaseCallToSpecialForm("case", simpleName);
+  auto vectorForm = exec::makeNamedCaseCallToSpecialForm("case", vectorName);
+  EXPECT_TRUE(simpleForm->signatures().signatures.empty());
+  EXPECT_TRUE(vectorForm->signatures().signatures.empty());
+  VELOX_ASSERT_USER_THROW(
+      compileCaseComparator(*vectorForm),
+      "Argument must be constant: case_test_constant_vector, position 2");
+  EXPECT_FALSE(factoryCalled);
+  VELOX_ASSERT_USER_THROW(
+      compileCaseComparator(*simpleForm),
+      "Argument must be constant: case_test_constant_simple, position 2");
 }
 
 TEST_F(ComparisonsTest, overflowTest) {

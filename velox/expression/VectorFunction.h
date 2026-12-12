@@ -235,6 +235,17 @@ getVectorFunctionWithMetadata(
     const std::vector<VectorPtr>& constantInputs,
     const core::QueryConfig& config);
 
+/// If 'expectedReturnType' is supplied, validates the return type of the first
+/// matching signature before invoking the function factory.
+std::optional<
+    std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata>>
+getVectorFunctionWithExpectedReturnType(
+    const std::string& name,
+    const std::vector<TypePtr>& inputTypes,
+    const std::vector<VectorPtr>& constantInputs,
+    const core::QueryConfig& config,
+    const TypePtr& expectedReturnType);
+
 /// Throws a user error if a call of function 'name' passes a non-constant value
 /// for an argument that 'signature' declares constant. 'inputTypes' and
 /// 'constantInputs' describe the call as in getVectorFunction. The last flag of

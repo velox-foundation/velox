@@ -88,9 +88,11 @@ extern void registerElementAtFunction(
     bool enableCaching,
     std::string_view defaultOwner);
 
-// Special form functions don't have any prefix.
-void registerAllSpecialFormGeneralFunctions(std::string_view defaultOwner) {
-  exec::registerFunctionCallToSpecialForms();
+void registerAllSpecialFormGeneralFunctions(
+    const std::string& prefix,
+    std::string_view defaultOwner) {
+  exec::registerFunctionCallToSpecialFormsWithCase(
+      prefix + expression::kCase, prefix + "eq");
   VELOX_REGISTER_VECTOR_FUNCTION_WITH_OWNER(udf_in, "in", defaultOwner);
   registerFunction<
       GenericInPredicateFunction,
@@ -133,7 +135,7 @@ void registerGeneralFunctions(
 
   registerFailFunction({prefix + "fail"}, defaultOwner);
 
-  registerAllSpecialFormGeneralFunctions(defaultOwner);
+  registerAllSpecialFormGeneralFunctions(prefix, defaultOwner);
 }
 
 } // namespace facebook::velox::functions

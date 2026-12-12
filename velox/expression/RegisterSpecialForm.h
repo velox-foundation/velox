@@ -16,8 +16,15 @@
 
 #pragma once
 
+#include <string>
+
 namespace facebook::velox::exec {
 
 void registerFunctionCallToSpecialForms();
+
+/// Registers simple CASE under caseName with the specified equality function.
+void registerFunctionCallToSpecialFormsWithCase(
+    const std::string& caseName,
+    const std::string& equalityName);
 
 } // namespace facebook::velox::exec
