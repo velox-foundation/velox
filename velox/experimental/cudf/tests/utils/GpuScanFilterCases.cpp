@@ -103,6 +103,8 @@ bool GpuScanFilterCases::allowed(const FilterCase& filterCase) {
     case FilterKind::kBytesValues:
     case FilterKind::kNegatedBytesValues:
       return isOneOf(type, {VARCHAR()});
+    case FilterKind::kTimestampRange:
+      return isOneOf(type, {TIMESTAMP()});
     default:
       return false;
   }
