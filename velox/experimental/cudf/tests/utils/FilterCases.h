@@ -16,14 +16,14 @@
 
 #pragma once
 
+#include "velox/type/Filter.h"
+#include "velox/type/Type.h"
+#include "velox/vector/BaseVector.h"
+
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
-
-#include "velox/type/Filter.h"
-#include "velox/type/Type.h"
-#include "velox/vector/BaseVector.h"
 
 namespace facebook::velox::cudf_velox::test {
 

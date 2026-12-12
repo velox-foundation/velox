@@ -16,15 +16,15 @@
 
 #include "velox/experimental/cudf/tests/utils/FilterCases.h"
 
+#include "velox/common/base/Exceptions.h"
+#include "velox/type/DecimalUtil.h"
+#include "velox/vector/DecodedVector.h"
+
 #include <fmt/format.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
-
-#include "velox/common/base/Exceptions.h"
-#include "velox/type/DecimalUtil.h"
-#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::cudf_velox::test {
 

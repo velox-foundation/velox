@@ -107,8 +107,8 @@ TEST_F(FilterCasesTest, makesEveryCase) {
       for (const auto& filterCase : cases) {
         for (auto [startPct, selectPct] :
              {std::pair<float, float>{0, 100}, {40, 20}, {99, 1}}) {
-          const auto filter = FilterCases::makeFilter(
-              filterCase, *column, startPct, selectPct);
+          const auto filter =
+              FilterCases::makeFilter(filterCase, *column, startPct, selectPct);
           EXPECT_EQ(FilterCases::of(*filter, type), filterCase)
               << filterCase.toString() << " made "
               << FilterCases::of(*filter, type).toString() << ": "
