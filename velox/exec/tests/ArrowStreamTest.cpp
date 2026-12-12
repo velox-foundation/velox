@@ -268,7 +268,7 @@ TEST_F(ArrowStreamTest, error) {
   // A stream may provide no error message. The error code describes the
   // failure instead.
   {
-    SCOPED_TRACE("No error message");
+    SCOPED_TRACE("No error message from get_next");
     auto arrowStream = makeStream(
         /*failGetNext=*/true,
         /*failGetSchema=*/false,
@@ -281,5 +281,21 @@ TEST_F(ArrowStreamTest, error) {
         fmt::format(
             "Failed to call get_next on ArrowStream: {}",
             folly::errnoStr(static_cast<int>(ErrorCode::kGetNextFailed))));
+  }
+
+  {
+    SCOPED_TRACE("No error message from get_schema");
+    auto arrowStream = makeStream(
+        /*failGetNext=*/false,
+        /*failGetSchema=*/true,
+        /*writeOutputOnFailure=*/false);
+    arrowStream.get_last_error = [](struct ArrowArrayStream*) -> const char* {
+      return nullptr;
+    };
+    assertError(
+        arrowStream,
+        fmt::format(
+            "Failed to call get_schema on ArrowStream: {}",
+            folly::errnoStr(static_cast<int>(ErrorCode::kGetSchemaFailed))));
   }
 }
