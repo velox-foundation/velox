@@ -42,6 +42,7 @@
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/expression/AstExpressionUtils.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
@@ -564,6 +565,25 @@ class CudfHashJoinBaseAdapter : public OperatorAdapter {
               op->pool())) {
         LOG_FALLBACK(
             "HashJoin join filter cannot be evaluated by cuDF, PlanNode id: {}",
+            planNode->id());
+        return false;
+      }
+      // These joins require an AST filter. Same check as
+      // CudfHashJoinProbe::initialize().
+      if ((joinPlanNode->isLeftSemiFilterJoin() ||
+           joinPlanNode->isRightSemiFilterJoin() ||
+           joinPlanNode->isAntiJoin() || joinPlanNode->isFullJoin() ||
+           joinPlanNode->isLeftSemiProjectJoin()) &&
+          hasNonAstSubexprSpanningBothSides(
+              expression::optimize(
+                  joinPlanNode->filter(),
+                  ctx->task->queryCtx().get(),
+                  op->pool()),
+              joinPlanNode->sources()[0]->outputType(),
+              joinPlanNode->sources()[1]->outputType())) {
+        LOG_FALLBACK(
+            "HashJoin filter has a non-AST expression spanning both sides, "
+            "PlanNode id: {}",
             planNode->id());
         return false;
       }
