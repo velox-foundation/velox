@@ -162,6 +162,8 @@ class ConstantTypedExpr : public ITypedExpr {
   static TypedExprPtr makeNull(const TypePtr& type);
 
  private:
+  // Constants that differ only in the signs of zeros, such as -0.0 and 0.0,
+  // are not equal, although the values compare equal.
   bool equals(const ITypedExpr& other, EqualityContext& ctx) const override;
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;

@@ -823,14 +823,16 @@ TEST(VariantTest, equalsWithEpsilonFloat) {
   ASSERT_FALSE(Variant(sum1).equalsWithEpsilon(Variant(sum3)));
 }
 
+constexpr auto kNullAsValue =
+    CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue);
+constexpr auto kNullAsIndeterminate = CompareFlags::equality(
+    CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+
 TEST(VariantTest, nullEqualsNullPrimitiveTypes) {
   auto testNullEquality = [](const TypeKind& kind) {
     const auto null = Variant::null(kind);
-    ASSERT_EQ(
-        null.equals(null, CompareFlags::NullHandlingMode::kNullAsIndeterminate),
-        std::nullopt);
-    auto compareResult =
-        null.equals(null, CompareFlags::NullHandlingMode::kNullAsValue);
+    ASSERT_EQ(null.equals(null, kNullAsIndeterminate), std::nullopt);
+    auto compareResult = null.equals(null, kNullAsValue);
     ASSERT_TRUE(compareResult.has_value());
     ASSERT_TRUE(compareResult.value());
   };
@@ -869,21 +871,21 @@ TEST(VariantTest, arrayComparisonWithNullElements) {
 
   // Both are non-null arrays with null elements inside.
   // With kNullAsValue, they should be equal if all elements match.
-  auto result = a.equals(b, CompareFlags::NullHandlingMode::kNullAsValue);
+  auto result = a.equals(b, kNullAsValue);
   ASSERT_TRUE(result.has_value());
   ASSERT_TRUE(result.value());
 
   // With kNullAsIndeterminate, null elements make the comparison indeterminate.
-  result = a.equals(b, CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+  result = a.equals(b, kNullAsIndeterminate);
   ASSERT_FALSE(result.has_value());
 
   // Comparison of arrays with different elements and null inside fails both
   // with kNullAsValue and kNullAsIndeterminate modes.
-  result = a.equals(c, CompareFlags::NullHandlingMode::kNullAsValue);
+  result = a.equals(c, kNullAsValue);
   ASSERT_TRUE(result.has_value());
   ASSERT_FALSE(result.value());
 
-  result = a.equals(c, CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+  result = a.equals(c, kNullAsIndeterminate);
   ASSERT_TRUE(result.has_value());
   ASSERT_FALSE(result.value());
 }
@@ -909,21 +911,21 @@ TEST(VariantTest, rowComparisonWithNullElements) {
 
   // Rows with null elements inside and kNullAsValue should match if nulls
   // match.
-  auto result = a.equals(b, CompareFlags::NullHandlingMode::kNullAsValue);
+  auto result = a.equals(b, kNullAsValue);
   ASSERT_TRUE(result.has_value());
   ASSERT_TRUE(result.value());
 
   // With kNullAsIndeterminate, null elements make the comparison indeterminate.
-  result = a.equals(b, CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+  result = a.equals(b, kNullAsIndeterminate);
   ASSERT_FALSE(result.has_value());
 
   // Comparison of rows with different elements and null inside fails both
   // with kNullAsValue and kNullAsIndeterminate modes.
-  result = a.equals(b, CompareFlags::NullHandlingMode::kNullAsValue);
+  result = a.equals(b, kNullAsValue);
   ASSERT_TRUE(result.has_value());
   ASSERT_TRUE(result.value());
 
-  result = a.equals(c, CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+  result = a.equals(c, kNullAsIndeterminate);
   ASSERT_TRUE(result.has_value());
   ASSERT_FALSE(result.value());
 }
@@ -949,24 +951,81 @@ TEST(VariantTest, mapComparisonWithNullElements) {
 
   // Both are non-null maps with null values inside.
   // With kNullAsValue, they should be equal if all keys and values match.
-  auto result = a.equals(b, CompareFlags::NullHandlingMode::kNullAsValue);
+  auto result = a.equals(b, kNullAsValue);
   ASSERT_TRUE(result.has_value());
   ASSERT_TRUE(result.value());
 
   // With kNullAsIndeterminate, null elements make the comparison
   // indeterminate when keys/values are otherwise identical.
-  result = a.equals(b, CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+  result = a.equals(b, kNullAsIndeterminate);
   ASSERT_FALSE(result.has_value());
 
   // Maps with different values for a given key (after a null) should be a
   // definitive mismatch under both null handling modes.
-  result = a.equals(c, CompareFlags::NullHandlingMode::kNullAsValue);
+  result = a.equals(c, kNullAsValue);
   ASSERT_TRUE(result.has_value());
   ASSERT_FALSE(result.value());
 
-  result = a.equals(c, CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+  result = a.equals(c, kNullAsIndeterminate);
   ASSERT_TRUE(result.has_value());
   ASSERT_FALSE(result.value());
+}
+
+TEST(VariantTest, distinguishSignedZeros) {
+  constexpr CompareFlags kWithSignedZeros{
+      .equalsOnly = true, .distinguishSignedZeros = true};
+  const auto kNaN = std::numeric_limits<double>::quiet_NaN();
+
+  // Default flags treat -0.0 and 0.0 as equal.
+  EXPECT_TRUE(Variant(-0.0) == Variant(0.0));
+  EXPECT_TRUE(Variant::array({-0.0}) == Variant::array({0.0}));
+
+  // The flag tells -0.0 and 0.0 apart. Other comparisons, including NaN, are
+  // unchanged.
+  EXPECT_FALSE(Variant(-0.0).equals(Variant(0.0), kWithSignedZeros).value());
+  EXPECT_FALSE(Variant(-0.0f).equals(Variant(0.0f), kWithSignedZeros).value());
+  EXPECT_TRUE(Variant(-0.0).equals(Variant(-0.0), kWithSignedZeros).value());
+  EXPECT_TRUE(Variant(kNaN).equals(Variant(-kNaN), kWithSignedZeros).value());
+
+  // Array elements, row fields, and map keys and values.
+  EXPECT_FALSE(
+      Variant::array({1.0, -0.0})
+          .equals(Variant::array({1.0, 0.0}), kWithSignedZeros)
+          .value());
+  EXPECT_FALSE(
+      Variant::row({1, -0.0})
+          .equals(Variant::row({1, 0.0}), kWithSignedZeros)
+          .value());
+  EXPECT_FALSE(
+      Variant::map({{-0.0, 1}})
+          .equals(Variant::map({{0.0, 1}}), kWithSignedZeros)
+          .value());
+  EXPECT_FALSE(
+      Variant::map({{1, -0.0}})
+          .equals(Variant::map({{1, 0.0}}), kWithSignedZeros)
+          .value());
+  EXPECT_TRUE(
+      Variant::map({{1, -0.0}})
+          .equals(Variant::map({{1, -0.0}}), kWithSignedZeros)
+          .value());
+
+  // With kNullAsIndeterminate, a signed zero mismatch is definite even next to
+  // a null.
+  constexpr CompareFlags kIndeterminateWithSignedZeros{
+      .equalsOnly = true,
+      .nullHandlingMode = CompareFlags::NullHandlingMode::kNullAsIndeterminate,
+      .distinguishSignedZeros = true};
+  const auto withNull = [](double value) {
+    return Variant::array({Variant(value), Variant::null(TypeKind::DOUBLE)});
+  };
+  EXPECT_FALSE(withNull(-0.0)
+                   .equals(withNull(0.0), kIndeterminateWithSignedZeros)
+                   .value());
+  EXPECT_FALSE(withNull(-0.0)
+                   .equals(withNull(-0.0), kIndeterminateWithSignedZeros)
+                   .has_value());
+  EXPECT_FALSE(
+      withNull(-0.0).equals(withNull(0.0), kNullAsIndeterminate).has_value());
 }
 
 TEST(VariantTest, mapWithNaNKey) {

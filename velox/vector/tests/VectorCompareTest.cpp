@@ -15,6 +15,7 @@
  */
 
 #include <glog/logging.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <optional>
 
@@ -645,6 +646,50 @@ TEST_F(VectorCompareTest, customComparisonRow) {
           test::BIGINT_TYPE_WITH_CUSTOM_COMPARISON()));
 
   testCustomComparison(std::vector<VectorPtr>(5, rowVector), {0, 1, 2, 3, 4});
+}
+
+TEST_F(VectorCompareTest, distinguishSignedZeros) {
+  const auto withSignedZeros = [](CompareFlags flags) {
+    flags.distinguishSignedZeros = true;
+    return flags;
+  };
+  const auto kNaN = std::numeric_limits<double>::quiet_NaN();
+
+  // Default flags treat -0.0 and 0.0 as equal.
+  const auto doubles = makeFlatVector<double>({-0.0, 0.0, 1.0, kNaN, -kNaN});
+  ASSERT_TRUE(doubles->equalValueAt(doubles.get(), 0, 1));
+  testCompare(doubles, 0, 1, kEquality, kEq);
+  testCompare(doubles, 0, 1, kOrderingAsc, 0);
+
+  // The flag orders -0.0 before 0.0. Other comparisons, including NaN, are
+  // unchanged.
+  testCompare(doubles, 0, 1, withSignedZeros(kEquality), kNeq);
+  testCompare(doubles, 0, 1, withSignedZeros(kOrderingAsc), -1);
+  testCompare(doubles, 1, 0, withSignedZeros(kOrderingAsc), 1);
+  testCompare(doubles, 0, 1, withSignedZeros(kOrderingDesc), 1);
+  testCompare(doubles, 0, 0, withSignedZeros(kEquality), kEq);
+  testCompare(doubles, 0, 2, withSignedZeros(kOrderingAsc), -1);
+  testCompare(doubles, 3, 4, withSignedZeros(kEquality), kEq);
+  const auto reals = makeFlatVector<float>({-0.0f, 0.0f});
+  testCompare(reals, 0, 1, kEquality, kEq);
+  testCompare(reals, 0, 1, withSignedZeros(kOrderingAsc), -1);
+
+  // Constant, dictionary and mixed encodings.
+  const auto negativeZero = makeConstant(-0.0, 1);
+  const auto positiveZero = makeConstant(0.0, 1);
+  testCompare(negativeZero, 0, positiveZero, 0, kEquality, kEq);
+  testCompare(
+      negativeZero, 0, positiveZero, 0, withSignedZeros(kOrderingAsc), -1);
+  testCompare(negativeZero, 0, doubles, 1, withSignedZeros(kOrderingAsc), -1);
+  testCompare(doubles, 1, negativeZero, 0, withSignedZeros(kOrderingAsc), 1);
+  const auto dictionary = wrapInDictionary(makeIndicesInReverse(2), doubles);
+  testCompare(dictionary, 0, 1, kEquality, kEq);
+  testCompare(dictionary, 0, 1, withSignedZeros(kOrderingAsc), 1);
+
+  // FlatVector::sortIndices does not go through compare().
+  std::vector<vector_size_t> indices{2, 1, 0};
+  doubles->sortIndices(indices, withSignedZeros(CompareFlags{}));
+  EXPECT_THAT(indices, testing::ElementsAre(0, 1, 2));
 }
 
 } // namespace facebook::velox

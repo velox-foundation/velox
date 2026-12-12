@@ -493,6 +493,31 @@ TEST_F(ExprCompilerTest, exprDeduplication) {
       "Non-deterministic expressions should NOT be deduplicated when config is false");
 }
 
+// For finite c0, c0 * -0.0 and c0 * 0.0 return zeros of opposite signs, so they
+// must not be compiled into one expression.
+TEST_F(ExprCompilerTest, signedZeroDeduplication) {
+  const auto c0 = makeField(ROW("c0", DOUBLE()))("c0");
+
+  {
+    const auto exprSet = compile(call(
+        "plus",
+        {call("multiply", {c0, double_(-0.0)}),
+         call("multiply", {c0, double_(0.0)})}));
+    const auto& expr = exprSet->expr(0);
+    EXPECT_NE(expr->inputs()[0].get(), expr->inputs()[1].get());
+  }
+
+  {
+    const auto kNaN = std::numeric_limits<double>::quiet_NaN();
+    const auto exprSet = compile(call(
+        "plus",
+        {call("multiply", {c0, double_(kNaN)}),
+         call("multiply", {c0, double_(kNaN)})}));
+    const auto& expr = exprSet->expr(0);
+    EXPECT_EQ(expr->inputs()[0].get(), expr->inputs()[1].get());
+  }
+}
+
 // An expression that shares subexpressions compiles each of them once, and the
 // compiled expression shares them too.
 TEST_F(ExprCompilerTest, sharedSubexpressions) {

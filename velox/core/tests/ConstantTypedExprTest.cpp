@@ -256,6 +256,120 @@ TEST_F(ConstantTypedExprTest, null) {
       *makeConstantNullExpr(ROW({"x", "y"}, {INTEGER(), REAL()})));
 }
 
+TEST_F(ConstantTypedExprTest, signedZero) {
+  // -0.0 and 0.0 are different constants, while NaN is the same constant as
+  // NaN.
+  const auto kNaN = std::numeric_limits<double>::quiet_NaN();
+
+  // Scalar values and vectors.
+  EXPECT_FALSE(
+      *makeConstantExpr(DOUBLE(), -0.0) == *makeConstantExpr(DOUBLE(), 0.0));
+  EXPECT_FALSE(
+      *makeConstantExpr(REAL(), -0.0f) == *makeConstantExpr(REAL(), 0.0f));
+  EXPECT_FALSE(
+      *makeConstantExpr(makeConstant(-0.0, 1)) ==
+      *makeConstantExpr(makeConstant(0.0, 1)));
+  EXPECT_FALSE(
+      *makeConstantExpr(makeConstant(-0.0, 1)) ==
+      *makeConstantExpr(DOUBLE(), 0.0));
+  EXPECT_TRUE(
+      *makeConstantExpr(makeConstant(-0.0, 1)) ==
+      *makeConstantExpr(DOUBLE(), -0.0));
+  EXPECT_TRUE(
+      *makeConstantExpr(DOUBLE(), kNaN) == *makeConstantExpr(DOUBLE(), kNaN));
+
+  // Complex values and vectors.
+  const auto rowType = ROW({{"a", INTEGER()}, {"b", DOUBLE()}});
+  EXPECT_FALSE(
+      *makeConstantExpr(ARRAY(DOUBLE()), Variant::array({1.0, -0.0})) ==
+      *makeConstantExpr(ARRAY(DOUBLE()), Variant::array({1.0, 0.0})));
+  EXPECT_FALSE(
+      *makeConstantExpr(rowType, Variant::row({1, -0.0})) ==
+      *makeConstantExpr(rowType, Variant::row({1, 0.0})));
+  EXPECT_FALSE(
+      *makeConstantExpr(MAP(INTEGER(), DOUBLE()), Variant::map({{1, -0.0}})) ==
+      *makeConstantExpr(MAP(INTEGER(), DOUBLE()), Variant::map({{1, 0.0}})));
+  EXPECT_FALSE(
+      *makeConstantExpr(makeArrayVector<double>({{1.0, -0.0}})) ==
+      *makeConstantExpr(makeArrayVector<double>({{1.0, 0.0}})));
+  EXPECT_FALSE(
+      *makeConstantExpr(makeRowVector({makeFlatVector<double>({-0.0})})) ==
+      *makeConstantExpr(makeRowVector({makeFlatVector<double>({0.0})})));
+  EXPECT_FALSE(
+      *makeConstantExpr(makeMapVector<int32_t, double>({{{1, -0.0}}})) ==
+      *makeConstantExpr(makeMapVector<int32_t, double>({{{1, 0.0}}})));
+  EXPECT_FALSE(
+      *makeConstantExpr(ARRAY(DOUBLE()), Variant::array({1.0, -0.0})) ==
+      *makeConstantExpr(makeArrayVector<double>({{1.0, 0.0}})));
+  EXPECT_TRUE(
+      *makeConstantExpr(makeArrayVector<double>({{kNaN, -0.0}})) ==
+      *makeConstantExpr(makeArrayVector<double>({{kNaN, -0.0}})));
+
+  // Map entries are compared in key order.
+  EXPECT_TRUE(
+      *makeConstantExpr(
+          makeMapVector<int32_t, double>({{{1, -0.0}, {2, 0.0}}})) ==
+      *makeConstantExpr(
+          makeMapVector<int32_t, double>({{{2, 0.0}, {1, -0.0}}})));
+  EXPECT_FALSE(
+      *makeConstantExpr(
+          makeMapVector<int32_t, double>({{{1, -0.0}, {2, 0.0}}})) ==
+      *makeConstantExpr(
+          makeMapVector<int32_t, double>({{{2, -0.0}, {1, 0.0}}})));
+  EXPECT_FALSE(
+      *makeConstantExpr(makeFlatMapVector<int32_t, double>({{{1, -0.0}}})) ==
+      *makeConstantExpr(makeFlatMapVector<int32_t, double>({{{1, 0.0}}})));
+  EXPECT_TRUE(
+      *makeConstantExpr(makeFlatMapVector<int32_t, double>({{{1, -0.0}}})) ==
+      *makeConstantExpr(makeFlatMapVector<int32_t, double>({{{1, -0.0}}})));
+  // Flat map channels are visited in key order, at the constant's row.
+  const auto flatMaps = makeFlatMapVector<int32_t, double>(
+      {{{2, 0.0}, {1, 0.0}}, {{2, 0.0}, {1, -0.0}}});
+  const auto secondFlatMap =
+      makeConstantExpr(BaseVector::wrapInConstant(1, 1, flatMaps));
+  EXPECT_TRUE(
+      *secondFlatMap ==
+      *makeConstantExpr(
+          makeFlatMapVector<int32_t, double>({{{1, -0.0}, {2, 0.0}}})));
+  EXPECT_FALSE(
+      *secondFlatMap ==
+      *makeConstantExpr(
+          makeFlatMapVector<int32_t, double>({{{1, 0.0}, {2, -0.0}}})));
+
+  // Null and loaded lazy array elements, and dictionary and missing row
+  // children.
+  EXPECT_FALSE(
+      *makeConstantExpr(
+          makeNullableArrayVector<double>({{std::nullopt, -0.0}})) ==
+      *makeConstantExpr(
+          makeNullableArrayVector<double>({{std::nullopt, 0.0}})));
+  const auto lazyElements =
+      makeLazyFlatVector<double>(1, [](auto /*row*/) { return -0.0; });
+  lazyElements->loadedVector();
+  EXPECT_FALSE(
+      *makeConstantExpr(makeArrayVector({0}, lazyElements)) ==
+      *makeConstantExpr(makeArrayVector<double>({{0.0}})));
+  const auto dictionary = makeRowVector({wrapInDictionary(
+      makeIndicesInReverse(2), makeFlatVector<double>({0.0, -0.0}))});
+  EXPECT_TRUE(
+      *makeConstantExpr(dictionary) ==
+      *makeConstantExpr(makeRowVector({makeFlatVector<double>({-0.0})})));
+  EXPECT_FALSE(
+      *makeConstantExpr(dictionary) ==
+      *makeConstantExpr(makeRowVector({makeFlatVector<double>({0.0})})));
+  const auto withMissingChild = [&](double value) {
+    return makeConstantExpr(
+        std::make_shared<RowVector>(
+            pool(),
+            ROW({"a", "b"}, DOUBLE()),
+            nullptr,
+            1,
+            std::vector<VectorPtr>{nullptr, makeFlatVector<double>({value})}));
+  };
+  EXPECT_FALSE(*withMissingChild(-0.0) == *withMissingChild(0.0));
+  EXPECT_TRUE(*withMissingChild(-0.0) == *withMissingChild(-0.0));
+}
+
 TEST_F(ConstantTypedExprTest, hashScalarTypes) {
   // Tests the consistency of the hash value returned by the ConstantTypedExpr
   // between its construction using variant and Velox vectors.

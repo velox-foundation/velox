@@ -107,6 +107,18 @@ struct NaNAwareGreaterThanEqual {
   }
 };
 
+/// Orders -0.0 before 0.0. Returns -1 if 'lhs' is -0.0 and 'rhs' is 0.0, 1 if
+/// 'lhs' is 0.0 and 'rhs' is -0.0, and 0 for any other pair, including NaNs.
+template <
+    typename FLOAT,
+    std::enable_if_t<std::is_floating_point<FLOAT>::value, bool> = true>
+int compareSignedZeros(FLOAT lhs, FLOAT rhs) {
+  if (lhs != 0 || rhs != 0 || std::signbit(lhs) == std::signbit(rhs)) {
+    return 0;
+  }
+  return std::signbit(lhs) ? -1 : 1;
+}
+
 #ifndef __CUDACC__
 template <
     typename FLOAT,

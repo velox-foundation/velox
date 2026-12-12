@@ -339,6 +339,12 @@ class ConstantVector final : public SimpleVector<T> {
                   this->type_.get(), value_, otherConstant->value_)
             : SimpleVector<T>::comparePrimitiveAsc(
                   value_, otherConstant->value_);
+        if constexpr (std::is_floating_point_v<T>) {
+          if (flags.distinguishSignedZeros && result == 0) {
+            result = util::floating_point::compareSignedZeros(
+                value_, otherConstant->value_);
+          }
+        }
 
         return flags.ascending ? result : result * -1;
       }

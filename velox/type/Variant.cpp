@@ -15,6 +15,7 @@
  */
 
 #include "velox/type/Variant.h"
+#include <algorithm>
 #include <cfloat>
 #include "folly/json.h"
 #include "velox/common/base/BitUtil.h"
@@ -29,7 +30,7 @@ namespace {
 std::optional<bool> dispatchDynamicVariantEquality(
     const Variant& a,
     const Variant& b,
-    CompareFlags::NullHandlingMode nullHandlingMode);
+    CompareFlags flags);
 
 std::optional<bool> evaluateNullEquality(
     const Variant& a,
@@ -48,9 +49,17 @@ struct VariantEquality;
 template <TypeKind KIND>
 struct VariantEquality {
   template <CompareFlags::NullHandlingMode nullHandlingMode>
-  static std::optional<bool> equals(const Variant& a, const Variant& b) {
+  static std::optional<bool>
+  equals(const Variant& a, const Variant& b, CompareFlags flags) {
     if (a.isNull() || b.isNull()) {
       return evaluateNullEquality(a, b, nullHandlingMode);
+    }
+    if constexpr (KIND == TypeKind::REAL || KIND == TypeKind::DOUBLE) {
+      if (flags.distinguishSignedZeros &&
+          util::floating_point::compareSignedZeros(
+              a.value<KIND>(), b.value<KIND>()) != 0) {
+        return false;
+      }
     }
     return a.value<KIND>() == b.value<KIND>();
   }
@@ -60,7 +69,8 @@ struct VariantEquality {
 template <>
 struct VariantEquality<TypeKind::TIMESTAMP> {
   template <CompareFlags::NullHandlingMode nullHandlingMode>
-  static std::optional<bool> equals(const Variant& a, const Variant& b) {
+  static std::optional<bool>
+  equals(const Variant& a, const Variant& b, CompareFlags /*flags*/) {
     if (a.isNull() || b.isNull()) {
       return evaluateNullEquality(a, b, nullHandlingMode);
     } else {
@@ -73,7 +83,8 @@ struct VariantEquality<TypeKind::TIMESTAMP> {
 template <>
 struct VariantEquality<TypeKind::ARRAY> {
   template <CompareFlags::NullHandlingMode nullHandlingMode>
-  static std::optional<bool> equals(const Variant& a, const Variant& b) {
+  static std::optional<bool>
+  equals(const Variant& a, const Variant& b, CompareFlags flags) {
     if (a.isNull() || b.isNull()) {
       return evaluateNullEquality(a, b, nullHandlingMode);
     }
@@ -85,8 +96,8 @@ struct VariantEquality<TypeKind::ARRAY> {
     bool isComparisonIndeterminate = false;
     for (size_t i = 0; i != aArray.size(); ++i) {
       // todo(youknowjack): switch outside the loop
-      auto compareResult = dispatchDynamicVariantEquality(
-          aArray[i], bArray[i], nullHandlingMode);
+      auto compareResult =
+          dispatchDynamicVariantEquality(aArray[i], bArray[i], flags);
       if (compareResult.has_value()) {
         if (!compareResult.value()) {
           return false;
@@ -105,7 +116,8 @@ struct VariantEquality<TypeKind::ARRAY> {
 template <>
 struct VariantEquality<TypeKind::ROW> {
   template <CompareFlags::NullHandlingMode nullHandlingMode>
-  static std::optional<bool> equals(const Variant& a, const Variant& b) {
+  static std::optional<bool>
+  equals(const Variant& a, const Variant& b, CompareFlags flags) {
     if (a.isNull() || b.isNull()) {
       return evaluateNullEquality(a, b, nullHandlingMode);
     }
@@ -120,7 +132,7 @@ struct VariantEquality<TypeKind::ROW> {
     bool isComparisonIndeterminate = false;
     for (size_t i = 0; i != aRow.size(); ++i) {
       auto compareResult =
-          dispatchDynamicVariantEquality(aRow[i], bRow[i], nullHandlingMode);
+          dispatchDynamicVariantEquality(aRow[i], bRow[i], flags);
       if (compareResult.has_value()) {
         if (!compareResult.value()) {
           return false;
@@ -139,7 +151,8 @@ struct VariantEquality<TypeKind::ROW> {
 template <>
 struct VariantEquality<TypeKind::MAP> {
   template <CompareFlags::NullHandlingMode nullHandlingMode>
-  static std::optional<bool> equals(const Variant& a, const Variant& b) {
+  static std::optional<bool>
+  equals(const Variant& a, const Variant& b, CompareFlags flags) {
     if (a.isNull() || b.isNull()) {
       return evaluateNullEquality(a, b, nullHandlingMode);
     }
@@ -155,8 +168,8 @@ struct VariantEquality<TypeKind::MAP> {
     for (auto it_a = aMap.begin(), it_b = bMap.begin();
          it_a != aMap.end() && it_b != bMap.end();
          ++it_a, ++it_b) {
-      auto keysCompareResult = dispatchDynamicVariantEquality(
-          it_a->first, it_b->first, nullHandlingMode);
+      auto keysCompareResult =
+          dispatchDynamicVariantEquality(it_a->first, it_b->first, flags);
       if (keysCompareResult.has_value()) {
         if (!keysCompareResult.value()) {
           return false;
@@ -165,8 +178,8 @@ struct VariantEquality<TypeKind::MAP> {
         isComparisonIndeterminate = true;
       }
 
-      auto valuesCompareResult = dispatchDynamicVariantEquality(
-          it_a->second, it_b->second, nullHandlingMode);
+      auto valuesCompareResult =
+          dispatchDynamicVariantEquality(it_a->second, it_b->second, flags);
       if (valuesCompareResult.has_value()) {
         if (!valuesCompareResult.value()) {
           return false;
@@ -185,21 +198,23 @@ struct VariantEquality<TypeKind::MAP> {
 std::optional<bool> dispatchDynamicVariantEquality(
     const Variant& a,
     const Variant& b,
-    CompareFlags::NullHandlingMode nullHandlingMode) {
-  if (nullHandlingMode == CompareFlags::NullHandlingMode::kNullAsValue) {
+    CompareFlags flags) {
+  if (flags.nullAsValue()) {
     return VELOX_DYNAMIC_TYPE_DISPATCH_METHOD_ALL(
         VariantEquality,
         equals<CompareFlags::NullHandlingMode::kNullAsValue>,
         a.kind(),
         a,
-        b);
+        b,
+        flags);
   }
   return VELOX_DYNAMIC_TYPE_DISPATCH_METHOD_ALL(
       VariantEquality,
       equals<CompareFlags::NullHandlingMode::kNullAsIndeterminate>,
       a.kind(),
       a,
-      b);
+      b,
+      flags);
 }
 
 folly::dynamic doubleToDynamic(double val) {
@@ -913,7 +928,7 @@ bool Variant::operator<(const Variant& other) const {
 }
 
 template <TypeKind KIND>
-bool Variant::equals(const Variant& other) const {
+bool Variant::equals(const Variant& other, CompareFlags flags) const {
   using namespace facebook::velox::util::floating_point;
   if (isNull() || other.isNull()) {
     return false;
@@ -928,27 +943,63 @@ bool Variant::equals(const Variant& other) const {
   }
 
   if constexpr (std::is_floating_point_v<T>) {
+    if (flags.distinguishSignedZeros &&
+        compareSignedZeros(value<KIND>(), other.value<KIND>()) != 0) {
+      return false;
+    }
     return NaNAwareEquals<T>{}(value<KIND>(), other.value<KIND>());
   }
+
+  // Compares children with 'flags' instead of Variant::operator==, which
+  // uses the default flags.
+  if constexpr (KIND == TypeKind::ARRAY || KIND == TypeKind::ROW) {
+    const auto& children = value<KIND>();
+    const auto& otherChildren = other.value<KIND>();
+    return std::equal(
+        children.begin(),
+        children.end(),
+        otherChildren.begin(),
+        otherChildren.end(),
+        [&](const Variant& child, const Variant& otherChild) {
+          return child.equals(otherChild, flags).value();
+        });
+  }
+
+  if constexpr (KIND == TypeKind::MAP) {
+    const auto& entries = value<KIND>();
+    const auto& otherEntries = other.value<KIND>();
+    if (entries.size() != otherEntries.size()) {
+      return false;
+    }
+    return std::equal(
+        entries.begin(),
+        entries.end(),
+        otherEntries.begin(),
+        otherEntries.end(),
+        [&](const auto& entry, const auto& otherEntry) {
+          return entry.first.equals(otherEntry.first, flags).value() &&
+              entry.second.equals(otherEntry.second, flags).value();
+        });
+  }
+
   return value<KIND>() == other.value<KIND>();
 }
 
-std::optional<bool> Variant::equals(
-    const Variant& other,
-    CompareFlags::NullHandlingMode nullHandlingMode) const {
+std::optional<bool> Variant::equals(const Variant& other, CompareFlags flags)
+    const {
   if (other.kind_ != this->kind_) {
     return false;
   }
-  if (nullHandlingMode == CompareFlags::NullHandlingMode::kNullAsValue &&
-      !this->isNull() && !other.isNull()) {
-    return VELOX_DYNAMIC_TYPE_DISPATCH_ALL(equals, kind_, other);
+  if (flags.nullAsValue() && !this->isNull() && !other.isNull()) {
+    return VELOX_DYNAMIC_TYPE_DISPATCH_ALL(equals, kind_, other, flags);
   }
-  return dispatchDynamicVariantEquality(*this, other, nullHandlingMode);
+  return dispatchDynamicVariantEquality(*this, other, flags);
 }
 
 bool Variant::equals(const Variant& other) const {
-  std::optional<bool> compareResult =
-      this->equals(other, CompareFlags::NullHandlingMode::kNullAsValue);
+  std::optional<bool> compareResult = this->equals(
+      other,
+      CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue));
   VELOX_CHECK(compareResult.has_value());
   return compareResult.value();
 }
@@ -1199,7 +1250,11 @@ bool Variant::equalsWithEpsilon(const Variant& other) const {
     case TypeKind::ROW:
       return compareComplexTypeWithEpsilon<TypeKind::ROW>(*this, other);
     default:
-      return VELOX_DYNAMIC_TYPE_DISPATCH_ALL(equals, kind_, other);
+      return VELOX_DYNAMIC_TYPE_DISPATCH_ALL(
+          equals,
+          kind_,
+          other,
+          CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue));
   }
 }
 

@@ -148,6 +148,12 @@ struct CompareFlags {
 
   NullHandlingMode nullHandlingMode = NullHandlingMode::kNullAsValue;
 
+  /// When true, -0.0 and 0.0 compare unequal, with -0.0 ordered first. NaN
+  /// handling is unchanged. Use it to decide whether two values can replace
+  /// each other, such as two constants in an expression, not for SQL equality,
+  /// where -0.0 equals 0.0.
+  bool distinguishSignedZeros = false;
+
   bool nullAsValue() const {
     return nullHandlingMode == CompareFlags::NullHandlingMode::kNullAsValue;
   }
@@ -180,11 +186,13 @@ struct CompareFlags {
 
   std::string toString() const {
     return fmt::format(
-        "[NullFirst[{}] Ascending[{}] EqualsOnly[{}] NullHandleMode[{}]]",
+        "[NullFirst[{}] Ascending[{}] EqualsOnly[{}] NullHandleMode[{}] "
+        "DistinguishSignedZeros[{}]]",
         nullsFirst,
         ascending,
         equalsOnly,
-        nullHandlingModeToStr(nullHandlingMode));
+        nullHandlingModeToStr(nullHandlingMode),
+        distinguishSignedZeros);
   }
 };
 

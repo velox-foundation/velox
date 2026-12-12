@@ -567,7 +567,7 @@ class Variant {
   bool lessThan(const Variant& other) const;
 
   template <TypeKind KIND>
-  bool equals(const Variant& other) const;
+  bool equals(const Variant& other, CompareFlags flags) const;
 
   template <TypeKind KIND>
   uint64_t hash() const;
@@ -622,8 +622,9 @@ class Variant {
 
   struct NullEqualsNullsComparator {
     bool operator()(const Variant& a, const Variant& b) const {
-      auto compareResult =
-          a.equals(b, CompareFlags::NullHandlingMode::kNullAsValue);
+      auto compareResult = a.equals(
+          b,
+          CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue));
       VELOX_CHECK(compareResult.has_value());
       return compareResult.value();
     }
@@ -656,21 +657,20 @@ class Variant {
 
   bool operator<(const Variant& other) const;
 
-  /// Compares two `Variant`s using the provided `nullHandlingMode`.
+  /// Compares two `Variant`s using `flags.nullHandlingMode` and
+  /// `flags.distinguishSignedZeros`. Other flags are ignored.
   ///
   /// Returns:
-  ///  - `std::nullopt` when `nullHandlingMode` is `kNullAsIndeterminate` and
-  ///     the comparison is indeterminate.
-  ///  - `true` or `false` when `nullHandlingMode` is `kNullAsValue` and the
-  ///     comparison is determinate.
+  ///  - `std::nullopt` when `flags.nullHandlingMode` is `kNullAsIndeterminate`
+  ///     and the comparison is indeterminate.
+  ///  - `true` or `false` when `flags.nullHandlingMode` is `kNullAsValue` and
+  ///     the comparison is determinate.
   ///
   /// See `CompareFlags::NullHandlingMode` for the interpretation of the
   /// null-handling semantics for different types.
-  std::optional<bool> equals(
-      const Variant& other,
-      CompareFlags::NullHandlingMode nullHandlingMode) const;
+  std::optional<bool> equals(const Variant& other, CompareFlags flags) const;
 
-  /// Shortcut for equals(..., CompareFlags::NullHandlingMode::kNullAsValue).
+  /// Shortcut for equals(..., CompareFlags::equality(kNullAsValue)).
   /// Treats two null Variants as equal and returns false for any comparison
   /// involving a null value and a non-null value.
   bool equals(const Variant& other) const;

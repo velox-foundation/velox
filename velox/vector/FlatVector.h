@@ -334,6 +334,12 @@ class FlatVector final : public SimpleVector<T> {
         ? SimpleVector<T>::comparePrimitiveAscWithCustomComparison(
               this->type_.get(), thisValue, otherValue)
         : SimpleVector<T>::comparePrimitiveAsc(thisValue, otherValue);
+    if constexpr (std::is_floating_point_v<T>) {
+      if (flags.distinguishSignedZeros && result == 0) {
+        result =
+            util::floating_point::compareSignedZeros(thisValue, otherValue);
+      }
+    }
 
     return flags.ascending ? result : result * -1;
   }
@@ -354,6 +360,12 @@ class FlatVector final : public SimpleVector<T> {
             this->type_.get(), leftValue, rightValue);
       } else {
         result = SimpleVector<T>::comparePrimitiveAsc(leftValue, rightValue);
+      }
+      if constexpr (std::is_floating_point_v<T>) {
+        if (flags.distinguishSignedZeros && result == 0) {
+          result =
+              util::floating_point::compareSignedZeros(leftValue, rightValue);
+        }
       }
 
       return (flags.ascending ? result : result * -1) < 0;
