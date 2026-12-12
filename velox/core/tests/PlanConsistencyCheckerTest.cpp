@@ -113,8 +113,7 @@ TEST_F(PlanConsistencyCheckerTest, project) {
   }
 
   {
-    // Duplicate output name in the root ProjectNode is allowed. This is used to
-    // apply user-specified column aliases (e.g. SELECT 1 AS x, 2 AS x).
+    SCOPED_TRACE("Duplicate aliases are allowed only at the top-level root.");
     auto projectNode = std::make_shared<ProjectNode>(
         nextId(),
         std::vector<std::string>{"a", "a", "c"},
@@ -122,17 +121,34 @@ TEST_F(PlanConsistencyCheckerTest, project) {
         valuesNode);
     ASSERT_NO_THROW(PlanConsistencyChecker::check(projectNode));
 
-    // Duplicate output name in a non-root ProjectNode is not allowed.
     auto outputProject = std::make_shared<ProjectNode>(
         nextId(),
-        std::vector<std::string>{"x", "y", "z"},
-        std::vector<TypedExprPtr>{
-            Col(BOOLEAN(), "a"), Col(BOOLEAN(), "a"), Col(DOUBLE(), "c")},
+        std::vector<std::string>{"output"},
+        std::vector<TypedExprPtr>{Lit(true)},
         projectNode);
 
     VELOX_ASSERT_THROW(
         PlanConsistencyChecker::check(outputProject),
         "Duplicate output column: a");
+  }
+
+  {
+    SCOPED_TRACE("Empty aliases are allowed only at the top-level root.");
+    auto projectNode = std::make_shared<ProjectNode>(
+        nextId(),
+        std::vector<std::string>{"", "b", "c"},
+        std::vector<TypedExprPtr>{Lit(true), Lit(1), Lit(0.1)},
+        valuesNode);
+    ASSERT_NO_THROW(PlanConsistencyChecker::check(projectNode));
+
+    auto outputProject = std::make_shared<ProjectNode>(
+        nextId(),
+        std::vector<std::string>{"output"},
+        std::vector<TypedExprPtr>{Lit(true)},
+        projectNode);
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(outputProject),
+        "Output column name cannot be empty");
   }
 
   // Wrong column name.
@@ -181,6 +197,68 @@ TEST_F(PlanConsistencyCheckerTest, parallelProject) {
   VELOX_ASSERT_THROW(
       PlanConsistencyChecker::check(makeParallelProject({"a", "a"}, {})),
       "Duplicate output column: a");
+}
+
+TEST_F(PlanConsistencyCheckerTest, outputNames) {
+  auto input =
+      std::make_shared<ExchangeNode>(nextId(), ROW("x", BIGINT()), "Presto");
+  const auto makeWindow = [&](const std::string& outputName) {
+    return std::make_shared<WindowNode>(
+        nextId(),
+        std::vector<FieldAccessTypedExprPtr>{},
+        std::vector<FieldAccessTypedExprPtr>{},
+        std::vector<SortOrder>{},
+        std::vector<std::string>{outputName},
+        std::vector<WindowNode::Function>{
+            {.functionCall =
+                 std::make_shared<CallTypedExpr>(BIGINT(), "row_number"),
+             .frame =
+                 {WindowNode::WindowType::kRows,
+                  WindowNode::BoundType::kUnboundedPreceding,
+                  nullptr,
+                  WindowNode::BoundType::kCurrentRow,
+                  nullptr},
+             .ignoreNulls = false}},
+        /*inputsSorted=*/false,
+        input);
+  };
+  const auto makeProject = [&](const PlanNodePtr& source) {
+    return std::make_shared<ProjectNode>(
+        nextId(),
+        std::vector<std::string>{"output"},
+        std::vector<TypedExprPtr>{Lit(true)},
+        source);
+  };
+
+  {
+    SCOPED_TRACE("Unique output names are valid at the root and in a source.");
+    auto window = makeWindow("added");
+    ASSERT_NO_THROW(PlanConsistencyChecker::check(window));
+    ASSERT_NO_THROW(PlanConsistencyChecker::check(makeProject(window)));
+  }
+
+  {
+    SCOPED_TRACE(
+        "Duplicate output names are rejected at the root and in a source.");
+    auto window = makeWindow("x");
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(window), "Duplicate output column: x");
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(makeProject(window)),
+        "Duplicate output column: x");
+  }
+
+  {
+    SCOPED_TRACE(
+        "Empty output names are rejected at the root and in a source.");
+    auto window = makeWindow("");
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(window),
+        "Output column name cannot be empty");
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(makeProject(window)),
+        "Output column name cannot be empty");
+  }
 }
 
 TEST_F(PlanConsistencyCheckerTest, aggregation) {
@@ -387,23 +465,117 @@ TEST_F(PlanConsistencyCheckerTest, hashJoin) {
 
 // The checker checks the plans a fixed point runs.
 TEST_F(PlanConsistencyCheckerTest, fixedPoint) {
-  const auto schema = ROW("x", BIGINT());
-  auto body = std::make_shared<FilterNode>(
-      nextId(),
-      Col(BOOLEAN(), "missing"),
-      std::make_shared<StateSourceNode>(
-          nextId(), "n", schema->names(), /*delta=*/false, schema));
-  auto fixedPoint = std::make_shared<FixedPointNode>(
-      nextId(),
-      std::vector<StateDeclarationPtr>{std::make_shared<VectorStateDeclaration>(
-          "n", schema, /*initialPlan=*/nullptr, /*append=*/false)},
-      std::vector<PlanNodePtr>{body},
-      ConvergenceConfig{
-          .maxIterations = 1, .errorWhenMaxIterationReached = false},
-      "n");
+  {
+    const auto schema = ROW("x", BIGINT());
+    auto body = std::make_shared<FilterNode>(
+        nextId(),
+        Col(BOOLEAN(), "missing"),
+        std::make_shared<StateSourceNode>(
+            nextId(), "n", schema->names(), /*delta=*/false, schema));
+    auto fixedPoint = std::make_shared<FixedPointNode>(
+        nextId(),
+        std::vector<StateDeclarationPtr>{
+            std::make_shared<VectorStateDeclaration>(
+                "n", schema, /*initialPlan=*/nullptr, /*append=*/false)},
+        std::vector<PlanNodePtr>{body},
+        ConvergenceConfig{
+            .maxIterations = 1, .errorWhenMaxIterationReached = false},
+        "n");
 
-  VELOX_ASSERT_THROW(
-      PlanConsistencyChecker::check(fixedPoint), "Field not found: missing");
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(fixedPoint), "Field not found: missing");
+  }
+
+  const auto schema = ROW({"x", "y"}, BIGINT());
+  const auto makeStateSource = [&]() {
+    return std::make_shared<StateSourceNode>(
+        nextId(), "n", schema->names(), /*delta=*/false, schema);
+  };
+  const auto makeProject = [&](std::vector<std::string> names,
+                               const PlanNodePtr& source) {
+    return std::make_shared<ProjectNode>(
+        nextId(),
+        std::move(names),
+        std::vector<TypedExprPtr>{Lit(int64_t{1}), Lit(int64_t{2})},
+        source);
+  };
+  const auto makeFixedPoint = [&](const PlanNodePtr& initialPlan,
+                                  const PlanNodePtr& body) {
+    return std::make_shared<FixedPointNode>(
+        nextId(),
+        std::vector<StateDeclarationPtr>{
+            std::make_shared<VectorStateDeclaration>(
+                "n", schema, initialPlan, /*append=*/false)},
+        std::vector<PlanNodePtr>{body},
+        ConvergenceConfig{
+            .maxIterations = 1, .errorWhenMaxIterationReached = false},
+        "n");
+  };
+  auto values =
+      std::make_shared<ValuesNode>(nextId(), std::vector<RowVectorPtr>{});
+
+  {
+    SCOPED_TRACE(
+        "Nested roots may use unique names different from the state schema.");
+    auto initialPlan = makeProject({"initial_x", "initial_y"}, values);
+    auto body = makeProject({"body_x", "body_y"}, makeStateSource());
+    ASSERT_NO_THROW(
+        PlanConsistencyChecker::check(makeFixedPoint(initialPlan, body)));
+  }
+
+  {
+    SCOPED_TRACE("An initial Exchange root cannot have duplicate names.");
+    auto initialPlan = std::make_shared<ExchangeNode>(
+        nextId(), ROW({"x", "x"}, BIGINT()), "Presto");
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(
+            makeFixedPoint(initialPlan, makeStateSource())),
+        "Duplicate output column: x");
+  }
+
+  {
+    SCOPED_TRACE("An initial Exchange root cannot have empty names.");
+    auto initialPlan = std::make_shared<ExchangeNode>(
+        nextId(), ROW({"", "y"}, BIGINT()), "Presto");
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(
+            makeFixedPoint(initialPlan, makeStateSource())),
+        "Output column name cannot be empty");
+  }
+
+  {
+    SCOPED_TRACE("An initial Project root cannot have duplicate names.");
+    auto initialPlan = makeProject({"x", "x"}, values);
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(
+            makeFixedPoint(initialPlan, makeStateSource())),
+        "Duplicate output column: x");
+  }
+
+  {
+    SCOPED_TRACE("An initial Project root cannot have empty names.");
+    auto initialPlan = makeProject({"", "y"}, values);
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(
+            makeFixedPoint(initialPlan, makeStateSource())),
+        "Output column name cannot be empty");
+  }
+
+  {
+    SCOPED_TRACE("A body Project root cannot have duplicate names.");
+    auto body = makeProject({"x", "x"}, makeStateSource());
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(makeFixedPoint(nullptr, body)),
+        "Duplicate output column: x");
+  }
+
+  {
+    SCOPED_TRACE("A body Project root cannot have empty names.");
+    auto body = makeProject({"", "y"}, makeStateSource());
+    VELOX_ASSERT_THROW(
+        PlanConsistencyChecker::check(makeFixedPoint(nullptr, body)),
+        "Output column name cannot be empty");
+  }
 }
 
 // Plan node ids are unique across the whole plan, the plans a fixed point runs

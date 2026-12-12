@@ -32,18 +32,22 @@ class Checker : public PlanNodeVisitor {
  public:
   // Records every id it visits in 'ids', which the checkers of a plan and of
   // the plans nested in it share.
-  Checker(PlanNodeId rootId, folly::F14FastSet<PlanNodeId>& ids)
-      : rootId_{std::move(rootId)}, ids_{ids} {}
+  explicit Checker(folly::F14FastSet<PlanNodeId>& ids) : ids_{ids} {}
 
   // Checks 'plan', a whole plan or one nested in a FixedPointNode.
   static void checkPlan(
       const PlanNodePtr& plan,
-      folly::F14FastSet<PlanNodeId>& ids) {
+      folly::F14FastSet<PlanNodeId>& ids,
+      bool isTopLevel) {
     ExceptionContextSetter exceptionContext(
         {planNodeMessage, (void*)plan.get()});
     PlanNodeVisitorContext ctx;
-    Checker checker{plan->id(), ids};
+    Checker checker{ids};
     checker.recordId(*plan);
+    // Only the top-level ProjectNode returns user-specified column aliases.
+    if (!isTopLevel || !plan->is<ProjectNode>()) {
+      verifyOutputNames(*plan);
+    }
     plan->accept(checker, ctx);
   }
 
@@ -69,8 +73,6 @@ class Checker : public PlanNodeVisitor {
         checkInputs(aggregate.mask, rowType);
       }
     }
-
-    verifyOutputNames(node);
 
     visitSources(&node, ctx);
   }
@@ -201,8 +203,6 @@ class Checker : public PlanNodeVisitor {
       checkInputs(node.joinCondition(), rowType);
     }
 
-    verifyOutputNames(node);
-
     visitSources(&node, ctx);
   }
 
@@ -233,12 +233,6 @@ class Checker : public PlanNodeVisitor {
       checkInputs(expr, rowType);
     }
 
-    // The root ProjectNode may have empty or duplicate output names when used
-    // to apply user-specified column aliases (e.g. SELECT 1 as x, 2 as x).
-    if (node.id() != rootId_) {
-      verifyOutputNames(node);
-    }
-
     visitSources(&node, ctx);
   }
 
@@ -251,8 +245,6 @@ class Checker : public PlanNodeVisitor {
       }
     }
 
-    verifyOutputNames(node);
-
     visitSources(&node, ctx);
   }
 
@@ -263,8 +255,6 @@ class Checker : public PlanNodeVisitor {
 
   void visit(const TableScanNode& node, PlanNodeVisitorContext& ctx)
       const override {
-    verifyOutputNames(node);
-
     // Verify assignments match outputType 1:1.
     const auto& names = node.outputType()->names();
     VELOX_USER_CHECK_EQ(
@@ -326,7 +316,7 @@ class Checker : public PlanNodeVisitor {
     // A fixed point has no sources: it runs nested plans, each a plan of its
     // own.
     for (const auto& plan : node.nestedPlans()) {
-      checkPlan(plan, ids_);
+      checkPlan(plan, ids_, /*isTopLevel=*/false);
     }
   }
 
@@ -350,6 +340,7 @@ class Checker : public PlanNodeVisitor {
       ExceptionContextSetter exceptionContext(
           {planNodeMessage, (void*)source.get()});
       recordId(*source);
+      verifyOutputNames(*source);
       source->accept(*this, ctx);
     }
   }
@@ -417,17 +408,12 @@ class Checker : public PlanNodeVisitor {
     }
   }
 
-  // ID of the root node. Used to skip output name validation on the root
-  // ProjectNode, which may have user-specified aliases that are empty or
-  // duplicated.
-  const PlanNodeId rootId_;
-
   folly::F14FastSet<PlanNodeId>& ids_;
 };
 } // namespace
 
 void PlanConsistencyChecker::check(const core::PlanNodePtr& plan) {
   folly::F14FastSet<PlanNodeId> ids;
-  Checker::checkPlan(plan, ids);
+  Checker::checkPlan(plan, ids, /*isTopLevel=*/true);
 }
 }; // namespace facebook::velox::core
