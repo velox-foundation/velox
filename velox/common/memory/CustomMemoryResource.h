@@ -30,13 +30,41 @@ class MemoryReclaimer;
 
 /// Describes an externally-provided memory resource (e.g. a GPU or tiered
 /// memory backend) registered with the memory subsystem and referenced by
-/// 'tag' when building per-query memory pools. The constructor enforces
-/// non-empty tag and non-null allocator, arbitrator, and reclaimerFactory;
-/// once constructed, the resource is immutable.
+/// 'tag' when building per-query memory pools. Only the tag is required. A
+/// missing allocator or arbitrator is replaced by a stand-in the resource
+/// owns, so pools of the resource never fall back to the MemoryManager's
+/// default allocator or arbitrator. Once constructed, the resource is
+/// immutable.
 class CustomMemoryResource {
  public:
   using ReclaimerFactory = std::function<std::unique_ptr<MemoryReclaimer>()>;
 
+  struct Options {
+    /// Unique identifier for the resource. Must not be empty.
+    std::string tag;
+
+    /// Capacity of each root pool created from the resource.
+    int64_t maxCapacity{std::numeric_limits<int64_t>::max()};
+
+    /// Allocator backing pools of the resource. If null, the resource is
+    /// accounting-only: memory is allocated outside Velox and charged with
+    /// MemoryPool::reportExternalAllocation(), and every allocate call on its
+    /// pools fails.
+    std::shared_ptr<MemoryAllocator> allocator{nullptr};
+
+    /// Arbitrator for pools of the resource. If null, each root pool is
+    /// granted 'maxCapacity' when it is created and can never grow.
+    std::shared_ptr<MemoryArbitrator> arbitrator{nullptr};
+
+    /// Builds the reclaimer of each pool of the resource. If null, the pools
+    /// have no reclaimer and nothing is ever reclaimed from them.
+    ReclaimerFactory reclaimerFactory{nullptr};
+  };
+
+  explicit CustomMemoryResource(Options options);
+
+  /// Requires a non-empty tag and non-null allocator, arbitrator and
+  /// reclaimerFactory.
   CustomMemoryResource(
       std::string tag,
       std::shared_ptr<MemoryAllocator> allocator,
@@ -54,24 +82,50 @@ class CustomMemoryResource {
     return maxCapacity_;
   }
 
-  /// Allocator backing pools tagged with this resource.
+  /// False if the resource was built without an allocator and is
+  /// accounting-only.
+  bool hasAllocator() const {
+    return hasAllocator_;
+  }
+
+  /// False if the resource was built without an arbitrator.
+  bool hasArbitrator() const {
+    return hasArbitrator_;
+  }
+
+  /// False if the resource was built without a reclaimer factory.
+  bool hasReclaimerFactory() const {
+    return reclaimerFactory_ != nullptr;
+  }
+
+  /// Allocator backing pools tagged with this resource. Never null: if the
+  /// resource was built without one, returns an allocator whose allocate
+  /// calls all fail.
   MemoryAllocator* allocator() const {
     return allocator_.get();
   }
 
   /// Arbitrator routing capacity decisions for pools tagged with this
-  /// resource.
+  /// resource. Never null: if the resource was built without one, returns a
+  /// no-op arbitrator owned by the resource that grants each root pool its
+  /// full capacity up front.
   MemoryArbitrator* arbitrator() const {
     return arbitrator_.get();
   }
 
   /// Returns a fresh reclaimer for a new pool by invoking the factory
-  /// supplied at construction.
+  /// supplied at construction, or nullptr if the resource has no factory.
   std::unique_ptr<MemoryReclaimer> newReclaimer() const;
 
  private:
   const std::string tag_;
   const int64_t maxCapacity_;
+
+  // False if 'allocator_' and 'arbitrator_' hold stand-ins created by the
+  // resource rather than parts supplied by the caller.
+  const bool hasAllocator_;
+  const bool hasArbitrator_;
+
   const std::shared_ptr<MemoryAllocator> allocator_;
   const std::shared_ptr<MemoryArbitrator> arbitrator_;
   const ReclaimerFactory reclaimerFactory_;
