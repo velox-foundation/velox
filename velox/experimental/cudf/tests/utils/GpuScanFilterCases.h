@@ -17,6 +17,7 @@
 #pragma once
 
 #include "velox/experimental/cudf/tests/utils/FilterCases.h"
+
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::cudf_velox::test {

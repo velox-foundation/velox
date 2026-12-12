@@ -16,8 +16,8 @@
 
 #include "velox/experimental/cudf/tests/utils/GpuScanFilterCases.h"
 
-#include "velox/vector/DecodedVector.h"
 #include "velox/type/DecimalUtil.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace facebook::velox::cudf_velox::test {
@@ -93,11 +93,13 @@ bool GpuScanFilterCases::allowed(const FilterCase& filterCase) {
     case FilterKind::kFloatRange:
       return true;
     case FilterKind::kMultiRange:
-      return isOneOf(type, {REAL(), DOUBLE(), VARCHAR()});
+      return isOneOf(type, {REAL(), DOUBLE(), VARCHAR(), TIMESTAMP()});
     case FilterKind::kBytesRange:
     case FilterKind::kBytesValues:
     case FilterKind::kNegatedBytesValues:
       return isOneOf(type, {VARCHAR()});
+    case FilterKind::kTimestampRange:
+      return isOneOf(type, {TIMESTAMP()});
     default:
       return false;
   }
@@ -207,7 +209,8 @@ GpuScanFilterCases::CaseFilter GpuScanFilterCases::makeFilter(
   const auto& filter = *caseFilter.filter;
   // A filter that takes no values passes all non-null values or none, and
   // need not test values of every type.
-  const bool valueless = FilterCases::makeValuelessFilter(filterCase) != nullptr;
+  const bool valueless =
+      FilterCases::makeValuelessFilter(filterCase) != nullptr;
   DecodedVector decoded(column);
   for (vector_size_t row = 0; row < column.size(); ++row) {
     bool passes;
