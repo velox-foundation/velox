@@ -1888,6 +1888,12 @@ TEST_F(SparkCastExprTest, stringToTimestamp) {
            "2015-03-18 UTC",
            "2015-03-18  12:00:00",
            "2015-03-18 x",
+           // A year has at most 6 digits, leading zeros included.
+           "4674534",
+           // Exceeds the range of a 32-bit integer.
+           "2200000000",
+           "0002020",
+           "0002020-01-01",
        }) {
     SCOPED_TRACE(value);
     testInvalid(
@@ -1908,6 +1914,41 @@ TEST_F(SparkCastExprTest, stringToTimestamp) {
            Timestamp(0, 0),
            Timestamp(59, 0),
            Timestamp(-8 * 3'600, 0)}));
+
+  // After the time zone is applied, a timestamp must fit in 64-bit
+  // microseconds since the epoch.
+  setTimezone("America/Los_Angeles");
+  testAllModes(
+      makeFlatVector<std::string>({
+          "294247",
+          "-290307",
+          "+002020-01-01 10:00:00",
+          "294247-01-09 20:00:54.775807",
+          "-290308-12-21 12:06:07.224192",
+      }),
+      makeFlatVector<Timestamp>({
+          Timestamp(9'223'371'273'600, 0),
+          Timestamp(-9'223'371'130'022, 0),
+          Timestamp(1'577'901'600, 0),
+          Timestamp(9'223'372'036'854, 775'807'000),
+          Timestamp(-9'223'372'036'855, 224'192'000),
+      }));
+  for (const auto* value : {
+           "294248",
+           "-290308",
+           "294247-01-09 20:00:54.775808",
+           "-290308-12-21 12:06:07.224191",
+           // The time zone in the string replaces the session time zone.
+           "294247-01-10 04:00:54.775808Z",
+       }) {
+    SCOPED_TRACE(value);
+    testInvalid(
+        makeFlatVector<std::string>({value}),
+        TIMESTAMP(),
+        fmt::format(
+            "The value cannot be cast to TIMESTAMP due to an overflow: \"{}\"",
+            value));
+  }
 }
 
 TEST_F(SparkCastExprTest, stringToTimestampUtc) {
@@ -1971,6 +2012,32 @@ TEST_F(SparkCastExprTest, stringToTimestampUtc) {
       makeFlatVector<std::string>({"INVALID"}),
       TIMESTAMP_UTC(),
       "Unable to parse timestamp value");
+
+  // A year has 4 to 6 digits, and the timestamp must fit in 64-bit
+  // microseconds since the epoch.
+  testInvalid(
+      makeFlatVector<std::string>({"4674534"}),
+      TIMESTAMP_UTC(),
+      "Unable to parse timestamp value");
+  testAllModes(
+      makeFlatVector<std::string>(
+          {"294247-01-10 04:00:54.775807", "-290308-12-21 19:59:05.224192"}),
+      makeFlatVector<Timestamp>(
+          {
+              Timestamp(9'223'372'036'854, 775'807'000),
+              Timestamp(-9'223'372'036'855, 224'192'000),
+          },
+          TIMESTAMP_UTC()));
+  for (const auto* value :
+       {"294247-01-10 04:00:54.775808", "-290308-12-21 19:59:05.224191"}) {
+    SCOPED_TRACE(value);
+    testInvalid(
+        makeFlatVector<std::string>({value}),
+        TIMESTAMP_UTC(),
+        fmt::format(
+            "The value cannot be cast to TIMESTAMP due to an overflow: \"{}\"",
+            value));
+  }
 }
 
 TEST_F(SparkCastExprTest, stringToDate) {
@@ -2018,6 +2085,11 @@ TEST_F(SparkCastExprTest, stringToDate) {
           {3'789'391, 16'436, 16'495, 16'512, 16'512, 16'512, 16'512, 16'512},
           DATE()));
 
+  // A 7-digit year, leading zeros included, is valid.
+  testAllModes(
+      makeFlatVector<std::string>({"0002020-01-01"}),
+      makeFlatVector<int32_t>({18'262}, DATE()));
+
   for (const auto* value : {
            "2012-Oct-23", // Invalid format.
            "2015-03-18X",
@@ -2031,6 +2103,11 @@ TEST_F(SparkCastExprTest, stringToDate) {
            "-11-1-1",
            "-111-1-1",
            "- 1111-1-1",
+           // A year has at most 7 digits, leading zeros included.
+           "00002020",
+           "00002020-01-01",
+           // Exceeds the range of a 32-bit integer.
+           "2200000000",
        }) {
     SCOPED_TRACE(value);
     testInvalid(

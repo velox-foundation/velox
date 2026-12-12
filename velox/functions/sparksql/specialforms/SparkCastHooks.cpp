@@ -73,16 +73,29 @@ Expected<Timestamp> SparkCastHooks::castStringToTimestamp(
   if (conversionResult.hasError()) {
     return folly::makeUnexpected(conversionResult.error());
   }
+  Timestamp result;
   if (!adjustTimezone) {
     // For TIMESTAMP UTC, ignore any timezone suffix and store the parsed
     // timestamp fields as-is, not subject to session timezone adjustment.
-    return conversionResult.value().timestamp;
+    result = conversionResult.value().timestamp;
+  } else {
+    auto sessionTimezone = config_.sessionTimezone().empty()
+        ? nullptr
+        : tz::locateZone(config_.sessionTimezone());
+    result = util::fromParsedTimestampWithTimeZone(
+        conversionResult.value(), sessionTimezone);
   }
-  auto sessionTimezone = config_.sessionTimezone().empty()
-      ? nullptr
-      : tz::locateZone(config_.sessionTimezone());
-  return util::fromParsedTimestampWithTimeZone(
-      conversionResult.value(), sessionTimezone);
+  // A timestamp must fit in 64-bit microseconds since the epoch.
+  if (result < Timestamp::minMicros() || result > Timestamp::maxMicros()) {
+    if (threadSkipErrorDetails()) {
+      return folly::makeUnexpected(Status::UserError());
+    }
+    return folly::makeUnexpected(
+        Status::UserError(
+            "The value cannot be cast to TIMESTAMP due to an overflow: \"{}\"",
+            view));
+  }
+  return result;
 }
 
 template <typename T>
