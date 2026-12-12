@@ -2852,27 +2852,6 @@ TEST_F(VectorTest, mapCanonicalizeValuesShorterThenKeys) {
       makeFlatVector<int64_t>({5, 6, 3, 4, 2, 1}), mapVector->mapValues());
 }
 
-TEST_F(VectorTest, mapCanonicalizeRows) {
-  // Row 1 is not in 'rows', and is empty.
-  auto mapVector = makeMapVector<int64_t, int64_t>({
-      {{2, 20}, {1, 10}},
-      {},
-      {{6, 60}, {5, 50}},
-  });
-  SelectivityVector rows(3);
-  rows.setValid(1, false);
-  rows.updateBounds();
-
-  MapVector::canonicalize(mapVector, /*useStableSort=*/false, &rows);
-  EXPECT_TRUE(mapVector->hasSortedKeys());
-
-  test::assertEqualVectors(
-      makeFlatVector<int64_t>({1, 2, 5, 6}), mapVector->mapKeys());
-  test::assertEqualVectors(
-      makeFlatVector<int64_t>({10, 20, 50, 60}), mapVector->mapValues());
-  EXPECT_EQ(mapVector->sizeAt(1), 0);
-}
-
 TEST_F(VectorTest, mapCanonicalize) {
   auto mapVector = makeMapVector<int64_t, int64_t>({
       {{4, 40}, {3, 30}, {2, 20}, {5, 50}, {1, 10}},

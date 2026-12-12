@@ -20,7 +20,6 @@
 #include <limits>
 
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/expression/VectorFunction.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 using namespace facebook::velox::test;
@@ -44,22 +43,6 @@ class MapSortTest : public SparkFunctionBaseTest {
     const auto* sorted = result->wrappedVector()->as<MapVector>();
     ASSERT_NE(sorted, nullptr);
     ASSERT_TRUE(sorted->hasSortedKeys());
-  }
-
-  // Calls map_sort on 'input' directly. The evaluator peels a constant input,
-  // so this is how a constant reaches map_sort as is.
-  VectorPtr applyMapSort(const VectorPtr& input) {
-    core::QueryConfig config({});
-    auto function =
-        exec::getVectorFunction("map_sort", {input->type()}, {nullptr}, config);
-    exec::ExprSet exprSet({}, &execCtx_);
-    auto inputRows = makeRowVector({});
-    exec::EvalCtx evalCtx(&execCtx_, &exprSet, inputRows.get());
-    SelectivityVector rows(input->size());
-    std::vector<VectorPtr> args{input};
-    VectorPtr result;
-    function->apply(rows, args, input->type(), evalCtx, result);
-    return result;
   }
 
   // A single-row map with the given keys and values.
@@ -212,21 +195,18 @@ TEST_F(MapSortTest, encodedInput) {
 }
 
 TEST_F(MapSortTest, constantInput) {
-  auto map = makeMapVector(
-      {0, 2},
-      makeFlatVector<int32_t>({2, 1, 9, 7, 8}),
-      makeFlatVector<int32_t>({20, 10, 90, 70, 80}));
-  auto result = applyMapSort(BaseVector::wrapInConstant(3, 1, map));
+  // Constant folding passes map_sort a constant map.
+  auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
+  auto result = evaluate("map_sort(map(2, 20, 1, 10))", data);
   ASSERT_TRUE(result->isConstantEncoding());
   ASSERT_TRUE(result->wrappedVector()->as<MapVector>()->hasSortedKeys());
-  auto data = makeRowVector({result});
+  auto sorted = makeRowVector({result});
   assertEqualVectors(
-      makeArrayVectorFromJson<int32_t>({"[7, 8, 9]", "[7, 8, 9]", "[7, 8, 9]"}),
-      evaluate("map_keys(c0)", data));
+      makeArrayVectorFromJson<int64_t>({"[1, 2]", "[1, 2]", "[1, 2]"}),
+      evaluate("map_keys(c0)", sorted));
   assertEqualVectors(
-      makeArrayVectorFromJson<int32_t>(
-          {"[70, 80, 90]", "[70, 80, 90]", "[70, 80, 90]"}),
-      evaluate("map_values(c0)", data));
+      makeArrayVectorFromJson<int64_t>({"[10, 20]", "[10, 20]", "[10, 20]"}),
+      evaluate("map_values(c0)", sorted));
 }
 
 TEST_F(MapSortTest, encodedKeysAndValues) {

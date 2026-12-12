@@ -716,13 +716,10 @@ class MapVector : public ArrayVectorBase {
   /// comparison and log time lookup.  This may only be done if there
   /// are no other references to 'map'. Checks that 'map' is uniquely
   /// referenced. This is guaranteed after construction or when
-  /// retrieving values from aggregation or join row containers. If 'rows' is
-  /// not null, sorts only the maps in 'rows' and leaves the others as they
-  /// are, so they must already be sorted, for example empty.
+  /// retrieving values from aggregation or join row containers.
   static void canonicalize(
       const std::shared_ptr<MapVector>& map,
-      bool useStableSort = false,
-      const SelectivityVector* rows = nullptr);
+      bool useStableSort = false);
 
   /// Returns indices into the map at 'index' such
   /// that keys[indices[i]] < keys[indices[i + 1]].

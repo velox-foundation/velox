@@ -1445,8 +1445,7 @@ void MapVector::setType(const TypePtr& type) {
 // static
 void MapVector::canonicalize(
     const std::shared_ptr<MapVector>& map,
-    bool useStableSort,
-    const SelectivityVector* rows) {
+    bool useStableSort) {
   if (map->sortedKeys_) {
     return;
   }
@@ -1457,9 +1456,9 @@ void MapVector::canonicalize(
   VELOX_CHECK_EQ(map.use_count(), 1);
   BufferPtr indices;
   vector_size_t* indicesRange;
-  const auto sortRow = [&](vector_size_t i) {
+  for (auto i = 0; i < map->BaseVector::length_; ++i) {
     if (map->isSorted(i)) {
-      return;
+      continue;
     }
     if (!indices) {
       indices = map->elementIndices();
@@ -1481,13 +1480,6 @@ void MapVector::canonicalize(
           [&](vector_size_t left, vector_size_t right) {
             return map->keys_->compare(map->keys_.get(), left, right) < 0;
           });
-    }
-  };
-  if (rows) {
-    rows->applyToSelected(sortRow);
-  } else {
-    for (auto i = 0; i < map->BaseVector::length_; ++i) {
-      sortRow(i);
     }
   }
   if (indices) {

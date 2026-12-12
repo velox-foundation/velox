@@ -39,11 +39,12 @@ class MapSortFunction : public exec::VectorFunction {
     const auto& input = args[0];
     if (input->isConstantEncoding()) {
       const auto index = input->wrappedIndex(rows.begin());
-      SelectivityVector row(index + 1, false);
-      row.setValid(index, true);
-      row.updateBounds();
+      exec::LocalSingleRow singleRow(context, index);
       auto sorted = sortMaps(
-          BaseVector::wrappedVectorShared(input), row, outputType, context);
+          BaseVector::wrappedVectorShared(input),
+          *singleRow,
+          outputType,
+          context);
       context.moveOrCopyResult(
           BaseVector::wrapInConstant(rows.end(), index, sorted), rows, result);
       return;
@@ -107,7 +108,8 @@ class MapSortFunction : public exec::VectorFunction {
           inputMap->mapKeys(),
           inputMap->mapValues());
     }
-    MapVector::canonicalize(map, /*useStableSort=*/true, &rows);
+    // The other rows are empty, so canonicalize() sorts only the rows to sort.
+    MapVector::canonicalize(map, /*useStableSort=*/true);
     return map;
   }
 };
