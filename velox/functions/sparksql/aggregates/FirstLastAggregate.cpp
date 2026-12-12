@@ -90,15 +90,14 @@ class FirstLastAggregateBase
         2,
         "intermediate results must have 2 children");
 
-    auto ignoreNullVector = rowVector->childAt(1)->asFlatVector<bool>();
     rowVector->resize(numGroups);
-    ignoreNullVector->resize(numGroups);
+    rowVector->clearNulls(0, numGroups);
+    auto valueSet = rowVector->childAt(1)->asFlatVector<bool>();
+    valueSet->resize(numGroups);
 
     extractValues(groups, numGroups, &(rowVector->childAt(0)));
     for (auto i = 0; i < numGroups; i++) {
-      if (Aggregate::isNull(groups[i])) {
-        rowVector->setNull(i, true);
-      }
+      valueSet->set(i, Aggregate::value<TAccumulator>(groups[i])->has_value());
     }
   }
 
@@ -115,6 +114,42 @@ class FirstLastAggregateBase
         2,
         "intermediate results must have 2 children");
     this->decodedValue_.decode(*rowVector->childAt(0), rows);
+  }
+
+  void decodeIntermediateState(
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args) {
+    valueSet_ = nullptr;
+    const auto* input = args[0].get();
+    if (input->isLazy()) {
+      input = input->loadedVector();
+    }
+    if (input->encoding() != VectorEncoding::Simple::ROW ||
+        !input->rawNulls()) {
+      decodeIntermediateRows(rows, args);
+      return;
+    }
+
+    // Direct NULL rows may have no child entry but must still be merged.
+    auto presentRows = rows;
+    presentRows.deselectNulls(input->rawNulls(), rows.begin(), rows.end());
+    if (presentRows.hasSelections()) {
+      decodeIntermediateRows(presentRows, args);
+    }
+    decodedIntermediates_.decode(*args[0], rows);
+  }
+
+  bool hasIntermediateValue(vector_size_t index) {
+    if (!valueSet_) {
+      const auto* parent =
+          decodedIntermediates_.base()->template asUnchecked<RowVector>();
+      const auto& child = parent->childAt(1);
+      VELOX_CHECK_NOT_NULL(child);
+      valueSet_ = child->loadedVector()->template as<SimpleVector<bool>>();
+      VELOX_CHECK_NOT_NULL(valueSet_);
+    }
+    VELOX_CHECK(!valueSet_->isNullAt(index), "valueSet must not be NULL");
+    return valueSet_->valueAt(index);
   }
 
   void initializeNewGroupsInternal(
@@ -144,6 +179,7 @@ class FirstLastAggregateBase
 
   DecodedVector decodedValue_;
   DecodedVector decodedIntermediates_;
+  const SimpleVector<bool>* valueSet_{nullptr};
 };
 
 template <>
@@ -175,16 +211,16 @@ class FirstAggregate : public FirstLastAggregateBase<numeric, TData> {
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool /* mayPushdown */) override {
-    this->decodeIntermediateRows(rows, args);
+    this->decodeIntermediateState(rows, args);
 
     rows.applyToSelected([&](vector_size_t i) {
-      if (!this->decodedIntermediates_.isNullAt(i)) {
-        updateValue(
-            this->decodedIntermediates_.index(i),
-            groups[i],
-            this->decodedValue_);
-      } else {
+      if (this->decodedIntermediates_.isNullAt(i)) {
         updateNull(groups[i]);
+        return;
+      }
+      const auto index = this->decodedIntermediates_.index(i);
+      if (this->hasIntermediateValue(index)) {
+        updateValue(index, groups[i], this->decodedValue_);
       }
     });
   }
@@ -206,15 +242,15 @@ class FirstAggregate : public FirstLastAggregateBase<numeric, TData> {
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool /* mayPushdown */) override {
-    this->decodeIntermediateRows(rows, args);
+    this->decodeIntermediateState(rows, args);
 
     rows.testSelected([&](vector_size_t i) {
-      if (!this->decodedIntermediates_.isNullAt(i)) {
-        return updateValue(
-            this->decodedIntermediates_.index(i), group, this->decodedValue_);
-      } else {
+      if (this->decodedIntermediates_.isNullAt(i)) {
         return updateNull(group);
       }
+      const auto index = this->decodedIntermediates_.index(i);
+      return !this->hasIntermediateValue(index) ||
+          updateValue(index, group, this->decodedValue_);
     });
   }
 
@@ -318,16 +354,16 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool /* mayPushdown */) override {
-    this->decodeIntermediateRows(rows, args);
+    this->decodeIntermediateState(rows, args);
 
     rows.applyToSelected([&](vector_size_t i) {
-      if (!this->decodedIntermediates_.isNullAt(i)) {
-        updateValue(
-            this->decodedIntermediates_.index(i),
-            groups[i],
-            this->decodedValue_);
-      } else {
+      if (this->decodedIntermediates_.isNullAt(i)) {
         updateNull(groups[i]);
+        return;
+      }
+      const auto index = this->decodedIntermediates_.index(i);
+      if (this->hasIntermediateValue(index)) {
+        updateValue(index, groups[i], this->decodedValue_);
       }
     });
   }
@@ -348,14 +384,16 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool /* mayPushdown */) override {
-    this->decodeIntermediateRows(rows, args);
+    this->decodeIntermediateState(rows, args);
 
     rows.applyToSelected([&](vector_size_t i) {
-      if (!this->decodedIntermediates_.isNullAt(i)) {
-        updateValue(
-            this->decodedIntermediates_.index(i), group, this->decodedValue_);
-      } else {
+      if (this->decodedIntermediates_.isNullAt(i)) {
         updateNull(group);
+        return;
+      }
+      const auto index = this->decodedIntermediates_.index(i);
+      if (this->hasIntermediateValue(index)) {
+        updateValue(index, group, this->decodedValue_);
       }
     });
   }
@@ -433,7 +471,7 @@ AggregateRegistrationResult registerFirstLast(
       AggregateFunctionSignatureBuilder()
           .typeVariable("T")
           .argumentType("T")
-          // Second column is a placeholder.
+          // The valueSet flag distinguishes an empty partial from a NULL value.
           .intermediateType("row(T, boolean)")
           .returnType("T")
           .build()};
