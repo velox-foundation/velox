@@ -32,6 +32,14 @@ class LocalPlanner {
       const core::QueryConfig& queryConfig,
       uint32_t maxDrivers);
 
+  /// Returns true if the source of 'planNode' at 'sourceId' is outside the
+  /// pipeline of 'planNode'. A node shares its pipeline with its first source
+  /// only, or with none of its sources if it starts new pipelines, as
+  /// LocalPartition does.
+  static bool mustStartNewPipeline(
+      const core::PlanNodePtr& planNode,
+      int32_t sourceId);
+
   // Determine which pipelines should run Grouped Execution.
   static void determineGroupedExecutionPipelines(
       const core::PlanFragment& planFragment,

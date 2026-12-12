@@ -242,6 +242,7 @@ add_executable(
   DriverTest.cpp
   FunctionSignatureBuilderTest.cpp
   GroupedExecutionTest.cpp
+  LocalPlannerTest.cpp
   Main.cpp
   OperatorUtilsTest.cpp
   OutputTransportTest.cpp

@@ -121,10 +121,9 @@ std::vector<core::PlanNodeId> collectJoinBridgeNodeIds(
 
 } // namespace
 
-namespace detail {
-
-/// Returns true if source nodes must run in a separate pipeline.
-bool mustStartNewPipeline(const core::PlanNodePtr& planNode, int sourceId) {
+bool LocalPlanner::mustStartNewPipeline(
+    const core::PlanNodePtr& planNode,
+    int32_t sourceId) {
   if (auto localMerge =
           std::dynamic_pointer_cast<const core::LocalMergeNode>(planNode)) {
     // LocalMerge's source runs on its own pipeline.
@@ -143,6 +142,8 @@ bool mustStartNewPipeline(const core::PlanNodePtr& planNode, int sourceId) {
   // Non-first sources always run in their own pipeline.
   return sourceId != 0;
 }
+
+namespace detail {
 
 // Creates the customized local partition operator for table writer scaling.
 std::unique_ptr<Operator> createScaleWriterLocalPartition(
@@ -349,7 +350,8 @@ void plan(
     for (int32_t i = 0; i < numSourcesToPlan; ++i) {
       plan(
           sources[i],
-          mustStartNewPipeline(planNode, i) ? nullptr : currentPlanNodes,
+          LocalPlanner::mustStartNewPipeline(planNode, i) ? nullptr
+                                                          : currentPlanNodes,
           planNode,
           makeOperatorSupplier(planNode),
           driverFactories);
