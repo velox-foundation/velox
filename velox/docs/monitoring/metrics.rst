@@ -418,7 +418,9 @@ Cache
      - Total number of errors while growing SSD cache files.
    * - ssd_cache_write_ssd_errors
      - Sum
-     - Total number of error while writing to SSD cache files.
+     - Total number of errors writing SSD cache files, including failures
+       appending or syncing the eviction log. Regions from a failed batch
+       are not released for reuse.
    * - ssd_cache_write_no_space_errors
      - Sum
      - Total number of errors due to SSD no space for writes.

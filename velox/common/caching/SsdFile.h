@@ -17,6 +17,7 @@
 #pragma once
 
 #include <gflags/gflags.h>
+#include <optional>
 #include <shared_mutex>
 
 #include "velox/common/caching/AsyncDataCache.h"
@@ -382,8 +383,8 @@ class SsdFile {
   /// silently returns if not.
   void checkpoint(bool force = false);
 
-  /// Deletes checkpoint files. If 'keepLog' is true, truncates and syncs the
-  /// eviction log and leaves this open.
+  /// Durably retires the checkpoint before deleting either recovery file.
+  /// With 'keepLog', reset the log and leave its writer open.
   void deleteCheckpoint(bool keepLog = false);
 
   /// Returns the SSD file path.
@@ -467,6 +468,8 @@ class SsdFile {
   // 'regionIndices'.
   void clearRegionEntriesLocked(const std::vector<int32_t>& regions);
 
+  void resetEntriesLocked();
+
   // Clears one or more  regions for accommodating new entries. The regions are
   // added to 'writableRegions_'. Returns true if regions could be cleared.
   bool growOrEvictLocked();
@@ -477,9 +480,9 @@ class SsdFile {
   // Verifies that 'entry' has the data at 'run'.
   void verifyWrite(AsyncDataCacheEntry& entry, SsdRun run);
 
-  // Reads a checkpoint file and sets 'this' accordingly if read succeeds. A
-  // failed read deletes the checkpoint and leaves the truncated log open.
-  void readCheckpoint();
+  // Returns true if the checkpoint was restored. On a cold start the caller
+  // must durably retire the old checkpoint before resetting the eviction log.
+  bool readCheckpoint();
 
   // Logs an error message, deletes the checkpoint and stop making new
   // checkpoints.
@@ -496,9 +499,8 @@ class SsdFile {
   // succeeds; otherwise, log the error and return false.
   bool write(int64_t offset, int64_t length, const std::vector<iovec>& iovecs);
 
-  // Synchronously logs that 'regions' are no longer valid in a possibly
-  // existing checkpoint.
-  void logEviction(std::vector<int32_t>& regions);
+  // Called under mutex_. A failed append or sync must prevent region reuse.
+  [[nodiscard]] bool logEviction(const std::vector<int32_t>& regions);
 
   // Computes the checksum of data in cache 'entry'.
   uint32_t checksumEntry(const AsyncDataCacheEntry& entry) const;
@@ -660,6 +662,8 @@ class SsdFile {
 
   // WriteFile for evict log file.
   std::unique_ptr<WriteFile> evictLogWriteFile_;
+  // Start of a failed batch. Discard its unconfirmed tail before appending.
+  std::optional<uint64_t> evictionLogRetryOffset_;
 
   // WriteFile for checkpoint file.
   std::unique_ptr<WriteFile> checkpointWriteFile_;
