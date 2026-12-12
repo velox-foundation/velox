@@ -107,8 +107,8 @@ TEST_F(FilterCasesTest, makesEveryCase) {
       for (const auto& filterCase : cases) {
         for (auto [startPct, selectPct] :
              {std::pair<float, float>{0, 100}, {40, 20}, {99, 1}}) {
-          const auto filter = FilterCases::makeFilter(
-              filterCase, *column, startPct, selectPct);
+          const auto filter =
+              FilterCases::makeFilter(filterCase, *column, startPct, selectPct);
           EXPECT_EQ(FilterCases::of(*filter, type), filterCase)
               << filterCase.toString() << " made "
               << FilterCases::of(*filter, type).toString() << ": "
@@ -160,6 +160,14 @@ TEST_F(FilterCasesTest, toString) {
       FilterCases::of(velox::common::BoolValue(false, false), BOOLEAN())
           .toString(),
       "BoolValue BOOLEAN passes false");
+  std::vector<std::unique_ptr<velox::common::Filter>> ranges;
+  ranges.push_back(velox::common::Filter::lessThan(Timestamp(1, 0)));
+  ranges.push_back(velox::common::Filter::greaterThan(Timestamp(1, 0)));
+  EXPECT_EQ(
+      FilterCases::of(
+          velox::common::MultiRange(std::move(ranges), false), TIMESTAMP())
+          .toString(),
+      "MultiRange TIMESTAMP lower unbounded upper unbounded child TimestampRange all but one value");
 }
 
 } // namespace
