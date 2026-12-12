@@ -1584,6 +1584,12 @@ void HashProbe::applyFilterOnTableRowsForNullAwareJoin(
   char* data[kBatchSize];
 
   while (auto numBuildRows = iterator(data, kBatchSize)) {
+    // Reset data-dependent state and replace shared children before reuse.
+    for (const auto& projection : filterTableProjections_) {
+      BaseVector::prepareForReuse(
+          filterTableInput_->childAt(projection.outputChannel), numBuildRows);
+    }
+
     // Extract build-side columns once per build batch.
     filterTableInput_->resize(numBuildRows);
     filterTableInputRows_.resizeFill(numBuildRows, true);

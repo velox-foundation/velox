@@ -2228,6 +2228,101 @@ TEST_P(MultiThreadedHashJoinTest, nullAwareAntiJoinWithFilterEmptyBatch) {
       .run();
 }
 
+TEST_P(HashJoinTest, nullAwareJoinWithSharedFilterInput) {
+  auto probe = makeRowVector(
+      {"t0"}, {makeNullableFlatVector<int32_t>({std::nullopt, 2, 3})});
+  auto build = makeRowVector(
+      {"u0", "u1"},
+      {makeNullableFlatVector<int32_t>({std::nullopt, 1}),
+       makeFlatVector<bool>({false, true})});
+
+  // The null-key build batch has one row. The subsequent full build batch
+  // must grow the input shared with the bare-column filter result.
+  for (const auto joinType :
+       {core::JoinType::kAnti, core::JoinType::kLeftSemiProject}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    const bool anti = joinType == core::JoinType::kAnti;
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .numDrivers(1)
+        .parallelizeJoinBuildRows(parallelBuildSideRowsEnabled_)
+        .probeKeys({"t0"})
+        .probeVectors({probe})
+        .buildKeys({"u0"})
+        .buildVectors({build})
+        .joinType(joinType)
+        .nullAware(true)
+        .joinFilter("u1")
+        .joinOutputLayout(
+            anti ? std::vector<std::string>{"t0"}
+                 : std::vector<std::string>{"t0", "match"})
+        .referenceQuery(
+            anti ? "SELECT t0 FROM t WHERE t0 NOT IN "
+                   "(SELECT u0 FROM u WHERE u1)"
+                 : "SELECT t0, t0 IN (SELECT u0 FROM u WHERE u1) FROM t")
+        .checkSpillStats(false)
+        .injectSpill(false)
+        .run();
+  }
+}
+
+TEST_P(HashJoinTest, nullAwareJoinWithCachedFilterInput) {
+  auto probe = makeRowVector(
+      {"t0"}, {makeNullableFlatVector<int32_t>({std::nullopt, -1, -2})});
+
+  for (vector_size_t numRows : {2, 2048}) {
+    SCOPED_TRACE(numRows);
+    auto keys = makeFlatVector<int32_t>(numRows, [](auto row) { return row; });
+    for (vector_size_t row = 0; row < numRows / 2; ++row) {
+      keys->setNull(row, true);
+    }
+    auto build = makeRowVector(
+        {"u0", "u1"},
+        {keys,
+         makeMapVector<int32_t, bool>(
+             numRows,
+             [](auto /*row*/) { return 100; },
+             [numRows](auto index) {
+               return index == numRows * 100 - 1 ? 1000 : index % 100;
+             },
+             [numRows](auto index) { return index == numRows * 100 - 1; })});
+
+    // Both non-null probe keys are unmatched. Their null-key build scan primes
+    // element_at's map cache before the null probe scans all build rows. The
+    // small case grows the batch; the large case reuses equally sized batches.
+    for (const auto joinType :
+         {core::JoinType::kAnti, core::JoinType::kLeftSemiProject}) {
+      SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+      const bool anti = joinType == core::JoinType::kAnti;
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      auto plan =
+          PlanBuilder(planNodeIdGenerator)
+              .values({probe})
+              .hashJoin(
+                  {"t0"},
+                  {"u0"},
+                  PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+                  "element_at(u1, cast(1000 as integer))",
+                  anti ? std::vector<std::string>{"t0"}
+                       : std::vector<std::string>{"t0", "match"},
+                  joinType,
+                  true)
+              .planNode();
+
+      const auto expected = anti
+          ? makeRowVector(
+                {makeFlatVector<int32_t>(std::vector<int32_t>{-1, -2})})
+          : makeRowVector(
+                {probe->childAt(0),
+                 makeNullableFlatVector<bool>({std::nullopt, false, false})});
+      AssertQueryBuilder(plan)
+          .config(
+              core::QueryConfig::kParallelOutputJoinBuildRowsEnabled,
+              parallelBuildSideRowsEnabled_ ? "true" : "false")
+          .assertResults(expected);
+    }
+  }
+}
+
 TEST_P(HashJoinTest, bloomFilterLocalProbe) {
   struct TestCase {
     const char* name;
