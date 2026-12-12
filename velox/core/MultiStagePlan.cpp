@@ -35,6 +35,7 @@ const auto& stageTypeNames() {
       {StageType::kFixed, "FIXED"},
       {StageType::kSingle, "SINGLE"},
       {StageType::kCoordinator, "COORDINATOR"},
+      {StageType::kScaled, "SCALED"},
   };
   return kNames;
 }
@@ -51,7 +52,9 @@ int32_t Stage::numTasks(int32_t numSourceTasks) const {
   if (numRemotePartitions.has_value()) {
     return numRemotePartitions.value();
   }
-  return type == StageType::kSource ? numSourceTasks : 1;
+  return type == StageType::kSource || type == StageType::kScaled
+      ? numSourceTasks
+      : 1;
 }
 
 namespace {
@@ -68,6 +71,7 @@ void checkStageType(const Stage& stage) {
       break;
     case StageType::kSingle:
     case StageType::kCoordinator:
+    case StageType::kScaled:
       VELOX_USER_CHECK(
           !numRemotePartitions.has_value(),
           "{} stage must not have numRemotePartitions set: {}",
@@ -145,6 +149,15 @@ void checkInput(
       producer.id,
       partitionedOutput->outputType()->toString());
 
+  if (consumer.type == StageType::kScaled) {
+    VELOX_USER_CHECK(
+        partitionedOutput->isArbitrary(),
+        "Producer of a SCALED stage must write an arbitrary output: {}, "
+        "consumer: {}",
+        producer.id,
+        consumer.id);
+  }
+
   if (partitionedOutput->isBroadcast() || partitionedOutput->isArbitrary() ||
       consumer.type == StageType::kSource) {
     return;
@@ -175,6 +188,21 @@ void collectExchanges(
   }
   for (const auto& source : node.sources()) {
     collectExchanges(*source, exchangeIds);
+  }
+}
+
+// Checks that every leaf under the plan node is an ExchangeNode: a kScaled
+// stage reads its inputs from other stages through an ExchangeNode.
+void checkLeavesAreExchanges(const PlanNode& node, int32_t stageId) {
+  if (node.sources().empty()) {
+    VELOX_USER_CHECK(
+        node.is<ExchangeNode>(),
+        "Leaf of a SCALED stage must be an ExchangeNode: {}, stage: {}",
+        node.id(),
+        stageId);
+  }
+  for (const auto& source : node.sources()) {
+    checkLeavesAreExchanges(*source, stageId);
   }
 }
 
@@ -254,6 +282,9 @@ MultiStagePlan::MultiStagePlan(std::vector<Stage> stages)
       checkInput(consumer, input, stages_[indices_[producerId - 1]]);
     }
     checkExchangesFed(consumer);
+    if (consumer.type == StageType::kScaled) {
+      checkLeavesAreExchanges(*consumer.plan, consumer.id);
+    }
   }
 
   std::optional<int32_t> rootId;

@@ -55,6 +55,10 @@ class MultiStagePlanTest : public testing::Test {
     return startValues().partitionedOutputBroadcast().planNode();
   }
 
+  PlanNodePtr arbitraryOutput() {
+    return startValues().partitionedOutputArbitrary().planNode();
+  }
+
   PlanNodePtr exchange() {
     return PlanBuilder(idGenerator_).exchange(ROW("a", BIGINT())).planNode();
   }
@@ -116,6 +120,7 @@ TEST_F(MultiStagePlanTest, numTasks) {
   EXPECT_EQ(single(StageType::kFixed, 4).numTasks(7), 4);
   EXPECT_EQ(single(StageType::kSingle).numTasks(7), 1);
   EXPECT_EQ(single(StageType::kCoordinator).numTasks(7), 1);
+  EXPECT_EQ(single(StageType::kScaled).numTasks(7), 7);
 }
 
 TEST_F(MultiStagePlanTest, validPlan) {
@@ -162,6 +167,9 @@ TEST_F(MultiStagePlanTest, numRemotePartitions) {
   VELOX_ASSERT_USER_THROW(
       MultiStagePlan({single(StageType::kCoordinator, 1)}),
       "COORDINATOR stage must not have numRemotePartitions set: 1");
+  VELOX_ASSERT_USER_THROW(
+      MultiStagePlan({single(StageType::kScaled, 1)}),
+      "SCALED stage must not have numRemotePartitions set: 1");
   VELOX_ASSERT_USER_THROW(
       MultiStagePlan({single(StageType::kFixed, 0)}),
       "Stage numRemotePartitions must be positive: 1");
@@ -226,6 +234,33 @@ TEST_F(MultiStagePlanTest, broadcastSkipsWidthCheck) {
       {.id = 1, .type = StageType::kSource, .plan = broadcastOutput()},
       reader(2, StageType::kSingle, std::nullopt, 1),
   }));
+}
+
+TEST_F(MultiStagePlanTest, scaledStage) {
+  EXPECT_NO_THROW(MultiStagePlan({
+      {.id = 1, .type = StageType::kSource, .plan = arbitraryOutput()},
+      reader(2, StageType::kScaled, std::nullopt, 1),
+  }));
+
+  // Only an arbitrary output lets any number of tasks share the rows.
+  for (const auto& output : {partitionedOutput(4), broadcastOutput()}) {
+    SCOPED_TRACE(output->toString());
+    VELOX_ASSERT_USER_THROW(
+        MultiStagePlan({
+            {.id = 1, .type = StageType::kSource, .plan = output},
+            reader(2, StageType::kScaled, std::nullopt, 1),
+        }),
+        "Producer of a SCALED stage must write an arbitrary output: 1, "
+        "consumer: 2");
+  }
+
+  // Every task would produce the rows of a leaf that reads no exchange.
+  const auto plan = values();
+  VELOX_ASSERT_USER_THROW(
+      MultiStagePlan({{.id = 1, .type = StageType::kScaled, .plan = plan}}),
+      fmt::format(
+          "Leaf of a SCALED stage must be an ExchangeNode: {}, stage: 1",
+          plan->id()));
 }
 
 TEST_F(MultiStagePlanTest, exchangeNotFed) {
