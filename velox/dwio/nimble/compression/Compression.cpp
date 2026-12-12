@@ -14,9 +14,12 @@
  * limitations under the License.
  */
 #include "velox/dwio/nimble/compression/Compression.h"
+#include <new>
 #include "velox/common/testutil/TestValue.h"
+
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/compression/DecompressionCache.h"
 #include "velox/dwio/nimble/compression/Lz4Compressor.h"
 #include "velox/dwio/nimble/compression/OpenZLCompressor.h"
 #include "velox/dwio/nimble/compression/ZstdCompressor.h"
@@ -142,10 +145,71 @@ CompressionResult compressWith(
     velox::io::IoCounter* decompressCounter,
     velox::BufferPool* bufferPool) {
   auto& compressor = getCompressor(compressionType);
-  return velox::dwio::common::withDecompressStats(decompressCounter, [&] {
-    return compressor.uncompress(
-        pool, compressionType, dataType, data, bufferPool);
-  });
+  auto* const scope = DecompressionCacheScope::current();
+  std::shared_ptr<DecompressionCacheCounters> counters;
+  if (scope != nullptr) {
+    counters = scope->counters();
+  }
+  const auto decompress = [&] {
+    auto result =
+        velox::dwio::common::withDecompressStats(decompressCounter, [&] {
+          return compressor.uncompress(
+              pool, compressionType, dataType, data, bufferPool);
+        });
+    if (counters != nullptr) {
+      counters->decompressions.fetch_add(1, std::memory_order_relaxed);
+      counters->decompressedBytes.fetch_add(
+          result->size(), std::memory_order_relaxed);
+    }
+    return result;
+  };
+  if (scope == nullptr || bufferPool != nullptr ||
+      (compressionType != CompressionType::Zstd &&
+       compressionType != CompressionType::Lz4 &&
+       compressionType != CompressionType::MetaInternal)) {
+    if (counters != nullptr) {
+      counters->bypasses.fetch_add(1, std::memory_order_relaxed);
+    }
+    return decompress();
+  }
+  const auto key = scope->keyOf(compressionType, dataType, data);
+  if (!key.has_value()) {
+    return decompress();
+  }
+  velox::BufferPtr cached;
+  try {
+    cached = scope->cache().lookup(*key, counters);
+  } catch (const std::bad_alloc&) {
+    if (counters != nullptr) {
+      counters->memoryDeclines.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (cached != nullptr) {
+    NIMBLE_CHECK(
+        cached->isView(), "Decompression cache must return a read-only view");
+    if (counters != nullptr) {
+      counters->hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    return cached;
+  }
+  if (counters != nullptr) {
+    counters->misses.fetch_add(1, std::memory_order_relaxed);
+  }
+  auto payload = decompress();
+  bool inserted{false};
+  try {
+    inserted =
+        scope->cache().insert(*key, {payload->as<char>(), payload->size()});
+  } catch (const std::bad_alloc&) {
+    if (counters != nullptr) {
+      counters->memoryDeclines.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (counters != nullptr) {
+    (inserted ? counters->insertions : counters->declined)
+        .fetch_add(1, std::memory_order_relaxed);
+  }
+  return payload;
 }
 
 /* static */ std::optional<size_t> Compression::uncompressedSize(
