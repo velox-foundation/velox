@@ -15,6 +15,11 @@
  */
 
 #include "velox/experimental/cudf/exec/AggregationRegistry.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+
+#include "velox/expression/SignatureBinder.h"
+
+#include <algorithm>
 
 namespace facebook::velox::cudf_velox {
 
@@ -26,6 +31,20 @@ void appendAggregationFunctionForStep(
     core::AggregationNode::Step step,
     const exec::FunctionSignaturePtr& signature) {
   registry[name][step].push_back(signature);
+}
+
+// Returns what is declared of type T for 'registry', one T per registry.
+template <typename T>
+T& declaredFor(const StepAwareAggregationRegistry& registry) {
+  static T groupby;
+  static T reduce;
+  if (&registry == &getGroupbyAggregationRegistry()) {
+    return groupby;
+  }
+  VELOX_CHECK(
+      &registry == &getReduceAggregationRegistry(),
+      "FILTER mask support and raw input type checks are declared for the groupby and reduce registries");
+  return reduce;
 }
 
 } // namespace
@@ -42,15 +61,23 @@ StepAwareAggregationRegistry& getReduceAggregationRegistry() {
 
 std::unordered_set<std::string>& maskSupportedAggregations(
     const StepAwareAggregationRegistry& registry) {
-  static std::unordered_set<std::string> groupbyNames;
-  static std::unordered_set<std::string> reduceNames;
-  if (&registry == &getGroupbyAggregationRegistry()) {
-    return groupbyNames;
-  }
-  VELOX_CHECK(
-      &registry == &getReduceAggregationRegistry(),
-      "FILTER mask support is declared for the groupby and reduce registries");
-  return reduceNames;
+  return declaredFor<std::unordered_set<std::string>>(registry);
+}
+
+std::unordered_map<std::string, RawInputTypeCheck>& rawInputTypeChecks(
+    const StepAwareAggregationRegistry& registry) {
+  return declaredFor<std::unordered_map<std::string, RawInputTypeCheck>>(
+      registry);
+}
+
+bool matchTypesAgainstSignatures(
+    const std::vector<TypePtr>& types,
+    const std::vector<exec::FunctionSignaturePtr>& signatures) {
+  return std::ranges::any_of(signatures, [&](const auto& signature) {
+    std::vector<Coercion> coercions(types.size());
+    return exec::SignatureBinder(*signature, types, TypeCoercer::defaults())
+        .tryBindWithCoercions(coercions);
+  });
 }
 
 bool registerAggregationFunctionForStep(
@@ -676,6 +703,17 @@ void registerReduceOnlyAggregationFunctions(
       core::AggregationNode::Step::kPartial,
       approxDistinctPartialSignatures);
 
+  // A merge step takes the sketch of the raw step of this aggregator alone:
+  // the CPU function serializes a different one. Raw input that the raw step
+  // does not take therefore keeps every step on the CPU.
+  rawInputTypeChecks(registry)[prefix + "approx_distinct"] =
+      [approxDistinctPartialSignatures](
+          const std::vector<TypePtr>& rawInputTypes) {
+        return std::ranges::all_of(rawInputTypes, isTypeSupportedByCudf) &&
+            matchTypesAgainstSignatures(
+                   rawInputTypes, approxDistinctPartialSignatures);
+      };
+
   auto approxDistinctIntermediateSignatures =
       std::vector<exec::FunctionSignaturePtr>{FunctionSignatureBuilder()
                                                   .returnType("varbinary")
@@ -722,6 +760,8 @@ void appendReduceAggregationFunctionForStep(
 void unregisterAggregateFunctions() {
   maskSupportedAggregations(getGroupbyAggregationRegistry()).clear();
   maskSupportedAggregations(getReduceAggregationRegistry()).clear();
+  rawInputTypeChecks(getGroupbyAggregationRegistry()).clear();
+  rawInputTypeChecks(getReduceAggregationRegistry()).clear();
   getGroupbyAggregationRegistry().clear();
   getReduceAggregationRegistry().clear();
 }
