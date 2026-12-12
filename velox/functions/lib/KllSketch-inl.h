@@ -329,21 +329,19 @@ void KllSketch<T, A, C>::doInsert(T value) {
 template <typename T, typename A, typename C>
 uint32_t KllSketch<T, A, C>::insertPosition() {
   if (levels_[0] == 0) {
-    const uint8_t level = findLevelToCompact();
+    // A sparse merge can leave the buffer smaller than the sketch capacity.
+    // Grow geometrically until the sketch is full before compacting any level.
+    const auto totalCapacity = detail::computeTotalCapacity(k_, numLevels());
+    if (items_.size() < totalCapacity) {
+      const auto delta = totalCapacity - items_.size();
+      const auto growth = static_cast<uint32_t>(
+          std::min<size_t>(delta, std::max<size_t>(items_.size(), 1)));
+      shiftItems(growth);
+      return --levels_[0];
+    }
 
+    const uint8_t level = findLevelToCompact();
     if (level == numLevels() - 1) {
-      const auto totalCapacity = detail::computeTotalCapacity(k_, numLevels());
-      if (items_.size() < totalCapacity) {
-        // Level zero must be under-populated (otherwise `findLevelToCompact()`
-        // would return 0). Grow geometrically instead of materializing the
-        // entire theoretical capacity. This keeps sparse, compacted sketches
-        // small while preserving amortized linear growth.
-        const auto delta = totalCapacity - items_.size();
-        const auto growth = static_cast<uint32_t>(
-            std::min<size_t>(delta, std::max<size_t>(items_.size(), 1)));
-        shiftItems(growth);
-        return --levels_[0];
-      }
       // It is important to add the new top level right here. Be aware
       // that this operation grows the buffer and shifts the data and
       // also the boundaries of the data and grows the levels array.
