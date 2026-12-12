@@ -17,8 +17,134 @@
 
 #include "velox/functions/Macros.h"
 #include "velox/functions/sparksql/DecimalUtil.h"
+#include "velox/functions/sparksql/SparkErrors.h"
+#include "velox/functions/sparksql/SparkQueryConfig.h"
 
 namespace facebook::velox::functions::sparksql::detail {
+
+/// Shared scale alignment and signed remainder calculation for decimal
+/// remainder and pmod. The caller handles a zero divisor. The finish callback
+/// receives the remainder and scaled divisor at the same width, before any
+/// narrowing, and must return the same type for both int128_t and int256_t.
+struct DecimalRemainderBase {
+ protected:
+  /// Precomputes factors that align both operands to max(dividendScale,
+  /// divisorScale) without changing their values.
+  void initializeBase(uint8_t dividendScale, uint8_t divisorScale) {
+    const auto resultScale = std::max(dividendScale, divisorScale);
+    dividendFactor_ =
+        velox::DecimalUtil::kPowersOfTen[resultScale - dividendScale];
+    divisorFactor_ =
+        velox::DecimalUtil::kPowersOfTen[resultScale - divisorScale];
+  }
+
+  /// Computes the signed remainder of aligned operands and invokes finish
+  /// before narrowing. Uses int256_t if alignment exceeds int128_t. The caller
+  /// must ensure divisor is nonzero.
+  template <typename Finish>
+  auto applyRemainder(int128_t dividend, int128_t divisor, Finish&& finish)
+      const {
+    int128_t scaledDividend;
+    int128_t scaledDivisor;
+    if (!__builtin_mul_overflow(dividend, dividendFactor_, &scaledDividend) &&
+        !__builtin_mul_overflow(divisor, divisorFactor_, &scaledDivisor)) {
+      return finish(scaledDividend % scaledDivisor, scaledDivisor);
+    }
+
+    // A 38-digit decimal scaled by up to 10^38 needs at most 76 digits.
+    // Keep the correction and precision check wide before narrowing.
+    const int256_t wideDividend = int256_t(dividend) * dividendFactor_;
+    const int256_t wideDivisor = int256_t(divisor) * divisorFactor_;
+    const int256_t remainder = wideDividend % wideDivisor;
+    return finish(remainder, wideDivisor);
+  }
+
+ private:
+  /// Powers of ten used to align the dividend and divisor to the result scale.
+  int128_t dividendFactor_;
+  int128_t divisorFactor_;
+};
+
+// Computes Spark's decimal positive modulo after aligning operand scales.
+// Correction can exceed the result precision when the dividend has fewer
+// integral digits than the divisor.
+template <typename TExec>
+struct DecimalPmodFunction : DecimalRemainderBase {
+  /// Aligns operand scales, computes the result precision limit, and captures
+  /// the ANSI setting for subsequent calls.
+  template <typename A, typename B>
+  void initialize(
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& config,
+      const A* /*dividend*/,
+      const B* /*divisor*/) {
+    const auto [dividendPrecision, dividendScale] =
+        getDecimalPrecisionScale(*inputTypes[0]);
+    const auto [divisorPrecision, divisorScale] =
+        getDecimalPrecisionScale(*inputTypes[1]);
+    const auto resultScale = std::max(dividendScale, divisorScale);
+    const auto resultPrecision = std::min(
+                                     dividendPrecision - dividendScale,
+                                     divisorPrecision - divisorScale) +
+        resultScale;
+    initializeBase(dividendScale, divisorScale);
+    resultLimit_ = velox::DecimalUtil::kPowersOfTen[resultPrecision];
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
+  }
+
+  /// Writes the positive modulo to out. On a zero divisor or overflow, returns
+  /// false in non-ANSI mode and raises a user error in ANSI mode.
+  template <typename R, typename A, typename B>
+  bool call(R& out, const A& dividend, const B& divisor) {
+    if (UNLIKELY(divisor == 0)) {
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(kRemainderByZero, "Division by zero");
+      }
+      return false;
+    }
+    const auto result = compute(dividend, divisor);
+    if (UNLIKELY(!result.has_value())) {
+      return error("Decimal overflow in pmod");
+    }
+    out = static_cast<R>(result.value());
+    return true;
+  }
+
+ private:
+  /// Reports an arithmetic error according to the captured ANSI setting.
+  bool error(std::string_view errorMessage) const {
+    if (ansiEnabled_) {
+      VELOX_USER_FAIL("{}", errorMessage);
+    }
+    return false;
+  }
+
+  /// Corrects a negative remainder for a positive divisor before narrowing.
+  /// Returns nullopt if the corrected result exceeds its decimal precision.
+  std::optional<int128_t> compute(int128_t dividend, int128_t divisor) const {
+    return applyRemainder(
+        dividend,
+        divisor,
+        [this](
+            auto result, const auto& scaledDivisor) -> std::optional<int128_t> {
+          if (result < 0 && scaledDivisor > 0) {
+            result += scaledDivisor;
+            // The uncorrected remainder fits the result precision. Only the
+            // positive correction can exceed its upper bound.
+            if (result >= resultLimit_) {
+              return std::nullopt;
+            }
+          }
+          return static_cast<int128_t>(result);
+        });
+  }
+
+  /// Exclusive upper bound of the unscaled result: 10^resultPrecision.
+  int128_t resultLimit_;
+
+  /// ANSI setting captured during initialization.
+  bool ansiEnabled_ = false;
+};
 
 /// Rescaling and the addition itself, shared by the four add and subtract
 /// functions below. Subtraction is an addition of the negated argument and

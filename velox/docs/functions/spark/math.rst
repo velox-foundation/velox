@@ -390,13 +390,15 @@ Mathematical Functions
         SELECT not false; -- true
         SELECT not NULL; -- NULL
 
-.. spark:function:: pmod(n, m) -> [same as n] (ANSI compliant)
+.. spark:function:: pmod(n, m) -> [numeric] (ANSI compliant)
 
     Returns the modulo after adjusting a negative remainder by the divisor.
     Non-NaN results are nonnegative when the divisor is positive; negative
     divisors can produce negative results.
-    Supported types are: TINYINT, SMALLINT, INTEGER, BIGINT, REAL and DOUBLE.
-    Both operands must have the same type.
+    Supported types are: TINYINT, SMALLINT, INTEGER, BIGINT, REAL, DOUBLE and DECIMAL.
+    For non-decimal inputs, both operands and the result have the same type.
+    Decimal operands can have different precisions and scales; see :doc:`decimal`
+    for result types and decimal overflow behavior.
 
     Null operands return null. With ``spark.ansi_enabled=false``, zero divisors
     return null; with ``spark.ansi_enabled=true``, they raise a division-by-zero
