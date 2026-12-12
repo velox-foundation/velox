@@ -21,6 +21,7 @@
 
 #include "velox/vector/FlatMapVector.h"
 
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/FlatVector.h"
@@ -1218,7 +1219,7 @@ MapVectorPtr FlatMapVector::toMapVector() const {
   vector_size_t totalElements = 0;
   for (vector_size_t i = 0; i < length_; i++) {
     rawOffsets[i] = totalElements;
-    totalElements += rawSizes[i];
+    totalElements = checkedPlus<vector_size_t>(totalElements, rawSizes[i]);
   }
 
   // We now zero out the sizes buffer again. The sizes buffer will be used to

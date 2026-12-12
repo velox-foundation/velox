@@ -240,6 +240,27 @@ TEST_F(FlatMapVectorTest, fail) {
       type, keys, mapValues, std::vector<BufferPtr>{nullptr, nullptr}));
 }
 
+TEST_F(FlatMapVectorTest, toMapVectorTotalSizeOverflow) {
+  // 1,025 keys in each of 2^22 rows. The constant values keep the vector
+  // small, but its 2^32 + 2^22 entries would wrap to a small positive size.
+  constexpr vector_size_t kNumRows = 1 << 22;
+  constexpr vector_size_t kNumKeys = 1'025;
+  std::vector<VectorPtr> values;
+  for (auto i = 0; i < kNumKeys; ++i) {
+    values.push_back(makeConstant<int32_t>(i, kNumRows));
+  }
+  auto flatMap = std::make_shared<FlatMapVector>(
+      pool_.get(),
+      MAP(INTEGER(), INTEGER()),
+      nullptr,
+      kNumRows,
+      makeFlatVector<int32_t>(kNumKeys, [](auto row) { return row; }),
+      std::move(values),
+      std::vector<BufferPtr>{});
+  VELOX_ASSERT_THROW(
+      flatMap->toMapVector(), "integer overflow: 2147482625 + 1025");
+}
+
 TEST_F(FlatMapVectorTest, empty) {
   auto flatMapVector = std::make_shared<FlatMapVector>(
       pool_.get(),
