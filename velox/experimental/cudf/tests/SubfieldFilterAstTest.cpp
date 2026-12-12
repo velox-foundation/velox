@@ -19,10 +19,12 @@
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
+#include "velox/experimental/cudf/tests/utils/GpuScanFilterCases.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
+#include "velox/type/DecimalUtil.h"
 #include "velox/type/Filter.h"
 #include "velox/type/Subfield.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
@@ -41,6 +43,8 @@
 using namespace facebook::velox;
 using namespace facebook::velox::cudf_velox;
 using namespace facebook::velox::exec::test;
+using facebook::velox::cudf_velox::test::FilterCases;
+using facebook::velox::cudf_velox::test::GpuScanFilterCases;
 
 namespace {
 
@@ -239,8 +243,14 @@ class SubfieldFilterAstTest : public OperatorTestBase {
     cudf::ast::tree tree;
     std::vector<std::unique_ptr<cudf::scalar>> scalars;
     const common::Subfield subfield(name);
-    const auto& expr =
-        createAstFromSubfieldFilter(subfield, filter, tree, scalars, rowType);
+    // The vector becomes a cuDF table at the configured timestamp unit.
+    const auto& expr = createAstFromSubfieldFilter(
+        subfield,
+        filter,
+        tree,
+        scalars,
+        rowType,
+        {.timestampType = CudfConfig::getInstance().timestampUnit});
     testFilterExecution(rowType, name, filter, vector, expr);
   }
 
@@ -1471,22 +1481,33 @@ TEST_F(SubfieldFilterAstTest, multiRangeDoubleNotEqual) {
   auto filter = std::make_unique<common::MultiRange>(
       std::move(filters), /*nullAllowed*/ false);
 
-  common::Subfield subfield(columnName);
-  cudf::ast::tree tree;
-  std::vector<std::unique_ptr<cudf::scalar>> scalars;
-  const auto& expr =
-      createAstFromSubfieldFilter(subfield, *filter, tree, scalars, rowType);
+  // Velox keeps NaN in the range with no upper bound.
+  assertFilterMatchesVelox(
+      makeRowVector(
+          {columnName},
+          {makeFlatVector<double>(
+              {std::numeric_limits<double>::quiet_NaN(), 1.0, 5.0, 7.0})}),
+      *filter);
+}
 
-  ASSERT_GT(tree.size(), 0UL) << "No expressions created for MultiRange";
-  const auto* root = dynamic_cast<const cudf::ast::operation*>(&expr);
-  ASSERT_NE(root, nullptr);
-  EXPECT_EQ(root->get_operator(), cudf::ast::ast_operator::NULL_LOGICAL_OR);
-  // Each range has one bounded side, so 2 scalars total
-  EXPECT_EQ(scalars.size(), 2UL)
-      << "Expected 2 scalars for double != filter (< 5.0 OR > 5.0)";
+TEST_F(SubfieldFilterAstTest, floatingPointRangesKeepNaN) {
+  // Velox orders NaN above every other value, so a range with no upper bound
+  // keeps NaN.
+  constexpr auto kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr auto kInf = std::numeric_limits<double>::infinity();
+  const auto doubles = makeRowVector(
+      {makeNullableFlatVector<double>({kNaN, -1, 0, 1, kInf, std::nullopt})});
+  const auto reals = makeRowVector({makeNullableFlatVector<float>(
+      {std::numeric_limits<float>::quiet_NaN(), -1, 0, 1, std::nullopt})});
 
-  auto vec = makeTestVector(rowType, 100);
-  testFilterExecution(rowType, columnName, *filter, vec, expr);
+  // c0 > 0
+  assertFilterMatchesVelox(
+      doubles, common::DoubleRange(0, false, true, 0, true, false, false));
+  assertFilterMatchesVelox(
+      reals, common::FloatRange(0, false, true, 0, true, false, false));
+  // c0 < 0, which drops NaN.
+  assertFilterMatchesVelox(
+      doubles, common::DoubleRange(0, true, false, 0, false, true, false));
 }
 
 TEST_F(SubfieldFilterAstTest, multiRangeBytesNotEqual) {
@@ -1539,16 +1560,16 @@ TEST_F(SubfieldFilterAstTest, multiRangeSingleFilter) {
   const std::string columnName = "c0";
   auto rowType = ROW({{columnName, DOUBLE()}});
 
-  // Single filter in MultiRange: just (> 10.0)
+  // Single filter in MultiRange: just (< 10.0)
   std::vector<std::unique_ptr<common::Filter>> filters;
   filters.push_back(
       std::make_unique<common::DoubleRange>(
+          std::numeric_limits<double>::lowest(),
+          /*lowerUnbounded*/ true,
+          /*lowerExclusive*/ false,
           10.0,
-          /*lowerUnbounded*/ false,
-          /*lowerExclusive*/ true,
-          std::numeric_limits<double>::max(),
-          /*upperUnbounded*/ true,
-          /*upperExclusive*/ false,
+          /*upperUnbounded*/ false,
+          /*upperExclusive*/ true,
           /*nullAllowed*/ false));
   auto filter = std::make_unique<common::MultiRange>(
       std::move(filters), /*nullAllowed*/ false);
@@ -1630,7 +1651,7 @@ TEST_F(SubfieldFilterAstTest, emptyMultiRangeThrows) {
   common::Subfield subfield("c0");
   cudf::ast::tree tree;
   std::vector<std::unique_ptr<cudf::scalar>> scalars;
-  EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, *filter));
+  EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, *filter, DOUBLE()));
   EXPECT_THROW(
       createAstFromSubfieldFilter(subfield, *filter, tree, scalars, rowType),
       VeloxException);
@@ -1639,7 +1660,7 @@ TEST_F(SubfieldFilterAstTest, emptyMultiRangeThrows) {
   children.push_back(std::move(filter));
   children.push_back(std::make_unique<common::IsNull>());
   common::MultiRange nested(std::move(children), /*nullAllowed=*/true);
-  EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, nested));
+  EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, nested, DOUBLE()));
   EXPECT_THROW(
       createAstFromSubfieldFilter(subfield, nested, tree, scalars, rowType),
       VeloxException);
@@ -1654,7 +1675,7 @@ TEST_F(SubfieldFilterAstTest, unsupportedFilterThrows) {
     // The cuDF AST has no negated list of values.
     auto filter = common::createNegatedBigintValues({1, 3}, false);
     common::Subfield subfield("c0");
-    EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, *filter));
+    EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, *filter, BIGINT()));
     VELOX_ASSERT_THROW(
         createAstFromSubfieldFilter(subfield, *filter, tree, scalars, rowType),
         "Subfield filter not yet supported for cuDF AST conversion");
@@ -1663,11 +1684,52 @@ TEST_F(SubfieldFilterAstTest, unsupportedFilterThrows) {
     // The conversion reads top-level columns only.
     common::BigintRange filter(1, 1, false);
     common::Subfield subfield("s.a");
-    EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, filter));
+    EXPECT_FALSE(canCreateAstFromSubfieldFilter(subfield, filter, BIGINT()));
     VELOX_ASSERT_THROW(
         createAstFromSubfieldFilter(subfield, filter, tree, scalars, rowType),
         "Subfield filter not yet supported for cuDF AST conversion");
   }
+}
+
+// Walks every filter case of each column type.
+// The GPU scan check accepts exactly the allowed cases, and their ASTs keep
+// the rows the CPU keeps, also around nulls, extremes, NaN, infinities and
+// -0.0.
+TEST_F(SubfieldFilterAstTest, filterCases) {
+  const common::Subfield subfield("c0");
+  size_t numAllowed = 0;
+  for (const auto& type : GpuScanFilterCases::types()) {
+    SCOPED_TRACE(type->toString());
+    const auto data = GpuScanFilterCases::edgeValues(type, pool());
+    for (const auto& filterCase : FilterCases::forType(type)) {
+      SCOPED_TRACE(filterCase.toString());
+      const bool allowed = GpuScanFilterCases::allowed(filterCase);
+      numAllowed += allowed;
+      for (auto [startPct, selectPct] :
+           {std::pair<float, float>{0, 100}, {40, 20}, {99, 1}}) {
+        const auto filter = GpuScanFilterCases::makeFilter(
+                                filterCase, data, startPct, selectPct)
+                                .filter;
+        SCOPED_TRACE(filter->toString());
+        EXPECT_EQ(
+            canCreateAstFromSubfieldFilter(subfield, *filter, type), allowed);
+        if (allowed) {
+          assertFilterMatchesVelox(data, *filter);
+        } else {
+          cudf::ast::tree tree;
+          std::vector<std::unique_ptr<cudf::scalar>> scalars;
+          VELOX_ASSERT_THROW(
+              createAstFromSubfieldFilter(
+                  subfield, *filter, tree, scalars, asRowType(data->type())),
+              "Subfield filter not yet supported for cuDF AST conversion");
+        }
+      }
+    }
+  }
+  EXPECT_GT(numAllowed, 200);
+  // The scan does not know the column's type.
+  EXPECT_FALSE(
+      canCreateAstFromSubfieldFilter(subfield, common::IsNull(), nullptr));
 }
 
 // --- kNegatedBigintRange tests ---
