@@ -471,6 +471,7 @@ class NimbleRowIterator final : public NimbleIterator {
  public:
   NimbleRowIterator(
       std::unique_ptr<NimbleIndexProjector> projector,
+      uint32_t numRows,
       velox::memory::MemoryPool* pool,
       NimbleIterator::EntryDecoder entryDecoder,
       const NimbleIterator::Options& options)
@@ -487,7 +488,8 @@ class NimbleRowIterator final : public NimbleIterator {
         cursor_{IndexScanCursor::create(
             std::move(projector),
             materializer_,
-            options)} {}
+            options)},
+        numRows_{numRows} {}
 
   NimbleRowIterator(const NimbleRowIterator&) = delete;
   NimbleRowIterator& operator=(const NimbleRowIterator&) = delete;
@@ -508,6 +510,32 @@ class NimbleRowIterator final : public NimbleIterator {
     setRowRange(cursor_->seekToFirst());
   }
 
+  void seekRows(RowRange rows) override {
+    if (onDemand_ && valid() && entries_ != nullptr &&
+        stripeStartRow_ == rows.startRow && stripeEndRow_ == rows.endRow) {
+      entryIndex_ = 0;
+      return;
+    }
+    resetState();
+    setRowRange(cursor_->seekRows(rows, /*prefetch=*/false));
+    onDemand_ = true;
+  }
+
+  DecodedEntries decodedEntries() const override {
+    checkOnEntry();
+    prepareStripe();
+    return {
+        .rows = RowRange{stripeStartRow_, stripeEndRow_},
+        .keys = entries_->keys,
+        .entryIndex = entryIndex_,
+    };
+  }
+
+  void setEntryIndex(size_t index) override {
+    NIMBLE_DCHECK_LT(index, entries_->keys.size());
+    entryIndex_ = index;
+  }
+
   void reset() override {
     resetState();
     cursor_->reset();
@@ -520,6 +548,12 @@ class NimbleRowIterator final : public NimbleIterator {
     if (++entryIndex_ < entries_->keys.size()) {
       return;
     }
+    if (onDemand_ && stripeEndRow_ < numRows_) {
+      const RowRange remainingRows{stripeEndRow_, numRows_};
+      resetState();
+      setRowRange(cursor_->seekRows(remainingRows, /*prefetch=*/true));
+      return;
+    }
     // Moves to the first row after the stripe. The stripe after it loads when
     // it is read.
     entryIndex_ = 0;
@@ -530,7 +564,7 @@ class NimbleRowIterator final : public NimbleIterator {
     checkOnEntry();
     prepareStripe();
     return entryIndex_ + 1 < entries_->keys.size() ||
-        isBeforeEndRow(stripeEndRow_);
+        (onDemand_ ? stripeEndRow_ < numRows_ : isBeforeEndRow(stripeEndRow_));
   }
 
   std::string_view value() override {
@@ -558,10 +592,11 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
  private:
-  // Drops the current stripe, preserving row navigation.
+  // Clears decoded entries and resets file-row navigation.
   void resetState() {
     resetValues();
     setRowRange(std::nullopt);
+    onDemand_ = false;
   }
 
   // Loads the stripe of the current row, when the previous entries did not, and
@@ -617,6 +652,10 @@ class NimbleRowIterator final : public NimbleIterator {
   mutable uint32_t stripeStartRow_{0};
   // Exclusive file-level end of the rows of the current stripe.
   mutable uint32_t stripeEndRow_{0};
+  // File row count, for resuming a forward scan after an on-demand read.
+  const uint32_t numRows_;
+  // The cursor selected only the current physical row range.
+  bool onDemand_{false};
 };
 
 } // namespace
@@ -629,8 +668,9 @@ std::unique_ptr<NimbleIterator> NimbleIterator::createRowIterator(
   NIMBLE_USER_CHECK_NOT_NULL(projector, "Projector must not be null");
   NIMBLE_USER_CHECK_NOT_NULL(pool, "Memory pool must not be null");
   NIMBLE_USER_CHECK_NOT_NULL(entryDecoder, "Entry decoder is not configured");
+  const auto numRows = static_cast<uint32_t>(projector->numRows());
   return std::make_unique<NimbleRowIterator>(
-      std::move(projector), pool, std::move(entryDecoder), options);
+      std::move(projector), numRows, pool, std::move(entryDecoder), options);
 }
 
 } // namespace facebook::nimble

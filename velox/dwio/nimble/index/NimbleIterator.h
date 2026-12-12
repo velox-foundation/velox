@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -215,6 +217,24 @@ class NimbleIterator {
   /// Positions the iterator at the first indexed row. Blocks until the
   /// prefetch of the previous scan stops.
   virtual void seekToFirst() = 0;
+
+  /// Positions at the first entry of a row range within one stripe. Loads its
+  /// entries on demand, and resumes forward scanning beyond the range.
+  virtual void seekRows(RowRange rows) = 0;
+
+  /// Views the current stripe's decoded keys until the iterator reads another
+  /// stripe, seeks or resets. The rows are physical and the index is logical.
+  struct DecodedEntries {
+    RowRange rows;
+    std::span<const std::string_view> keys;
+    size_t entryIndex;
+  };
+
+  /// Loads the current stripe if needed and returns its decoded entries.
+  virtual DecodedEntries decodedEntries() const = 0;
+
+  /// Positions on an entry from the current decodedEntries() result.
+  virtual void setEntryIndex(size_t index) = 0;
 
   /// Cancels pending prefetch, invalidates the current scan and releases the
   /// stripe that the iterator keeps for later lookups. Blocks until the

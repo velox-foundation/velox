@@ -132,6 +132,11 @@ class IndexScanCursor final {
   /// previous scan stops.
   std::optional<RowRange> seekToFirst();
 
+  /// Starts a scan over explicit file rows. Blocks until the previous
+  /// prefetch stops. Loads the selected stripes on demand when 'prefetch' is
+  /// false.
+  std::optional<RowRange> seekRows(RowRange rows, bool prefetch);
+
   /// Clears the active scan and its outstanding prefetch, and releases its key
   /// cursor. Blocks until the prefetch stops.
   void reset();

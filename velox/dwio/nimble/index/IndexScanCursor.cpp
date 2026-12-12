@@ -453,10 +453,19 @@ std::vector<StripeSelection> IndexScanCursor::coLoadLookup(
 }
 
 std::optional<RowRange> IndexScanCursor::seekToFirst() {
+  return seekRows(
+      RowRange{0, static_cast<uint32_t>(projector_->numRows())},
+      /*prefetch=*/true);
+}
+
+std::optional<RowRange> IndexScanCursor::seekRows(
+    RowRange rows,
+    bool prefetch) {
   reset();
-  setStripeSelections(projector_->lookup(
-      RowRange{0, static_cast<uint32_t>(projector_->numRows())}));
-  startPrefetch();
+  setStripeSelections(projector_->lookup(rows));
+  if (prefetch) {
+    startPrefetch();
+  }
   return range_;
 }
 
