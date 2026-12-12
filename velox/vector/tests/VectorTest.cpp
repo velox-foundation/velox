@@ -2852,42 +2852,25 @@ TEST_F(VectorTest, mapCanonicalizeValuesShorterThenKeys) {
       makeFlatVector<int64_t>({5, 6, 3, 4, 2, 1}), mapVector->mapValues());
 }
 
-TEST_F(VectorTest, mapCanonicalizeSharedEntries) {
-  // Rows 0 and 2 share entries 0-2, row 1 overlaps them with entries 1-3, row
-  // 3 is null and row 4 lists entries 4-5, before rows 0-2 in offset order.
-  auto mapVector = std::make_shared<MapVector>(
-      pool(),
-      MAP(BIGINT(), BIGINT()),
-      makeNulls({false, false, false, true, false}),
-      5,
-      makeIndices({0, 1, 0, 0, 4}),
-      makeIndices({3, 3, 3, 0, 2}),
-      makeFlatVector<int64_t>({3, 1, 2, 0, 5, 4}),
-      makeFlatVector<int64_t>({30, 10, 20, 0, 50, 40}));
+TEST_F(VectorTest, mapCanonicalizeRows) {
+  // Row 1 is not in 'rows', and is empty.
+  auto mapVector = makeMapVector<int64_t, int64_t>({
+      {{2, 20}, {1, 10}},
+      {},
+      {{6, 60}, {5, 50}},
+  });
+  SelectivityVector rows(3);
+  rows.setValid(1, false);
+  rows.updateBounds();
 
-  MapVector::canonicalize(mapVector);
+  MapVector::canonicalize(mapVector, /*useStableSort=*/false, &rows);
   EXPECT_TRUE(mapVector->hasSortedKeys());
 
-  auto expected = makeNullableMapVector<int64_t, int64_t>({
-      {{{1, 10}, {2, 20}, {3, 30}}},
-      {{{0, 0}, {1, 10}, {2, 20}}},
-      {{{1, 10}, {2, 20}, {3, 30}}},
-      std::nullopt,
-      {{{4, 40}, {5, 50}}},
-  });
-  test::assertEqualVectors(expected, mapVector);
-  for (auto i = 0; i < mapVector->size(); ++i) {
-    if (mapVector->isNullAt(i)) {
-      continue;
-    }
-    const auto offset = mapVector->offsetAt(i);
-    const auto size = mapVector->sizeAt(i);
-    for (auto j = offset + 1; j < offset + size; ++j) {
-      EXPECT_LT(
-          mapVector->mapKeys()->compare(mapVector->mapKeys().get(), j - 1, j),
-          0);
-    }
-  }
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 2, 5, 6}), mapVector->mapKeys());
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({10, 20, 50, 60}), mapVector->mapValues());
+  EXPECT_EQ(mapVector->sizeAt(1), 0);
 }
 
 TEST_F(VectorTest, mapCanonicalize) {

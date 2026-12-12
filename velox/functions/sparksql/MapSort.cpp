@@ -15,9 +15,7 @@
  */
 #include "velox/functions/sparksql/MapSort.h"
 
-#include "velox/expression/DecodedArgs.h"
 #include "velox/expression/VectorFunction.h"
-#include "velox/vector/FlatMapVector.h"
 
 namespace facebook::velox::functions::sparksql {
 namespace {
@@ -36,48 +34,22 @@ class MapSortFunction : public exec::VectorFunction {
       exec::EvalCtx& context,
       VectorPtr& result) const override {
     VELOX_CHECK_EQ(args.size(), 1, "map_sort requires one argument");
-
-    exec::DecodedArgs decodedArgs(rows, args, context);
-    const auto* decodedMap = decodedArgs.at(0);
-    // A FlatMapVector has no entry offsets to sort. toMapVector() keeps its
-    // row numbers, so the decoded indices still apply to the converted map.
-    MapVectorPtr convertedMap;
-    if (decodedMap->base()->encoding() == VectorEncoding::Simple::FLAT_MAP) {
-      convertedMap =
-          decodedMap->base()->asUnchecked<FlatMapVector>()->toMapVector();
+    // The evaluator passes a function of one argument a flat or a constant
+    // input. A constant has one map, which is sorted once.
+    const auto& input = args[0];
+    if (input->isConstantEncoding()) {
+      const auto index = input->wrappedIndex(rows.begin());
+      SelectivityVector row(index + 1, false);
+      row.setValid(index, true);
+      row.updateBounds();
+      auto sorted = sortMaps(
+          BaseVector::wrappedVectorShared(input), row, outputType, context);
+      context.moveOrCopyResult(
+          BaseVector::wrapInConstant(rows.end(), index, sorted), rows, result);
+      return;
     }
-    const auto* baseMap =
-        convertedMap ? convertedMap.get() : decodedMap->base()->as<MapVector>();
-    VELOX_CHECK_NOT_NULL(
-        baseMap,
-        "map_sort not supported for encoding: {}",
-        decodedMap->base()->encoding());
-    const auto* rawOffsets = baseMap->rawOffsets();
-    const auto* rawSizes = baseMap->rawSizes();
-
-    // A map over the input's entries, one row per row. Rows can share entries,
-    // and canonicalize() then gives each row its own.
-    auto* pool = context.pool();
-    BufferPtr offsets = allocateOffsets(rows.end(), pool);
-    BufferPtr sizes = allocateSizes(rows.end(), pool);
-    auto* rawNewOffsets = offsets->asMutable<vector_size_t>();
-    auto* rawNewSizes = sizes->asMutable<vector_size_t>();
-    rows.applyToSelected([&](vector_size_t row) {
-      const auto index = decodedMap->index(row);
-      rawNewOffsets[row] = rawOffsets[index];
-      rawNewSizes[row] = rawSizes[index];
-    });
-    auto mapVector = std::make_shared<MapVector>(
-        pool,
-        outputType,
-        nullptr,
-        rows.end(),
-        offsets,
-        sizes,
-        baseMap->mapKeys(),
-        baseMap->mapValues());
-    MapVector::canonicalize(mapVector, /*useStableSort=*/true);
-    context.moveOrCopyResult(mapVector, rows, result);
+    context.moveOrCopyResult(
+        sortMaps(input, rows, outputType, context), rows, result);
   }
 
   static std::vector<std::shared_ptr<exec::FunctionSignature>> signatures() {
@@ -92,6 +64,51 @@ class MapSortFunction : public exec::VectorFunction {
             .argumentType("map(K,V)")
             .build(),
     };
+  }
+
+ private:
+  // Returns a map with the maps of 'input' in 'rows' sorted, and no entries in
+  // the other rows.
+  static MapVectorPtr sortMaps(
+      const VectorPtr& input,
+      const SelectivityVector& rows,
+      const TypePtr& outputType,
+      exec::EvalCtx& context) {
+    auto* pool = context.pool();
+    MapVectorPtr map;
+    if (input->encoding() == VectorEncoding::Simple::FLAT_MAP) {
+      // A FlatMapVector has no entry offsets to sort. Copy only the rows to
+      // sort into a MapVector.
+      map = BaseVector::create<MapVector>(outputType, rows.end(), pool);
+      map->copy(input.get(), rows, nullptr);
+    } else {
+      const auto* inputMap = input->as<MapVector>();
+      VELOX_CHECK_NOT_NULL(
+          inputMap,
+          "map_sort not supported for encoding: {}",
+          input->encoding());
+      // A map over the input's entries, with the offsets and sizes of the rows
+      // to sort.
+      BufferPtr offsets = allocateOffsets(rows.end(), pool);
+      BufferPtr sizes = allocateSizes(rows.end(), pool);
+      auto* rawOffsets = offsets->asMutable<vector_size_t>();
+      auto* rawSizes = sizes->asMutable<vector_size_t>();
+      rows.applyToSelected([&](vector_size_t row) {
+        rawOffsets[row] = inputMap->offsetAt(row);
+        rawSizes[row] = inputMap->sizeAt(row);
+      });
+      map = std::make_shared<MapVector>(
+          pool,
+          outputType,
+          nullptr,
+          rows.end(),
+          std::move(offsets),
+          std::move(sizes),
+          inputMap->mapKeys(),
+          inputMap->mapValues());
+    }
+    MapVector::canonicalize(map, /*useStableSort=*/true, &rows);
+    return map;
   }
 };
 } // namespace

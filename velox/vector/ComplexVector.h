@@ -716,11 +716,13 @@ class MapVector : public ArrayVectorBase {
   /// comparison and log time lookup.  This may only be done if there
   /// are no other references to 'map'. Checks that 'map' is uniquely
   /// referenced. This is guaranteed after construction or when
-  /// retrieving values from aggregation or join row containers. Maps may
-  /// share entries: each map then gets its own sorted copy of them.
+  /// retrieving values from aggregation or join row containers. If 'rows' is
+  /// not null, sorts only the maps in 'rows' and leaves the others as they
+  /// are, so they must already be sorted, for example empty.
   static void canonicalize(
       const std::shared_ptr<MapVector>& map,
-      bool useStableSort = false);
+      bool useStableSort = false,
+      const SelectivityVector* rows = nullptr);
 
   /// Returns indices into the map at 'index' such
   /// that keys[indices[i]] < keys[indices[i + 1]].
@@ -766,19 +768,8 @@ class MapVector : public ArrayVectorBase {
 
  private:
   // Returns true if the keys for map at 'index' are sorted from first
-  // to last in the type's collation order. 'keyIndices', if not null, maps
-  // entry offsets to indices in the keys.
-  bool isSorted(vector_size_t index, const vector_size_t* keyIndices) const;
-
-  // Returns true if the non-null maps list their entries in increasing offset
-  // order and no two maps share an entry.
-  bool hasOrderedDisjointEntries() const;
-
-  // Lays the entries of each non-null map out on their own, one map after
-  // another, and returns the indices in the keys and values of the new
-  // entries. Replaces the offsets and sizes, not the keys and values. Throws
-  // if the number of entries overflows vector_size_t.
-  BufferPtr separateEntries();
+  // to last in the type's collation order.
+  bool isSorted(vector_size_t index) const;
 
   // Copies 'ranges' from 'source', whose wrapped vector is a FlatMapVector.
   void copyFlatMapRanges(

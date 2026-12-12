@@ -31,8 +31,7 @@ namespace {
 class MapSortTest : public SparkFunctionBaseTest {
  protected:
   // Checks the keys and values of map_sort(input) in entry order, which
-  // comparing whole maps ignores. evaluate() peels a dictionary or constant
-  // input, so the input is also passed to map_sort directly, as is.
+  // comparing whole maps ignores, and that the result has sorted keys.
   void testMapSort(
       const VectorPtr& input,
       const VectorPtr& expectedKeys,
@@ -41,22 +40,14 @@ class MapSortTest : public SparkFunctionBaseTest {
     assertEqualVectors(expectedKeys, evaluate("map_keys(map_sort(c0))", data));
     assertEqualVectors(
         expectedValues, evaluate("map_values(map_sort(c0))", data));
-
-    // A direct call skips the removal of null rows.
-    for (vector_size_t row = 0; row < input->size(); ++row) {
-      if (input->isNullAt(row)) {
-        return;
-      }
-    }
-    auto result = applyMapSort(input);
-    ASSERT_TRUE(result->as<MapVector>()->hasSortedKeys());
-    auto sorted = makeRowVector({result});
-    assertEqualVectors(expectedKeys, evaluate("map_keys(c0)", sorted));
-    assertEqualVectors(expectedValues, evaluate("map_values(c0)", sorted));
+    auto result = evaluate("map_sort(c0)", data);
+    const auto* sorted = result->wrappedVector()->as<MapVector>();
+    ASSERT_NE(sorted, nullptr);
+    ASSERT_TRUE(sorted->hasSortedKeys());
   }
 
-  // Calls map_sort on 'input' directly, so a dictionary, constant or flat map
-  // input reaches it as is.
+  // Calls map_sort on 'input' directly. The evaluator peels a constant input,
+  // so this is how a constant reaches map_sort as is.
   VectorPtr applyMapSort(const VectorPtr& input) {
     core::QueryConfig config({});
     auto function =
@@ -220,6 +211,24 @@ TEST_F(MapSortTest, encodedInput) {
       makeArrayVectorFromJson<int32_t>({"[70, 80, 90]", "[70, 80, 90]"}));
 }
 
+TEST_F(MapSortTest, constantInput) {
+  auto map = makeMapVector(
+      {0, 2},
+      makeFlatVector<int32_t>({2, 1, 9, 7, 8}),
+      makeFlatVector<int32_t>({20, 10, 90, 70, 80}));
+  auto result = applyMapSort(BaseVector::wrapInConstant(3, 1, map));
+  ASSERT_TRUE(result->isConstantEncoding());
+  ASSERT_TRUE(result->wrappedVector()->as<MapVector>()->hasSortedKeys());
+  auto data = makeRowVector({result});
+  assertEqualVectors(
+      makeArrayVectorFromJson<int32_t>({"[7, 8, 9]", "[7, 8, 9]", "[7, 8, 9]"}),
+      evaluate("map_keys(c0)", data));
+  assertEqualVectors(
+      makeArrayVectorFromJson<int32_t>(
+          {"[70, 80, 90]", "[70, 80, 90]", "[70, 80, 90]"}),
+      evaluate("map_values(c0)", data));
+}
+
 TEST_F(MapSortTest, encodedKeysAndValues) {
   // Keys and values are dictionaries over their base vectors, and the values
   // have NULLs from the base and from the dictionary.
@@ -288,47 +297,6 @@ TEST_F(MapSortTest, flatMapFromMapFunction) {
   assertEqualVectors(
       makeArrayVectorFromJson<int64_t>({"[10, 20]", "[11, 21]"}),
       evaluate("map_values(map_sort(map(2, c0, 1, c1)))", data));
-}
-
-TEST_F(MapSortTest, overlappingEntries) {
-  // Row 0 has entries 0-2 and row 1 entries 1-3, so sorting one row in place
-  // would reorder the entries of the other.
-  auto map = std::make_shared<MapVector>(
-      pool(),
-      MAP(INTEGER(), INTEGER()),
-      nullptr,
-      2,
-      makeIndices({0, 1}),
-      makeIndices({3, 3}),
-      makeFlatVector<int32_t>({3, 1, 2, 0}),
-      makeFlatVector<int32_t>({30, 10, 20, 0}));
-  testMapSort(
-      map,
-      makeArrayVectorFromJson<int32_t>({"[1, 2, 3]", "[0, 1, 2]"}),
-      makeArrayVectorFromJson<int32_t>({"[10, 20, 30]", "[0, 10, 20]"}));
-}
-
-TEST_F(MapSortTest, totalSizeOverflow) {
-  // 4,295,000 rows that all share the same 1,000 entries. The total is
-  // 2^32 + 32,704, which would wrap to a small positive size.
-  constexpr vector_size_t kNumRows = 4'295'000;
-  constexpr vector_size_t kMapSize = 1'000;
-  auto offsets = allocateOffsets(kNumRows, pool());
-  auto sizes = allocateSizes(kNumRows, pool());
-  auto* rawSizes = sizes->asMutable<vector_size_t>();
-  std::fill(rawSizes, rawSizes + kNumRows, kMapSize);
-  auto map = std::make_shared<MapVector>(
-      pool(),
-      MAP(INTEGER(), INTEGER()),
-      nullptr,
-      kNumRows,
-      offsets,
-      sizes,
-      makeFlatVector<int32_t>(kMapSize, [](auto row) { return row; }),
-      makeFlatVector<int32_t>(kMapSize, [](auto row) { return row; }));
-  VELOX_ASSERT_THROW(
-      evaluate("map_sort(c0)", makeRowVector({map})),
-      "integer overflow: 2147483000 + 1000");
 }
 
 TEST_F(MapSortTest, partialRows) {

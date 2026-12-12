@@ -1421,67 +1421,18 @@ std::unique_ptr<SimpleVector<uint64_t>> MapVector::hashAll() const {
   VELOX_NYI();
 }
 
-bool MapVector::isSorted(vector_size_t index, const vector_size_t* keyIndices)
-    const {
+bool MapVector::isSorted(vector_size_t index) const {
   if (isNullAt(index)) {
     return true;
   }
   auto offset = rawOffsets_[index];
   auto size = rawSizes_[index];
-  const auto keyIndex = [&](vector_size_t i) {
-    return keyIndices ? keyIndices[i] : i;
-  };
-  for (auto i = offset + 1; i < offset + size; ++i) {
-    if (keys_->compare(keys_.get(), keyIndex(i - 1), keyIndex(i)) >= 0) {
+  for (auto i = 1; i < size; ++i) {
+    if (keys_->compare(keys_.get(), offset + i - 1, offset + i) >= 0) {
       return false;
     }
   }
   return true;
-}
-
-bool MapVector::hasOrderedDisjointEntries() const {
-  vector_size_t end{0};
-  for (auto i = 0; i < BaseVector::length_; ++i) {
-    if (isNullAt(i) || rawSizes_[i] == 0) {
-      continue;
-    }
-    if (rawOffsets_[i] < end) {
-      return false;
-    }
-    end = rawOffsets_[i] + rawSizes_[i];
-  }
-  return true;
-}
-
-BufferPtr MapVector::separateEntries() {
-  vector_size_t numEntries{0};
-  for (auto i = 0; i < BaseVector::length_; ++i) {
-    if (!isNullAt(i)) {
-      numEntries = checkedPlus<vector_size_t>(numEntries, rawSizes_[i]);
-    }
-  }
-  auto indices = allocateIndices(numEntries, BaseVector::pool_);
-  auto offsets = allocateOffsets(BaseVector::length_, BaseVector::pool_);
-  auto sizes = allocateSizes(BaseVector::length_, BaseVector::pool_);
-  auto* rawIndices = indices->asMutable<vector_size_t>();
-  auto* rawNewOffsets = offsets->asMutable<vector_size_t>();
-  auto* rawNewSizes = sizes->asMutable<vector_size_t>();
-  vector_size_t offset{0};
-  for (auto i = 0; i < BaseVector::length_; ++i) {
-    rawNewOffsets[i] = offset;
-    if (isNullAt(i)) {
-      continue;
-    }
-    const auto size = rawSizes_[i];
-    std::iota(rawIndices + offset, rawIndices + offset + size, rawOffsets_[i]);
-    rawNewSizes[i] = size;
-    offset += size;
-  }
-  offsets_ = std::move(offsets);
-  rawOffsets_ = offsets_->as<vector_size_t>();
-  sizes_ = std::move(sizes);
-  rawSizes_ = sizes_->as<vector_size_t>();
-  return indices;
 }
 
 void MapVector::setType(const TypePtr& type) {
@@ -1494,7 +1445,8 @@ void MapVector::setType(const TypePtr& type) {
 // static
 void MapVector::canonicalize(
     const std::shared_ptr<MapVector>& map,
-    bool useStableSort) {
+    bool useStableSort,
+    const SelectivityVector* rows) {
   if (map->sortedKeys_) {
     return;
   }
@@ -1503,18 +1455,11 @@ void MapVector::canonicalize(
   // since they are not mutated but rather transposed, which is
   // non-destructive.
   VELOX_CHECK_EQ(map.use_count(), 1);
-  // indices[i] is the index in the keys and values of the entry at i.
   BufferPtr indices;
-  vector_size_t* indicesRange = nullptr;
-  // Sorting the entries of rows that share them in place would reorder them
-  // for several rows at once. Give each row its own entries first.
-  if (!map->hasOrderedDisjointEntries()) {
-    indices = map->separateEntries();
-    indicesRange = indices->asMutable<vector_size_t>();
-  }
-  for (auto i = 0; i < map->BaseVector::length_; ++i) {
-    if (map->isSorted(i, indicesRange)) {
-      continue;
+  vector_size_t* indicesRange;
+  const auto sortRow = [&](vector_size_t i) {
+    if (map->isSorted(i)) {
+      return;
     }
     if (!indices) {
       indices = map->elementIndices();
@@ -1536,6 +1481,13 @@ void MapVector::canonicalize(
           [&](vector_size_t left, vector_size_t right) {
             return map->keys_->compare(map->keys_.get(), left, right) < 0;
           });
+    }
+  };
+  if (rows) {
+    rows->applyToSelected(sortRow);
+  } else {
+    for (auto i = 0; i < map->BaseVector::length_; ++i) {
+      sortRow(i);
     }
   }
   if (indices) {

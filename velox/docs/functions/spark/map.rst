@@ -94,7 +94,6 @@ Map Functions
     grouping or repartitioning by a map, see
     `Spark's InsertMapSortExpression <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/InsertMapSortExpression.scala>`_. ::
 
-        -- Function call examples (this function is not directly callable in Spark SQL).
         map_sort(map(3, 'c', 1, 'a', 2, 'b')) -- {1 -> 'a', 2 -> 'b', 3 -> 'c'}
         map_sort(map(array(1, 2), 'a', array(1), 'b')) -- {[1] -> 'b', [1, 2] -> 'a'}
 
