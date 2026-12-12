@@ -82,6 +82,8 @@ class ChunkStatsGroupV1::StreamIndex final : public index::StreamIndex {
   std::optional<uint32_t> chunkNullCount(uint32_t chunkIndex) const final;
 
   uint32_t rowCount() const final;
+  std::pair<uint32_t, uint32_t> chunkRange() const final;
+  uint32_t chunkEndRow(uint32_t chunkIndex) const final;
 
  private:
   // Keeps the backing V1 metadata alive for the lifetime of this index.
@@ -183,6 +185,28 @@ ChunkStatsGroupV1::StreamIndex::StreamIndex(
       startChunkOffset_(startChunkOffset),
       endChunkOffset_(endChunkOffset),
       streamSize_(streamSize) {}
+
+std::pair<uint32_t, uint32_t> ChunkStatsGroupV1::StreamIndex::chunkRange()
+    const {
+  const auto* root = asFlatBuffersRoot<serialization::StripeChunkStats>(
+      chunkStatsGroup_->metadata().content());
+  NIMBLE_CHECK_FILE_NOT_NULL(root->stream_chunk_rows());
+  NIMBLE_CHECK_FILE_NOT_NULL(root->stream_chunk_offsets());
+  NIMBLE_CHECK_FILE_LE(startChunkOffset_, endChunkOffset_);
+  NIMBLE_CHECK_FILE_LE(endChunkOffset_, root->stream_chunk_rows()->size());
+  NIMBLE_CHECK_FILE_LE(endChunkOffset_, root->stream_chunk_offsets()->size());
+  return {startChunkOffset_, endChunkOffset_};
+}
+
+uint32_t ChunkStatsGroupV1::StreamIndex::chunkEndRow(
+    uint32_t chunkIndex) const {
+  const auto [first, end] = chunkRange();
+  NIMBLE_CHECK_FILE_GE(chunkIndex, first);
+  NIMBLE_CHECK_FILE_LT(chunkIndex, end);
+  const auto* root = asFlatBuffersRoot<serialization::StripeChunkStats>(
+      chunkStatsGroup_->metadata().content());
+  return root->stream_chunk_rows()->Get(chunkIndex);
+}
 
 StreamIndex::~StreamIndex() = default;
 

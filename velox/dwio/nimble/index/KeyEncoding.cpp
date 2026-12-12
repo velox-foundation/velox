@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -302,6 +303,58 @@ class PrefixKeyEncoding::PrefixKeyCursor final : public KeyCursor {
     }
   }
 
+  // Walks the entries by their lengths alone, checking them as
+  // decodeEntryAt() would, then rebuilds scratch_ from the last entry that
+  // shares nothing so that it holds the last row's key.
+  bool nextPrefixEncoded(uint32_t maxRows, PrefixEncodedKeys& keys) override {
+    const uint32_t limit = std::min(maxRows, rowCount_ - row_);
+    previousKey_.assign(scratch_.view());
+    const char* const start = position_;
+    const char* position = position_;
+    const char* restart = nullptr;
+    uint64_t previousSize = scratch_.size();
+    uint32_t rows = 0;
+    while (rows < limit &&
+           static_cast<size_t>(end_ - position) >= 2 * sizeof(uint32_t)) {
+      const char* entry = position;
+      const char* lengths = position;
+      const uint32_t sharedPrefixLen = encoding::readUint32(lengths);
+      const uint32_t suffixLen = encoding::readUint32(lengths);
+      // An entry decodeEntryAt() would reject, or whose key overflows its
+      // 32-bit length, ends the entries.
+      if (sharedPrefixLen > previousSize ||
+          suffixLen > static_cast<uint64_t>(end_ - lengths) ||
+          uint64_t{sharedPrefixLen} + suffixLen >
+              std::numeric_limits<uint32_t>::max()) {
+        break;
+      }
+      if (sharedPrefixLen == 0) {
+        restart = entry;
+      }
+      position = lengths + suffixLen;
+      previousSize = uint64_t{sharedPrefixLen} + suffixLen;
+      ++rows;
+    }
+    if (rows > 0) {
+      const char* rebuild = start;
+      if (restart != nullptr) {
+        rebuild = restart;
+        scratch_.clear();
+      }
+      uint32_t rebuiltRow = 0;
+      while (rebuild < position) {
+        decodeEntryAt(rebuild, end_, rebuiltRow, scratch_);
+      }
+    }
+    position_ = position;
+    row_ += rows;
+    keys.previousKey = previousKey_;
+    keys.entries =
+        std::string_view{start, static_cast<size_t>(position - start)};
+    keys.rows = rows;
+    return true;
+  }
+
  private:
   const char* position_;
   const char* const end_;
@@ -311,6 +364,8 @@ class PrefixKeyEncoding::PrefixKeyCursor final : public KeyCursor {
   // decoding through it between next() calls, so any seek() or get() on the
   // same thread would otherwise clear it mid-walk.
   KeyScratch scratch_;
+  // The key before the entries nextPrefixEncoded() last returned.
+  std::string previousKey_;
 
   uint32_t row_;
   const uint32_t rowCount_;

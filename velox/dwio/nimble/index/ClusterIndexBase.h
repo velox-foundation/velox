@@ -160,6 +160,17 @@ class ClusterIndexBase : public IndexLookup {
     return numPartitions_;
   }
 
+  /// The last encoded key of a key chunk and the file-level row after it.
+  struct ChunkBound {
+    std::string_view lastKey;
+    uint64_t endRow;
+  };
+
+  /// Returns every key chunk's bound in key order when all partitions' metadata
+  /// is already loaded, or std::nullopt otherwise. Performs no metadata or
+  /// key-stream I/O; views stay valid for the lifetime of this index.
+  std::optional<std::vector<ChunkBound>> loadedChunkBounds() const;
+
   /// Returns the sort orders for each index column.
   const std::vector<SortOrder>& sortOrders() const {
     return sortOrders_;

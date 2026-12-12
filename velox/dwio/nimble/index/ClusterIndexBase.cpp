@@ -926,6 +926,26 @@ void ClusterIndexBase::initializePartition(
   partitions_[partitionId] = std::move(group);
 }
 
+std::optional<std::vector<ClusterIndexBase::ChunkBound>>
+ClusterIndexBase::loadedChunkBounds() const {
+  std::shared_lock l(mutex_);
+  std::vector<ChunkBound> bounds;
+  for (uint32_t partitionId = 0; partitionId < numPartitions_; ++partitionId) {
+    const auto* partition = partitions_[partitionId].get();
+    if (partition == nullptr) {
+      return std::nullopt;
+    }
+    const auto& chunkKeys = partition->chunkKeys();
+    const auto chunkRows = partition->chunkRows();
+    for (uint32_t chunk = 0; chunk < chunkKeys.size(); ++chunk) {
+      bounds.push_back(
+          {chunkKeys.Get(chunk)->string_view(),
+           uint64_t{partitionRows_[partitionId]} + chunkRows[chunk]});
+    }
+  }
+  return bounds;
+}
+
 const ClusterIndexBase::IndexPartitionBase* ClusterIndexBase::loadPartition(
     uint32_t partitionId) const {
   NIMBLE_CHECK_LT(partitionId, numPartitions_);
@@ -1228,6 +1248,7 @@ class ClusterIndexBase::IndexKeyCursor final : public KeyCursor {
       size_t maxKeys,
       std::vector<std::string_view>& keys,
       const BufferAllocator& bufferAllocator) override;
+  bool nextPrefixEncoded(uint32_t maxRows, PrefixEncodedKeys& keys) override;
 
   // Moves past the rows without reading their keys. Opens a key cursor of the
   // held chunk at the next row when the chunk holds it, which the chunk's
@@ -1396,6 +1417,23 @@ void ClusterIndexBase::IndexKeyCursor::next(
     nextRow_ += static_cast<uint32_t>(numRead);
     remainingKeys -= numRead;
   }
+}
+
+// The entries end at the chunk boundary, as the key cursor does.
+bool ClusterIndexBase::IndexKeyCursor::nextPrefixEncoded(
+    uint32_t maxRows,
+    PrefixEncodedKeys& keys) {
+  NIMBLE_CHECK(
+      hasNext(), "Cluster index iterator is exhausted at row {}", nextRow_);
+  if (cursor_ == nullptr || !cursor_->hasNext()) {
+    openChunkAt(nextRow_, /*decodedChunk=*/nullptr);
+  }
+  if (!cursor_->nextPrefixEncoded(
+          std::min(maxRows, endRow_ - nextRow_), keys)) {
+    return false;
+  }
+  nextRow_ += keys.rows;
+  return true;
 }
 
 void ClusterIndexBase::IndexKeyCursor::skip(size_t numKeys) {

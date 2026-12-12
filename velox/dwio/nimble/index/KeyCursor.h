@@ -16,11 +16,25 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string_view>
 #include <vector>
 
 namespace facebook::nimble::index {
+
+/// EXPERIMENTAL: The undecoded prefix-compressed entries of consecutive rows.
+/// Each entry is a little-endian uint32 shared-prefix length, a little-endian
+/// uint32 suffix length and the suffix: the row's key is the first
+/// shared-prefix bytes of the preceding row's key followed by the suffix.
+struct PrefixEncodedKeys {
+  /// The key of the row before the first entry (empty when the first entry
+  /// shares nothing).
+  std::string_view previousKey;
+  /// The entries of `rows` rows, back to back.
+  std::string_view entries;
+  uint32_t rows{0};
+};
 
 /// Forward cursor over encoded keys in row order.
 ///
@@ -60,6 +74,19 @@ class KeyCursor {
       next();
       --numKeys;
     }
+  }
+
+  /// EXPERIMENTAL: Returns in `keys` the undecoded entries of up to `maxRows`
+  /// next rows and advances past them, as that many next() calls would.
+  /// Returns false, and changes nothing, when the cursor's keys are not
+  /// prefix-compressed. `keys.rows` can be fewer than requested (as few as
+  /// zero): an entry whose lengths do not fit the encoded data ends the
+  /// entries, and next() then decodes it as usual. The views remain valid
+  /// until the next call on the cursor.
+  virtual bool nextPrefixEncoded(
+      uint32_t /*maxRows*/,
+      PrefixEncodedKeys& /*keys*/) {
+    return false;
   }
 };
 
