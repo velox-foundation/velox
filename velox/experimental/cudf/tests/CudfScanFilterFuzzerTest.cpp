@@ -301,8 +301,8 @@ class CudfScanFilterFuzzerTest : public CudfHiveConnectorTestBase {
               facebook::velox::exec::test::HiveConnectorTestBase::
                   allRegularColumns(rowType))
           .tableHandle(
-              std::make_shared<facebook::velox::connector::hive::
-                                   HiveTableHandle>(
+              std::make_shared<
+                  facebook::velox::connector::hive::HiveTableHandle>(
                   connectorId,
                   "fuzz",
                   std::move(filtersCopy),
@@ -325,19 +325,21 @@ class CudfScanFilterFuzzerTest : public CudfHiveConnectorTestBase {
       std::shared_ptr<facebook::velox::exec::Task> task;
       const auto actual = AssertQueryBuilder(gpuPlan)
                               .config(CudfConfig::kCudfEnabled, true)
-                              .split(facebook::velox::exec::Split(
-                                  makeCudfHiveConnectorSplit(filePath)))
+                              .split(
+                                  facebook::velox::exec::Split(
+                                      makeCudfHiveConnectorSplit(filePath)))
                               .copyResults(pool(), task);
       const bool gpu = wasCudfScanUsed(task, gpuPlan->id());
       const auto expected =
           AssertQueryBuilder(makePlan(kCpuHiveConnectorId))
               .config(CudfConfig::kCudfEnabled, false)
-              .split(facebook::velox::exec::Split(
-                  facebook::velox::connector::hive::HiveConnectorSplitBuilder(
-                      filePath)
-                      .connectorId(kCpuHiveConnectorId)
-                      .fileFormat(dwio::common::FileFormat::PARQUET)
-                      .build()))
+              .split(
+                  facebook::velox::exec::Split(
+                      facebook::velox::connector::hive::
+                          HiveConnectorSplitBuilder(filePath)
+                              .connectorId(kCpuHiveConnectorId)
+                              .fileFormat(dwio::common::FileFormat::PARQUET)
+                              .build()))
               .copyResults(pool());
       if (facebook::velox::exec::test::assertEqualResults(
               {expected}, {actual})) {
@@ -386,9 +388,8 @@ class CudfScanFilterFuzzerTest : public CudfHiveConnectorTestBase {
           [](const FilterCase& candidate) { return candidate.toString(); },
           rng);
       const auto selectPct = folly::Random::rand32(101, rng);
-      const auto startPct = selectPct < 100
-          ? folly::Random::rand32(100 - selectPct, rng)
-          : 0;
+      const auto startPct =
+          selectPct < 100 ? folly::Random::rand32(100 - selectPct, rng) : 0;
       common::SubfieldFilters filters;
       filters.emplace(
           common::Subfield(name),

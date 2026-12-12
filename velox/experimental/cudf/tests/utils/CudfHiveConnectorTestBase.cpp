@@ -109,6 +109,19 @@ void CudfHiveConnectorTestBase::resetCudfHiveConnector(
       hiveConnector->connectorId(), hiveConnector);
 }
 
+std::unique_ptr<facebook::velox::connector::ConnectorQueryCtx>
+CudfHiveConnectorTestBase::makeConnectorQueryCtx(
+    const facebook::velox::config::ConfigBase* sessionProperties) const {
+  return facebook::velox::connector::ConnectorQueryCtx::Builder()
+      .operatorPool(pool_.get())
+      .connectorPool(pool_.get())
+      .sessionProperties(sessionProperties)
+      .queryId("query.CudfHiveConnectorTestBase")
+      .taskId("task.CudfHiveConnectorTestBase")
+      .planNodeId("0")
+      .build();
+}
+
 std::vector<RowVectorPtr> CudfHiveConnectorTestBase::makeVectors(
     const RowTypePtr& rowType,
     int32_t numVectors,
@@ -172,10 +185,10 @@ void CudfHiveConnectorTestBase::writeWithVeloxWriter(
       filePath,
       {.shouldCreateParentDirectories = true,
        .shouldThrowOnFileAlreadyExists = false});
-  auto sink =
-      std::make_unique<dwio::common::WriteFileSink>(std::move(writeFile), filePath);
-  auto writerPool = rootPool_->addAggregateChild(
-      "CudfHiveConnectorTestBase.VeloxWriter");
+  auto sink = std::make_unique<dwio::common::WriteFileSink>(
+      std::move(writeFile), filePath);
+  auto writerPool =
+      rootPool_->addAggregateChild("CudfHiveConnectorTestBase.VeloxWriter");
   dwio::common::WriterOptions options;
   options.memoryPool = writerPool.get();
   facebook::velox::parquet::Writer writer(
@@ -184,17 +197,22 @@ void CudfHiveConnectorTestBase::writeWithVeloxWriter(
   writer.close();
 }
 
+bool CudfHiveConnectorTestBase::wasCudfDataSourceUsed(
+    const std::shared_ptr<facebook::velox::exec::Task>& task,
+    const core::PlanNodeId& planNodeId) {
+  return facebook::velox::exec::PlanNodeStats::extract(
+             task->taskStats(), planNodeId)
+      .hasCustomStat(
+          connector::hive::CudfHiveDataSource::kDwioStorageReadBytes);
+}
+
 bool CudfHiveConnectorTestBase::wasCudfScanUsed(
     const std::shared_ptr<facebook::velox::exec::Task>& task,
     const core::PlanNodeId& planNodeId) {
-  const auto planStats = facebook::velox::exec::toPlanStats(task->taskStats());
-  const auto& scanStats = planStats.at(planNodeId);
-  const bool adapterUsedCudf = scanStats.operatorStats.count("CudfToVelox") > 0;
-  const bool connectorUsedCudf =
-      scanStats.customStats.count(
-          std::string(
-              connector::hive::CudfHiveDataSource::kDwioStorageReadBytes)) > 0;
-  EXPECT_EQ(adapterUsedCudf, connectorUsedCudf);
+  const bool adapterUsedCudf = facebook::velox::exec::PlanNodeStats::extract(
+                                   task->taskStats(), planNodeId)
+                                   .operatorStats.count("CudfToVelox") > 0;
+  EXPECT_EQ(adapterUsedCudf, wasCudfDataSourceUsed(task, planNodeId));
   return adapterUsedCudf;
 }
 

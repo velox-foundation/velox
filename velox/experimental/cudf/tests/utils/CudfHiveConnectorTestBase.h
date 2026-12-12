@@ -22,6 +22,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 
 #include "velox/common/testutil/TempFilePath.h"
+#include "velox/connectors/Connector.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/exec/Operator.h"
@@ -60,6 +61,13 @@ class CudfHiveConnectorTestBase
       int32_t numVectors,
       int32_t rowsPerVector);
 
+  /// Returns a ConnectorQueryCtx that allocates from this fixture's pool and
+  /// hands a connector 'sessionProperties' as its catalog's session
+  /// properties. 'sessionProperties' must outlive the result.
+  std::unique_ptr<facebook::velox::connector::ConnectorQueryCtx>
+  makeConnectorQueryCtx(
+      const facebook::velox::config::ConfigBase* sessionProperties) const;
+
   using facebook::velox::exec::test::OperatorTestBase::assertQuery;
 
   /// Assumes plan has a single TableScan node.
@@ -87,12 +95,18 @@ class CudfHiveConnectorTestBase
       const std::string& filePath,
       const RowVectorPtr& input);
 
+  /// Returns whether the connector read the scan 'planNodeId' of 'task' with
+  /// the cuDF data source, the only one that reports kDwioStorageReadBytes. It
+  /// reports it only for bytes read from storage, so each scan reads a file no
+  /// earlier scan read, which is not yet cached.
+  static bool wasCudfDataSourceUsed(
+      const std::shared_ptr<facebook::velox::exec::Task>& task,
+      const core::PlanNodeId& planNodeId);
+
   /// Returns whether the scan 'planNodeId' of 'task' ran on the GPU, and
   /// expects the table scan adapter and the connector to agree on it. The
-  /// adapter adds a CudfToVelox operator after a GPU scan, and only the cuDF
-  /// data source reports kDwioStorageReadBytes. It reports it only for bytes
-  /// read from storage, so each scan reads a file no earlier scan read, which
-  /// is not yet cached.
+  /// adapter adds a CudfToVelox operator after a GPU scan whose consumer runs
+  /// on the CPU; see wasCudfDataSourceUsed() for the connector's side.
   static bool wasCudfScanUsed(
       const std::shared_ptr<facebook::velox::exec::Task>& task,
       const core::PlanNodeId& planNodeId);
