@@ -58,7 +58,9 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   ///  - 'outputType' is representable in cuDF,
   ///  - 'tableHandle' is a Hive table handle,
   ///  - no rows are sampled,
-  ///  - every subfield filter is on a top-level column the cuDF AST converts,
+  ///  - every subfield filter is on a top-level column whose type the cuDF
+  ///    AST converts that filter for. 'columnHandles' or the table schema
+  ///    give the type.
   ///  - the remaining filter folds to a constant or references a column, and
   ///  - cuDF evaluates the remaining filter.
   /// The filters are split and folded with 'connectorQueryCtx', and the
@@ -75,6 +77,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   static std::optional<std::string> cannotReadReason(
       const RowTypePtr& outputType,
       const ConnectorTableHandlePtr& tableHandle,
+      const ColumnHandleMap& columnHandles,
       const ConnectorQueryCtx& connectorQueryCtx);
 
   CudfHiveDataSource(
