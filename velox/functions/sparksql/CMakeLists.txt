@@ -46,6 +46,7 @@ velox_add_library(
   DecimalArithmetic.cpp
   DecimalCeil.cpp
   DecimalCompare.cpp
+  ElementAt.cpp
   Elt.cpp
   EncodeFunction.cpp
   FilterFunction.cpp
@@ -92,6 +93,7 @@ velox_add_library(
   DecimalArithmetic.h
   DecimalCeil.h
   DecimalUtil.h
+  ElementAt.h
   detail/DecimalArithmeticFunctions.h
   detail/DecimalCeilFunction.h
   Elt.h
