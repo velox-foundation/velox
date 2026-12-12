@@ -27,6 +27,7 @@
 #include "velox/experimental/cudf/expression/prestosql/DatePlusIntervalFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/SplitFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/UnixtimeFunctions.h"
+#include "velox/experimental/cudf/functions/GpuFunctionRegistry.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/FunctionSignature.h"
@@ -538,6 +539,13 @@ void registerPrestoFunctions(const std::string& prefix) {
       [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
         return prestosql::ToUnixtimeFunction::canEvaluate(expr);
       });
+
+  // Presto returns an integral value unchanged for a negative number of
+  // decimals.
+  registerIntegralRoundFunction(
+      prefix + "round", /*roundsToNegativeScale=*/false);
+
+  gpu_sfi::registerPrestoGpuFunctions(prefix);
 }
 
 } // namespace facebook::velox::cudf_velox
