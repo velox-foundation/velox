@@ -321,9 +321,7 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
   }
 
   static int64_t getSkippedStridesStat(const std::shared_ptr<Task>& task) {
-    VELOX_NYI(
-        "RuntimeStats not yet implemented for the cudf CudfHiveConnector");
-    // return getTableScanRuntimeStats(task)["skippedStrides"].sum;
+    return getTableScanRuntimeStat(task, "skippedStrides");
   }
 
   static int64_t getSkippedSplitsStat(const std::shared_ptr<Task>& task) {
@@ -343,31 +341,6 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
       ++iteration;
     }
     ASSERT_EQ(n, task->numFinishedDrivers());
-  }
-
-  void writeCompactDecimalParquet(
-      const std::shared_ptr<TempFilePath>& filePath,
-      const RowVectorPtr& vector,
-      std::optional<TimestampPrecision> timestampPrecision = std::nullopt) {
-    auto fs = filesystems::getFileSystem(filePath->getPath(), {});
-    auto writeFile = fs->openFileForWrite(
-        filePath->getPath(),
-        {.shouldCreateParentDirectories = true,
-         .shouldThrowOnFileAlreadyExists = false});
-    auto sink = std::make_unique<dwio::common::WriteFileSink>(
-        std::move(writeFile), filePath->getPath());
-    auto writerPool =
-        rootPool_->addAggregateChild("TableScanTest.ParquetWriter");
-    dwio::common::WriterOptions options;
-    options.memoryPool = writerPool.get();
-    auto parquetOptions = std::make_shared<parquet::ParquetWriterOptions>();
-    parquetOptions->enableStoreDecimalAsInteger = true;
-    parquetOptions->parquetWriteTimestampUnit = timestampPrecision;
-    options.formatSpecificOptions = std::move(parquetOptions);
-    parquet::Writer writer(
-        std::move(sink), options, writerPool, vector->rowType());
-    writer.write(vector);
-    writer.close();
   }
 
   void assertDecimalScanRoundTrip(
@@ -801,8 +774,11 @@ TEST_F(TableScanTest, abandonPreloadedSplits) {
 }
 
 // A filter that no row group can satisfy prunes every row group of the split,
-// leaving no row group passes to read.
+// leaving no row group passes to read, whether the host test or cuDF's
+// statistics pass rules them out.
 TEST_F(TableScanTest, filterPrunesAllRowGroups) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
   auto rowType = ROW({"c0"}, {BIGINT()});
   // One row group per vector, all holding values well below the filter bound.
   std::vector<RowVectorPtr> vectors = {
@@ -836,15 +812,470 @@ TEST_F(TableScanTest, filterPrunesAllRowGroups) {
                   .endTableScan()
                   .planNode();
 
-  auto task =
-      AssertQueryBuilder(duckDbQueryRunner_)
-          .plan(plan)
-          .splits(makeCudfHiveConnectorSplits({filePath}))
-          .assertResults(
-              fmt::format("SELECT c0 FROM tmp WHERE c0 = {}", kUnmatchedValue));
+  for (const auto* hostPruning : {"true", "false"}) {
+    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+    auto task =
+        AssertQueryBuilder(duckDbQueryRunner_)
+            .plan(plan)
+            .splits(makeCudfHiveConnectorSplits({filePath}))
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                CudfHiveConfig::kHostRowGroupPruningSession,
+                hostPruning)
+            .assertResults(
+                fmt::format(
+                    "SELECT c0 FROM tmp WHERE c0 = {}", kUnmatchedValue));
 
-  const auto planStats = PlanNodeStats::extract(task->taskStats(), plan->id());
-  EXPECT_EQ(planStats.outputRows, 0);
+    const auto planStats =
+        PlanNodeStats::extract(task->taskStats(), plan->id());
+    EXPECT_EQ(planStats.outputRows, 0);
+    EXPECT_EQ(getSkippedStridesStat(task), 3);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 0);
+    // cuDF's pass tests the three row groups only when the host test is off.
+    EXPECT_EQ(
+        getTableScanRuntimeStat(
+            task, CudfHiveDataSource::kCudfStatsTestedStrides),
+        std::string_view(hostPruning) == "true" ? 0 : 3);
+  }
+}
+
+// The session property switches between the host row-group test and cuDF's
+// statistics pass. Both keep the same row groups, so a scan returns the same
+// rows and reports the same skippedStrides and processedStrides either way,
+// and cuDF's pass tests no row group when the host decides them all.
+// CudfRowGroupPruningTest checks the decisions type by type against cuDF's
+// pass.
+TEST_F(TableScanTest, hostRowGroupPruning) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
+  const auto rowType = ROW({{"c0", BIGINT()}, {"c1", DOUBLE()}});
+  // One row group per vector; two files.
+  std::vector<RowVectorPtr> vectors;
+  for (int group = 0; group < 3; ++group) {
+    const int64_t base = 3 * group + 1;
+    vectors.push_back(makeRowVector(
+        rowType->names(),
+        {makeFlatVector<int64_t>({base, base + 1, base + 2}),
+         makeFlatVector<double>(
+             {static_cast<double>(base),
+              static_cast<double>(base + 1),
+              static_cast<double>(base + 2)})}));
+  }
+  const auto filePaths = makeFilePaths(2);
+  for (const auto& filePath : filePaths) {
+    writeToFile(filePath->getPath(), vectors);
+  }
+  std::vector<RowVectorPtr> allVectors = vectors;
+  allVectors.insert(allVectors.end(), vectors.begin(), vectors.end());
+  createDuckDbTable(allVectors);
+
+  struct TestCase {
+    std::string name;
+    common::SubfieldFilters filters;
+    std::string duckDbFilter;
+    int64_t expectedSkippedStrides;
+  };
+  std::vector<TestCase> testCases;
+  testCases.push_back(
+      {"overlapping every row group",
+       SubfieldFiltersBuilder()
+           .add("c0", std::make_unique<common::BigintRange>(0, 100, false))
+           .build(),
+       "c0 BETWEEN 0 AND 100",
+       0});
+  // The bound is the maximum of the first row group of each file.
+  testCases.push_back(
+      {"double above an exclusive bound",
+       SubfieldFiltersBuilder()
+           .add(
+               "c1",
+               std::make_unique<common::DoubleRange>(
+                   3.0, false, true, 0.0, true, false, false))
+           .build(),
+       "c1 > 3.0",
+       2});
+
+  for (const auto& testCase : testCases) {
+    for (const auto* hostPruning : {"true", "false"}) {
+      SCOPED_TRACE(
+          fmt::format("{}, host pruning {}", testCase.name, hostPruning));
+      common::SubfieldFilters filters;
+      for (const auto& [subfield, filter] : testCase.filters) {
+        filters.emplace(subfield.clone(), filter->clone());
+      }
+      auto plan = PlanBuilder()
+                      .startTableScan()
+                      .outputType(rowType)
+                      .tableHandle(makeTableHandle(
+                          "parquet_table", rowType, std::move(filters)))
+                      .assignments(
+                          facebook::velox::exec::test::HiveConnectorTestBase::
+                              allRegularColumns(rowType))
+                      .endTableScan()
+                      .planNode();
+      auto task =
+          AssertQueryBuilder(duckDbQueryRunner_)
+              .plan(plan)
+              .splits(makeCudfHiveConnectorSplits(filePaths))
+              .connectorSessionProperty(
+                  kCudfHiveConnectorId,
+                  CudfHiveConfig::kHostRowGroupPruningSession,
+                  hostPruning)
+              .assertResults(
+                  "SELECT c0, c1 FROM tmp WHERE " + testCase.duckDbFilter);
+      EXPECT_EQ(getSkippedStridesStat(task), testCase.expectedSkippedStrides);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(task, "processedStrides"),
+          6 - testCase.expectedSkippedStrides);
+      // The host decides every filter here, so cuDF's pass runs only when the
+      // host test is off, over the six row groups of the two files.
+      EXPECT_EQ(
+          getTableScanRuntimeStat(
+              task, CudfHiveDataSource::kCudfStatsTestedStrides),
+          std::string_view(hostPruning) == "true" ? 0 : 6);
+    }
+  }
+}
+
+// A filter the host decides prunes beside one it leaves to cuDF's pass, here
+// on a decimal the file stores at a smaller scale than the table. cuDF's pass
+// tests every row group of the split, as it does without the host test.
+TEST_F(TableScanTest, hostRowGroupPruningBesideCudf) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
+  const auto rowType = ROW({"c0", "c1"}, {DECIMAL(12, 4), BIGINT()});
+  // Three row groups in one file; c0 is stored as DECIMAL(9, 2).
+  std::vector<RowVectorPtr> fileVectors;
+  std::vector<RowVectorPtr> duckDbVectors;
+  for (int group = 0; group < 3; ++group) {
+    const int64_t base = 3 * group + 1;
+    const auto c1 = makeFlatVector<int64_t>({base, base + 1, base + 2});
+    fileVectors.push_back(makeRowVector(
+        rowType->names(),
+        {makeFlatVector<int64_t>(
+             {100 * base, 100 * (base + 1), 100 * (base + 2)}, DECIMAL(9, 2)),
+         c1}));
+    duckDbVectors.push_back(makeRowVector(
+        rowType->names(),
+        {makeFlatVector<int64_t>(
+             {10'000 * base, 10'000 * (base + 1), 10'000 * (base + 2)},
+             DECIMAL(12, 4)),
+         c1}));
+  }
+  auto filePath = TempFilePath::create();
+  writeCompactDecimalParquet(filePath, fileVectors);
+  createDuckDbTable(duckDbVectors);
+
+  for (const auto* hostPruning : {"true", "false"}) {
+    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+    // The host rules the first row group out by c1; cuDF's pass, the last by
+    // c0.
+    auto plan =
+        PlanBuilder()
+            .startTableScan()
+            .outputType(rowType)
+            .tableHandle(makeTableHandle(
+                "parquet_table",
+                rowType,
+                SubfieldFiltersBuilder()
+                    .add(
+                        "c0",
+                        std::make_unique<common::BigintRange>(
+                            10'000, 60'000, false))
+                    .add(
+                        "c1",
+                        std::make_unique<common::BigintRange>(4, 100, false))
+                    .build()))
+            .assignments(
+                facebook::velox::exec::test::HiveConnectorTestBase::
+                    allRegularColumns(rowType))
+            .endTableScan()
+            .planNode();
+    auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                    .plan(plan)
+                    .splits(makeCudfHiveConnectorSplits({filePath}))
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kHostRowGroupPruningSession,
+                        hostPruning)
+                    .assertResults(
+                        "SELECT c0, c1 FROM tmp WHERE c0 BETWEEN 1.0000 AND "
+                        "6.0000 AND c1 BETWEEN 4 AND 100");
+    EXPECT_EQ(getSkippedStridesStat(task), 2);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(
+            task, CudfHiveDataSource::kCudfStatsTestedStrides),
+        3);
+  }
+}
+
+// A comparison on a TIMESTAMP column is left to cuDF's statistics pass, which
+// tests it at the unit the split reads the column at, with the filter's bounds
+// rounded to that unit. The bounds as the footer stores them decide
+// differently in both files here.
+TEST_F(TableScanTest, hostRowGroupPruningLeavesTimestampsToCudf) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+
+  const auto scan = [&](const std::shared_ptr<TempFilePath>& filePath,
+                        const RowTypePtr& rowType,
+                        const std::string& column,
+                        const common::Filter& filter,
+                        const char* hostPruning,
+                        std::shared_ptr<Task>& task) {
+    auto plan =
+        PlanBuilder()
+            .startTableScan()
+            .outputType(rowType)
+            .tableHandle(makeTableHandle(
+                "parquet_table",
+                rowType,
+                SubfieldFiltersBuilder().add(column, filter.clone()).build()))
+            .assignments(
+                facebook::velox::exec::test::HiveConnectorTestBase::
+                    allRegularColumns(rowType))
+            .endTableScan()
+            .planNode();
+    return AssertQueryBuilder(plan)
+        .splits(makeCudfHiveConnectorSplits({filePath}))
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            CudfHiveConfig::kHostRowGroupPruningSession,
+            hostPruning)
+        .copyResults(pool(), task);
+  };
+
+  // No value of a millisecond file equals 3 s + 1 us, so cuDF's pass rules out
+  // every row group, also the one whose bounds span that value.
+  {
+    config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
+    const auto rowType = ROW("ts", TIMESTAMP());
+    std::vector<RowVectorPtr> vectors;
+    for (const int64_t seconds : {1, 3, 5}) {
+      vectors.push_back(makeRowVector(
+          {"ts"},
+          {makeFlatVector<Timestamp>(
+              {Timestamp(seconds, 0), Timestamp(seconds + 1, 0)})}));
+    }
+    auto filePath = TempFilePath::create();
+    writeToFile(filePath->getPath(), vectors);
+    const auto filter = common::Filter::equal(Timestamp(3, 1'000));
+    for (const auto* hostPruning : {"true", "false"}) {
+      SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+      std::shared_ptr<Task> task;
+      const auto result =
+          scan(filePath, rowType, "ts", *filter, hostPruning, task);
+      EXPECT_EQ(result->size(), 0);
+      EXPECT_EQ(getSkippedStridesStat(task), 3);
+      EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 0);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(
+              task, CudfHiveDataSource::kCudfStatsTestedStrides),
+          3);
+    }
+  }
+
+  // A file with an INT96 column has all its timestamps read as microseconds.
+  // The values of its nanosecond column lie within the microsecond after
+  // 00:00:02, so they are read as 00:00:02 and cuDF's pass keeps their row
+  // group for int64 <= 00:00:02.
+  {
+    // The nanosecond unit is for writing the file only.
+    config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+    const auto input = makeRowVector(
+        {"int96", "int64"},
+        {makeFlatVector<Timestamp>(
+             {Timestamp(1, 0), Timestamp(1, 0), Timestamp(1, 0)}),
+         makeFlatVector<Timestamp>(
+             {Timestamp(2, 100), Timestamp(2, 500), Timestamp(2, 900)})});
+    const auto stream = cudf::get_default_stream();
+    const auto table = with_arrow::toCudfTable(
+        input, pool(), stream, cudf::get_current_device_resource_ref());
+    cudf::io::table_input_metadata metadata(table->view());
+    metadata.column_metadata[0].set_name("int96").set_int96_timestamps(true);
+    metadata.column_metadata[1].set_name("int64");
+    auto filePath = TempFilePath::create();
+    cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(
+            cudf::io::sink_info{filePath->getPath()}, table->view())
+            .metadata(metadata)
+            .build(),
+        stream);
+    config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+    const auto filter = common::Filter::lessThanOrEqual(Timestamp(2, 0));
+    const auto expected = makeRowVector(
+        {"int96", "int64"},
+        {input->childAt(0),
+         makeFlatVector<Timestamp>(
+             {Timestamp(2, 0), Timestamp(2, 0), Timestamp(2, 0)})});
+    for (const auto* hostPruning : {"true", "false"}) {
+      SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+      std::shared_ptr<Task> task;
+      const auto result =
+          scan(filePath, input->rowType(), "int64", *filter, hostPruning, task);
+      assertEqualResults({expected}, {result});
+      EXPECT_EQ(getSkippedStridesStat(task), 0);
+      EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(
+              task, CudfHiveDataSource::kCudfStatsTestedStrides),
+          1);
+    }
+  }
+}
+
+// Each byte-range split of a file tests its own row groups only, so the
+// strides reported over all splits add up to the file's row groups.
+TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
+  const auto rowType = ROW("c0", BIGINT());
+  // Six row groups of ascending values, each much larger than the footer, so
+  // that every third of the file holds the first byte of a row group.
+  constexpr int64_t kRowsPerGroup = 1'000;
+  std::vector<RowVectorPtr> vectors;
+  for (int64_t group = 0; group < 6; ++group) {
+    vectors.push_back(makeRowVector(
+        {"c0"}, {makeFlatVector<int64_t>(kRowsPerGroup, [&](auto row) {
+          return group * kRowsPerGroup + row + 1;
+        })}));
+  }
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), vectors);
+  createDuckDbTable(vectors);
+  const uint64_t fileSize = fs::file_size(filePath->getPath());
+  const uint64_t third = fileSize / 3;
+  const auto makeSplit = [&](uint64_t index) {
+    return makeCudfHiveConnectorSplit(
+        filePath->getPath(),
+        index * third,
+        index < 2 ? third : fileSize - 2 * third);
+  };
+
+  // The filter keeps the third and the fourth row group.
+  constexpr int64_t kLower = 2 * kRowsPerGroup + 1;
+  constexpr int64_t kUpper = 4 * kRowsPerGroup;
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .outputType(rowType)
+                  .tableHandle(makeTableHandle(
+                      "parquet_table",
+                      rowType,
+                      SubfieldFiltersBuilder()
+                          .add(
+                              "c0",
+                              std::make_unique<common::BigintRange>(
+                                  kLower, kUpper, false))
+                          .build()))
+                  .assignments(
+                      facebook::velox::exec::test::HiveConnectorTestBase::
+                          allRegularColumns(rowType))
+                  .endTableScan()
+                  .planNode();
+
+  // Every split owns a row group, which cuDF's pass tests when the host test
+  // is off. The scans below would otherwise cover a single split.
+  for (uint64_t index = 0; index < 3; ++index) {
+    SCOPED_TRACE(fmt::format("split {}", index));
+    std::shared_ptr<Task> task;
+    AssertQueryBuilder(plan)
+        .split(Split(makeSplit(index)))
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            CudfHiveConfig::kHostRowGroupPruningSession,
+            "false")
+        .countResults(task);
+    EXPECT_GT(
+        getTableScanRuntimeStat(
+            task, CudfHiveDataSource::kCudfStatsTestedStrides),
+        0);
+  }
+
+  for (const auto* hostPruning : {"true", "false"}) {
+    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+    auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                    .plan(plan)
+                    .splits({makeSplit(0), makeSplit(1), makeSplit(2)})
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kHostRowGroupPruningSession,
+                        hostPruning)
+                    .assertResults(
+                        fmt::format(
+                            "SELECT c0 FROM tmp WHERE c0 BETWEEN {} AND {}",
+                            kLower,
+                            kUpper));
+    EXPECT_EQ(getSkippedStridesStat(task), 4);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 2);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(
+            task, CudfHiveDataSource::kCudfStatsTestedStrides),
+        std::string_view(hostPruning) == "true" ? 0 : 6);
+  }
+}
+
+// With file column names read as lower case, cuDF's reader finds the column
+// of a table name whatever its case, and so does the host row-group test: a
+// filter on such a column prunes the same row groups either way.
+TEST_F(TableScanTest, hostRowGroupPruningMixedCaseTableNames) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
+  const auto rowType = ROW("C0", BIGINT());
+  // Three row groups of three ascending values.
+  std::vector<RowVectorPtr> vectors;
+  for (int group = 0; group < 3; ++group) {
+    const int64_t base = 3 * group + 1;
+    vectors.push_back(makeRowVector(
+        {"C0"}, {makeFlatVector<int64_t>({base, base + 1, base + 2})}));
+  }
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), vectors);
+  createDuckDbTable(vectors);
+
+  auto plan =
+      PlanBuilder()
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle(
+              "parquet_table",
+              rowType,
+              SubfieldFiltersBuilder()
+                  .add("C0", std::make_unique<common::BigintRange>(4, 6, false))
+                  .build()))
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+  for (const auto* hostPruning : {"true", "false"}) {
+    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+    auto task =
+        AssertQueryBuilder(duckDbQueryRunner_)
+            .plan(plan)
+            .splits(makeCudfHiveConnectorSplits({filePath}))
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                CudfHiveConfig::kHostRowGroupPruningSession,
+                hostPruning)
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                facebook::velox::connector::hive::HiveConfig::
+                    kFileColumnNamesReadAsLowerCaseSession,
+                "true")
+            .assertResults("SELECT C0 FROM tmp WHERE C0 BETWEEN 4 AND 6");
+    EXPECT_EQ(getSkippedStridesStat(task), 2);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(
+            task, CudfHiveDataSource::kCudfStatsTestedStrides),
+        std::string_view(hostPruning) == "true" ? 0 : 3);
+  }
 }
 
 // Table schemas use lowercase names while the file keeps mixed-case names. The
@@ -2143,12 +2574,17 @@ TEST_F(TableScanTest, countStarNoProjectedColumns) {
                           filePath->getPath(), start, length)))
                       .copyResults(pool_.get(), task);
     EXPECT_EQ(result->size(), 1);
-    // A footer-only scan reads no column chunks.
+    const auto numRows =
+        result->childAt(0)->as<SimpleVector<int64_t>>()->valueAt(0);
+    // A footer-only scan reads no column chunks, and counts each of the
+    // split's row groups, of 1,000 rows, as processed.
     if (plan == countStarPlan) {
       EXPECT_LT(
           getTableScanRuntimeStat(task, io::kStorageReadBytes), fileSize / 4);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(task, "processedStrides"), numRows / 1'000);
     }
-    return result->childAt(0)->as<SimpleVector<int64_t>>()->valueAt(0);
+    return numRows;
   };
 
   // A split owns only the row groups that start inside its byte range, so a
