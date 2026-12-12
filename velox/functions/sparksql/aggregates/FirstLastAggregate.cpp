@@ -17,6 +17,7 @@
 #include <string>
 
 #include "velox/expression/FunctionSignature.h"
+#include "velox/functions/lib/aggregates/BaseRows.h"
 #include "velox/functions/lib/aggregates/SimpleNumericAggregate.h"
 #include "velox/functions/lib/aggregates/SingleValueAccumulator.h"
 
@@ -114,7 +115,11 @@ class FirstLastAggregateBase
         rowVector->childrenSize(),
         2,
         "intermediate results must have 2 children");
-    this->decodedValue_.decode(*rowVector->childAt(0), rows);
+    // The merge reads the payload at the base rows of the intermediates.
+    SelectivityVector baseRowsHolder;
+    this->decodedValue_.decode(
+        *rowVector->childAt(0),
+        *getBaseRows(this->decodedIntermediates_, rows, baseRowsHolder));
   }
 
   void initializeNewGroupsInternal(

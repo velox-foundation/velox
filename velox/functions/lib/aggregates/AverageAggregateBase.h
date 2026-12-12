@@ -16,6 +16,7 @@
 #pragma once
 
 #include "velox/exec/Aggregate.h"
+#include "velox/functions/lib/aggregates/BaseRows.h"
 #include "velox/functions/lib/aggregates/DecimalAggregate.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/vector/ComplexVector.h"
@@ -25,42 +26,6 @@
 namespace facebook::velox::functions::aggregate {
 
 namespace {
-
-/// Translate selected rows of decoded to the corresponding rows of its base
-/// vector.
-SelectivityVector translateToInnerRows(
-    const DecodedVector& decoded,
-    const SelectivityVector& rows) {
-  VELOX_DCHECK(!decoded.isIdentityMapping());
-  if (decoded.isConstantMapping()) {
-    auto constantIndex = decoded.index(rows.begin());
-    SelectivityVector baseRows{constantIndex + 1, false};
-    baseRows.setValid(constantIndex, true);
-    baseRows.updateBounds();
-    return baseRows;
-  } else {
-    SelectivityVector baseRows{decoded.base()->size(), false};
-    rows.applyToSelected(
-        [&](auto row) { baseRows.setValid(decoded.index(row), true); });
-    baseRows.updateBounds();
-    return baseRows;
-  }
-}
-
-/// Return the selected rows of the base vector of decoded corresponding to
-/// rows. If decoded is not identify mapping, baseRowsHolder contains the
-/// selected base rows. Otherwise, baseRowsHolder is unset.
-const SelectivityVector* getBaseRows(
-    const DecodedVector& decoded,
-    const SelectivityVector& rows,
-    SelectivityVector& baseRowsHolder) {
-  const SelectivityVector* baseRows = &rows;
-  if (!decoded.isIdentityMapping() && rows.hasSelections()) {
-    baseRowsHolder = translateToInnerRows(decoded, rows);
-    baseRows = &baseRowsHolder;
-  }
-  return baseRows;
-}
 
 template <typename TSum>
 struct SumCount {

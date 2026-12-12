@@ -20,6 +20,7 @@
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/functions/lib/KllSketch.h"
+#include "velox/functions/lib/aggregates/BaseRows.h"
 #include "velox/vector/ConstantVector.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/FlatVector.h"
@@ -764,18 +765,8 @@ class ApproxPercentileAggregateBase : public exec::Aggregate {
       VELOX_CHECK(rowVec);
     }
 
-    const SelectivityVector* baseRows = &rows;
-    SelectivityVector innerRows{rowVec->size(), false};
-    if (!decoded.isIdentityMapping()) {
-      if (decoded.isConstantMapping()) {
-        innerRows.setValid(decoded.index(0), true);
-        innerRows.updateBounds();
-      } else {
-        velox::translateToInnerRows(
-            rows, decoded.indices(), decoded.nulls(&rows), innerRows);
-      }
-      baseRows = &innerRows;
-    }
+    SelectivityVector baseRowsHolder;
+    const auto* baseRows = getBaseRows(decoded, rows, baseRowsHolder);
 
     DecodedVector percentiles(
         *rowVec->childAt(static_cast<int>(Idx::kPercentiles)), *baseRows);

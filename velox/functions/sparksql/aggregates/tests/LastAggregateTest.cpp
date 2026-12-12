@@ -40,6 +40,65 @@ class LastAggregateTest : public aggregate::test::AggregationTestBase {
     return AggregationTester(*this).disableIncremental();
   }
 
+  // A spark_last aggregate with one initialized group.
+  struct LastAggregateGroup {
+    std::unique_ptr<exec::Aggregate> aggregate;
+    std::unique_ptr<exec::RowContainer> rowContainer;
+    char* group;
+  };
+
+  // Creates spark_last for 'step' over values of 'type'.
+  LastAggregateGroup makeLastAggregateGroup(
+      core::AggregationNode::Step step,
+      const TypePtr& type) {
+    const auto intermediateType = ROW({type, BOOLEAN()});
+    const core::QueryConfig queryConfig({});
+    auto aggregate = exec::Aggregate::create(
+        "spark_last",
+        step,
+        {exec::isRawInput(step) ? type : intermediateType},
+        type,
+        queryConfig,
+        /*constantInputs=*/{});
+    auto rowContainer = std::make_unique<exec::RowContainer>(
+        /*keyTypes=*/std::vector<TypePtr>{},
+        std::vector<exec::Accumulator>{
+            exec::Accumulator{aggregate.get(), intermediateType}},
+        /*dependentTypes=*/std::vector<TypePtr>{},
+        pool(),
+        exec::RowContainer::Options{});
+    aggregate->setAllocator(&rowContainer->stringAllocator());
+    aggregate->setOffsets(
+        rowContainer->columnAt(0), rowContainer->rowSizeOffset());
+
+    auto* group = rowContainer->newRow();
+    const std::vector<vector_size_t> indices{0};
+    aggregate->initializeNewGroups(&group, indices);
+    return {std::move(aggregate), std::move(rowContainer), group};
+  }
+
+  // Adds the intermediate results in 'rows' of 'input' to the group.
+  static void addIntermediateResults(
+      LastAggregateGroup& last,
+      const VectorPtr& input,
+      const SelectivityVector& rows,
+      bool singleGroup) {
+    if (singleGroup) {
+      last.aggregate->addSingleGroupIntermediateResults(
+          last.group, rows, {input}, /*mayPushdown=*/false);
+    } else {
+      std::vector<char*> groups(rows.end(), last.group);
+      last.aggregate->addIntermediateResults(
+          groups.data(), rows, {input}, /*mayPushdown=*/false);
+    }
+  }
+
+  VectorPtr extractValue(LastAggregateGroup& last) {
+    auto result = BaseVector::create(last.aggregate->resultType(), 1, pool());
+    last.aggregate->extractValues(&last.group, 1, &result);
+    return result;
+  }
+
   template <typename T>
   void testAggregate() {
     {
@@ -523,46 +582,79 @@ TEST_F(LastAggregateTest, releasesValueOnNullIntermediate) {
   const auto nullIntermediate =
       makeRowVector(intermediate->children(), [](auto) { return true; });
   const SelectivityVector rows(1);
-  const std::vector<vector_size_t> indices{0};
-  const core::QueryConfig queryConfig({});
 
   for (const bool singleGroup : {false, true}) {
     SCOPED_TRACE(singleGroup ? "single group" : "grouped");
-    auto aggregate = exec::Aggregate::create(
-        "spark_last",
-        core::AggregationNode::Step::kSingle,
-        {VARCHAR()},
-        VARCHAR(),
-        queryConfig,
-        /*constantInputs=*/{});
-    exec::RowContainer groupRows(
-        /*keyTypes=*/{},
-        {exec::Accumulator{aggregate.get(), intermediate->type()}},
-        /*dependentTypes=*/{},
-        pool(),
-        exec::RowContainer::Options{});
-    aggregate->setAllocator(&groupRows.stringAllocator());
-    aggregate->setOffsets(groupRows.columnAt(0), groupRows.rowSizeOffset());
+    auto last =
+        makeLastAggregateGroup(core::AggregationNode::Step::kSingle, VARCHAR());
+    addIntermediateResults(last, intermediate, rows, singleGroup);
+    ASSERT_GT(last.rowContainer->stringAllocator().currentBytes(), 0);
+    addIntermediateResults(last, nullIntermediate, rows, singleGroup);
+    EXPECT_EQ(last.rowContainer->stringAllocator().currentBytes(), 0);
+    EXPECT_TRUE(extractValue(last)->isNullAt(0));
+  }
+}
 
-    auto* group = groupRows.newRow();
-    aggregate->initializeNewGroups(&group, indices);
-    auto addIntermediate = [&](const VectorPtr& input) {
-      if (singleGroup) {
-        aggregate->addSingleGroupIntermediateResults(
-            group, rows, {input}, /*mayPushdown=*/false);
-      } else {
-        aggregate->addIntermediateResults(
-            &group, rows, {input}, /*mayPushdown=*/false);
-      }
-    };
+TEST_F(LastAggregateTest, mergesWrappedIntermediatePayload) {
+  const auto reverseIndices = makeIndices({1, 0});
+  const auto payload = wrapInDictionary(
+      makeIndices({0, 1}),
+      wrapInDictionary(reverseIndices, makeFlatVector<int64_t>({14, 27})));
+  const auto intermediate =
+      makeRowVector({payload, makeFlatVector<bool>({true, true})});
 
-    addIntermediate(intermediate);
-    ASSERT_GT(groupRows.stringAllocator().currentBytes(), 0);
-    addIntermediate(nullIntermediate);
-    EXPECT_EQ(groupRows.stringAllocator().currentBytes(), 0);
-    auto result = BaseVector::create(VARCHAR(), 1, pool());
-    aggregate->extractValues(&group, 1, &result);
-    EXPECT_TRUE(result->isNullAt(0));
+  // Outer row 1 maps to payload row 0 in both wrapped inputs.
+  SelectivityVector rows(2, false);
+  rows.setValid(1, true);
+  rows.updateBounds();
+  const auto dictionary = wrapInDictionary(reverseIndices, intermediate);
+  const auto constant = BaseVector::wrapInConstant(2, 0, intermediate);
+  for (const auto& input : {dictionary, constant}) {
+    SCOPED_TRACE(input->isConstantEncoding() ? "constant" : "dictionary");
+    for (const bool singleGroup : {false, true}) {
+      SCOPED_TRACE(singleGroup ? "single group" : "grouped");
+      auto last =
+          makeLastAggregateGroup(core::AggregationNode::Step::kFinal, BIGINT());
+      addIntermediateResults(last, input, rows, singleGroup);
+      const auto result = extractValue(last);
+      ASSERT_FALSE(result->isNullAt(0));
+      EXPECT_EQ(result->asFlatVector<int64_t>()->valueAt(0), 27);
+    }
+  }
+}
+
+TEST_F(LastAggregateTest, mergesNullWrappedIntermediatePayload) {
+  // The dictionary adds a null at payload row 1 and maps payload rows 0 and 2
+  // to a null in the leaf.
+  const auto payload = BaseVector::wrapInDictionary(
+      makeNulls({false, true, false}),
+      makeIndices({0, 1, 0}),
+      3,
+      makeNullableFlatVector<int64_t>({std::nullopt, 27}));
+  const auto intermediate =
+      makeRowVector({payload, makeFlatVector<bool>({true, true, true})});
+
+  // The selected row maps to payload row 0, below rows.end(), or to payload
+  // row 2, past rows.end().
+  SelectivityVector belowEnd(2, false);
+  belowEnd.setValid(1, true);
+  belowEnd.updateBounds();
+  const SelectivityVector pastEnd(1);
+  const std::vector<std::pair<VectorPtr, const SelectivityVector*>> inputs{
+      {wrapInDictionary(makeIndices({1, 0}), intermediate), &belowEnd},
+      {BaseVector::wrapInConstant(2, 0, intermediate), &belowEnd},
+      {wrapInDictionary(makeIndices({2}), intermediate), &pastEnd},
+      {BaseVector::wrapInConstant(1, 2, intermediate), &pastEnd},
+  };
+  for (const auto& [input, rows] : inputs) {
+    SCOPED_TRACE(input->toString());
+    for (const bool singleGroup : {false, true}) {
+      SCOPED_TRACE(singleGroup ? "single group" : "grouped");
+      auto last =
+          makeLastAggregateGroup(core::AggregationNode::Step::kFinal, BIGINT());
+      addIntermediateResults(last, input, *rows, singleGroup);
+      EXPECT_TRUE(extractValue(last)->isNullAt(0));
+    }
   }
 }
 
