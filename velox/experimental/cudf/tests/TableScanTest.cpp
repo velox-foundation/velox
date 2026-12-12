@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveTableHandle.h"
+#include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -57,8 +58,13 @@
 #include "velox/type/Type.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -67,7 +73,10 @@
 #include <folly/synchronization/Baton.h>
 #include <folly/synchronization/Latch.h>
 
+#include <array>
 #include <functional>
+#include <limits>
+#include <unordered_set>
 
 using namespace facebook::velox;
 using namespace facebook::velox::common::testutil;
@@ -3383,6 +3392,201 @@ TEST_F(TableScanTest, queryConfigAloneDisablingCudf) {
         {actual});
     EXPECT_FALSE(wasCudfScanUsed(task, plan->sources()[0]->id()));
   }
+}
+
+TEST_F(TableScanTest, integerMembershipMask) {
+  using facebook::velox::cudf_velox::connector::hive::applyIntegerBitmapToMask;
+  using facebook::velox::cudf_velox::connector::hive::applyIntegerRangeToMask;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  auto copyColumn = [&]<typename T>(const std::vector<T>& values) {
+    auto column = cudf::make_fixed_width_column(
+        cudf::data_type{cudf::type_to_id<T>()},
+        values.size(),
+        cudf::mask_state::UNALLOCATED,
+        stream,
+        mr);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        column->mutable_view().template data<T>(),
+        values.data(),
+        values.size() * sizeof(T),
+        cudaMemcpyHostToDevice,
+        stream.get()));
+    stream.sync();
+    return column;
+  };
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto input = copyColumn(
+        std::vector<T>{
+            lo, static_cast<T>(lo + 1), static_cast<T>(lo + 2), -1, 0, hi, 0});
+    auto nulls =
+        cudf::create_null_mask(7, cudf::mask_state::ALL_VALID, stream, mr);
+    const cudf::bitmask_type validity = ~(cudf::bitmask_type{1} << 6);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        nulls.data(),
+        &validity,
+        sizeof(validity),
+        cudaMemcpyHostToDevice,
+        stream.get()));
+    stream.sync();
+    input->set_null_mask(std::move(nulls), 1);
+    auto bitmap = copyColumn(std::vector<uint32_t>{5});
+    cudf_velox::connector::hive::CudfIntegerHashSet hash(
+        input->type(), {static_cast<int64_t>(lo + 2), hi}, stream, mr);
+
+    // Each representation initializes the mask once. Their intersection keeps
+    // only lo + 2; NULL passes both sets but fails the range.
+    for (int first = 0; first < 3; ++first) {
+      std::unique_ptr<cudf::column> mask;
+      for (int i = 0; i < 3; ++i) {
+        switch ((first + i) % 3) {
+          case 0:
+            applyIntegerRangeToMask(
+                input->view(), lo, 0, false, mask, stream, mr);
+            break;
+          case 1:
+            applyIntegerBitmapToMask(
+                input->view(), bitmap->view(), lo, true, mask, stream, mr);
+            break;
+          case 2:
+            hash.apply(input->view(), true, mask, stream, mr);
+            break;
+        }
+      }
+      std::array<bool, 7> actual;
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          actual.data(),
+          mask->view().data<bool>(),
+          sizeof(actual),
+          cudaMemcpyDeviceToHost,
+          stream.get()));
+      stream.sync();
+      EXPECT_EQ(
+          actual,
+          (std::array<bool, 7>{
+              false, false, true, false, false, false, false}));
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, cachedIntegerHashMembership) {
+  using cudf_velox::connector::hive::applyIntegerRangeToMask;
+  using cudf_velox::connector::hive::CudfIntegerHashSet;
+  auto buildStream = cudfGlobalStreamPool().get_stream();
+  auto probeStream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto values = makeNullableFlatVector<T>(
+        {hi,
+         lo,
+         static_cast<T>(lo + 1),
+         static_cast<T>(lo + 2),
+         0,
+         hi,
+         std::nullopt,
+         lo,
+         0});
+    // Initialize the complete validity word directly, including padding bits.
+    auto copyColumn = [&](const std::vector<T>& host) {
+      auto column = cudf::make_fixed_width_column(
+          cudf::data_type{cudf::type_to_id<T>()},
+          host.size(),
+          cudf::mask_state::ALL_VALID,
+          buildStream,
+          mr);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          column->mutable_view().template data<T>(),
+          host.data(),
+          host.size() * sizeof(T),
+          cudaMemcpyHostToDevice,
+          buildStream.get()));
+      buildStream.sync();
+      return column;
+    };
+    auto input = copyColumn(
+        {hi,
+         lo,
+         static_cast<T>(lo + 1),
+         static_cast<T>(lo + 2),
+         0,
+         hi,
+         0,
+         lo,
+         0});
+    const cudf::bitmask_type validity = ~(cudf::bitmask_type{1} << 6);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        input->mutable_view().null_mask(),
+        &validity,
+        sizeof(validity),
+        cudaMemcpyHostToDevice,
+        buildStream.get()));
+    input->set_null_count(1);
+    CudfIntegerHashSet set(
+        input->type(),
+        {lo, static_cast<T>(lo + 2), static_cast<T>(lo + 2), hi},
+        buildStream,
+        mr);
+    buildStream.sync();
+    auto slices = cudf::slice(input->view(), {1, 8}, probeStream);
+    const auto probe = slices.front();
+    const std::unordered_set<T> expectedKeys{lo, static_cast<T>(lo + 2), hi};
+    for (bool nullAllowed : {false, true}) {
+      for (bool precedingRange : {false, true}) {
+        std::unique_ptr<cudf::column> mask;
+        if (precedingRange) {
+          applyIntegerRangeToMask(probe, lo, 0, false, mask, probeStream, mr);
+        }
+        set.apply(probe, nullAllowed, mask, probeStream, mr);
+        // Reuse both the table and an existing mask; false rows stay false.
+        set.apply(probe, nullAllowed, mask, probeStream, mr);
+        std::vector<uint8_t> actual(probe.size());
+        CUDF_CUDA_TRY(cudaMemcpyAsync(
+            actual.data(),
+            mask->view().data<bool>(),
+            actual.size(),
+            cudaMemcpyDeviceToHost,
+            probeStream.get()));
+        probeStream.sync();
+        for (int i = 0; i < probe.size(); ++i) {
+          const bool isNull = values->isNullAt(i + 1);
+          const bool expected = isNull
+              ? nullAllowed && !precedingRange
+              : expectedKeys.contains(values->valueAt(i + 1)) &&
+                  (!precedingRange || values->valueAt(i + 1) <= 0);
+          EXPECT_EQ(actual[i] != 0, expected) << "row " << i;
+        }
+      }
+    }
+    CudfIntegerHashSet empty(input->type(), {}, buildStream, mr);
+    buildStream.sync();
+    for (bool nullAllowed : {false, true}) {
+      std::unique_ptr<cudf::column> mask;
+      empty.apply(probe, nullAllowed, mask, probeStream, mr);
+      std::vector<uint8_t> actual(probe.size());
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          actual.data(),
+          mask->view().data<bool>(),
+          actual.size(),
+          cudaMemcpyDeviceToHost,
+          probeStream.get()));
+      probeStream.sync();
+      for (int i = 0; i < probe.size(); ++i) {
+        EXPECT_EQ(actual[i] != 0, nullAllowed && values->isNullAt(i + 1));
+      }
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
 }
 
 TEST_F(TableScanTest, decimalSubfieldFilter) {
