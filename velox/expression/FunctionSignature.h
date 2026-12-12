@@ -312,7 +312,21 @@ class FunctionSignatureBuilder {
   /// comparableTypesOnly_ too.
   FunctionSignatureBuilder& orderableTypeVariable(const std::string& name);
 
+  /// Adds a type variable that binds to orderable types other than UNKNOWN,
+  /// e.g. a map key that must not be or contain a map. Orderable implies
+  /// comparable.
+  FunctionSignatureBuilder& knownOrderableTypeVariable(const std::string& name);
+
   FunctionSignatureBuilder& comparableTypeVariable(const std::string& name);
+
+  /// Adds a type variable that binds to orderable types if 'orderable' is
+  /// true, and to comparable types otherwise.
+  FunctionSignatureBuilder& comparableTypeVariable(
+      const std::string& name,
+      bool orderable) {
+    return orderable ? orderableTypeVariable(name)
+                     : comparableTypeVariable(name);
+  }
 
   FunctionSignatureBuilder& integerVariable(
       const std::string& name,

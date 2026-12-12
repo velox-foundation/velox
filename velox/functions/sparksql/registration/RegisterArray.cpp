@@ -15,6 +15,9 @@
  */
 #include "velox/expression/ExprRewriteRegistry.h"
 #include "velox/functions/lib/ArrayContains.h"
+#include "velox/functions/lib/ArrayDistinct.h"
+#include "velox/functions/lib/ArrayIntersectExcept.h"
+#include "velox/functions/lib/ArrayPosition.h"
 #include "velox/functions/lib/ArrayRemove.h"
 #include "velox/functions/lib/ArrayRemoveNullFunction.h"
 #include "velox/functions/lib/ArrayShuffle.h"
@@ -42,16 +45,29 @@ namespace facebook::velox::functions {
 void registerSparkArrayFunctions(const std::string& prefix) {
   VELOX_REGISTER_VECTOR_FUNCTION(udf_reduce, prefix + "aggregate");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_constructor, prefix + "array");
-  // Spark compares nulls nested in complex types as values.
+  // Spark requires elements that it can order, which excludes maps, even when
+  // nested in arrays or rows. It compares nulls nested in complex types as
+  // values.
   exec::registerVectorFunction(
       prefix + "array_contains",
-      arrayContainsSignatures(),
+      arrayContainsSignatures(/*orderable=*/true),
       makeArrayContains(/*throwOnNestedNull=*/false));
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_array_distinct, prefix + "array_distinct");
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_array_except, prefix + "array_except");
-  VELOX_REGISTER_VECTOR_FUNCTION(
-      udf_array_intersect, prefix + "array_intersect");
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_array_position, prefix + "array_position");
+  exec::registerStatefulVectorFunction(
+      prefix + "array_distinct",
+      arrayDistinctSignatures(/*orderable=*/true),
+      makeArrayDistinct);
+  exec::registerStatefulVectorFunction(
+      prefix + "array_except",
+      arrayExceptSignatures(/*orderable=*/true),
+      makeArrayExcept);
+  exec::registerStatefulVectorFunction(
+      prefix + "array_intersect",
+      arrayIntersectSignatures(/*orderable=*/true),
+      makeArrayIntersect);
+  exec::registerVectorFunction(
+      prefix + "array_position",
+      arrayPositionSignatures(/*orderable=*/true),
+      makeArrayPosition());
   VELOX_REGISTER_VECTOR_FUNCTION(udf_zip, prefix + "arrays_zip");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_any_match, prefix + "exists");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_all_match, prefix + "forall");
@@ -145,7 +161,7 @@ inline void registerArrayRemoveFunctions(const std::string& prefix) {
   registerArrayRemoveFunctions<Timestamp>(prefix);
   registerArrayRemoveFunctions<Date>(prefix);
   registerArrayRemoveFunctions<Varbinary>(prefix);
-  registerArrayRemoveFunctions<Generic<T1>>(prefix);
+  registerArrayRemoveFunctions<Orderable<T1>>(prefix);
   registerFunction<
       ArrayRemoveFunctionString,
       Array<Varchar>,
@@ -194,7 +210,7 @@ inline void registerArrayUnionFunctions(const std::string& prefix) {
   registerArrayUnionFunction<Date>(prefix);
   registerArrayUnionFunction<Varbinary>(prefix);
   registerArrayUnionFunction<Varchar>(prefix);
-  registerArrayUnionFunction<Generic<T1>>(prefix);
+  registerArrayUnionFunction<Orderable<T1>>(prefix);
 }
 
 template <typename T>

@@ -38,53 +38,50 @@ template <typename T, bool throwOnNestedNull>
 struct ArrayRemoveFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
-  // Fast path for primitives.
   template <typename Out, typename In, typename E>
   void call(Out& out, const In& inputArray, E element) {
-    for (const auto& item : inputArray) {
-      if (item.has_value()) {
-        if constexpr (std::is_floating_point_v<E>) {
-          if (!util::floating_point::NaNAwareEquals<E>{}(
-                  element, item.value())) {
-            out.push_back(item.value());
+    if constexpr (std::is_same_v<E, exec::GenericView>) {
+      static constexpr CompareFlags kFlags = CompareFlags::equality(
+          throwOnNestedNull
+              ? CompareFlags::NullHandlingMode::kNullAsIndeterminate
+              : CompareFlags::NullHandlingMode::kNullAsValue);
+      std::vector<std::optional<exec::GenericView>> toCopyItems;
+      for (const auto& item : inputArray) {
+        if (!item.has_value()) {
+          toCopyItems.push_back(std::nullopt);
+          continue;
+        }
+
+        auto result = element.compare(item.value(), kFlags);
+        VELOX_USER_CHECK(
+            result.has_value(),
+            "array_remove does not support arrays with elements that are null or contain null");
+        if (result.value()) {
+          toCopyItems.push_back(item.value());
+        }
+      }
+
+      for (const auto& item : toCopyItems) {
+        out.push_back(item);
+      }
+    } else {
+      // Fast path for primitives.
+      for (const auto& item : inputArray) {
+        if (item.has_value()) {
+          if constexpr (std::is_floating_point_v<E>) {
+            if (!util::floating_point::NaNAwareEquals<E>{}(
+                    element, item.value())) {
+              out.push_back(item.value());
+            }
+          } else {
+            if (element != item.value()) {
+              out.push_back(item.value());
+            }
           }
         } else {
-          if (element != item.value()) {
-            out.push_back(item.value());
-          }
+          out.add_null();
         }
-      } else {
-        out.add_null();
       }
-    }
-  }
-
-  // Generic implementation.
-  void call(
-      out_type<Array<Generic<T1>>>& out,
-      const arg_type<Array<Generic<T1>>>& array,
-      const arg_type<Generic<T1>>& element) {
-    static constexpr CompareFlags kFlags = CompareFlags::equality(
-        throwOnNestedNull ? CompareFlags::NullHandlingMode::kNullAsIndeterminate
-                          : CompareFlags::NullHandlingMode::kNullAsValue);
-    std::vector<std::optional<exec::GenericView>> toCopyItems;
-    for (const auto& item : array) {
-      if (!item.has_value()) {
-        toCopyItems.push_back(std::nullopt);
-        continue;
-      }
-
-      auto result = element.compare(item.value(), kFlags);
-      VELOX_USER_CHECK(
-          result.has_value(),
-          "array_remove does not support arrays with elements that are null or contain null");
-      if (result.value()) {
-        toCopyItems.push_back(item.value());
-      }
-    }
-
-    for (const auto& item : toCopyItems) {
-      out.push_back(item);
     }
   }
 };
