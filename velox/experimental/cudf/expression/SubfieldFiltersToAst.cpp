@@ -455,7 +455,7 @@ const cudf::ast::expression& createBytesRangeExpr(
 // returns a constant false expression (col != col).
 template <TypeKind Kind>
 std::reference_wrapper<const cudf::ast::expression> buildIntegerInListExpr(
-    const common::Filter& filter,
+    const std::vector<int64_t>& values,
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::expression& columnRef,
@@ -468,10 +468,6 @@ std::reference_wrapper<const cudf::ast::expression> buildIntegerInListExpr(
   if constexpr (std::is_integral_v<NativeT>) {
     using Op = cudf::ast::ast_operator;
     using Operation = cudf::ast::operation;
-
-    auto* valuesFilter =
-        static_cast<const common::BigintValuesUsingBitmask*>(&filter);
-    const auto& values = valuesFilter->values();
 
     std::vector<const cudf::ast::expression*> exprVec;
     exprVec.reserve(values.size());
@@ -734,23 +730,25 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
     const SubfieldFilterPhysicalTypes& physicalTypes) {
+  const bool topLevel = subfield.path().size() == 1 &&
+      subfield.path()[0]->kind() == common::SubfieldKind::kNestedField;
+  if (topLevel && !inputRowSchema->containsChild(subfield.baseName())) {
+    VELOX_FAIL("Field '{}' not found in input schema", subfield.baseName());
+  }
   // The GPU scan check asks canCreateAstFromSubfieldFilter() too, so it lists
   // what converts for both.
-  if (!canCreateAstFromSubfieldFilter(subfield, filter)) {
+  if (!canCreateAstFromSubfieldFilter(
+          subfield,
+          filter,
+          topLevel ? inputRowSchema->findChild(subfield.baseName())
+                   : nullptr)) {
     VELOX_NYI(
         "Subfield filter not yet supported for cuDF AST conversion: {} {}",
         subfield.toString(),
         filter.toString());
   }
 
-  auto nestedField = static_cast<const common::Subfield::NestedField*>(
-      subfield.path()[0].get());
-  const std::string& fieldName = nestedField->name();
-
-  if (!inputRowSchema->containsChild(fieldName)) {
-    VELOX_FAIL("Field '{}' not found in input schema", fieldName);
-  }
-
+  const std::string& fieldName = subfield.baseName();
   auto columnIndex = inputRowSchema->getChildIdx(fieldName);
   auto const& columnRef = tree.push(cudf::ast::column_reference(columnIndex));
   const auto* decimalTypes = physicalTypes.decimalTypes;
@@ -788,25 +786,22 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
       return expr.get();
     }
 
-    case common::FilterKind::kBigintValuesUsingHashTable: {
-      auto const& columnType = inputRowSchema->childAt(columnIndex);
-      const auto decimalType =
-          subfieldDecimalType(columnType, fieldName, decimalTypes);
-      return buildValuesListExpr<
-          TypeKind::BIGINT,
-          common::BigintValuesUsingHashTable,
-          int64_t>(filter, tree, columnRef, scalars, columnType, decimalType);
-    }
-
+    case common::FilterKind::kBigintValuesUsingHashTable:
     case common::FilterKind::kBigintValuesUsingBitmask: {
       auto const& columnType = inputRowSchema->childAt(columnIndex);
       const auto decimalType =
           subfieldDecimalType(columnType, fieldName, decimalTypes);
+      const auto values =
+          filter.kind() == common::FilterKind::kBigintValuesUsingHashTable
+          ? static_cast<const common::BigintValuesUsingHashTable&>(filter)
+                .values()
+          : static_cast<const common::BigintValuesUsingBitmask&>(filter)
+                .values();
       // Dispatch by the column's integer kind and cast filter values to it.
       auto result = VELOX_DYNAMIC_TYPE_DISPATCH(
           buildIntegerInListExpr,
           columnType->kind(),
-          filter,
+          values,
           tree,
           scalars,
           columnRef,
@@ -1001,40 +996,79 @@ bool hasTimestampSubfieldFilter(
   return false;
 }
 
+namespace {
+
+// Whether 'type' is one of 'types'. Compares types, not kinds: DATE has the
+// kind of INTEGER, and a short DECIMAL the kind of BIGINT.
+bool isOneOf(const Type& type, std::initializer_list<TypePtr> types) {
+  return std::ranges::any_of(
+      types, [&](const auto& candidate) { return type == *candidate; });
+}
+
+// Whether a REAL or DOUBLE range keeps no NaN. Velox orders NaN above every
+// other value, so a range with no upper bound keeps it. The AST compares as
+// IEEE does and drops it.
+template <typename T>
+bool keepsNoNaN(const common::Filter& filter) {
+  return !static_cast<const common::FloatingPointRange<T>&>(filter)
+              .upperUnbounded();
+}
+
+} // namespace
+
 bool canCreateAstFromSubfieldFilter(
     const common::Subfield& subfield,
-    const common::Filter& filter) {
-  if (subfield.path().size() != 1 ||
+    const common::Filter& filter,
+    const TypePtr& type) {
+  if (type == nullptr || subfield.path().size() != 1 ||
       subfield.path()[0]->kind() != common::SubfieldKind::kNestedField) {
     return false;
   }
-  // Lists the kinds createAstFromSubfieldFilterImpl() converts.
+  // Lists the column types each kind converts for, checked against the CPU.
   switch (filter.kind()) {
-    case common::FilterKind::kBigintRange:
-    case common::FilterKind::kHugeintRange:
-    case common::FilterKind::kBigintValuesUsingHashTable:
-    case common::FilterKind::kBigintValuesUsingBitmask:
-    case common::FilterKind::kHugeintValuesUsingHashTable:
-    case common::FilterKind::kBytesValues:
-    case common::FilterKind::kNegatedBytesValues:
-    case common::FilterKind::kDoubleRange:
-    case common::FilterKind::kFloatRange:
-    case common::FilterKind::kBytesRange:
-    // The cuDF scan does not read a Parquet DATE column as a TIMESTAMP, with or
-    // without this filter.
-    case common::FilterKind::kTimestampRange:
-    case common::FilterKind::kBoolValue:
     case common::FilterKind::kIsNull:
     case common::FilterKind::kIsNotNull:
-    case common::FilterKind::kBigintMultiRange:
+      return type->isDecimal() ||
+          isOneOf(
+                 *type,
+                 {BOOLEAN(),
+                  TINYINT(),
+                  SMALLINT(),
+                  INTEGER(),
+                  BIGINT(),
+                  REAL(),
+                  DOUBLE(),
+                  VARCHAR(),
+                  TIMESTAMP(),
+                  DATE()});
+    case common::FilterKind::kBoolValue:
+      return isOneOf(*type, {BOOLEAN()});
+    case common::FilterKind::kBigintRange:
     case common::FilterKind::kNegatedBigintRange:
-      return true;
+    case common::FilterKind::kBigintMultiRange:
+    case common::FilterKind::kBigintValuesUsingBitmask:
+    case common::FilterKind::kBigintValuesUsingHashTable:
+      return type->isShortDecimal() ||
+          isOneOf(*type, {TINYINT(), SMALLINT(), INTEGER(), BIGINT(), DATE()});
+    case common::FilterKind::kHugeintRange:
+    case common::FilterKind::kHugeintValuesUsingHashTable:
+      return type->isLongDecimal();
+    case common::FilterKind::kDoubleRange:
+      return isOneOf(*type, {DOUBLE()}) && keepsNoNaN<double>(filter);
+    case common::FilterKind::kFloatRange:
+      return isOneOf(*type, {REAL()}) && keepsNoNaN<float>(filter);
+    case common::FilterKind::kBytesRange:
+    case common::FilterKind::kBytesValues:
+    case common::FilterKind::kNegatedBytesValues:
+      return isOneOf(*type, {VARCHAR()});
+    case common::FilterKind::kTimestampRange:
+      return isOneOf(*type, {TIMESTAMP()});
     case common::FilterKind::kMultiRange: {
       const auto& children =
           static_cast<const common::MultiRange&>(filter).filters();
       return !children.empty() &&
           std::ranges::all_of(children, [&](const auto& child) {
-            return canCreateAstFromSubfieldFilter(subfield, *child);
+            return canCreateAstFromSubfieldFilter(subfield, *child, type);
           });
     }
     default:

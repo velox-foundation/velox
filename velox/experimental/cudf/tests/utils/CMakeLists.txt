@@ -17,6 +17,8 @@ add_library(
   CudfHiveConnectorTestBase.cpp
   CudfPlanBuilder.cpp
   CudfTpcdsQueryBuilder.cpp
+  FilterCases.cpp
+  GpuScanFilterCases.cpp
 )
 
 target_link_libraries(
@@ -29,6 +31,7 @@ target_link_libraries(
   velox_cudf_vector
   velox_cursor
   velox_duckdb_conversion
+  velox_dwio_common_test_utils
   velox_exception
   velox_exec_test_lib
   velox_expression
