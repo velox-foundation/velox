@@ -76,6 +76,8 @@ TEST_F(GetJsonObjectTest, basic) {
   EXPECT_EQ(getJsonObject(R"({"a b": "1"})", "$.a b "), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({ "a b": "1" })", "$['a b']"), "1");
   EXPECT_EQ(getJsonObject(R"({ "a b ": "1" })", "$['a b ']"), "1");
+  EXPECT_EQ(getJsonObject(R"({"a": "3.5"})", "$['a']"), "3.5");
+  EXPECT_EQ(getJsonObject(R"({"a[": "3.5"})", "$['a[']"), "3.5");
   EXPECT_EQ(getJsonObject(R"({ " a b": "1" })", "$[' a b']"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({ "a b": "1" })", "$[ 'a b']"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({ "a b": "1" })", "$['a b' ]"), std::nullopt);
@@ -219,6 +221,15 @@ TEST_F(GetJsonObjectTest, nullResult) {
   // Illegal json path.
   EXPECT_EQ(getJsonObject(R"({"hello": "3.5"})", "$hello"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({"hello": "3.5"})", "$."), std::nullopt);
+  // Single-quoted field name in square brackets that is empty or contains a
+  // single quote.
+  EXPECT_EQ(getJsonObject(R"({"": "3.5"})", "$['']"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {"": "3.5"}})", "$.a['']"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a'b": "3.5"})", "$['a'b']"), std::nullopt);
+  // Empty square brackets.
+  EXPECT_EQ(getJsonObject(R"({"": "3.5"})", "$[]"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {"": "3.5"}})", "$.a[]"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {"": "3.5"}})", "$['a'][]"), std::nullopt);
   // The first char is not '$'.
   EXPECT_EQ(getJsonObject(R"({"hello": "3.5"})", ".hello"), std::nullopt);
   // Contains '$' not in the first position.

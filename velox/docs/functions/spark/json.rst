@@ -88,6 +88,8 @@ JSON Functions
     Valid ``path`` syntax:
         * Must start with '$'.
         * Using "[index]", "['field']" or ".field" to navigate to the desired JSON object.
+        * The field name in "['field']" must not be empty or contain a single quote, and
+          "[]" is invalid, e.g., "$['']", "$['a'b']" and "$[]".
         * Whitespace is allowed **after the dot** and **before the field name**, e.g., "$.  field".
         * Trailing whitespace after '$' is allowed, e.g., "$   ".
 
