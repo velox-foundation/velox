@@ -17,7 +17,10 @@
 #include <fmt/format.h>
 #include <gflags/gflags.h>
 #include <nvrtc.h>
+#include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include "velox/experimental/wave/common/Cuda.h"
 #include "velox/experimental/wave/common/CudaUtil.cuh"
 #include "velox/experimental/wave/common/Exception.h"
@@ -47,6 +50,14 @@ DEFINE_int32(
     "-O level for NVRTC");
 
 DEFINE_bool(cuda_ptx, false, "Compile to ptx instead of cubin");
+
+DEFINE_int32(
+    cuda_arch,
+    0,
+    "If nonzero, compile generated kernels for this compute capability, e.g. "
+    "70, as PTX that the driver compiles for the device. Tests code for an "
+    "older GPU on a newer one. The environment variable WAVE_CUDA_ARCH sets "
+    "it too.");
 
 #ifndef VELOX_OSS_BUILD
 #include "velox/facebook/NvrtcUtil.h"
@@ -132,6 +143,27 @@ void getDefaultNvrtcOptions(std::vector<std::string>& data) {
   addFlag("-I", kUsrLocalCuda, strlen(kUsrLocalCuda), data);
 }
 #endif
+
+// Wave's device code uses intrinsics that need compute capability 7.0, e.g.
+// __match_any_sync and __nanosleep.
+constexpr int32_t kMinCudaArch = 70;
+
+// Returns the compute capability in 'text', e.g. 70 for "70". Fails on
+// anything else, e.g. "sm_70" or "7.0".
+int32_t parseCudaArch(const char* text) {
+  int32_t arch{0};
+  const auto* end = text + strlen(text);
+  const auto [ptr, error] = std::from_chars(text, end, arch);
+  if (error != std::errc() || ptr != end || arch < kMinCudaArch) {
+    waveError(
+        fmt::format(
+            "WAVE_CUDA_ARCH must be a compute capability of at least {}, "
+            "e.g. 80: {}",
+            kMinCudaArch,
+            text));
+  }
+  return arch;
+}
 
 // Gets compiler options from the environment and appends  them  to 'data'.
 void getNvrtcOptions(std::vector<std::string>& data) {
@@ -221,7 +253,21 @@ void makeNTS(std::string& string) {
 void initializeWaveHeaders(
     const std::map<std::string, std::string>& headers,
     const std::string& except) {
-  for (auto& pair : headers) {
+  auto resolvedHeaders = headers;
+  const auto& jitSafeHeaders = jitify::detail::get_jitsafe_headers_map();
+  for (const auto& [name, text] : headers) {
+    const auto header = jitSafeHeaders.find(name);
+    if (header == jitSafeHeaders.end()) {
+      continue;
+    }
+    // Compare the built-ins: Jitify rewrites captured header contents.
+    for (const auto& [alias, source] : jitSafeHeaders) {
+      if (source == header->second) {
+        resolvedHeaders.emplace(alias, text);
+      }
+    }
+  }
+  for (auto& pair : resolvedHeaders) {
     if (pair.first == except) {
       continue;
     }
@@ -293,12 +339,56 @@ void ensureInit() {
   }
   getNvrtcOptions(waveNvrtcFlags);
   auto device = currentDevice();
+  const int32_t deviceArch = device->major * 10 + device->minor;
+  if (deviceArch < kMinCudaArch) {
+    waveError(
+        fmt::format(
+            "GPU compute capability must be at least {}: {}",
+            kMinCudaArch,
+            deviceArch));
+  }
   bool hasArch = false;
   for (auto& flag : waveNvrtcFlags) {
     if (strstr(flag.c_str(), "-arch") != nullptr) {
       hasArch = true;
       break;
     }
+  }
+  if (FLAGS_cuda_arch == 0) {
+    const char* envArch = getenv("WAVE_CUDA_ARCH");
+    if (envArch != nullptr && envArch[0] != '\0') {
+      FLAGS_cuda_arch = parseCudaArch(envArch);
+    }
+  }
+  if (FLAGS_cuda_arch != 0) {
+    if (FLAGS_cuda_arch < kMinCudaArch) {
+      waveError(
+          fmt::format(
+              "cuda_arch must be a compute capability of at least {}: {}",
+              kMinCudaArch,
+              FLAGS_cuda_arch));
+    }
+    // The driver compiles PTX of an older architecture for a newer GPU, not
+    // the reverse.
+    if (FLAGS_cuda_arch > deviceArch) {
+      waveError(
+          fmt::format(
+              "cuda_arch must not exceed the device's compute capability: "
+              "{} > {}",
+              FLAGS_cuda_arch,
+              deviceArch));
+    }
+    if (hasArch) {
+      waveError(
+          "cuda_arch or WAVE_CUDA_ARCH must not be combined with an "
+          "architecture in WAVE_NVRTC_FLAGS");
+    }
+    // The device runs PTX of an older architecture after the driver
+    // compiles it; a cubin of another architecture would not load.
+    FLAGS_cuda_ptx = true;
+    waveNvrtcFlags.push_back(
+        fmt::format("--gpu-architecture=compute_{}", FLAGS_cuda_arch));
+    hasArch = true;
   }
   if (!hasArch) {
     std::string arch = FLAGS_cuda_ptx ? "compute" : "sm";
@@ -331,9 +421,18 @@ void ensureInit() {
 
 } // namespace
 
+namespace {
+std::atomic<int64_t> numModuleLaunches{0};
+} // namespace
+
 // static
 void CompiledModule::initialize() {
   ensureInit();
+}
+
+// static
+int64_t CompiledModule::numLaunches() {
+  return numModuleLaunches.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -458,7 +557,9 @@ std::shared_ptr<CompiledModule> CompiledModule::create(KernelSpec& spec) {
   spec.loweredNames = loweredNames;
   if (!spec.cubinPath.empty()) {
     std::string cubin;
-    if (FLAGS_cuda_ptx) {
+    // With FLAGS_cuda_arch the program has no cubin for the device; keep
+    // the PTX, which cuModuleLoad also accepts.
+    if (FLAGS_cuda_ptx && FLAGS_cuda_arch == 0) {
       size_t cubinSize;
       nvrtcCheck(nvrtcGetCUBINSize(prog, &cubinSize));
       cubin.resize(cubinSize);
@@ -531,8 +632,12 @@ std::shared_ptr<CompiledModule> CompiledModule::fromCubin(
 void CompiledModuleImpl::allowLargeDynamicShared(
     int32_t kernelIdx,
     int32_t shared) {
-  constexpr int32_t kDefaultMaxDynamicShared = 48 * 1024;
-  if (shared <= kDefaultMaxDynamicShared) {
+  // The default limit is on static and dynamic shared memory together.
+  constexpr int32_t kDefaultMaxShared = 48 * 1024;
+  int staticShared = 0;
+  CU_CHECK(cuFuncGetAttribute(
+      &staticShared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernels_[kernelIdx]));
+  if (staticShared + shared <= kDefaultMaxShared) {
     return;
   }
   CU_CHECK(cuFuncSetAttribute(
@@ -549,6 +654,7 @@ void CompiledModuleImpl::launch(
     Stream* stream,
     void** args) {
   allowLargeDynamicShared(kernelIdx, shared);
+  numModuleLaunches.fetch_add(1, std::memory_order_relaxed);
   auto result = cuLaunchKernel(
       kernels_[kernelIdx],
       numBlocks,
@@ -572,6 +678,7 @@ void CompiledModuleImpl::launchCooperative(
     Stream* stream,
     void** args) {
   allowLargeDynamicShared(kernelIdx, shared);
+  numModuleLaunches.fetch_add(1, std::memory_order_relaxed);
   auto result = cuLaunchCooperativeKernel(
       kernels_[kernelIdx],
       numBlocks,

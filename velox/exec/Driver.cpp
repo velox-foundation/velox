@@ -30,6 +30,8 @@ using facebook::velox::common::testutil::TestValue;
 
 namespace facebook::velox::exec {
 
+Driver::Driver() = default;
+
 Driver::~Driver() = default;
 
 namespace {
@@ -521,14 +523,14 @@ bool Driver::checkUnderArbitration(ContinueFuture* future) {
 
 namespace {
 inline void addInput(Operator* op, const RowVectorPtr& input) {
-  if (FOLLY_LIKELY(!op->dryRun())) {
+  if (!op->dryRun()) [[likely]] {
     op->addInput(input);
   }
 }
 
 inline void getOutput(Operator* op, RowVectorPtr& result) {
   result = op->getOutput();
-  if (FOLLY_UNLIKELY(op->shouldDropOutput())) {
+  if (op->shouldDropOutput()) [[unlikely]] {
     result = nullptr;
   }
 }
@@ -617,7 +619,7 @@ StopReason Driver::runInternal(
           return stop;
         }
 
-        if (FOLLY_UNLIKELY(shouldYield())) {
+        if (shouldYield()) [[unlikely]] {
           recordYieldCount();
           guard.notThrown();
           return StopReason::kYield;
@@ -629,7 +631,7 @@ StopReason Driver::runInternal(
         // queuedTime we should update.
         curOperatorId_ = i;
 
-        if (FOLLY_UNLIKELY(checkUnderArbitration(&future))) {
+        if (checkUnderArbitration(&future)) [[unlikely]] {
           // Blocks the driver if the associated query is under memory
           // arbitration as it is very likely the driver run will trigger memory
           // arbitration when it needs to allocate memory, and the memory
@@ -978,22 +980,7 @@ std::exception_ptr Driver::closeOperators() {
 
   // Add operator stats to the task.
   for (auto& op : operators_) {
-    auto stats = op->stats(true);
-    stats.numDrivers = 1;
-
-    // Calculate this driver's CPU time for this specific operator and add it as
-    // a runtime stat. This will be aggregated across all drivers, with the max
-    // field containing the CPU time from the longest running driver.
-    uint64_t operatorCpuNanos = stats.addInputTiming.cpuNanos +
-        stats.getOutputTiming.cpuNanos + stats.finishTiming.cpuNanos +
-        stats.isBlockedTiming.cpuNanos;
-
-    if (operatorCpuNanos > 0) {
-      stats.runtimeStats[std::string(OperatorStats::kDriverCpuTime)] =
-          RuntimeMetric(operatorCpuNanos, RuntimeCounter::Unit::kNanos);
-    }
-
-    task()->addOperatorStats(stats);
+    task()->addOperatorStats(*op);
   }
   return error;
 }

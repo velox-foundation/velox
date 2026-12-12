@@ -400,8 +400,9 @@ core::PlanNodePtr getTraceNode(
         partitionedOutputNode->isReplicateNullsAndAny(),
         partitionedOutputNode->partitionFunctionSpecPtr(),
         partitionedOutputNode->outputType(),
-        "Presto",
-        partitionedOutputNode->transportKind(),
+        core::ShuffleOptions{
+            .transportKind = partitionedOutputNode->transportKind(),
+            .serdeKind = "Presto"},
         std::make_shared<DummySourceNode>(
             partitionedOutputNode->sources().front()->outputType()));
   }
@@ -483,6 +484,7 @@ core::PlanNodePtr getTraceNode(
                                 topNRowNumberNode->outputType()->names().back())
                           : std::nullopt,
         topNRowNumberNode->limit(),
+        topNRowNumberNode->isPartial(),
         std::make_shared<DummySourceNode>(
             topNRowNumberNode->sources().front()->outputType()));
   }
@@ -497,15 +499,11 @@ core::PlanNodePtr getTraceNode(
           mergeExchangeNode->outputType(),
           mergeExchangeNode->sortingKeys(),
           mergeExchangeNode->sortingOrders(),
-          mergeExchangeNode->serdeKind(),
-          mergeExchangeNode->transportKind());
+          mergeExchangeNode->shuffleOptions());
     }
     // Regular ExchangeNode
     return std::make_shared<core::ExchangeNode>(
-        nodeId,
-        exchangeNode->outputType(),
-        exchangeNode->serdeKind(),
-        exchangeNode->transportKind());
+        nodeId, exchangeNode->outputType(), exchangeNode->shuffleOptions());
   }
 
   for (const auto& factory : traceNodeRegistry()) {
