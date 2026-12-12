@@ -380,7 +380,9 @@ class Murmur3Hash final : public Murmur3Hash32Base {
       h1 = mixH1(h1, mixK1(folly::loadUnaligned<uint32_t>(i)));
     }
     for (; i != end; ++i) {
-      h1 = mixH1(h1, mixK1(*i));
+      // Preserve Spark's signed-byte semantics when plain char is unsigned:
+      // 0x80 must become 0xffffff80, not 0x00000080, before mixing.
+      h1 = mixH1(h1, mixK1(static_cast<int8_t>(*i)));
     }
     return fmix(h1, input.size());
   }
