@@ -28,6 +28,7 @@
 #include "velox/common/memory/ByteStream.h"
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/common/testutil/PageBeforeGuard.h"
+#include "velox/common/testutil/RandomSeed.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/vector/BaseVector.h"
@@ -3499,6 +3500,104 @@ TEST_F(VectorTest, rowCopyRangesWithGap) {
       source.get(), folly::Range(std::begin(ranges), std::end(ranges)));
   auto expected = makeRowVector({makeFlatVector<int64_t>({5, 2, 4})});
   test::assertEqualVectors(expected, target);
+}
+
+TEST_F(VectorTest, fuzzCopyAndCopyRanges) {
+  // Fuzzes copy (with and without toSourceRow) and copyRanges across scalar and
+  // complex types and encodings, relying on VectorFuzzer to populate
+  // out-of-range indices and offsets behind dictionary, array, map, and
+  // RowVector nulls.
+  constexpr vector_size_t kSize = 64;
+  VectorFuzzer::Options options;
+  options.vectorSize = kSize;
+  options.nullRatio = 0.3;
+  options.dictionaryHasNulls = true;
+  options.allowConstantVector = true;
+  options.allowDictionaryVector = true;
+  options.allowFlatMapVector = true;
+  options.allowLazyVector = false;
+
+  auto seed = common::testutil::getRandomSeed(42);
+  VectorFuzzer fuzzer(options, pool(), seed);
+  std::mt19937 rng(seed);
+  auto otherPool = rootPool_->addLeafChild("fuzzCopyOtherPool");
+
+#ifndef NDEBUG
+  constexpr int kNumIterations = 20;
+#else
+  constexpr int kNumIterations = 100;
+#endif
+  for (int iter = 0; iter < kNumIterations; ++iter) {
+    auto type = fuzzer.randType();
+    SCOPED_TRACE(
+        fmt::format("seed={} iter={} type={}", seed, iter, type->toString()));
+    auto source = fuzzer.fuzz(type);
+    source->validate();
+
+    // 1. copy(source, rows, nullptr) with random row selection.
+    SelectivityVector rows(kSize, false);
+    for (vector_size_t i = 0; i < kSize; ++i) {
+      if (rng() % 2 == 0) {
+        rows.setValid(i, true);
+      }
+    }
+    rows.updateBounds();
+    for (auto* targetPool : {pool(), otherPool.get()}) {
+      auto target = BaseVector::create(type, kSize, targetPool);
+      target->copy(source.get(), rows, nullptr);
+      target->validate();
+      rows.applyToSelected([&](vector_size_t row) {
+        EXPECT_TRUE(target->equalValueAt(source.get(), row, row))
+            << "copy(rows, nullptr) mismatch at row " << row;
+      });
+    }
+
+    // 2. copy(source, mappedRows, toSourceRow) with random mapping.
+    constexpr vector_size_t kMappedSize = 32;
+    auto toSource = allocateIndices(kMappedSize, pool());
+    auto* rawToSource = toSource->asMutable<vector_size_t>();
+    SelectivityVector mappedRows(kMappedSize, false);
+    for (vector_size_t i = 0; i < kMappedSize; ++i) {
+      if (rng() % 2 == 0) {
+        mappedRows.setValid(i, true);
+        rawToSource[i] = static_cast<vector_size_t>(rng() % kSize);
+      }
+    }
+    mappedRows.updateBounds();
+    for (auto* targetPool : {pool(), otherPool.get()}) {
+      auto target = BaseVector::create(type, kMappedSize, targetPool);
+      target->copy(source.get(), mappedRows, rawToSource);
+      target->validate();
+      mappedRows.applyToSelected([&](vector_size_t row) {
+        EXPECT_TRUE(target->equalValueAt(source.get(), row, rawToSource[row]))
+            << "copy(rows, toSourceRow) mismatch at row " << row;
+      });
+    }
+
+    // 3. copyRanges(source, ranges) with random ranges.
+    std::vector<BaseVector::CopyRange> ranges;
+    vector_size_t targetOffset = 0;
+    while (targetOffset < kMappedSize) {
+      const vector_size_t count =
+          std::min<vector_size_t>((rng() % 4) + 1, kMappedSize - targetOffset);
+      const vector_size_t sourceStart =
+          static_cast<vector_size_t>(rng() % (kSize - count + 1));
+      ranges.push_back({sourceStart, targetOffset, count});
+      targetOffset += count;
+    }
+    for (auto* targetPool : {pool(), otherPool.get()}) {
+      auto target = BaseVector::create(type, kMappedSize, targetPool);
+      target->copyRanges(source.get(), ranges);
+      target->validate();
+      for (const auto& range : ranges) {
+        for (vector_size_t i = 0; i < range.count; ++i) {
+          EXPECT_TRUE(target->equalValueAt(
+              source.get(), range.targetIndex + i, range.sourceIndex + i))
+              << "copyRanges mismatch at target " << (range.targetIndex + i);
+        }
+      }
+    }
+  }
 }
 
 TEST_F(VectorTest, containsNullAtIntegers) {

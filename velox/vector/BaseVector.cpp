@@ -485,6 +485,9 @@ VectorPtr BaseVector::createEmptyLikeInternal(
   VELOX_CHECK_NOT_NULL(source);
   auto* wrapped = source->wrappedVector();
   const auto& type = source->type();
+  if (wrapped->encoding() == VectorEncoding::Simple::CONSTANT) {
+    return BaseVector::create(type, size, pool);
+  }
 
   switch (type->kind()) {
     case TypeKind::ROW: {
@@ -493,8 +496,9 @@ VectorPtr BaseVector::createEmptyLikeInternal(
       std::vector<VectorPtr> children;
       children.reserve(rowType.size());
       for (size_t i = 0; i < rowType.size(); ++i) {
+        const auto& child = sourceRow->childAt(i);
         children.push_back(
-            createEmptyLikeInternal(sourceRow->childAt(i).get(), size, pool));
+            child ? createEmptyLikeInternal(child.get(), size, pool) : nullptr);
       }
       return std::make_shared<RowVector>(
           pool, type, nullptr, size, std::move(children));
@@ -1252,6 +1256,42 @@ bool detail::isLazyNotLoadedImpl(const BaseVector& vector) {
     default:
       return false;
   }
+}
+
+const SelectivityVector& BaseVector::selectSourceRows(
+    vector_size_t sourceSize,
+    const SelectivityVector& rows,
+    const vector_size_t* toSourceRow,
+    SelectivityVector& sourceRows) {
+  if (toSourceRow == nullptr) {
+    VELOX_CHECK_GE(sourceSize, rows.end());
+    return rows;
+  }
+  sourceRows.resizeFill(sourceSize, false);
+  rows.applyToSelected([&](vector_size_t row) {
+    const auto sourceRow = toSourceRow[row];
+    VELOX_DCHECK_GE(sourceRow, 0);
+    VELOX_DCHECK_GT(sourceSize, sourceRow);
+    sourceRows.setValid(sourceRow, true);
+  });
+  sourceRows.updateBounds();
+  return sourceRows;
+}
+
+void BaseVector::selectSourceRows(
+    vector_size_t sourceSize,
+    const folly::Range<const CopyRange*>& ranges,
+    SelectivityVector& sourceRows) {
+  sourceRows.resizeFill(sourceSize, false);
+  for (const auto& range : ranges) {
+    if (range.count > 0) {
+      VELOX_DCHECK_GE(range.sourceIndex, 0);
+      VELOX_DCHECK_LE(range.sourceIndex + range.count, sourceSize);
+      sourceRows.setValidRange(
+          range.sourceIndex, range.sourceIndex + range.count, true);
+    }
+  }
+  sourceRows.updateBounds();
 }
 
 uint64_t BaseVector::estimateFlatSize() const {
