@@ -17,6 +17,7 @@
 
 #include "velox/experimental/cudf/exec/CudfAggregation.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
+#include "velox/experimental/cudf/exec/PartitionedBufferedState.h"
 
 namespace facebook::velox::cudf_velox {
 
@@ -26,6 +27,9 @@ class CudfDistinct : public CudfOperatorBase {
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
       std::shared_ptr<const core::AggregationNode> const& aggregationNode);
+
+  /// Defined in CudfDistinct.cpp, where the state factory is complete.
+  ~CudfDistinct() override;
 
   void initialize() override;
 
@@ -49,29 +53,38 @@ class CudfDistinct : public CudfOperatorBase {
   void doClose() override;
 
  private:
+  // Creates the states that keep the distinct keys seen so far in cuDF
+  // tables. Defined in CudfDistinct.cpp.
+  class DistinctStateFactory;
+
+  // Returns the distinct rows of 'tableView', which holds the key columns in
+  // output order, or nullptr if there are none.
   CudfVectorPtr getDistinctKeys(
       cudf::table_view tableView,
-      std::vector<column_index_t> const& groupByKeys,
       cuda::stream_ref stream);
-
-  CudfVectorPtr releaseAndResetBufferedResult();
-
-  void computePartialDistinctStreaming(CudfVectorPtr tbl);
 
   std::vector<column_index_t> groupingKeyInputChannels_;
   std::vector<column_index_t> groupingKeyOutputChannels_;
 
   std::shared_ptr<const core::AggregationNode> aggregationNode_;
 
+  // True if rows with a null in any grouping key are dropped from the input.
+  const bool ignoreNullKeys_;
   const bool isPartialOutput_;
   const int64_t maxPartialAggregationMemoryUsage_;
-  int64_t numInputRows_ = 0;
 
   bool finished_ = false;
 
-  std::vector<CudfVectorPtr> inputs_;
-  TypePtr inputType_;
-  CudfVectorPtr bufferedResult_;
+  // Prepares the input and creates the buffered states. Outlives
+  // 'flushableBufferedState_' and 'partitionedBufferedState_', which refer to
+  // it.
+  std::unique_ptr<DistinctStateFactory> distinctStates_;
+  // The keys of a partial or intermediate step. They are sent downstream when
+  // they reach the row limit or the memory limit for partial aggregation.
+  std::unique_ptr<FlushableBufferedState> flushableBufferedState_;
+  // The keys of a final or single step, kept in hash partitions until the
+  // input ends.
+  std::unique_ptr<PartitionedBufferedState> partitionedBufferedState_;
 };
 
 } // namespace facebook::velox::cudf_velox
