@@ -1552,6 +1552,9 @@ class BigintValuesUsingBloomFilter final : public Filter {
   }
 
   bool testInt64Range(int64_t min, int64_t max, bool hasNull) const final {
+    if (min == max) {
+      return (hasNull && testNull()) || testInt64(min);
+    }
     return !exact_ || exact_->testInt64Range(min, max, hasNull);
   }
 
@@ -1575,6 +1578,11 @@ class BigintValuesUsingBloomFilter final : public Filter {
 
   int64_t blocksByteSize() const {
     return blocks_.size() * sizeof(SplitBlockBloomFilter::Block);
+  }
+
+  /// Whether the Bloom filter also enforces a mandatory exact predicate.
+  bool hasExactFilter() const {
+    return exact_ != nullptr;
   }
 
  private:

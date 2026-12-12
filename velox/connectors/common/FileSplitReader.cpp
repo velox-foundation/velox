@@ -16,6 +16,8 @@
 
 #include "velox/connectors/common/FileSplitReader.h"
 
+#include <typeinfo>
+
 #include <fmt/format.h>
 #include <folly/Conv.h>
 
@@ -79,6 +81,18 @@ std::unique_ptr<FileSplitReader> FileSplitReader::create(
       ioExecutor,
       scanSpec,
       subfieldFiltersForValidation));
+}
+
+void FileSplitReader::setAdvisoryBloomFilter(
+    const dwio::common::AdvisoryBloomFilterOptions& filter) {
+  if (fileSplit_->fileFormat == dwio::common::FileFormat::PARQUET &&
+      supportsAdvisoryBloomFilter()) {
+    baseRowReaderOpts_.setAdvisoryBloomFilter(filter);
+  }
+}
+
+bool FileSplitReader::supportsAdvisoryBloomFilter() const {
+  return typeid(*this) == typeid(FileSplitReader);
 }
 
 FileSplitReader::FileSplitReader(
@@ -352,7 +366,8 @@ bool FileSplitReader::testPartitionAndConstantFilters(
         partitionKeyHandles,
     bool asLocalTime) {
   for (const auto& child : scanSpec.children()) {
-    if (child->filter() == nullptr) {
+    const auto* filter = child->filterForMetadata();
+    if (!filter) {
       continue;
     }
     const auto& name = child->fieldName();
@@ -373,7 +388,7 @@ bool FileSplitReader::testPartitionAndConstantFilters(
               handleIt->second->dataType(),
               partitionIt->second.value(),
               handleIt->second->isPartitionDateValueDaysSinceEpoch(),
-              child->filter(),
+              filter,
               asLocalTime)) {
         return false;
       }
@@ -387,14 +402,14 @@ bool FileSplitReader::testPartitionAndConstantFilters(
     if (child->isConstant()) {
       auto constantVec = child->constantValue();
       if (!constantVec->isNullAt(0)) {
-        if (!testFilterOnConstantVector(child->filter(), constantVec)) {
+        if (!testFilterOnConstantVector(filter, constantVec)) {
           return false;
         }
         filterMatchedConstant = true;
       }
     }
-    if (!filterMatchedConstant && child->filter()->isDeterministic() &&
-        !child->filter()->testNull()) {
+    if (!filterMatchedConstant && filter->isDeterministic() &&
+        !filter->testNull()) {
       return false;
     }
   }

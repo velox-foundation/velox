@@ -23,6 +23,7 @@
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "velox/common/Casts.h"
+#include "velox/dwio/common/AdaptiveBloomFilter.h"
 #include "velox/dwio/common/ParquetFieldId.h"
 #include "velox/dwio/common/StatisticsBuilder.h"
 #include "velox/dwio/parquet/common/ParquetRuntimeStats.h"
@@ -1658,7 +1659,6 @@ class ParquetRowReader::Impl {
     if (rowGroups_.empty()) {
       return; // TODO
     }
-    parquetStatsContext_ = ParquetStatsContext(readerBase_->version());
     if (readerBase_->initialThriftSize() > 0) {
       splitStats_.accumulateStat(
           ParquetRuntimeStats::kFooterEstimatedBytesMetric,
@@ -1681,12 +1681,21 @@ class ParquetRowReader::Impl {
         *options_.scanSpec());
     columnReader_->setIsTopLevel();
 
+    initializeAdaptiveBloom();
     filterRowGroups();
     if (!rowGroupIds_.empty()) {
       // schedule prefetch of first row group right after reading the metadata.
       // This is usually on a split preload thread before the split goes to
       // table scan.
       advanceToNextRowGroup();
+    }
+  }
+
+  ~Impl() {
+    // FileDataSource shares the ScanSpec with the next split.
+    if (advisoryBloomField_ && advisoryBloomField_->advisoryBloomBypassed()) {
+      advisoryBloomField_->setAdvisoryBloomBypassed(false);
+      options_.scanSpec()->resetCachedValues(false);
     }
   }
 
@@ -1733,7 +1742,18 @@ class ParquetRowReader::Impl {
     }
     applySplitRowRange(rowGroupInRange, res.filterResult.data());
 
-    columnReader_->filterRowGroups(0, parquetStatsContext_, res);
+    AdvisoryBloomRowGroupStats bloomStats{advisoryBloomField_};
+    const ParquetStatsContext statsContext(
+        readerBase_->version(), advisoryBloomField_ ? &bloomStats : nullptr);
+    columnReader_->filterRowGroups(0, statsContext, res);
+    if (advisoryBloomField_) {
+      splitStats_.accumulateStat(
+          ParquetRuntimeStats::kAdaptiveBloomMetadataGroupsTested,
+          bloomStats.tested);
+      splitStats_.accumulateStat(
+          ParquetRuntimeStats::kAdaptiveBloomMetadataGroupsPruned,
+          bloomStats.pruned);
+    }
     if (auto& metadataFilter = options_.metadataFilter()) {
       metadataFilter->eval(res.metadataFilterResults, res.filterResult);
     }
@@ -1852,6 +1872,15 @@ class ParquetRowReader::Impl {
       return 0;
     }
     VELOX_DCHECK_GT(rowsToRead, 0);
+    if (advisoryBloomPolicy_ &&
+        (mutation ||
+         advisoryBloomField_->filterForMetadata() !=
+             options_.advisoryBloomFilter()->filter.get())) {
+      resetFilterCaches();
+    }
+    const auto* sample = beginAdaptiveBloomBatch(rowsToRead);
+    const auto testedBefore = sample ? sample->numIn() : 0;
+    const auto acceptedBefore = sample ? sample->numOut() : 0;
     columnReader_->setCurrentRowNumber(nextRowNumber());
     if (!options_.rowNumberColumnInfo().has_value()) {
       columnReader_->next(rowsToRead, result, mutation);
@@ -1863,6 +1892,25 @@ class ParquetRowReader::Impl {
           rowsToRead,
           mutation,
           result);
+    }
+
+    if (sample) {
+      // The top-level selective reader counts the active rows immediately
+      // before and after this leaf. Other filters can reduce the inputs, so
+      // neither the batch's input count nor its final output count suffices.
+      const auto tested = sample->numIn() - testedBefore;
+      const auto accepted = sample->numOut() - acceptedBefore;
+      if (tested > 0) {
+        splitStats_.accumulateStat(
+            ParquetRuntimeStats::kAdaptiveBloomRowsTested, tested);
+        splitStats_.accumulateStat(
+            ParquetRuntimeStats::kAdaptiveBloomRowsAccepted, accepted);
+        advisoryBloomPolicy_->observe(tested, accepted);
+        if (advisoryBloomPolicy_->decision() == Decision::kKeep) {
+          splitStats_.accumulateStat(
+              ParquetRuntimeStats::kAdaptiveBloomKeptSplits, 1);
+        }
+      }
     }
 
     currentRowInGroup_ += rowsToRead;
@@ -1886,10 +1934,28 @@ class ParquetRowReader::Impl {
     stats.skippedStrides += skippedStrides_;
     stats.processedStrides += rowGroupIds_.size();
     stats.mergeFrom(splitStats_);
+    if (advisoryBloomBypassedRows_ > 0) {
+      const auto& [name, unit] =
+          ParquetRuntimeStats::kAdaptiveBloomBypassedRows;
+      auto& metric = stats.formatSpecificStats[splitStats_.format]
+                         .try_emplace(name, unit)
+                         .first->second;
+      metric.addValue(advisoryBloomBypassedRows_);
+    }
   }
 
   void resetFilterCaches() {
-    columnReader_->resetFilterCaches();
+    if (advisoryBloomPolicy_) {
+      advisoryBloomField_->setAdvisoryBloomBypassed(false);
+      options_.scanSpec()->resetCachedValues(true);
+      advisoryBloomField_ = nullptr;
+      advisoryBloomPolicy_.reset();
+      splitStats_.accumulateStat(
+          ParquetRuntimeStats::kAdaptiveBloomInvalidatedSplits, 1);
+    }
+    if (columnReader_) {
+      columnReader_->resetFilterCaches();
+    }
   }
 
   bool isRowGroupBuffered(int32_t rowGroupIndex) const {
@@ -1897,6 +1963,60 @@ class ParquetRowReader::Impl {
   }
 
  private:
+  using Decision = dwio::common::AdaptiveBloomFilter::Decision;
+
+  void initializeAdaptiveBloom() {
+    const auto& binding = options_.advisoryBloomFilter();
+    if (!binding) {
+      return;
+    }
+    auto& field = options_.scanSpec()->getChildByChannel(binding->channel);
+    const auto* bloom =
+        dynamic_cast<const common::BigintValuesUsingBloomFilter*>(
+            field.filter());
+    if (bloom && bloom == binding->filter.get() && !bloom->hasExactFilter() &&
+        binding->minRows > 0 && binding->passPercent > 0 &&
+        binding->passPercent <= 100 && field.readFromFile() &&
+        field.projectOut() && !field.hasTransform() && !field.deltaUpdate() &&
+        !field.valueHook() && field.numMetadataFilters() == 0 &&
+        field.subscript() >= 0 &&
+        field.subscript() < columnReader_->children().size()) {
+      const auto* keyReader = columnReader_->children()[field.subscript()];
+      const auto& fileType = keyReader->fileType().type();
+      if ((fileType == INTEGER() || fileType == BIGINT()) &&
+          keyReader->requestedType() == fileType) {
+        advisoryBloomField_ = &field;
+        advisoryBloomPolicy_.emplace(binding->minRows, binding->passPercent);
+        return;
+      }
+    }
+    splitStats_.accumulateStat(
+        ParquetRuntimeStats::kAdaptiveBloomFallbackSplits, 1);
+  }
+
+  const SelectivityInfo* beginAdaptiveBloomBatch(int64_t rowsToRead) {
+    if (!advisoryBloomPolicy_) {
+      return nullptr;
+    }
+    switch (advisoryBloomPolicy_->decision()) {
+      case Decision::kSampling:
+        return &advisoryBloomField_->selectivity();
+      case Decision::kKeep:
+        return nullptr;
+      case Decision::kBypass:
+        if (!advisoryBloomField_->advisoryBloomBypassed()) {
+          advisoryBloomField_->setAdvisoryBloomBypassed(true);
+          options_.scanSpec()->resetCachedValues(true);
+          columnReader_->resetFilterCaches();
+          splitStats_.accumulateStat(
+              ParquetRuntimeStats::kAdaptiveBloomBypassedSplits, 1);
+        }
+        advisoryBloomBypassedRows_ += rowsToRead;
+        return nullptr;
+    }
+    VELOX_UNREACHABLE();
+  }
+
   bool advanceToNextRowGroup() {
     if (nextRowGroupIdsIdx_ == rowGroupIds_.size()) {
       return false;
@@ -1951,7 +2071,9 @@ class ParquetRowReader::Impl {
   std::unique_ptr<dwio::common::SelectiveColumnReader> columnReader_;
 
   TypePtr requestedType_;
-  ParquetStatsContext parquetStatsContext_;
+  common::ScanSpec* advisoryBloomField_{nullptr};
+  std::optional<dwio::common::AdaptiveBloomFilter> advisoryBloomPolicy_;
+  int64_t advisoryBloomBypassedRows_{0};
 
   dwio::common::SplitStats splitStats_;
 

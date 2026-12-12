@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <limits>
+
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -56,6 +58,35 @@ TEST_F(QueryConfigTest, invalidConfig) {
       QueryCtx::create(
           nullptr, QueryConfig{{{QueryConfig::kSessionTimezone, "invalid"}}}),
       "session 'session_timezone' set with invalid value 'invalid'");
+}
+
+TEST_F(QueryConfigTest, parquetAdaptiveBloomFilterConfig) {
+  const auto makeConfig = [](const char* key, const char* value) {
+    return QueryConfig{{{key, value}}};
+  };
+
+  constexpr auto* kMinRows = QueryConfig::kParquetAdaptiveBloomFilterMinRows;
+  constexpr auto* kPassPercent =
+      QueryConfig::kParquetAdaptiveBloomFilterPassPercent;
+  const QueryConfig defaults{{}};
+  EXPECT_EQ(defaults.parquetAdaptiveBloomFilterMinRows(), 0);
+  EXPECT_EQ(defaults.parquetAdaptiveBloomFilterPassPercent(), 0);
+  VELOX_ASSERT_USER_THROW(
+      makeConfig(kMinRows, "-1"),
+      "Session property must be a non-negative integer");
+  VELOX_ASSERT_USER_THROW(
+      makeConfig(kPassPercent, "-1"),
+      "Session property must be a non-negative integer");
+  VELOX_ASSERT_USER_THROW(
+      makeConfig(kPassPercent, "101"), "Session property cannot exceed 100");
+  EXPECT_NO_THROW(makeConfig(kMinRows, "0"));
+  EXPECT_NO_THROW(makeConfig(kPassPercent, "0"));
+  const auto maximum = std::to_string(std::numeric_limits<uint64_t>::max());
+  const QueryConfig enabled{{{kMinRows, maximum}, {kPassPercent, "100"}}};
+  EXPECT_EQ(
+      enabled.parquetAdaptiveBloomFilterMinRows(),
+      std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(enabled.parquetAdaptiveBloomFilterPassPercent(), 100);
 }
 
 TEST_F(QueryConfigTest, outOfRangeConfig) {

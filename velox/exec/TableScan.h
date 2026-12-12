@@ -15,8 +15,10 @@
  */
 #pragma once
 
+#include <optional>
 #include <string_view>
 
+#include <folly/container/F14Map.h>
 #include <folly/stop_watch.h>
 
 #include "velox/core/PlanNode.h"
@@ -106,10 +108,20 @@ class TableScan : public SourceOperator {
   // Returns the number of rows to read in the next batch.
   int32_t calculateBatchSize();
 
+  bool adaptiveBloomFilterEnabled() const;
+
+  // Must run with the shared pushdown filters locked. Installs changed
+  // bindings on this driver's data source.
+  void installDynamicFilters(
+      connector::DataSource& source,
+      const PushdownFilters& filters);
+
   const connector::ConnectorTableHandlePtr tableHandle_;
   const connector::ColumnHandleMap columnHandles_;
   DriverCtx* const driverCtx_;
   const int32_t maxSplitPreloadPerDriver_{0};
+  const uint64_t adaptiveBloomFilterMinRows_;
+  const uint32_t adaptiveBloomFilterPassPercent_;
   const vector_size_t maxReadBatchSize_;
   memory::MemoryPool* const connectorPool_;
   const std::shared_ptr<connector::Connector> connector_;
@@ -130,6 +142,16 @@ class TableScan : public SourceOperator {
   bool needNewSplit_ = true;
   std::shared_ptr<connector::ConnectorQueryCtx> connectorQueryCtx_;
   std::unique_ptr<connector::DataSource> dataSource_;
+  bool preloadedSplit_{false};
+
+  struct InstalledDynamicFilter {
+    common::FilterPtr filter;
+    bool advisory;
+  };
+  folly::F14FastMap<column_index_t, InstalledDynamicFilter>
+      installedDynamicFilters_;
+  std::optional<uint64_t> installedDynamicFilterVersion_;
+
   bool noMoreSplits_ = false;
 
   int32_t maxPreloadedSplits_{0};

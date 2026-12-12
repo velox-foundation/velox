@@ -57,6 +57,11 @@ constexpr std::array kPropertyRanges = {
     PropertyRange{QueryConfig::kMaxLocalExchangeBufferSize, 1, kMaxBufferBytes},
     PropertyRange{QueryConfig::kMaxOutputBufferSize, 1, kMaxBufferBytes},
     PropertyRange{QueryConfig::kMaxExchangeBufferSize, 1, kMaxBufferBytes},
+    PropertyRange{
+        QueryConfig::kParquetAdaptiveBloomFilterMinRows,
+        0,
+        std::numeric_limits<uint64_t>::max()},
+    PropertyRange{QueryConfig::kParquetAdaptiveBloomFilterPassPercent, 0, 100},
 };
 
 } // namespace
@@ -201,6 +206,8 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeDynamicFilterPushdownEnabled);
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeStringDynamicFilterPushdownEnabled);
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeBloomFilterPushdownMaxSize);
+    VELOX_REGISTER_QUERY_CONFIG(kParquetAdaptiveBloomFilterMinRows);
+    VELOX_REGISTER_QUERY_CONFIG(kParquetAdaptiveBloomFilterPassPercent);
     VELOX_REGISTER_QUERY_CONFIG(kBypassHashProbeBloomFilterMinRows);
     VELOX_REGISTER_QUERY_CONFIG(kBypassHashProbeBloomFilterMinPct);
     VELOX_REGISTER_QUERY_CONFIG(kMinTableRowsForParallelJoinBuild);

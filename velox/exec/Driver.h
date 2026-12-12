@@ -34,6 +34,7 @@
 #include "velox/exec/BlockingReason.h"
 #include "velox/exec/PartitionedOutputFactory.h"
 #include "velox/exec/trace/TraceCtx.h"
+#include "velox/type/Filter.h"
 
 namespace facebook::velox::exec {
 
@@ -355,9 +356,32 @@ class OpCallStatus {
 };
 
 struct PushdownFilters {
+  void mergeFilter(
+      column_index_t channel,
+      const common::FilterPtr& filter,
+      bool advisory = false) {
+    auto& current = filters[channel];
+    if (advisory && !current) {
+      advisoryFilters_.emplace(channel, filter.get());
+    } else if (!advisoryFilters_.empty()) {
+      advisoryFilters_.erase(channel);
+    }
+    common::Filter::merge(filter, current);
+    ++version;
+  }
+
+  bool isAdvisory(column_index_t channel) const {
+    const auto it = advisoryFilters_.find(channel);
+    return it != advisoryFilters_.end() &&
+        it->second == filters.at(channel).get();
+  }
+
   /// Keep a single instance across drivers so that we do not need to repeatedly
   /// merge them in different drivers.
   folly::F14FastMap<column_index_t, common::FilterPtr> filters;
+
+  /// Incremented as bindings change, while holding this node's write lock.
+  uint64_t version{0};
 
   /// Indices added here will never be removed.
   folly::F14FastSet<column_index_t> dynamicFilteredColumns;
@@ -372,6 +396,11 @@ struct PushdownFilters {
   /// again. Two positions can name the same channel, e.g. for the join keys of
   /// t.a = u.x AND t.a = u.y, and each produces a filter of its own.
   folly::F14FastSet<column_index_t> producedFilters;
+
+ private:
+  /// Records only the original unmerged filter at a channel. Any intersection,
+  /// including with a static filter or another advisory producer, clears it.
+  folly::F14FastMap<column_index_t, const common::Filter*> advisoryFilters_;
 };
 
 /// Pushdown filters on nodes in the pipeline.  Locks must be acquired in the
@@ -480,11 +509,16 @@ class Driver : public std::enable_shared_from_this<Driver> {
   /// produced a filter for a position in `channels', the other drivers reuse it
   /// instead of calling `makeFilter'.
   ///
+  /// `advisoryFilter', when supplied, identifies one filter from this producer
+  /// whose predicate is still enforced downstream. A consumer can treat it
+  /// as advisory while it is the channel's sole filter.
+  ///
   /// Return the number of filters produced.
   int pushdownFilters(
       Operator* filterSource,
       const std::vector<column_index_t>& channels,
-      const std::function<common::FilterPtr(column_index_t)>& makeFilter);
+      const std::function<common::FilterPtr(column_index_t)>& makeFilter,
+      const common::FilterPtr& advisoryFilter = nullptr);
 
   int operatorIndex(const Operator* op) const;
 

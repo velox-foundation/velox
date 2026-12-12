@@ -42,6 +42,27 @@ struct ParquetRuntimeStats {
       kFooterEstimatedBytesMetric = {
           kFooterEstimatedBytes,
           RuntimeCounter::Unit::kBytes};
+
+  inline static constexpr std::pair<std::string_view, RuntimeCounter::Unit>
+      kAdaptiveBloomRowsTested =
+          {"adaptiveBloomRowsTested", RuntimeCounter::Unit::kNone},
+      kAdaptiveBloomRowsAccepted =
+          {"adaptiveBloomRowsAccepted", RuntimeCounter::Unit::kNone},
+      kAdaptiveBloomBypassedRows =
+          {"adaptiveBloomBypassedRows", RuntimeCounter::Unit::kNone},
+      kAdaptiveBloomMetadataGroupsTested =
+          {"adaptiveBloomMetadataGroupsTested", RuntimeCounter::Unit::kNone},
+      kAdaptiveBloomMetadataGroupsPruned =
+          {"adaptiveBloomMetadataGroupsPruned", RuntimeCounter::Unit::kNone},
+      kAdaptiveBloomBypassedSplits =
+          {"adaptiveBloomBypassedSplits", RuntimeCounter::Unit::kNone},
+      kAdaptiveBloomKeptSplits =
+          {"adaptiveBloomKeptSplits", RuntimeCounter::Unit::kNone},
+      kAdaptiveBloomFallbackSplits =
+          {"adaptiveBloomFallbackSplits", RuntimeCounter::Unit::kNone},
+      kAdaptiveBloomInvalidatedSplits = {
+          "adaptiveBloomInvalidatedSplits",
+          RuntimeCounter::Unit::kNone};
 };
 
 } // namespace facebook::velox::parquet

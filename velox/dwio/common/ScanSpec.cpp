@@ -455,15 +455,15 @@ bool testFilters(const ScanSpec& scanSpec, const dwio::common::Reader& reader) {
   const auto& fileType = reader.typeWithId();
   const auto& rowType = reader.rowType();
   for (const auto& child : scanSpec.children()) {
-    if (child->filter() == nullptr || child->isConstant() ||
+    const auto* filter = child->filterForMetadata();
+    if (!filter || child->isConstant() ||
         !rowType->containsChild(child->fieldName())) {
       continue;
     }
     const auto& column = fileType->childByName(child->fieldName());
     const auto stats = reader.columnStatistics(column->id());
     if (stats != nullptr &&
-        !testFilter(
-            child->filter(), stats.get(), numRows.value(), column->type())) {
+        !testFilter(filter, stats.get(), numRows.value(), column->type())) {
       return false;
     }
   }

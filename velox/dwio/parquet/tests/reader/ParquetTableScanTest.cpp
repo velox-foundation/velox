@@ -21,16 +21,20 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h" // @manual
 #include "velox/dwio/parquet/RegisterParquetReader.h" // @manual
 #include "velox/dwio/parquet/reader/PageReader.h" // @manual
 #include "velox/dwio/parquet/reader/ParquetReader.h" // @manual=//velox/connectors/hive:velox_hive_connector_parquet
 #include "velox/dwio/parquet/tests/reader/ParquetTableScanTestBase.h"
+#include "velox/exec/HashProbeStatNames.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/VectorHasher.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h" // @manual
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
+#include "velox/type/Filter.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
@@ -2329,6 +2333,148 @@ TEST_F(ParquetTableScanTest, longDecimalDynamicFilterReplacement) {
   ASSERT_EQ(
       planStats.at(joinId).customStats.at("replacedWithDynamicFilterRows").sum,
       expectedKeys.size());
+}
+
+TEST_F(ParquetTableScanTest, bloomDynamicFilterSkipsSingletonRowGroup) {
+  constexpr vector_size_t kBuildRows = VectorHasher::kMaxDistinct + 1;
+  constexpr int64_t kKeyStride = 1'000'000'000'000;
+  const auto buildKeys = makeFlatVector<int64_t>(
+      kBuildRows, [](auto row) { return kKeyStride * row; });
+  const auto build = makeRowVector({"dk"}, {buildKeys});
+
+  // Use the same keys and capacity as the pushed filter to select a definite
+  // miss, since an absent build key may still be a Bloom false positive.
+  common::BigintValuesUsingBloomFilter bloom(kBuildRows, false);
+  for (vector_size_t i = 0; i < kBuildRows; ++i) {
+    bloom.insert(buildKeys->valueAt(i));
+  }
+  int64_t miss = 1;
+  while (miss < kKeyStride && bloom.testInt64(miss)) {
+    ++miss;
+  }
+  ASSERT_LT(miss, kKeyStride);
+
+  const auto probe = makeRowVector(
+      {"k"}, {makeFlatVector<int64_t>({0, 0, miss, miss, miss, kKeyStride})});
+  const auto expected =
+      makeRowVector({"k"}, {makeFlatVector<int64_t>({0, 0, kKeyStride})});
+
+  // The middle group has only the miss. The last has both a hit and a miss.
+  dwio::common::WriterOptions writerOptions;
+  writerOptions.flushPolicyFactory = []() {
+    return std::make_unique<DefaultFlushPolicy>(
+        /*rowsInRowGroup=*/2, DefaultFlushPolicy::kDefaultBytesInRowGroup);
+  };
+  const auto file = TempFilePath::create();
+  writeToParquetFile(
+      file->getPath(),
+      {probe},
+      std::move(writerOptions),
+      ParquetWriterOptions{});
+
+  PlanBuilder builder(pool_.get());
+  core::PlanNodeId probeScanId;
+  core::PlanNodeId joinId;
+  const auto buildPlan = builder.newPlan().values(build).planNode();
+  const auto plan = builder.newPlan()
+                        .tableScan(probe->rowType())
+                        .capturePlanNodeId(probeScanId)
+                        .hashJoin("k = dk", buildPlan, {"k"})
+                        .capturePlanNodeId(joinId)
+                        .planNode();
+  const auto metric = [](std::string_view name) {
+    return fmt::format(
+        "{}.{}",
+        dwio::common::FileFormatName::toName(dwio::common::FileFormat::PARQUET),
+        name);
+  };
+  const auto tested = metric("adaptiveBloomRowsTested");
+  const auto accepted = metric("adaptiveBloomRowsAccepted");
+  const auto bypassed = metric("adaptiveBloomBypassedRows");
+  const auto pruned = metric("adaptiveBloomMetadataGroupsPruned");
+  // The retained groups have pass rates of 100% and 50%. Sampling only
+  // the first group bypasses the second, while sampling both keeps filtering.
+  for (const auto sampleRows : {0, 2, 4}) {
+    SCOPED_TRACE(sampleRows);
+    const auto task =
+        AssertQueryBuilder(plan)
+            .config(
+                core::QueryConfig::kHashProbeBloomFilterPushdownMaxSize,
+                bloom.blocksByteSize())
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, 0)
+            .config(
+                core::QueryConfig::kParquetAdaptiveBloomFilterMinRows,
+                sampleRows)
+            .config(
+                core::QueryConfig::kParquetAdaptiveBloomFilterPassPercent, 100)
+            .split(probeScanId, makeSplit(file->getPath()))
+            .assertResults(expected);
+
+    assertDynamicFilterProduced(task, probeScanId, joinId);
+    const auto planStats = toPlanStats(task->taskStats());
+    EXPECT_EQ(
+        planStats.at(joinId).customSum(HashProbeStatNames::kBloomFilterSize),
+        bloom.blocksByteSize());
+    const auto& scanStats = planStats.at(probeScanId);
+    ASSERT_TRUE(scanStats.hasCustomStat(dwio::common::kProcessedStrides));
+    EXPECT_EQ(scanStats.customSum(dwio::common::kProcessedStrides), 2);
+    ASSERT_TRUE(scanStats.hasCustomStat(dwio::common::kSkippedStrides));
+    EXPECT_EQ(scanStats.customSum(dwio::common::kSkippedStrides), 1);
+
+    if (sampleRows == 0) {
+      EXPECT_FALSE(scanStats.hasCustomStat(tested));
+      EXPECT_FALSE(scanStats.hasCustomStat(pruned));
+      continue;
+    }
+    ASSERT_TRUE(scanStats.hasCustomStat(tested));
+    ASSERT_TRUE(scanStats.hasCustomStat(accepted));
+    ASSERT_TRUE(scanStats.hasCustomStat(pruned));
+    EXPECT_EQ(scanStats.customSum(tested), sampleRows);
+    EXPECT_EQ(scanStats.customSum(accepted), sampleRows == 2 ? 2 : 3);
+    EXPECT_EQ(scanStats.customSum(pruned), 1);
+    if (sampleRows == 2) {
+      ASSERT_TRUE(scanStats.hasCustomStat(bypassed));
+      EXPECT_EQ(scanStats.customSum(bypassed), 2);
+    } else {
+      EXPECT_FALSE(scanStats.hasCustomStat(bypassed));
+    }
+  }
+
+  // A required predicate on the physical key prevents advisory delivery when
+  // merged into the dynamic filter and prevents bypass as a residual filter.
+  const auto requiredExpected =
+      makeRowVector({"k"}, {makeFlatVector<int64_t>({kKeyStride})});
+  for (const bool pushedDown : {true, false}) {
+    SCOPED_TRACE(pushedDown);
+    const auto requiredPlan =
+        builder.newPlan()
+            .tableScan(
+                probe->rowType(),
+                pushedDown ? std::vector<std::string>{"k > 0"}
+                           : std::vector<std::string>{},
+                pushedDown ? "" : "mod(k, 3) <> 0")
+            .capturePlanNodeId(probeScanId)
+            .hashJoin("k = dk", buildPlan, {"k"})
+            .capturePlanNodeId(joinId)
+            .planNode();
+    const auto task =
+        AssertQueryBuilder(requiredPlan)
+            .config(
+                core::QueryConfig::kHashProbeBloomFilterPushdownMaxSize,
+                bloom.blocksByteSize())
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, 0)
+            .config(core::QueryConfig::kParquetAdaptiveBloomFilterMinRows, 1)
+            .config(
+                core::QueryConfig::kParquetAdaptiveBloomFilterPassPercent, 100)
+            .split(probeScanId, makeSplit(file->getPath()))
+            .assertResults(requiredExpected);
+    assertDynamicFilterProduced(task, probeScanId, joinId);
+    const auto planStats = toPlanStats(task->taskStats());
+    const auto& scanStats = planStats.at(probeScanId);
+    EXPECT_FALSE(scanStats.hasCustomStat(tested));
+    EXPECT_FALSE(scanStats.hasCustomStat(bypassed));
+    EXPECT_FALSE(scanStats.hasCustomStat(pruned));
+  }
 }
 
 TEST_F(ParquetTableScanTest, reusedLazyVectors) {

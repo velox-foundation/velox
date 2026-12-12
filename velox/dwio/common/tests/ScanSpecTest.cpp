@@ -22,6 +22,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <limits>
 
 namespace facebook::velox::common {
 namespace {
@@ -322,6 +323,76 @@ TEST_F(ScanSpecTest, testFilters) {
         std::make_shared<BigintRange>(100, 200, false));
     EXPECT_TRUE(testFilters(scanSpec, reader));
   }
+}
+
+TEST_F(ScanSpecTest, bloomFilterWithOneSidedIntegerStatistics) {
+  const auto mayMatch = [](const Filter& filter,
+                           std::optional<int64_t> min,
+                           std::optional<int64_t> max,
+                           std::optional<uint64_t> nonNullCount) {
+    dwio::common::IntegerColumnStatistics stats(
+        nonNullCount,
+        /*hasNull=*/std::nullopt,
+        /*rawSize=*/std::nullopt,
+        /*size=*/std::nullopt,
+        min,
+        max,
+        /*sum=*/std::nullopt);
+    return testFilter(&filter, &stats, /*totalRows=*/2, BIGINT());
+  };
+
+  constexpr auto kMin = std::numeric_limits<int64_t>::min();
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  BigintValuesUsingBloomFilter filter(1, /*nullAllowed=*/true);
+
+  // An extreme lower or upper bound is enough to identify a singleton.
+  EXPECT_FALSE(mayMatch(filter, kMax, std::nullopt, 2));
+  EXPECT_FALSE(mayMatch(filter, std::nullopt, kMin, 2));
+  EXPECT_TRUE(mayMatch(filter, kMax - 1, std::nullopt, 2));
+
+  // Unknown or known nullable statistics must retain a possible match.
+  EXPECT_TRUE(mayMatch(filter, kMax, std::nullopt, std::nullopt));
+  EXPECT_TRUE(mayMatch(filter, std::nullopt, kMin, 1));
+
+  filter.insert(kMax);
+  EXPECT_TRUE(mayMatch(filter, kMax, std::nullopt, 2));
+}
+
+TEST_F(ScanSpecTest, advisoryBloomBypassPreservesMetadataFilter) {
+  ScanSpec scanSpec("<root>");
+  auto* key = scanSpec.addField("key", 0);
+  auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  bloom->insert(0);
+  key->setFilter(bloom);
+
+  int64_t miss = 1;
+  while (miss <= 6 && bloom->testInt64(miss)) {
+    ++miss;
+  }
+  ASSERT_LE(miss, 6);
+  dwio::common::IntegerColumnStatistics singleton(
+      /*valueCount=*/2,
+      /*hasNull=*/false,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt,
+      /*min=*/miss,
+      /*max=*/miss,
+      /*sum=*/std::nullopt);
+
+  ASSERT_TRUE(scanSpec.hasFilter());
+  key->setAdvisoryBloomBypassed(true);
+  scanSpec.resetCachedValues(true);
+  EXPECT_FALSE(scanSpec.hasFilter());
+  EXPECT_EQ(key->filter(), nullptr);
+  EXPECT_EQ(key->filterForMetadata(), bloom.get());
+  EXPECT_FALSE(testFilter(key->filterForMetadata(), &singleton, 2, BIGINT()));
+
+  auto required = std::make_shared<BigintRange>(0, 0, false);
+  key->setFilter(required);
+  scanSpec.resetCachedValues(true);
+  EXPECT_TRUE(scanSpec.hasFilter());
+  EXPECT_EQ(key->filter(), required.get());
+  EXPECT_EQ(key->filterForMetadata(), required.get());
 }
 
 // A child added after a snapshot was taken appears at the end of the next one.

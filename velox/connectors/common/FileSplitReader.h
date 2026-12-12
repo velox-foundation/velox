@@ -175,6 +175,10 @@ class FileSplitReader {
       std::shared_ptr<random::RandomSkipTracker> randomSkip,
       const folly::F14FastSet<std::string>& remainingFilterColumns);
 
+  /// Installs a binding for a regular Parquet split, before prepareSplit().
+  void setAdvisoryBloomFilter(
+      const dwio::common::AdvisoryBloomFilterOptions& filter);
+
   /// This function is used by different table formats like Iceberg and Hudi to
   /// do additional preparations before reading the split, e.g. Open delete
   /// files or log files, and add column adaptations for metadata columns. It
@@ -299,6 +303,8 @@ class FileSplitReader {
       common::ScanSpec* spec,
       const std::string& partitionKey,
       const std::optional<std::string>& value) const;
+
+  virtual bool supportsAdvisoryBloomFilter() const;
 
   // Virtual hook called by initialize() to set format-specific reader options
   // on baseReaderOpts_. The base implementation calls configureReaderOptions()

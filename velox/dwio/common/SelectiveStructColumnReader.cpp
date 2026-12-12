@@ -561,7 +561,8 @@ void SelectiveStructColumnReaderBase::read(
     const auto fieldIndex = childSpec->subscript();
     auto* reader = children_.at(fieldIndex);
     if (reader->isTopLevel() && childSpec->projectOut() &&
-        !childSpec->hasFilter() && generateLazyChildren_) {
+        !childSpec->hasFilter() && !childSpec->advisoryBloomBypassed() &&
+        generateLazyChildren_) {
       // Will make a LazyVector (with or without transform).
       continue;
     }
@@ -801,8 +802,9 @@ void SelectiveStructColumnReaderBase::getValues(
       continue;
     }
 
-    if (childSpec->hasFilter() || !children_[index]->isTopLevel() ||
-        !generateLazyChildren_) {
+    // Keep a bypassed join key eager if the next batch restores its filter.
+    if (childSpec->hasFilter() || childSpec->advisoryBloomBypassed() ||
+        !children_[index]->isTopLevel() || !generateLazyChildren_) {
       children_[index]->getValues(rows, &childResult);
       continue;
     }
