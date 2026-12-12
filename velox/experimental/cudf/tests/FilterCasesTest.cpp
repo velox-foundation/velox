@@ -160,6 +160,14 @@ TEST_F(FilterCasesTest, toString) {
       FilterCases::of(velox::common::BoolValue(false, false), BOOLEAN())
           .toString(),
       "BoolValue BOOLEAN passes false");
+  std::vector<std::unique_ptr<velox::common::Filter>> ranges;
+  ranges.push_back(velox::common::Filter::lessThan(Timestamp(1, 0)));
+  ranges.push_back(velox::common::Filter::greaterThan(Timestamp(1, 0)));
+  EXPECT_EQ(
+      FilterCases::of(
+          velox::common::MultiRange(std::move(ranges), false), TIMESTAMP())
+          .toString(),
+      "MultiRange TIMESTAMP lower unbounded upper unbounded child TimestampRange all but one value");
 }
 
 } // namespace

@@ -43,7 +43,8 @@ struct FilterCase {
   TypePtr type;
   bool nullAllowed{false};
   /// How the ends of a range kind are bounded. For a MultiRange of REAL or
-  /// DOUBLE, 'upper' is the upper bound of its highest range.
+  /// DOUBLE, 'upper' is the upper bound of its highest range. For a MultiRange
+  /// of TIMESTAMP, they are the outer bounds of its lowest and highest ranges.
   std::optional<FilterBound> lower{};
   std::optional<FilterBound> upper{};
   /// Whether a range kind has equal inclusive ends.
@@ -54,9 +55,13 @@ struct FilterCase {
   bool beyondType{false};
   /// The value a BoolValue passes.
   std::optional<bool> boolValue{};
-  /// The kind of the second filter of a MultiRange of VARCHAR or VARBINARY, or
-  /// kIsNull for a MultiRange of IsNull filters.
+  /// The kind of the second filter of a MultiRange of VARCHAR or VARBINARY,
+  /// kTimestampRange for a MultiRange of TIMESTAMP ranges, or kIsNull for a
+  /// MultiRange of IsNull filters.
   std::optional<velox::common::FilterKind> childKind{};
+  /// Whether a MultiRange of TIMESTAMP passes every value but one, as
+  /// 'c0 <> value' makes it.
+  bool allButOneValue{false};
 
   bool operator==(const FilterCase& other) const;
 

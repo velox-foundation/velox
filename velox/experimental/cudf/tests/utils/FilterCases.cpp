@@ -174,6 +174,21 @@ void addCases(
           filterCase.upper = upper;
           add(filterCase);
         }
+      } else if (type->kind() == TypeKind::TIMESTAMP) {
+        // Ranges with bounded outer ends, ranges around a gap as
+        // 'c0 NOT BETWEEN a AND b' makes, and ranges around one value as
+        // 'c0 <> value' makes.
+        for (auto [bound, allButOneValue] :
+             {std::pair{FilterBound::kInclusive, false},
+              std::pair{FilterBound::kUnbounded, false},
+              std::pair{FilterBound::kUnbounded, true}}) {
+          auto filterCase = base;
+          filterCase.lower = bound;
+          filterCase.upper = bound;
+          filterCase.childKind = FilterKind::kTimestampRange;
+          filterCase.allButOneValue = allButOneValue;
+          add(filterCase);
+        }
       } else {
         for (auto childKind :
              {FilterKind::kBytesRange, FilterKind::kBytesValues}) {
@@ -278,7 +293,7 @@ bool FilterCase::operator==(const FilterCase& other) const {
       nullAllowed == other.nullAllowed && lower == other.lower &&
       upper == other.upper && singleValue == other.singleValue &&
       beyondType == other.beyondType && boolValue == other.boolValue &&
-      childKind == other.childKind;
+      childKind == other.childKind && allButOneValue == other.allButOneValue;
 }
 
 std::string FilterCase::toString() const {
@@ -303,6 +318,9 @@ std::string FilterCase::toString() const {
   }
   if (childKind.has_value()) {
     result += fmt::format(" child {}", *childKind);
+  }
+  if (allButOneValue) {
+    result += " all but one value";
   }
   return result;
 }
@@ -342,7 +360,8 @@ bool FilterCases::applies(FilterKind kind, const Type& type) {
     case FilterKind::kMultiRange:
       return type.kind() == TypeKind::REAL || type.kind() == TypeKind::DOUBLE ||
           type.kind() == TypeKind::VARCHAR ||
-          type.kind() == TypeKind::VARBINARY;
+          type.kind() == TypeKind::VARBINARY ||
+          type.kind() == TypeKind::TIMESTAMP;
     case FilterKind::kHugeintRange:
     case FilterKind::kHugeintValuesUsingHashTable:
       return type.kind() == TypeKind::HUGEINT;
@@ -362,6 +381,46 @@ std::vector<FilterCase> FilterCases::forType(const TypePtr& type) {
   }
   return cases;
 }
+
+namespace {
+
+int128_t timestampNanos(const Timestamp& timestamp) {
+  return int128_t{timestamp.getSeconds()} * Timestamp::kNanosInSecond +
+      timestamp.getNanos();
+}
+
+// Sets the bounds of 'filterCase' from 'filters', the children of a MultiRange
+// of TIMESTAMP, which are TimestampRange filters unless 'childKind' says
+// otherwise.
+void setTimestampMultiRangeCase(
+    FilterCase& filterCase,
+    const std::vector<std::unique_ptr<velox::common::Filter>>& filters) {
+  using velox::common::TimestampRange;
+  filterCase.childKind = FilterKind::kTimestampRange;
+  std::vector<const TimestampRange*> ranges;
+  for (const auto& child : filters) {
+    if (child->kind() == FilterKind::kTimestampRange) {
+      ranges.push_back(static_cast<const TimestampRange*>(child.get()));
+    } else {
+      filterCase.childKind = child->kind();
+    }
+  }
+  if (ranges.empty()) {
+    return;
+  }
+  std::ranges::sort(ranges, {}, &TimestampRange::lower);
+  const auto min = std::numeric_limits<Timestamp>::min();
+  const auto max = std::numeric_limits<Timestamp>::max();
+  filterCase.lower = inclusiveBound(ranges.front()->lower() == min);
+  filterCase.upper = inclusiveBound(ranges.back()->upper() == max);
+  filterCase.allButOneValue = ranges.size() == 2 &&
+      ranges.front()->lower() == min && ranges.back()->upper() == max &&
+      timestampNanos(ranges.back()->lower()) -
+              timestampNanos(ranges.front()->upper()) ==
+          2;
+}
+
+} // namespace
 
 FilterCase FilterCases::of(
     const velox::common::Filter& filter,
@@ -494,6 +553,8 @@ FilterCase FilterCases::of(
               return range != nullptr && range->upperUnbounded();
             });
         filterCase.upper = inclusiveBound(unbounded);
+      } else if (type->kind() == TypeKind::TIMESTAMP) {
+        setTimestampMultiRangeCase(filterCase, filters);
       } else {
         filterCase.childKind = FilterKind::kBytesRange;
         for (const auto& child : filters) {
@@ -948,31 +1009,65 @@ std::unique_ptr<velox::common::Filter> makeTimestampFilter(
     const std::vector<Timestamp>& sample,
     float startPct,
     float selectPct) {
-  VELOX_CHECK_EQ(filterCase.kind, velox::common::FilterKind::kTimestampRange);
+  using namespace velox::common;
   const auto min = std::numeric_limits<Timestamp>::min();
   const auto max = std::numeric_limits<Timestamp>::max();
-  const auto values = pickValues<Timestamp>(
-      sample,
-      startPct,
-      selectPct,
-      2,
-      [&](const Timestamp& value) { return min < value && value < max; },
-      Timestamp(0, 0),
-      [&](const Timestamp& value) -> std::optional<Timestamp> {
-        const Timestamp after(value.getSeconds() + 1, value.getNanos());
-        return after < max ? std::optional(after) : std::nullopt;
-      },
-      [&](const Timestamp& value) -> std::optional<Timestamp> {
-        const Timestamp before(value.getSeconds() - 1, value.getNanos());
-        return min < before ? std::optional(before) : std::nullopt;
-      });
-  const auto lower =
-      filterCase.lower == FilterBound::kUnbounded ? min : values[0];
-  const auto upper = filterCase.upper == FilterBound::kUnbounded
-      ? max
-      : (filterCase.singleValue ? values[0] : values[1]);
-  return std::make_unique<velox::common::TimestampRange>(
-      lower, upper, filterCase.nullAllowed);
+  const auto pick = [&](size_t count) {
+    return pickValues<Timestamp>(
+        sample,
+        startPct,
+        selectPct,
+        count,
+        [&](const Timestamp& value) { return min < value && value < max; },
+        Timestamp(0, 0),
+        [&](const Timestamp& value) -> std::optional<Timestamp> {
+          const Timestamp after(value.getSeconds() + 1, value.getNanos());
+          return after < max ? std::optional(after) : std::nullopt;
+        },
+        [&](const Timestamp& value) -> std::optional<Timestamp> {
+          const Timestamp before(value.getSeconds() - 1, value.getNanos());
+          return min < before ? std::optional(before) : std::nullopt;
+        });
+  };
+  switch (filterCase.kind) {
+    case FilterKind::kTimestampRange: {
+      const auto values = pick(2);
+      const auto lower =
+          filterCase.lower == FilterBound::kUnbounded ? min : values[0];
+      const auto upper = filterCase.upper == FilterBound::kUnbounded
+          ? max
+          : (filterCase.singleValue ? values[0] : values[1]);
+      return std::make_unique<TimestampRange>(
+          lower, upper, filterCase.nullAllowed);
+    }
+    case FilterKind::kMultiRange: {
+      if (filterCase.childKind == FilterKind::kIsNull) {
+        return makeIsNullMultiRange(filterCase.nullAllowed);
+      }
+      std::vector<std::unique_ptr<Filter>> ranges;
+      if (filterCase.allButOneValue) {
+        const auto value = pick(1)[0];
+        ranges.push_back(Filter::lessThan(value));
+        ranges.push_back(Filter::greaterThan(value));
+      } else if (filterCase.lower == FilterBound::kUnbounded) {
+        // The gap holds at least 3 values, so that the ranges do not pass
+        // every value but one.
+        const auto values = pick(3);
+        ranges.push_back(Filter::lessThan(values[0]));
+        ranges.push_back(Filter::greaterThan(values[2]));
+      } else {
+        const auto values = pick(4);
+        ranges.push_back(Filter::between(values[0], values[1]));
+        ranges.push_back(Filter::between(values[2], values[3]));
+      }
+      return std::make_unique<MultiRange>(
+          std::move(ranges), filterCase.nullAllowed);
+    }
+    default:
+      VELOX_FAIL(
+          "Filter case does not apply to timestamps: {}",
+          filterCase.toString());
+  }
 }
 
 } // namespace
