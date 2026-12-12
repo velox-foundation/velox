@@ -98,7 +98,7 @@ bool GpuScanFilterCases::allowed(const FilterCase& filterCase) {
         return filterCase.upper != FilterBound::kUnbounded;
       }
       return filterCase.kind == FilterKind::kMultiRange &&
-          isOneOf(type, {VARCHAR()});
+          isOneOf(type, {VARCHAR(), TIMESTAMP()});
     case FilterKind::kBytesRange:
     case FilterKind::kBytesValues:
     case FilterKind::kNegatedBytesValues:
