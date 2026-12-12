@@ -18,6 +18,7 @@
 
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
+#include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -32,11 +33,13 @@
 #include "velox/type/Type.h"
 
 #include <cudf/ast/expressions.hpp>
+#include <cudf/column/column.hpp>
 
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace facebook::velox::cudf_velox::connector::hive {
@@ -91,12 +94,13 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   void setFromDataSource(std::unique_ptr<DataSource> source) override;
 
   void addDynamicFilter(
-      column_index_t /*outputChannel*/,
-      const std::shared_ptr<facebook::velox::common::Filter>& /*filter*/)
-      override {
-    VELOX_NYI(
-        "Dynamic filters not yet implemented by cudf::CudfHiveConnector.");
-  }
+      column_index_t outputChannel,
+      const std::shared_ptr<facebook::velox::common::Filter>& filter) override;
+
+  void addDynamicFilter(
+      column_index_t outputChannel,
+      const common::FilterPtr& filter,
+      ::facebook::velox::connector::DynamicFilterMode mode) override;
 
   std::optional<RowVectorPtr> next(
       uint64_t size,
@@ -185,6 +189,11 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   bool hasTimestampSubfieldFilter_{false};
 
  private:
+  // Removes rows rejected by exact dynamic predicates from the decoded table.
+  void applyDynamicFilters(
+      std::unique_ptr<cudf::table>& table,
+      cuda::stream_ref stream);
+
   // A partition key the data source resolves from the split.
   struct PartitionKey {
     TypePtr type;
@@ -224,7 +233,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Returns whether TIMESTAMP partition values are read as local time.
   bool readTimestampPartitionValueAsLocalTime() const;
 
-  // Counts the current split as skipped without opening it.
+  // Counts the current split as skipped, using its byte length when bounded.
   void recordSkippedSplit();
 
   RowTypePtr cachedTableRowType_{};
@@ -296,6 +305,12 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // filter.
   common::SubfieldFilters partitionKeyFilters_;
 
+  // Dynamic predicates on partition constants are evaluated before file I/O.
+  common::SubfieldFilters dynamicPartitionKeyFilters_;
+
+  // A newly received partition predicate must also check an active split.
+  bool partitionFiltersCurrent_{true};
+
   // The current split's partition key values as scalars, in
   // 'partitionKeyNames_' order. Built once per split in addSplit(); next()
   // expands each into a constant column per batch.
@@ -304,6 +319,57 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Whether a partition key filter rejected the current split, which then has
   // no split reader.
   bool splitSkipped_{false};
+
+  // Holds an exact integer filter and its lazily copied device values.
+  struct DynamicIntegerFilter {
+    // Sorted host values for reader bounds and device representation.
+    std::vector<int64_t> values;
+
+    // Preserves SQL filter semantics for null probe values.
+    bool nullAllowed;
+
+    // Device copy of the packed bitmap, reused across probe batches.
+    std::unique_ptr<cudf::column> deviceBitmap;
+
+    // The CPU bitmask filter's exact representation, copied once to
+    // deviceBitmap.
+    std::vector<uint32_t> bitmap{};
+
+    // Key represented by bit zero of the bitmap.
+    int64_t bitmapMinimum{0};
+
+    // Sparse filters retain one hash table across decoded batches.
+    std::unique_ptr<CudfIntegerHashSet> hashSet{};
+  };
+
+  // Tracks columns whose storage types must match accepted dynamic filters.
+  std::unordered_set<column_index_t> dynamicFilterChannels_;
+
+  // Keeps ranges and other merged filters by physical subfield.
+  common::SubfieldFilters dynamicFilters_;
+
+  // Bounds that can be used by the split reader alone.
+  common::SubfieldFilters pruningFilters_;
+
+  // Keeps exact integer filters indexed by their output channel.
+  std::unordered_map<column_index_t, DynamicIntegerFilter>
+      dynamicIntegerFilters_;
+
+  // Owns all AST nodes referenced by 'dynamicFilterExpr_'.
+  std::unique_ptr<cudf::ast::tree> dynamicFilterTree_;
+
+  // Owns all scalars referenced by 'dynamicFilterExpr_'.
+  std::vector<std::unique_ptr<cudf::scalar>> dynamicFilterScalars_;
+
+  // Points to the AST used for filter kinds without a direct integer path.
+  const cudf::ast::expression* dynamicFilterExpr_{nullptr};
+
+  // No dynamic filter has changed since this data source created its reader.
+  bool readerFiltersCurrent_{false};
+
+  // Rows removed after decode and batches that needed no row-level filter.
+  int64_t dynamicFilterRowsRemoved_{0};
+  int64_t dynamicFilterSkippedBatches_{0};
 };
 
 } // namespace facebook::velox::cudf_velox::connector::hive
