@@ -1999,6 +1999,72 @@ TEST_F(TableScanTest, preloadingSplitClose) {
   latch.wait();
 }
 
+TEST_F(TableScanTest, dynamicFilterModeSurvivesMerge) {
+  using Mode = connector::DynamicFilterMode;
+  auto data =
+      makeRowVector({makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 7, 8})});
+  auto files = writeToFiles({data});
+  for (auto firstMode : {Mode::kPruneRowGroups, Mode::kFilterRows}) {
+    PlanBuilder builder(pool());
+    core::PlanNodeId scanId;
+    core::PlanNodeId firstId;
+    core::PlanNodeId secondId;
+    auto plan = builder.tableScan(data->rowType())
+                    .capturePlanNodeId(scanId)
+                    .project({"c0", "c0 + 1 AS offset_key"})
+                    .capturePlanNodeId(firstId)
+                    .project({"offset_key + 1 AS result"})
+                    .capturePlanNodeId(secondId)
+                    .planFragment();
+    auto task = Task::create(
+        "filterMode",
+        std::move(plan),
+        0,
+        QueryCtx::create(driverExecutor_.get()),
+        Task::ExecutionMode::kSerial);
+    task->addSplit(scanId, makeHiveSplit(files[0]->getPath()));
+    task->addSplit(scanId, makeHiveSplit(files[0]->getPath()));
+    task->noMoreSplits(scanId);
+    ASSERT_NE(task->next(), nullptr);
+    std::shared_ptr<Driver> driver;
+    task->testingVisitDrivers(
+        [&](Driver* active) { driver = active->shared_from_this(); });
+    ASSERT_NE(driver, nullptr);
+    auto push =
+        [&](const auto& source, Mode mode, int64_t lower, int64_t upper) {
+          EXPECT_EQ(
+              driver->pushdownFilters(
+                  driver->findOperator(source),
+                  {0},
+                  [&](column_index_t) {
+                    return std::make_shared<common::BigintRange>(
+                        lower, upper, false);
+                  },
+                  mode),
+              1);
+        };
+    push(firstId, firstMode, 1, 6);
+    EXPECT_EQ(
+        driver->pushdownFilters()->at(0).rlock()->dynamicFilterModes.at(0),
+        firstMode);
+    push(
+        secondId,
+        firstMode == Mode::kFilterRows ? Mode::kPruneRowGroups
+                                       : Mode::kFilterRows,
+        3,
+        8);
+    {
+      auto merged = driver->pushdownFilters()->at(0).rlock();
+      EXPECT_EQ(merged->dynamicFilterModes.at(0), Mode::kFilterRows);
+      EXPECT_FALSE(merged->filters.at(0)->testInt64(2));
+      EXPECT_TRUE(merged->filters.at(0)->testInt64(3));
+      EXPECT_FALSE(merged->filters.at(0)->testInt64(7));
+    }
+    while (task->next()) {
+    }
+  }
+}
+
 TEST_F(TableScanTest, waitForSplit) {
   auto vectors = makeVectors(10, 1'000);
   auto filePaths = writeToFiles(vectors);
