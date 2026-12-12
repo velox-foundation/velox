@@ -31,6 +31,15 @@ namespace qdigest {
 constexpr double kZeroWeightThreshold = 1.0E-5;
 constexpr double kUninitializedMaxError = 0.0;
 
+// Byte layout of the Java serialization: the header carries version, maxError,
+// alpha, landmark, min, max and the node count; each node carries its
+// structure byte, count and value.
+constexpr size_t kSerializedHeaderSize = sizeof(int8_t) + sizeof(double) +
+    sizeof(double) + sizeof(int64_t) + sizeof(int64_t) + sizeof(int64_t) +
+    sizeof(int32_t);
+constexpr size_t kSerializedNodeSize =
+    sizeof(int8_t) + sizeof(double) + sizeof(int64_t);
+
 /// Implementation of Q-Digest that matches Presto Java behavior. The
 /// serialization format is same as Java. There is one performance improvement:
 /// mergeSerialized(const char* serialized) allows merging another serialized
@@ -50,7 +59,13 @@ class QuantileDigest {
  public:
   explicit QuantileDigest(const Allocator& allocator, double maxError);
 
-  QuantileDigest(const Allocator& allocator, const char* serialized);
+  /// Deserializes the digest in 'serialized', which is 'size' bytes long.
+  /// Throws if the header, the nodes it declares, or the tree they spell out
+  /// do not fit in 'size'.
+  QuantileDigest(
+      const Allocator& allocator,
+      const char* serialized,
+      size_t size);
 
   void setMaxError(double maxError);
 
@@ -100,7 +115,7 @@ class QuantileDigest {
   /// the specified range [rangeStart, rangeEnd]. The CDF provides
   /// a lower bound estimate for the proportion of items <= x with error
   /// bounded by the digest's maxError parameter. This is a
-  /// right-continous step function, i.e., values in between entries
+  /// right-continuous step function, i.e., values in between entries
   /// have the same estimated cumulative probability as the
   /// previous entry.
   const std::vector<
@@ -344,10 +359,16 @@ void QuantileDigest<T, Allocator>::SerDe::readMetadata(
   detail::read<double>(metadataBegin, maxError);
 
   auto alpha = detail::read<double>(metadataBegin);
-  VELOX_CHECK_EQ(alpha, 0.0);
+  VELOX_USER_CHECK_EQ(
+      alpha,
+      0.0,
+      "Not a serialized qdigest: the decaying-quantiles alpha must be 0");
 
   auto landmark = detail::read<int64_t>(metadataBegin);
-  VELOX_CHECK_EQ(landmark, 0);
+  VELOX_USER_CHECK_EQ(
+      landmark,
+      0,
+      "Not a serialized qdigest: the decaying-quantiles landmark must be 0");
 
   int64_t data;
   detail::read<int64_t>(metadataBegin, data);
@@ -421,7 +442,8 @@ QuantileDigest<T, Allocator>::QuantileDigest(
 template <typename T, typename Allocator>
 QuantileDigest<T, Allocator>::QuantileDigest(
     const Allocator& allocator,
-    const char* in)
+    const char* in,
+    size_t size)
     : weightedCount_{0},
       root_{-1},
       firstFree_{-1},
@@ -433,8 +455,19 @@ QuantileDigest<T, Allocator>::QuantileDigest(
       rights_{RebindAlloc<int32_t>(allocator)} {
   int8_t version;
   int32_t nodeCount;
+  VELOX_USER_CHECK_GE(
+      size,
+      kSerializedHeaderSize,
+      "Serialized qdigest is too short for its header");
   SerDe::readMetadata(in, version, maxError_, min_, max_, nodeCount);
-  VELOX_CHECK_EQ(version, 0);
+  VELOX_USER_CHECK_EQ(
+      version, 0, "Not a serialized qdigest: the version must be 0");
+  VELOX_USER_CHECK_GE(
+      nodeCount, 0, "Serialized qdigest has a negative node count");
+  VELOX_USER_CHECK_LE(
+      static_cast<size_t>(nodeCount),
+      (size - kSerializedHeaderSize) / kSerializedNodeSize,
+      "Serialized qdigest is too short for its node count");
   auto height = calculateHeight(nodeCount);
 
   counts_.resize(nodeCount, 0);
@@ -459,20 +492,26 @@ QuantileDigest<T, Allocator>::QuantileDigest(
     }
 
     if (hasRight) {
+      VELOX_USER_CHECK_GE(
+          top, 0, "Tree is corrupted. A node has no right child");
       rights_[i] = stack[top--];
     } else {
       rights_[i] = -1;
     }
     if (hasLeft) {
+      VELOX_USER_CHECK_GE(
+          top, 0, "Tree is corrupted. A node has no left child");
       lefts_[i] = stack[top--];
     } else {
       lefts_[i] = -1;
     }
 
     ++top;
+    VELOX_USER_CHECK_LT(
+        top, height, "Tree is corrupted. More roots than the tree can hold");
     stack[top] = i;
   }
-  VELOX_CHECK(
+  VELOX_USER_CHECK(
       nodeCount == 0 || top == 0,
       "Tree is corrupted. Expected a single root node");
   root_ = nodeCount - 1;

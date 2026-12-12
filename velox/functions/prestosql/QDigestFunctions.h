@@ -60,7 +60,7 @@ struct ValueAtQuantileFunction {
 
     std::allocator<T> allocator;
     qdigest::QuantileDigest<T, std::allocator<T>> digest(
-        allocator, input.data());
+        allocator, input.data(), input.size());
     result = digest.estimateQuantile(quantile);
   }
 };
@@ -98,7 +98,7 @@ struct ValuesAtQuantilesFunction {
       const arg_type<Array<double>>& quantiles) {
     std::allocator<T> allocator;
     qdigest::QuantileDigest<T, std::allocator<T>> digest(
-        allocator, input.data());
+        allocator, input.data(), input.size());
 
     result.reserve(quantiles.size());
     for (size_t i = 0; i < quantiles.size(); ++i) {
@@ -147,7 +147,7 @@ struct QuantileAtValueFunction {
       const arg_type<T>& value) {
     std::allocator<T> allocator;
     qdigest::QuantileDigest<T, std::allocator<T>> digest(
-        allocator, input.data());
+        allocator, input.data(), input.size());
 
     auto quantile = digest.quantileAtValue(value);
     if (quantile.has_value()) {
@@ -165,7 +165,7 @@ struct ScaleQDigestBase {
   callImpl(ResultT& result, const InputT& input, double scaleFactor) {
     std::allocator<T> allocator;
     qdigest::QuantileDigest<T, std::allocator<T>> digest(
-        allocator, input.data());
+        allocator, input.data(), input.size());
     digest.scale(scaleFactor);
     int64_t size = digest.serializedByteSize();
     result.resize(size);
