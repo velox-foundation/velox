@@ -492,6 +492,19 @@ TEST(FilterTest, negatedBigintValuesUsingHashTableOverflow) {
 }
 
 TEST(FilterTest, negatedBigintValuesUsingHashTable) {
+  for (const bool nullAllowed : {false, true}) {
+    SCOPED_TRACE(nullAllowed);
+    auto repeated = createNegatedBigintValues({1, 1, 3, 10'000}, nullAllowed);
+    ASSERT_EQ(repeated->kind(), FilterKind::kNegatedBigintValuesUsingHashTable);
+    auto cloned = repeated->clone();
+    for (const auto* candidate : {repeated.get(), cloned.get()}) {
+      EXPECT_TRUE(candidate->testInt64Range(1, 3, false));
+      EXPECT_FALSE(candidate->testInt64Range(1, 1, false));
+      EXPECT_FALSE(candidate->testInt64Range(3, 3, false));
+      EXPECT_EQ(candidate->testInt64Range(1, 1, true), nullAllowed);
+    }
+  }
+
   auto filter = createNegatedBigintValues({1, 6, 10'000, 8, 9, 100, 10}, false);
   auto castedFilter =
       dynamic_cast<NegatedBigintValuesUsingHashTable*>(filter.get());
@@ -1647,6 +1660,35 @@ TEST(FilterTest, multiRangeWithNaNs) {
 }
 
 TEST(FilterTest, createBigintValues) {
+  for (const int64_t base :
+       {int64_t{0},
+        static_cast<int64_t>(0xdeadbeefbadefeedULL),
+        std::numeric_limits<int64_t>::min(),
+        std::numeric_limits<int64_t>::max() - 2}) {
+    for (const auto& values : std::vector<std::vector<int64_t>>{
+             {base, base + 2, base + 2},
+             {base + 2, base, base + 2},
+             {base, base}}) {
+      for (bool nullAllowed : {false, true}) {
+        for (bool negated : {false, true}) {
+          SCOPED_TRACE(
+              testing::Message()
+              << "values: " << testing::PrintToString(values)
+              << ", nullAllowed: " << nullAllowed << ", negated: " << negated);
+          auto filter = negated ? createNegatedBigintValues(values, nullAllowed)
+                                : createBigintValues(values, nullAllowed);
+          EXPECT_EQ(filter->testNull(), nullAllowed);
+          for (int64_t offset = 0; offset <= 2; ++offset) {
+            const auto value = base + offset;
+            const bool contained =
+                std::find(values.begin(), values.end(), value) != values.end();
+            EXPECT_EQ(filter->testInt64(value), contained != negated) << value;
+          }
+        }
+      }
+    }
+  }
+
   // Small number of values from a very large range.
   {
     std::vector<int64_t> values = {
@@ -2214,6 +2256,49 @@ TEST(FilterTest, mergeWithBigintMultiRange) {
   for (const auto& left : filters) {
     for (const auto& right : filters) {
       testMergeWithBigint(left.get(), right.get());
+    }
+  }
+}
+
+TEST(FilterTest, mergeHashTableWithMultiRangeDoesNotFillGaps) {
+  constexpr auto kEmptyMarker = static_cast<int64_t>(0xdeadbeefbadefeedULL);
+  for (int64_t base : {int64_t{0}, kEmptyMarker}) {
+    for (bool repeatedValue : {false, true}) {
+      for (bool nullAllowed : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "base: {}, repeatedValue: {}, nullAllowed: {}",
+                base,
+                repeatedValue,
+                nullAllowed));
+        std::vector<int64_t> values = {base, base + 2, base + 10'000};
+        if (repeatedValue) {
+          values.push_back(base + 2);
+        }
+        auto filter = createBigintValues(values, nullAllowed);
+        ASSERT_EQ(filter->kind(), FilterKind::kBigintValuesUsingHashTable);
+
+        std::vector<std::unique_ptr<BigintRange>> ranges;
+        ranges.push_back(std::make_unique<BigintRange>(base, base + 5, false));
+        ranges.push_back(
+            std::make_unique<BigintRange>(base + 100, base + 200, false));
+        BigintMultiRange multiRange(std::move(ranges), nullAllowed);
+
+        for (const auto& merged :
+             {filter->mergeWith(&multiRange),
+              multiRange.mergeWith(filter.get())}) {
+          EXPECT_EQ(merged->testNull(), nullAllowed);
+          for (int64_t offset = -1; offset <= 6; ++offset) {
+            const auto value = base + offset;
+            EXPECT_EQ(
+                merged->testInt64(value),
+                filter->testInt64(value) && multiRange.testInt64(value))
+                << value;
+          }
+          EXPECT_FALSE(merged->testInt64(base + 100));
+          EXPECT_FALSE(merged->testInt64(base + 10'000));
+        }
+      }
     }
   }
 }
