@@ -5193,6 +5193,35 @@ TEST_F(WriterTest, rawSizeWritten) {
   }
 }
 
+// The per-writer option decides whether the stripe statistics section is
+// written; unset, the feature gate (default off) decides.
+TEST_F(WriterTest, stripeStatsWriteOption) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto vector = vectorMaker.rowVector(
+      {"c0"}, {vectorMaker.flatVector<int64_t>({1, 2, 3, 4, 5})});
+  const auto hasStripeStats = [&](std::optional<bool> stripeStatsWrite) {
+    std::string file;
+    nimble::WriterOptions options;
+    options.stripeStatsWrite = stripeStatsWrite;
+    nimble::Writer writer(
+        vector->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        options);
+    writer.write(vector);
+    writer.close();
+    auto tablet = nimble::TabletReader::create(
+        std::make_shared<velox::InMemoryReadFile>(file),
+        leafPool_.get(),
+        makeTestTabletOptions(leafPool_.get()));
+    return tablet->optionalSections().contains(
+        std::string(nimble::kStripeStatsSection));
+  };
+  EXPECT_TRUE(hasStripeStats(true));
+  EXPECT_FALSE(hasStripeStats(false));
+  EXPECT_FALSE(hasStripeStats(std::nullopt));
+}
+
 // Applies the writer's string stats length limit to the vectorized file stats:
 // a max longer than the default 64 bytes is absent, while the short min stays.
 TEST_F(WriterTest, vectorizedStatsDropStringMinMaxOverLengthLimit) {
