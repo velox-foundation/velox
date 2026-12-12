@@ -1101,10 +1101,9 @@ bool GroupingSet::getOutputWithSpill(
     const RowVectorPtr& result) {
   if (outputSpillPartition_ == -1) {
     VELOX_CHECK_NULL(mergeRows_);
-    VELOX_CHECK(mergeArgs_.empty());
+    VELOX_CHECK(mergeArgsByStream_.empty());
 
     if (!isDistinct()) {
-      mergeArgs_.resize(1);
       std::vector<TypePtr> keyTypes;
       for (auto& hasher : table_->hashers()) {
         keyTypes.push_back(hasher->type());
@@ -1143,6 +1142,9 @@ bool GroupingSet::getOutputWithSpill(
 
 bool GroupingSet::prepareNextSpillPartitionOutput() {
   VELOX_CHECK_EQ(merge_ == nullptr, outputSpillPartition_ == -1);
+  mergeArgsByStream_.clear();
+  lastMergeStream_ = nullptr;
+  lastMergeArgs_ = nullptr;
   merge_ = nullptr;
   if (spillPartitionSet_.empty()) {
     return false;
@@ -1449,37 +1451,64 @@ void GroupingSet::clearMergeRows() {
 }
 
 void GroupingSet::updateRow(SpillMergeStream& input, char* row) {
-  if (input.currentIndex() >= mergeSelection_.size()) {
-    mergeSelection_.resize(bits::roundUp(input.currentIndex() + 1, 64));
+  bool isLastRow{false};
+  const auto rowIndex = input.currentIndex(&isLastRow);
+  if (rowIndex >= mergeSelection_.size()) {
+    mergeSelection_.resize(bits::roundUp(rowIndex + 1, 64));
     mergeSelection_.clearAll();
   }
-  mergeSelection_.setValid(input.currentIndex(), true);
-  mergeSelection_.setActiveBounds(
-      input.currentIndex(), input.currentIndex() + 1);
-  for (auto i = 0; i < aggregates_.size(); ++i) {
-    if (!aggregates_[i].sortingKeys.empty()) {
-      continue;
+  mergeSelection_.setValid(rowIndex, true);
+  mergeSelection_.setActiveBounds(rowIndex, rowIndex + 1);
+  if (!aggregates_.empty()) {
+    if (lastMergeStream_ != &input) {
+      auto [it, inserted] = mergeArgsByStream_.try_emplace(&input);
+      if (inserted) {
+        it->second.resize(aggregates_.size());
+        for (auto i = 0; i < aggregates_.size(); ++i) {
+          if (aggregates_[i].sortingKeys.empty()) {
+            it->second[i].resize(1);
+          }
+        }
+      }
+      lastMergeStream_ = &input;
+      lastMergeArgs_ = &it->second;
     }
-    mergeArgs_[0] = input.current()->childAt(i + keyChannels_.size());
-    aggregates_[i].function->addSingleGroupIntermediateResults(
-        row, mergeSelection_, mergeArgs_, false);
+    const auto& current = input.current();
+    for (auto i = 0; i < aggregates_.size(); ++i) {
+      if (!aggregates_[i].sortingKeys.empty()) {
+        continue;
+      }
+      auto& args = (*lastMergeArgs_)[i];
+      const auto& child = current->childAt(
+          static_cast<column_index_t>(i + keyChannels_.size()));
+      VELOX_CHECK_EQ(args.size(), 1);
+      if (args[0].get() != child.get()) {
+        args[0] = child;
+      }
+      aggregates_[i].function->addSingleGroupIntermediateResults(
+          row, mergeSelection_, args, false);
+    }
+    if (isLastRow) {
+      for (auto& args : *lastMergeArgs_) {
+        if (!args.empty()) {
+          args[0].reset();
+        }
+      }
+    }
   }
-  mergeSelection_.setValid(input.currentIndex(), false);
+  mergeSelection_.setValid(rowIndex, false);
 
   auto sortOrDistinctAggIndex = aggregates_.size() + keyChannels_.size();
   if (sortedAggregations_ != nullptr) {
     const auto& vector = input.current()->childAt(sortOrDistinctAggIndex);
-    sortedAggregations_->addSingleGroupSpillInput(
-        row, vector, input.currentIndex());
+    sortedAggregations_->addSingleGroupSpillInput(row, vector, rowIndex);
     ++sortOrDistinctAggIndex;
   }
 
   for (const auto& distinctAgg : distinctAggregations_) {
     if (distinctAgg != nullptr) {
       distinctAgg->addSingleGroupSpillInput(
-          row,
-          input.current()->childAt(sortOrDistinctAggIndex),
-          input.currentIndex());
+          row, input.current()->childAt(sortOrDistinctAggIndex), rowIndex);
       ++sortOrDistinctAggIndex;
     }
   }

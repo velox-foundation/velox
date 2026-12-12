@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <folly/container/F14Map.h>
+
 #include "velox/common/base/TreeOfLosers.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/exec/AggregateInfo.h"
@@ -459,11 +461,18 @@ class GroupingSet {
   // The row with the current merge state, allocated from 'mergeRow_'.
   char* mergeState_ = nullptr;
 
-  // Intermediate vector for passing arguments to aggregate in merging spill.
-  std::vector<VectorPtr> mergeArgs_;
+  // Per-stream single-element argument vectors for passing arguments to each
+  // aggregate when merging spilled rows, avoiding per-row VectorPtr refcount
+  // churn within a batch. Cleared on the last row of each batch and on
+  // partition transitions so spill streams can reuse their batch buffers.
+  folly::
+      F14NodeMap<const SpillMergeStream*, std::vector<std::vector<VectorPtr>>>
+          mergeArgsByStream_;
+  const SpillMergeStream* lastMergeStream_{nullptr};
+  std::vector<std::vector<VectorPtr>>* lastMergeArgs_{nullptr};
 
-  // Indicates the element in mergeArgs_[0] that corresponds to the accumulator
-  // to merge.
+  // Indicates the element in the merge argument vector that corresponds to the
+  // accumulator to merge.
   SelectivityVector mergeSelection_;
 
   // True if partial aggregation has been given up as non-productive.
