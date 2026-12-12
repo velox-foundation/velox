@@ -311,9 +311,37 @@ velox_add_cudf_test(
 )
 
 velox_add_cudf_test(
+  NAME velox_cudf_filter_cases_test
+  SOURCES Main.cpp FilterCasesTest.cpp
+  LIBS
+    velox_cudf_exec_test_lib
+    velox_dwio_common_test_utils
+    velox_vector_fuzzer
+    velox_vector_test_lib
+)
+
+velox_add_cudf_test(
   NAME velox_cudf_subfield_filter_ast_test
   SOURCES Main.cpp SubfieldFilterAstTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_iceberg_connector
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_exec_test_lib velox_cudf_iceberg_connector
+)
+
+# A fuzzer with a duration flag, so it is not a ctest test.
+add_executable(velox_cudf_scan_filter_fuzzer_test Main.cpp CudfScanFilterFuzzerTest.cpp)
+set_target_properties(
+  velox_cudf_scan_filter_fuzzer_test
+  PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CUDF_TESTS_OUTPUT_DIR}
+)
+target_link_libraries(
+  velox_cudf_scan_filter_fuzzer_test
+  velox_cudf_exec_test_lib
+  velox_cudf_hive_connector
+  velox_dwio_parquet_reader
+  velox_exec_test_lib
+  velox_functions_prestosql
+  velox_vector_fuzzer
+  gtest
+  gmock
 )
 
 velox_add_cudf_test(
