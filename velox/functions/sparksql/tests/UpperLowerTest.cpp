@@ -102,6 +102,28 @@ TEST_F(UpperLowerTest, lowerGreek) {
   EXPECT_EQ("helloς", lower("helloΣ"));
   // Σ preceded by CJK character which breaks the cased chain → σ
   EXPECT_EQ("汉字σ!", lower("汉字Σ!"));
+  // Java finds the word around Σ with java.text.BreakIterator. A dash or
+  // connector punctuation such as '_' between two letters, and letters next to
+  // a number, stay in one word.
+  EXPECT_EQ("col_ς", lower("COL_Σ"));
+  EXPECT_EQ("aσ_b", lower("AΣ_B"));
+  EXPECT_EQ("κωδικοσ_πελατη", lower("ΚΩΔΙΚΟΣ_ΠΕΛΑΤΗ"));
+  EXPECT_EQ("a-ς", lower("A-Σ"));
+  EXPECT_EQ("aσ-b", lower("AΣ-B"));
+  EXPECT_EQ("a1ς", lower("A1Σ"));
+  EXPECT_EQ("aσ1b", lower("AΣ1B"));
+  EXPECT_EQ("a1.5ς", lower("A1.5Σ"));
+  // Punctuation that is not between two letters or two digits ends the word.
+  EXPECT_EQ("τιμης_2024", lower("ΤΙΜΗΣ_2024"));
+  EXPECT_EQ("a__σ", lower("A__Σ"));
+  EXPECT_EQ("a\u00AD\u00ADσ", lower("A\u00AD\u00ADΣ"));
+  EXPECT_EQ("a1%σ", lower("A1%Σ"));
+  // ⓐ is cased but is not a letter, so it is a word of its own.
+  EXPECT_EQ("ⓐσ", lower("ⓐΣ"));
+  // Format characters stay in the word; control characters do not.
+  EXPECT_EQ("a\u200Dς", lower("A\u200DΣ"));
+  EXPECT_EQ("a\x01σ", lower("A\x01Σ"));
+  EXPECT_EQ("\x07σ σ", lower("\x07Σ Σ"));
 }
 
 TEST_F(UpperLowerTest, upperAscii) {

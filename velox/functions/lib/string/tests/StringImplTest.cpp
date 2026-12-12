@@ -276,6 +276,19 @@ TEST_F(StringImplTest, lowerUnicode) {
   }
 }
 
+TEST_F(StringImplTest, utf8StrToLowerCopy) {
+  // As Java's String.toLowerCase lowers them.
+  ASSERT_EQ(utf8StrToLowerCopy("ABC"), "abc");
+  ASSERT_EQ(
+      utf8StrToLowerCopy("\u0422\u043E\u0432\u0430\u0440\u044B"),
+      "\u0442\u043E\u0432\u0430\u0440\u044B");
+  ASSERT_EQ(utf8StrToLowerCopy("\u0130d"), "i\u0307d");
+  ASSERT_EQ(utf8StrToLowerCopy("A\u03A3"), "a\u03C2");
+  ASSERT_EQ(utf8StrToLowerCopy("\u03A3A"), "\u03C3a");
+  ASSERT_EQ(utf8StrToLowerCopy("COL_\u03A3"), "col_\u03C2");
+  ASSERT_EQ(utf8StrToLowerCopy("A\u03A3_B"), "a\u03C3_b");
+}
+
 TEST_F(StringImplTest, concatLazy) {
   core::StringWriter output;
 

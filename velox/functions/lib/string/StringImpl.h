@@ -74,10 +74,15 @@ FOLLY_ALWAYS_INLINE bool lower(TOutString& output, const TInString& input) {
   return true;
 }
 
-// Return the lower-case string of a UTF8 string.
+// Return the lower-case string of a UTF8 string, as Java's String.toLowerCase
+// returns it: 'İ' becomes 'i̇' and a final 'Σ' becomes 'ς'. The readers lower
+// the column names of a file with this function to match the requested names,
+// which Spark lower-cases with String.toLowerCase.
 FOLLY_ALWAYS_INLINE std::string utf8StrToLowerCopy(const std::string& str) {
   std::string lowerStr;
-  functions::stringImpl::lower<false>(lowerStr, str);
+  functions::stringImpl::lower</*ascii=*/false,
+                               /*turkishCasing=*/true,
+                               /*greekFinalSigma=*/true>(lowerStr, str);
   return lowerStr;
 }
 

@@ -1054,6 +1054,41 @@ TEST_F(ParquetTableScanTest, readAsLowerCase) {
       .assertResults("SELECT * FROM tmp");
 
   TaskMonitor::waitForAllTasksDeleted();
+
+  // Spark lower-cases the requested names with Java's String.toLowerCase,
+  // which turns 'İ' into 'i̇' and a final 'Σ' into 'ς'. The names in the file,
+  // top-level and nested, have to be lowered the same way.
+  auto makeColumns = [&](const std::vector<std::string>& names) {
+    return makeRowVector(
+        names,
+        {
+            makeFlatVector<int64_t>(20, [](auto row) { return row + 1; }),
+            makeFlatVector<double>(20, [](auto row) { return row + 1; }),
+            makeRowVector(
+                {names[0]},
+                {makeFlatVector<int32_t>(
+                    20, [](auto row) { return row + 1; })}),
+        });
+  };
+  auto filePath3 = TempFilePath::create();
+  writeToParquetFile(
+      filePath3->getPath(),
+      {makeColumns({"\u0130d", "A\u03A3", "S"})},
+      options);
+
+  const std::vector<std::string> lowerNames = {"i\u0307d", "a\u03C2", "s"};
+  auto expected = makeColumns(lowerNames);
+  plan = PlanBuilder().tableScan(asRowType(expected->type())).planNode();
+
+  AssertQueryBuilder(plan)
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          connector::hive::HiveConfig::kFileColumnNamesReadAsLowerCaseSession,
+          "true")
+      .split(makeSplit(filePath3->getPath()))
+      .assertResults(expected);
+
+  TaskMonitor::waitForAllTasksDeleted();
 }
 
 TEST_F(ParquetTableScanTest, rowIndex) {

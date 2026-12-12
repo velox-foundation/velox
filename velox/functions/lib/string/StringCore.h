@@ -179,6 +179,7 @@ FOLLY_ALWAYS_INLINE size_t lowerUnicode(
     size_t inputLength) {
   size_t inputIdx = 0;
   size_t outputIdx = 0;
+  [[maybe_unused]] FinalSigmaDetector finalSigmaDetector(input, inputLength);
 
   while (inputIdx < inputLength) {
     utf8proc_int32_t nextCodePoint;
@@ -208,11 +209,10 @@ FOLLY_ALWAYS_INLINE size_t lowerUnicode(
 
     if constexpr (greekFinalSigma) {
       // Handle Greek final sigma for Σ (U+03A3).
-      // See isFinalSigma() for the Final_Sigma rule reference.
+      // See FinalSigmaDetector for the rule.
       if (nextCodePoint == 0x03A3) {
         size_t sigmaStartPos = inputIdx - size;
-        bool isFinal =
-            isFinalSigma(input, inputLength, sigmaStartPos, inputIdx);
+        bool isFinal = finalSigmaDetector.isFinalSigma(sigmaStartPos, inputIdx);
         outputIdx += writeLowerSigma(&output[outputIdx], isFinal);
         continue;
       }
