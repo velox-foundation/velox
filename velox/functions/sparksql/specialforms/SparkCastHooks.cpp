@@ -16,8 +16,16 @@
 
 #include "velox/functions/sparksql/specialforms/SparkCastHooks.h"
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <exception>
+#include <limits>
+#include <optional>
+#include <string_view>
+
+#include <folly/Range.h>
 
 #include "velox/common/EnumDefine.h"
 #include "velox/common/base/VeloxException.h"
@@ -43,6 +51,209 @@ const auto& sparkCastModeNames() {
       {SparkCastMode::kTry, "TRY"},
   };
   return kNames;
+}
+
+bool equalsIgnoreAsciiCase(std::string_view text, std::string_view expected) {
+  return text.size() == expected.size() &&
+      std::equal(
+             text.begin(),
+             text.end(),
+             expected.begin(),
+             folly::AsciiCaseInsensitive{});
+}
+
+bool isAsciiDigit(char character) {
+  return character >= '0' && character <= '9';
+}
+
+// Returns the value of a hexadecimal digit, or -1 if 'character' is not one.
+int hexDigitValue(char character) {
+  if (isAsciiDigit(character)) {
+    return character - '0';
+  }
+  if (character >= 'a' && character <= 'f') {
+    return character - 'a' + 10;
+  }
+  if (character >= 'A' && character <= 'F') {
+    return character - 'A' + 10;
+  }
+  return -1;
+}
+
+// Returns true if 'text' is a decimal number as Java writes it, without sign
+// and type suffix: digits with an optional decimal point, then an optional
+// exponent. For example, '5.', '.5' and '1.5e-3'.
+bool isJavaDecimal(std::string_view text) {
+  size_t position{0};
+  size_t numDigits{0};
+  bool seenDot{false};
+  for (; position < text.size(); ++position) {
+    if (isAsciiDigit(text[position])) {
+      ++numDigits;
+    } else if (text[position] == '.' && !seenDot) {
+      seenDot = true;
+    } else {
+      break;
+    }
+  }
+  if (numDigits == 0) {
+    return false;
+  }
+  if (position < text.size() &&
+      (text[position] == 'e' || text[position] == 'E')) {
+    ++position;
+    if (position < text.size() &&
+        (text[position] == '+' || text[position] == '-')) {
+      ++position;
+    }
+    const size_t exponentStart = position;
+    while (position < text.size() && isAsciiDigit(text[position])) {
+      ++position;
+    }
+    if (position == exponentStart) {
+      return false;
+    }
+  }
+  return position == text.size();
+}
+
+// Parses a hexadecimal number as Java writes it, after the sign and '0x' and
+// without type suffix. For example, '1.8p1' for '-0x1.8p1f'. The binary
+// exponent after 'p' is required. Rounds to the nearest value of T, and to the
+// even one for ties. Returns std::nullopt if 'text' is malformed.
+template <typename T>
+std::optional<T> parseHexFloatingPoint(std::string_view text, bool negative) {
+  // The value is significand * 2^exponent. The significand keeps the leading
+  // 61 to 64 bits. Rounding only needs to know if the other digits are zero.
+  uint64_t significand{0};
+  bool sticky{false};
+  int64_t exponent{0};
+  size_t numDigits{0};
+  bool seenDot{false};
+  size_t position{0};
+  for (; position < text.size(); ++position) {
+    if (text[position] == '.' && !seenDot) {
+      seenDot = true;
+      continue;
+    }
+    const int digit = hexDigitValue(text[position]);
+    if (digit < 0) {
+      break;
+    }
+    ++numDigits;
+    if (significand < (uint64_t{1} << 60)) {
+      significand = significand * 16 + digit;
+      if (seenDot) {
+        exponent -= 4;
+      }
+    } else {
+      sticky |= digit != 0;
+      if (!seenDot) {
+        exponent += 4;
+      }
+    }
+  }
+  if (numDigits == 0 || position == text.size() ||
+      (text[position] != 'p' && text[position] != 'P')) {
+    return std::nullopt;
+  }
+  ++position;
+  bool negativeExponent{false};
+  if (position < text.size() &&
+      (text[position] == '+' || text[position] == '-')) {
+    negativeExponent = text[position] == '-';
+    ++position;
+  }
+  const size_t exponentStart = position;
+  int64_t binaryExponent{0};
+  for (; position < text.size() && isAsciiDigit(text[position]); ++position) {
+    if (binaryExponent <= std::numeric_limits<int32_t>::max()) {
+      binaryExponent = binaryExponent * 10 + (text[position] - '0');
+    }
+  }
+  if (position == exponentStart || position != text.size()) {
+    return std::nullopt;
+  }
+
+  using Limits = std::numeric_limits<T>;
+  const T zero = negative ? -T(0) : T(0);
+  const T infinity = negative ? -Limits::infinity() : Limits::infinity();
+  if (significand == 0) {
+    return zero;
+  }
+  // Java reads the exponent as an int. Larger ones give zero or infinity.
+  if (binaryExponent > std::numeric_limits<int32_t>::max()) {
+    return negativeExponent ? zero : infinity;
+  }
+  exponent += negativeExponent ? -binaryExponent : binaryExponent;
+
+  // Move the leading one bit to bit 63. The value is then in
+  // [2^topExponent, 2^(topExponent + 1)).
+  const int shift = std::countl_zero(significand);
+  significand <<= shift;
+  exponent -= shift;
+  const int64_t topExponent = exponent + 63;
+  if (topExponent > Limits::max_exponent - 1) {
+    return infinity;
+  }
+  // Subnormal values keep fewer bits.
+  const int64_t keptBits = Limits::digits -
+      std::max<int64_t>(0, Limits::min_exponent - 1 - topExponent);
+  if (keptBits < 0) {
+    return zero;
+  }
+  const int droppedBits = static_cast<int>(64 - keptBits);
+  uint64_t kept = droppedBits == 64 ? 0 : significand >> droppedBits;
+  const uint64_t remainder = droppedBits == 64
+      ? significand
+      : significand & ((uint64_t{1} << droppedBits) - 1);
+  const uint64_t half = uint64_t{1} << (droppedBits - 1);
+  if (remainder > half || (remainder == half && (sticky || (kept & 1)))) {
+    ++kept;
+  }
+  const T value = std::ldexp(
+      static_cast<T>(kept), static_cast<int>(exponent + droppedBits));
+  return negative ? -value : value;
+}
+
+// Implements castStringToReal and castStringToDouble.
+template <typename T>
+Expected<T> castStringToFloatingPoint(std::string_view input) {
+  using Limits = std::numeric_limits<T>;
+  const bool negative = !input.empty() && input[0] == '-';
+  const size_t signLength =
+      !input.empty() && (input[0] == '+' || input[0] == '-') ? 1 : 0;
+  std::string_view text = input.substr(signLength);
+  // 'nan', 'inf' and 'infinity' may have a sign and any letter case.
+  if (equalsIgnoreAsciiCase(text, "nan")) {
+    return Limits::quiet_NaN();
+  }
+  if (equalsIgnoreAsciiCase(text, "inf") ||
+      equalsIgnoreAsciiCase(text, "infinity")) {
+    return negative ? -Limits::infinity() : Limits::infinity();
+  }
+  // Java accepts a type suffix after a number, e.g. '1.5f' or '0x1p3d'.
+  if (!text.empty() &&
+      (text.back() == 'f' || text.back() == 'F' || text.back() == 'd' ||
+       text.back() == 'D')) {
+    text.remove_suffix(1);
+  }
+  if (text.size() >= 2 && text[0] == '0' &&
+      (text[1] == 'x' || text[1] == 'X')) {
+    if (const auto value = parseHexFloatingPoint<T>(text.substr(2), negative)) {
+      return *value;
+    }
+  } else if (isJavaDecimal(text)) {
+    constexpr auto kKind =
+        std::is_same_v<T, float> ? TypeKind::REAL : TypeKind::DOUBLE;
+    return util::Converter<kKind>::tryCast(
+        input.substr(0, signLength + text.size()));
+  }
+  if (threadSkipErrorDetails()) {
+    return folly::makeUnexpected(Status::UserError());
+  }
+  return folly::makeUnexpected(
+      Status::UserError("Invalid floating-point number"));
 }
 
 } // namespace
@@ -196,12 +407,12 @@ Expected<int64_t> SparkCastHooks::castStringToTime(
 }
 
 Expected<float> SparkCastHooks::castStringToReal(const StringView& data) const {
-  return util::Converter<TypeKind::REAL>::tryCast(data);
+  return castStringToFloatingPoint<float>(data);
 }
 
 Expected<double> SparkCastHooks::castStringToDouble(
     const StringView& data) const {
-  return util::Converter<TypeKind::DOUBLE>::tryCast(data);
+  return castStringToFloatingPoint<double>(data);
 }
 
 StringView SparkCastHooks::removeWhiteSpaces(const StringView& view) const {

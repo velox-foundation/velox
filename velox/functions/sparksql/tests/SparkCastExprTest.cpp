@@ -1551,6 +1551,46 @@ TEST_F(SparkCastExprTest, stringToRealDouble) {
              -infinity,
              -infinity}));
 
+    // Numbers may have a type suffix or be hexadecimal with a binary exponent.
+    // Special literals may have a sign and any letter case.
+    testAllModes(
+        makeFlatVector<std::string>({
+            "9f",
+            "1.5D",
+            "+.5e1F",
+            "5.d",
+            "0x1p3",
+            "-0X1.8P1f",
+            "0x.8p1",
+            "0xAbC.dEfp-4",
+            "0x0000001p0",
+            "+NaN",
+            "-NaN",
+            "-nan",
+            "+nan",
+            "-NAN",
+            "+Infinity",
+            "+inf",
+        }),
+        makeFlatVector<T>({
+            9.0,
+            1.5,
+            5.0,
+            5.0,
+            8.0,
+            -3.0,
+            1.0,
+            0xAbC.dEfp-4,
+            1.0,
+            nan,
+            nan,
+            nan,
+            nan,
+            nan,
+            infinity,
+            infinity,
+        }));
+
     // String with leading and trailing whitespaces.
     testAllModes(
         makeFlatVector<std::string>(
@@ -1559,7 +1599,8 @@ TEST_F(SparkCastExprTest, stringToRealDouble) {
 
     // Signed zeros: value equality does not distinguish +0 from -0, so assert
     // the sign bit explicitly.
-    const auto signedZeros = makeFlatVector<std::string>({"+0", "-0"});
+    const auto signedZeros = makeFlatVector<std::string>(
+        {"+0", "-0", "-0d", "-0x0p0", "-0x1p-1076"});
     for (const auto* castName :
          {"spark_legacy_cast", "spark_ansi_cast", "try_cast"}) {
       SCOPED_TRACE(castName);
@@ -1567,16 +1608,25 @@ TEST_F(SparkCastExprTest, stringToRealDouble) {
       const auto* values = result->template asFlatVector<T>();
       EXPECT_FALSE(std::signbit(values->valueAt(0)));
       EXPECT_TRUE(std::signbit(values->valueAt(1)));
+      EXPECT_TRUE(std::signbit(values->valueAt(2)));
+      EXPECT_TRUE(std::signbit(values->valueAt(3)));
+      EXPECT_TRUE(std::signbit(values->valueAt(4)));
     }
 
     // Invalid strings.
-    for (const auto* value : {"abc", "1.2a", "1.2.3", "xyz123"}) {
+    for (const auto* value : {
+             "abc",  "1.2a", "1.2.3", "xyz123", "--nan",   "NaNf",   "9ff",
+             "9 f",  "1L",   "f",     ".e5",    "1e",      "0x1",    "0x1.8f",
+             "0x1p", "0xp3", "0x.p0", "00x1p3", "0x1p3.5", "nan(1)",
+         }) {
       SCOPED_TRACE(value);
       testInvalid(
           makeFlatVector<std::string>({value}),
           type,
           fmt::format(
-              "Cannot cast VARCHAR '{}' to {}", value, type->toString()));
+              "Cannot cast VARCHAR '{}' to {}. Invalid floating-point number",
+              value,
+              type->toString()));
     }
 
     // Empty and whitespace-only strings are trimmed to empty before throwing.
@@ -1620,6 +1670,78 @@ TEST_F(SparkCastExprTest, stringToRealDouble) {
   testAllModes(
       makeFlatVector<std::string>({"1e309", "-1e309"}),
       makeFlatVector<double>({kInf, -kInf}));
+
+  // Hexadecimal significands round to the nearest value, and to the even one
+  // for ties. A zero significand is zero for any exponent. Other exponents
+  // beyond the range of int are zero or Infinity.
+  testAllModes(
+      makeFlatVector<std::string>({
+          "0x1.000001p0",
+          "0x1.000003p0",
+          "0x1.0000010000001p0",
+          "0x1FFFFFFp0",
+          "0x1.fffffefffffffp127",
+          "0x1.ffffffp127",
+          "0x1p200d",
+          "0x1.8p-149",
+          "0x1p-150",
+          "0x1.0000000000001p-150",
+          "0x0p99999999999",
+          "0x1p2147483647",
+          "0x1p-2147483648",
+          "-0x1p2147483648",
+      }),
+      makeFlatVector<float>({
+          1.0f,
+          0x1.000004p0f,
+          0x1.000002p0f,
+          0x2000000p0f,
+          std::numeric_limits<float>::max(),
+          kInf,
+          kInf,
+          0x1p-148f,
+          0.0f,
+          std::numeric_limits<float>::denorm_min(),
+          0.0f,
+          kInf,
+          0.0f,
+          -kInf,
+      }));
+  testAllModes(
+      makeFlatVector<std::string>({
+          "0x1.00000000000008p0",
+          "0x1.000000000000080000001p0",
+          "0x1.000000000000180p0",
+          "0x123456789abcdef0123p0",
+          "0x1.fffffffffffff7ffp1023",
+          "0x1.fffffffffffff8p1023",
+          "0x1p200f",
+          "0x1.8p-1075",
+          "0x1p-1075",
+          "0x1.0000001p-1075",
+          "0x0.0000000000001p-1022",
+          "0x0p99999999999",
+          "0x1p2147483647",
+          "0x1p-2147483648",
+          "-0x1p2147483648",
+      }),
+      makeFlatVector<double>({
+          1.0,
+          0x1.0000000000001p0,
+          0x1.0000000000002p0,
+          0x1.23456789abcdfp72,
+          std::numeric_limits<double>::max(),
+          kInf,
+          0x1p200,
+          std::numeric_limits<double>::denorm_min(),
+          0.0,
+          std::numeric_limits<double>::denorm_min(),
+          std::numeric_limits<double>::denorm_min(),
+          0.0,
+          kInf,
+          0.0,
+          -kInf,
+      }));
 }
 
 TEST_F(SparkCastExprTest, stringToDecimal) {
