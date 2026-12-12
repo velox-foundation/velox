@@ -387,6 +387,18 @@ TEST_F(DenseHllCanDeserializeTest, canDeserialize) {
     EXPECT_TRUE(DenseHlls::canDeserialize(validHll.c_str()));
     EXPECT_TRUE(DenseHlls::canDeserialize(validHll.c_str(), validHll.length()));
   }
+
+  // Rejects a negative number of overflow buckets.
+  {
+    auto hll = Base64::decode(validStrings[0]);
+    const int8_t indexBitLength = hll[1];
+    // The 2-byte overflow count follows the version, the index bit length, the
+    // baseline and one 4-bit delta per bucket.
+    const size_t overflowsOffset = 3 + (1 << indexBitLength) / 2;
+    hll[overflowsOffset] = static_cast<char>(0xFF);
+    hll[overflowsOffset + 1] = static_cast<char>(0xFF);
+    EXPECT_FALSE(DenseHlls::canDeserialize(hll.c_str(), hll.length()));
+  }
 }
 
 TYPED_TEST(DenseHllMergeTest, mergeWith) {

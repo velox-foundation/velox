@@ -109,6 +109,45 @@ bool SparseHlls::canDeserialize(const char* input) {
   return *reinterpret_cast<const int8_t*>(input) == kPrestoSparseV2;
 }
 
+bool SparseHlls::canDeserialize(const char* input, int size) {
+  // Version, index bit length and number of entries.
+  static constexpr int kHeaderSize = 4;
+  if (size < kHeaderSize) {
+    return false;
+  }
+
+  common::InputByteStream stream(input);
+  if (stream.read<int8_t>() != kPrestoSparseV2) {
+    return false;
+  }
+
+  const auto indexBitLength = stream.read<int8_t>();
+  if (indexBitLength < 4 || indexBitLength > 16) {
+    return false;
+  }
+
+  const auto numEntries = stream.read<int16_t>();
+  if (numEntries < 0) {
+    return false;
+  }
+
+  if (size < kHeaderSize + numEntries * 4) {
+    return false;
+  }
+
+  // An entry value is the number of leading zeros after the first
+  // kIndexBitLength bits of a 64-bit hash, so a real hash gives at most
+  // kMaxValue. A large enough corrupt value makes toDense() produce a bucket
+  // value above 63, and the shift in DenseHll::cardinality() undefined.
+  static constexpr uint32_t kMaxValue = 64 - kIndexBitLength;
+  for (int16_t i = 0; i < numEntries; ++i) {
+    if (decodeValue(stream.read<uint32_t>()) > kMaxValue) {
+      return false;
+    }
+  }
+  return true;
+}
+
 int8_t SparseHlls::deserializeIndexBitLength(const char* input) {
   common::InputByteStream stream(input);
   stream.read<int8_t>(); // Skip version
