@@ -16,13 +16,16 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/AggregationRegistry.h"
+#include "velox/experimental/cudf/exec/CudfAggregation.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
 #include "velox/experimental/cudf/exec/PrestoAggregateFunctions.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/tests/utils/ScopedEnvVar.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
+#include "velox/exec/Aggregate.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -30,7 +33,12 @@
 #include "velox/functions/prestosql/PrestoQueryConfig.h"
 #include "velox/type/Timestamp.h"
 
+#include <theta_sketch.hpp>
+#include <theta_union.hpp>
+
 #include <cmath>
+#include <limits>
+#include <numeric>
 
 namespace facebook::velox::exec::test {
 
@@ -47,6 +55,24 @@ class AggregationTest : public OperatorTestBase {
   static void SetUpTestCase() {
     OperatorTestBase::SetUpTestCase();
     TestValue::enable();
+    // Velox has no CPU sketch_theta: Presto registers it. The sketch_theta
+    // plans need its signature alone, as every step runs on the GPU.
+    exec::registerAggregateFunction(
+        "sketch_theta",
+        {exec::AggregateFunctionSignatureBuilder()
+             .typeVariable("T")
+             .returnType("varbinary")
+             .intermediateType("varbinary")
+             .argumentType("T")
+             .build()},
+        [](core::AggregationNode::Step,
+           const std::vector<TypePtr>&,
+           const TypePtr&,
+           const core::QueryConfig&) -> std::unique_ptr<exec::Aggregate> {
+          VELOX_UNREACHABLE("Velox has no CPU sketch_theta");
+        },
+        /*registerCompanionFunctions=*/false,
+        /*overwrite=*/true);
   }
 
   void SetUp() override {
@@ -228,6 +254,20 @@ class AggregationTest : public OperatorTestBase {
         .config(cudf_velox::CudfConfig::kCudfEnabled, "false")
         .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, "true")
         .copyResults(pool());
+  }
+
+  // Asserts that 'plan' returns one row of 'sketches', with each batch of its
+  // input run as its own GPU batch.
+  void assertSketches(
+      const core::PlanNodePtr& plan,
+      const std::vector<std::string>& sketches) {
+    std::vector<VectorPtr> columns;
+    for (const auto& sketch : sketches) {
+      columns.push_back(makeFlatVector<std::string>({sketch}, VARBINARY()));
+    }
+    AssertQueryBuilder(plan)
+        .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
+        .assertResults(makeRowVector(columns));
   }
 
   void testGlobalCountStarZeroColumns(AggSteps steps) {
@@ -2075,6 +2115,229 @@ TEST_F(AggregationTest, globalApproxDistinctWithNaN) {
   EXPECT_LE(cudfEstimate, 5);
 }
 
+// Returns the serialized sketch Presto's CPU sketch_theta returns for
+// 'values': that of an update sketch passed through a union.
+template <typename T>
+std::string cpuSketch(const std::vector<std::optional<T>>& values) {
+  auto sketch = datasketches::update_theta_sketch::builder().build();
+  for (const auto& value : values) {
+    if (value.has_value()) {
+      sketch.update(*value);
+    }
+  }
+  auto merged = datasketches::theta_union::builder().build();
+  merged.update(sketch);
+  const auto bytes = merged.get_result().serialize();
+  return {bytes.begin(), bytes.end()};
+}
+
+// Each supported input type gives the sketch of the CPU function at every step:
+// nulls and empty strings are not sketched, -0.0 is sketched as 0.0, every NaN
+// as one value, and a column without values gives an empty sketch. The inputs
+// include a column of one distinct value, one whose strings are all empty, and
+// strings of 8 bytes and more. A low LIBCUDF_LARGE_STRINGS_THRESHOLD makes
+// cuDF use 64-bit string offsets for the strings and the sketches a step
+// receives.
+TEST_F(AggregationTest, globalSketchTheta) {
+  const std::vector<std::optional<int8_t>> tinyints{
+      1, std::nullopt, -1, 1, 127, -128};
+  const std::vector<std::optional<int16_t>> smallints{
+      1, std::nullopt, -1, 1, 32'767, -32'768};
+  const std::vector<std::optional<int32_t>> integers{
+      1, std::nullopt, -1, 1, 2'147'483'647, 0};
+  const std::vector<std::optional<int64_t>> bigints{
+      1,
+      std::nullopt,
+      -1,
+      1,
+      std::numeric_limits<int64_t>::max(),
+      std::numeric_limits<int64_t>::min()};
+  const std::vector<std::optional<float>> reals{
+      0.0f,
+      -0.0f,
+      1.5f,
+      std::nullopt,
+      std::numeric_limits<float>::quiet_NaN(),
+      -std::numeric_limits<float>::quiet_NaN()};
+  const std::vector<std::optional<double>> doubles{
+      0.0,
+      -0.0,
+      1.5,
+      std::nullopt,
+      std::numeric_limits<double>::quiet_NaN(),
+      -std::numeric_limits<double>::quiet_NaN()};
+  const std::vector<std::optional<std::string>> strings{
+      "", "a", std::nullopt, "velox", "a", "\xC3\x9F\xE2\x88\x91"};
+  const std::vector<std::optional<std::string>> longStrings{
+      std::string(8, 'a'),
+      std::string(15, 'b'),
+      std::nullopt,
+      std::string(16, 'c'),
+      std::string(33, 'd'),
+      std::string(8, 'a')};
+  const std::vector<std::optional<std::string>> emptyStrings{
+      "", "", std::nullopt, "", "", ""};
+  const std::vector<std::optional<int64_t>> sameValues{
+      7, 7, std::nullopt, 7, 7, 7};
+  const std::vector<std::optional<int32_t>> dates{
+      0, std::nullopt, -1, 20'000, 20'000, 1};
+  const std::vector<std::optional<int64_t>> decimals{
+      0, std::nullopt, -1, 12'345, 12'345, 999'999'999'999'999'999};
+  const std::vector<std::optional<std::string>> nullStrings(6, std::nullopt);
+
+  auto data = makeRowVector({
+      makeNullableFlatVector(tinyints),
+      makeNullableFlatVector(smallints),
+      makeNullableFlatVector(integers),
+      makeNullableFlatVector(bigints),
+      makeNullableFlatVector(reals),
+      makeNullableFlatVector(doubles),
+      makeNullableFlatVector(strings),
+      makeNullableFlatVector(dates, DATE()),
+      makeNullableFlatVector(decimals, DECIMAL(18, 2)),
+      makeNullableFlatVector(nullStrings),
+      makeNullableFlatVector(longStrings),
+      makeNullableFlatVector(emptyStrings),
+      makeNullableFlatVector(sameValues),
+  });
+  std::vector<std::string> aggregates;
+  for (auto i = 0; i < data->childrenSize(); ++i) {
+    aggregates.push_back(fmt::format("sketch_theta(c{})", i));
+  }
+  const std::vector<std::string> sketches{
+      cpuSketch(tinyints),
+      cpuSketch(smallints),
+      cpuSketch(integers),
+      cpuSketch(bigints),
+      cpuSketch(reals),
+      cpuSketch(doubles),
+      cpuSketch(strings),
+      cpuSketch(dates),
+      cpuSketch(decimals),
+      cpuSketch(nullStrings),
+      cpuSketch(longStrings),
+      cpuSketch(emptyStrings),
+      cpuSketch(sameValues),
+  };
+
+  for (const auto* threshold : {static_cast<const char*>(nullptr), "1"}) {
+    SCOPED_TRACE(threshold);
+    cudf_velox::test_utils::ScopedEnvVar largeStrings(
+        "LIBCUDF_LARGE_STRINGS_THRESHOLD", threshold);
+    for (const auto steps : {
+             AggSteps::kSingle,
+             AggSteps::kPartialFinal,
+             AggSteps::kPartialIntermediateFinal,
+         }) {
+      SCOPED_TRACE(static_cast<int>(steps));
+      // The second batch repeats the values, so the sketch stays the same.
+      assertSketches(
+          makeAggregationPlan(
+              PlanBuilder().values({data, data}), {}, aggregates, steps),
+          sketches);
+    }
+  }
+}
+
+// Above 4096 distinct values a sketch is in estimation mode, and the merge of
+// the sketches of two batches still gives the sketch of the CPU function. One
+// batch of 4096 distinct values, the most of exact mode, and one of 4097 give
+// it as well.
+TEST_F(AggregationTest, globalSketchThetaEstimationMode) {
+  auto first = makeRowVector(
+      {makeFlatVector<int64_t>(10'000, [](auto row) { return row; })});
+  auto second = makeRowVector(
+      {makeFlatVector<int64_t>(10'000, [](auto row) { return 5'000 + row; })});
+  std::vector<std::optional<int64_t>> values(15'000);
+  std::iota(values.begin(), values.end(), 0);
+
+  for (const auto steps : {
+           AggSteps::kSingle,
+           AggSteps::kPartialFinal,
+           AggSteps::kPartialIntermediateFinal,
+       }) {
+    SCOPED_TRACE(static_cast<int>(steps));
+    assertSketches(
+        makeAggregationPlan(
+            PlanBuilder().values({first, second}),
+            {},
+            {"sketch_theta(c0)"},
+            steps),
+        {cpuSketch(values)});
+    for (const auto size : {4'096, 4'097}) {
+      SCOPED_TRACE(size);
+      assertSketches(
+          makeAggregationPlan(
+              PlanBuilder().values({makeRowVector({makeFlatVector<int64_t>(
+                  size, [](auto row) { return row; })})}),
+              {},
+              {"sketch_theta(c0)"},
+              steps),
+          {cpuSketch(
+              std::vector<std::optional<int64_t>>(
+                  values.begin(), values.begin() + size))});
+    }
+  }
+}
+
+// Without an input row the result is an empty sketch, not NULL.
+TEST_F(AggregationTest, globalSketchThetaNoInputRows) {
+  auto data = makeRowVector({makeFlatVector<int64_t>({})});
+  for (const auto steps : {AggSteps::kSingle, AggSteps::kPartialFinal}) {
+    SCOPED_TRACE(static_cast<int>(steps));
+    assertSketches(
+        makeAggregationPlan(
+            PlanBuilder().values({data}), {}, {"sketch_theta(c0)"}, steps),
+        {cpuSketch<int64_t>({})});
+  }
+}
+
+// A merge step unions the sketches in its non-null input rows.
+TEST_F(AggregationTest, globalSketchThetaMergesSketches) {
+  auto input = makeRowVector(
+      {"a0"},
+      {makeNullableFlatVector<std::string>(
+          {cpuSketch<int64_t>({1, 2, 3}),
+           std::nullopt,
+           cpuSketch<int64_t>({}),
+           cpuSketch<int64_t>({3, 4})},
+          VARBINARY())});
+  assertSketches(
+      PlanBuilder()
+          .values({input})
+          .finalAggregation({}, {"sketch_theta(a0)"}, {{BIGINT()}})
+          .planNode(),
+      {cpuSketch<int64_t>({1, 2, 3, 4})});
+}
+
+// The types the CPU function has no signature for, VARBINARY and a logical
+// type such as INTERVAL DAY TO SECOND, and those the GPU sketch does not hash
+// stay on the CPU.
+TEST_F(AggregationTest, globalSketchThetaUnsupportedRawInputTypes) {
+  auto data = makeRowVector(
+      {"bin", "day_time", "ts", "map"},
+      {
+          makeFlatVector<std::string>({"a"}, VARBINARY()),
+          makeFlatVector<int64_t>({1}, INTERVAL_DAY_TIME()),
+          makeFlatVector<Timestamp>({Timestamp(1, 0)}),
+          makeMapVectorFromJson<int64_t, int64_t>({"{1: 10}"}),
+      });
+  auto queryCtx = core::QueryCtx::create();
+  for (const auto& column : data->type()->asRow().names()) {
+    SCOPED_TRACE(column);
+    auto plan =
+        PlanBuilder()
+            .values({data})
+            .singleAggregation({}, {fmt::format("sketch_theta({})", column)})
+            .planNode();
+    EXPECT_FALSE(
+        cudf_velox::canBeEvaluatedByCudf(
+            *std::dynamic_pointer_cast<const core::AggregationNode>(plan),
+            queryCtx.get(),
+            pool()));
+  }
+}
+
 // Test stddev_samp with kSingle step and grouped aggregation
 TEST_F(AggregationTest, stddevSampSingleGrouped) {
   // Hand-crafted data with known expected results
@@ -3150,6 +3413,70 @@ TEST_F(AggregationTest, maskedApproxDistinctGlobal) {
     EXPECT_GE(estimate, 1);
     EXPECT_LE(estimate, 3);
     EXPECT_EQ(result->childAt(1)->as<FlatVector<int64_t>>()->valueAt(0), 0);
+  }
+}
+
+// A FILTER mask keeps the mask-true rows alone.
+TEST_F(AggregationTest, maskedSketchThetaGlobal) {
+  auto data = makeRowVector(
+      {"v", "m"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 1, 2}),
+          makeFlatVector<bool>(
+              {true, true, false, false, false, false, true, true}),
+      });
+  for (const auto steps : {AggSteps::kSingle, AggSteps::kPartialFinal}) {
+    SCOPED_TRACE(static_cast<int>(steps));
+    assertSketches(
+        makeAggregationPlan(
+            PlanBuilder().values({data}),
+            {},
+            {"sketch_theta(v)"},
+            steps,
+            {"m"}),
+        {cpuSketch<int64_t>({1, 2})});
+  }
+}
+
+// sum_data_size_for_stats gives the CPU result at every step: the serialized
+// size of the non-null rows that the mask keeps, and NULL without such a row.
+TEST_F(AggregationTest, globalSumDataSizeForStats) {
+  auto data = makeRowVector(
+      {"s", "bin", "nulls", "m"},
+      {
+          makeNullableFlatVector<std::string>(
+              {"", "a", std::nullopt, "velox", "\xC3\x9F"}),
+          makeNullableFlatVector<std::string>(
+              {"ab", std::nullopt, "", "c", "d"}, VARBINARY()),
+          makeNullableFlatVector<std::string>(
+              std::vector<std::optional<std::string>>(5, std::nullopt)),
+          makeFlatVector<bool>({true, false, true, true, false}),
+      });
+  auto noRows = makeRowVector(data->rowType(), 0);
+  const std::vector<std::string> aggregates{
+      "sum_data_size_for_stats(s)",
+      "sum_data_size_for_stats(bin)",
+      "sum_data_size_for_stats(nulls)",
+      "sum_data_size_for_stats(s)",
+  };
+  const std::vector<std::string> masks{"", "", "", "m"};
+
+  for (const auto steps : {
+           AggSteps::kSingle,
+           AggSteps::kPartialFinal,
+           AggSteps::kPartialIntermediateFinal,
+       }) {
+    SCOPED_TRACE(static_cast<int>(steps));
+    for (const auto& input :
+         {std::vector<RowVectorPtr>{data, data},
+          std::vector<RowVectorPtr>{noRows}}) {
+      SCOPED_TRACE(input.front()->size());
+      auto plan = makeAggregationPlan(
+          PlanBuilder().values(input), {}, aggregates, steps, masks);
+      AssertQueryBuilder(plan)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
+          .assertResults(cpuResults(plan));
+    }
   }
 }
 
