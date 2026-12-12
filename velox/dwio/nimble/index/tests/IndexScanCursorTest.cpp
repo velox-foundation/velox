@@ -1125,6 +1125,40 @@ DEBUG_ONLY_TEST_P(
   cursor->reset();
 }
 
+DEBUG_ONLY_TEST_P(
+    IndexScanCursorTest,
+    reverseReadAheadLoadsTheFirstStripeIndependently) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
+  const bool wasEnabled = velox::common::testutil::TestValue::enabled();
+  velox::common::testutil::TestValue::enable();
+  auto restoreTestValue = folly::makeGuard([&] {
+    if (!wasEnabled) {
+      velox::common::testutil::TestValue::disable();
+    }
+  });
+  auto executor = std::make_unique<folly::CPUThreadPoolExecutor>(1);
+  auto cursor = makeCursor(
+      NimbleIterator::Options{
+          .prefetchExecutor = folly::getKeepAliveToken(*executor),
+          .maxPrefetchStripes = 2,
+          .numPrefetchBatches = 1,
+      });
+  uint32_t batches{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::ScanPrefetcher::run::beforeLoad",
+      std::function<void(std::atomic_bool*)>([&](std::atomic_bool*) {
+        if (++batches == 2) {
+          NIMBLE_FAIL("injected reverse read-ahead failure");
+        }
+      }));
+  auto cleanup = folly::makeGuard([&] { cursor->reset(); });
+
+  cursor->seekRows({0, 8}, /*reverse=*/true);
+  ASSERT_NO_THROW(EXPECT_EQ(nextStripe(*cursor, 4).selection.stripeIndex, 1));
+  NIMBLE_ASSERT_THROW(
+      nextStripe(*cursor, 0), "injected reverse read-ahead failure");
+}
+
 TEST_P(IndexScanCursorTest, failsAtAStripeThatFailsToMaterialize) {
   writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
   for (const bool prefetch : {false, true}) {

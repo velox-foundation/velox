@@ -19,6 +19,7 @@
 
 #include "velox/dwio/nimble/index/NimbleIterator.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -45,6 +46,7 @@
 #include "velox/dwio/nimble/index/NimbleIndexProjector.h"
 #include "velox/dwio/nimble/index/StripeStreams.h"
 #include "velox/dwio/nimble/serializer/StreamReader.h"
+#include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -474,7 +476,8 @@ class NimbleRowIterator final : public NimbleIterator {
       velox::memory::MemoryPool* pool,
       NimbleIterator::EntryDecoder entryDecoder,
       const NimbleIterator::Options& options)
-      : materializer_{std::make_shared<StripeMaterializer>(
+      : tablet_{projector->tablet()},
+        materializer_{std::make_shared<StripeMaterializer>(
             projector->projectedNimbleType(),
             pool,
 
@@ -503,9 +506,30 @@ class NimbleRowIterator final : public NimbleIterator {
     setRowRange(cursor_->seek(bounds));
   }
 
+  void seekForPrev(const velox::serializer::EncodedKeyBounds& bounds) override {
+    resetState();
+    const auto rows = cursor_->seekForPrev(bounds);
+    if (!rows.has_value()) {
+      return;
+    }
+    reverse_ = true;
+    reverseStartRow_ = rows->startRow;
+    positionOnLastEntry(*rows);
+  }
+
   void seekToFirst() override {
     resetState();
     setRowRange(cursor_->seekToFirst());
+  }
+
+  void seekToLast() override {
+    resetState();
+    const auto lastRow = cursor_->seekToLast();
+    if (lastRow.has_value()) {
+      reverse_ = true;
+      setRowRange(lastRow);
+      prepareStripe();
+    }
   }
 
   void reset() override {
@@ -517,6 +541,7 @@ class NimbleRowIterator final : public NimbleIterator {
   void nextRow() override {
     checkOnEntry();
     prepareStripe();
+    setDirection(/*reverse=*/false);
     if (++entryIndex_ < entries_->keys.size()) {
       return;
     }
@@ -526,11 +551,28 @@ class NimbleRowIterator final : public NimbleIterator {
     advanceRows(stripeEndRow_ - currentRow());
   }
 
+  void prevRow() override {
+    checkOnEntry();
+    prepareStripe();
+    setDirection(/*reverse=*/true);
+    if (entryIndex_ > 0) {
+      --entryIndex_;
+      return;
+    }
+    const auto endRow = stripeStartRow_;
+    if (endRow == reverseStartRow_) {
+      reset();
+      return;
+    }
+    positionOnLastEntry({reverseStartRow_, endRow});
+  }
+
   bool hasNext() const override {
     checkOnEntry();
     prepareStripe();
     return entryIndex_ + 1 < entries_->keys.size() ||
-        isBeforeEndRow(stripeEndRow_);
+        (reverse_ ? stripeEndRow_ < tablet_.tabletRowCount()
+                  : isBeforeEndRow(stripeEndRow_));
   }
 
   std::string_view value() override {
@@ -543,6 +585,12 @@ class NimbleRowIterator final : public NimbleIterator {
     checkOnEntry();
     prepareStripe();
     return entries_->keys.at(entryIndex_);
+  }
+
+  const std::shared_ptr<const void>& entryOwner() const override {
+    checkOnEntry();
+    prepareStripe();
+    return entryOwner_;
   }
 
   void setVerifyStreamChecksums(bool verifyStreamChecksums) override {
@@ -558,10 +606,36 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
  private:
-  // Drops the current stripe, preserving row navigation.
+  // Clears decoded entries and resets row navigation.
   void resetState() {
     resetValues();
     setRowRange(std::nullopt);
+    reverse_ = false;
+    reverseStartRow_ = 0;
+  }
+
+  // Loads the last selected stripe and starts at its final decoded entry.
+  void positionOnLastEntry(RowRange rows) {
+    const auto stripe = tablet_.rowToStripe(rows.endRow - 1);
+    const auto startRow = static_cast<uint32_t>(tablet_.stripeStartRow(stripe));
+    setRowRange(RowRange{std::max(startRow, rows.startRow), rows.endRow});
+    prepareStripe();
+  }
+
+  // Keeps the decoded entries and restarts read-ahead beyond them.
+  void setDirection(bool reverse) {
+    if (reverse == reverse_) {
+      return;
+    }
+    if (reverse) {
+      cursor_->seekRows({0, stripeStartRow_}, /*reverse=*/true);
+      reverseStartRow_ = 0;
+    } else {
+      const auto endRow = static_cast<uint32_t>(tablet_.tabletRowCount());
+      cursor_->seekRows({stripeEndRow_, endRow}, /*reverse=*/false);
+      setRowRange(RowRange{stripeStartRow_, endRow});
+    }
+    reverse_ = reverse;
   }
 
   // Loads the stripe of the current row, when the previous entries did not, and
@@ -582,7 +656,8 @@ class NimbleRowIterator final : public NimbleIterator {
 
   // Drops the current stripe, preserving row navigation.
   void resetValues() const {
-    entries_.reset();
+    entries_ = nullptr;
+    entryOwner_.reset();
     entryIndex_ = 0;
     stripeStartRow_ = 0;
     stripeEndRow_ = 0;
@@ -595,12 +670,19 @@ class NimbleRowIterator final : public NimbleIterator {
     }
 
     resetValues();
-    entries_ = co_await cursor_->co_nextStripe(row);
-    NIMBLE_CHECK_NOT_NULL(entries_);
+    auto entries = co_await cursor_->co_nextStripe(row);
+    NIMBLE_CHECK_NOT_NULL(entries);
+    entries_ = entries.get();
+    entryOwner_ = std::move(entries);
     stripeStartRow_ = row;
     stripeEndRow_ = row + static_cast<uint32_t>(entries_->numRows);
+    if (reverse_) {
+      entryIndex_ = entries_->keys.size() - 1;
+    }
   }
 
+  // Uses the stripe layout of the tablet owned by the cursor's projector.
+  const TabletReader& tablet_;
   // Materializes the stripes loaded by the cursor.
   // Declared before the cursor, which takes it at construction.
   const std::shared_ptr<StripeMaterializer> materializer_;
@@ -609,14 +691,19 @@ class NimbleRowIterator final : public NimbleIterator {
   // The stripe loads when a read needs it, which reads do from const methods.
   //
   // The entries of the current stripe, or null.
-  mutable std::unique_ptr<IndexScanCursor::StripeMaterializer::Entries>
-      entries_;
+  mutable const IndexScanCursor::StripeMaterializer::Entries* entries_{nullptr};
+  // Owns 'entries_' for this iterator and for the callers of entryOwner().
+  mutable std::shared_ptr<const void> entryOwner_;
   // The position in the entries of the current stripe.
   mutable size_t entryIndex_{0};
   // File-level row represented by the first row of the current stripe.
   mutable uint32_t stripeStartRow_{0};
   // Exclusive file-level end of the rows of the current stripe.
   mutable uint32_t stripeEndRow_{0};
+  // Whether the cursor will load earlier stripes after the decoded entries.
+  bool reverse_{false};
+  // First row selected by a reverse scan.
+  uint32_t reverseStartRow_{0};
 };
 
 } // namespace

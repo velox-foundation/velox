@@ -523,6 +523,7 @@ TEST_P(NimbleRowIteratorTest, entryIteratorMovesOverTheEntriesOfEveryRow) {
             .prefetchExecutor = prefetch ? folly::getKeepAliveToken(*executor)
                                          : folly::Executor::KeepAlive<>{},
             .maxPrefetchStripes = 4,
+            .numPrefetchBatches = 1,
         });
     iterator->seekToFirst();
 
@@ -542,8 +543,79 @@ TEST_P(NimbleRowIteratorTest, entryIteratorMovesOverTheEntriesOfEveryRow) {
     }
     EXPECT_EQ(entries, expectedEntries);
     EXPECT_FALSE(iterator->valid());
-    iterator->reset();
+    EXPECT_EQ(iterator->stats().numReadStripes, kNumStripes);
+
+    entries.clear();
+    for (iterator->seekToLast(); iterator->valid(); iterator->prevRow()) {
+      entries.emplace_back(iterator->key(), iterator->value());
+    }
+    std::reverse(expectedEntries.begin(), expectedEntries.end());
+    EXPECT_EQ(entries, expectedEntries);
+    EXPECT_EQ(iterator->stats().numReadStripes, 2 * kNumStripes);
   }
+}
+
+TEST_P(NimbleRowIteratorTest, restartsPrefetchWhenDirectionChanges) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/6);
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  auto bounds = makePointLookup(rowType, {"key"}, 8);
+  bounds.upperKey.reset();
+  auto executor = std::make_unique<folly::CPUThreadPoolExecutor>(1);
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  auto iterator = createEntryIterator(
+      projectedSubfields,
+      decodeTwoEntriesPerRow,
+      NimbleIterator::Options{
+          .prefetchExecutor = folly::getKeepAliveToken(*executor),
+          .maxPrefetchStripes = 2,
+          .numPrefetchBatches = 1,
+      });
+  const auto waitForPrefetch = [&] {
+    auto ready = std::make_shared<std::promise<void>>();
+    auto future = ready->get_future();
+    executor->add([ready] { ready->set_value(); });
+    return future.wait_for(std::chrono::seconds{5});
+  };
+
+  iterator->seek(bounds);
+  iterator->nextRow();
+  ASSERT_EQ(iterator->key(), "k000080b");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  const auto forwardReads = iterator->stats().numReadStripes;
+
+  iterator->prevRow();
+  EXPECT_EQ(iterator->key(), "k000080a");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  EXPECT_EQ(iterator->stats().numReadStripes, forwardReads + 2);
+  iterator->prevRow();
+  EXPECT_EQ(iterator->key(), "k000070b");
+
+  iterator->prevRow();
+  ASSERT_EQ(iterator->key(), "k000070a");
+  const auto reverseReads = iterator->stats().numReadStripes;
+  iterator->nextRow();
+  EXPECT_EQ(iterator->key(), "k000070b");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  EXPECT_EQ(iterator->stats().numReadStripes, reverseReads + 2);
+  iterator->nextRow();
+  EXPECT_EQ(iterator->key(), "k000080a");
+
+  iterator->reset();
+  const auto readsBeforeSeek = iterator->stats().numReadStripes;
+  iterator->seekForPrev(makeRangeLookup(rowType, {"key"}, 3, 8));
+  EXPECT_EQ(iterator->key(), "k000070b");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  EXPECT_EQ(iterator->stats().numReadStripes, readsBeforeSeek + 2);
+  size_t numEntries = 0;
+  std::string lastKey;
+  while (iterator->valid()) {
+    lastKey = iterator->key();
+    ++numEntries;
+    iterator->prevRow();
+  }
+  EXPECT_EQ(numEntries, 10);
+  EXPECT_EQ(lastKey, "k000030a");
 }
 
 TEST_P(NimbleRowIteratorTest, entryIteratorStartsAtTheSelectedRows) {
@@ -586,6 +658,37 @@ TEST_P(NimbleRowIteratorTest, entryIteratorStartsAtTheSelectedRows) {
   // A key without rows leaves the iterator invalid.
   iterator->seek(makePointLookup(rowType, {"key"}, 1'000));
   EXPECT_FALSE(iterator->valid());
+
+  iterator->seek(makePointLookup(rowType, {"key"}, 6));
+  ASSERT_TRUE(iterator->valid());
+  iterator->prevRow();
+  EXPECT_EQ(iterator->key(), "k000050b");
+  iterator->nextRow();
+  EXPECT_EQ(iterator->key(), "k000060a");
+}
+
+// The entries that a scan decodes together share an owner, and a copy of it
+// keeps their views valid after the iterator moves to another stripe and is
+// destroyed.
+TEST_P(NimbleRowIteratorTest, entryOwnerOutlivesTheIterator) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/2, /*numBatches=*/2);
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  auto iterator = createEntryIterator(
+      projectedSubfields, decodeTwoEntriesPerRow, NimbleIterator::Options{});
+
+  iterator->seekToFirst();
+  const auto owner = iterator->entryOwner();
+  const auto key = iterator->key();
+  const auto value = iterator->value();
+  iterator->nextRow();
+  EXPECT_EQ(iterator->entryOwner(), owner);
+  iterator->seekToLast();
+  EXPECT_NE(iterator->entryOwner(), owner);
+  iterator.reset();
+
+  EXPECT_EQ(key, "k000000a");
+  EXPECT_EQ(value, "v0a");
 }
 
 // A get iterator keeps the output of its last get across reset(), so that a
@@ -1064,6 +1167,39 @@ TEST_P(NimbleRowIteratorTest, entryIteratorFailsAtAStripeThatFailsToDecode) {
       }
     }
   }
+}
+
+DEBUG_ONLY_TEST_P(NimbleRowIteratorTest, retriesSynchronousReverseStripeLoad) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/2, /*numBatches=*/2);
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  auto iterator = createEntryIterator(
+      projectedSubfields, decodeTwoEntriesPerRow, NimbleIterator::Options{});
+
+  iterator->seekForPrev(makeRangeLookup(rowType, {"key"}, 0, 3));
+  iterator->prevRow();
+  ASSERT_EQ(iterator->key(), "k000020a");
+
+  const bool wasEnabled = velox::common::testutil::TestValue::enabled();
+  velox::common::testutil::TestValue::enable();
+  auto restoreTestValue = folly::makeGuard([&] {
+    if (!wasEnabled) {
+      velox::common::testutil::TestValue::disable();
+    }
+  });
+  {
+    SCOPED_TESTVALUE_SET(
+        "facebook::nimble::DirectDataInput::allocateBuffer",
+        std::function<void(uint64_t*)>([](uint64_t*) {
+          NIMBLE_FAIL("injected reverse stripe load failure");
+        }));
+    NIMBLE_ASSERT_THROW(
+        iterator->prevRow(), "injected reverse stripe load failure");
+  }
+
+  ASSERT_TRUE(iterator->valid());
+  EXPECT_EQ(iterator->key(), "k000010b");
 }
 
 TEST_P(NimbleRowIteratorTest, rowIteratorMaterializesOnlySelectedRows) {

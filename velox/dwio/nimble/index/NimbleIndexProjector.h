@@ -376,6 +376,11 @@ class NimbleIndexProjector {
     return tablet_->tabletRowCount();
   }
 
+  /// Returns the source tablet and its stripe layout.
+  const TabletReader& tablet() const {
+    return *tablet_;
+  }
+
   /// Returns the file properties used to configure decoding.
   const FileProperties& properties() const {
     return tablet_->properties();

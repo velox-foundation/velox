@@ -109,18 +109,22 @@ class ScanPrefetcher {
   // that 'numPrefetchBatches' is positive.
   ScanPrefetcher(
       ProjectorPtr projector,
-      std::vector<StripeSelection> selections,
+      uint32_t firstStripe,
+      uint32_t numStripes,
       folly::Executor::KeepAlive<> prefetchExecutor,
       uint32_t maxPrefetchStripes,
-      uint32_t numPrefetchBatches)
+      uint32_t numPrefetchBatches,
+      bool reverse)
       : projector_{std::move(projector)},
-        selections_{std::move(selections)},
+        firstStripe_{firstStripe},
+        numStripes_{numStripes},
         prefetchExecutor_{std::move(prefetchExecutor)},
         maxPrefetchStripes_{maxPrefetchStripes},
         maxBatchStripes_{
-            std::max<uint32_t>(1, maxPrefetchStripes / numPrefetchBatches)} {
+            std::max<uint32_t>(1, maxPrefetchStripes / numPrefetchBatches)},
+        reverse_{reverse} {
     NIMBLE_CHECK_GT(maxPrefetchStripes_, 0);
-    NIMBLE_CHECK(!selections_.empty(), "No stripes are selected to prefetch");
+    NIMBLE_CHECK_GT(numStripes_, 0, "No stripes are selected to prefetch");
   }
 
   ScanPrefetcher(const ScanPrefetcher&) = delete;
@@ -158,10 +162,11 @@ class ScanPrefetcher {
   folly::coro::Task<ProjectedStripe> co_nextStripe(uint32_t stripeIndex) {
     NIMBLE_USER_CHECK_LT(
         numReturnedStripes_,
-        selections_.size(),
+        numStripes_,
         "Reset or seek before reading again after a prefetched stripe fails");
     NIMBLE_USER_CHECK_EQ(
-        selections_[numReturnedStripes_].stripeIndex,
+        reverse_ ? firstStripe_ - numReturnedStripes_
+                 : firstStripe_ + numReturnedStripes_,
         stripeIndex,
         "Reset or seek before reading again after a prefetched stripe fails");
     auto stripe = co_await co_dequeueStripe();
@@ -241,13 +246,15 @@ class ScanPrefetcher {
     // Stripes reserved for a batch that the consumer has not received, which
     // the producer releases when it stops.
     uint32_t reservedStripes{0};
-    while (nextStripeOffset_ < selections_.size() &&
+    while (nextStripeOffset_ < numStripes_ &&
            !stopped_.load(std::memory_order_acquire)) {
       std::vector<ProjectedStripe> stripeStreams;
       try {
-        const auto numStripes = std::min<uint32_t>(
-            maxBatchStripes_,
-            static_cast<uint32_t>(selections_.size() - nextStripeOffset_));
+        // Let reverse positioning succeed independently of later reads.
+        const auto batchLimit =
+            reverse_ && nextStripeOffset_ == 0 ? 1U : maxBatchStripes_;
+        const auto numStripes =
+            std::min(batchLimit, numStripes_ - nextStripeOffset_);
         NIMBLE_CHECK_GT(numStripes, 0);
         reservedStripes = co_await acquireReservation(numStripes);
         velox::common::testutil::TestValue::adjust(
@@ -262,11 +269,16 @@ class ScanPrefetcher {
           // The consumer can be destroyed before queued cancellation starts.
           break;
         }
-        const auto firstStripe =
-            selections_.front().stripeIndex + nextStripeOffset_;
+        // The projector reads a contiguous batch in file order.
+        const auto firstStripe = reverse_
+            ? firstStripe_ - (nextStripeOffset_ + reservedStripes - 1)
+            : firstStripe_ + nextStripeOffset_;
         stripeStreams =
             projector_->loadStripeStreams(firstStripe, reservedStripes);
         NIMBLE_CHECK_EQ(stripeStreams.size(), reservedStripes);
+        if (reverse_) {
+          std::reverse(stripeStreams.begin(), stripeStreams.end());
+        }
       } catch (...) {
         loadedStripes_.enqueue(
             folly::Try<std::vector<ProjectedStripe>>{
@@ -283,8 +295,9 @@ class ScanPrefetcher {
 
   // Keeps projector resources alive through detached producer cleanup.
   const ProjectorPtr projector_;
-  // The stripes selected by the consumer's active scan, which are consecutive.
-  const std::vector<StripeSelection> selections_;
+  // First stripe to return and the number of consecutive stripes to read.
+  const uint32_t firstStripe_;
+  const uint32_t numStripes_;
   // Keeps the background executor alive while this producer is active.
   const folly::Executor::KeepAlive<> prefetchExecutor_;
   // Maximum stripe streams queued ahead of the consumer.
@@ -293,6 +306,8 @@ class ScanPrefetcher {
   // Stripes that one batch loads in one read. With two or more batches,
   // loading can overlap consumption.
   const uint32_t maxBatchStripes_;
+  // Whether the consumer reads stripes in descending order.
+  const bool reverse_;
   // First selected stripe that the producer has not loaded yet.
   uint32_t nextStripeOffset_{0};
   // One prefetch coroutine produces batches; serialized iterator calls consume
@@ -306,9 +321,8 @@ class ScanPrefetcher {
   std::vector<ProjectedStripe> currentBatch_;
   // Next stripe to return from the consumer's current batch.
   size_t currentBatchStripe_{0};
-  // Selected stripes returned to the consumer, which is the offset of the next
-  // one in 'selections_'.
-  size_t numReturnedStripes_{0};
+  // Number of selected stripes already returned to the consumer.
+  uint32_t numReturnedStripes_{0};
   // Retains producer failures, including cancellation, across consumer retries.
   folly::exception_wrapper loadError_;
   // Ensures the producer is scheduled only once.
@@ -403,7 +417,15 @@ std::optional<RowRange> IndexScanCursor::seek(
   auto selections = projector_->coLoadKeyStreams()
       ? coLoadLookup(bounds)
       : projector_->lookup(bounds, /*keyChunk=*/std::nullopt, keyCursor_);
-  setStripeSelections(std::move(selections));
+  setStripeSelections(std::move(selections), /*reverse=*/false);
+  startPrefetch();
+  return range_;
+}
+
+std::optional<RowRange> IndexScanCursor::seekForPrev(
+    const velox::serializer::EncodedKeyBounds& bounds) {
+  reset();
+  setStripeSelections(projector_->lookup(bounds), /*reverse=*/true);
   startPrefetch();
   return range_;
 }
@@ -453,9 +475,27 @@ std::vector<StripeSelection> IndexScanCursor::coLoadLookup(
 }
 
 std::optional<RowRange> IndexScanCursor::seekToFirst() {
+  return seekRows(
+      RowRange{0, static_cast<uint32_t>(projector_->numRows())},
+      /*reverse=*/false);
+}
+
+std::optional<RowRange> IndexScanCursor::seekToLast() {
+  if (!seekRows(
+          RowRange{0, static_cast<uint32_t>(projector_->numRows())},
+          /*reverse=*/true)) {
+    return std::nullopt;
+  }
+
+  auto& selection = stripeSelections_.front();
+  lastRowOnly_ = selection.rowRange.numRows() > 1;
+  selection.rowRange.startRow = selection.rowRange.endRow - 1;
+  return selection.selectedRowRange();
+}
+
+std::optional<RowRange> IndexScanCursor::seekRows(RowRange rows, bool reverse) {
   reset();
-  setStripeSelections(projector_->lookup(
-      RowRange{0, static_cast<uint32_t>(projector_->numRows())}));
+  setStripeSelections(projector_->lookup(rows), reverse);
   startPrefetch();
   return range_;
 }
@@ -470,6 +510,7 @@ void IndexScanCursor::reset() {
   stripeSelections_.clear();
   keyCursor_.reset();
   loadedStripe_.reset();
+  lastRowOnly_ = false;
   stripeOffset_ = 0;
 }
 
@@ -481,7 +522,8 @@ void IndexScanCursor::setVerifyStreamChecksums(bool verifyStreamChecksums) {
 }
 
 void IndexScanCursor::setStripeSelections(
-    std::vector<StripeSelection> selections) {
+    std::vector<StripeSelection> selections,
+    bool reverse) {
   NIMBLE_CHECK(
       stripeSelections_.empty(),
       "Stripe selections must be cleared before selecting stripes");
@@ -505,6 +547,10 @@ void IndexScanCursor::setStripeSelections(
   range_ = RowRange{
       selections.front().selectedRowRange().startRow,
       selections.back().selectedRowRange().endRow};
+  reverse_ = reverse;
+  if (reverse_) {
+    std::reverse(selections.begin(), selections.end());
+  }
   stripeSelections_ = std::move(selections);
 }
 
@@ -529,8 +575,9 @@ folly::coro::Task<std::unique_ptr<IndexScanCursor::StripeMaterializer::Entries>>
 IndexScanCursor::co_nextStripe(uint32_t row) {
   const auto& selection = selectStripe(row);
   ProjectedStripe stripe;
-  if (const auto* loadedStripe =
-          stripeMaterializer_->loadedStripe(selection.stripeIndex)) {
+  const auto* heldStripe =
+      stripeMaterializer_->loadedStripe(selection.stripeIndex);
+  if (heldStripe != nullptr) {
     // The materializer decodes the selected rows from the streams that it
     // holds, so the stripe comes without streams, which would bind its reader
     // to them again. Only a get iterator holds a stripe, and it does not
@@ -542,9 +589,8 @@ IndexScanCursor::co_nextStripe(uint32_t row) {
         !loadedStripe_.has_value(),
         "A seek must not load a stripe that the materializer holds");
     stripe.selection = selection;
-    stripe.keyChunk = loadedStripe->keyChunk;
+    stripe.keyChunk = heldStripe->keyChunk;
   } else if (loadedStripe_.has_value()) {
-    // The seek loaded the first selected stripe, which the prefetch skips.
     NIMBLE_CHECK_EQ(
         loadedStripe_->selection.stripeIndex,
         selection.stripeIndex,
@@ -565,11 +611,20 @@ IndexScanCursor::co_nextStripe(uint32_t row) {
   StripeKeyCursor stripeKeyCursor{scanKeyCursor, selectedRows.numRows()};
   // A failed stripe can stop the key cursor at any row, so a retry of the
   // stripe starts a new one. Dismissed on success.
-  auto resetKeyCursor = folly::makeGuard([this] { keyCursor_.reset(); });
+  auto resetOnFailure = folly::makeGuard([this] {
+    keyCursor_.reset();
+    if (lastRowOnly_) {
+      loadedStripe_.reset();
+    }
+  });
+  if (lastRowOnly_ && heldStripe == nullptr) {
+    // Copy the views and share their backing storage with the materializer.
+    loadedStripe_ = stripe;
+  }
   auto entries = co_await stripeMaterializer_->materialize(
       std::move(stripe), stripeKeyCursor);
-  if (stripeOffset_ + 1 == stripeSelections_.size()) {
-    // The last stripe releases the key chunk that the key cursor holds.
+  if (reverse_ || stripeOffset_ + 1 == stripeSelections_.size()) {
+    // A reverse scan reads each stripe's keys independently in row order.
     keyCursor_.reset();
   } else {
     velox::common::testutil::TestValue::adjust(
@@ -579,50 +634,53 @@ IndexScanCursor::co_nextStripe(uint32_t row) {
     // left unread, to the first row of the next stripe.
     stripeKeyCursor.skip(stripeKeyCursor.numRemaining());
   }
-  resetKeyCursor.dismiss();
+  resetOnFailure.dismiss();
   numOutputRows_ += selectedRows.numRows();
-  ++stripeOffset_;
+  if (lastRowOnly_) {
+    // Keep the selection on this stripe until the earlier rows are consumed.
+    auto& rows = stripeSelections_[stripeOffset_].rowRange;
+    rows = RowRange{0, rows.startRow};
+    if (stripeMaterializer_->loadedStripe(selection.stripeIndex) != nullptr) {
+      loadedStripe_.reset();
+    }
+    lastRowOnly_ = false;
+  } else {
+    ++stripeOffset_;
+  }
   co_return entries;
 }
 
 index::KeyCursor* IndexScanCursor::ensureKeyCursor(
     const StripeSelection& selection,
     const std::optional<index::ClusterIndexBase::KeyChunk>& keyChunk) {
-  const auto selectedRows = selection.selectedRowRange();
-  if (keyChunk.has_value()) {
-    if (keyCursor_ == nullptr || stripeOffset_ > 0) {
-      keyCursor_ = projector_->clusterIndex().keyCursor(selectedRows, keyChunk);
-    }
-  } else if (keyCursor_ == nullptr) {
-    keyCursor_ = projector_->clusterIndex().keyCursor(
-        RowRange{selectedRows.startRow, range_->endRow});
+  if (keyCursor_ == nullptr || (keyChunk.has_value() && stripeOffset_ > 0)) {
+    const auto selectedRows = selection.selectedRowRange();
+    const auto rows = reverse_ || keyChunk.has_value()
+        ? selectedRows
+        : RowRange{selectedRows.startRow, range_->endRow};
+    keyCursor_ = projector_->clusterIndex().keyCursor(rows, keyChunk);
   }
   return keyCursor_.get();
 }
 
 void IndexScanCursor::startPrefetch() {
   NIMBLE_CHECK_NULL(scanPrefetcher_);
-  if (!canPrefetch()) {
-    return;
-  }
   // A co-load seek keeps the first selected stripe in 'loadedStripe_', which
   // the scan reads first, so the prefetch loads the stripes after it.
-  const auto numLoadedStripes = loadedStripe_.has_value() ? 1 : 0;
+  const auto offset = loadedStripe_.has_value() ? 1 : 0;
+  if (offset == stripeSelections_.size() || !prefetchExecutor_ ||
+      maxPrefetchStripes_ == 0) {
+    return;
+  }
   scanPrefetcher_ = std::make_shared<ScanPrefetcher>(
       projector_,
-      std::vector<StripeSelection>{
-          stripeSelections_.begin() + numLoadedStripes,
-          stripeSelections_.end()},
+      stripeSelections_[offset].stripeIndex,
+      static_cast<uint32_t>(stripeSelections_.size() - offset),
       prefetchExecutor_,
       maxPrefetchStripes_,
-      numPrefetchBatches_);
+      numPrefetchBatches_,
+      reverse_);
   scanPrefetcher_->start();
-}
-
-bool IndexScanCursor::canPrefetch() const {
-  const size_t numLoadedStripes = loadedStripe_.has_value() ? 1 : 0;
-  return stripeSelections_.size() > numLoadedStripes && prefetchExecutor_ &&
-      maxPrefetchStripes_ > 0;
 }
 
 folly::coro::Task<void> IndexScanCursor::co_resetPrefetch() {

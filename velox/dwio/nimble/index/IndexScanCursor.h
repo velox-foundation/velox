@@ -122,15 +122,27 @@ class IndexScanCursor final {
   IndexScanCursor(IndexScanCursor&&) = delete;
   IndexScanCursor& operator=(IndexScanCursor&&) = delete;
 
-  /// Resolves the encoded key bounds and starts stripe loading. Returns the
-  /// selected file-row bounds for the iterator to navigate, or nullopt on a
-  /// miss. Blocks until the prefetch of the previous scan stops.
+  /// Resolves the encoded key bounds and starts forward read-ahead. Returns
+  /// the selected file-row bounds for the iterator to navigate, or nullopt on
+  /// a miss. Blocks until the prefetch of the previous scan stops.
   std::optional<RowRange> seek(
+      const velox::serializer::EncodedKeyBounds& bounds);
+
+  /// Resolves the encoded key bounds and starts reverse read-ahead. Returns
+  /// the selected file-row bounds, or nullopt on a miss.
+  std::optional<RowRange> seekForPrev(
       const velox::serializer::EncodedKeyBounds& bounds);
 
   /// Starts a scan at the first file row. Blocks until the prefetch of the
   /// previous scan stops.
   std::optional<RowRange> seekToFirst();
+
+  /// Starts a reverse scan and returns the range of its last file row, or
+  /// nullopt for an empty file.
+  std::optional<RowRange> seekToLast();
+
+  /// Restarts read-ahead over file rows after joining the previous scan.
+  std::optional<RowRange> seekRows(RowRange rows, bool reverse);
 
   /// Clears the active scan and its outstanding prefetch, and releases its key
   /// cursor. Blocks until the prefetch stops.
@@ -143,10 +155,11 @@ class IndexScanCursor final {
   /// Loads the next selected stripe, or waits for its prefetched streams, then
   /// materializes it on the caller with a key cursor over its selected rows.
   /// Its selected rows start at the iterator's file-level 'row', and the call
-  /// returns its entries. The iterator reads the stripes in order: 'row' is the
-  /// first row of the scan, and then the end of the rows of the previous
-  /// stripe. The cursor does not load a stripe whose streams the materializer
-  /// keeps. The first stripe of a seek reads its keys from the key cursor of
+  /// returns its entries. The iterator reads the stripes in scan order and
+  /// supplies the first selected row of each stripe. A reverse scan reads each
+  /// stripe's keys in row order with its own key cursor. The cursor does not
+  /// load a stripe whose streams the materializer keeps. The first stripe of a
+  /// forward seek reads its keys from the key cursor of
   /// the seek, which starts with the key chunk that the seek found its first
   /// row in. A later stripe that came with its key chunk reads its keys from a
   /// new key cursor over its selected rows, which decodes them from that
@@ -182,7 +195,9 @@ class IndexScanCursor final {
       const velox::serializer::EncodedKeyBounds& bounds);
 
   // Positions the cursor at the start of the resolved stripe selections.
-  void setStripeSelections(std::vector<StripeSelection> selections);
+  void setStripeSelections(
+      std::vector<StripeSelection> selections,
+      bool reverse);
 
   // Returns the selection of the next stripe, and checks that its selected rows
   // start at 'row'.
@@ -203,9 +218,6 @@ class IndexScanCursor final {
   // Starts bounded stripe prefetch for the active scan, when configured.
   void startPrefetch();
 
-  // Returns whether the configured limits allow a non-empty scan to prefetch.
-  bool canPrefetch() const;
-
   // Creates owned cancellation work before clearing the producer.
   folly::coro::Task<void> co_resetPrefetch();
 
@@ -222,9 +234,13 @@ class IndexScanCursor final {
   const std::shared_ptr<StripeMaterializer> stripeMaterializer_;
   // Contiguous file-row range selected by the active key bounds.
   std::optional<RowRange> range_;
-  // Selects contiguous stripes and file rows for the active scan. Empty means
-  // the scan has no selected rows and cannot prefetch.
+  // Selects contiguous stripes in scan order. Empty means the scan has no
+  // selected rows and cannot prefetch.
   std::vector<StripeSelection> stripeSelections_;
+  // Whether the scan reads the selected stripes in descending order.
+  bool reverse_{false};
+  // Whether the next read selects only the last row of a multi-row stripe.
+  bool lastRowOnly_{false};
   // Reads the keys of the active scan from the first row of the next stripe,
   // holding only the key chunks that it reads. A seek starts it with the chunk
   // of its first row, which other readers of the index can otherwise evict
@@ -236,8 +252,7 @@ class IndexScanCursor final {
   // that failed, and for a scan from the first row, so that the next stripe
   // creates one.
   std::unique_ptr<index::KeyCursor> keyCursor_;
-  // The first selected stripe, which the seek loaded with the key stream that
-  // resolved it, until the iterator reads it.
+  // Encoded streams of a co-loaded first stripe or a split last stripe.
   std::optional<ProjectedStripe> loadedStripe_;
   // First selected stripe not yet returned to the iterator.
   size_t stripeOffset_{0};

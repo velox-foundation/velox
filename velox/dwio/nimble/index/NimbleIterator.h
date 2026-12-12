@@ -47,7 +47,8 @@ class KeyCursor;
 
 /// Iterates index-selected Nimble rows as output entries. Each iterator
 /// exclusively owns its non-thread-safe projector and must be used by one
-/// thread at a time.
+/// thread at a time. Operations that position or change direction can wait for
+/// read-ahead, so run them off the prefetch executor.
 class NimbleIterator {
  public:
   /// Decodes the rows of a stripe into output entries, a key and a value each,
@@ -207,14 +208,21 @@ class NimbleIterator {
   NimbleIterator& operator=(NimbleIterator&&) = delete;
 
   /// Positions the iterator at the first row matching the encoded bounds.
-  /// Blocks until the prefetch of the previous scan stops. The methods that
-  /// block must not run on a thread of `Options::prefetchExecutor`, which the
-  /// prefetch needs to stop.
+  /// Starts forward read-ahead when configured.
   virtual void seek(const velox::serializer::EncodedKeyBounds& bounds) = 0;
+
+  /// Positions the iterator on the final entry of the last row matching the
+  /// encoded bounds. Starts reverse read-ahead when configured.
+  virtual void seekForPrev(
+      const velox::serializer::EncodedKeyBounds& bounds) = 0;
 
   /// Positions the iterator at the first indexed row. Blocks until the
   /// prefetch of the previous scan stops.
   virtual void seekToFirst() = 0;
+
+  /// Positions on the last decoded entry in the file and starts reverse
+  /// read-ahead when configured.
+  virtual void seekToLast() = 0;
 
   /// Cancels pending prefetch, invalidates the current scan and releases the
   /// stripe that the iterator keeps for later lookups. Blocks until the
@@ -237,6 +245,11 @@ class NimbleIterator {
   /// is not positioned on an entry.
   virtual void nextRow() = 0;
 
+  /// Moves to the previous entry in the scan. A change of direction uses the
+  /// rest of the file in the new direction and restarts read-ahead. Requires
+  /// a valid current entry.
+  virtual void prevRow() = 0;
+
   /// Returns whether an entry follows the current one, which is whether
   /// nextRow() leaves the iterator on an entry. Loads the stripe of the current
   /// entry when the previous entries did not, and never the stripe after it.
@@ -254,6 +267,14 @@ class NimbleIterator {
   /// entry of another stripe, seeks or resets. Fails with a user error if the
   /// iterator is not positioned on an entry.
   virtual std::string_view value() = 0;
+
+  /// Returns the owner of the storage that key() and value() view, which the
+  /// entries decoded with the current one share, and loads the stripe when the
+  /// previous entries did not. A copy of the owner keeps those views valid
+  /// after the iterator moves, resets or is destroyed, as long as the memory
+  /// pools and the block cache that the iterator reads with outlive the copy.
+  /// Fails with a user error if the iterator is not positioned on an entry.
+  virtual const std::shared_ptr<const void>& entryOwner() const = 0;
 
   /// Returns cumulative statistics for this iterator.
   /// Call only between iterator operations.
