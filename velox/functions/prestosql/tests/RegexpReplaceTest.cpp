@@ -65,6 +65,30 @@ TEST_F(RegexpReplaceTest, noReplacement) {
 }
 
 TEST_F(RegexpReplaceTest, withReplacement) {
+  EXPECT_EQ(regexpReplace("abc", "(?<word>[a-z]+)", R"(\$1)"), "$1");
+  EXPECT_EQ(regexpReplace("abc", "(?<word>[a-z]+)", R"(\${word})"), "${word}");
+  EXPECT_EQ(
+      regexpReplace("abc", "(?<word>[a-z]+)", R"(\${missing})"), "${missing}");
+  EXPECT_EQ(regexpReplace("abc", "(?<word>[a-z]+)", R"(\\$1)"), R"(\abc)");
+  EXPECT_EQ(regexpReplace("abc", "(?<word>[a-z]+)", R"(\\\$1)"), R"(\$1)");
+  EXPECT_EQ(
+      regexpReplace("abc", "(?<word>[a-z]+)", R"(\$1:${word})"), "$1:abc");
+  EXPECT_EQ(regexpReplace("abc", "([a-z]+)", R"(\1:$1)"), "1:abc");
+  EXPECT_EQ(regexpReplace("<word>", R"(\(?<word>)", "x"), "x");
+  EXPECT_EQ(regexpReplace(R"(\abc)", R"(\\(?<word>[a-z]+))", "${word}"), "abc");
+  EXPECT_EQ(regexpReplace("P<", "[(?<word>]", "x"), "Px");
+  EXPECT_EQ(regexpReplace("P<", "[](?<word>]", "x"), "Px");
+  EXPECT_EQ(regexpReplace("P<", "[^](?<word>]", "x"), "x<");
+  EXPECT_EQ(regexpReplace("<a", "[](?<word>](?<name>a)", "${name}"), "a");
+  EXPECT_EQ(regexpReplace("(?<word>", R"(\Q(?<word>\E)", "x"), "x");
+  EXPECT_EQ(regexpReplace(R"(\a)", R"(\Q\\E(?<g>a))", "${g}"), "a");
+  for (const auto& pattern : {"(?<=a)b", "(?<!a)b"}) {
+    VELOX_ASSERT_THROW(
+        regexpReplace("ab", pattern, "x"),
+        fmt::format(
+            "Invalid regular expression {}: invalid perl operator: (?<.",
+            pattern));
+  }
   EXPECT_EQ(regexpReplace("abcd", "cd", "ef"), "abef");
   EXPECT_EQ(regexpReplace("abc", "\\w", ""), "");
   EXPECT_EQ(regexpReplace("a12b34c5", "\\d", "."), "a..b..c.");

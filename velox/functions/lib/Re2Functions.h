@@ -16,6 +16,7 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include <re2/re2.h>
@@ -394,108 +395,28 @@ regexpReplaceWithLambdaSignatures();
 
 /// This function preprocesses an input pattern string to follow RE2 syntax.
 /// Java Pattern supports named capturing groups in the format
-/// (?<name>regex), but in RE2, this is written as (?P<name>regex), so we need
-/// to convert the former format to the latter.
+/// (?<name>regex), but RE2 uses (?P<name>regex). Convert unescaped named-group
+/// openers outside character classes and \Q...\E quoted literals. Leave
+/// lookbehind prefixes (?<= and (?<! unchanged for RE2 to reject.
 /// Presto https://prestodb.io/docs/current/functions/regexp.html
 /// Spark
 /// https://archive.apache.org/dist/spark/docs/3.5.2/api/sql/index.html#regexp_replace
-FOLLY_ALWAYS_INLINE std::string prepareRegexpReplacePattern(
-    const StringView& pattern) {
-  static const RE2 kRegex("[(][?]<([^>]*)>");
-
-  std::string newPattern = pattern.getString();
-  RE2::GlobalReplace(&newPattern, kRegex, R"((?P<\1>)");
-
-  return newPattern;
-}
-
-/// Translate a java.util.regex-style replacement string into the equivalent
-/// RE2 replacement.
-///
-/// Both java.util.regex and RE2 treat '\\' as an escape introducer in the
-/// replacement, but they differ on what may follow:
-///   - '\\\\'      -> a single literal backslash (same in both).
-///   - '\\<digit>' -> back-reference (same in both, though Spark/Java also
-///                    accept the '$<digit>' form which the caller converts
-///                    separately).
-///   - '\\<other>' -> java.util.regex silently drops the backslash and keeps
-///                    the trailing character as a literal; RE2 rejects this
-///                    form. To bridge the two, we strip the backslash here.
-///
-/// The translation must consume the input in two-byte escape units. A regex
-/// pass cannot do this: given '\\\\X' (literal backslash followed by 'X'),
-/// the leftmost search for '\\<not-digit-not-backslash>' starts at offset 1,
-/// matches '\\X' and produces 'X', dropping the leading backslash that
-/// should have been kept. The implementation walks the string left to right
-/// and always advances past a recognized escape unit as a whole.
-///
-/// Defined in Re2Functions.cpp; called once per query during replacement
-/// preprocessing, not per row.
-std::string unescapeReplacement(const std::string& replacement);
+std::string prepareRegexpReplacePattern(const StringView& pattern);
 
 /// This function preprocesses an input replacement string to follow RE2
 /// syntax for java.util.regex used by Presto and Spark. The required
 /// transformations are:
 /// 1. RE2 replacement only supports group index capture, so named capturing
-/// group references are converted to numbered captures.
+/// group references are converted to numbered captures unless escaped.
 /// 2. Group index capture in java.util.regex replacement is '$N', while in
-/// RE2 replacement it is '\N'. We convert it.
+/// RE2 replacement it is '\N'. We convert unescaped references.
 /// 3. java.util.regex silently drops a backslash that is followed by any
-/// character other than another backslash or a digit; RE2 instead rejects
-/// such sequences. To match Spark/Presto semantics we strip the leading
-/// backslash before passing the replacement to RE2. The transformation is
-/// done by unescapeReplacement(); see that function for why it cannot be
-/// expressed as another regex pass.
-FOLLY_ALWAYS_INLINE std::string prepareRegexpReplaceReplacement(
+/// character, including a digit. Literal backslashes are re-escaped for RE2.
+/// Consume escape pairs in this same pass to distinguish escaped dollars
+/// from group references and literal digits from generated back-references.
+std::string prepareRegexpReplaceReplacement(
     const RE2& re,
-    const StringView& replacement) {
-  if (replacement.size() == 0) {
-    return std::string{};
-  }
-
-  auto newReplacement = replacement.getString();
-
-  static const RE2 kExtractRegex(R"(\${([^}]*)})");
-  VELOX_DCHECK(
-      kExtractRegex.ok(),
-      "Invalid regular expression {}: {}.",
-      R"(\${([^}]*)})",
-      kExtractRegex.error());
-
-  // If newReplacement contains a reference to a
-  // named capturing group ${name}, replace the name with its index.
-  re2::StringPiece groupName[2];
-  while (kExtractRegex.Match(
-      newReplacement,
-      0,
-      newReplacement.size(),
-      RE2::UNANCHORED,
-      groupName,
-      2)) {
-    auto groupIter = re.NamedCapturingGroups().find(std::string(groupName[1]));
-    if (groupIter == re.NamedCapturingGroups().end()) {
-      VELOX_USER_FAIL(
-          "Invalid replacement sequence: unknown group {{ {} }}.",
-          std::string(groupName[1]));
-    }
-
-    RE2::GlobalReplace(
-        &newReplacement,
-        fmt::format(R"(\${{{}}})", std::string(groupName[1])),
-        fmt::format("${}", groupIter->second));
-  }
-
-  // Convert references to numbered capturing groups from $g to \g.
-  static const RE2 kConvertRegex(R"(\$(\d+))");
-  VELOX_DCHECK(
-      kConvertRegex.ok(),
-      "Invalid regular expression {}: {}.",
-      R"(\$(\d+))",
-      kConvertRegex.error());
-  RE2::GlobalReplace(&newReplacement, kConvertRegex, R"(\\\1)");
-
-  return unescapeReplacement(newReplacement);
-}
+    const StringView& replacement);
 
 } // namespace facebook::velox::functions
 

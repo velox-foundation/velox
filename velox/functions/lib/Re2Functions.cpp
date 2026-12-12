@@ -20,6 +20,94 @@
 #include "velox/vector/FunctionVector.h"
 
 namespace facebook::velox::functions {
+
+std::string prepareRegexpReplacePattern(const StringView& pattern) {
+  const std::string_view input(pattern.data(), pattern.size());
+  std::string newPattern;
+  newPattern.reserve(input.size());
+  bool inCharacterClass = false;
+  size_t characterClassStart = 0;
+  bool quoted = false;
+  for (size_t i = 0; i < input.size(); ++i) {
+    if (quoted) {
+      if (input.substr(i, 2) == "\\E") {
+        quoted = false;
+        newPattern += "\\E";
+        ++i;
+      } else {
+        newPattern.push_back(input[i]);
+      }
+      continue;
+    }
+    if (input[i] == '\\' && i + 1 < input.size()) {
+      quoted = input[i + 1] == 'Q';
+      newPattern.append(input.substr(i, 2));
+      ++i;
+      continue;
+    }
+    if (input[i] == '[') {
+      inCharacterClass = true;
+      characterClassStart = i + 1;
+      if (characterClassStart < input.size() &&
+          input[characterClassStart] == '^') {
+        ++characterClassStart;
+      }
+    } else if (input[i] == ']' && i != characterClassStart) {
+      inCharacterClass = false;
+    } else if (
+        !inCharacterClass && input.substr(i, 3) == "(?<" &&
+        (i + 3 == input.size() ||
+         (input[i + 3] != '=' && input[i + 3] != '!'))) {
+      newPattern += "(?P<";
+      i += 2;
+      continue;
+    }
+    newPattern.push_back(input[i]);
+  }
+  return newPattern;
+}
+
+std::string prepareRegexpReplaceReplacement(
+    const RE2& re,
+    const StringView& replacement) {
+  const std::string_view input(replacement.data(), replacement.size());
+  std::string newReplacement;
+  newReplacement.reserve(input.size());
+  for (size_t i = 0; i < input.size(); ++i) {
+    if (input[i] == '\\' && i + 1 < input.size()) {
+      if (input[i + 1] == '\\') {
+        newReplacement += "\\\\";
+      } else {
+        newReplacement.push_back(input[i + 1]);
+      }
+      ++i;
+      continue;
+    }
+    if (input[i] == '$' && i + 1 < input.size()) {
+      if (input[i + 1] >= '0' && input[i + 1] <= '9') {
+        newReplacement.push_back('\\');
+        continue;
+      }
+      if (input[i + 1] == '{') {
+        const auto end = input.find('}', i + 2);
+        if (end != std::string_view::npos) {
+          const auto name = std::string(input.substr(i + 2, end - i - 2));
+          const auto group = re.NamedCapturingGroups().find(name);
+          if (group == re.NamedCapturingGroups().end()) {
+            VELOX_USER_FAIL(
+                "Invalid replacement sequence: unknown group {{ {} }}.", name);
+          }
+          newReplacement += fmt::format("\\{}", group->second);
+          i = end;
+          continue;
+        }
+      }
+    }
+    newReplacement.push_back(input[i]);
+  }
+  return newReplacement;
+}
+
 namespace {
 
 void checkForBadPattern(const RE2& re) {
@@ -2472,34 +2560,4 @@ regexpReplaceWithLambdaSignatures() {
               .build()};
 }
 
-std::string unescapeReplacement(const std::string& replacement) {
-  std::string result;
-  result.reserve(replacement.size());
-  for (size_t i = 0; i < replacement.size();) {
-    const char current = replacement[i];
-    const bool hasNext = i + 1 < replacement.size();
-    if (current == '\\' && hasNext) {
-      const char following = replacement[i + 1];
-      if (following == '\\' || (following >= '0' && following <= '9')) {
-        // '\\\\' and '\\<digit>' have the same meaning in RE2 and in
-        // java.util.regex; keep them as a two-byte unit.
-        result.push_back(current);
-        result.push_back(following);
-        i += 2;
-      } else {
-        // '\\<other>' in java.util.regex is just <other>; emit the trailing
-        // byte and skip the backslash.
-        result.push_back(following);
-        i += 2;
-      }
-    } else {
-      // Plain byte, or a trailing lone '\\'. The latter is invalid in both
-      // engines; we keep the byte so RE2 surfaces the error later instead of
-      // silently dropping input here.
-      result.push_back(current);
-      ++i;
-    }
-  }
-  return result;
-}
 } // namespace facebook::velox::functions
