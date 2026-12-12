@@ -48,7 +48,8 @@ class StreamDataParser;
 /// configured schema. It supports FlatMap reconstruction and omitted
 /// null/in-map streams according to Deserializer::Options.
 /// Decodes each tablet slice independently because stripes can omit different
-/// value streams.
+/// value streams. Only kTablet batches omit all-null value streams, which read
+/// as nulls. A value stream missing from any other batch fails the read.
 class Deserializer {
  public:
   using Options = DeserializerOptions;
@@ -268,6 +269,11 @@ class Deserializer {
       uint32_t startRow,
       bool requiredBarrier) const;
 
+  // Tells every stream decoder whether a value stream missing from the batches
+  // it decodes next reads as all null. Only kTablet batches omit the value
+  // stream of a column that is null in every row.
+  void setReadOmittedValueStreamsAsNull(bool readAsNull) const;
+
   // Returns whether FlatMap or Hybrid FlatMap value-stream presence needs
   // per-batch tracking.
   bool shouldTrackMapValueStreams() const;
@@ -323,6 +329,10 @@ class Deserializer {
   // Flat vector indexed by stream offset for O(1) lookup in deserialize().
   // Non-owning pointers; ownership stays in deserializerMap_.
   mutable std::vector<Decoder*> deserializers_;
+
+  // Whether the stream decoders read omitted value streams as all null, i.e.
+  // whether the batch being decoded is kTablet.
+  mutable bool readOmittedValueStreamsAsNull_{false};
 
   // Stream offsets selected by the reader tree. Empty when column projection is
   // disabled.

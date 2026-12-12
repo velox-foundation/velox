@@ -147,6 +147,14 @@ class BatchedStreamDecoder : public Decoder {
         InMapSegment{.startRow = 0, .endRow = kPresentInMapEndRow});
   }
 
+  // Sets whether a value stream with no segment in this run reads as all null.
+  // Only kTablet batches omit the value stream of a column that is null in
+  // every row. Other formats write every value stream that has rows, so a
+  // missing one there means the data does not match the schema.
+  void setReadOmittedValueStreamAsNull(bool readAsNull) {
+    readOmittedValueStreamAsNull_ = readAsNull;
+  }
+
  private:
   // Sentinel value stored in `InMapSegment::endRow` when the segment's
   // extent isn't known until the read side (i.e. the parameter-less
@@ -278,12 +286,17 @@ class BatchedStreamDecoder : public Decoder {
   // the writer omitted it. A Row/FlatMap null stream is omitted when no row is
   // null, so its rows read as non-null. Any other stream is omitted when every
   // row is null: the tablet writer stores only non-null values, so a stripe
-  // whose values are all null has no stream for that column. Returns the
-  // number of non-null rows.
+  // whose values are all null has no stream for that column. Other formats
+  // never omit such a stream, so it throws unless the run decodes a kTablet
+  // batch. Returns the number of non-null rows.
   uint32_t readOmittedStream(
       uint32_t count,
       const std::function<void*()>& getOutputNulls,
       void* output);
+
+  // Throws unless an omitted value stream reads as null in this run, i.e. the
+  // run decodes a kTablet batch. See setReadOmittedValueStreamAsNull().
+  void checkOmittedValueStreamReadable() const;
 
   // FlatMap in-map streams still materialize dense bool output. Their physical
   // stream can be omitted for all-absent/all-present batch ranges, so this path
@@ -323,6 +336,11 @@ class BatchedStreamDecoder : public Decoder {
   // reset()/addBatch() cycles so the buffer capacity is reused instead of
   // freed and re-allocated on each segment transition.
   velox::BufferPtr decompressionBuffer_;
+
+  // --- Batch format state (set per batch, kept across reset()) ---
+  // Whether a value stream with no segment in this run reads as all null. See
+  // setReadOmittedValueStreamAsNull().
+  bool readOmittedValueStreamAsNull_{false};
 
   // --- Stream decode state (cleared by reset()) ---
   size_t streamSegmentIndex_{0};

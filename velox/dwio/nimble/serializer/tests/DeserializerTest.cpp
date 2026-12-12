@@ -30,6 +30,7 @@
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/common/SchemaSerialization.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/serializer/Deserializer.h"
 #include "velox/dwio/nimble/serializer/SerializationHeader.h"
 #include "velox/dwio/nimble/serializer/Serializer.h"
@@ -189,6 +190,52 @@ TEST_P(DeserializerTest, acceptsRegularFlatMapSchema) {
       SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
 
   EXPECT_NO_THROW(Deserializer(schema, pool_.get()));
+}
+
+// Only kTablet batches omit all-null value streams. Every other format writes
+// each value stream that has rows, so a read schema with a column the data
+// lacks fails instead of reading the column as null.
+TEST_P(DeserializerTest, rejectsMissingValueStream) {
+  velox::test::VectorMaker vectorMaker{pool_.get()};
+  const auto input =
+      vectorMaker.rowVector({"a"}, {vectorMaker.flatVector<int32_t>({1, 2})});
+  Serializer serializer{
+      SerializerOptions{.version = GetParam()}, input->type(), pool_.get()};
+  const std::string serialized{
+      serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+
+  const auto readType =
+      velox::ROW({{"a", velox::INTEGER()}, {"b", velox::BIGINT()}});
+  Serializer readSchemaSerializer{
+      SerializerOptions{.version = GetParam()}, readType, pool_.get()};
+  Deserializer deserializer{
+      SchemaReader::getSchema(
+          readSchemaSerializer.schemaBuilder().schemaNodes()),
+      pool_.get()};
+  velox::VectorPtr output;
+  NIMBLE_ASSERT_USER_THROW(
+      deserializer.deserialize(serialized, output),
+      "Value stream missing from a non-kTablet batch");
+}
+
+// The non-tablet writers keep the value stream of a column that is null in
+// every row, so the missing-stream check does not reject it.
+TEST_P(DeserializerTest, readsAllNullColumn) {
+  velox::test::VectorMaker vectorMaker{pool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"a"},
+      {vectorMaker.flatVectorNullable<int32_t>({std::nullopt, std::nullopt})});
+  Serializer serializer{
+      SerializerOptions{.version = GetParam()}, input->type(), pool_.get()};
+  const std::string serialized{
+      serializer.serialize(input, OrderedRanges::of(0, input->size()))};
+
+  Deserializer deserializer{
+      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes()),
+      pool_.get()};
+  velox::VectorPtr output;
+  deserializer.deserialize(serialized, output);
+  velox::test::assertEqualVectors(input, output);
 }
 
 // The keys that groups holding none lend to a type builder.
