@@ -406,6 +406,9 @@ class Reader {
         const auto bytesRead =
             kvikioSource_->host_read(offset + copied, wanted, dst + copied);
         countBytes(kCudfKvikioCacheBypassBytes, bytesRead);
+        if (ioStatistics_) {
+          ioStatistics_->read().increment(bytesRead);
+        }
         return copied + bytesRead;
       }
       const auto pieceBytes = pieceSize(pin, wanted);
@@ -597,6 +600,9 @@ class Reader {
       // Never make a partly filled entry readable.
       VELOX_CHECK_EQ(bytesRead, size, "Short KvikIO read while filling cache");
       countBytes(kCudfKvikioCacheMissBytes, size);
+      if (ioStatistics_) {
+        ioStatistics_->read().increment(size);
+      }
     }
     // An SSD cache entry holds at most 8 MiB. A larger entry is not saved to
     // the SSD cache. Velox's buffered input stays within the same limit (its
@@ -693,6 +699,9 @@ class Reader {
     const auto bytesRead =
         kvikioSource_->device_read(offset, bytes, dst, read.stream);
     countBytes(kCudfKvikioCacheBypassBytes, bytesRead);
+    if (ioStatistics_) {
+      ioStatistics_->read().increment(bytesRead);
+    }
     return bytesRead;
   }
 

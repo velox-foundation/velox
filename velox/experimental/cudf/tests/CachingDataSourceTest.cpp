@@ -23,6 +23,7 @@
 #include "velox/common/caching/SsdCache.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/FileSystems.h"
+#include "velox/common/io/IoStatistics.h"
 #include "velox/common/memory/MallocAllocator.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
 
@@ -263,7 +264,7 @@ class CachingDataSourceTest : public testing::Test {
         cache_.get(),
         cacheable,
         stats_,
-        /*ioStatistics=*/nullptr);
+        ioStatistics_);
   }
   std::string fromDevice(const uint8_t* device, size_t bytes) {
     std::string result(bytes, '\0');
@@ -299,6 +300,8 @@ class CachingDataSourceTest : public testing::Test {
       cache::AsyncDataCache::create(allocator_.get());
   std::shared_ptr<ReadState> read_ = std::make_shared<ReadState>();
   std::shared_ptr<IoStats> stats_ = std::make_shared<IoStats>();
+  std::shared_ptr<io::IoStatistics> ioStatistics_ =
+      std::make_shared<io::IoStatistics>();
   const std::string path_ = "s3://test/caching-datasource";
 };
 
@@ -586,6 +589,8 @@ TEST_F(CachingDataSourceTest, hostMissHitAndFileIdentity) {
   const auto metrics = stats_->stats();
   EXPECT_EQ(metrics.at(kCudfKvikioCacheMissBytes).sum, 512);
   EXPECT_EQ(metrics.at(kCudfKvikioCacheHitBytes).sum, 512);
+  EXPECT_EQ(ioStatistics_->read().sum(), 512);
+  EXPECT_EQ(ioStatistics_->ramHit().sum(), 512);
   auto anotherFile = maybeCacheKvikioDataSource(
       std::make_unique<MemorySource>(read_),
       "s3://test/another-file",
@@ -618,7 +623,7 @@ TEST_F(CachingDataSourceTest, ramMissReadsFromSsd) {
       cache.get(),
       true,
       stats_,
-      /*ioStatistics=*/nullptr);
+      ioStatistics_);
 
   // RAM miss, SSD miss: remote read into a new RAM entry.
   input->host_read(64, 4096);
@@ -637,6 +642,8 @@ TEST_F(CachingDataSourceTest, ramMissReadsFromSsd) {
   const auto metrics = stats_->stats();
   EXPECT_EQ(metrics.at(kCudfKvikioCacheMissBytes).sum, 4096);
   EXPECT_EQ(metrics.at(kCudfKvikioCacheSsdBytes).sum, 4096);
+  EXPECT_EQ(ioStatistics_->read().sum(), 4096);
+  EXPECT_EQ(ioStatistics_->ssdRead().sum(), 4096);
 
   cache->shutdown();
 }
