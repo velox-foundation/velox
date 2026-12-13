@@ -103,38 +103,29 @@ class MapSortTest : public SparkFunctionBaseTest {
 
 // Spark's hash() depends on the order of a map's entries. Repartitioning by a
 // map hashes it after map_sort, so equal maps go to the same partition.
-TEST_F(MapSortTest, map) {
+TEST_F(MapSortTest, allRows) {
   VectorFuzzer fuzzer(fuzzerOptions(), pool());
   for (const auto& type : kMapTypes) {
     for (auto i = 0; i < 10; ++i) {
-      auto input = fuzzer.fuzzFlat(type);
-      ASSERT_EQ(input->encoding(), VectorEncoding::Simple::MAP);
-      auto data = makeRowVector({input, reverseEntries(input)});
-      assertEqualVectors(
-          evaluate("hash(map_sort(c0))", data),
-          evaluate("hash(map_sort(c1))", data));
-      auto sorted = evaluate("map_sort(c0)", data);
-      assertEqualVectors(input, sorted);
-      ASSERT_TRUE(hasSortedKeys(sorted));
-    }
-  }
-}
-
-TEST_F(MapSortTest, flatMap) {
-  VectorFuzzer fuzzer(fuzzerOptions(), pool());
-  for (const auto& type : kMapTypes) {
-    for (auto i = 0; i < 10; ++i) {
-      auto input = fuzzer.fuzzFlatMap(
-          type->asMap().keyType(), type->asMap().valueType(), 100);
-      auto data = makeRowVector({input, reverseEntries(input)});
-      assertEqualVectors(
-          evaluate("hash(map_sort(c0))", data),
-          evaluate("hash(map_sort(c1))", data));
-      // The result is a flat map with its distinct keys sorted.
-      auto sorted = evaluate("map_sort(c0)", data);
-      ASSERT_EQ(sorted->encoding(), VectorEncoding::Simple::FLAT_MAP);
-      assertEqualVectors(input, sorted);
-      ASSERT_TRUE(hasSortedKeys(sorted));
+      for (const auto& input :
+           {fuzzer.fuzzFlat(type),
+            VectorPtr(fuzzer.fuzzFlatMap(
+                type->asMap().keyType(), type->asMap().valueType(), 100))}) {
+        auto data = makeRowVector({input, reverseEntries(input)});
+        assertEqualVectors(
+            evaluate("hash(map_sort(c0))", data),
+            evaluate("hash(map_sort(c1))", data));
+        // A flat map stays a flat map, with its distinct keys sorted. The
+        // evaluator may wrap the result to add the null maps.
+        auto sorted = evaluate("map_sort(c0)", data);
+        ASSERT_EQ(sorted->wrappedVector()->encoding(), input->encoding());
+        assertEqualVectors(input, sorted);
+        ASSERT_TRUE(hasSortedKeys(sorted));
+        // The result has sorted keys, so map_sort returns it as is.
+        ASSERT_EQ(
+            evaluate("map_sort(c0)", makeRowVector({sorted}))->wrappedVector(),
+            sorted->wrappedVector());
+      }
     }
   }
 }
@@ -155,26 +146,6 @@ TEST_F(MapSortTest, partialRows) {
       }
     }
   }
-}
-
-TEST_F(MapSortTest, sortedInput) {
-  // A map or flat map whose keys are sorted is returned as it is.
-  auto map = makeMapVectorFromJson<int32_t, int32_t>({"{2: 20, 1: 10}"});
-  MapVector::canonicalize(map);
-  ASSERT_EQ(evaluate("map_sort(c0)", makeRowVector({map})), map);
-
-  auto flatMap = std::make_shared<FlatMapVector>(
-      pool(),
-      MAP(INTEGER(), INTEGER()),
-      nullptr,
-      2,
-      makeFlatVector<int32_t>({1, 2}),
-      std::vector<VectorPtr>{
-          makeFlatVector<int32_t>({10, 11}), makeFlatVector<int32_t>({20, 21})},
-      std::vector<BufferPtr>{},
-      std::nullopt,
-      /*sortedKeys=*/true);
-  ASSERT_EQ(evaluate("map_sort(c0)", makeRowVector({flatMap})), flatMap);
 }
 
 TEST_F(MapSortTest, constantInput) {
