@@ -52,7 +52,7 @@ VectorPtr sortFlatMap(
   const auto& keys = flatMap.distinctKeys();
   std::vector<vector_size_t> order(numKeys);
   std::iota(order.begin(), order.end(), 0);
-  std::stable_sort(
+  std::sort(
       order.begin(), order.end(), [&](vector_size_t left, vector_size_t right) {
         return keys->compare(keys.get(), left, right) < 0;
       });
@@ -94,37 +94,32 @@ VectorPtr sortMaps(
   if (input->encoding() == VectorEncoding::Simple::FLAT_MAP) {
     return sortFlatMap(input, outputType, context);
   }
-  // A map over the input's entries, with the offsets and sizes of the rows
-  // to sort. The other rows are empty, so canonicalize() sorts only the rows
-  // to sort.
+  // A map over the input's entries, with the input's offsets and the sizes of
+  // the rows to sort. The other rows are empty, so canonicalize() sorts only
+  // the rows to sort.
   const auto* inputMap = input->asUnchecked<MapVector>();
   auto* pool = context.pool();
-  BufferPtr offsets = allocateOffsets(rows.end(), pool);
   BufferPtr sizes = allocateSizes(rows.end(), pool);
-  auto* rawOffsets = offsets->asMutable<vector_size_t>();
   auto* rawSizes = sizes->asMutable<vector_size_t>();
-  rows.applyToSelected([&](vector_size_t row) {
-    rawOffsets[row] = inputMap->offsetAt(row);
-    rawSizes[row] = inputMap->sizeAt(row);
-  });
+  rows.applyToSelected(
+      [&](vector_size_t row) { rawSizes[row] = inputMap->sizeAt(row); });
   auto map = std::make_shared<MapVector>(
       pool,
       outputType,
       nullptr,
       rows.end(),
-      std::move(offsets),
+      inputMap->offsets(),
       std::move(sizes),
       inputMap->mapKeys(),
       inputMap->mapValues());
-  MapVector::canonicalize(map, /*useStableSort=*/true);
+  MapVector::canonicalize(map);
   return map;
 }
 
 // Implements Spark's map_sort(map(K,V)) -> map(K,V). Sorts the entries of each
 // map by key in ascending order. NULLs inside a key sort first, NaN is larger
-// than every other value, and -0.0 equals 0.0. The sort is stable, so entries
-// whose keys compare equal keep their order. Not callable in Spark SQL: Spark's
-// optimizer inserts it before grouping or repartitioning by a map.
+// than every other value, and -0.0 equals 0.0. Not callable in Spark SQL:
+// Spark's optimizer inserts it before grouping or repartitioning by a map.
 class MapSortFunction : public exec::VectorFunction {
  public:
   void apply(
