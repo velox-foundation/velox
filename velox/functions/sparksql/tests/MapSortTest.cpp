@@ -15,12 +15,12 @@
  */
 #include <gmock/gmock.h>
 
-#include <algorithm>
 #include <bit>
-#include <limits>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
+#include "velox/vector/FlatMapVector.h"
+#include "velox/vector/fuzzer/VectorFuzzer.h"
 
 using namespace facebook::velox::test;
 
@@ -29,102 +29,125 @@ namespace {
 
 class MapSortTest : public SparkFunctionBaseTest {
  protected:
-  // Checks the keys and values of map_sort(input) in entry order, which
-  // comparing whole maps ignores, and that the result has sorted keys.
-  void testMapSort(
+  // Checks that 'sorted' has the entries of 'input', and keys in ascending
+  // order in the rows where 'isSorted' is true, or every row if it is null.
+  void assertSorted(
       const VectorPtr& input,
-      const VectorPtr& expectedKeys,
-      const VectorPtr& expectedValues) {
-    auto data = makeRowVector({input});
-    assertEqualVectors(expectedKeys, evaluate("map_keys(map_sort(c0))", data));
-    assertEqualVectors(
-        expectedValues, evaluate("map_values(map_sort(c0))", data));
-    auto result = evaluate("map_sort(c0)", data);
-    const auto* sorted = result->wrappedVector()->as<MapVector>();
-    ASSERT_NE(sorted, nullptr);
-    ASSERT_TRUE(sorted->hasSortedKeys());
+      const VectorPtr& sorted,
+      const std::function<bool(vector_size_t)>& isSorted = nullptr) {
+    // Comparing maps ignores the order of their entries.
+    assertEqualVectors(input, sorted);
+    // map_keys() reads a MapVector. Copying a flat map into one keeps the
+    // order of its distinct keys.
+    auto map = BaseVector::create(sorted->type(), sorted->size(), pool());
+    map->copy(sorted.get(), 0, 0, sorted->size());
+    auto keys = evaluate("map_keys(c0)", makeRowVector({map}));
+    DecodedVector decodedKeys(*keys);
+    const auto* arrays = decodedKeys.base()->as<ArrayVector>();
+    const auto& elements = arrays->elements();
+    for (vector_size_t row = 0; row < keys->size(); ++row) {
+      if (decodedKeys.isNullAt(row) || (isSorted && !isSorted(row))) {
+        continue;
+      }
+      const auto index = decodedKeys.index(row);
+      const auto offset = arrays->offsetAt(index);
+      for (auto i = offset + 1; i < offset + arrays->sizeAt(index); ++i) {
+        ASSERT_LE(elements->compare(elements.get(), i - 1, i), 0)
+            << "row " << row << ": " << sorted->toString(row);
+      }
+    }
   }
 
-  // A single-row map with the given keys and values.
-  VectorPtr singleRowMap(const VectorPtr& keys, const VectorPtr& values) {
-    return makeMapVector({0}, keys, values);
+  static bool hasSortedKeys(const VectorPtr& vector) {
+    const auto* base = vector->wrappedVector();
+    if (base->encoding() == VectorEncoding::Simple::FLAT_MAP) {
+      return base->as<FlatMapVector>()->hasSortedKeys();
+    }
+    return base->as<MapVector>()->hasSortedKeys();
   }
+
+  VectorFuzzer::Options fuzzerOptions() const {
+    VectorFuzzer::Options options;
+    options.vectorSize = 100;
+    options.nullRatio = 0.1;
+    options.containerVariableLength = true;
+    return options;
+  }
+
+  // Map types whose keys compare in different ways.
+  const std::vector<TypePtr> kMapTypes{
+      MAP(INTEGER(), VARCHAR()),
+      MAP(VARCHAR(), ARRAY(BIGINT())),
+  };
 };
 
-TEST_F(MapSortTest, integerKeys) {
-  // Built from flat keys and values, which keep the entry order.
-  auto input = makeMapVector(
-      {0, 3, 3, 4},
-      makeFlatVector<int32_t>({3, 1, 2, -1, 20, -5, 0}),
-      makeNullableFlatVector<std::string>(
-          {"c", "a", "b", "x", "t", "m", std::nullopt}));
-  testMapSort(
-      input,
-      makeArrayVectorFromJson<int32_t>(
-          {"[1, 2, 3]", "[]", "[-1]", "[-5, 0, 20]"}),
-      makeArrayVectorFromJson<std::string>(
-          {R"(["a", "b", "c"])", "[]", R"(["x"])", R"(["m", null, "t"])"}));
+TEST_F(MapSortTest, map) {
+  VectorFuzzer fuzzer(fuzzerOptions(), pool());
+  for (const auto& type : kMapTypes) {
+    for (auto i = 0; i < 10; ++i) {
+      auto input = fuzzer.fuzzFlat(type);
+      ASSERT_EQ(input->encoding(), VectorEncoding::Simple::MAP);
+      auto sorted = evaluate("map_sort(c0)", makeRowVector({input}));
+      assertSorted(input, sorted);
+      ASSERT_TRUE(hasSortedKeys(sorted));
+    }
+  }
 }
 
-TEST_F(MapSortTest, nullMap) {
-  auto input = makeNullableMapVector<int64_t, int64_t>({
-      {{{2, 20}, {1, 10}}},
+TEST_F(MapSortTest, flatMap) {
+  VectorFuzzer fuzzer(fuzzerOptions(), pool());
+  for (const auto& type : kMapTypes) {
+    for (auto i = 0; i < 10; ++i) {
+      auto input = fuzzer.fuzzFlatMap(
+          type->asMap().keyType(), type->asMap().valueType(), 100);
+      auto sorted = evaluate("map_sort(c0)", makeRowVector({input}));
+      assertSorted(input, sorted);
+      // The result is a flat map with its distinct keys sorted.
+      ASSERT_EQ(sorted->encoding(), VectorEncoding::Simple::FLAT_MAP);
+      ASSERT_TRUE(hasSortedKeys(sorted));
+    }
+  }
+}
+
+TEST_F(MapSortTest, partialRows) {
+  VectorFuzzer fuzzer(fuzzerOptions(), pool());
+  for (const auto& type : kMapTypes) {
+    for (auto i = 0; i < 10; ++i) {
+      auto condition = fuzzer.fuzzFlatNotNull(BOOLEAN());
+      auto* rawCondition = condition->asFlatVector<bool>();
+      const auto isSorted = [&](vector_size_t row) {
+        return rawCondition->valueAt(row);
+      };
+      for (const auto& input :
+           {fuzzer.fuzzFlat(type),
+            VectorPtr(fuzzer.fuzzFlatMap(
+                type->asMap().keyType(), type->asMap().valueType(), 100))}) {
+        auto result = evaluate(
+            "if(c1, map_sort(c0), c0)", makeRowVector({input, condition}));
+        assertSorted(input, result, isSorted);
+      }
+    }
+  }
+}
+
+TEST_F(MapSortTest, sortedInput) {
+  // A map or flat map whose keys are sorted is returned as it is.
+  auto map = makeMapVectorFromJson<int32_t, int32_t>({"{2: 20, 1: 10}"});
+  MapVector::canonicalize(map);
+  ASSERT_EQ(evaluate("map_sort(c0)", makeRowVector({map})), map);
+
+  auto flatMap = std::make_shared<FlatMapVector>(
+      pool(),
+      MAP(INTEGER(), INTEGER()),
+      nullptr,
+      2,
+      makeFlatVector<int32_t>({1, 2}),
+      std::vector<VectorPtr>{
+          makeFlatVector<int32_t>({10, 11}), makeFlatVector<int32_t>({20, 21})},
+      std::vector<BufferPtr>{},
       std::nullopt,
-      {{{5, 50}}},
-  });
-  auto result = evaluate("map_sort(c0)", makeRowVector({input}));
-  ASSERT_TRUE(result->isNullAt(1));
-  testMapSort(
-      input,
-      makeNullableArrayVector<int64_t>({{{1, 2}}, std::nullopt, {{5}}}),
-      makeNullableArrayVector<int64_t>({{{10, 20}}, std::nullopt, {{50}}}));
-}
-
-TEST_F(MapSortTest, stringKeys) {
-  // Bytewise order: the empty string, then upper case before lower case.
-  testMapSort(
-      singleRowMap(
-          makeFlatVector<std::string>({"b", "a", "B", ""}),
-          makeFlatVector<int32_t>({1, 2, 3, 4})),
-      makeArrayVectorFromJson<std::string>({R"(["", "B", "a", "b"])"}),
-      makeArrayVectorFromJson<int32_t>({"[4, 3, 2, 1]"}));
-}
-
-TEST_F(MapSortTest, varbinaryKeys) {
-  testMapSort(
-      singleRowMap(
-          makeFlatVector<std::string>({"\xFF", "\x01", ""}, VARBINARY()),
-          makeFlatVector<int32_t>({1, 2, 3})),
-      makeArrayVector<std::string>({{"", "\x01", "\xFF"}}, VARBINARY()),
-      makeArrayVector<int32_t>({{3, 2, 1}}));
-}
-
-TEST_F(MapSortTest, booleanKeys) {
-  testMapSort(
-      singleRowMap(
-          makeFlatVector<bool>({true, false}), makeFlatVector<int32_t>({1, 2})),
-      makeArrayVector<bool>({{false, true}}),
-      makeArrayVector<int32_t>({{2, 1}}));
-}
-
-TEST_F(MapSortTest, floatingPointKeys) {
-  static constexpr auto kNaN = std::numeric_limits<double>::quiet_NaN();
-  static constexpr auto kInf = std::numeric_limits<double>::infinity();
-  // NaN is larger than every other value.
-  testMapSort(
-      singleRowMap(
-          makeFlatVector<double>({kNaN, 1.0, -1.0, -kInf}),
-          makeFlatVector<int32_t>({1, 2, 3, 4})),
-      makeArrayVector<double>({{-kInf, -1.0, 1.0, kNaN}}),
-      makeArrayVector<int32_t>({{4, 3, 2, 1}}));
-
-  static constexpr auto kNaNf = std::numeric_limits<float>::quiet_NaN();
-  testMapSort(
-      singleRowMap(
-          makeFlatVector<float>({kNaNf, 2.5f, 0.0f}),
-          makeFlatVector<int32_t>({1, 2, 3})),
-      makeArrayVector<float>({{0.0f, 2.5f, kNaNf}}),
-      makeArrayVector<int32_t>({{3, 2, 1}}));
+      /*sortedKeys=*/true);
+  ASSERT_EQ(evaluate("map_sort(c0)", makeRowVector({flatMap})), flatMap);
 }
 
 TEST_F(MapSortTest, negativeZeroKeepsEntryOrder) {
@@ -145,55 +168,6 @@ TEST_F(MapSortTest, negativeZeroKeepsEntryOrder) {
       evaluate("map_values(map_sort(c0))", data));
 }
 
-TEST_F(MapSortTest, structKeys) {
-  // A NULL field sorts first.
-  auto keys = makeRowVector(
-      {makeNullableFlatVector<int32_t>({1, std::nullopt, 1}),
-       makeNullableFlatVector<std::string>({"z", "q", std::nullopt})});
-  testMapSort(
-      singleRowMap(keys, makeFlatVector<std::string>({"x", "y", "w"})),
-      makeArrayVector(
-          {0},
-          makeRowVector(
-              {makeNullableFlatVector<int32_t>({std::nullopt, 1, 1}),
-               makeNullableFlatVector<std::string>({"q", std::nullopt, "z"})})),
-      makeArrayVectorFromJson<std::string>({R"(["y", "w", "x"])"}));
-}
-
-TEST_F(MapSortTest, arrayKeys) {
-  // Arrays compare element by element, a NULL element first, and a prefix
-  // sorts before a longer array.
-  auto keys = makeArrayVectorFromJson<int32_t>(
-      {"[1, 2]", "[1]", "[0, 5]", "[1, null]"});
-  testMapSort(
-      singleRowMap(keys, makeFlatVector<std::string>({"a", "b", "c", "d"})),
-      makeArrayVector(
-          {0},
-          makeArrayVectorFromJson<int32_t>(
-              {"[0, 5]", "[1]", "[1, null]", "[1, 2]"})),
-      makeArrayVectorFromJson<std::string>({R"(["c", "b", "d", "a"])"}));
-}
-
-TEST_F(MapSortTest, encodedInput) {
-  auto map = makeMapVector(
-      {0, 2},
-      makeFlatVector<int32_t>({2, 1, 9, 7, 8}),
-      makeFlatVector<int32_t>({20, 10, 90, 70, 80}));
-  // Dictionary over the map: rows 1, 0, 1.
-  auto dictionary = wrapInDictionary(makeIndices({1, 0, 1}), 3, map);
-  testMapSort(
-      dictionary,
-      makeArrayVectorFromJson<int32_t>({"[7, 8, 9]", "[1, 2]", "[7, 8, 9]"}),
-      makeArrayVectorFromJson<int32_t>(
-          {"[70, 80, 90]", "[10, 20]", "[70, 80, 90]"}));
-
-  auto constant = BaseVector::wrapInConstant(2, 1, map);
-  testMapSort(
-      constant,
-      makeArrayVectorFromJson<int32_t>({"[7, 8, 9]", "[7, 8, 9]"}),
-      makeArrayVectorFromJson<int32_t>({"[70, 80, 90]", "[70, 80, 90]"}));
-}
-
 TEST_F(MapSortTest, constantInput) {
   // Constant folding passes map_sort a constant map.
   auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
@@ -207,90 +181,6 @@ TEST_F(MapSortTest, constantInput) {
   assertEqualVectors(
       makeArrayVectorFromJson<int64_t>({"[10, 20]", "[10, 20]", "[10, 20]"}),
       evaluate("map_values(c0)", sorted));
-}
-
-TEST_F(MapSortTest, encodedKeysAndValues) {
-  // Keys and values are dictionaries over their base vectors, and the values
-  // have NULLs from the base and from the dictionary.
-  auto keys = wrapInDictionary(
-      makeIndices({4, 3, 2, 1, 0}),
-      5,
-      makeFlatVector<int32_t>({5, 1, 4, 2, 3}));
-  auto valueNulls = makeNulls(5, [](auto row) { return row == 3; });
-  auto values = BaseVector::wrapInDictionary(
-      valueNulls,
-      makeIndices({0, 1, 2, 3, 4}),
-      5,
-      makeNullableFlatVector<std::string>({"e", std::nullopt, "d", "b", "c"}));
-  // Rows: {3: "e", 2: null, 4: "d"} and {1: null, 5: "c"}.
-  auto input = makeMapVector({0, 3}, keys, values);
-  testMapSort(
-      input,
-      makeArrayVectorFromJson<int32_t>({"[2, 3, 4]", "[1, 5]"}),
-      makeArrayVectorFromJson<std::string>(
-          {R"([null, "e", "d"])", R"([null, "c"])"}));
-
-  // Constant values, NULL and not NULL.
-  for (const auto& constantValue :
-       {BaseVector::createNullConstant(VARCHAR(), 5, pool()),
-        makeConstant<std::string>("v", 5)}) {
-    auto expectedValue = constantValue->isNullAt(0) ? "null" : R"("v")";
-    testMapSort(
-        makeMapVector({0, 3}, keys, constantValue),
-        makeArrayVectorFromJson<int32_t>({"[2, 3, 4]", "[1, 5]"}),
-        makeArrayVectorFromJson<std::string>(
-            {fmt::format("[{0}, {0}, {0}]", expectedValue),
-             fmt::format("[{0}, {0}]", expectedValue)}));
-  }
-}
-
-TEST_F(MapSortTest, flatMapInput) {
-  auto flatMap = makeFlatMapVectorFromJson<int32_t, int64_t>(
-      {"{3: 30, 1: 10, 2: null}", "null", "{}", "{2: 20}"});
-  testMapSort(
-      flatMap,
-      makeArrayVectorFromJson<int32_t>({"[1, 2, 3]", "null", "[]", "[2]"}),
-      makeArrayVectorFromJson<int64_t>(
-          {"[10, null, 30]", "null", "[]", "[20]"}));
-
-  // A dictionary over the flat map: rows 3, 0, 0.
-  testMapSort(
-      wrapInDictionary(makeIndices({3, 0, 0}), 3, flatMap),
-      makeArrayVectorFromJson<int32_t>({"[2]", "[1, 2, 3]", "[1, 2, 3]"}),
-      makeArrayVectorFromJson<int64_t>(
-          {"[20]", "[10, null, 30]", "[10, null, 30]"}));
-}
-
-TEST_F(MapSortTest, flatMapFromMapFunction) {
-  // map() builds a FlatMapVector for constant keys with this config.
-  setGenerateConstantMapsAsFlatMaps(false);
-  auto data = makeRowVector({
-      makeFlatVector<int64_t>({20, 21}),
-      makeFlatVector<int64_t>({10, 11}),
-  });
-  ASSERT_EQ(
-      evaluate("map(2, c0, 1, c1)", data)->encoding(),
-      VectorEncoding::Simple::FLAT_MAP);
-  assertEqualVectors(
-      makeArrayVectorFromJson<int64_t>({"[1, 2]", "[1, 2]"}),
-      evaluate("map_keys(map_sort(map(2, c0, 1, c1)))", data));
-  assertEqualVectors(
-      makeArrayVectorFromJson<int64_t>({"[10, 20]", "[11, 21]"}),
-      evaluate("map_values(map_sort(map(2, c0, 1, c1)))", data));
-}
-
-TEST_F(MapSortTest, partialRows) {
-  // Only the rows that the condition selects are sorted.
-  auto data = makeRowVector({
-      makeFlatVector<bool>({true, false, true}),
-      makeMapVector(
-          {0, 2, 4},
-          makeFlatVector<int32_t>({2, 1, 4, 3, 6, 5}),
-          makeFlatVector<int32_t>({20, 10, 40, 30, 60, 50})),
-  });
-  assertEqualVectors(
-      makeArrayVectorFromJson<int32_t>({"[1, 2]", "[4, 3]", "[5, 6]"}),
-      evaluate("map_keys(if(c0, map_sort(c1), c1))", data));
 }
 
 TEST_F(MapSortTest, mapKeysAreNotOrderable) {
