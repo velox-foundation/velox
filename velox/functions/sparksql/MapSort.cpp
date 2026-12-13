@@ -24,6 +24,102 @@
 namespace facebook::velox::functions::sparksql {
 namespace {
 
+bool hasSortedKeys(const BaseVector& input) {
+  switch (input.encoding()) {
+    case VectorEncoding::Simple::FLAT_MAP:
+      return input.asUnchecked<FlatMapVector>()->hasSortedKeys();
+    case VectorEncoding::Simple::MAP:
+      return input.asUnchecked<MapVector>()->hasSortedKeys();
+    default:
+      VELOX_UNREACHABLE(
+          "map_sort not supported for encoding: {}", input.encoding());
+  }
+}
+
+// A flat map stores its keys once for all rows, so sorting them sorts every
+// map. Returns a flat map with the keys in order, and the value vectors and
+// in-map buffers in the same order, so no value is copied. The null rows
+// aren't selected, so the result has no nulls of its own.
+VectorPtr sortFlatMap(
+    const VectorPtr& input,
+    const TypePtr& outputType,
+    exec::EvalCtx& context) {
+  const auto& flatMap = *input->asUnchecked<FlatMapVector>();
+  const auto numKeys = flatMap.numDistinctKeys();
+  if (numKeys == 0) {
+    return input;
+  }
+  const auto& keys = flatMap.distinctKeys();
+  std::vector<vector_size_t> order(numKeys);
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(
+      order.begin(), order.end(), [&](vector_size_t left, vector_size_t right) {
+        return keys->compare(keys.get(), left, right) < 0;
+      });
+
+  auto* pool = context.pool();
+  auto sortedKeys = BaseVector::create(keys->type(), numKeys, pool);
+  sortedKeys->copy(keys.get(), SelectivityVector(numKeys), order.data());
+  const auto& inMaps = flatMap.inMaps();
+  std::vector<VectorPtr> sortedValues;
+  std::vector<BufferPtr> sortedInMaps;
+  sortedValues.reserve(numKeys);
+  if (!inMaps.empty()) {
+    sortedInMaps.reserve(numKeys);
+  }
+  for (const auto key : order) {
+    sortedValues.push_back(flatMap.mapValues()[key]);
+    if (!inMaps.empty()) {
+      sortedInMaps.push_back(key < inMaps.size() ? inMaps[key] : nullptr);
+    }
+  }
+  return std::make_shared<FlatMapVector>(
+      pool,
+      outputType,
+      nullptr,
+      flatMap.size(),
+      std::move(sortedKeys),
+      std::move(sortedValues),
+      std::move(sortedInMaps),
+      std::nullopt,
+      /*sortedKeys=*/true);
+}
+
+// Returns a vector whose maps in 'rows' are the maps of 'input' sorted.
+VectorPtr sortMaps(
+    const VectorPtr& input,
+    const SelectivityVector& rows,
+    const TypePtr& outputType,
+    exec::EvalCtx& context) {
+  if (input->encoding() == VectorEncoding::Simple::FLAT_MAP) {
+    return sortFlatMap(input, outputType, context);
+  }
+  // A map over the input's entries, with the offsets and sizes of the rows
+  // to sort. The other rows are empty, so canonicalize() sorts only the rows
+  // to sort.
+  const auto* inputMap = input->asUnchecked<MapVector>();
+  auto* pool = context.pool();
+  BufferPtr offsets = allocateOffsets(rows.end(), pool);
+  BufferPtr sizes = allocateSizes(rows.end(), pool);
+  auto* rawOffsets = offsets->asMutable<vector_size_t>();
+  auto* rawSizes = sizes->asMutable<vector_size_t>();
+  rows.applyToSelected([&](vector_size_t row) {
+    rawOffsets[row] = inputMap->offsetAt(row);
+    rawSizes[row] = inputMap->sizeAt(row);
+  });
+  auto map = std::make_shared<MapVector>(
+      pool,
+      outputType,
+      nullptr,
+      rows.end(),
+      std::move(offsets),
+      std::move(sizes),
+      inputMap->mapKeys(),
+      inputMap->mapValues());
+  MapVector::canonicalize(map, /*useStableSort=*/true);
+  return map;
+}
+
 // Implements Spark's map_sort(map(K,V)) -> map(K,V). Sorts the entries of each
 // map by key in ascending order. NULLs inside a key sort first, NaN is larger
 // than every other value, and -0.0 equals 0.0. The sort is stable, so entries
@@ -72,105 +168,6 @@ class MapSortFunction : public exec::VectorFunction {
             .argumentType("map(K,V)")
             .build(),
     };
-  }
-
- private:
-  static bool hasSortedKeys(const BaseVector& input) {
-    switch (input.encoding()) {
-      case VectorEncoding::Simple::FLAT_MAP:
-        return input.asUnchecked<FlatMapVector>()->hasSortedKeys();
-      case VectorEncoding::Simple::MAP:
-        return input.asUnchecked<MapVector>()->hasSortedKeys();
-      default:
-        VELOX_UNREACHABLE(
-            "map_sort not supported for encoding: {}", input.encoding());
-    }
-  }
-
-  // Returns a vector whose maps in 'rows' are the maps of 'input' sorted.
-  static VectorPtr sortMaps(
-      const VectorPtr& input,
-      const SelectivityVector& rows,
-      const TypePtr& outputType,
-      exec::EvalCtx& context) {
-    if (input->encoding() == VectorEncoding::Simple::FLAT_MAP) {
-      return sortFlatMap(input, outputType, context);
-    }
-    // A map over the input's entries, with the offsets and sizes of the rows
-    // to sort. The other rows are empty, so canonicalize() sorts only the rows
-    // to sort.
-    const auto* inputMap = input->asUnchecked<MapVector>();
-    auto* pool = context.pool();
-    BufferPtr offsets = allocateOffsets(rows.end(), pool);
-    BufferPtr sizes = allocateSizes(rows.end(), pool);
-    auto* rawOffsets = offsets->asMutable<vector_size_t>();
-    auto* rawSizes = sizes->asMutable<vector_size_t>();
-    rows.applyToSelected([&](vector_size_t row) {
-      rawOffsets[row] = inputMap->offsetAt(row);
-      rawSizes[row] = inputMap->sizeAt(row);
-    });
-    auto map = std::make_shared<MapVector>(
-        pool,
-        outputType,
-        nullptr,
-        rows.end(),
-        std::move(offsets),
-        std::move(sizes),
-        inputMap->mapKeys(),
-        inputMap->mapValues());
-    MapVector::canonicalize(map, /*useStableSort=*/true);
-    return map;
-  }
-
-  // A flat map stores its keys once for all rows, so sorting them sorts every
-  // map. Returns a flat map with the keys in order, and the value vectors and
-  // in-map buffers in the same order, so no value is copied. The null rows
-  // aren't selected, so the result has no nulls of its own.
-  static VectorPtr sortFlatMap(
-      const VectorPtr& input,
-      const TypePtr& outputType,
-      exec::EvalCtx& context) {
-    const auto& flatMap = *input->asUnchecked<FlatMapVector>();
-    const auto numKeys = flatMap.numDistinctKeys();
-    if (numKeys == 0) {
-      return input;
-    }
-    const auto& keys = flatMap.distinctKeys();
-    std::vector<vector_size_t> order(numKeys);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(
-        order.begin(),
-        order.end(),
-        [&](vector_size_t left, vector_size_t right) {
-          return keys->compare(keys.get(), left, right) < 0;
-        });
-
-    auto* pool = context.pool();
-    auto sortedKeys = BaseVector::create(keys->type(), numKeys, pool);
-    sortedKeys->copy(keys.get(), SelectivityVector(numKeys), order.data());
-    const auto& inMaps = flatMap.inMaps();
-    std::vector<VectorPtr> sortedValues;
-    std::vector<BufferPtr> sortedInMaps;
-    sortedValues.reserve(numKeys);
-    if (!inMaps.empty()) {
-      sortedInMaps.reserve(numKeys);
-    }
-    for (const auto key : order) {
-      sortedValues.push_back(flatMap.mapValues()[key]);
-      if (!inMaps.empty()) {
-        sortedInMaps.push_back(key < inMaps.size() ? inMaps[key] : nullptr);
-      }
-    }
-    return std::make_shared<FlatMapVector>(
-        pool,
-        outputType,
-        nullptr,
-        flatMap.size(),
-        std::move(sortedKeys),
-        std::move(sortedValues),
-        std::move(sortedInMaps),
-        std::nullopt,
-        /*sortedKeys=*/true);
   }
 };
 } // namespace
