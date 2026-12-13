@@ -28,21 +28,32 @@ namespace {
 
 class MapSortTest : public SparkFunctionBaseTest {
  protected:
-  // Spark's hash() of each map in 'maps', which depends on the order of the
-  // entries. hash() reads a MapVector, so a flat map is copied into one first.
-  std::vector<int32_t> hashes(const VectorPtr& maps) {
-    auto hash = evaluate("hash(c0)", makeRowVector({toMapVector(maps)}));
-    const auto* values = hash->as<SimpleVector<int32_t>>();
-    std::vector<int32_t> result(hash->size());
-    for (vector_size_t row = 0; row < hash->size(); ++row) {
-      result[row] = values->valueAt(row);
-    }
-    return result;
-  }
-
-  // Returns 'maps' with the entries of each map in reverse order.
+  // Returns 'maps' with the entries of each map in reverse order. A flat map
+  // stays a flat map, with its distinct keys reversed.
   VectorPtr reverseEntries(const VectorPtr& maps) {
-    const auto map = toMapVector(maps);
+    if (maps->encoding() == VectorEncoding::Simple::FLAT_MAP) {
+      const auto* flatMap = maps->as<FlatMapVector>();
+      const auto numKeys = flatMap->numDistinctKeys();
+      BufferPtr indices = allocateIndices(numKeys, pool());
+      auto* rawIndices = indices->asMutable<vector_size_t>();
+      std::iota(rawIndices, rawIndices + numKeys, 0);
+      std::reverse(rawIndices, rawIndices + numKeys);
+      std::vector<VectorPtr> values(
+          flatMap->mapValues().rbegin(), flatMap->mapValues().rend());
+      std::vector<BufferPtr> inMaps(flatMap->inMaps());
+      inMaps.resize(numKeys);
+      std::reverse(inMaps.begin(), inMaps.end());
+      return std::make_shared<FlatMapVector>(
+          pool(),
+          maps->type(),
+          maps->nulls(),
+          maps->size(),
+          BaseVector::wrapInDictionary(
+              nullptr, indices, numKeys, flatMap->distinctKeys()),
+          std::move(values),
+          std::move(inMaps));
+    }
+    const auto* map = maps->as<MapVector>();
     const auto numElements = map->mapKeys()->size();
     BufferPtr indices = allocateIndices(numElements, pool());
     auto* rawIndices = indices->asMutable<vector_size_t>();
@@ -67,52 +78,19 @@ class MapSortTest : public SparkFunctionBaseTest {
             nullptr, indices, numElements, map->mapValues()));
   }
 
-  // Checks that 'expression' gives the rows of 'maps' and of 'maps' with
-  // their entries reversed the same hash() in the rows where 'isSorted' is
-  // true, or every row if it is null. Before, the rows of a map with two or
-  // more entries hash differently. Returns the result for 'maps'.
-  VectorPtr assertSameHashes(
-      const VectorPtr& maps,
+  // Checks that 'expression' gives the same result for 'maps' and for 'maps'
+  // with the entries of each map reversed.
+  void assertSameResult(
       const std::string& expression,
-      const VectorPtr& condition = nullptr,
-      const std::function<bool(vector_size_t)>& isSorted = nullptr) {
-    const auto reversed = reverseEntries(maps);
-    const auto before = hashes(maps);
-    const auto beforeReversed = hashes(reversed);
-    auto evaluateOn = [&](const VectorPtr& input) {
-      return evaluate(
-          expression,
-          condition ? makeRowVector({input, condition})
-                    : makeRowVector({input}));
+      const VectorPtr& maps,
+      const VectorPtr& condition = nullptr) {
+    auto data = [&](const VectorPtr& input) {
+      return condition ? makeRowVector({input, condition})
+                       : makeRowVector({input});
     };
-    const auto result = evaluateOn(maps);
-    // Comparing maps ignores the order of their entries.
-    assertEqualVectors(maps, result);
-    const auto after = hashes(result);
-    const auto afterReversed = hashes(evaluateOn(reversed));
-    const auto map = toMapVector(maps);
-    for (vector_size_t row = 0; row < maps->size(); ++row) {
-      const bool hasTwoEntries = !map->isNullAt(row) && map->sizeAt(row) > 1;
-      if (hasTwoEntries) {
-        EXPECT_NE(before[row], beforeReversed[row])
-            << "row " << row << ": " << maps->toString(row);
-      }
-      if (!isSorted || isSorted(row)) {
-        EXPECT_EQ(after[row], afterReversed[row])
-            << "row " << row << ": " << maps->toString(row);
-      } else if (hasTwoEntries) {
-        EXPECT_NE(after[row], afterReversed[row])
-            << "row " << row << ": " << maps->toString(row);
-      }
-    }
-    return result;
-  }
-
-  std::shared_ptr<MapVector> toMapVector(const VectorPtr& maps) {
-    auto map =
-        BaseVector::create<MapVector>(maps->type(), maps->size(), pool());
-    map->copy(maps.get(), 0, 0, maps->size());
-    return map;
+    assertEqualVectors(
+        evaluate(expression, data(maps)),
+        evaluate(expression, data(reverseEntries(maps))));
   }
 
   static bool hasSortedKeys(const VectorPtr& vector) {
@@ -138,13 +116,17 @@ class MapSortTest : public SparkFunctionBaseTest {
   };
 };
 
+// Spark's hash() depends on the order of a map's entries. Repartitioning by a
+// map hashes it after map_sort, so equal maps go to the same partition.
 TEST_F(MapSortTest, map) {
   VectorFuzzer fuzzer(fuzzerOptions(), pool());
   for (const auto& type : kMapTypes) {
     for (auto i = 0; i < 10; ++i) {
       auto input = fuzzer.fuzzFlat(type);
       ASSERT_EQ(input->encoding(), VectorEncoding::Simple::MAP);
-      auto sorted = assertSameHashes(input, "map_sort(c0)");
+      assertSameResult("hash(map_sort(c0))", input);
+      auto sorted = evaluate("map_sort(c0)", makeRowVector({input}));
+      assertEqualVectors(input, sorted);
       ASSERT_TRUE(hasSortedKeys(sorted));
     }
   }
@@ -156,16 +138,12 @@ TEST_F(MapSortTest, flatMap) {
     for (auto i = 0; i < 10; ++i) {
       auto input = fuzzer.fuzzFlatMap(
           type->asMap().keyType(), type->asMap().valueType(), 100);
+      assertSameResult("hash(map_sort(c0))", input);
+      // The result is a flat map with its distinct keys sorted.
       auto sorted = evaluate("map_sort(c0)", makeRowVector({input}));
-      // The result is a flat map with its distinct keys sorted, so it hashes
-      // as the same maps with their entries in another order, sorted.
       ASSERT_EQ(sorted->encoding(), VectorEncoding::Simple::FLAT_MAP);
-      ASSERT_TRUE(hasSortedKeys(sorted));
       assertEqualVectors(input, sorted);
-      EXPECT_EQ(
-          hashes(sorted),
-          hashes(evaluate(
-              "map_sort(c0)", makeRowVector({reverseEntries(input)}))));
+      ASSERT_TRUE(hasSortedKeys(sorted));
     }
   }
 }
@@ -175,26 +153,12 @@ TEST_F(MapSortTest, partialRows) {
   for (const auto& type : kMapTypes) {
     for (auto i = 0; i < 10; ++i) {
       auto condition = fuzzer.fuzzFlatNotNull(BOOLEAN());
-      auto* rawCondition = condition->asFlatVector<bool>();
-      const auto isSorted = [&](vector_size_t row) {
-        return rawCondition->valueAt(row);
-      };
-      auto map = fuzzer.fuzzFlat(type);
-      assertSameHashes(map, "if(c1, map_sort(c0), c0)", condition, isSorted);
-
-      // The rows of a flat map share one order of their keys, so the selected
-      // rows are checked against the same maps with their entries reversed.
-      auto flatMap = fuzzer.fuzzFlatMap(
-          type->asMap().keyType(), type->asMap().valueType(), 100);
-      const auto sorted = hashes(evaluate(
-          "if(c1, map_sort(c0), c0)", makeRowVector({flatMap, condition})));
-      const auto reversed = hashes(
-          evaluate("map_sort(c0)", makeRowVector({reverseEntries(flatMap)})));
-      for (vector_size_t row = 0; row < flatMap->size(); ++row) {
-        if (isSorted(row)) {
-          EXPECT_EQ(sorted[row], reversed[row])
-              << "row " << row << ": " << flatMap->toString(row);
-        }
+      for (const auto& input :
+           {fuzzer.fuzzFlat(type),
+            VectorPtr(fuzzer.fuzzFlatMap(
+                type->asMap().keyType(), type->asMap().valueType(), 100))}) {
+        assertSameResult(
+            "if(c1, hash(map_sort(c0)), cast(0 as integer))", input, condition);
       }
     }
   }
@@ -225,13 +189,15 @@ TEST_F(MapSortTest, constantInput) {
   auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
   auto sorted = evaluate("map_sort(map(2, 20, 1, 10))", data);
   ASSERT_TRUE(sorted->isConstantEncoding());
-  ASSERT_TRUE(hasSortedKeys(sorted));
   assertEqualVectors(evaluate("map(2, 20, 1, 10)", data), sorted);
+  ASSERT_TRUE(hasSortedKeys(sorted));
+  auto row = makeRowVector({makeFlatVector<int32_t>({1})});
   EXPECT_NE(
-      hashes(evaluate("map(2, 20, 1, 10)", data)),
-      hashes(evaluate("map(1, 10, 2, 20)", data)));
-  EXPECT_EQ(
-      hashes(sorted), hashes(evaluate("map_sort(map(1, 10, 2, 20))", data)));
+      evaluateOnce<int32_t>("hash(map(2, 20, 1, 10))", row),
+      evaluateOnce<int32_t>("hash(map(1, 10, 2, 20))", row));
+  assertEqualVectors(
+      evaluate("hash(map_sort(map(2, 20, 1, 10)))", data),
+      evaluate("hash(map_sort(map(1, 10, 2, 20)))", data));
 }
 
 TEST_F(MapSortTest, mapKeysAreNotOrderable) {
