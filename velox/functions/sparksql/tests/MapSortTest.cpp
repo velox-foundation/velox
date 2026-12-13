@@ -78,21 +78,6 @@ class MapSortTest : public SparkFunctionBaseTest {
             nullptr, indices, numElements, map->mapValues()));
   }
 
-  // Checks that 'expression' gives the same result for 'maps' and for 'maps'
-  // with the entries of each map reversed.
-  void assertSameResult(
-      const std::string& expression,
-      const VectorPtr& maps,
-      const VectorPtr& condition = nullptr) {
-    auto data = [&](const VectorPtr& input) {
-      return condition ? makeRowVector({input, condition})
-                       : makeRowVector({input});
-    };
-    assertEqualVectors(
-        evaluate(expression, data(maps)),
-        evaluate(expression, data(reverseEntries(maps))));
-  }
-
   static bool hasSortedKeys(const VectorPtr& vector) {
     const auto* base = vector->wrappedVector();
     if (base->encoding() == VectorEncoding::Simple::FLAT_MAP) {
@@ -124,8 +109,11 @@ TEST_F(MapSortTest, map) {
     for (auto i = 0; i < 10; ++i) {
       auto input = fuzzer.fuzzFlat(type);
       ASSERT_EQ(input->encoding(), VectorEncoding::Simple::MAP);
-      assertSameResult("hash(map_sort(c0))", input);
-      auto sorted = evaluate("map_sort(c0)", makeRowVector({input}));
+      auto data = makeRowVector({input, reverseEntries(input)});
+      assertEqualVectors(
+          evaluate("hash(map_sort(c0))", data),
+          evaluate("hash(map_sort(c1))", data));
+      auto sorted = evaluate("map_sort(c0)", data);
       assertEqualVectors(input, sorted);
       ASSERT_TRUE(hasSortedKeys(sorted));
     }
@@ -138,9 +126,12 @@ TEST_F(MapSortTest, flatMap) {
     for (auto i = 0; i < 10; ++i) {
       auto input = fuzzer.fuzzFlatMap(
           type->asMap().keyType(), type->asMap().valueType(), 100);
-      assertSameResult("hash(map_sort(c0))", input);
+      auto data = makeRowVector({input, reverseEntries(input)});
+      assertEqualVectors(
+          evaluate("hash(map_sort(c0))", data),
+          evaluate("hash(map_sort(c1))", data));
       // The result is a flat map with its distinct keys sorted.
-      auto sorted = evaluate("map_sort(c0)", makeRowVector({input}));
+      auto sorted = evaluate("map_sort(c0)", data);
       ASSERT_EQ(sorted->encoding(), VectorEncoding::Simple::FLAT_MAP);
       assertEqualVectors(input, sorted);
       ASSERT_TRUE(hasSortedKeys(sorted));
@@ -157,8 +148,10 @@ TEST_F(MapSortTest, partialRows) {
            {fuzzer.fuzzFlat(type),
             VectorPtr(fuzzer.fuzzFlatMap(
                 type->asMap().keyType(), type->asMap().valueType(), 100))}) {
-        assertSameResult(
-            "if(c1, hash(map_sort(c0)), cast(0 as integer))", input, condition);
+        auto data = makeRowVector({input, reverseEntries(input), condition});
+        assertEqualVectors(
+            evaluate("if(c2, hash(map_sort(c0)), cast(0 as integer))", data),
+            evaluate("if(c2, hash(map_sort(c1)), cast(0 as integer))", data));
       }
     }
   }
