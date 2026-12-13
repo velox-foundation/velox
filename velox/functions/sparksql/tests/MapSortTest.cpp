@@ -171,16 +171,11 @@ TEST_F(MapSortTest, negativeZeroKeepsEntryOrder) {
 TEST_F(MapSortTest, constantInput) {
   // Constant folding passes map_sort a constant map.
   auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
-  auto result = evaluate("map_sort(map(2, 20, 1, 10))", data);
-  ASSERT_TRUE(result->isConstantEncoding());
-  ASSERT_TRUE(result->wrappedVector()->as<MapVector>()->hasSortedKeys());
-  auto sorted = makeRowVector({result});
-  assertEqualVectors(
-      makeArrayVectorFromJson<int64_t>({"[1, 2]", "[1, 2]", "[1, 2]"}),
-      evaluate("map_keys(c0)", sorted));
-  assertEqualVectors(
-      makeArrayVectorFromJson<int64_t>({"[10, 20]", "[10, 20]", "[10, 20]"}),
-      evaluate("map_values(c0)", sorted));
+  auto input = evaluate("map(2, 20, 1, 10)", data);
+  auto sorted = evaluate("map_sort(map(2, 20, 1, 10))", data);
+  ASSERT_TRUE(sorted->isConstantEncoding());
+  assertSorted(input, sorted);
+  ASSERT_TRUE(hasSortedKeys(sorted));
 }
 
 TEST_F(MapSortTest, mapKeysAreNotOrderable) {
