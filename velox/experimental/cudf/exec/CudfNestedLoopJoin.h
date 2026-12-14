@@ -134,11 +134,18 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   void doClose() override;
 
  private:
+  /// A table of join output rows with its row count. A table without columns
+  /// reports no rows, so the count is carried separately.
+  struct JoinOutput {
+    std::unique_ptr<cudf::table> table;
+    cudf::size_type numRows{0};
+  };
+
   /// Joins a single probe batch against the build table. Uses cuDF cross_join
   /// for regular unfiltered joins and a repeat path for zero-column builds.
   /// Uses conditional_inner_join for filtered joins. Updates probeMatchedFlags_
   /// for left/full joins and buildMatchedFlags_ for right/full joins.
-  std::unique_ptr<cudf::table> joinWithBuildBatch(
+  JoinOutput joinWithBuildBatch(
       cudf::table_view probeTableView,
       cudf::table_view buildView,
       cudf::size_type buildRows,
@@ -154,7 +161,7 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
 
   /// Emits probe rows that had no match across all build batches, with null
   /// build columns. Used for left/full joins after all build batches exhausted.
-  std::unique_ptr<cudf::table> emitProbeMismatchRows(
+  JoinOutput emitProbeMismatchRows(
       cudf::table_view probeTableView,
       cuda::stream_ref stream);
 
@@ -254,6 +261,15 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   // per build row. Updated across all probe inputs via BITWISE_OR. Merged from
   // peers in noMoreInput() before the last driver emits unmatched build rows.
   std::unique_ptr<cudf::column> buildMatchedFlags_;
+
+  // True once this driver received a probe batch with rows. Read by the last
+  // driver of an unfiltered right/full join in noMoreInput().
+  bool receivedProbeRows_{false};
+
+  // Set by the last driver of an unfiltered right/full join when no driver
+  // received a probe row, so that every build row is emitted with null probe
+  // columns.
+  bool allBuildRowsUnmatched_{false};
 
   // Multi-driver coordination for right/full join build mismatch emission.
   bool isLastDriver_{false};

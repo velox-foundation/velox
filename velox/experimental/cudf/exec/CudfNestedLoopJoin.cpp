@@ -130,7 +130,9 @@ void CudfNestedLoopJoinBuild::buildAndPublish(
   // Transfer build data to bridge - this will unblock probe operators.
   getCudfJoinBridge<CudfNestedLoopJoinBridge>(*operatorCtx_)
       ->setData(
-          {{std::move(table), buildRowCount},
+          {{std::move(table),
+            buildRowCount,
+            operatorCtx_->driverCtx()->splitGroupId},
            stream,
            std::move(buildReadyEvent)});
 }
@@ -281,7 +283,23 @@ void CudfNestedLoopJoinProbe::doNoMoreInput() {
 
   // Unfiltered cross_join matches every build row on every probe batch, so
   // every driver's buildMatchedFlags_ would be all-true. Skip the stream-join
-  // and peer merge when there is no filter.
+  // and peer merge when there is no filter. The build rows are unmatched only
+  // if no driver received a probe row. The peers are the drivers of one split
+  // group, so they speak for the whole probe side only when the build belongs
+  // to the same split group. A grouped probe of an ungrouped build shares the
+  // build with the other groups, about which an empty group says nothing.
+  if (!hasFilter_ && buildData_.has_value() &&
+      buildData_->splitGroupId == operatorCtx_->driverCtx()->splitGroupId) {
+    bool receivedProbeRows = receivedProbeRows_;
+    for (const auto& peer : peerOperators) {
+      auto* probe = peer->as<CudfNestedLoopJoinProbe>();
+      if (probe != nullptr && probe->receivedProbeRows_) {
+        receivedProbeRows = true;
+      }
+    }
+    allBuildRowsUnmatched_ = !receivedProbeRows;
+  }
+
   if (!buildEmpty_ && hasFilter_) {
     auto stream = cudfGlobalStreamPool().get_stream();
 
@@ -562,7 +580,7 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::crossJoinZeroColumnBuild(
       withTempMr(get_output_mr()));
 }
 
-std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
+CudfNestedLoopJoinProbe::JoinOutput CudfNestedLoopJoinProbe::joinWithBuildBatch(
     cudf::table_view probeTableView,
     cudf::table_view buildView,
     cudf::size_type buildRows,
@@ -713,16 +731,21 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
     outputLayout_.scatterGatheredBuildColumns(outCols, buildCols);
 
     recordReadCompletion(stream);
-    return std::make_unique<cudf::table>(std::move(outCols));
+    return {
+        std::make_unique<cudf::table>(std::move(outCols)),
+        leftIndicesView.size()};
   }
 
   // Cross-join output is probe_rows x build_rows; fail fast if it overflows
   // cudf::size_type. buildRows is passed separately because a zero-column build
   // table reports num_rows() == 0.
-  checkedCrossJoinOutputRows(probeTableView.num_rows(), buildRows);
+  const auto numOutputRows =
+      checkedCrossJoinOutputRows(probeTableView.num_rows(), buildRows);
 
   if (buildView.num_columns() == 0) {
-    return crossJoinZeroColumnBuild(probeTableView, buildRows, stream);
+    return {
+        crossJoinZeroColumnBuild(probeTableView, buildRows, stream),
+        numOutputRows};
   }
 
   auto crossResult = cudf::cross_join(
@@ -731,8 +754,8 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
   // Cross join matches every row, so no per-row matched flags are needed:
   // probeMatchedFlags_ is only consumed via emitProbeMismatchRows, which is
   // unreachable in the unfiltered path (see doGetOutput). buildMatchedFlags_
-  // is skipped in isBlocked for !hasFilter_; emitBuildMismatchRows early-
-  // returns in that case.
+  // is not allocated for !hasFilter_; emitBuildMismatchRows has nothing to
+  // emit once a cross join ran.
 
   auto allCols = crossResult->release();
   auto numProbeCols = probeTableView.num_columns();
@@ -742,10 +765,11 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
   outputLayout_.scatterBuildInputColumns(outCols, allCols, numProbeCols);
 
   recordReadCompletion(stream);
-  return std::make_unique<cudf::table>(std::move(outCols));
+  return {std::make_unique<cudf::table>(std::move(outCols)), numOutputRows};
 }
 
-std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::emitProbeMismatchRows(
+CudfNestedLoopJoinProbe::JoinOutput
+CudfNestedLoopJoinProbe::emitProbeMismatchRows(
     cudf::table_view probeTableView,
     cuda::stream_ref stream) {
   cudf::size_type numUnmatched;
@@ -777,7 +801,7 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::emitProbeMismatchRows(
   }
 
   if (numUnmatched == 0) {
-    return nullptr;
+    return {};
   }
 
   auto numOutputColumns = outputType_->size();
@@ -792,16 +816,23 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::emitProbeMismatchRows(
   // Create all-null columns for the build side.
   outputLayout_.fillNullBuildColumns(outCols, numUnmatched, stream);
 
-  return std::make_unique<cudf::table>(std::move(outCols));
+  return {std::make_unique<cudf::table>(std::move(outCols)), numUnmatched};
 }
 
 RowVectorPtr CudfNestedLoopJoinProbe::emitBuildMismatchRows(
     cuda::stream_ref stream) {
-  // Unfiltered cross_join already emitted every build row, so no mismatches
-  // to emit. buildMatchedFlags_ is not allocated in that case.
+  // buildMatchedFlags_ is not allocated for an unfiltered join. Its
+  // cross_join already emitted every build row, unless no driver received a
+  // probe row.
   if (!buildMatchedFlags_) {
-    finished_ = true;
-    return nullptr;
+    if (!allBuildRowsUnmatched_) {
+      finished_ = true;
+      return nullptr;
+    }
+    auto falseScalar =
+        cudf::numeric_scalar<bool>(false, true, stream, tempMrs());
+    buildMatchedFlags_ = cudf::make_column_from_scalar(
+        falseScalar, buildData_->numRows, stream, tempMrs());
   }
   // The caller in doGetOutput() already waits for the build-ready event on
   // this stream before calling in here.
@@ -842,11 +873,11 @@ RowVectorPtr CudfNestedLoopJoinProbe::emitBuildMismatchRows(
     outputLayout_.scatterGatheredBuildColumns(outCols, buildCols);
   }
 
+  // A table without columns reports no rows, so the size comes from the mask.
   auto out = std::make_unique<cudf::table>(std::move(outCols));
-  auto size = static_cast<vector_size_t>(out->num_rows());
   recordReadCompletion(stream);
   return std::make_shared<CudfVector>(
-      operatorCtx_->pool(), outputType_, size, std::move(out), stream);
+      operatorCtx_->pool(), outputType_, numUnmatched, std::move(out), stream);
 }
 
 RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
@@ -873,6 +904,9 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
   VELOX_CHECK_NOT_NULL(cudfInput);
   auto stream = cudfInput->stream();
   lastProbeStream_ = stream;
+  if (cudfInput->size() > 0) {
+    receivedProbeRows_ = true;
+  }
   // Wait once here for the rest of doGetOutput(): the LeftSemiProject path
   // below and joinWithBuildBatch() further down both read buildData_ on
   // this same stream.
@@ -1023,10 +1057,13 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
           buildData_->table->view(),
           buildData_->numRows,
           stream);
-      if (result->num_rows() > 0) {
-        auto size = static_cast<vector_size_t>(result->num_rows());
+      if (result.numRows > 0) {
         return std::make_shared<CudfVector>(
-            operatorCtx_->pool(), outputType_, size, std::move(result), stream);
+            operatorCtx_->pool(),
+            outputType_,
+            result.numRows,
+            std::move(result.table),
+            stream);
       }
       // Join produced no matched rows; fall through to mismatch emission.
     }
@@ -1036,13 +1073,12 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         emitProbeMismatchRows(cudfInput->getTableView(), stream);
     input_.reset();
     probeMatchedFlags_.reset();
-    if (mismatchResult && mismatchResult->num_rows() > 0) {
-      auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
+    if (mismatchResult.numRows > 0) {
       return std::make_shared<CudfVector>(
           operatorCtx_->pool(),
           outputType_,
-          size,
-          std::move(mismatchResult),
+          mismatchResult.numRows,
+          std::move(mismatchResult.table),
           stream);
     }
     return nullptr;
@@ -1050,11 +1086,8 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
 
   // Join probe against the single build table.
   if (!buildEmpty_) {
-    // A zero-column cudf table cannot carry its logical row count. For an
-    // unfiltered inner cross join, cardinality is probe rows x build rows.
-    // Filtered and outer joins require separate matched/mismatch accounting.
-    // TODO: Add zero-column output support for filtered and outer nested loop
-    // joins.
+    // An unfiltered inner join without output columns only needs its
+    // cardinality, probe rows x build rows, so the cross join is skipped.
     if (joinType_ == core::JoinType::kInner && !hasFilter_ &&
         outputType_->size() == 0) {
       auto outputRows = checkedCrossJoinOutputRows(
@@ -1076,11 +1109,14 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         buildData_->table->view(),
         buildData_->numRows,
         stream);
-    if (result->num_rows() > 0) {
+    if (result.numRows > 0) {
       input_.reset();
-      auto size = static_cast<vector_size_t>(result->num_rows());
       return std::make_shared<CudfVector>(
-          operatorCtx_->pool(), outputType_, size, std::move(result), stream);
+          operatorCtx_->pool(),
+          outputType_,
+          result.numRows,
+          std::move(result.table),
+          stream);
     }
   }
 
@@ -1090,13 +1126,12 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         emitProbeMismatchRows(cudfInput->getTableView(), stream);
     input_.reset();
     probeMatchedFlags_.reset();
-    if (mismatchResult && mismatchResult->num_rows() > 0) {
-      auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
+    if (mismatchResult.numRows > 0) {
       return std::make_shared<CudfVector>(
           operatorCtx_->pool(),
           outputType_,
-          size,
-          std::move(mismatchResult),
+          mismatchResult.numRows,
+          std::move(mismatchResult.table),
           stream);
     }
     return nullptr;
