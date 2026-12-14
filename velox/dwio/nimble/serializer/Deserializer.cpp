@@ -828,10 +828,11 @@ uint32_t Deserializer::appendBatch(
     DecodeRun& run,
     velox::VectorPtr& output) const {
   const auto rowCount = parser_->initialize(batch);
+  const bool isTabletBatch =
+      !options_.legacyHeaderless && isTabletVersion(parser_->version());
   // Tablet stripes can omit different value streams. Decode each slice
   // independently so values from another stripe cannot fill an omitted stream.
-  const auto requiredBarrier = parser_->requiredBarrier() ||
-      (!options_.legacyHeaderless && isTabletVersion(parser_->version()));
+  const auto requiredBarrier = parser_->requiredBarrier() || isTabletBatch;
   if (requiredBarrier) [[unlikely]] {
     decodeRun(run, output);
 
@@ -839,6 +840,9 @@ uint32_t Deserializer::appendBatch(
     // while it reads this batch. reset() keeps this batch's cursor and header.
     parser_->reset();
   }
+  // Set after the barrier so a queued non-tablet run still decodes with the
+  // check that rejects missing value streams.
+  setReadOmittedValueStreamsAsNull(isTabletBatch);
 
   // Rows this batch exposes: the parser's rowRange (kTablet header) or the
   // whole batch if the header didn't encode one.
@@ -887,6 +891,19 @@ uint32_t Deserializer::appendBatch(
     parser_->reset();
   }
   return outputRows;
+}
+
+void Deserializer::setReadOmittedValueStreamsAsNull(bool readAsNull) const {
+  if (readOmittedValueStreamsAsNull_ == readAsNull) [[likely]] {
+    return;
+  }
+  for (auto* decoder : deserializers_) {
+    if (decoder != nullptr) {
+      BatchedStreamDecoder::as(decoder)->setReadOmittedValueStreamAsNull(
+          readAsNull);
+    }
+  }
+  readOmittedValueStreamsAsNull_ = readAsNull;
 }
 
 void Deserializer::deserialize(

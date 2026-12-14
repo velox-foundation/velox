@@ -776,8 +776,8 @@ TEST_F(BatchedStreamDecoderTest, skipOnOmittedRowNullStreamAdvancesCursor) {
 }
 
 // The tablet writer stores only non-null values, so a stripe whose values are
-// all null has no stream for the column. A decoder that gets no segment for a
-// value stream reads every row as null.
+// all null has no stream for the column. In a kTablet run, a decoder that gets
+// no segment for a value stream reads every row as null.
 TEST_F(BatchedStreamDecoderTest, denseReadReadsOmittedValueStreamAsNull) {
   auto rowType = facebook::velox::ROW({{"c0", facebook::velox::INTEGER()}});
   auto input = serializeBatches(
@@ -789,6 +789,7 @@ TEST_F(BatchedStreamDecoderTest, denseReadReadsOmittedValueStreamAsNull) {
       kNoBufferPool,
       /*rebindEncodings=*/false,
       pool_.get()};
+  decoder.setReadOmittedValueStreamAsNull(true);
 
   constexpr uint32_t kRows = 6;
   std::vector<int32_t> output(kRows);
@@ -816,6 +817,7 @@ TEST_F(BatchedStreamDecoderTest, skipOnOmittedValueStreamAdvancesCursor) {
       kNoBufferPool,
       /*rebindEncodings=*/false,
       pool_.get()};
+  decoder.setReadOmittedValueStreamAsNull(true);
 
   decoder.skip(2);
 
@@ -847,6 +849,7 @@ TEST_F(BatchedStreamDecoderTest, scatteredReadReadsOmittedValueStreamAsNull) {
       kNoBufferPool,
       /*rebindEncodings=*/false,
       pool_.get()};
+  decoder.setReadOmittedValueStreamAsNull(true);
 
   // Rows 1 and 3 of 5 have the key.
   constexpr uint32_t kOutputRows = 5;
@@ -879,9 +882,73 @@ TEST_F(BatchedStreamDecoderTest, omittedValueStreamRequiresOutputNulls) {
       kNoBufferPool,
       /*rebindEncodings=*/false,
       pool_.get()};
+  decoder.setReadOmittedValueStreamAsNull(true);
 
   NIMBLE_ASSERT_THROW(
       readInts(decoder, 4), "An omitted value stream reads as all null");
+}
+
+// Formats other than kTablet write every value stream that has rows, so a
+// missing one means the read schema does not match the data.
+TEST_F(BatchedStreamDecoderTest, omittedValueStreamThrowsOutsideTablet) {
+  auto rowType = facebook::velox::ROW({{"c0", facebook::velox::INTEGER()}});
+  auto input = serializeBatches(
+      rowType, {makeIntBatch(rowType, 0, 6)}, serializerOptions());
+  constexpr std::string_view kError{
+      "Value stream missing from a non-kTablet batch"};
+
+  {
+    BatchedStreamDecoder decoder{
+        *input.schema->asRow().childAt(0),
+        /*isInMapStream=*/false,
+        kNoBufferPool,
+        /*rebindEncodings=*/false,
+        pool_.get()};
+    constexpr uint32_t kRows = 4;
+    std::vector<int32_t> output(kRows);
+    std::vector<uint64_t> nulls(facebook::velox::bits::nwords(kRows));
+    std::vector<facebook::velox::BufferPtr> stringBuffers;
+    NIMBLE_ASSERT_USER_THROW(
+        decoder.next(
+            kRows,
+            output.data(),
+            [&]() -> void* { return nulls.data(); },
+            stringBuffers),
+        kError);
+  }
+
+  {
+    BatchedStreamDecoder decoder{
+        *input.schema->asRow().childAt(0),
+        /*isInMapStream=*/false,
+        kNoBufferPool,
+        /*rebindEncodings=*/false,
+        pool_.get()};
+    NIMBLE_ASSERT_USER_THROW(decoder.skip(2), kError);
+  }
+
+  {
+    BatchedStreamDecoder decoder{
+        *input.schema->asRow().childAt(0),
+        /*isInMapStream=*/false,
+        kNoBufferPool,
+        /*rebindEncodings=*/false,
+        pool_.get()};
+    constexpr uint32_t kOutputRows = 5;
+    const uint64_t inMapBits = (uint64_t{1} << 1) | (uint64_t{1} << 3);
+    const facebook::velox::bits::Bitmap scatterBitmap{&inMapBits, kOutputRows};
+    std::vector<int32_t> output(kOutputRows);
+    std::vector<uint64_t> nulls(facebook::velox::bits::nwords(kOutputRows));
+    std::vector<facebook::velox::BufferPtr> stringBuffers;
+    NIMBLE_ASSERT_USER_THROW(
+        decoder.next(
+            /*count=*/2,
+            output.data(),
+            [&]() -> void* { return nulls.data(); },
+            stringBuffers,
+            &scatterBitmap),
+        kError);
+  }
 }
 
 TEST_F(BatchedStreamDecoderTest, clearRestoresDecoderForReuse) {

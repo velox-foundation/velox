@@ -200,6 +200,9 @@ void BatchedStreamDecoder::skip(uint32_t count) {
   // readOmittedStream()). Nothing decoded → nothing to advance; just bump the
   // cursor.
   if (!isInMapStream() && streamSegments_.empty()) [[unlikely]] {
+    if (!isComplexNullStream(typeKind_)) {
+      checkOmittedValueStreamReadable();
+    }
     currentRow_ += count;
     return;
   }
@@ -546,6 +549,7 @@ uint32_t BatchedStreamDecoder::readOmittedStream(
     std::fill_n(static_cast<bool*>(output), count, true);
     return count;
   }
+  checkOmittedValueStreamReadable();
   NIMBLE_CHECK_NOT_NULL(
       getOutputNulls,
       "An omitted value stream reads as all null and needs output nulls");
@@ -555,6 +559,13 @@ uint32_t BatchedStreamDecoder::readOmittedStream(
       static_cast<int32_t>(count),
       velox::bits::kNull);
   return 0;
+}
+
+void BatchedStreamDecoder::checkOmittedValueStreamReadable() const {
+  NIMBLE_USER_CHECK(
+      readOmittedValueStreamAsNull_,
+      "Value stream missing from a non-kTablet batch: the read schema does not match the data. type={}",
+      typeKind_);
 }
 
 uint32_t BatchedStreamDecoder::inMapRead(
