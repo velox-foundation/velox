@@ -571,19 +571,26 @@ void UcxExchangeServer::sendData() {
 
 void UcxExchangeServer::onSendsCompleted() {
   VELOX_CHECK_NOT_NULL(metaContext_, "No send to wait for");
-  const auto metaStatus = metaContext_->status.load(std::memory_order_acquire);
-  const auto dataStatus = dataContext_ != nullptr
-      ? dataContext_->status.load(std::memory_order_acquire)
-      : UCS_OK;
-  if (hasFailed(metaStatus)) {
-    onSendFailed(metaStatus);
+  SendStatuses statuses{
+      .server = this,
+      .isEnd = dataContext_ == nullptr,
+      .metadata = metaContext_->status.load(std::memory_order_acquire),
+      .data = dataContext_ != nullptr
+          ? dataContext_->status.load(std::memory_order_acquire)
+          : UCS_OK,
+  };
+  common::testutil::TestValue::adjust(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::onSendsCompleted",
+      &statuses);
+  if (hasFailed(statuses.metadata)) {
+    onSendFailed(statuses.metadata);
     return;
   }
-  if (hasFailed(dataStatus)) {
-    onSendFailed(dataStatus);
+  if (hasFailed(statuses.data)) {
+    onSendFailed(statuses.data);
     return;
   }
-  if (metaStatus == UCS_INPROGRESS || dataStatus == UCS_INPROGRESS) {
+  if (statuses.metadata == UCS_INPROGRESS || statuses.data == UCS_INPROGRESS) {
     // The completion of the send still pending requeues the server.
     return;
   }

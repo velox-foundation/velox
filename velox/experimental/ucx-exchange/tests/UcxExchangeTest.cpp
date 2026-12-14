@@ -4957,6 +4957,155 @@ DEBUG_ONLY_TEST_F(
               "Exchange server failed: Injected server failure")));
 }
 
+// A chunk whose data send fails while its endpoint stays alive fails the
+// producer task with the send's status, so that the query fails. The consumer
+// gets no end message and does not end: the coordinator aborts it with the
+// failed query.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedChunkSendFailsProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool previousIntraNode = config.intraNodeExchange;
+  config.intraNodeExchange = false;
+  SCOPE_EXIT {
+    config.intraNodeExchange = previousIntraNode;
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+
+  const std::string srcTaskId = getUniqueTaskPrefix() + "failedChunkSend";
+  std::atomic<bool> injected{false};
+  // Only a completed send is replaced: a send still in progress would never
+  // complete again.
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::onSendsCompleted",
+      std::function<void(UcxExchangeServer::SendStatuses*)>(
+          [&](UcxExchangeServer::SendStatuses* statuses) {
+            if (statuses->server->getPartitionKey().taskId == srcTaskId &&
+                !statuses->isEnd && statuses->metadata == UCS_OK &&
+                statuses->data == UCS_OK && !injected.exchange(true)) {
+              statuses->data = UCS_ERR_IO_ERROR;
+            }
+          }));
+
+  auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
+  queueManager()->initializeTask(
+      srcTask,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
+  SCOPE_EXIT {
+    srcTask->requestAbort().wait();
+    queueManager()->removeTask(srcTaskId);
+  };
+  queueManager()->enqueue(srcTaskId, 0, makePackedColumns(100), 100);
+  queueManager()->noMoreData(srcTaskId);
+
+  std::shared_ptr<Task> sinkTask;
+  std::shared_ptr<DriverCtx> driverCtx;
+  auto exchangeClient = startIntraNodeConsumer(
+      srcTaskId + "Sink", remoteSplit(srcTaskId, 0), sinkTask, driverCtx);
+  UcxExchange exchange(
+      0, driverCtx.get(), sinkTask->planFragment().planNode, exchangeClient);
+  SCOPE_EXIT {
+    exchange.close();
+  };
+
+  EXPECT_TRUE(waitUntil(
+      [&]() { return srcTask->state() == TaskState::kFailed; },
+      std::chrono::milliseconds(10'000)))
+      << "Producer task state: " << srcTask->state();
+  EXPECT_TRUE(injected.load());
+  EXPECT_THAT(
+      srcTask->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + srcTaskId),
+          testing::HasSubstr(ucs_status_string(UCS_ERR_IO_ERROR))));
+  VELOX_ASSERT_THROW(
+      drainToEnd(
+          exchange,
+          /*maxRows=*/std::numeric_limits<uint64_t>::max(),
+          std::chrono::seconds(2)),
+      "Exchange made no progress");
+}
+
+// An end message whose send fails fails the producer task, rather than let it
+// report its output consumed. The consumer did receive the end message here,
+// since the injected failure replaces a send that completed, and it ends
+// cleanly with the producer's rows, which are none.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedEndMessageSendFailsProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool previousIntraNode = config.intraNodeExchange;
+  config.intraNodeExchange = false;
+  SCOPE_EXIT {
+    config.intraNodeExchange = previousIntraNode;
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+
+  const std::string srcTaskId = getUniqueTaskPrefix() + "failedEndSend";
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::onSendsCompleted",
+      std::function<void(UcxExchangeServer::SendStatuses*)>(
+          [&](UcxExchangeServer::SendStatuses* statuses) {
+            if (statuses->server->getPartitionKey().taskId == srcTaskId &&
+                statuses->isEnd && statuses->metadata == UCS_OK &&
+                !injected.exchange(true)) {
+              statuses->metadata = UCS_ERR_IO_ERROR;
+            }
+          }));
+
+  auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
+  queueManager()->initializeTask(
+      srcTask,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
+  SCOPE_EXIT {
+    srcTask->requestAbort().wait();
+    queueManager()->removeTask(srcTaskId);
+  };
+  queueManager()->noMoreData(srcTaskId);
+
+  std::shared_ptr<Task> sinkTask;
+  std::shared_ptr<DriverCtx> driverCtx;
+  auto exchangeClient = startIntraNodeConsumer(
+      srcTaskId + "Sink", remoteSplit(srcTaskId, 0), sinkTask, driverCtx);
+  UcxExchange exchange(
+      0, driverCtx.get(), sinkTask->planFragment().planNode, exchangeClient);
+  SCOPE_EXIT {
+    exchange.close();
+  };
+
+  EXPECT_TRUE(waitUntil(
+      [&]() { return srcTask->state() == TaskState::kFailed; },
+      std::chrono::milliseconds(10'000)))
+      << "Producer task state: " << srcTask->state();
+  EXPECT_TRUE(injected.load());
+  EXPECT_THAT(
+      srcTask->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + srcTaskId),
+          testing::HasSubstr(ucs_status_string(UCS_ERR_IO_ERROR))));
+  EXPECT_EQ(
+      drainToEnd(
+          exchange,
+          /*maxRows=*/std::numeric_limits<uint64_t>::max(),
+          std::chrono::seconds(30)),
+      uint64_t{0});
+}
+
 // A source that closes while it waits for the handshake response sends the
 // close message at once: the producer's worker may have created a server, and
 // the close releases the destination whether or not that server exists. The

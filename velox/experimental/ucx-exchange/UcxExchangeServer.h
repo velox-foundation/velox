@@ -105,6 +105,20 @@ class UcxExchangeServer
     return state_.load(std::memory_order_seq_cst);
   }
 
+  /// The send statuses that onSendsCompleted() acts on, passed to the TestValue
+  /// "facebook::velox::ucx_exchange::UcxExchangeServer::onSendsCompleted" so
+  /// that a test can replace a completed status with an error.
+  struct SendStatuses {
+    /// The server whose sends completed.
+    const UcxExchangeServer* server;
+    /// True for the end message, which has no data send.
+    bool isEnd;
+    /// The status of the metadata or end message send.
+    ucs_status_t metadata;
+    /// The status of the data send; UCS_OK for the end message.
+    ucs_status_t data;
+  };
+
  private:
   explicit UcxExchangeServer(
       const std::shared_ptr<Communicator> communicator,
