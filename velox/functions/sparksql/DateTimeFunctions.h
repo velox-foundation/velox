@@ -608,12 +608,8 @@ struct DateTruncFunction {
       const int64_t secondsDelta = localSeconds - truncatedLocal;
       result = Timestamp(timestamp.getSeconds() - secondsDelta, 0);
       if (getSeconds(result, timeZone_) != truncatedLocal) {
-        result = Timestamp(
-            timeZone_
-                ->correct_nonexistent_time(std::chrono::seconds(truncatedLocal))
-                .count(),
-            0);
-        result.toGMT(*timeZone_);
+        result = Timestamp(truncatedLocal, 0);
+        toGMTWithGapCorrection(result, *timeZone_);
       }
     } else {
       result = truncateTimestamp(timestamp, unit, timeZone_);

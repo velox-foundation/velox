@@ -1672,7 +1672,7 @@ TEST_F(DateTimeFunctionsTest, dateTrunc) {
     // IST (+05:30:00). Local times in [00:00:00, 00:08:50) are nonexistent.
     // Timestamp(-2'019'705'670, 0) is local 1906-01-01 00:08:50 at +05:30.
     // Floored local minute 00:08:00 falls in the gap, so the fallback path
-    // adjusts it via correct_nonexistent_time to 00:16:50 (+05:30), returning
+    // adjusts it via toGMTWithGapCorrection to 00:16:50 (+05:30), returning
     // Timestamp(-2'019'705'190, 0).
     EXPECT_EQ(
         Timestamp(-2'019'705'190, 0),
