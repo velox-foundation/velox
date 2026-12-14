@@ -79,8 +79,7 @@ TEST_F(StringToMapTest, basic) {
       {"a:1_b:2_c:3", "_", "_"},
       {{"a:1", std::nullopt}, {"b:2", std::nullopt}, {"c:3", std::nullopt}});
   testStringToMap(
-      {"a:1,b:2,", ",", ":"},
-      {{"a", "1"}, {"b", "2"}, {"", std::nullopt}});
+      {"a:1,b:2,", ",", ":"}, {{"a", "1"}, {"b", "2"}, {"", std::nullopt}});
 }
 
 TEST_F(StringToMapTest, defaultDelimiters) {
@@ -92,8 +91,7 @@ TEST_F(StringToMapTest, defaultDelimiters) {
   testStringToMap({"a"}, {{"a", std::nullopt}});
 
   // 2 arguments (keyValueDelimiter defaults to ':')
-  testStringToMap(
-      {"a:1_b:2_c:3", "_"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
+  testStringToMap({"a:1_b:2_c:3", "_"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
   testStringToMap({"a:1,b:2", "_"}, {{"a", "1,b:2"}});
   testStringToMap({"a=1,b=2", "_"}, {{"a=1,b=2", std::nullopt}});
   testStringToMap({"", "_"}, {{"", std::nullopt}});
@@ -101,26 +99,19 @@ TEST_F(StringToMapTest, defaultDelimiters) {
 
 TEST_F(StringToMapTest, multiCharDelimiters) {
   testStringToMap(
-      {"a::1__b::2__c::3", "__", "::"},
-      {{"a", "1"}, {"b", "2"}, {"c", "3"}});
+      {"a::1__b::2__c::3", "__", "::"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
   testStringToMap(
       {"a::1__b:::2__c::::3", "__", "::"},
       {{"a", "1"}, {"b", ":2"}, {"c", "::3"}});
   testStringToMap(
-      {"a->1;b->2;c->3", ";", "->"},
-      {{"a", "1"}, {"b", "2"}, {"c", "3"}});
+      {"a->1;b->2;c->3", ";", "->"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
   testStringToMap(
-      {"a==1&&b==2&&c==3", "&&", "=="},
-      {{"a", "1"}, {"b", "2"}, {"c", "3"}});
+      {"a==1&&b==2&&c==3", "&&", "=="}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
   testStringToMap(
-      {"a::1,b::2,c::3", ",", "::"},
-      {{"a", "1"}, {"b", "2"}, {"c", "3"}});
+      {"a::1,b::2,c::3", ",", "::"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
   testStringToMap(
-      {"a:1,,b:2,,c:3", ",,", ":"},
-      {{"a", "1"}, {"b", "2"}, {"c", "3"}});
-  testStringToMap(
-      {"a:1,b:2,c:3", ",,", "::"},
-      {{"a:1,b:2,c:3", std::nullopt}});
+      {"a:1,,b:2,,c:3", ",,", ":"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
+  testStringToMap({"a:1,b:2,c:3", ",,", "::"}, {{"a:1,b:2,c:3", std::nullopt}});
 
   // Multi-byte Unicode delimiters.
   testStringToMap(
@@ -179,10 +170,8 @@ TEST_F(StringToMapTest, duplicateKeysLastWin) {
       {"a:1,b:2,c:3", ",", ":"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
 
   // Multi-character delimiters with last win.
-  testStringToMap(
-      {"a::1__b::2__a::3", "__", "::"}, {{"a", "3"}, {"b", "2"}});
-  testStringToMap(
-      {"a:1,b:2,a:3"}, {{"a", "3"}, {"b", "2"}});
+  testStringToMap({"a::1__b::2__a::3", "__", "::"}, {{"a", "3"}, {"b", "2"}});
+  testStringToMap({"a:1,b:2,a:3"}, {{"a", "3"}, {"b", "2"}});
 }
 
 TEST_F(StringToMapTest, lastWinPreservesFirstKeyPosition) {
@@ -207,36 +196,40 @@ TEST_F(StringToMapTest, regexDelimiters) {
 
   // Regular expression patterns (character classes, quantifiers, alternation).
   testStringToMap(
-      {"a:1; b:2, c:3", "[;,]\\s*", ":"},
-      {{"a", "1"}, {"b", "2"}, {"c", "3"}});
+      {"a:1; b:2, c:3", "[;,]\\s*", ":"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
   testStringToMap(
-      {"a:=1|b==2|c:3", "\\|", "[:=]+"},
-      {{"a", "1"}, {"b", "2"}, {"c", "3"}});
+      {"a:=1|b==2|c:3", "\\|", "[:=]+"}, {{"a", "1"}, {"b", "2"}, {"c", "3"}});
   testStringToMap(
-      {"k1:v1__99__k2:v2", "__\\d+__", ":"},
-      {{"k1", "v1"}, {"k2", "v2"}});
+      {"k1:v1__99__k2:v2", "__\\d+__", ":"}, {{"k1", "v1"}, {"k2", "v2"}});
 
   // keyValueDelimiter only splits at the first match (limit = 2).
-  testStringToMap(
-      {"a::1::2,b:3", ",", ":+"}, {{"a", "1::2"}, {"b", "3"}});
+  testStringToMap({"a::1::2,b:3", ",", ":+"}, {{"a", "1::2"}, {"b", "3"}});
 
   // Zero-width regex match.
   testStringToMap({"a", ",", "z|"}, {{"a", ""}});
 
+  // Single unescaped regex metacharacters are treated as regular expressions.
+  testStringToMap(
+      {"a|b", "|", ":"},
+      {{"a", std::nullopt},
+       {"|", std::nullopt},
+       {"b", std::nullopt},
+       {"", std::nullopt}});
+  testStringToMap({"a:1,b:2", ",", "|"}, {{"a", ":1"}, {"b", ":2"}});
+  testStringToMap({"a=1", ",", "."}, {{"", "=1"}});
+
   // Invalid regex patterns throw user errors.
   VELOX_ASSERT_USER_THROW(
-      evaluateStringToMap({"a:1,b:2", "[", ":"}),
-      "invalid regular expression");
+      evaluateStringToMap({"a:1,b:2", "[", ":"}), "invalid regular expression");
   VELOX_ASSERT_USER_THROW(
-      evaluateStringToMap({"a:1,b:2", ",", "["}),
-      "invalid regular expression");
+      evaluateStringToMap({"a:1,b:2", ",", "["}), "invalid regular expression");
   VELOX_ASSERT_USER_THROW(
       evaluateStringToMap({"a:1,b:2", "\\", ":"}),
       "invalid regular expression");
 }
 
 TEST_F(StringToMapTest, emptyDelimiters) {
-  // Aligns with Spark 3.4+/3.5 UTF8String.split when delimiters are empty.
+  // Aligns with Spark 4.3 UTF8String.split when delimiters are empty.
   testStringToMap(
       {"a:1,b", "", ":"},
       {{"a", std::nullopt},
@@ -246,14 +239,16 @@ TEST_F(StringToMapTest, emptyDelimiters) {
        {"b", std::nullopt}});
   testStringToMap({"", "", ":"}, {{"", std::nullopt}});
   testStringToMap({"ab,c", ",", ""}, {{"a", "b"}, {"c", std::nullopt}});
-  testStringToMap({"abc,d", ",", ""}, {{"a", "b"}, {"d", std::nullopt}});
+  testStringToMap({"abc,d", ",", ""}, {{"a", "bc"}, {"d", std::nullopt}});
+  testStringToMap(
+      {"\xf0\x9f\x99\x82xyz,d", ",", ""},
+      {{"\xf0\x9f\x99\x82", "xyz"}, {"d", std::nullopt}});
 }
 
 TEST_F(StringToMapTest, nonConstantDelimiters) {
   auto input = makeFlatVector<StringView>(
       {"a:1,b:2", "a::1__b::2", "a=1|b==2", "a=1_b=2"});
-  auto entryDelimiters =
-      makeFlatVector<StringView>({",", "__", "\\|", "_"});
+  auto entryDelimiters = makeFlatVector<StringView>({",", "__", "\\|", "_"});
   auto kvDelimiters = makeFlatVector<StringView>({":", "::", "=+", "="});
 
   auto result = evaluate<MapVector>(

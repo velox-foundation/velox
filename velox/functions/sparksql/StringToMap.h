@@ -24,7 +24,7 @@
 #include "folly/container/F14Map.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/Udf.h"
-#include "velox/functions/sparksql/Split.h"
+#include "velox/functions/sparksql/StringSplitter.h"
 
 namespace facebook::velox::functions::sparksql {
 
@@ -42,8 +42,8 @@ struct StringToMapFunction {
     throwExceptionOnDuplicateMapKeys_ =
         config.throwExceptionOnDuplicateMapKeys();
     const auto maxRegexes = config.exprMaxCompiledRegexes();
-    entrySplitter_.initializeConstant(maxRegexes, kDefaultEntryDelimiter);
-    keyValueSplitter_.initializeConstant(maxRegexes, kDefaultKeyValueDelimiter);
+    entrySplitter_.initialize(maxRegexes, kDefaultEntryDelimiter);
+    keyValueSplitter_.initialize(maxRegexes, kDefaultKeyValueDelimiter);
   }
 
   void initialize(
@@ -54,8 +54,8 @@ struct StringToMapFunction {
     throwExceptionOnDuplicateMapKeys_ =
         config.throwExceptionOnDuplicateMapKeys();
     const auto maxRegexes = config.exprMaxCompiledRegexes();
-    entrySplitter_.initialize(maxRegexes, entryDelimiter);
-    keyValueSplitter_.initializeConstant(maxRegexes, kDefaultKeyValueDelimiter);
+    entrySplitter_.initialize(maxRegexes, toOptionalStringView(entryDelimiter));
+    keyValueSplitter_.initialize(maxRegexes, kDefaultKeyValueDelimiter);
   }
 
   void initialize(
@@ -67,8 +67,9 @@ struct StringToMapFunction {
     throwExceptionOnDuplicateMapKeys_ =
         config.throwExceptionOnDuplicateMapKeys();
     const auto maxRegexes = config.exprMaxCompiledRegexes();
-    entrySplitter_.initialize(maxRegexes, entryDelimiter);
-    keyValueSplitter_.initialize(maxRegexes, keyValueDelimiter);
+    entrySplitter_.initialize(maxRegexes, toOptionalStringView(entryDelimiter));
+    keyValueSplitter_.initialize(
+        maxRegexes, toOptionalStringView(keyValueDelimiter));
   }
 
   void call(
@@ -119,6 +120,14 @@ struct StringToMapFunction {
     return std::string_view(input.data(), input.size());
   }
 
+  static std::optional<std::string_view> toOptionalStringView(
+      const arg_type<Varchar>* input) {
+    if (input == nullptr) {
+      return std::nullopt;
+    }
+    return toStringView(*input);
+  }
+
   void callImpl(
       out_type<Map<Varchar, Varchar>>& out,
       std::string_view input,
@@ -135,9 +144,8 @@ struct StringToMapFunction {
         input,
         entryDelimiter,
         std::numeric_limits<int32_t>::max(),
-        [&](std::string_view entry) {
-          processEntry(entry, keyValueDelimiter);
-        });
+        [&](std::string_view entry) { processEntry(entry, keyValueDelimiter); },
+        /*truncateEmptyRemainder=*/false);
 
     out.reserve(entries_.size());
     for (const auto& entry : entries_) {
@@ -160,14 +168,18 @@ struct StringToMapFunction {
     std::optional<std::string_view> value;
     size_t partIndex = 0;
     keyValueSplitter_.split(
-        entry, keyValueDelimiter, 2, [&](std::string_view part) {
+        entry,
+        keyValueDelimiter,
+        2,
+        [&](std::string_view part) {
           if (partIndex == 0) {
             key = part;
           } else {
             value = part;
           }
           ++partIndex;
-        });
+        },
+        /*truncateEmptyRemainder=*/false);
 
     auto [it, inserted] = keyToIndex_.try_emplace(key, entries_.size());
     if (inserted) {

@@ -116,6 +116,7 @@ velox_add_library(
   SparkPartitionId.h
   Split.h
   String.h
+  StringSplitter.h
   StringToMap.h
   TimestampUtils.h
   ToJson.h
