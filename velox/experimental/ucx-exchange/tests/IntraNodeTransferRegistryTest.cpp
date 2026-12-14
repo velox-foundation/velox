@@ -15,12 +15,17 @@
  */
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
 #include <string>
+
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TestValue.h"
 
 namespace facebook::velox::ucx_exchange {
 namespace {
@@ -128,6 +133,64 @@ TEST(IntraNodeTransferRegistryTest, firstCancellationWins) {
       ChannelOutcome::clean());
   EXPECT_TRUE(isReady(late));
   registry->clearCancelledTask(taskId);
+}
+
+// A task cancelled while one of its chunks is being published, after the
+// publish added the chunk's entry and before it stored the chunk, still frees
+// the chunk and releases its server: cancelTask() erased the entry, which dies
+// when publish() returns. The test covers that order. In the other order,
+// cancelTask() runs after the chunk is stored, and its drop frees the chunk and
+// completes the promise, so that order ends the same way.
+DEBUG_ONLY_TEST(
+    IntraNodeTransferRegistryTest,
+    cancellationDuringPublishFreesTheChunk) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+
+  auto registry = IntraNodeTransferRegistry::getInstance();
+  const std::string taskId{"registryCancelledDuringPublish"};
+  const IntraNodeTransferKey key{
+      taskId, /*destination=*/0, /*sequenceNumber=*/0};
+  SCOPE_EXIT {
+    registry->clearCancelledTask(taskId);
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::IntraNodeTransferRegistry::publish",
+      std::function<void(const IntraNodeTransferKey*)>(
+          [&](const IntraNodeTransferKey* published) {
+            if (*published == key && !injected.exchange(true)) {
+              registry->cancelTask(
+                  taskId,
+                  ChannelOutcome::producerError("Injected producer failure"));
+            }
+          }));
+
+  auto chunk = std::make_shared<cudf::packed_columns>();
+  std::weak_ptr<cudf::packed_columns> weakChunk = chunk;
+  auto retrieved = registry->publish(
+      key,
+      std::move(chunk),
+      /*numRows=*/10,
+      /*atEnd=*/false,
+      ChannelOutcome::clean());
+
+  EXPECT_TRUE(injected.load());
+  EXPECT_TRUE(isReady(retrieved));
+  EXPECT_TRUE(weakChunk.expired());
+  const auto result = registry->poll(key);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(result->atEnd);
+  EXPECT_EQ(result->data, nullptr);
+  EXPECT_EQ(
+      result->outcome,
+      ChannelOutcome::producerError("Injected producer failure"));
 }
 
 // A server whose destination is Released drops the chunk it published, and

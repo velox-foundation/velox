@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
+
 #include <glog/logging.h>
+#include "velox/common/testutil/TestValue.h"
 
 #include <vector>
 
@@ -74,6 +76,10 @@ std::future<void> IntraNodeTransferRegistry::publish(
     p.set_value();
     return p.get_future();
   }
+
+  common::testutil::TestValue::adjust(
+      "facebook::velox::ucx_exchange::IntraNodeTransferRegistry::publish",
+      const_cast<IntraNodeTransferKey*>(&key));
 
   // Update the entry with data (under entry's own mutex)
   {
