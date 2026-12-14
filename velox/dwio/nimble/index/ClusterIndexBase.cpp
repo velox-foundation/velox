@@ -926,6 +926,28 @@ void ClusterIndexBase::initializePartition(
   partitions_[partitionId] = std::move(group);
 }
 
+std::optional<std::vector<ClusterIndexBase::ChunkBound>>
+ClusterIndexBase::loadedChunkBounds() const {
+  std::shared_lock l(mutex_);
+  std::vector<ChunkBound> bounds;
+  for (uint32_t partitionId = 0; partitionId < numPartitions_; ++partitionId) {
+    const auto* partition = partitions_[partitionId].get();
+    // Partitions are loaded lazily unless pinned; bail out without doing I/O
+    // if any partition is not loaded yet.
+    if (partition == nullptr) {
+      return std::nullopt;
+    }
+    const auto& chunkKeys = partition->chunkKeys();
+    const auto chunkRows = partition->chunkRows();
+    for (uint32_t chunk = 0; chunk < chunkKeys.size(); ++chunk) {
+      bounds.push_back(
+          {chunkKeys.Get(chunk)->string_view(),
+           uint64_t{partitionRows_[partitionId]} + chunkRows[chunk]});
+    }
+  }
+  return bounds;
+}
+
 const ClusterIndexBase::IndexPartitionBase* ClusterIndexBase::loadPartition(
     uint32_t partitionId) const {
   NIMBLE_CHECK_LT(partitionId, numPartitions_);
