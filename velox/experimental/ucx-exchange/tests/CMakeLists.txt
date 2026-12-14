@@ -45,11 +45,11 @@ add_test(
 
 set_tests_properties(ucx_exchange_test PROPERTIES LABELS cuda_driver TIMEOUT 3000)
 
-# The terminalMetadata tests need every send to go by rendezvous, so that a
-# send stays pending until its receive is posted.
+# The terminalMetadata tests and closeAckFollowsTheChunkInFlight need every send
+# to go by rendezvous, so that a send stays pending until its receive is posted.
 add_test(
   NAME ucx_exchange_rndv_test
-  COMMAND ucx_exchange_test --gtest_filter=*terminalMetadata*
+  COMMAND ucx_exchange_test --gtest_filter=*terminalMetadata*:*closeAckFollowsTheChunkInFlight
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
