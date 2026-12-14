@@ -223,6 +223,23 @@ Generic Configuration
      - Bypass the build-side Bloom filter if its acceptance percentage meets
        or exceeds this value. When set to 0, the Bloom filter is bypassed
        without sampling.
+   * - hash_probe_dictionary_build_max_rows
+     - integer
+     - 0
+     - Maximum number of build-side rows for which hash probe outputs the
+       build-side columns as dictionaries over vectors extracted once per hash
+       table, instead of copying the values into every output row.  This pays
+       off for a few large build-side rows matching many probe rows.  The build
+       rows must also average at least
+       ``hash_probe_dictionary_build_min_row_bytes``.  Does not apply when
+       spilling is enabled.  When set to 0, the build-side columns are always
+       copied.
+   * - hash_probe_dictionary_build_min_row_bytes
+     - integer
+     - 0
+     - Minimum average size in bytes of the build-side rows for hash probe to
+       output the build-side columns as dictionaries.  See
+       ``hash_probe_dictionary_build_max_rows``.
    * - debug.validate_output_from_operators
      - bool
      - false

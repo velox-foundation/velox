@@ -1006,6 +1006,33 @@ class QueryConfig {
       "Bypass the build-side Bloom filter if its acceptance percentage meets "
       "or exceeds this value. 0 bypasses the Bloom filter without sampling.")
 
+  /// Maximum number of build-side rows for which hash probe outputs the
+  /// build-side columns as dictionaries over vectors extracted once per hash
+  /// table, instead of copying the values into every output row.  The build
+  /// rows must also average at least
+  /// 'hash_probe_dictionary_build_min_row_bytes'.  Does not apply when
+  /// spilling is enabled.  0 disables.
+  VELOX_QUERY_CONFIG(
+      kHashProbeDictionaryBuildMaxRows,
+      hashProbeDictionaryBuildMaxRows,
+      "hash_probe_dictionary_build_max_rows",
+      uint32_t,
+      0,
+      "Maximum build-side rows for hash probe to output build-side columns as "
+      "dictionaries over vectors extracted once per hash table. 0 disables.")
+
+  /// Minimum average size in bytes of the build-side rows for hash probe to
+  /// output the build-side columns as dictionaries.  See
+  /// 'hash_probe_dictionary_build_max_rows'.
+  VELOX_QUERY_CONFIG(
+      kHashProbeDictionaryBuildMinRowBytes,
+      hashProbeDictionaryBuildMinRowBytes,
+      "hash_probe_dictionary_build_min_row_bytes",
+      uint64_t,
+      0,
+      "Minimum average bytes of build-side rows for hash probe to output "
+      "build-side columns as dictionaries.")
+
   /// The minimum number of table rows that can trigger the parallel hash join
   /// table build.
   VELOX_QUERY_CONFIG(
