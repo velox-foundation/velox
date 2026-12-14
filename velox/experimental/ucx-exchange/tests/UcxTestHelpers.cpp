@@ -470,6 +470,17 @@ std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows) {
   return packed;
 }
 
+std::unique_ptr<cudf::packed_columns> makePackedColumns(
+    vector_size_t numRows,
+    rmm::device_async_resource_ref mr) {
+  auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+  auto table = makeTable(numRows, UcxTestData::kTestRowType, stream);
+  auto packed = std::make_unique<cudf::packed_columns>(
+      cudf::pack(table->view(), stream, mr));
+  stream.sync();
+  return packed;
+}
+
 UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue) {
   std::lock_guard<std::mutex> l(queue.mutex());
   return queue.addSourceLocked();

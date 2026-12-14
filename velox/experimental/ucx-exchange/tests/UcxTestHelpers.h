@@ -20,6 +20,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 #include <folly/Executor.h>
+#include <rmm/resource_ref.hpp>
 #include <chrono>
 #include <cuda/stream>
 #include <functional>
@@ -161,6 +162,12 @@ std::unique_ptr<cudf::table> makeTable(
 /// Packs a 'numRows'-row table of UcxTestData::kTestRowType, as a producer
 /// would enqueue it.
 std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows);
+
+/// Packs a 'numRows'-row table of UcxTestData::kTestRowType into GPU memory
+/// from 'mr', so that a test can see when that memory is freed.
+std::unique_ptr<cudf::packed_columns> makePackedColumns(
+    vector_size_t numRows,
+    rmm::device_async_resource_ref mr);
 
 /// Adds a source to 'queue' under the queue's lock and returns its ID.
 UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue);

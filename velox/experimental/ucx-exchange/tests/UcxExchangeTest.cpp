@@ -36,6 +36,7 @@
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -2446,7 +2447,9 @@ TEST_F(UcxExchangeFocusedTest, intraNodeProducerRemovedBeforePageReadFails) {
 
 // An intra-node server hands each chunk over through IntraNodeTransferRegistry
 // and waits until its source reads it. A consumer that stops reading and
-// closes Releases the destination, so that the producer can finish.
+// closes Releases the destination, so that the producer can finish. The chunk
+// that the server published and the consumer never read is freed when the
+// consumer closes, before the producer is removed.
 TEST_F(UcxExchangeFocusedTest, closedIntraNodeExchangeReleasesProducer) {
   auto& config = cudf_velox::CudfConfig::getInstance();
   const bool previousIntraNode = config.intraNodeExchange;
@@ -2461,6 +2464,11 @@ TEST_F(UcxExchangeFocusedTest, closedIntraNodeExchangeReleasesProducer) {
   // the server waits with the last one published but unread.
   const int32_t numChunks = UcxExchangeSource::kBackpressureHighWaterMark + 2;
   const vector_size_t numRowsPerChunk = 100;
+  // Counts the GPU memory of the last chunk only. Declared first, so that it
+  // outlives that chunk.
+  rmm::mr::statistics_resource_adaptor unreadChunkMemory{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{
+          cudf::get_current_device_resource_ref()}};
 
   auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
   queueManager()->initializeTask(
@@ -2473,10 +2481,15 @@ TEST_F(UcxExchangeFocusedTest, closedIntraNodeExchangeReleasesProducer) {
     srcTask->requestAbort().wait();
     queueManager()->removeTask(srcTaskId);
   });
-  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+  for (int32_t chunk = 0; chunk < numChunks - 1; ++chunk) {
     queueManager()->enqueue(
         srcTaskId, 0, makePackedColumns(numRowsPerChunk), numRowsPerChunk);
   }
+  queueManager()->enqueue(
+      srcTaskId,
+      0,
+      makePackedColumns(numRowsPerChunk, unreadChunkMemory),
+      numRowsPerChunk);
 
   std::shared_ptr<Task> sinkTask;
   std::shared_ptr<DriverCtx> driverCtx;
@@ -2497,11 +2510,18 @@ TEST_F(UcxExchangeFocusedTest, closedIntraNodeExchangeReleasesProducer) {
       },
       std::chrono::milliseconds(30'000)))
       << "Consumer queued " << exchangeClient->queue()->size() << " chunks";
+  ASSERT_GT(unreadChunkMemory.get_bytes_counter().value, 0);
 
   // The consumer's Task closes the shared client when it terminates, which
   // closes the sources.
   exchange.close();
   exchangeClient->close();
+  EXPECT_TRUE(waitUntil(
+      [&]() { return unreadChunkMemory.get_bytes_counter().value == 0; },
+      std::chrono::milliseconds(10'000)))
+      << "The unread chunk keeps "
+      << unreadChunkMemory.get_bytes_counter().value
+      << " bytes of GPU memory after its consumer closed";
   queueManager()->noMoreData(srcTaskId);
 
   EXPECT_TRUE(waitForOutputFinished(srcTaskId))
