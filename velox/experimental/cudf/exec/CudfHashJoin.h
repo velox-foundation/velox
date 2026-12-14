@@ -64,6 +64,12 @@ class CudfHashJoinBuild : public CudfJoinBuild {
   void buildAndPublish(std::vector<CudfVectorPtr> inputs) override;
 
  private:
+  // Builds an exact replacement predicate or pruning bounds for the join keys.
+  CudfHashJoinFilters makeIntegerDynamicFilters(
+      const std::vector<std::unique_ptr<cudf::table>>& tables,
+      const std::vector<cudf::size_type>& buildKeyIndices,
+      cuda::stream_ref stream);
+
   std::shared_ptr<const core::HashJoinNode> joinNode_;
 };
 
