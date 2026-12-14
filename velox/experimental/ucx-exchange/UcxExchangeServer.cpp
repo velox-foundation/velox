@@ -540,6 +540,9 @@ void UcxExchangeServer::sendData() {
       dataCtx->data = dataPtr_;
       dataContext_ = dataCtx;
 
+      common::testutil::TestValue::adjust(
+          "facebook::velox::ucx_exchange::UcxExchangeServer::beforeDataSend",
+          this);
       dataRequest_ =
           endpointRef_->endpoint_
               ->tagSendBuilder(

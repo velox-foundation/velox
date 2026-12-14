@@ -25,6 +25,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <folly/Executor.h>
 #include <folly/ScopeGuard.h>
+#include <folly/Synchronized.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/synchronization/Baton.h>
 #include <folly/synchronization/EventCount.h>
@@ -5104,6 +5105,84 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedEndMessageSendFailsProducer) {
           /*maxRows=*/std::numeric_limits<uint64_t>::max(),
           std::chrono::seconds(30)),
       uint64_t{0});
+}
+
+// A server whose data send cannot be posted, while the send of the chunk's
+// metadata is in flight, fails the producer task, so that the query fails. The
+// failed server must not outlive its producer: the metadata send that is still
+// in flight holds the server only weakly.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, unpostableDataSendFailsProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool previousIntraNode = config.intraNodeExchange;
+  config.intraNodeExchange = false;
+  SCOPE_EXIT {
+    config.intraNodeExchange = previousIntraNode;
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+
+  const std::string srcTaskId = getUniqueTaskPrefix() + "unpostableDataSend";
+  folly::Synchronized<std::weak_ptr<UcxExchangeServer>> failedServer;
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::beforeDataSend",
+      std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* server) {
+        if (server->getPartitionKey().taskId == srcTaskId &&
+            !injected.exchange(true)) {
+          *failedServer.wlock() = server->weak_from_this();
+          VELOX_FAIL("Injected data send failure");
+        }
+      }));
+
+  auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
+  queueManager()->initializeTask(
+      srcTask,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
+  auto removeProducer = folly::makeGuard([&]() {
+    srcTask->requestAbort().wait();
+    queueManager()->removeTask(srcTaskId);
+  });
+  queueManager()->enqueue(srcTaskId, 0, makePackedColumns(100), 100);
+  queueManager()->noMoreData(srcTaskId);
+
+  std::shared_ptr<Task> sinkTask;
+  std::shared_ptr<DriverCtx> driverCtx;
+  auto exchangeClient = startIntraNodeConsumer(
+      srcTaskId + "Sink", remoteSplit(srcTaskId, 0), sinkTask, driverCtx);
+  UcxExchange exchange(
+      0, driverCtx.get(), sinkTask->planFragment().planNode, exchangeClient);
+  auto closeConsumer = folly::makeGuard([&]() { exchange.close(); });
+
+  EXPECT_TRUE(waitUntil(
+      [&]() { return srcTask->state() == TaskState::kFailed; },
+      std::chrono::milliseconds(10'000)))
+      << "Producer task state: " << srcTask->state();
+  EXPECT_TRUE(injected.load());
+  EXPECT_THAT(
+      srcTask->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + srcTaskId),
+          testing::HasSubstr(
+              "Exchange server failed: Injected data send failure")));
+
+  removeProducer.dismiss();
+  srcTask->requestAbort().wait();
+  queueManager()->removeTask(srcTaskId);
+  closeConsumer.dismiss();
+  exchange.close();
+  exchangeClient->close();
+  const auto server = failedServer.copy();
+  EXPECT_TRUE(waitUntil(
+      [&]() { return server.expired(); }, std::chrono::milliseconds(10'000)))
+      << "The failed server outlived its producer";
 }
 
 // A source that closes while it waits for the handshake response sends the
