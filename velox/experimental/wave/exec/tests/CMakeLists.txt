@@ -20,6 +20,7 @@ add_executable(
   TableScanTest.cpp
   HashJoinTest.cpp
   BarrierTest.cpp
+  WaveStreamTest.cpp
   Main.cpp
 )
 
@@ -123,35 +124,40 @@ endif()
 # The Nimble fuzzer, the training data generator and the decode benchmark read
 # and write Nimble files.
 if(${VELOX_ENABLE_NIMBLE})
-  add_library(velox_wave_training_data_generator CpuReaders.cpp TrainingDataGenerator.cpp)
+  # The training data generator also writes and reads Parquet files.
+  if(${VELOX_ENABLE_PARQUET})
+    add_library(velox_wave_training_data_generator CpuReaders.cpp TrainingDataGenerator.cpp)
 
-  target_link_libraries(
-    velox_wave_training_data_generator
-    velox_file
-    velox_memory
-    velox_type
-    velox_vector
-    nimble_common
-    nimble_encodings
-    nimble_velox_reader_factory
-    nimble_writer
-    Folly::folly
-    fmt::fmt
-  )
+    target_link_libraries(
+      velox_wave_training_data_generator
+      velox_dwio_arrow_parquet_writer
+      velox_dwio_parquet_reader
+      velox_file
+      velox_memory
+      velox_type
+      velox_vector
+      nimble_common
+      nimble_encodings
+      nimble_velox_reader_factory
+      nimble_writer
+      Folly::folly
+      fmt::fmt
+    )
 
-  add_executable(velox_wave_training_data_generator_test TrainingDataGeneratorTest.cpp)
+    add_executable(velox_wave_training_data_generator_test TrainingDataGeneratorTest.cpp)
 
-  target_link_libraries(
-    velox_wave_training_data_generator_test
-    velox_wave_training_data_generator
-    velox_vector_test_lib
-    GTest::gtest
-    GTest::gtest_main
-  )
+    target_link_libraries(
+      velox_wave_training_data_generator_test
+      velox_wave_training_data_generator
+      velox_vector_test_lib
+      GTest::gtest
+      GTest::gtest_main
+    )
 
-  add_test(velox_wave_training_data_generator_test velox_wave_training_data_generator_test)
+    add_test(velox_wave_training_data_generator_test velox_wave_training_data_generator_test)
+  endif()
 
-  add_executable(velox_wave_nimble_test NimbleScanTest.cpp Main.cpp)
+  add_executable(velox_wave_nimble_test NimbleBlobDecoderTest.cpp NimbleScanTest.cpp Main.cpp)
 
   # Nimble's directory-scoped definition does not reach this OSS test target.
   target_compile_definitions(velox_wave_nimble_test PRIVATE DISABLE_META_INTERNAL_COMPRESSOR=1)
@@ -168,6 +174,10 @@ if(${VELOX_ENABLE_NIMBLE})
     velox_file
     velox_hive_connector
     velox_test_util
+    velox_vector_test_lib
+    nimble_velox_schema_reader
+    nimble_serializer
+    nimble_stream_data_parser
     nimble_writer
     GTest::gtest
     Folly::folly
@@ -179,6 +189,63 @@ if(${VELOX_ENABLE_NIMBLE})
 
   add_test(velox_wave_nimble_test velox_wave_nimble_test)
   set_tests_properties(velox_wave_nimble_test PROPERTIES LABELS cuda_driver)
+
+  if(${VELOX_ENABLE_PARQUET})
+    add_executable(velox_wave_parquet_test ParquetPageStreamTest.cpp ParquetScanTest.cpp Main.cpp)
+
+    target_link_libraries(
+      velox_wave_parquet_test
+      velox_wave_parquet
+      velox_wave_mock_file
+      velox_wave_exec
+      velox_wave_common
+      velox_dwio_common
+      velox_dwio_arrow_parquet_writer
+      velox_exec
+      velox_exec_test_lib
+      velox_file
+      velox_hive_connector
+      velox_test_util
+      velox_vector_test_lib
+      GTest::gtest
+      Folly::folly
+      gflags::gflags
+      glog::glog
+      fmt::fmt
+      CUDA::cudart
+    )
+
+    add_test(velox_wave_parquet_test velox_wave_parquet_test)
+    set_tests_properties(velox_wave_parquet_test PROPERTIES LABELS cuda_driver)
+
+    add_executable(velox_wave_parquet_fuzzer_test ParquetFuzzerTest.cpp Main.cpp)
+
+    target_link_libraries(
+      velox_wave_parquet_fuzzer_test
+      velox_wave_parquet
+      velox_wave_exec
+      velox_wave_common
+      velox_dwio_common
+      velox_dwio_arrow_parquet_writer
+      velox_exec
+      velox_exec_test_lib
+      velox_file
+      velox_hive_connector
+      velox_test_util
+      nimble_writer
+      GTest::gtest
+      Folly::folly
+      gflags::gflags
+      glog::glog
+      fmt::fmt
+      CUDA::cudart
+    )
+
+    add_test(velox_wave_parquet_fuzzer_test velox_wave_parquet_fuzzer_test)
+    set_tests_properties(
+      velox_wave_parquet_fuzzer_test PROPERTIES LABELS cuda_driver
+    )
+  endif()
 
   add_executable(velox_wave_nimble_fuzzer_test NimbleFuzzerTest.cpp Main.cpp)
 
@@ -204,13 +271,14 @@ if(${VELOX_ENABLE_NIMBLE})
   add_test(velox_wave_nimble_fuzzer_test velox_wave_nimble_fuzzer_test)
   set_tests_properties(velox_wave_nimble_fuzzer_test PROPERTIES LABELS cuda_driver)
 
-  if(${VELOX_ENABLE_BENCHMARKS})
+  if(${VELOX_ENABLE_BENCHMARKS} AND ${VELOX_ENABLE_PARQUET})
     add_executable(velox_wave_decode_benchmark DecodeBenchmark.cpp)
 
     target_link_libraries(
       velox_wave_decode_benchmark
       velox_wave_training_data_generator
       velox_wave_nimble
+      velox_wave_parquet
       velox_wave_exec
       velox_wave_common
       velox_aggregates

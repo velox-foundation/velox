@@ -799,6 +799,132 @@ VectorPtr WaveVector::stringsToVelox(
   return result;
 }
 
+namespace {
+
+std::atomic<int64_t> fromVeloxCopies{0};
+
+// Returns true if 'bytes' bytes at 'address' are in one device allocation.
+bool isDeviceMemory(const void* address, int64_t bytes) {
+  const char* end = deviceAllocationEnd(address);
+  return end != nullptr && end >= static_cast<const char*>(address) + bytes;
+}
+
+// Returns a WaveBuffer over 'bytes' bytes at 'address' in 'buffer' that keeps
+// 'buffer' alive.
+WaveBufferPtr wrapVeloxBuffer(const BufferPtr& buffer, const void* address) {
+  return WaveBufferView<BufferPtr>::create(
+      static_cast<uint8_t*>(const_cast<void*>(address)),
+      buffer->size() - (static_cast<const char*>(address) - buffer->as<char>()),
+      buffer);
+}
+
+// Writes the null flags of the first 'size' rows of 'vector' to 'flags'.
+void nullFlags(const BaseVector& vector, int32_t size, uint8_t* flags) {
+  for (auto row = 0; row < size; ++row) {
+    flags[row] = vector.isNullAt(row) ? kNull : kNotNull;
+  }
+}
+
+} // namespace
+
+void WaveVector::setNullFlags(const BaseVector& vector, Stream& stream) {
+  if (!vector.mayHaveNulls()) {
+    return;
+  }
+  std::vector<uint8_t> flags(size_);
+  nullFlags(vector, size_, flags.data());
+  nullsBuffer_ = arena_->allocateBytes(std::max(size_, 1));
+  nulls_ = nullsBuffer_->as<uint8_t>();
+  stream.hostToDeviceAsync(nulls_, flags.data(), size_);
+  stream.wait();
+}
+
+// static
+int64_t WaveVector::numFromVeloxCopies() {
+  return fromVeloxCopies;
+}
+
+// static
+std::unique_ptr<WaveVector> WaveVector::fromVelox(
+    const BaseVector& vector,
+    GpuArena& arena,
+    Stream& stream) {
+  const auto size = vector.size();
+  const bool mayHaveNulls = vector.mayHaveNulls();
+  auto result = std::make_unique<WaveVector>(vector.type(), arena);
+  if (vector.typeKind() == TypeKind::ARRAY) {
+    VELOX_USER_CHECK_EQ(
+        vector.encoding(),
+        VectorEncoding::Simple::ARRAY,
+        "fromVelox() takes flat arrays, not {}",
+        vector.encoding());
+    const auto& array = *vector.asUnchecked<ArrayVector>();
+    const auto* offsets = array.rawOffsets();
+    const auto* sizes = array.rawSizes();
+    const auto stride = bits::roundUp(size, kBlockSize);
+    if (sizes == offsets + stride &&
+        isDeviceMemory(offsets, 2 * stride * sizeof(int32_t))) {
+      result->size_ = size;
+      result->values_ = wrapVeloxBuffer(array.offsets(), offsets);
+      result->setNullFlags(vector, stream);
+    } else {
+      ++fromVeloxCopies;
+      result->resize(size, mayHaveNulls);
+      std::vector<int32_t> host(2 * stride);
+      std::copy(offsets, offsets + size, host.begin());
+      std::copy(sizes, sizes + size, host.begin() + stride);
+      std::vector<uint8_t> nulls(mayHaveNulls ? size : 0);
+      if (mayHaveNulls) {
+        nullFlags(vector, size, nulls.data());
+        stream.hostToDeviceAsync(result->nulls_, nulls.data(), size);
+      }
+      stream.hostToDeviceAsync(
+          result->values_->as<char>(),
+          host.data(),
+          host.size() * sizeof(int32_t));
+      stream.wait();
+    }
+    std::vector<std::unique_ptr<WaveVector>> children;
+    children.push_back(fromVelox(*array.elements(), arena, stream));
+    result->setChildren(std::move(children));
+    return result;
+  }
+  VELOX_USER_CHECK_EQ(
+      vector.encoding(),
+      VectorEncoding::Simple::FLAT,
+      "fromVelox() takes flat vectors, not {}",
+      vector.encoding());
+  VELOX_USER_CHECK_NE(
+      vector.typeKind(),
+      TypeKind::BOOLEAN,
+      "fromVelox() does not support bit-packed BOOLEAN values");
+  VELOX_USER_CHECK(
+      vector.type()->isFixedWidth(),
+      "fromVelox() takes fixed width types, not {}",
+      vector.type()->toString());
+  const auto width = vector.type()->cppSizeInBytes();
+  const auto* values = vector.valuesAsVoid();
+  const auto bytes = static_cast<int64_t>(size) * width;
+  if (size == 0 || isDeviceMemory(values, bytes)) {
+    result->size_ = size;
+    if (size > 0) {
+      result->values_ = wrapVeloxBuffer(vector.values(), values);
+    }
+    result->setNullFlags(vector, stream);
+    return result;
+  }
+  ++fromVeloxCopies;
+  result->resize(size, mayHaveNulls);
+  std::vector<uint8_t> nulls(mayHaveNulls ? size : 0);
+  if (mayHaveNulls) {
+    nullFlags(vector, size, nulls.data());
+    stream.hostToDeviceAsync(result->nulls_, nulls.data(), size);
+  }
+  stream.hostToDeviceAsync(result->values_->as<char>(), values, bytes);
+  stream.wait();
+  return result;
+}
+
 VectorPtr WaveVector::toVeloxBase(
     memory::MemoryPool* pool,
     int32_t size,

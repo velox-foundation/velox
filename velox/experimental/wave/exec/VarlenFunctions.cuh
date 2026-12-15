@@ -636,6 +636,43 @@ __device__ bool arrayReverse(
   return true;
 }
 
+/// Sets element 'index' of 'result' to 'value', or to null if 'isNull'.
+template <typename T>
+__device__ inline void storeElement(
+    const ArrayView<T>& result,
+    int32_t index,
+    const T& value,
+    bool isNull = false) {
+  auto* elements = const_cast<Operand*>(result.elements);
+  if (isNull) {
+    elements->nulls[result.offset + index] = kNull;
+    return;
+  }
+  if (elements->nulls) {
+    elements->nulls[result.offset + index] = kNotNull;
+  }
+  StoreAt<T>::put(elements, result.offset + index, value);
+}
+
+/// 'count' elements equal to 'value', or nulls if 'isNull'. Returns false if
+/// there is no space.
+template <typename Group, typename T>
+__device__ bool arrayRepeat(
+    const Group& group,
+    VarlenContext& context,
+    const T& value,
+    bool isNull,
+    int32_t count,
+    ArrayView<T>& result) {
+  if (!allocateArrayGroup(group, context, count, result)) {
+    return false;
+  }
+  for (int32_t i = group.rank(); i < count; i += group.size()) {
+    storeElement(result, i, value, isNull);
+  }
+  return true;
+}
+
 // Copies the key of entry 'keyIndex' of 'keys' and the value of entry
 // 'valueIndex' of 'values' to entry 'toIndex' of 'to'.
 template <typename K, typename V>

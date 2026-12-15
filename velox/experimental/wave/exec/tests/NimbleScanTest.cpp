@@ -691,6 +691,47 @@ class NimbleScanTest : public HiveConnectorTestBase {
   // Trivial, FixedBitWidth, Dictionary, Constant and MainlyConstant encodings.
   // Nimble writes the values of floats below a Nullable with an unsigned
   // integer type, e.g. Nullable<Float>[Data: Constant<Uint32>].
+  // Writes a BOOLEAN column of each bool encoding: Trivial with nulls,
+  // SparseBool, RLE and Constant.
+  std::shared_ptr<connector::ConnectorSplit> makeBooleanFile() {
+    constexpr int32_t kVectorSize = 3'000;
+    int64_t row = 0;
+    for (auto i = 0; i < 4; ++i) {
+      const int64_t first = row;
+      vectors_.push_back(makeRowVector(
+          {"trivial", "sparse", "runs", "constant", "rn"},
+          {
+              makeFlatVector<bool>(
+                  kVectorSize,
+                  [&](auto j) { return (first + j) * 7 % 3 == 0; },
+                  [&](auto j) { return (first + j) % 7 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize, [&](auto j) { return (first + j) % 97 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize,
+                  [&](auto j) { return (first + j) / (37 + i) % 2 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize, [](auto /*j*/) { return true; }),
+              makeFlatVector<int64_t>(
+                  kVectorSize, [&](auto j) { return first + j; }),
+          }));
+      row += kVectorSize;
+    }
+    createDuckDbTable(vectors_);
+    return writeFile(
+        vectors_,
+        {leaf(EncodingType::Trivial),
+         leaf(EncodingType::SparseBool),
+         EncodingLayout{
+             EncodingType::RLE,
+             {},
+             CompressionType::Uncompressed,
+             {leaf(EncodingType::FixedBitWidth)}},
+         leaf(EncodingType::Constant),
+         leaf(EncodingType::Trivial)},
+        2);
+  }
+
   std::shared_ptr<connector::ConnectorSplit> makeNumericFile() {
     constexpr int32_t kVectorSize = 2'500;
     const auto nan = std::numeric_limits<double>::quiet_NaN();
@@ -2163,6 +2204,45 @@ TEST_F(NimbleScanTest, numericNullFilters) {
   }
 }
 
+TEST_F(NimbleScanTest, booleanLayout) {
+  makeBooleanFile();
+  const std::vector<std::string> expected = {
+      "NNullable<NBoolTrivial>",
+      "NSparseBool<NFbw<uint32_t>>",
+      "NBoolRle<NFbw<uint32_t>>",
+      "NBoolConstant",
+      "NFbw<uint64_t>",
+  };
+  for (const auto& columns : parseStripes()) {
+    std::vector<std::string> accessors;
+    accessors.reserve(columns.size());
+    for (const auto& column : columns) {
+      accessors.push_back(column.accessorList());
+    }
+    EXPECT_EQ(accessors, expected);
+  }
+}
+
+TEST_F(NimbleScanTest, booleans) {
+  auto split = makeBooleanFile();
+  auto type = asRowType(vectors_[0]->type());
+  assertQuery(
+      PlanBuilder(pool_.get()).tableScan(type).planNode(),
+      split,
+      "SELECT * FROM tmp");
+  for (const auto& filter :
+       {"trivial = false",
+        "sparse = true",
+        "runs = true",
+        "constant = false"}) {
+    SCOPED_TRACE(filter);
+    assertQuery(
+        PlanBuilder(pool_.get()).tableScan(type, {filter}).planNode(),
+        split,
+        fmt::format("SELECT * FROM tmp WHERE {}", filter));
+  }
+}
+
 TEST_F(NimbleScanTest, unsupportedFilters) {
   auto split = makeNumericFile();
   auto type = asRowType(vectors_[0]->type());
@@ -2516,6 +2596,58 @@ TEST_F(NimbleScanTest, arrayElementsInExpressions) {
            makeArrayVector<int64_t>(reversed),
            makeFlatVector<int64_t>(
                4 * kVectorSize, [](auto row) { return row; })}));
+}
+
+// A filter after the scan selects the scanned arrays of the passing rows. The
+// scan refreshes the operands of arrays after decoding them, which must keep
+// the filter's wrap. A project of only renames has its own output type.
+TEST_F(NimbleScanTest, arraysAfterFilter) {
+  constexpr int32_t kVectorSize = 2'500;
+  for (auto i = 0; i < 4; ++i) {
+    const int64_t first = i * kVectorSize;
+    vectors_.push_back(makeRowVector(
+        {"a", "rn", "unused"},
+        {makeArrayVector<int64_t>(
+             kVectorSize,
+             [&](auto row) { return 1 + (first + row) % 5; },
+             [&](auto row, auto index) { return (first + row) * 10 + index; }),
+         makeFlatVector<int64_t>(
+             kVectorSize, [&](auto row) { return first + row; }),
+         makeFlatVector<int64_t>(kVectorSize, [](auto row) { return row; })}));
+  }
+  auto split = writeFile(
+      vectors_,
+      {openLayout(ARRAY(BIGINT())), openLayout(BIGINT()), openLayout(BIGINT())},
+      2);
+  std::vector<int64_t> rns;
+  std::vector<std::vector<int64_t>> arrays;
+  for (int64_t row = 0; row < 4 * kVectorSize; row += 3) {
+    rns.push_back(row);
+    auto& values = arrays.emplace_back();
+    for (auto index = 0; index < 1 + row % 5; ++index) {
+      values.push_back(row * 10 + index);
+    }
+  }
+  auto rnVector = makeFlatVector<int64_t>(rns);
+  auto arrayVector = makeArrayVector<int64_t>(arrays);
+  for (const auto& projections : std::vector<std::vector<std::string>>{
+           {"rn", "a AS b"}, {"rn", "a", "rn + 1 AS c"}}) {
+    SCOPED_TRACE(projections.back());
+    auto plan = PlanBuilder(pool_.get())
+                    .tableScan(asRowType(vectors_[0]->type()))
+                    .filter("rn % 3 = 0")
+                    .project(projections)
+                    .planNode();
+    std::vector<VectorPtr> expected = {rnVector, arrayVector};
+    if (projections.size() == 3) {
+      expected.push_back(makeFlatVector<int64_t>(rns.size(), [&](auto row) {
+        return rns[row] + 1;
+      }));
+    }
+    AssertQueryBuilder(plan)
+        .split(wave::test::copySplit(split))
+        .assertResults(makeRowVector(expected));
+  }
 }
 
 // Reads arrays with offsets (Nimble ArrayWithOffsets), which store a run of

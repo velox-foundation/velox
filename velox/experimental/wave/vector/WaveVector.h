@@ -226,6 +226,20 @@ class WaveVector {
       const BlockStatus* status = nullptr,
       const Operand* operand = nullptr);
 
+  /// Returns a WaveVector over the data of 'vector', a flat vector of a fixed
+  /// width type other than BOOLEAN or an array of such values. Velox vectors
+  /// made by toVelox() and other vectors whose buffers are in device memory in
+  /// the layout of WaveVector are wrapped without a copy and the result keeps
+  /// their buffers alive. Others are copied to buffers from 'arena' on
+  /// 'stream', and the call waits for the copy. This lets host code use the
+  /// device data of a Wave result that went through Velox operators, e.g. a
+  /// field of a scan column after a join.
+  static std::unique_ptr<WaveVector>
+  fromVelox(const BaseVector& vector, GpuArena& arena, Stream& stream);
+
+  /// Vectors whose values fromVelox() copied in the process. For tests.
+  static int64_t numFromVeloxCopies();
+
   /// Sets 'operand' to point to the buffers of 'this'.
   void toOperand(Operand* operand) const;
 
@@ -249,6 +263,10 @@ class WaveVector {
       memory::MemoryPool* pool,
       int32_t size,
       const std::vector<bool>* selected);
+
+  // Sets the null flags from the nulls of 'vector', which has the size of
+  // 'this', in a buffer of their own. Nothing if 'vector' has no nulls.
+  void setNullFlags(const BaseVector& vector, Stream& stream);
 
   // Returns a view on the null flags of the first 'size' rows as a bitmap.
   // The flags are converted to bits in place.
@@ -281,8 +299,13 @@ class WaveVector {
   // starting at 'null_'
   WaveBufferPtr values_;
 
-  // Nulls, points to the tail of 'values'. nullptr if no nulls.
+  // Nulls, points to the tail of 'values' or into 'nullsBuffer_'. nullptr if
+  // no nulls.
   uint8_t* nulls_{nullptr};
+
+  // Null flags of a vector made by fromVelox() over Velox buffers, whose
+  // nulls are a bitmap.
+  WaveBufferPtr nullsBuffer_;
 
   // If dictionary or if wrapped in a selection, vector of indices into
   // 'values'.
