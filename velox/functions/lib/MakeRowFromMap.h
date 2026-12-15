@@ -26,10 +26,10 @@
 
 namespace facebook::velox::functions {
 
-// Used to create a vector of a given type with default values. For primitive
-// types, it will be set to the c++ default, like 0 for INTEGER and empty string
-// for VARCHAR. For Array/Map they will be set to an empty array or map. Not
-// supported for ROW or UNKNOWN types.
+// Used to create a vector or a Variant of a given type with default values. For
+// primitive types, it will be set to the c++ default, like 0 for INTEGER and
+// empty string for VARCHAR. For Array/Map they will be set to an empty array or
+// map. Not supported for ROW or UNKNOWN types.
 class MakeRowFromMapDefaults {
  public:
   // Returns a vector with flat encoding of the given type and size with default
@@ -57,7 +57,30 @@ class MakeRowFromMapDefaults {
     return result;
   }
 
+  /// Returns the default value of the given type as a Variant. Returns
+  /// std::nullopt for ROW and UNKNOWN, which have no default, and for OPAQUE,
+  /// whose default, a null pointer, cannot be a Variant.
+  static std::optional<Variant> createVariant(const Type& type) {
+    return VELOX_DYNAMIC_TYPE_DISPATCH_ALL(defaultVariant, type.kind());
+  }
+
  private:
+  template <TypeKind ValueKind>
+  static std::optional<Variant> defaultVariant() {
+    if constexpr (
+        TypeTraits<ValueKind>::isPrimitiveType &&
+        ValueKind != TypeKind::UNKNOWN) {
+      return Variant::create<ValueKind>(
+          typename TypeTraits<ValueKind>::NativeType());
+    } else if constexpr (ValueKind == TypeKind::ARRAY) {
+      return Variant::array({});
+    } else if constexpr (ValueKind == TypeKind::MAP) {
+      return Variant::map({});
+    } else {
+      return std::nullopt;
+    }
+  }
+
   template <TypeKind ValueKind>
   static void fillWithDefaultValue(VectorPtr& vector) {
     VELOX_CHECK_NOT_NULL(vector);

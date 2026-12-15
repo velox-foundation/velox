@@ -976,5 +976,24 @@ TEST_F(MakeRowFromMapDefaultsTest, unsupportedTypes) {
       MakeRowFromMapDefaults::createConstant(UNKNOWN(), size, *pool()),
       "Unsupported type for replacing nulls: UNKNOWN");
 }
+
+TEST_F(MakeRowFromMapDefaultsTest, createVariant) {
+  EXPECT_EQ(MakeRowFromMapDefaults::createVariant(*INTEGER()), Variant(0));
+  EXPECT_EQ(
+      MakeRowFromMapDefaults::createVariant(*VARCHAR()),
+      Variant(std::string()));
+  EXPECT_EQ(
+      MakeRowFromMapDefaults::createVariant(*TIMESTAMP()),
+      Variant(Timestamp()));
+  EXPECT_EQ(
+      MakeRowFromMapDefaults::createVariant(*ARRAY(INTEGER())),
+      Variant::array({}));
+  EXPECT_EQ(
+      MakeRowFromMapDefaults::createVariant(*MAP(INTEGER(), VARCHAR())),
+      Variant::map({}));
+  EXPECT_EQ(
+      MakeRowFromMapDefaults::createVariant(*ROW({BIGINT()})), std::nullopt);
+  EXPECT_EQ(MakeRowFromMapDefaults::createVariant(*UNKNOWN()), std::nullopt);
+}
 } // namespace
 } // namespace facebook::velox::functions
