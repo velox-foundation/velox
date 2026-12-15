@@ -39,7 +39,12 @@ struct OffForm {
 /// Returns the forms that must leave everything as it was before the
 /// typed-lanes options: the file, the published statistics and the compress
 /// calls. They are: options untouched (always first), and the typed-lanes
-/// options explicitly unset.
+/// options explicitly unset with the shadow sample rate at 0.
 std::vector<OffForm> offForms();
+
+/// Returns lanes off with a shadow sample rate of 1. The rate creates the
+/// writer's encoding counters, so new statistics are published, but no chunk
+/// takes lanes and nothing is re-encoded: the file must not change.
+OffForm sampleRateWithoutLanes();
 
 } // namespace facebook::nimble::test::options_off

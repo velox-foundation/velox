@@ -25,6 +25,7 @@
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/compression/EncodingStats.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
 
@@ -225,6 +226,19 @@ class Encoding {
     /// other encodings and other compressors are unaffected. Unset (the
     /// default) changes nothing. Levels must be in [1, 9]; the writer checks.
     std::optional<int32_t> fixedBitWidthTypedLanesOpenzlLevel{};
+
+    /// Writer encoding counters, set only by writers that collect them; null
+    /// otherwise, which stops all counting. CompressionEncoder counts each
+    /// payload in them.
+    EncodingStats* encodingStats{nullptr};
+
+    /// Returns what an encoding of 'encodingType' passes to CompressionEncoder
+    /// with each payload, for the counters.
+    PayloadStatsContext payloadStatsContext(EncodingType encodingType) const {
+      PayloadStatsContext statsContext{encodingType};
+      statsContext.stats = encodingStats;
+      return statsContext;
+    }
 
     /// EXPERIMENTATION: Lets SubIntSplit zigzag-delta the stream before
     /// splitting it into bit ranges, keeping whichever form encodes smaller.

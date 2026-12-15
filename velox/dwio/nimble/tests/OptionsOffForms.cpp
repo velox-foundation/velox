@@ -23,8 +23,16 @@ std::vector<OffForm> offForms() {
       {"explicitlyOff",
        [](WriterOptions& options) {
          options.fixedBitWidthTypedLanes = std::nullopt;
+         options.shadowEncodeSampleRate = 0;
        }},
   };
+}
+
+OffForm sampleRateWithoutLanes() {
+  return {"sampleRateWithoutLanes", [](WriterOptions& options) {
+            options.fixedBitWidthTypedLanes = std::nullopt;
+            options.shadowEncodeSampleRate = 1;
+          }};
 }
 
 } // namespace facebook::nimble::test::options_off

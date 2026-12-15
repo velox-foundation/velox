@@ -43,6 +43,13 @@ folly::dynamic FileCloseMetrics::serialize() const {
   obj["fileSize"] = fileSize;
   obj["encodingCpuNs"] = encodingCpuNs;
   obj["encodingWallNs"] = encodingWallNs;
+  if (!encodingCounters.empty()) {
+    folly::dynamic counters = folly::dynamic::object;
+    for (const auto& [name, value] : encodingCounters) {
+      counters[name] = value;
+    }
+    obj["encodingCounters"] = std::move(counters);
+  }
   return obj;
 }
 
