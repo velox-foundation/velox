@@ -18,6 +18,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/parse/ExpressionsParser.h"
 
 namespace facebook::velox::exec::test {
 class AssertQueryBuilder;
@@ -124,6 +125,9 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       return *this;
     }
 
+    /// Sets SQL parse options for every generated plan, including companions.
+    AggregationTester& parseOptions(const parse::ParseOptions& options);
+
     /// Also runs the plans that compute the aggregates with their companion
     /// functions: '_partial', '_merge', '_merge_extract' and '_extract'. These
     /// plans group the partial step by an extra key 'k0', so that the merge
@@ -172,9 +176,8 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
     // Adds the input and the pre-aggregation nodes to 'builder'.
     void addSource(exec::test::PlanBuilder& builder) const;
 
-    // Returns the argument types of each aggregate, as the aggregation over the
-    // input resolves them.
-    std::vector<std::vector<TypePtr>> aggregateArgTypes() const;
+    // Resolves aggregate calls against this check's input and parse options.
+    std::vector<core::AggregationNode::Aggregate> parseAggregates() const;
 
     AggregationTestBase& test_;
     std::vector<RowVectorPtr> inputs_;
@@ -183,12 +186,18 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
     std::vector<std::string> aggregates_;
     std::vector<std::string> projections_;
     std::unordered_map<std::string, std::string> config_;
+    // SQL parse options for this check.
+    parse::ParseOptions parseOptions_;
     CompanionPlans companionPlans_{CompanionPlans::kNone};
     bool streaming_{true};
     bool incremental_{true};
   };
 
  private:
+  // Creates a plan builder using this fixture's pool and the check's options.
+  exec::test::PlanBuilder makePlanBuilder(
+      const parse::ParseOptions& parseOptions);
+
   // Test streaming use case where raw inputs are added after intermediate
   // results. Return the result of aggregates if successful.
   //
@@ -200,6 +209,7 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       const std::function<void(exec::test::PlanBuilder&)>& makeSource,
       const std::vector<std::string>& aggregates,
       const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions,
       const std::vector<std::string>& projections = {});
 
   VectorPtr testStreaming(
@@ -218,7 +228,8 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
   void testIncrementalAggregation(
       const std::function<void(exec::test::PlanBuilder&)>& makeSource,
       const std::vector<std::string>& aggregates,
-      const std::unordered_map<std::string, std::string>& config = {});
+      const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions);
 
   // Runs the plans and checks of AggregationTester over the input that
   // 'makeSource' builds. 'streaming' and 'incremental' enable the checks of
@@ -231,6 +242,7 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       std::function<std::shared_ptr<exec::Task>(
           exec::test::AssertQueryBuilder&)> assertResults,
       const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions,
       bool streaming,
       bool incremental);
 
@@ -243,7 +255,8 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       const std::vector<std::string>& postAggregationProjections,
       std::function<std::shared_ptr<exec::Task>(
           exec::test::AssertQueryBuilder&)> assertResults,
-      const std::unordered_map<std::string, std::string>& config);
+      const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions);
 
   // Runs the plans and checks that each fails with an error that contains
   // 'expectedMessage'.
@@ -253,6 +266,7 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       const std::vector<std::string>& aggregates,
       const std::string& expectedMessage,
       const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions,
       bool streaming);
 
   // Input and companion aggregates that the companion plans are built from.
@@ -267,6 +281,7 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       const std::function<std::shared_ptr<exec::Task>(
           exec::test::AssertQueryBuilder&)>& assertResults,
       const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions,
       bool streaming);
 
   // Runs the companion plans that end with the merge_extract companion and
@@ -276,14 +291,16 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       const std::vector<std::string>& postAggregationProjections,
       const std::function<std::shared_ptr<exec::Task>(
           exec::test::AssertQueryBuilder&)>& assertResults,
-      const std::unordered_map<std::string, std::string>& config);
+      const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions);
 
   // Runs the companion plans that end with the merge companion: partial merges
   // with and without abandoning partial aggregation, which compare partial
   // states.
   void testCompanionMerge(
       const CompanionPlanInputs& inputs,
-      const std::unordered_map<std::string, std::string>& config);
+      const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions);
 
   void testAggregationsImpl(
       std::function<void(exec::test::PlanBuilder&)> makeSource,
@@ -293,6 +310,7 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       std::function<std::shared_ptr<exec::Task>(
           exec::test::AssertQueryBuilder&)> assertResults,
       const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions,
       bool streaming);
 
   void testStreamingAggregationsImpl(
@@ -302,7 +320,8 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       const std::vector<std::string>& postAggregationProjections,
       std::function<std::shared_ptr<exec::Task>(
           exec::test::AssertQueryBuilder&)> assertResults,
-      const std::unordered_map<std::string, std::string>& config);
+      const std::unordered_map<std::string, std::string>& config,
+      const parse::ParseOptions& parseOptions);
 };
 
 /// Runs 'name' over a single group of ('values', 'comparisons') in a row of a
