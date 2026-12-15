@@ -17,6 +17,7 @@
 #pragma once
 
 #include "velox/dwio/common/SelectiveIntegerColumnReader.h"
+#include "velox/dwio/common/StoredValueFilter.h"
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
 #include "velox/dwio/parquet/reader/ParquetData.h"
 #include "velox/dwio/parquet/reader/ParquetTypeWithId.h"
@@ -36,7 +37,22 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
             requestedType,
             params,
             scanSpec,
-            std::move(fileType)) {}
+            std::move(fileType)),
+        needsStoredValueFilter_(
+            !isUnsigned() &&
+            dwio::common::needsStoredValueFilter(
+                *fileType_->type(),
+                *requestedType_)) {
+    if (needsStoredValueFilter_) {
+      formatData_->as<ParquetData>().setStoredValueFilterType(requestedType_);
+    }
+  }
+
+  void resetFilterCaches() override {
+    SelectiveIntegerColumnReader::resetFilterCaches();
+    storedValueFilterSource_ = nullptr;
+    storedValueFilter_.reset();
+  }
 
   bool hasBulkPath() const override {
     if (formatData_->as<ParquetData>().isDeltaBinaryPacked()) {
@@ -72,10 +88,7 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
 
   void getValues(const RowSet& rows, VectorPtr* result) override {
     auto& fileType = static_cast<const ParquetTypeWithId&>(*fileType_);
-    const auto& logicalType = fileType.logicalType_;
-    if (logicalType &&
-        logicalType->getType() == thrift::LogicalType::Type::INTEGER &&
-        !*logicalType->INTEGER()->isSigned()) {
+    if (isUnsigned()) {
       getUnsignedIntValues(rows, requestedType_, result);
     } else {
       getIntValues(rows, requestedType_, result);
@@ -95,7 +108,13 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
         offset,
         rows,
         nullptr);
-    readCommon<IntegerColumnReader, true>(rows);
+    const auto* filter = scanSpec_->filter();
+    if (filter != nullptr && needsStoredValueFilter_) {
+      // The decoder applies the filter to the stored values, before
+      // getValues() rescales them to the requested type.
+      filter = storedValueFilter(*filter);
+    }
+    readCommon<IntegerColumnReader, true>(rows, filter);
     readOffset_ += rows.back() + 1;
   }
 
@@ -105,6 +124,33 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
   }
 
  private:
+  bool isUnsigned() const {
+    const auto& logicalType =
+        static_cast<const ParquetTypeWithId&>(*fileType_).logicalType_;
+    return logicalType &&
+        logicalType->getType() == thrift::LogicalType::Type::INTEGER &&
+        !*logicalType->INTEGER()->isSigned();
+  }
+
+  // Returns the translation of 'filter' to the stored values. Translates only
+  // when the filter of the scan spec changes.
+  const common::Filter* storedValueFilter(const common::Filter& filter) {
+    if (&filter != storedValueFilterSource_) {
+      storedValueFilter_ = dwio::common::toStoredValueFilter(
+          filter, *fileType_->type(), *requestedType_);
+      if (storedValueFilter_ == nullptr) {
+        VELOX_UNSUPPORTED(
+            "Filter {} on Parquet column '{}' of type {} read as {} is not supported",
+            filter.toString(),
+            static_cast<const ParquetTypeWithId&>(*fileType_).name_,
+            fileType_->type()->toString(),
+            requestedType_->toString());
+      }
+      storedValueFilterSource_ = &filter;
+    }
+    return storedValueFilter_.get();
+  }
+
   // Rescales integer or decimal values to match the requested decimal type.
   // For INT->Decimal, fileScale is 0; for Decimal->Decimal, fileScale comes
   // from the file's decimal type.
@@ -164,6 +210,13 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
       }
     }
   }
+  // True if the requested type reads the stored values as different numbers,
+  // see dwio::common::needsStoredValueFilter(). False for unsigned integers:
+  // getUnsignedIntValues() does not rescale them.
+  const bool needsStoredValueFilter_;
+  // The scan spec filter that 'storedValueFilter_' translates.
+  const common::Filter* storedValueFilterSource_{nullptr};
+  std::unique_ptr<common::Filter> storedValueFilter_;
 };
 
 } // namespace facebook::velox::parquet

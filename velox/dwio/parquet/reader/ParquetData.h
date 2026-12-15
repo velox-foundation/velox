@@ -103,6 +103,13 @@ class ParquetData : public dwio::common::FormatData {
     return reader_.get();
   }
 
+  /// Sets the type the column values are read as if a filter on them must be
+  /// translated to the stored values, see
+  /// dwio::common::needsStoredValueFilter().
+  void setStoredValueFilterType(TypePtr type) {
+    storedValueFilterType_ = std::move(type);
+  }
+
   // Reads null flags for 'numValues' next top level rows. The first
   // 'numValues' bits of 'nulls' are set and the reader is advanced by
   // numValues'.
@@ -241,6 +248,7 @@ class ParquetData : public dwio::common::FormatData {
   int64_t rowsInRowGroup_;
   dwio::common::ColumnRuntimeStats& stats_;
   const tz::TimeZone* sessionTimezone_;
+  TypePtr storedValueFilterType_;
   std::unique_ptr<PageReader> reader_;
 
   // Nulls derived from leaf repdefs for non-leaf readers.
