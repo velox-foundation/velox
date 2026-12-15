@@ -186,7 +186,8 @@ uint64_t ColumnReader::skip(uint64_t numValues) {
   if (notNullDecoder_) {
     // page through the values that we want to skip
     // and count how many are non-null
-    std::array<char, BUFFER_SIZE + simd::kPadding> buffer;
+    // The boolean decoder writes 'buffer' 64 bits at a time.
+    alignas(uint64_t) std::array<char, BUFFER_SIZE + simd::kPadding> buffer;
     constexpr auto bitCount = BUFFER_SIZE * 8;
     uint64_t remaining = numValues;
     while (remaining > 0) {

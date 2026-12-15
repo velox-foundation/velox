@@ -67,7 +67,8 @@ uint64_t DwrfData::skipNulls(uint64_t numValues, bool /*nullsOnly*/) {
   constexpr uint64_t kBufferBytes = 1024;
   constexpr auto kBitCount = kBufferBytes * 8;
   const auto countNulls = [](ByteRleDecoder& decoder, size_t size) {
-    char buffer[kBufferBytes + simd::kPadding];
+    // The boolean decoder writes 'buffer' 64 bits at a time.
+    alignas(uint64_t) char buffer[kBufferBytes + simd::kPadding];
     decoder.next(Padded<char>::assumePadded(buffer), size, nullptr);
     return bits::countNulls(reinterpret_cast<const uint64_t*>(buffer), 0, size);
   };

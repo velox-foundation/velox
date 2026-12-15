@@ -133,9 +133,9 @@ class ByteRleDecoder {
    * @param nulls If the pointer is null, all values are read. If the
    *    pointer is not null, positions that are true are skipped.
    *
-   * Alignment: 'nulls' must be 8-byte aligned. 'data' need not be aligned:
-   * only the BMI2 path of bits::scatterBits, which runs on x86 alone, reads and
-   * rewrites it as uint64_t words at byte offsets.
+   * Alignment: 'nulls' must be 8-byte aligned. For BooleanRleDecoder, 'data'
+   * must be 8-byte aligned too: it shifts bits left over from the previous
+   * call into 'data' 64 bits at a time.
    * Padding: simd::kPadding bytes after 'data' and 'nulls'.
    * BooleanRleDecoder scatters its values around the nulls, which reads 'nulls'
    * and reads and rewrites 'data' 64 bits at a time past their ends.
