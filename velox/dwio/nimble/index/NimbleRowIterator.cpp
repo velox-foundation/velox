@@ -150,6 +150,8 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
             .decodeExecutor = decodeExecutor_.get(),
             .maxDecodeParallelism = options.maxDecodeParallelism,
             .minStreamsPerDecodeTask = options.minStreamsPerDecodeTask},
+        decompressionCache_{options.decompressionCache},
+        decompressionCacheCounters_{options.decompressionCacheCounters},
         iobufFactory_{createIOBufFactory(*pool_)} {}
 
   StripeMaterializer(const StripeMaterializer&) = delete;
@@ -297,13 +299,18 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
         &cacheEncodingView);
     auto options = encodingOptions_;
     options.cacheEncodingView = cacheEncodingView;
-    options.bufferPool = &decoder.bufferPool;
+    options.bufferPool =
+        decompressionCache_ != nullptr ? nullptr : &decoder.bufferPool;
     const auto streamBufferHolders = zeroCopyStrings_
         ? makeStreamBufferHolders(
               stripe.streams,
               decoder.streamReader.stringStreams(),
               stripe.dataHandle)
         : std::vector<velox::BufferPtr>{};
+    decoder.streamReader.setDecompressionCache(
+        decompressionCache_.get(),
+        stripe.selection.stripeIndex,
+        decompressionCacheCounters_);
     decoder.streamReader.setStreams(
         stripe.streams, streamBufferHolders, /*alphabets=*/{}, options);
     decoder.cachesEncodingViews = cacheEncodingView;
@@ -448,6 +455,10 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   // Configures the stream reader to decode the fields of a stripe in parallel
   // on 'decodeExecutor_'.
   const StreamReader::Options readerOptions_;
+  // Optional shared decompression cache for stream chunks and encodings.
+  const std::shared_ptr<DecompressionCache> decompressionCache_;
+  // Optional per-iterator counters for decompression-cache operations.
+  const std::shared_ptr<DecompressionCacheCounters> decompressionCacheCounters_;
   // Allocates the storage of the entries from the pool.
   folly::IOBufFactory iobufFactory_;
   // Counts the rows decoded from the selected rows of stripes.

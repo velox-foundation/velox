@@ -43,6 +43,7 @@
 #include "velox/dwio/nimble/common/SharedDictionaryConfig.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/common/tests/TestUtils.h"
+#include "velox/dwio/nimble/compression/DecompressionCache.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
@@ -2043,6 +2044,153 @@ TEST_P(NimbleRowIteratorTest, rowIteratorSeekCountsSkippedStripes) {
   EXPECT_FALSE(iterator.valid());
   EXPECT_EQ(dataIoStats_->read().count() - dataReadsBefore, 1);
   EXPECT_EQ(iterator.stats().numSkippedStripes, 1);
+}
+
+// Point lookups on compressed stripes populate the shared decompression cache
+// on the first read and reuse cached decompressed payloads across resets;
+// lookupOnlyDecompressionCache hits existing entries without inserting new
+// ones.
+TEST_P(NimbleRowIteratorTest, decompressionCacheReusesDecompressedChunks) {
+  class MapDecompressionCache final : public DecompressionCache {
+   public:
+    velox::BufferPtr lookup(
+        const Key& key,
+        const std::shared_ptr<DecompressionCacheCounters>& /*counters*/ = {})
+        override {
+      struct StringReleaser {
+        std::shared_ptr<const std::string> payload;
+        void addRef() const {}
+        void release() const {}
+      };
+      const auto serialized = encodeKey(key);
+      std::lock_guard<std::mutex> lock{mutex_};
+      const auto it = entries_.find(serialized);
+      if (it == entries_.end()) {
+        ++misses;
+        return nullptr;
+      }
+      ++hits;
+      return velox::BufferView<StringReleaser>::create(
+          reinterpret_cast<const uint8_t*>(it->second->data()),
+          it->second->size(),
+          StringReleaser{it->second});
+    }
+
+    bool insert(const Key& key, std::string_view payload) override {
+      const auto serialized = encodeKey(key);
+      std::lock_guard<std::mutex> lock{mutex_};
+      const auto [_, inserted] = entries_.emplace(
+          serialized, std::make_shared<const std::string>(payload));
+      if (inserted) {
+        ++insertions;
+      }
+      return inserted;
+    }
+
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> insertions{0};
+
+   private:
+    static std::string encodeKey(const Key& key) {
+      return fmt::format(
+          "{}:{}:{}:{}:{}:{}:{}:{}",
+          key.stripe,
+          key.stream,
+          key.chunkOffset,
+          key.offset,
+          key.length,
+          static_cast<uint8_t>(key.compressionType),
+          static_cast<uint8_t>(key.dataType),
+          key.encodingType);
+    }
+
+    std::mutex mutex_;
+    folly::F14FastMap<std::string, std::shared_ptr<const std::string>> entries_;
+  };
+
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", VARCHAR()}});
+  const int64_t numRowsPerBatch = 1'000;
+  std::vector<velox::RowVectorPtr> batches;
+  for (int64_t batch = 0; batch < 2; ++batch) {
+    std::vector<int64_t> keys;
+    std::vector<std::string> values;
+    keys.reserve(numRowsPerBatch);
+    values.reserve(numRowsPerBatch);
+    for (int64_t i = 0; i < numRowsPerBatch; ++i) {
+      const int64_t key = batch * numRowsPerBatch + i;
+      keys.push_back(key);
+      values.push_back(
+          fmt::format(
+              "row-{:06d}-{}",
+              key,
+              std::string(64, static_cast<char>('a' + (key % 4)))));
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        {"key", "value"},
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->flatVector<std::string>(values)}));
+  }
+
+  // Write compressed ZSTD stripes via the standard fixture helper.
+  writeStripeKeyStreamData(batches, /*enableStreamChecksums=*/false);
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+
+  auto cache = std::make_shared<MapDecompressionCache>();
+  auto counters = std::make_shared<DecompressionCacheCounters>();
+  NimbleIterator::Options options;
+  options.forGet = true;
+  options.decompressionCache = cache;
+  options.decompressionCacheCounters = counters;
+  // First lookup in stripe 0 populates the cache.
+  const auto lookupKey = [&](const NimbleIterator::Options& iterOptions,
+                             int64_t key) {
+    TestNimbleIterator iter{createRowIterator(projectedSubfields, iterOptions)};
+    const auto bounds = makePointLookup(rowType, {"key"}, key);
+    iter.seek(bounds);
+    ASSERT_TRUE(iter.valid());
+    EXPECT_EQ(iter.key(), bounds.lowerKey.value());
+    const auto expected = fmt::format(
+        "row-{:06d}-{}",
+        key,
+        std::string(64, static_cast<char>('a' + (key % 4))));
+    expectVectorRows(
+        velox::row::CompactRow::deserialize(
+            {iter.value()}, ROW("value", VARCHAR()), leafPool_.get()),
+        vectorMaker_->rowVector(
+            {"value"}, {vectorMaker_->flatVector<std::string>({expected})}));
+  };
+
+  lookupKey(options, 10);
+  const auto insertionsAfterFirst = cache->insertions.load();
+  ASSERT_GT(insertionsAfterFirst, 0);
+  EXPECT_EQ(cache->hits.load(), 0);
+  EXPECT_EQ(counters->insertions.load(), insertionsAfterFirst);
+  EXPECT_GT(counters->misses.load(), 0);
+  EXPECT_GT(counters->decompressions.load(), 0);
+  EXPECT_GT(counters->decompressedBytes.load(), 0);
+
+  // A new iterator reading stripe 0 hits the shared cache with no new
+  // insertions.
+  const auto decompressionsAfterFirst = counters->decompressions.load();
+  lookupKey(options, 42);
+  EXPECT_GT(cache->hits.load(), 0);
+  EXPECT_GT(counters->hits.load(), 0);
+  EXPECT_EQ(cache->insertions.load(), insertionsAfterFirst);
+  EXPECT_EQ(counters->decompressions.load(), decompressionsAfterFirst);
+
+  // A lookup-only wrapper hits stripe 0 but does not admit stripe 1.
+  NimbleIterator::Options lookupOnlyOptions;
+  lookupOnlyOptions.forGet = true;
+  lookupOnlyOptions.decompressionCache = lookupOnlyDecompressionCache(cache);
+  const auto hitsBefore = cache->hits.load();
+  lookupKey(lookupOnlyOptions, 100);
+  EXPECT_GT(cache->hits.load(), hitsBefore);
+  EXPECT_EQ(cache->insertions.load(), insertionsAfterFirst);
+
+  lookupKey(lookupOnlyOptions, numRowsPerBatch + 10);
+  EXPECT_EQ(cache->insertions.load(), insertionsAfterFirst);
 }
 
 INSTANTIATE_TEST_SUITE_P(

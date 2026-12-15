@@ -40,6 +40,8 @@
 
 namespace facebook::nimble {
 
+class DecompressionCache;
+struct DecompressionCacheCounters;
 class EncodingView;
 class FieldReader;
 class FieldReaderFactory;
@@ -259,6 +261,17 @@ class StreamReader {
   /// decode into.
   void reset();
 
+  /// Configures an optional shared decompression cache for the next bound
+  /// stripe. The cache must outlive the stripe binding.
+  void setDecompressionCache(
+      DecompressionCache* cache,
+      uint32_t stripeIndex,
+      std::shared_ptr<DecompressionCacheCounters> counters = {}) {
+    decompressionCache_ = cache;
+    stripeIndex_ = stripeIndex;
+    decompressionCacheCounters_ = std::move(counters);
+  }
+
   /// Returns the counters of the field readers of this reader, across the
   /// stripes that it read.
   const FieldReader::Stats& stats() const {
@@ -433,6 +446,15 @@ class StreamReader {
 
   // Set while a stripe is bound to cachedReader_.
   bool streamsBound_{false};
+
+  // Optional shared decompression cache and stripe/stream/chunk coordinates
+  // used while binding compressed chunks and encodings.
+  DecompressionCache* decompressionCache_{nullptr};
+  std::shared_ptr<DecompressionCacheCounters> decompressionCacheCounters_;
+  uint32_t stripeIndex_{0};
+  uint32_t currentStreamIndex_{0};
+  uint32_t currentChunkIndex_{0};
+  std::vector<uint64_t> loadedChunkOffsets_;
 };
 
 } // namespace facebook::nimble

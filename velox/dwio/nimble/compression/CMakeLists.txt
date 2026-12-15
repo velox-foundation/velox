@@ -15,6 +15,8 @@ add_library(
   nimble_compression
   Compression.cpp
   CompressionPolicy.cpp
+  DecompressionCache.cpp
+  DecompressionCache.h
   Lz4Compressor.cpp
   OpenZLCompressor.cpp
   ZstdCompressor.cpp

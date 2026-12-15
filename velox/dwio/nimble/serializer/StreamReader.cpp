@@ -29,6 +29,7 @@
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/compression/Compression.h"
+#include "velox/dwio/nimble/compression/DecompressionCache.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/reader/FieldReader.h"
 #include "velox/dwio/nimble/serializer/EncodingViewDecoder.h"
@@ -506,6 +507,19 @@ std::unique_ptr<EncodingView> StreamReader::makeEncodingView(
   SCOPE_EXIT {
     options_.inputStringBuffer = nullptr;
   };
+  const uint64_t chunkOffset = currentChunkIndex_ < loadedChunkOffsets_.size()
+      ? loadedChunkOffsets_[currentChunkIndex_++]
+      : 0;
+  std::optional<DecompressionCacheScope> scope;
+  if (decompressionCache_ != nullptr) {
+    scope.emplace(
+        *decompressionCache_,
+        stripeIndex_,
+        currentStreamIndex_,
+        chunkOffset,
+        encoding,
+        decompressionCacheCounters_);
+  }
   return rebindEncodingView(std::move(view), encoding, pool_, options_);
 }
 
@@ -557,6 +571,8 @@ void StreamReader::loadChunks(std::string_view stream, size_t streamIndex) {
   const bool stringStream = stringStreams_[streamIndex];
   loadedChunks_.clear();
   loadedChunkBufferHolders_.clear();
+  loadedChunkOffsets_.clear();
+  uint64_t chunkOffset = 0;
   while (!stream.empty()) {
     NIMBLE_CHECK_FILE_GE(
         stream.size(), kChunkHeaderSize, "Truncated chunk header in stream");
@@ -567,6 +583,9 @@ void StreamReader::loadChunks(std::string_view stream, size_t streamIndex) {
         length, stream.size(), "Chunk data exceeds stream boundary");
     const auto payload = stream.substr(0, length);
     stream.remove_prefix(length);
+    const uint64_t thisChunkOffset = chunkOffset;
+    chunkOffset += kChunkHeaderSize + length;
+    loadedChunkOffsets_.push_back(thisChunkOffset);
     const bool compressed = compressionType != CompressionType::Uncompressed;
     if (!compressed) {
       loadedChunks_.push_back(payload);
@@ -577,6 +596,16 @@ void StreamReader::loadChunks(std::string_view stream, size_t streamIndex) {
               compressionType == CompressionType::Lz4,
           "Unsupported chunk compression type: {}",
           compressionType);
+      std::optional<DecompressionCacheScope> scope;
+      if (decompressionCache_ != nullptr) {
+        scope.emplace(
+            *decompressionCache_,
+            stripeIndex_,
+            static_cast<uint32_t>(streamIndex),
+            thisChunkOffset,
+            payload,
+            decompressionCacheCounters_);
+      }
       auto decompressed = Compression::uncompress(
           // @lint-ignore NULLSAFECLANG nullable-dereference
           *pool_,
@@ -609,6 +638,8 @@ void StreamReader::bindStream(
     size_t streamIndex,
     const SharedDictionaryAlphabets& alphabets,
     const std::function<void()>& bindDecoder) {
+  currentStreamIndex_ = static_cast<uint32_t>(streamIndex);
+  currentChunkIndex_ = 0;
   loadChunks(stream, streamIndex);
 
   // Gives the views of the stream's chunks buffers to decode strings into
