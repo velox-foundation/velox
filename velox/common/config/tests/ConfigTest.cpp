@@ -376,7 +376,7 @@ TEST_F(ConfigTest, capacityConversion) {
       const auto& unitStrs = unitStrLookup[units[i].first];
       for (int32_t k = 0; k < unitStrs.size(); k++) {
         ASSERT_EQ(
-            toCapacity(
+            tryToCapacity(
                 std::string(std::to_string(testNumber) + unitStrs[k]),
                 units[j].first)
                 .value(),
@@ -386,16 +386,16 @@ TEST_F(ConfigTest, capacityConversion) {
   }
 }
 
-TEST_F(ConfigTest, toCapacity) {
-  EXPECT_EQ(toCapacity(" 1.5 kB ", CapacityUnit::BYTE).value(), 1536);
-  EXPECT_EQ(toCapacity("0GB", CapacityUnit::BYTE).value(), 0);
-  EXPECT_EQ(toCapacity("0.5B", CapacityUnit::BYTE).value(), 0);
-  EXPECT_EQ(toCapacity("1.5KB", CapacityUnit::KILOBYTE).value(), 1);
-  EXPECT_EQ(toCapacity("1.5MB", CapacityUnit::KILOBYTE).value(), 1536);
+TEST_F(ConfigTest, tryToCapacity) {
+  EXPECT_EQ(tryToCapacity(" 1.5 kB ", CapacityUnit::BYTE).value(), 1536);
+  EXPECT_EQ(tryToCapacity("0GB", CapacityUnit::BYTE).value(), 0);
+  EXPECT_EQ(tryToCapacity("0.5B", CapacityUnit::BYTE).value(), 0);
+  EXPECT_EQ(tryToCapacity("1.5KB", CapacityUnit::KILOBYTE).value(), 1);
+  EXPECT_EQ(tryToCapacity("1.5MB", CapacityUnit::KILOBYTE).value(), 1536);
 
   // The largest double below 2^64 is still in range.
   EXPECT_EQ(
-      toCapacity("18446744073709549568B", CapacityUnit::BYTE).value(),
+      tryToCapacity("18446744073709549568B", CapacityUnit::BYTE).value(),
       18446744073709549568ULL);
 }
 
@@ -406,12 +406,21 @@ TEST_F(ConfigTest, invalidCapacity) {
            {"1 XB", "Invalid capacity unit 'XB'"},
            {"16384PB", "Capacity out of range"},
            {"18446744073709551616B", "Capacity out of range"}}) {
-    const auto result = toCapacity(value, CapacityUnit::BYTE);
+    const auto result = tryToCapacity(value, CapacityUnit::BYTE);
     ASSERT_TRUE(result.hasError());
     EXPECT_EQ(result.error().code(), StatusCode::kUserError);
     EXPECT_EQ(result.error().message(), reason);
   }
 }
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+TEST_F(ConfigTest, legacyToCapacity) {
+  const uint64_t capacity = toCapacity(" 1.5 kB ", CapacityUnit::BYTE);
+  EXPECT_EQ(capacity, 1536);
+  VELOX_ASSERT_USER_THROW(
+      toCapacity("10XB", CapacityUnit::BYTE), "Invalid capacity unit 'XB'");
+}
+#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
 
 TEST_F(ConfigTest, durationConversion) {
   folly::Random::DefaultGenerator rng;

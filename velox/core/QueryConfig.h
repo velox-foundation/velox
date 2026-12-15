@@ -1228,7 +1228,7 @@ class QueryConfig {
       "",
       "Regex to match memory pools for allocation callsite tracking.")
 
-  /// Warning threshold in bytes for debug memory pools. Uses toCapacity
+  /// Warning threshold in bytes for debug memory pools. Uses tryToCapacity
   /// for parsing.
   VELOX_QUERY_CONFIG_PROPERTY(
       kDebugMemoryPoolWarnThresholdBytes,

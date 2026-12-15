@@ -59,7 +59,7 @@ uint64_t orcWriterMaxStripeSize(
     const config::ConfigBase& config,
     const config::ConfigBase& session) {
   static const auto kDefaultStripeSize =
-      config::toCapacity(
+      config::tryToCapacity(
           dwrf::Config::kOrcWriterMaxStripeSizeSessionProperty::defaultValue,
           config::CapacityUnit::BYTE)
           .value();
@@ -77,7 +77,7 @@ uint64_t orcWriterMaxDictionaryMemory(
     const config::ConfigBase& session) {
   using Property = dwrf::Config::kOrcWriterMaxDictionaryMemorySessionProperty;
   static const auto kDefaultDictionaryMemory =
-      config::toCapacity(Property::defaultValue, config::CapacityUnit::BYTE)
+      config::tryToCapacity(Property::defaultValue, config::CapacityUnit::BYTE)
           .value();
   return session
       .getLegacyWithFallback<uint64_t>(

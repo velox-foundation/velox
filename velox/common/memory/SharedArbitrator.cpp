@@ -52,7 +52,7 @@ uint64_t getCapacityConfig(
           std::string(key), config::toCapacityBytes)) {
     return *capacity;
   }
-  return config::toCapacity(
+  return config::tryToCapacity(
              std::string(defaultValue), config::CapacityUnit::BYTE)
       .value();
 }

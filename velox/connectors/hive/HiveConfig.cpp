@@ -134,7 +134,7 @@ std::string HiveConfig::writeFileCreateConfig() const {
 uint64_t HiveConfig::sortWriterMaxOutputBytes(
     const config::ConfigBase* session) const {
   static const auto kDefaultOutputBytes =
-      config::toCapacity(
+      config::tryToCapacity(
           kSortWriterMaxOutputBytesSessionProperty::defaultValue,
           config::CapacityUnit::BYTE)
           .value();
@@ -178,7 +178,8 @@ uint64_t HiveConfig::maxTargetFileSizeBytes(
       ->getLegacyWithFallback<uint64_t>(
           sessionKey, *config_, configKey, config::toCapacityBytes)
       .value_or(
-          config::toCapacity(defaultValue, config::CapacityUnit::BYTE).value());
+          config::tryToCapacity(defaultValue, config::CapacityUnit::BYTE)
+              .value());
 }
 
 } // namespace facebook::velox::connector::hive

@@ -58,7 +58,7 @@ double bytesPerCapacityUnit(CapacityUnit unit) {
 
 VELOX_DEFINE_ENUM_NAME(CapacityUnit, capacityUnitNames);
 
-Expected<uint64_t> toCapacity(const std::string& from, CapacityUnit to) {
+Expected<uint64_t> tryToCapacity(const std::string& from, CapacityUnit to) {
   static const RE2 kPattern(R"(^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]+)\s*$)");
   double value;
   std::string unit;

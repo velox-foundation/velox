@@ -106,7 +106,7 @@ std::optional<std::string> S3Config::endpointRegion() const {
 
 size_t S3Config::minPartSize() const {
   const auto& value = config_.find(Keys::kMultipartMinPartSize)->second.value();
-  auto capacity = config::toCapacity(value, config::CapacityUnit::BYTE);
+  auto capacity = config::tryToCapacity(value, config::CapacityUnit::BYTE);
   VELOX_USER_CHECK(
       capacity.hasValue(),
       "Invalid capacity value '{}': {}",

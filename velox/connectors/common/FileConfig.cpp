@@ -89,7 +89,7 @@ const std::vector<config::ConfigProperty>& FileConfig::registeredProperties() {
 int32_t FileConfig::maxCoalescedDistanceBytes(
     const config::ConfigBase* session) const {
   static const auto kDefaultDistance =
-      config::toCapacity(
+      config::tryToCapacity(
           kMaxCoalescedDistanceSessionProperty::defaultValue,
           config::CapacityUnit::BYTE)
           .value();

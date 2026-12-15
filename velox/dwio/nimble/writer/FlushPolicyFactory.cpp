@@ -68,9 +68,9 @@ TestFlushPolicy::Options parseTestRandomConfig(const ConfigEntries& entries) {
     } else if (key == "flush_stripe_probability") {
       options.flushStripeProbability = parseValue<double>(key, value);
     } else if (key == "max_stripe_physical_size") {
-      // velox::config::toCapacity parses a binary byte size with an embedded,
-      // case-insensitive KB/MB/GB suffix (e.g. "128MB").
-      auto capacity = velox::config::toCapacity(
+      // velox::config::tryToCapacity parses a binary byte size with an
+      // embedded, case-insensitive KB/MB/GB suffix (e.g. "128MB").
+      auto capacity = velox::config::tryToCapacity(
           std::string(value), velox::config::CapacityUnit::BYTE);
       NIMBLE_USER_CHECK(
           capacity.hasValue(),

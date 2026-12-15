@@ -170,7 +170,7 @@ class Config : public config::ConfigBase {
       const config::ConfigBase& connectorConfig,
       const config::ConfigBase& session) {
     static const auto kDefaultDistance =
-        config::toCapacity(
+        config::tryToCapacity(
             kOrcMaxCoalesceDistanceSessionProperty::defaultValue,
             config::CapacityUnit::BYTE)
             .value();

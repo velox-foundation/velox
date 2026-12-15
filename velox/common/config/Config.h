@@ -43,13 +43,23 @@ VELOX_DECLARE_ENUM_NAME(CapacityUnit);
 
 /// Converts a capacity string to the specified unit, returning a user error
 /// status for malformed input, unknown units, or an out-of-range result.
-Expected<uint64_t> toCapacity(const std::string& from, CapacityUnit to);
+Expected<uint64_t> tryToCapacity(const std::string& from, CapacityUnit to);
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+/// Legacy throwing converter. Use tryToCapacity instead.
+/// Remove once Prestissimo has migrated.
+inline uint64_t toCapacity(const std::string& from, CapacityUnit to) {
+  auto result = tryToCapacity(from, to);
+  VELOX_USER_CHECK(result.hasValue(), "{}: {}", result.error().message(), from);
+  return result.value();
+}
+#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
 
 /// Converter for IConfig::get that parses a capacity in bytes, e.g. "64MB".
 inline Expected<uint64_t> toCapacityBytes(
     const std::string&,
     const std::string& value) {
-  return toCapacity(value, CapacityUnit::BYTE);
+  return tryToCapacity(value, CapacityUnit::BYTE);
 }
 
 std::chrono::duration<double> toDuration(const std::string& str);
