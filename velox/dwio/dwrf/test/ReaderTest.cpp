@@ -2438,14 +2438,13 @@ TEST_F(TestReader, seekToRow) {
       {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
        {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}});
   auto schema = asRowType(batches.front()->type());
-  auto [writer, reader] =
-      createWriterReader(batches, pool(), dataIoStats_, metadataIoStats_);
-  ASSERT_EQ(reader->getNumberOfStripes(), 2);
-
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
   scanSpec->addAllChildFields(*schema);
+  auto [writer, reader] = createWriterReader(
+      batches, scanSpec, pool(), dataIoStats_, metadataIoStats_);
+  ASSERT_EQ(reader->getNumberOfStripes(), 2);
+
   RowReaderOptions options;
-  options.setScanSpec(scanSpec);
   auto rowReader = reader->createDwrfRowReader(options);
   auto result = BaseVector::create(schema, 0, pool());
 
@@ -2478,13 +2477,12 @@ TEST_F(TestReader, seekToRow) {
 TEST_F(TestReader, seekToRowAfterDeletedBatch) {
   auto batches = createBatches({{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}});
   auto schema = asRowType(batches.front()->type());
-  auto [writer, reader] =
-      createWriterReader(batches, pool(), dataIoStats_, metadataIoStats_);
-
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
   scanSpec->addAllChildFields(*schema);
+  auto [writer, reader] = createWriterReader(
+      batches, scanSpec, pool(), dataIoStats_, metadataIoStats_);
+
   RowReaderOptions options;
-  options.setScanSpec(scanSpec);
   auto rowReader = reader->createDwrfRowReader(options);
   auto result = BaseVector::create(schema, 0, pool());
 
@@ -2505,18 +2503,17 @@ TEST_F(TestReader, seekToRowWithStrideFilter) {
       4000, [](auto row) { return row < 1000 || row >= 3000; })});
   auto config = std::make_shared<Config>();
   config->set(Config::ROW_INDEX_STRIDE, 1000u);
-  auto [writer, reader] = createWriterReader(
-      {input}, pool(), dataIoStats_, metadataIoStats_, config, [] {
-        return std::make_unique<RowThresholdFlushPolicy>(2000);
-      });
-  ASSERT_EQ(reader->getNumberOfStripes(), 2);
-
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
   scanSpec->addAllChildFields(*asRowType(input->type()));
   scanSpec->childByName("c0")->setFilter(
       std::make_unique<common::BigintRange>(1, 1, false));
+  auto [writer, reader] = createWriterReader(
+      {input}, scanSpec, pool(), dataIoStats_, metadataIoStats_, config, [] {
+        return std::make_unique<RowThresholdFlushPolicy>(2000);
+      });
+  ASSERT_EQ(reader->getNumberOfStripes(), 2);
+
   RowReaderOptions options;
-  options.setScanSpec(scanSpec);
   auto rowReader = reader->createDwrfRowReader(options);
   auto result = BaseVector::create(input->type(), 0, pool());
   ASSERT_EQ(rowReader->next(2, result), 2);
