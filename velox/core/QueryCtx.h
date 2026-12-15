@@ -392,6 +392,19 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
     return spillExecutor_;
   }
 
+  /// Sets the pool the query's spilling operators allocate spill write
+  /// buffers, runs and extracted vectors from, instead of the process-wide
+  /// spill pool (see common::SpillConfig::pool): a thread-safe leaf. Set
+  /// before any of the query's tasks is created.
+  void setSpillPool(std::shared_ptr<memory::MemoryPool> pool) {
+    VELOX_CHECK(pool == nullptr || pool->threadSafe());
+    spillPool_ = std::move(pool);
+  }
+
+  const std::shared_ptr<memory::MemoryPool>& spillPool() const {
+    return spillPool_;
+  }
+
   const std::string& queryId() const {
     return queryId_;
   }
@@ -583,6 +596,7 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
   const std::string queryId_;
   folly::Executor* const executor_{nullptr};
   folly::Executor* const spillExecutor_{nullptr};
+  std::shared_ptr<memory::MemoryPool> spillPool_;
   cache::AsyncDataCache* const cache_;
 
   std::unordered_map<std::string, std::shared_ptr<config::ConfigBase>>

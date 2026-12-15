@@ -206,7 +206,7 @@ std::optional<common::SpillConfig> DriverCtx::makeSpillConfig(
     }
   }
 
-  return common::SpillConfig(
+  auto config = common::SpillConfig(
       std::move(getSpillDirPathCb),
       std::move(updateAndCheckSpillLimitCb),
       spillFilePrefix,
@@ -228,6 +228,8 @@ std::optional<common::SpillConfig> DriverCtx::makeSpillConfig(
           : std::nullopt,
       fileCreateConfig,
       queryConfig.windowSpillMinReadBatchRows());
+  config.pool = task->queryCtx()->spillPool().get();
+  return config;
 }
 
 std::atomic_uint64_t BlockingState::numBlockedDrivers_{0};

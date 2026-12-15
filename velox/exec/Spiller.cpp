@@ -62,7 +62,7 @@ SpillerBase::SpillerBase(
           spillConfig->writeBufferSize,
           spillConfig->compressionKind,
           spillConfig->prefixSortConfig,
-          memory::spillMemoryPool(),
+          spillPool(spillConfig),
           spillStats,
           spillConfig->fileCreateConfig) {
   if (container_ != nullptr) {
@@ -247,7 +247,7 @@ void SpillerBase::ensureSorted(SpillRun& run) {
           container_,
           compareFlags_,
           state_.prefixSortConfig().value(),
-          memory::spillMemoryPool(),
+          state_.pool(),
           run.rows);
     }
 
@@ -292,8 +292,8 @@ void SpillerBase::extractSpill(
     folly::Range<char**> rows,
     RowVectorPtr& resultPtr) {
   if (resultPtr == nullptr) {
-    resultPtr = BaseVector::create<RowVector>(
-        rowType_, rows.size(), memory::spillMemoryPool());
+    resultPtr =
+        BaseVector::create<RowVector>(rowType_, rows.size(), state_.pool());
   } else {
     resultPtr->prepareForReuse();
     resultPtr->resize(rows.size());
@@ -376,7 +376,7 @@ void SpillerBase::finalizeSpill() {
 SpillerBase::SpillRun& SpillerBase::createOrGetSpillRun(
     const SpillPartitionId& id) {
   if (!spillRuns_.contains(id)) [[unlikely]] {
-    spillRuns_.emplace(id, SpillRun(*memory::spillMemoryPool()));
+    spillRuns_.emplace(id, SpillRun(*state_.pool()));
   }
   return spillRuns_.at(id);
 }

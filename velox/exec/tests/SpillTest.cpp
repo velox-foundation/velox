@@ -1989,6 +1989,26 @@ TEST_P(SpillTest, gatherMerge) {
   gatherMergeTest(1234, 10, 100, true);
 }
 
+TEST_P(SpillTest, spillPoolOverride) {
+  EXPECT_EQ(spillPool(nullptr), memory::spillMemoryPool());
+  common::SpillConfig config;
+  EXPECT_EQ(spillPool(&config), memory::spillMemoryPool());
+
+  auto customPool = memory::memoryManager()->addLeafPool(
+      "custom_spill_pool", /*threadSafe=*/true);
+  config.pool = customPool.get();
+  EXPECT_EQ(spillPool(&config), customPool.get());
+
+  auto queryCtx = core::QueryCtx::create();
+  EXPECT_EQ(queryCtx->spillPool(), nullptr);
+  queryCtx->setSpillPool(customPool);
+  EXPECT_EQ(queryCtx->spillPool(), customPool);
+
+  auto nonThreadSafePool = memory::memoryManager()->addLeafPool(
+      "non_thread_safe_spill_pool", /*threadSafe=*/false);
+  VELOX_ASSERT_THROW(queryCtx->setSpillPool(nonThreadSafePool), "");
+}
+
 VELOX_INSTANTIATE_TEST_SUITE_P(
     SpillTestSuite,
     SpillTest,

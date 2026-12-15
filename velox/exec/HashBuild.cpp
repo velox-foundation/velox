@@ -1545,8 +1545,8 @@ void HashBuildSpiller::extractSpill(
     folly::Range<char**> rows,
     facebook::velox::RowVectorPtr& resultPtr) {
   if (resultPtr == nullptr) {
-    resultPtr = BaseVector::create<RowVector>(
-        rowType_, rows.size(), memory::spillMemoryPool());
+    resultPtr =
+        BaseVector::create<RowVector>(rowType_, rows.size(), writePool());
   } else {
     resultPtr->prepareForReuse();
     resultPtr->resize(rows.size());
