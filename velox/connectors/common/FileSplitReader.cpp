@@ -804,6 +804,8 @@ void FileSplitReader::configureRowReaderOptions(
         fileConfig->nimbleDictionaryAwareReads(sessionProperties));
     rowReaderOptions.setNimbleScanFastPath(
         fileConfig->nimbleScanFastPath(sessionProperties));
+    rowReaderOptions.setNimbleIndexLookupEncodingView(
+        fileConfig->nimbleIndexLookupEncodingView(sessionProperties));
   }
 }
 
