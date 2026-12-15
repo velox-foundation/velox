@@ -120,7 +120,7 @@ Separate from per-stream data compression, metadata sections (stripe groups, opt
 
 ### Compression level for FixedBitWidth typed lanes
 
-`WriterOptions::fixedBitWidthTypedLanesOpenzlLevel` (serde key
+`FixedBitWidthTypedLanesOptions::openzlLevel` (serde key
 `nimble.fixedbitwidth.typed_lanes_openzl_level`, one integer level) gives the
 payloads of FixedBitWidth chunks that take typed lanes their own MetaInternal
 level. It is unset by default (serde value 0).

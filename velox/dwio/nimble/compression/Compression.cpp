@@ -26,6 +26,8 @@
 #include "fb_velox/dwio/nimble/compression/MetaInternalCompressor.h"
 #endif
 
+#include <utility>
+
 namespace facebook::nimble {
 
 namespace {
@@ -60,9 +62,9 @@ ICompressor& getCompressor(CompressionType compressionType) {
 }
 
 // Forwards to 'policy' with its MetaInternal compression level replaced.
-class TypedLanesLevelPolicy final : public CompressionPolicy {
+class LevelOverridePolicy final : public CompressionPolicy {
  public:
-  TypedLanesLevelPolicy(const CompressionPolicy& policy, int32_t level)
+  LevelOverridePolicy(const CompressionPolicy& policy, int32_t level)
       : policy_{policy}, level_{level} {}
 
   CompressionConfig config() const override {
@@ -93,7 +95,8 @@ CompressionResult compressWith(
     CompressionType compressionType,
     const CompressionPolicy& compressionPolicy) {
 #ifndef NDEBUG
-  CompressCall call{.dataType = dataType, .config = compressionPolicy.config()};
+  std::pair<DataType, CompressionConfig> call{
+      dataType, compressionPolicy.config()};
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::Compression::compress", &call);
 #endif
@@ -108,22 +111,21 @@ CompressionResult compressWith(
     DataType dataType,
     int bitWidth,
     const CompressionPolicy& compressionPolicy,
-    std::optional<int32_t> typedLanesLevel) {
+    std::optional<int32_t> levelOverride) {
   auto compression = compressionPolicy.config();
 
-  // The one place the typed-lanes level applies: a level is passed, the payload
-  // is typed, and MetaInternal compresses it.
-  if (typedLanesLevel.has_value() && dataType != DataType::Undefined &&
+  // A level is a MetaInternal parameter, so the override applies only there.
+  if (levelOverride.has_value() &&
       compression.compressionType == CompressionType::MetaInternal) {
-    const TypedLanesLevelPolicy typedLanesLevelPolicy{
-        compressionPolicy, *typedLanesLevel};
+    const LevelOverridePolicy levelOverridePolicy{
+        compressionPolicy, *levelOverride};
     return compressWith(
         pool,
         data,
         dataType,
         bitWidth,
         compression.compressionType,
-        typedLanesLevelPolicy);
+        levelOverridePolicy);
   }
   return compressWith(
       pool,

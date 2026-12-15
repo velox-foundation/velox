@@ -112,18 +112,20 @@ class WriterContext : public FieldWriterContext {
             this->options_.metricsLogger == nullptr
                 ? std::make_shared<MetricsLogger>()
                 : this->options_.metricsLogger} {
-    if (const auto level = options_.fixedBitWidthTypedLanesOpenzlLevel) {
+    if (const auto level = options_.fixedBitWidthTypedLanes
+            ? options_.fixedBitWidthTypedLanes->openzlLevel
+            : std::nullopt) {
       NIMBLE_USER_CHECK(
           *level >= kMinTypedLanesOpenzlLevel &&
               *level <= kMaxTypedLanesOpenzlLevel,
-          "fixedBitWidthTypedLanesOpenzlLevel must be in [{}, {}], got {}.",
+          "fixedBitWidthTypedLanes.openzlLevel must be in [{}, {}], got {}.",
           kMinTypedLanesOpenzlLevel,
           kMaxTypedLanesOpenzlLevel,
           *level);
       NIMBLE_USER_CHECK(
           options_.compressionOptions.compressionType ==
               CompressionType::MetaInternal,
-          "fixedBitWidthTypedLanesOpenzlLevel requires MetaInternal "
+          "fixedBitWidthTypedLanes.openzlLevel requires MetaInternal "
           "compression, got {}.",
           toString(options_.compressionOptions.compressionType));
     }

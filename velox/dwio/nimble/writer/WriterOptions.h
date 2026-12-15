@@ -48,22 +48,42 @@
 
 namespace facebook::nimble {
 
+/// Stores eligible FixedBitWidth chunks as typed lanes (see
+/// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the
+/// writer encodes as FixedBitWidth: freshly selected, replayed from
+/// encodingLayoutTree or the selection cache, and nested.
+struct FixedBitWidthTypedLanesOptions {
+  /// Minimum number of values in a chunk for typed lanes.
+  uint64_t minValues{256};
+
+  /// MetaInternal compression level for FixedBitWidth chunks that take typed
+  /// lanes (see Encoding::Options::fixedBitWidthTypedLanesOpenzlLevel). Like
+  /// the typed lanes, it reaches every chunk the writer encodes through
+  /// WriterOptions::buildEncodingOptions(), whatever
+  /// encodingSelectionPolicyCreator was built from: fresh, replayed,
+  /// shared-dictionary and nested chunks alike. It must be in [1, 9] and
+  /// requires WriterOptions::compressionOptions.compressionType to be
+  /// MetaInternal; the writer rejects anything else. Unset by default.
+  std::optional<int32_t> openzlLevel{};
+};
+
 /// Options used by Velox writer that affect the output file format.
 /// NOTE: The object could be large when encodingOverrides are supplied. It's
 /// strongly advised to move instead of copying it.
 struct WriterOptions {
   /// Builds Encoding::Options from WriterOptions fields.
   Encoding::Options buildEncodingOptions() const {
+    const auto typedLanes =
+        fixedBitWidthTypedLanes.value_or(FixedBitWidthTypedLanesOptions{});
     return {
         .useVarintRowCount = experimentalCompactRowCountEncoding,
         .blockBitPackingBlockSize = blockBitPackingBlockSize,
         .fixedBitWidthUseExactBits = fixedBitWidthUseExactBits,
         .sortDictionaryAlphabet = sortDictionaryAlphabet,
         .mainlyConstantNestedEstimate = mainlyConstantNestedEstimate,
-        .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes,
-        .fixedBitWidthTypedLanesMinValues = fixedBitWidthTypedLanesMinValues,
-        .fixedBitWidthTypedLanesOpenzlLevel =
-            fixedBitWidthTypedLanesOpenzlLevel,
+        .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes.has_value(),
+        .fixedBitWidthTypedLanesMinValues = typedLanes.minValues,
+        .fixedBitWidthTypedLanesOpenzlLevel = typedLanes.openzlLevel,
         .subIntSplitDeltaPreTransform =
             FLAGS_nimble_subintsplit_delta_pretransform,
         .reversedMinDescendingRatio = reversedMinDescendingRatio,
@@ -354,23 +374,9 @@ struct WriterOptions {
   /// without consulting the Nimble team (oncall: dwios).
   bool mainlyConstantNestedEstimate{false};
 
-  /// Stores eligible FixedBitWidth chunks as typed lanes (see
-  /// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the
-  /// writer encodes as FixedBitWidth: freshly selected, replayed from
-  /// encodingLayoutTree or the selection cache, and nested. Off by default.
-  bool fixedBitWidthTypedLanes{false};
-
-  /// Minimum number of values in a chunk for fixedBitWidthTypedLanes.
-  uint64_t fixedBitWidthTypedLanesMinValues{256};
-
-  /// MetaInternal compression level for FixedBitWidth chunks that take typed
-  /// lanes (see Encoding::Options::fixedBitWidthTypedLanesOpenzlLevel). Like
-  /// the typed lanes, it reaches every chunk the writer encodes through
-  /// buildEncodingOptions(), whatever encodingSelectionPolicyCreator was built
-  /// from: fresh, replayed, shared-dictionary and nested chunks alike. It must
-  /// be in [1, 9] and requires compressionOptions.compressionType to be
-  /// MetaInternal; the writer rejects anything else. Unset by default.
-  std::optional<int32_t> fixedBitWidthTypedLanesOpenzlLevel{};
+  /// FixedBitWidth typed-lanes settings. Unset leaves typed lanes off, the
+  /// default.
+  std::optional<FixedBitWidthTypedLanesOptions> fixedBitWidthTypedLanes{};
 
   /// FSST is kept only when its final encoded size is at most this fraction of
   /// the original string bytes.

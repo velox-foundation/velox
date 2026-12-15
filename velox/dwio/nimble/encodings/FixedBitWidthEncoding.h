@@ -536,8 +536,8 @@ std::string_view FixedBitWidthEncoding<T>::encode(
         pos += fixedBitArraySize;
         return pos;
       },
-      // Only typed-lane payloads are typed, so only they take the level.
-      options.fixedBitWidthTypedLanesOpenzlLevel};
+      // The typed-lanes level applies only to payloads that take lanes.
+      laneBits > 0 ? options.fixedBitWidthTypedLanesOpenzlLevel : std::nullopt};
 
   const uint32_t encodingSize =
       Encoding::serializePrefixSize(rowCount, useVarint) +

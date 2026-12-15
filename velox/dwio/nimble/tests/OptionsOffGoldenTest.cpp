@@ -15,10 +15,9 @@
  */
 
 // With every typed-lanes option off, the writer and the reader behave exactly
-// as they did before those options existed. An option is "off" when it is left
-// at its default, set explicitly to its off value, or set to a value that has
-// no effect while typed lanes are off (the row floor). Every off form must
-// write the file the untouched options write, compared within one build. The
+// as they did before those options existed. The options are "off" when they
+// are left at their default or explicitly unset. Every off form must write the
+// file the untouched options write, compared within one build. The
 // comparison with files the earlier writer wrote is internal-only
 // (fb/OptionsOffFbTest.cpp): the bytes of a whole file depend on library
 // versions, FlatBuffers among them, so its golden digests hold only for the
