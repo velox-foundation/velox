@@ -18,6 +18,7 @@
 #include "velox/common/memory/ByteStream.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/DecodedVector.h"
+#include "velox/vector/FlatMapVector.h"
 
 namespace facebook::velox::exec {
 
@@ -37,8 +38,21 @@ class ContainerRowSerde {
       ByteOutputStream& out,
       const ContainerRowSerdeOptions& options);
 
+  /// Deserializes a value from 'in' into result[index]. A FlatMapVector result
+  /// must have no key present at 'index', since only the keys of the value are
+  /// added there.
   static void
   deserialize(ByteInputStream& in, vector_size_t index, BaseVector* result);
+
+  /// Deserializes a map value from 'in' into flatMap[index], like
+  /// deserialize(). Reads the keys of the value into 'keys', which is created
+  /// on first use and reused by later calls, so extracting many rows does not
+  /// allocate a keys vector per row.
+  static void deserializeFlatMap(
+      ByteInputStream& in,
+      vector_size_t index,
+      FlatMapVector& flatMap,
+      VectorPtr& keys);
 
   /// Returns < 0 if 'left' is less than 'right' at 'index', 0 if
   /// equal and > 0 otherwise. flags.nullHandlingMode can be only NullAsValue
