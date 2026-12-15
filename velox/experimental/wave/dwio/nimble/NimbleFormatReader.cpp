@@ -47,7 +47,7 @@ namespace {
 using nimble::DataType;
 using nimble::EncodingType;
 
-bool isEncoding(const NimbleNode& node, EncodingType encoding) {
+bool isEncoding(const EncodingNode& node, EncodingType encoding) {
   return node.encoding == static_cast<uint8_t>(encoding);
 }
 
@@ -86,6 +86,11 @@ testOnHost(const common::Filter& filter, uint8_t dataType, int64_t bits) {
 // dictionary of 'dataType'. Null filters need no test of values.
 bool hasAlphabetFilter(const common::Filter& filter, uint8_t dataType) {
   switch (filter.kind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case common::FilterKind::kBytesRange:
+    case common::FilterKind::kNegatedBytesRange:
+    case common::FilterKind::kBytesValues:
+    case common::FilterKind::kNegatedBytesValues:
+      return dataType == static_cast<uint8_t>(DataType::String);
     case common::FilterKind::kBigintRange:
     case common::FilterKind::kNegatedBigintRange:
     case common::FilterKind::kBigintValuesUsingBitmask:
@@ -104,115 +109,7 @@ bool hasAlphabetFilter(const common::Filter& filter, uint8_t dataType) {
 // Returns true if the device tests 'filter' on the value of each run of an
 // RLE with values of 'dataType'. Null filters need no test of values.
 bool hasRunFilter(const common::Filter& filter, uint8_t dataType) {
-  switch (filter.kind()) { // NOLINT(clang-diagnostic-switch-enum)
-    case common::FilterKind::kBytesRange:
-    case common::FilterKind::kNegatedBytesRange:
-    case common::FilterKind::kBytesValues:
-    case common::FilterKind::kNegatedBytesValues:
-      return dataType == static_cast<uint8_t>(DataType::String);
-    default:
-      return hasAlphabetFilter(filter, dataType);
-  }
-}
-
-// Returns the type that alphabet values of 'dataType' are read as and the
-// type they are tested as, e.g. "int8_t, int64_t". Floats and doubles are
-// tested as their bits.
-const char* alphabetTypes(uint8_t dataType) {
-  switch (
-      static_cast<DataType>(dataType)) { // NOLINT(clang-diagnostic-switch-enum)
-    case DataType::Int8:
-      return "int8_t, int64_t";
-    case DataType::Uint8:
-      return "uint8_t, int64_t";
-    case DataType::Int16:
-      return "int16_t, int64_t";
-    case DataType::Uint16:
-      return "uint16_t, int64_t";
-    case DataType::Int32:
-      return "int32_t, int64_t";
-    case DataType::Uint32:
-      return "uint32_t, int64_t";
-    case DataType::Float:
-      return "int32_t, int32_t";
-    case DataType::Double:
-    case DataType::Int64:
-      return "int64_t, int64_t";
-    case DataType::String:
-      return "StringView, StringView";
-    default:
-      return "uint64_t, int64_t";
-  }
-}
-
-// Returns the prepare function of 'nodeIdx' and its template arguments after
-// the block size, e.g. "prepareRunEnds, NFbw<uint32_t>". See
-// DecodeSignature::call().
-std::string prepareFunction(const NimbleStream& stream, int32_t nodeIdx) {
-  if (nodeIdx == GpuDecode::Nimble::kLengths) {
-    return fmt::format("prepareLengths, {}", stream.accessorList());
-  }
-  if (nodeIdx == GpuDecode::Nimble::kArrayOffsets) {
-    return fmt::format("prepareArrayOffsets, {}", stream.accessorList());
-  }
-  if (nodeIdx == GpuDecode::Nimble::kStructNulls) {
-    return "prepareStructNulls";
-  }
-  VELOX_CHECK_LT(nodeIdx, stream.nodes.size());
-  const auto& node = stream.nodes[nodeIdx];
-  const auto& accessors = stream.nodeAccessors;
-  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
-  switch (static_cast<EncodingType>(node.encoding)) {
-    case EncodingType::Trivial:
-      return fmt::format(
-          "prepareStringOffsets, {}", accessors[node.children[0]]);
-    case EncodingType::Nullable:
-      return fmt::format(
-          "prepareRankBitmap, true, {}", accessors[node.children[1]]);
-    case EncodingType::MainlyConstant:
-      return fmt::format(
-          "prepareRankBitmap, false, {}", accessors[node.children[0]]);
-    case EncodingType::RLE:
-      if (node.flags & NimbleNodeFlags::kRunFilter) {
-        return fmt::format(
-            "prepareRunFilter, {}, {}, {}",
-            alphabetTypes(stream.nodes[node.children[1]].dataType),
-            accessors[node.children[0]],
-            accessors[node.children[1]]);
-      }
-      return fmt::format("prepareRunEnds, {}", accessors[node.children[0]]);
-    case EncodingType::Varint:
-      return "prepareVarintOffsets";
-    case EncodingType::Delta:
-      return fmt::format(
-          "prepareDelta, {}, {}, {}",
-          accessors[node.children[0]],
-          accessors[node.children[1]],
-          accessors[node.extra]);
-    case EncodingType::DeltaBlock:
-      return "prepareDeltaBlock";
-    case EncodingType::Dictionary: {
-      const auto alphabet = node.children[0];
-      return fmt::format(
-          "prepareAlphabet, {}, {}",
-          alphabetTypes(stream.nodes[alphabet].dataType),
-          accessors[alphabet]);
-    }
-    default:
-      VELOX_UNREACHABLE(
-          "Nimble encoding has no prepare op: {}",
-          static_cast<int32_t>(node.encoding));
-  }
-}
-
-// Size of the aux data of a Nullable or MainlyConstant node. See
-// RankBitmap.
-int32_t rankBitmapSize(int32_t numRows) {
-  constexpr int32_t kWindow = 256;
-  const int32_t numWindows = bits::divRoundUp(numRows, kWindow);
-  return static_cast<int32_t>(
-      bits::roundUp(numWindows * sizeof(int32_t), sizeof(int64_t)) +
-      numWindows * kWindow / 8);
+  return hasAlphabetFilter(filter, dataType);
 }
 
 } // namespace
@@ -277,8 +174,12 @@ void NimbleFormatData::bind(
     stream_ = NimbleStream{};
     return;
   }
-  NimbleStream::parse(
-      data_->data, &pool, role_ == ColumnRole::kStructNulls, stream_);
+  if (data_->parsed != nullptr) {
+    stream_ = *data_->parsed;
+  } else {
+    NimbleStream::parse(
+        data_->data, &pool, role_ == ColumnRole::kStructNulls, stream_);
+  }
   if (!stream_.decompressed.empty()) {
     // The decompressed payloads follow the stream in one device buffer.
     withDecompressed_.reserve(
@@ -297,6 +198,9 @@ void NimbleFormatData::bind(
                     0,
                     withDecompressed_.size() - NimbleStripe::kStreamPadding)};
   }
+  if (stream_.topRows) {
+    setStripeLevels({});
+  }
   if (levels_.empty() && !isNested_) {
     // The rows of a column in a nullable struct are the non-null rows of the
     // struct. The rows of a column below an array or map are elements.
@@ -309,7 +213,7 @@ void NimbleFormatData::bind(
   // DeltaBlock positions of a SparseBool.
   prepareNodes_ = stream_.prepareNodes;
   if (role_ == ColumnRole::kStructNulls) {
-    auxSize_ = rankBitmapSize(stream_.numRows);
+    auxSize_ = NimbleStream::rankBitmapSize(stream_.numRows);
   } else {
     auto accessors = stream_.accessorList();
     if (accessors != accessors_ || accessors_.empty()) {
@@ -323,7 +227,15 @@ void NimbleFormatData::bind(
   for (auto nodeIdx : prepareNodes_) {
     auto& node = stream_.nodes[nodeIdx];
     node.aux = auxSize_;
-    auxSize_ += bits::roundUp(auxBytes(node), sizeof(int64_t));
+    auxSize_ += bits::roundUp(stream_.auxBytes(node), sizeof(int64_t));
+  }
+  for (const auto [nodeIdx, stage] : stream_.pagePrepareNodes) {
+    auto& node = stream_.nodes[nodeIdx];
+    node.aux = auxSize_;
+    auxSize_ += bits::roundUp(stream_.auxBytes(node), sizeof(int64_t));
+  }
+  for (const auto [nodeIdx, owner] : sharedAlphabets_) {
+    stream_.nodes[nodeIdx].aux = stream_.nodes[owner].aux;
   }
   if (role_ == ColumnRole::kLengths) {
     lengthsAux_ = auxSize_;
@@ -337,17 +249,17 @@ void NimbleFormatData::bind(
   const auto chunkBytes = stream_.chunks.size() * sizeof(ChunkDesc);
   nodesOffset_ =
       static_cast<int64_t>(bits::roundUp(chunkBytes, sizeof(int64_t)));
-  // NimbleNode has 8 byte alignment, so the filter values after the nodes are
+  // EncodingNode has 8 byte alignment, so the filter values after the nodes are
   // aligned.
   filterValuesOffset_ = static_cast<int64_t>(
-      nodesOffset_ + stream_.nodes.size() * sizeof(NimbleNode));
+      nodesOffset_ + stream_.nodes.size() * sizeof(EncodingNode));
   descriptors_.resize(
       filterValuesOffset_ + filterValues_.size() * sizeof(int64_t));
   memcpy(descriptors_.data(), stream_.chunks.data(), chunkBytes);
   memcpy(
       descriptors_.data() + nodesOffset_,
       stream_.nodes.data(),
-      stream_.nodes.size() * sizeof(NimbleNode));
+      stream_.nodes.size() * sizeof(EncodingNode));
   memcpy(
       descriptors_.data() + filterValuesOffset_,
       filterValues_.data(),
@@ -384,46 +296,9 @@ void NimbleFormatData::setDataPointer(
   }
 }
 
-int32_t NimbleFormatData::auxBytes(const NimbleNode& node) const {
-  if (isEncoding(node, EncodingType::RLE)) {
-    const int32_t numRuns = stream_.nodes[node.children[0]].numRows;
-    const auto ends =
-        static_cast<int32_t>(bits::roundUp(numRuns * sizeof(int32_t), 8));
-    if (node.flags & NimbleNodeFlags::kRunFilter) {
-      // A bit per run that passes the filter, written 32 bits per warp.
-      return ends + bits::roundUp(numRuns, 256) / 8;
-    }
-    return ends;
-  }
-  if (isEncoding(node, EncodingType::Delta)) {
-    // The values, a number per restatement and a bitmap of restatements.
-    return static_cast<int32_t>(
-        (node.numRows + stream_.nodes[node.children[1]].numRows +
-         bits::nwords(node.numRows)) *
-        sizeof(uint64_t));
-  }
-  if (isEncoding(node, EncodingType::DeltaBlock)) {
-    // The values and a number per block.
-    return static_cast<int32_t>((node.numRows + node.extra) * sizeof(uint64_t));
-  }
-  if (isEncoding(node, EncodingType::Dictionary)) {
-    // A bit per alphabet entry, written 32 bits per warp.
-    return bits::roundUp(stream_.nodes[node.children[0]].numRows, 256) / 8;
-  }
-  if (isEncoding(node, EncodingType::Trivial)) {
-    // Strings: the offset of each string and the end of the last.
-    return static_cast<int32_t>((node.numRows + 1) * sizeof(int32_t));
-  }
-  if (isEncoding(node, EncodingType::Varint)) {
-    // The offset of each value.
-    return static_cast<int32_t>(node.numRows * sizeof(int32_t));
-  }
-  return rankBitmapSize(node.numRows);
-}
-
 int32_t NimbleFormatData::lengthsAuxBytes() const {
   const int32_t numRows = stream_.numRows;
-  if (arrayLengths_ != nullptr) {
+  if (hasEnds()) {
     return lengthsEndsOffset(numRows) +
         static_cast<int32_t>(numRows * sizeof(int32_t));
   }
@@ -439,6 +314,14 @@ int64_t NimbleFormatData::sumOfLengths(memory::MemoryPool& pool) const {
   }
   if (!data_) {
     return 0;
+  }
+  if (stream_.levelLengths) {
+    // The entries of the leaf bound the elements.
+    int64_t numEntries = 0;
+    for (const auto& chunk : stream_.chunks) {
+      numEntries += stream_.nodes[chunk.root].numRows;
+    }
+    return numEntries;
   }
   const std::string_view stream(data_->data.data(), stream_.streamSize);
   nimble::EncodingFactory factory;
@@ -464,6 +347,9 @@ int64_t NimbleFormatData::sumOfLengths(memory::MemoryPool& pool) const {
 
 void NimbleFormatData::setFilterPreparation() {
   const auto& filter = *filter_;
+  sharedAlphabets_.clear();
+  // The dictionary node with the alphabet filter of each alphabet.
+  folly::F14FastMap<int32_t, int32_t> alphabetOwners;
   for (const auto& chunk : stream_.chunks) {
     int32_t top = chunk.root;
     if (isEncoding(stream_.nodes[top], EncodingType::Nullable)) {
@@ -474,8 +360,8 @@ void NimbleFormatData::setFilterPreparation() {
         isEncoding(node, EncodingType::MainlyConstant)) {
       // The single value is tested here instead of on every row.
       if (auto passes = testOnHost(filter, node.dataType, node.value)) {
-        node.flags = NimbleNodeFlags::kHasVerdict |
-            (*passes ? NimbleNodeFlags::kPasses : 0);
+        node.flags = EncodingNodeFlags::kHasVerdict |
+            (*passes ? EncodingNodeFlags::kPasses : 0);
       }
     } else if (isEncoding(node, EncodingType::Dictionary)) {
       // The filter is tested on the alphabet by a prepare op.
@@ -486,21 +372,27 @@ void NimbleFormatData::setFilterPreparation() {
           isEncoding(alphabet, EncodingType::Varint) ||
           isEncoding(alphabet, EncodingType::SimdForBitpack) ||
           isEncoding(alphabet, EncodingType::BlockBitPacking) ||
-          isEncoding(alphabet, EncodingType::BlockBitPackingV2);
+          isEncoding(alphabet, EncodingType::BlockBitPackingV2) ||
+          alphabet.encoding == ParquetEncoding::kPlainByteArray;
       if (isScalar && hasAlphabetFilter(filter, alphabet.dataType)) {
-        prepareNodes_.push_back(top);
+        const auto [it, isNew] = alphabetOwners.emplace(node.children[0], top);
+        if (isNew) {
+          prepareNodes_.push_back(top);
+        } else if (it->second != top) {
+          sharedAlphabets_.emplace_back(top, it->second);
+        }
       }
     } else if (
-        isEncoding(node, EncodingType::RLE) &&
+        isEncoding(node, EncodingType::RLE) && node.children[1] >= 0 &&
         hasRunFilter(filter, stream_.nodes[node.children[1]].dataType)) {
       // The prepare op of the RLE also tests the value of each run.
-      node.flags |= NimbleNodeFlags::kRunFilter;
+      node.flags |= EncodingNodeFlags::kRunFilter;
     }
   }
 }
 
 void NimbleFormatData::setPointers(
-    GpuDecode::Nimble& nimble,
+    GpuDecode::Encoded& nimble,
     int32_t firstChunk,
     int32_t numChunks,
     SplitStaging& staging) const {
@@ -556,8 +448,8 @@ void NimbleFormatData::setFilterValues(GpuDecode& step, SplitStaging& staging)
 
 int32_t NimbleFormatData::auxBytes() const {
   if (griddized_ || !data_ ||
-      (prepareNodes_.empty() && role_ != ColumnRole::kStructNulls &&
-       role_ != ColumnRole::kLengths)) {
+      (prepareNodes_.empty() && stream_.pagePrepareNodes.empty() &&
+       role_ != ColumnRole::kStructNulls && role_ != ColumnRole::kLengths)) {
     return 0;
   }
   return auxSize_;
@@ -577,13 +469,33 @@ void NimbleFormatData::griddize(
   }
   griddized_ = true;
   if (!data_ ||
-      (prepareNodes_.empty() && role_ != ColumnRole::kStructNulls &&
-       role_ != ColumnRole::kLengths)) {
+      (prepareNodes_.empty() && stream_.pagePrepareNodes.empty() &&
+       role_ != ColumnRole::kStructNulls && role_ != ColumnRole::kLengths)) {
     return;
   }
   allocateAux(stream, auxSize_);
-  programs.programs.emplace_back();
-  auto& program = programs.programs.back();
+  // The ops of nodes with a TB of their own come first, in their stages.
+  int32_t sequentialStage = 0;
+  for (const auto [nodeIdx, stage] : stream_.pagePrepareNodes) {
+    auto& stagePrograms = stage == 0 ? programs : stream.prepareStage(stage);
+    stagePrograms.programs.emplace_back();
+    addPrepareStep(
+        op,
+        deviceStaging,
+        staging,
+        stream,
+        nodeIdx,
+        stagePrograms.programs.back());
+    sequentialStage = std::max(sequentialStage, stage + 1);
+  }
+  if (prepareNodes_.empty() && role_ != ColumnRole::kStructNulls &&
+      role_ != ColumnRole::kLengths) {
+    return;
+  }
+  auto& sequentialPrograms =
+      sequentialStage == 0 ? programs : stream.prepareStage(sequentialStage);
+  sequentialPrograms.programs.emplace_back();
+  auto& program = sequentialPrograms.programs.back();
   if (arrayLengths_ != nullptr) {
     // The element starts of the distinct arrays come before the rows that
     // refer to them.
@@ -612,54 +524,65 @@ void NimbleFormatData::addPrepareSteps(
   std::vector<int32_t> nodes = prepareNodes_;
   if (role_ == ColumnRole::kStructNulls) {
     // One op makes the bitmap of all chunks.
-    nodes.push_back(GpuDecode::Nimble::kStructNulls);
+    nodes.push_back(GpuDecode::Encoded::kStructNulls);
   } else if (role_ == ColumnRole::kLengths) {
     nodes.push_back(
-        arrayLengths_ != nullptr ? GpuDecode::Nimble::kArrayOffsets
-                                 : GpuDecode::Nimble::kLengths);
+        arrayLengths_ != nullptr ? GpuDecode::Encoded::kArrayOffsets
+                                 : GpuDecode::Encoded::kLengths);
   }
-  stageBuffers(staging);
   for (auto nodeIdx : nodes) {
-    // The alphabet step has the filter of the column.
-    auto step =
-        makePrepareStep(op, filter_ != nullptr, deviceStaging, staging, stream);
-    VELOX_CHECK_NOT_NULL(step);
-    step->step = DecodeStep::kNimblePrepare;
-    step->encoding = DecodeStep::kNimble;
-    auto& nimble = step->data.nimble;
-    setPointers(
-        nimble, 0, static_cast<int32_t>(stream_.chunks.size()), staging);
-    setFilterValues(*step, staging);
-    // Only a dictionary and an RLE with kRunFilter test the filter.
-    if (nodeIdx < 0 ||
-        !(isEncoding(stream_.nodes[nodeIdx], EncodingType::Dictionary) ||
-          (stream_.nodes[nodeIdx].flags & NimbleNodeFlags::kRunFilter))) {
-      step->filterKind = WaveFilterKind::kAlwaysTrue;
-    }
-    nimble.column.accessorsId =
-        accessorListId(prepareFunction(stream_, nodeIdx));
-    nimble.node = nodeIdx;
-    nimble.column.numLevels = 0;
-    if (nodeIdx == GpuDecode::Nimble::kLengths ||
-        nodeIdx == GpuDecode::Nimble::kArrayOffsets) {
-      nimble.column.streamRows = stream_.numRows;
-      nimble.column.offsets =
-          reinterpret_cast<int32_t*>(deviceAux_ + lengthsAux_);
-    }
-    if (nodeIdx == GpuDecode::Nimble::kArrayOffsets && arrayLengths_ &&
-        arrayLengths_->data_) {
-      nimble.arrayStarts = reinterpret_cast<const int32_t*>(
-          arrayLengths_->deviceAux_ + arrayLengths_->lengthsAux_);
-      nimble.numArrays = arrayLengths_->stream_.numRows;
-    }
-    program.push_back(std::move(step));
+    addPrepareStep(op, deviceStaging, staging, stream, nodeIdx, program);
   }
 }
 
+void NimbleFormatData::addPrepareStep(
+    ColumnOp& op,
+    ResultStaging& deviceStaging,
+    SplitStaging& staging,
+    ReadStream& stream,
+    int32_t nodeIdx,
+    std::vector<std::unique_ptr<GpuDecode>>& program) {
+  stageBuffers(staging);
+  // The alphabet step has the filter of the column.
+  auto step =
+      makePrepareStep(op, filter_ != nullptr, deviceStaging, staging, stream);
+  VELOX_CHECK_NOT_NULL(step);
+  step->step = DecodeStep::kEncodedPrepare;
+  step->encoding = DecodeStep::kEncoded;
+  auto& nimble = step->data.encoded;
+  setPointers(nimble, 0, static_cast<int32_t>(stream_.chunks.size()), staging);
+  setFilterValues(*step, staging);
+  // Only a dictionary and an RLE with kRunFilter test the filter.
+  if (nodeIdx < 0 ||
+      !(isEncoding(stream_.nodes[nodeIdx], EncodingType::Dictionary) ||
+        (stream_.nodes[nodeIdx].flags & EncodingNodeFlags::kRunFilter))) {
+    step->filterKind = WaveFilterKind::kAlwaysTrue;
+  }
+  nimble.column.accessorsId = accessorListId(stream_.prepareFunction(nodeIdx));
+  nimble.node = nodeIdx;
+  nimble.column.numLevels = 0;
+  if (nodeIdx == GpuDecode::Encoded::kStructNulls) {
+    nimble.column.streamRows = stream_.numRows;
+  }
+  if (nodeIdx == GpuDecode::Encoded::kLengths ||
+      nodeIdx == GpuDecode::Encoded::kArrayOffsets) {
+    nimble.column.streamRows = stream_.numRows;
+    nimble.column.offsets =
+        reinterpret_cast<int32_t*>(deviceAux_ + lengthsAux_);
+  }
+  if (nodeIdx == GpuDecode::Encoded::kArrayOffsets && arrayLengths_ &&
+      arrayLengths_->data_) {
+    nimble.arrayStarts = reinterpret_cast<const int32_t*>(
+        arrayLengths_->deviceAux_ + arrayLengths_->lengthsAux_);
+    nimble.numArrays = arrayLengths_->stream_.numRows;
+  }
+  program.push_back(std::move(step));
+}
+
 void NimbleFormatData::setNestedDecode(GpuDecode& step, SplitStaging& staging) {
-  step.encoding = DecodeStep::kNimble;
-  auto& nimble = step.data.nimble;
-  nimble.column.hasEnds = arrayLengths_ != nullptr;
+  step.encoding = DecodeStep::kEncoded;
+  auto& nimble = step.data.encoded;
+  nimble.column.hasEnds = hasEnds();
   if (data_) {
     setPointers(
         nimble, 0, static_cast<int32_t>(stream_.chunks.size()), staging);
@@ -677,8 +600,8 @@ void NimbleFormatData::setDecode(
     // IS NULL or IS NOT NULL of the struct. Its own nulls are the last level,
     // as for its children. See NimbleStructColumnReader.
     step.step = DecodeStep::kStructNullFilter;
-    step.encoding = DecodeStep::kNimble;
-    auto& column = step.data.nimble.column;
+    step.encoding = DecodeStep::kEncoded;
+    auto& column = step.data.encoded.column;
     setLevels(column);
     if (hasNulls() && numEncodedRows() > 0) {
       VELOX_CHECK_LT(column.numLevels, kMaxLevels);
@@ -695,10 +618,10 @@ void NimbleFormatData::setDecode(
   const int32_t firstRow = currentRow_ + blockIdx * rowsPerBlock;
   const int32_t lastRow =
       currentRow_ + std::min(numRows, (blockIdx + 1) * rowsPerBlock) - 1;
-  step.encoding = DecodeStep::kNimble;
-  auto& nimble = step.data.nimble;
+  step.encoding = DecodeStep::kEncoded;
+  auto& nimble = step.data.encoded;
   nimble.column.accessorsId = accessorsId_;
-  nimble.column.hasEnds = arrayLengths_ != nullptr;
+  nimble.column.hasEnds = hasEnds();
   nimble.node = 0;
   setLevels(nimble.column);
   const auto [firstChunk, numChunks] =
@@ -711,6 +634,8 @@ namespace {
 
 nimble::DataType nimbleDataType(TypeKind kind) {
   switch (kind) { // NOLINT(clang-diagnostic-switch-enum)
+    case TypeKind::BOOLEAN:
+      return DataType::Bool;
     case TypeKind::TINYINT:
       return DataType::Int8;
     case TypeKind::SMALLINT:
@@ -718,6 +643,10 @@ nimble::DataType nimbleDataType(TypeKind kind) {
     case TypeKind::INTEGER:
       return DataType::Int32;
     case TypeKind::BIGINT:
+    // The values of a missing column are never read, so a 64-bit type
+    // stands for the HUGEINT and TIMESTAMP ones.
+    case TypeKind::HUGEINT:
+    case TypeKind::TIMESTAMP:
       return DataType::Int64;
     case TypeKind::REAL:
       return DataType::Float;
@@ -1234,6 +1163,29 @@ class NimbleRepeatedColumnReader : public RepeatedColumnReader {
 } // namespace
 
 // static
+namespace {
+
+// Throws if a scalar column of 'fileType' is read as 'requestedType'. The
+// readers decode the values of the file type. Strings and binaries have the
+// same values.
+void checkScalarType(
+    const Type& requestedType,
+    const Type& fileType,
+    const common::ScanSpec& scanSpec) {
+  if (requestedType.equivalent(fileType) ||
+      ((requestedType.isVarchar() || requestedType.isVarbinary()) &&
+       (fileType.isVarchar() || fileType.isVarbinary()))) {
+    return;
+  }
+  VELOX_NYI(
+      "Reading a column as a type other than its type in the file is not supported in the Wave reader: {} {}, file type {}",
+      scanSpec.fieldName(),
+      requestedType.toString(),
+      fileType.toString());
+}
+
+} // namespace
+
 std::unique_ptr<ColumnReader> NimbleFormatReader::build(
     const TypePtr& requestedType,
     const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
@@ -1245,6 +1197,9 @@ std::unique_ptr<ColumnReader> NimbleFormatReader::build(
     bool isRoot) {
   params.setNimbleType(nimbleType);
   switch (fileType->type()->kind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case TypeKind::BOOLEAN:
+    case TypeKind::TIMESTAMP:
+    case TypeKind::HUGEINT:
     case TypeKind::TINYINT:
     case TypeKind::SMALLINT:
     case TypeKind::INTEGER:
@@ -1254,6 +1209,7 @@ std::unique_ptr<ColumnReader> NimbleFormatReader::build(
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY:
       VELOX_CHECK(!nimbleType || nimbleType->isScalar());
+      checkScalarType(*requestedType, *fileType->type(), scanSpec);
       return std::make_unique<ColumnReader>(
           requestedType,
           fileType,

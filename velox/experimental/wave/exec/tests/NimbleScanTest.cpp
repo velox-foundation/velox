@@ -691,6 +691,47 @@ class NimbleScanTest : public HiveConnectorTestBase {
   // Trivial, FixedBitWidth, Dictionary, Constant and MainlyConstant encodings.
   // Nimble writes the values of floats below a Nullable with an unsigned
   // integer type, e.g. Nullable<Float>[Data: Constant<Uint32>].
+  // Writes a BOOLEAN column of each bool encoding: Trivial with nulls,
+  // SparseBool, RLE and Constant.
+  std::shared_ptr<connector::ConnectorSplit> makeBooleanFile() {
+    constexpr int32_t kVectorSize = 3'000;
+    int64_t row = 0;
+    for (auto i = 0; i < 4; ++i) {
+      const int64_t first = row;
+      vectors_.push_back(makeRowVector(
+          {"trivial", "sparse", "runs", "constant", "rn"},
+          {
+              makeFlatVector<bool>(
+                  kVectorSize,
+                  [&](auto j) { return (first + j) * 7 % 3 == 0; },
+                  [&](auto j) { return (first + j) % 7 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize, [&](auto j) { return (first + j) % 97 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize,
+                  [&](auto j) { return (first + j) / (37 + i) % 2 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize, [](auto /*j*/) { return true; }),
+              makeFlatVector<int64_t>(
+                  kVectorSize, [&](auto j) { return first + j; }),
+          }));
+      row += kVectorSize;
+    }
+    createDuckDbTable(vectors_);
+    return writeFile(
+        vectors_,
+        {leaf(EncodingType::Trivial),
+         leaf(EncodingType::SparseBool),
+         EncodingLayout{
+             EncodingType::RLE,
+             {},
+             CompressionType::Uncompressed,
+             {leaf(EncodingType::FixedBitWidth)}},
+         leaf(EncodingType::Constant),
+         leaf(EncodingType::Trivial)},
+        2);
+  }
+
   std::shared_ptr<connector::ConnectorSplit> makeNumericFile() {
     constexpr int32_t kVectorSize = 2'500;
     const auto nan = std::numeric_limits<double>::quiet_NaN();
@@ -2160,6 +2201,45 @@ TEST_F(NimbleScanTest, numericNullFilters) {
     SCOPED_TRACE(filter);
     auto plan = PlanBuilder(pool_.get()).tableScan(type, {filter}).planNode();
     assertQuery(plan, split, fmt::format("SELECT * FROM tmp WHERE {}", filter));
+  }
+}
+
+TEST_F(NimbleScanTest, booleanLayout) {
+  makeBooleanFile();
+  const std::vector<std::string> expected = {
+      "NNullable<NBoolTrivial>",
+      "NSparseBool<NFbw<uint32_t>>",
+      "NBoolRle<NFbw<uint32_t>>",
+      "NBoolConstant",
+      "NFbw<uint64_t>",
+  };
+  for (const auto& columns : parseStripes()) {
+    std::vector<std::string> accessors;
+    accessors.reserve(columns.size());
+    for (const auto& column : columns) {
+      accessors.push_back(column.accessorList());
+    }
+    EXPECT_EQ(accessors, expected);
+  }
+}
+
+TEST_F(NimbleScanTest, booleans) {
+  auto split = makeBooleanFile();
+  auto type = asRowType(vectors_[0]->type());
+  assertQuery(
+      PlanBuilder(pool_.get()).tableScan(type).planNode(),
+      split,
+      "SELECT * FROM tmp");
+  for (const auto& filter :
+       {"trivial = false",
+        "sparse = true",
+        "runs = true",
+        "constant = false"}) {
+    SCOPED_TRACE(filter);
+    assertQuery(
+        PlanBuilder(pool_.get()).tableScan(type, {filter}).planNode(),
+        split,
+        fmt::format("SELECT * FROM tmp WHERE {}", filter));
   }
 }
 

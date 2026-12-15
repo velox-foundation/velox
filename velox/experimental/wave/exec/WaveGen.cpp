@@ -24,6 +24,12 @@
 DECLARE_bool(wave_print_time);
 DECLARE_bool(cuda_G);
 
+DEFINE_int64(
+    wave_partial_agg_max_rows,
+    0,
+    "If non-0, the maximum number of groups in a partial group by before it "
+    "is flushed. The limit is otherwise from max_partial_aggregation_memory");
+
 DEFINE_int32(
     wave_thread_max_elements,
     256,
@@ -1328,7 +1334,7 @@ std::string CompileState::generateIsTrue(const AbstractOperand& op) {
   if (op.inRegister) {
     if (op.notNull) {
       declareNamed(fmt::format("bool flag{};\n", ord));
-      generated_ << fmt::format("flag{} = r{}", ord, ord);
+      generated_ << fmt::format("flag{} = r{};\n", ord, ord);
     } else {
       declareNamed(fmt::format("bool flag{};\n", ord));
       generated_ << fmt::format(
@@ -1344,7 +1350,7 @@ std::string CompileState::generateIsTrue(const AbstractOperand& op) {
     if (op.notNull || insideNullPropagating_) {
       declareNamed(fmt::format("bool flag{};\n", ord));
       generated_ << fmt::format(
-          "flag{} = nonNullOperand<bool, {}>(operands, {}, blockBase)",
+          "flag{} = nonNullOperand<bool, {}>(operands, {}, blockBase);\n",
           ord,
           mayWrap,
           ord);
@@ -1368,6 +1374,14 @@ FunctionMetadata CompileState::functionReferenced(const AbstractOperand* op) {
     types.push_back(input->type());
   }
   return functionReferenced(op->expr->name(), types, op->type);
+}
+
+void CompileState::addInlineOnce(
+    const std::string& key,
+    const std::string& text) {
+  if (inlineKeys_.insert(key).second) {
+    inlines_ << text;
+  }
 }
 
 void CompileState::addInclude(const std::string& path) {
@@ -1548,6 +1562,18 @@ std::unique_ptr<AbstractInstruction> AggregateProbe::addInstruction(
     offset = bits::roundUp(offset, align) + size;
   }
   agg->roundedRowSize = bits::roundUp(offset, 8);
+  agg->intermediateInput = !isRawInput;
+  agg->intermediateOutput = isPartialOutput;
+  if (maxPartialBytes > 0) {
+    // The table and its rows are made at this size.
+    constexpr int64_t kMaxPartialRows = 1 << 26;
+    agg->maxPartialRows = std::clamp<int64_t>(
+        maxPartialBytes / agg->roundedRowSize, 1, kMaxPartialRows);
+    if (FLAGS_wave_partial_agg_max_rows > 0) {
+      agg->maxPartialRows = std::min<int64_t>(
+          agg->maxPartialRows, FLAGS_wave_partial_agg_max_rows);
+    }
+  }
   abstractAggregation = agg.get();
   agg->continueLabel = continueLabelN;
   return agg;
@@ -1575,6 +1601,27 @@ std::string AggregateProbe::toString() const {
 }
 
 void AggregateUpdate::generateMain(CompileState& state, int32_t /*syncLabel*/) {
+  if (isSeparate) {
+    makeSeparateUpdate(state, *this);
+  }
+}
+
+void AggregateUpdate::visitStates(
+    std::function<void(AbstractState*)> visitor) const {
+  if (isSeparate) {
+    visitor(probe->state);
+  }
+}
+
+std::unique_ptr<AbstractInstruction> AggregateUpdate::addInstruction(
+    CompileState& state) {
+  if (!isSeparate || !generator->allocates()) {
+    return nullptr;
+  }
+  auto instruction = std::make_unique<AbstractAccumulatorSpace>(
+      state.nextSerial(), probe->state, state.nextContinueLabel());
+  spaceInstruction = instruction.get();
+  return instruction;
 }
 
 void ReadAggregation::generateMain(CompileState& state, int32_t syncLabel) {
@@ -1694,6 +1741,9 @@ ProgramKey CompileState::makeLevelText(
           "if (shared->programIdx == {}) {{\n", branchIdx_);
     }
     generated_ << "if (!shared->isContinue) {\n" << checkLaneStatus();
+    for (auto* step : box.steps) {
+      generated_ << step->freshLaunchCode(*this);
+    }
     // Results of an earlier batch must not look computed on a retry.
     for (auto* step : box.steps) {
       if (step->kind() == StepKind::kOperand) {
@@ -1807,6 +1857,7 @@ ProgramKey CompileState::makeLevelText(
   parallelDefinitions_.clear();
   includeText_ = std::stringstream();
   includes_.clear();
+  inlineKeys_.clear();
   namedDeclares_.clear();
   functions_.clear();
   templateDefinitions_.clear();
@@ -1923,6 +1974,13 @@ std::string CompileState::varlenPreContinueCode(const KernelBox& box) {
   // to retry.
   std::string retry;
   for (auto* step : box.steps) {
+    if (step->kind() == StepKind::kAggregateUpdate &&
+        step->as<AggregateUpdate>().spaceInstruction) {
+      // An allocating accumulator is the only one in its level, so a lane
+      // to retry is one that it turned off.
+      retry = "true";
+      break;
+    }
     if (step->kind() != StepKind::kOperand) {
       continue;
     }
@@ -2007,7 +2065,7 @@ void CompileState::makeLevelKernel(std::vector<KernelBox>& level) {
     auto* abstractState = operatorStates_[id].get();
     auto programState = std::make_unique<ProgramState>();
     programState->stateId = abstractState->id;
-    programState->isGlobal = true;
+    programState->isDriverLocal = abstractState->isDriverLocal;
     programState->create = abstractState->instruction->stateCreateFunction();
 
     states.push_back(std::move(programState));

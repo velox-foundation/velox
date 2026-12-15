@@ -69,6 +69,11 @@ void collectReaders(
   for (auto* child : reader->children()) {
     all.push_back(child);
     if (child->isRepeated()) {
+      if (child->scanSpec().filter()) {
+        VELOX_NYI(
+            "Filters on arrays and maps are not supported in the Wave reader: {}",
+            child->scanSpec().fieldName());
+      }
       if (!isNested && child->hasOperand()) {
         leaves.push_back(child);
       }
@@ -179,14 +184,17 @@ void ReadStream::newStaging() {
   currentStaging_ = staging.back().get();
 }
 
-void ReadStream::setBlockStatusAndTemp() {
+void ReadStream::setBlockStatusAndTemp(DecodePrograms& programs) {
+  if (programs.programs.empty()) {
+    return;
+  }
   auto* status = control_->deviceData->as<BlockStatus>();
   auto maxRowsPerThread = FLAGS_wave_reader_rows_per_tb / kBlockSize;
-  auto tempSize = programs_.programs[0][0]->tempSize();
-  auto size = programs_.programs.size() * tempSize;
+  auto tempSize = programs.programs[0][0]->tempSize();
+  auto size = programs.programs.size() * tempSize;
   auto id = deviceStaging_.reserve(size);
-  for (auto blockIdx = 0; blockIdx < programs_.programs.size(); ++blockIdx) {
-    auto& program = programs_.programs[blockIdx];
+  for (auto blockIdx = 0; blockIdx < programs.programs.size(); ++blockIdx) {
+    auto& program = programs.programs[blockIdx];
     for (auto& op : program) {
       op->temp = reinterpret_cast<int32_t*>(blockIdx * tempSize);
       deviceStaging_.registerPointer(id, &op->temp, false);
@@ -195,10 +203,10 @@ void ReadStream::setBlockStatusAndTemp() {
   }
 }
 
-void ReadStream::setGridStatus(Stream& stream) {
+void ReadStream::setGridStatus(DecodePrograms& programs, Stream& stream) {
   const auto maxRowsPerThread = FLAGS_wave_reader_rows_per_tb / kBlockSize;
   int32_t numStatuses = 0;
-  for (auto& program : programs_.programs) {
+  for (auto& program : programs.programs) {
     for (auto& op : program) {
       numStatuses =
           std::max<int32_t>(numStatuses, (op->nthBlock + 1) * maxRowsPerThread);
@@ -207,11 +215,12 @@ void ReadStream::setGridStatus(Stream& stream) {
   gridStatus_ = waveStream->deviceArena().allocate<BlockStatus>(numStatuses);
   stream.memset(gridStatus_->as<char>(), 0, numStatuses * sizeof(BlockStatus));
   auto* status = gridStatus_->as<BlockStatus>();
-  for (auto& program : programs_.programs) {
+  for (auto& program : programs.programs) {
     for (auto& op : program) {
       op->blockStatus = status + maxRowsPerThread * op->nthBlock;
     }
   }
+  binding_->keepGriddizeBuffers({gridStatus_});
 }
 
 namespace {
@@ -225,11 +234,56 @@ void maybeRecordTransferTime(Stream& stream, WaveStream& waveStream) {
 void recordDecodeLaunch(WaveStream& waveStream, const DecodeLaunchInfo& info) {
   WaveStats& stats = waveStream.stats();
   stats.numThreadBlocks += info.numBlocks;
-  ++stats.numReaderKernels;
+  stats.numReaderKernels += info.numBlocks > 0;
   stats.numNewReaderKernels += info.isNewKernel;
   stats.readerLaunchMicros += info.launchMicros;
 }
 } // namespace
+
+DecodePrograms& ReadStream::prepareStage(int32_t stage) {
+  VELOX_CHECK_GE(stage, 1);
+  if (laterStages_.size() < stage) {
+    laterStages_.resize(stage);
+  }
+  return laterStages_[stage - 1];
+}
+
+void ReadStream::launchPrepareStages(Stream& stream) {
+  std::vector<DecodePrograms*> stages;
+  if (!programs_.programs.empty()) {
+    stages.push_back(&programs_);
+  }
+  for (auto& stage : laterStages_) {
+    if (!stage.programs.empty()) {
+      stages.push_back(&stage);
+    }
+  }
+  WaveStats& stats = waveStream->stats();
+  recordBytesToDevice();
+  for (auto* stage : stages) {
+    ++stats.numKernels;
+    stats.numPrograms += stage->programs.size();
+    stats.numThreads +=
+        stage->programs.size() * std::min<int32_t>(rows_.size(), kBlockSize);
+    setBlockStatusAndTemp(*stage);
+    setGridStatus(*stage, stream);
+  }
+  deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
+  binding_->keepGriddizeBuffers(deviceStaging_.releaseBuffers());
+  currentStaging_->transfer(*waveStream, stream, true);
+  maybeRecordTransferTime(stream, *waveStream);
+  for (auto* stage : stages) {
+    LaunchParams params(waveStream->deviceArena());
+    {
+      PrintTime l("grid");
+      recordDecodeLaunch(*waveStream, launchDecode(*stage, params, &stream));
+    }
+    if (params.device) {
+      commands_.push_back(std::move(params));
+    }
+  }
+  binding_->recordGriddize(stream);
+}
 
 void ReadStream::recordBytesToDevice() {
   const auto bytes = currentStaging_->bytesToDevice();
@@ -241,6 +295,7 @@ void ReadStream::recordBytesToDevice() {
 
 bool ReadStream::makeGrid(Stream* stream) {
   programs_.clear();
+  laterStages_.clear();
   auto total = formatData(*reader_)->totalRows();
   auto blockSize = FLAGS_wave_reader_rows_per_tb;
   auto numBlocks = bits::roundUp(total, blockSize) / blockSize;
@@ -280,30 +335,13 @@ bool ReadStream::makeGrid(Stream* stream) {
         programs_,
         *this);
   }
-  if (!programs_.programs.empty()) {
-    WaveStats& stats = waveStream->stats();
-    recordBytesToDevice();
-    ++stats.numKernels;
-    stats.numPrograms += programs_.programs.size();
-    stats.numThreads +=
-        programs_.programs.size() * std::min<int32_t>(rows_.size(), kBlockSize);
-    setBlockStatusAndTemp();
-    setGridStatus(*stream);
-    deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
-    binding_->keepGriddizeBuffers(deviceStaging_.releaseBuffers());
-    binding_->keepGriddizeBuffers({gridStatus_});
-    currentStaging_->transfer(*waveStream, *stream, true);
-    LaunchParams params(waveStream->deviceArena());
-    WaveBufferPtr extra;
-    {
-      maybeRecordTransferTime(*stream, *waveStream);
-      PrintTime l("grid");
-      recordDecodeLaunch(*waveStream, launchDecode(programs_, params, stream));
-    }
-    binding_->recordGriddize(*stream);
-    if (params.device) {
-      commands_.push_back(std::move(params));
-    }
+  const bool anyStage = !programs_.programs.empty() ||
+      std::any_of(
+          laterStages_.begin(), laterStages_.end(), [](const auto& stage) {
+            return !stage.programs.empty();
+          });
+  if (anyStage) {
+    launchPrepareStages(*stream);
     newStaging();
     return true;
   }
@@ -597,7 +635,7 @@ void ReadStream::launch(
           if (done) {
             break;
           }
-          readStream->setBlockStatusAndTemp();
+          readStream->setBlockStatusAndTemp(readStream->programs_);
           readStream->deviceStaging_.makeDeviceBuffer(
               waveStream->deviceArena());
           WaveBufferPtr extra;
@@ -624,7 +662,7 @@ void ReadStream::launch(
           }
         }
 
-        readStream->setBlockStatusAndTemp();
+        readStream->setBlockStatusAndTemp(readStream->programs_);
         readStream->deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
         LaunchParams params(readStream->waveStream->deviceArena());
         waitGriddize();
@@ -688,7 +726,7 @@ void ReadStream::launchNested(Stream* stream) {
   ++stats.numKernels;
   stats.numPrograms += static_cast<int64_t>(programs_.programs.size());
   currentStaging_->transfer(*waveStream, *stream, true);
-  setBlockStatusAndTemp();
+  setBlockStatusAndTemp(programs_);
   deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
   syncStaging(*stream);
   LaunchParams params(waveStream->deviceArena());

@@ -39,6 +39,10 @@ struct NimbleStreamBytes {
   std::shared_ptr<StagedBuffers> stripeBuffers;
   /// Offset of 'data' in the buffer of 'stripeBuffers'.
   int64_t stripeOffset{0};
+  /// The chunks and encoding trees of 'data' if the producer made them, e.g.
+  /// for the pages of a Parquet column chunk. Then 'data' is not parsed as a
+  /// Nimble stream.
+  std::shared_ptr<const NimbleStream> parsed;
 };
 
 /// The streams of a Nimble stripe that a scan reads, in host memory.
@@ -166,9 +170,25 @@ class NimbleFormatData : public FormatData {
       char* aux,
       std::vector<std::unique_ptr<GpuDecode>>& program);
 
+  // Appends the prepare op of node 'nodeIdx', or of one of the
+  // GpuDecode::Encoded node constants, to 'program'.
+  void addPrepareStep(
+      ColumnOp& op,
+      ResultStaging& deviceStaging,
+      SplitStaging& staging,
+      ReadStream& stream,
+      int32_t nodeIdx,
+      std::vector<std::unique_ptr<GpuDecode>>& program);
+
   // Returns the size of the aux data of the element starts, null flags and,
   // for an array with offsets, element ends of the rows of a lengths stream.
   int32_t lengthsAuxBytes() const;
+
+  // True if the lengths have the end of the elements of each row: for an
+  // array with offsets or the lengths of a Parquet array or map.
+  bool hasEnds() const {
+    return arrayLengths_ != nullptr || stream_.levelLengths;
+  }
 
   // Sets 'pointer' to the device address of the data of the stream.
   void setDataPointer(const char*& pointer, SplitStaging& staging) const;
@@ -177,9 +197,6 @@ class NimbleFormatData : public FormatData {
   // and which dictionaries get an alphabet filter prepare op.
   void setFilterPreparation();
 
-  // Returns the size of the aux data of 'node'.
-  int32_t auxBytes(const NimbleNode& node) const;
-
   // Sets the device address of the bitmap or hash table of an IN or NOT IN
   // filter or of the strings of a string filter in 'step'.
   void setFilterValues(GpuDecode& step, SplitStaging& staging) const;
@@ -187,7 +204,7 @@ class NimbleFormatData : public FormatData {
   // Sets the device addresses of the stream, the 'numChunks' chunks from
   // 'firstChunk', the nodes and the aux data in 'nimble'.
   void setPointers(
-      GpuDecode::Nimble& nimble,
+      GpuDecode::Encoded& nimble,
       int32_t firstChunk,
       int32_t numChunks,
       SplitStaging& staging) const;
@@ -203,6 +220,10 @@ class NimbleFormatData : public FormatData {
   NimbleStream stream_;
   // Nodes with a prepare op.
   std::vector<int32_t> prepareNodes_;
+  // Dictionary nodes that share the alphabet filter of an earlier dictionary
+  // node with the same alphabet, e.g. the pages of a Parquet column chunk, as
+  // {node, node with the prepare op}.
+  std::vector<std::pair<int32_t, int32_t>> sharedAlphabets_;
   // Total size of the aux data.
   int32_t auxSize_{0};
   // The chunks of 'stream_', the nodes and 'filterValues_', copied to device.
