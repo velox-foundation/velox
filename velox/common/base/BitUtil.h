@@ -893,8 +893,9 @@ void copyBitsBackward(
 /// places given by ones in the present bitmap.
 ///
 /// Alignment: 'targetMask' must be 8-byte aligned. 'source' and 'target' need
-/// not be on x86: they are read and written as uint64_t words at byte offsets,
-/// which other targets may require aligned.
+/// not be aligned: only the BMI2 path, which runs on x86 alone, reads and
+/// writes them as uint64_t words at byte offsets. Other paths access them a bit
+/// at a time.
 /// Padding: simd::kPadding bytes after each argument. 'source' and
 /// 'targetMask' are read, and 'target' is read and rewritten, 8 bytes at a
 /// time, up to 7 bytes past their last byte.
