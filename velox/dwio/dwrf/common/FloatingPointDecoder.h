@@ -123,10 +123,11 @@ class FloatingPointDecoder {
         }
       } else {
         innerVector = &visitor.innerNonNullRows();
+        // 'nulls' are the reader's nulls, an AlignedBuffer.
         auto anyNulls = dwio::common::nonNullRowsFromSparse < hasFilter,
              !hasFilter &&
             !hasHook >
-                (nulls,
+                (Padded<const uint64_t>::assumePadded(nulls),
                  folly::Range<const int32_t*>(rows, numRows),
                  *innerVector,
                  *outerVector,
@@ -142,11 +143,12 @@ class FloatingPointDecoder {
         }
       }
       dwio::common::fixedWidthScan<TFile, filterOnly, true>(
-          innerVector ? folly::Range<const int32_t*>(*innerVector)
-                      : folly::Range<const int32_t*>(rows, outerVector->size()),
-          outerVector->data(),
-          visitor.rawValues(numRows),
-          hasFilter ? visitor.outputRows(numRows) : nullptr,
+          innerVector ? innerVector->paddedData() : visitor.paddedRows(),
+          innerVector ? innerVector->size() : outerVector->size(),
+          outerVector->paddedData(),
+          visitor.paddedRawValues(numRows),
+          hasFilter ? visitor.paddedOutputRows(numRows)
+                    : Padded<int32_t>(nullptr),
           numValues,
           *input_,
           bufferStart_,
@@ -155,11 +157,19 @@ class FloatingPointDecoder {
           visitor.hook());
       skip<false>(tailSkip, 0, nullptr);
     } else {
+      // With a hook, the values scatter to rows 0 to 'numRows'. iota() leaves
+      // simd::kPadding bytes past them.
+      const auto hookRows = hasHook
+          ? Padded<const int32_t>::assumePadded(
+                velox::iota(numRows, visitor.innerNonNullRows()))
+          : Padded<const int32_t>(nullptr);
       dwio::common::fixedWidthScan<TFile, filterOnly, false>(
-          folly::Range<const int32_t*>(rows, numRows),
-          hasHook ? velox::iota(numRows, visitor.innerNonNullRows()) : nullptr,
-          visitor.rawValues(numRows),
-          hasFilter ? visitor.outputRows(numRows) : nullptr,
+          visitor.paddedRows(),
+          numRows,
+          hookRows,
+          visitor.paddedRawValues(numRows),
+          hasFilter ? visitor.paddedOutputRows(numRows)
+                    : Padded<int32_t>(nullptr),
           numValues,
           *input_,
           bufferStart_,
