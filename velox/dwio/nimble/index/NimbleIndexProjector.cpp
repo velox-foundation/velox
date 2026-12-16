@@ -215,29 +215,6 @@ void writeTabletTrailer(
       buffer);
 }
 
-std::unique_ptr<DataInput> createDataInput(
-    const velox::FileHandle& fileHandle,
-    const velox::dwio::common::ReaderOptions& options,
-    BlockCache* blockCache) {
-  if (blockCache != nullptr) {
-    return std::make_unique<CachedDataInput>(
-        fileHandle.file,
-        CachedDataInput::Options{
-            .pool = &options.memoryPool(),
-            .cache = blockCache,
-            .fileId = fileHandle.uuid,
-            .ioStats = options.dataIoStats(),
-        });
-  }
-
-  DirectDataInput::Options dataInputOptions;
-  dataInputOptions.pool = &options.memoryPool();
-  dataInputOptions.ioStats = options.dataIoStats();
-  dataInputOptions.maxCoalesceDistance = options.maxCoalesceDistance();
-  dataInputOptions.maxCoalesceBytes = options.maxCoalesceBytes();
-  return std::make_unique<DirectDataInput>(fileHandle.file, dataInputOptions);
-}
-
 void freeDataHandle(void* /*buf*/, void* userData) {
   delete static_cast<DataInput::Handle*>(userData);
 }
@@ -287,7 +264,7 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
   return std::unique_ptr<NimbleIndexProjector>(new NimbleIndexProjector(
       std::move(tablet),
       fileHandle.file,
-      createDataInput(fileHandle, options, blockCache),
+      createDataInput(fileHandle.file, options, blockCache, fileHandle.uuid),
       std::move(projection),
       std::move(readFlatMapFieldAsStruct),
       &options.memoryPool(),

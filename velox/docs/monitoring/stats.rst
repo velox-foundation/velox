@@ -566,6 +566,11 @@ These stats are reported only by connector data or index sources.
      - nanos
      - CPU time spent decoding column data from loaded stripes during index
        lookup. Same prefetch undercounting caveat as indexStripeLoadCpuNanos.
+   * - indexPreloadWallNanos
+     - nanos
+     - Wall time spent preloading the streams of the stripes of an index lookup,
+       including the stripe metadata it loads (Nimble). Reported only when
+       stripe preload is on.
 
 FileBasedDataSource
 -------------------

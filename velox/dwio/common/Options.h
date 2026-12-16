@@ -617,6 +617,18 @@ class RowReaderOptions {
     nimbleFsstDecodeRepeatedPayloads_ = value;
   }
 
+  /// Returns whether a Nimble index lookup reads the projected streams of all
+  /// the stripes it reads in one batch of reads before decoding them. The
+  /// lookup holds the streams of all its stripes at its start, and frees those
+  /// of each stripe once it has read the stripe.
+  bool nimbleIndexPreloadStripes() const {
+    return nimbleIndexPreloadStripes_;
+  }
+
+  void setNimbleIndexPreloadStripes(bool value) {
+    nimbleIndexPreloadStripes_ = value;
+  }
+
   bool lazyColumnIo() const {
     return lazyColumnIo_;
   }
@@ -720,6 +732,9 @@ class RowReaderOptions {
   bool nimbleScanFastPath_{false};
   // Reuses decoded FSST strings within each encoding read call.
   bool nimbleFsstDecodeRepeatedPayloads_{false};
+  // Reads the streams of all the stripes of a Nimble index lookup up front, so
+  // a remote store pays one round trip per lookup instead of one per stripe.
+  bool nimbleIndexPreloadStripes_{false};
   // Defers I/O for projected columns without pushdown or remaining filters.
   bool lazyColumnIo_{false};
   folly::F14FastSet<std::string> remainingFilterColumns_;

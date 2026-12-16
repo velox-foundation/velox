@@ -112,7 +112,9 @@ class DeduplicatedReadHelper {
       velox::RowSet rows,
       size_t alphabetSize);
 
-  void skip(uint64_t numValues, size_t alphabetSize);
+  /// Skips 'numValues' rows of the reader, moves its element readers past the
+  /// elements of those rows and returns the number of non-null rows.
+  uint64_t skip(uint64_t numValues);
 
   void makeNestedRowSet(
       const velox::RowSet& rows,

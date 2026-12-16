@@ -37,6 +37,17 @@ class FixedBitWidthEncodingView final : public TypedEncodingView<T> {
     bind(data);
   }
 
+  /// Returns the packed values, each the offset of a value from baseline().
+  /// Holds no values when bitWidth() is 0, and then every value is baseline().
+  const FixedBitArray& fixedBitArray() const {
+    return fixedBitArray_;
+  }
+
+  /// Returns the value that each packed value is an offset from.
+  physicalType baseline() const {
+    return baseline_;
+  }
+
  private:
   bool rebindImpl(std::string_view data) final {
     bind(data);

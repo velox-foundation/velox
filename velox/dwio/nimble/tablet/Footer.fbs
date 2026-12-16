@@ -79,6 +79,26 @@ table StreamMajorStripeGroup {
   stream_stripes:[EncodedStream];
 }
 
+/// kStripeMajor: three Nimble-encoded uint32 arrays per stripe of the group,
+/// holding the streams with data in that stripe (a non-zero size). A reader
+/// that locates the streams of one stripe decodes its arrays in bulk instead
+/// of reading one array per stream. For a group of 2 stripes where streams 3
+/// and 7 have data in stripe 0, and only stream 7 in stripe 1:
+///   stripe_streams = [[3, 7], [7]]
+///   stripe_offsets = [[offset of 3, offset of 7], [offset of 7]]
+///   stripe_sizes   = [[size of 3, size of 7], [size of 7]]
+/// Stream ids are strictly ascending within a stripe. A stripe without any
+/// stream with data omits its three arrays (entries without data).
+table StripeMajorStripeGroup {
+  stripe_count:uint32;
+  /// Total number of leaf streams in the group. Every listed stream id is
+  /// below it.
+  stream_count:uint32;
+  stripe_streams:[EncodedStream];
+  stripe_offsets:[EncodedStream];
+  stripe_sizes:[EncodedStream];
+}
+
 table MetadataSection {
   offset:uint64;
   size:uint32;

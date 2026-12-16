@@ -20,6 +20,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/file/FileSystems.h"
+#include "velox/common/file/Region.h"
 
 namespace facebook::velox::tests::utils {
 using namespace filesystems;
@@ -43,6 +44,9 @@ struct FaultFileOperation : public BaseFaultOperation {
     /// Injects faults for file read operations.
     kRead,
     kReadv,
+    /// The preadv() overloads that read a list of regions. A call reaches the
+    /// hook once, not once per region.
+    kReadRegions,
     kWrite,
     kAppend,
     /// TODO: add to support fault injections for the other file operation
@@ -54,6 +58,8 @@ struct FaultFileOperation : public BaseFaultOperation {
         return "READV";
       case FaultFileOperation::Type::kRead:
         return "READ";
+      case FaultFileOperation::Type::kReadRegions:
+        return "READ_REGIONS";
       case FaultFileOperation::Type::kWrite:
         return "WRITE";
       case FaultFileOperation::Type::kAppend:
@@ -139,6 +145,18 @@ struct FaultFileReadvOperation : FaultFileOperation {
       : FaultFileOperation(FaultFileOperation::Type::kReadv, _path),
         offset(_offset),
         buffers(_buffers) {}
+};
+
+/// Fault injection parameters for the file preadv APIs that read a list of
+/// regions. A hook can delay or fail the read, but cannot skip it.
+struct FaultFileReadRegionsOperation : FaultFileOperation {
+  const folly::Range<const common::Region*> regions;
+
+  FaultFileReadRegionsOperation(
+      const std::string& _path,
+      folly::Range<const common::Region*> _regions)
+      : FaultFileOperation(FaultFileOperation::Type::kReadRegions, _path),
+        regions(_regions) {}
 };
 
 /// Fault injection parameters for file append API.

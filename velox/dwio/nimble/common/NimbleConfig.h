@@ -287,7 +287,8 @@ class Config : public velox::config::ConfigBase {
   static Entry<uint32_t> METADATA_FLUSH_THRESHOLD;
 
   /// Selects how per-stripe-group stream offsets/sizes are serialized:
-  /// "raw" (default, readable by all readers) or "stream_major".
+  /// "raw" (default, readable by all readers), "stream_major" or
+  /// "stripe_major".
   /// EXPERIMENTAL: see WriterOptions::experimentalStripeGroupEncodingLayout.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<std::string> STRIPE_GROUP_ENCODING_LAYOUT;
@@ -299,8 +300,8 @@ class Config : public velox::config::ConfigBase {
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<bool> STRIPE_GROUP_SPARSE_LAYOUT;
 
-  /// Candidate encodings for "stream_major" stripe-group offsets, sizes and
-  /// stripe lists, in the "<EncodingName>=<factor>;..." format of
+  /// Candidate encodings for the arrays of a "stream_major" or "stripe_major"
+  /// stripe group, in the "<EncodingName>=<factor>;..." format of
   /// alpha.encodingselection.read.factors. Empty (default) keeps the writer's
   /// own candidates.
   /// EXPERIMENTAL: see

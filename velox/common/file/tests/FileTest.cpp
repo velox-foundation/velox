@@ -433,6 +433,78 @@ TEST_F(FaultyFsTest, fileReadFaultHookInjection) {
   }
 }
 
+// A read of several regions reaches the hook once, so an injected delay waits
+// once per call, as a vectored read does.
+TEST_F(FaultyFsTest, fileReadRegionsFaultHookInjection) {
+  const std::vector<common::Region> regions{{0, 100}, {500, 200}, {300, 50}};
+  const auto regionRange = folly::range(regions);
+  constexpr uint64_t kTotalLength{350};
+  std::vector<std::vector<uint64_t>> hookOffsets;
+  fs_->setFileInjectionHook([&](FaultFileOperation* op) {
+    ASSERT_EQ(op->type, FaultFileOperation::Type::kReadRegions);
+    const auto* readOp = static_cast<FaultFileReadRegionsOperation*>(op);
+    auto& offsets = hookOffsets.emplace_back();
+    for (const auto& region : readOp->regions) {
+      offsets.push_back(region.offset);
+    }
+  });
+  const auto expectedData = [&](const common::Region& region) {
+    return std::string_view(buffer_).substr(region.offset, region.length);
+  };
+
+  auto readFile = fs_->openFileForRead(readFilePath_, {});
+  {
+    std::vector<folly::IOBuf> iobufs(regions.size());
+    EXPECT_EQ(
+        readFile->preadv(regionRange, folly::range(iobufs)), kTotalLength);
+    for (size_t i = 0; i < regions.size(); ++i) {
+      EXPECT_EQ(
+          std::string_view(
+              reinterpret_cast<const char*>(iobufs[i].data()),
+              iobufs[i].length()),
+          expectedData(regions[i]));
+    }
+  }
+  {
+    std::vector<std::string> data;
+    std::vector<folly::Range<char*>> buffers;
+    data.reserve(regions.size());
+    for (const auto& region : regions) {
+      buffers.emplace_back(
+          data.emplace_back(region.length, '\0').data(), region.length);
+    }
+    EXPECT_EQ(
+        readFile->preadv(regionRange, folly::range(buffers)), kTotalLength);
+    for (size_t i = 0; i < regions.size(); ++i) {
+      EXPECT_EQ(data[i], expectedData(regions[i]));
+    }
+  }
+  EXPECT_THAT(
+      hookOffsets,
+      ::testing::ElementsAre(
+          ::testing::ElementsAre(0, 500, 300),
+          ::testing::ElementsAre(0, 500, 300)));
+
+  // Delays every kind of read, so that a read of each region on its own would
+  // wait three times.
+  constexpr uint64_t kDelayUs{200'000};
+  fs_->setFileInjectionDelay(kDelayUs);
+  std::vector<folly::IOBuf> iobufs(regions.size());
+  uint64_t readUs{0};
+  {
+    MicrosecondTimer timer(&readUs);
+    readFile->preadv(regionRange, folly::range(iobufs));
+  }
+  EXPECT_GE(readUs, kDelayUs);
+  EXPECT_LT(readUs, 3 * kDelayUs);
+
+  fs_->setFileInjectionHook(
+      [](FaultFileOperation* op) { op->delegate = false; });
+  VELOX_ASSERT_THROW(
+      readFile->preadv(regionRange, folly::range(iobufs)),
+      "A file hook cannot skip a read of regions");
+}
+
 TEST_F(FaultyFsTest, openFileForReadInjection) {
   const std::string delegatedPath{fs_->extractPath(readFilePath_)};
   std::vector<std::pair<std::string, FileOptions>> fileOpens;

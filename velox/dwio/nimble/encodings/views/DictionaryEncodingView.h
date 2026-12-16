@@ -34,6 +34,8 @@ template <typename T>
 class DictionaryEncodingView final : public TypedEncodingView<T> {
  public:
   using physicalType = typename TypedEncodingView<T>::physicalType;
+  using alphabetType =
+      std::conditional_t<isFloatingPointType<T>(), T, physicalType>;
   using TypedEncodingView<T>::read;
 
   DictionaryEncodingView(
@@ -43,6 +45,16 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
       : TypedEncodingView<T>{data, pool, options} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::Dictionary);
     bind(data);
+  }
+
+  /// Returns the view of the distinct values.
+  const TypedEncodingView<alphabetType>& alphabet() const {
+    return *alphabet_;
+  }
+
+  /// Returns the view of the position of each row's value in alphabet().
+  const TypedEncodingView<uint32_t>& indices() const {
+    return *indices_;
   }
 
   /// Reads the alphabet indices of the rows, then their values with one read
@@ -146,9 +158,6 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
 
   // Dictionary serializes floating alphabets with their logical type and all
   // other alphabets with their physical type.
-  using alphabetType =
-      std::conditional_t<isFloatingPointType<T>(), T, physicalType>;
-
   std::unique_ptr<TypedEncodingView<alphabetType>> alphabet_;
   std::unique_ptr<TypedEncodingView<uint32_t>> indices_;
 };

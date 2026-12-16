@@ -43,6 +43,7 @@
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
+#include "velox/dwio/nimble/encodings/views/DictionaryEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewUtils.h"
 #include "velox/dwio/nimble/index/ChunkStatsGroup.h"
@@ -2393,6 +2394,13 @@ struct StripeGroupFormat {
     return fmt::format(
         "layout={} sparseLayout={}", nimble::toString(layout), sparseLayout);
   }
+
+  // Whether the writer stores only the streams with data, and so sizes a group
+  // by the entries it stores.
+  bool storesOnlyStreamsWithData() const {
+    return sparseLayout ||
+        layout == nimble::StripeGroup::EncodingLayout::kStripeMajor;
+  }
 };
 
 const std::vector<StripeGroupFormat> kStripeGroupFormats{
@@ -2400,6 +2408,7 @@ const std::vector<StripeGroupFormat> kStripeGroupFormats{
     {nimble::StripeGroup::EncodingLayout::kStreamMajor},
     {nimble::StripeGroup::EncodingLayout::kStreamMajor,
      /*sparseLayout=*/true},
+    {nimble::StripeGroup::EncodingLayout::kStripeMajor},
 };
 
 // Writes two stripes, in the requested stripe-group format, with stream
@@ -3279,6 +3288,21 @@ nimble::TabletWriter::Options sparseLayoutOptions() {
   };
 }
 
+// Returns writer options for kStripeMajor.
+nimble::TabletWriter::Options stripeMajorOptions() {
+  return {
+      .streamDeduplicationEnabled = false,
+      .stripeGroupEncodingLayout =
+          nimble::StripeGroup::EncodingLayout::kStripeMajor,
+  };
+}
+
+// Returns writer options for a layout that stores only the streams with data:
+// kStripeMajor, or kStreamMajor with the sparse layout.
+nimble::TabletWriter::Options storedEntriesOptions(bool stripeMajor) {
+  return stripeMajor ? stripeMajorOptions() : sparseLayoutOptions();
+}
+
 // Expects every stream location of `tablet` to match `rawTablet`, with offset
 // 0 for a stream without data.
 void expectLocationsMatchRaw(
@@ -3339,17 +3363,39 @@ TEST_P(TabletTest, stripeGroupSparseLayout) {
   auto rawTablet = createTabletReader(
       writeStreams(*pool_, /*options=*/{}, kStripeCount, streamData));
 
-  // Making Trivial costly lets EliasFano encode the stripe lists, so both of
-  // findStripe's searches run.
-  for (const bool eliasFano : {false, true}) {
-    SCOPED_TRACE(fmt::format("eliasFano={}", eliasFano));
-    auto options = sparseLayoutOptions();
-    if (eliasFano) {
-      options.stripeGroupEncodingLayoutReadFactors = {
-          {nimble::EncodingType::EliasFano, 1.0},
-          {nimble::EncodingType::Trivial, 100.0},
-      };
+  struct TestParam {
+    std::string name;
+    std::vector<std::pair<nimble::EncodingType, float>> readFactors;
+    // True if EliasFano encodes the stripe lists, so both of findStripe's
+    // searches run.
+    bool eliasFanoStripeLists;
+    // True if the sizes are a Dictionary with FixedBitWidth indices, which the
+    // group reads through its packed alphabet.
+    bool dictionarySizes;
+
+    std::string debugString() const {
+      return name;
     }
+  };
+  const std::vector<TestParam> testSettings{
+      {"default", {}, false, false},
+      {"eliasFano",
+       {{nimble::EncodingType::EliasFano, 1.0},
+        {nimble::EncodingType::Trivial, 100.0}},
+       true,
+       false},
+      {"dictionary",
+       {{nimble::EncodingType::Dictionary, 1.0},
+        {nimble::EncodingType::Trivial, 100.0},
+        {nimble::EncodingType::FixedBitWidth, 100.0},
+        {nimble::EncodingType::Constant, 100.0}},
+       false,
+       true},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto options = sparseLayoutOptions();
+    options.stripeGroupEncodingLayoutReadFactors = testData.readFactors;
     const auto file =
         writeStreams(*pool_, std::move(options), kStripeCount, streamData);
 
@@ -3368,7 +3414,7 @@ TEST_P(TabletTest, stripeGroupSparseLayout) {
         nimble::EncodingPrefix::encodingType(
             {reinterpret_cast<const char*>(sharedStripes->data()),
              sharedStripes->size()}) == nimble::EncodingType::EliasFano,
-        eliasFano);
+        testData.eliasFanoStripeLists);
     EXPECT_EQ(root->stream_stripes()->Get(0)->data(), nullptr);
     EXPECT_THAT(
         decode(root->stream_sizes()->Get(0)),
@@ -3386,6 +3432,18 @@ TEST_P(TabletTest, stripeGroupSparseLayout) {
     EXPECT_THAT(
         decode(root->stream_stripes()->Get(4)), testing::ElementsAre(0));
     EXPECT_THAT(decode(root->stream_sizes()->Get(4)), testing::ElementsAre(40));
+    if (testData.dictionarySizes) {
+      const auto* sizes = root->stream_sizes()->Get(0)->data();
+      const auto view = nimble::createEncodingView(
+          {reinterpret_cast<const char*>(sizes->data()), sizes->size()},
+          pool_.get());
+      ASSERT_EQ(view->encodingType(), nimble::EncodingType::Dictionary);
+      EXPECT_EQ(
+          static_cast<const nimble::DictionaryEncodingView<uint32_t>&>(*view)
+              .indices()
+              .encodingType(),
+          nimble::EncodingType::FixedBitWidth);
+    }
 
     // The 11 arrays hold 10 distinct payloads: streams 1 and 2 share [1, 3],
     // and so one view.
@@ -3434,6 +3492,151 @@ TEST_P(TabletTest, stripeGroupStreamMajorDenseLayout) {
               ->rowCount(),
           kStripeCount);
     }
+  }
+}
+
+TEST_P(TabletTest, stripeGroupStripeMajorLayout) {
+  // One group of 5 stripes covers each shape:
+  //   stripe 0: streams 0 and 4.
+  //   stripes 1 and 3: streams 0 to 3, and 0 to 2.
+  //   stripe 2: stream 0; its empty stream 4 is no data.
+  //   stripe 4: only an empty stream, so the stripe omits its arrays.
+  constexpr uint32_t kStripeCount{5};
+  const std::vector<StreamData> streamData{
+      {0, 0, 10},
+      {0, 4, 40},
+      {1, 0, 11},
+      {1, 1, 21},
+      {1, 2, 31},
+      {1, 3, 41},
+      {2, 0, 12},
+      {2, 4, 0},
+      {3, 0, 13},
+      {3, 1, 23},
+      {3, 2, 33},
+      {4, 1, 0},
+  };
+  const auto decode = [&](const nimble::serialization::EncodedStream* entry) {
+    const auto* data = entry->data();
+    auto view = nimble::createEncodingView(
+        {reinterpret_cast<const char*>(data->data()), data->size()},
+        pool_.get());
+    std::vector<uint32_t> values(view->rowCount());
+    view->read(0, view->rowCount(), values.data());
+    return values;
+  };
+  auto rawTablet = createTabletReader(
+      writeStreams(*pool_, /*options=*/{}, kStripeCount, streamData));
+  const auto file =
+      writeStreams(*pool_, stripeMajorOptions(), kStripeCount, streamData);
+
+  const auto blob = onlyStripeGroup(file, pool_.get());
+  ASSERT_TRUE(
+      flatbuffers::BufferHasIdentifier(
+          blob.data(),
+          nimble::StripeGroup::kStripeMajorLayoutIdentifier.data()));
+  const auto* root =
+      flatbuffers::GetRoot<nimble::serialization::StripeMajorStripeGroup>(
+          blob.data());
+  ASSERT_EQ(root->stripe_count(), kStripeCount);
+  ASSERT_EQ(root->stream_count(), 5);
+  EXPECT_THAT(
+      decode(root->stripe_streams()->Get(0)), testing::ElementsAre(0, 4));
+  EXPECT_THAT(
+      decode(root->stripe_sizes()->Get(0)), testing::ElementsAre(10, 40));
+  EXPECT_THAT(
+      decode(root->stripe_streams()->Get(1)), testing::ElementsAre(0, 1, 2, 3));
+  EXPECT_THAT(
+      decode(root->stripe_sizes()->Get(1)),
+      testing::ElementsAre(11, 21, 31, 41));
+  EXPECT_THAT(decode(root->stripe_streams()->Get(2)), testing::ElementsAre(0));
+  EXPECT_EQ(root->stripe_streams()->Get(4)->data(), nullptr);
+  EXPECT_EQ(root->stripe_offsets()->Get(4)->data(), nullptr);
+  EXPECT_EQ(root->stripe_sizes()->Get(4)->data(), nullptr);
+
+  auto tablet = createTabletReader(file);
+  expectLocationsMatchRaw(*rawTablet, *tablet);
+
+  // Ids out of order are each searched anew, and ids beyond the group's stream
+  // count are absent.
+  const auto stripe1 = tablet->stripeIdentifier(1);
+  const std::vector<uint32_t> streamIds{3, 0, 7, 2, 2, 1};
+  std::vector<nimble::TabletReader::StreamMetadata> locations(streamIds.size());
+  tablet->streamLocations(stripe1, streamIds, locations);
+  std::vector<uint32_t> sizes;
+  for (const auto& location : locations) {
+    sizes.push_back(location.size);
+  }
+  EXPECT_THAT(sizes, testing::ElementsAre(41, 11, 0, 31, 31, 21));
+
+  // A lookup of one stream, which decodes this stripe of four streams in bulk
+  // too, finds the location that the lookup of many streams found.
+  const auto* group = stripe1.stripeGroup().get();
+  for (size_t i = 0; i < streamIds.size(); ++i) {
+    SCOPED_TRACE(fmt::format("streamId={}", streamIds[i]));
+    const auto location = tablet->streamLocation(stripe1, streamIds[i]);
+    EXPECT_EQ(location.size, locations[i].size);
+    EXPECT_EQ(location.offset, locations[i].offset);
+    if (streamIds[i] < 5) {
+      EXPECT_EQ(
+          group->streamSize(/*stripeIndex=*/1, streamIds[i]), location.size);
+      EXPECT_EQ(
+          group->streamOffset(/*stripeIndex=*/1, streamIds[i]),
+          location.offset);
+    }
+  }
+  EXPECT_EQ(group->streamSize(/*stripeIndex=*/1, /*streamId=*/4), 0);
+  EXPECT_EQ(group->streamSize(/*stripeIndex=*/4, /*streamId=*/1), 0);
+  EXPECT_EQ(tablet->streamLocation(stripe1, /*streamId=*/9).size, 0);
+}
+
+TEST_P(TabletTest, stripeGroupStripeMajorStreamIdsUseEliasFano) {
+  // A stripe of 300 streams with data in every third stream. EliasFano stores
+  // the ascending ids in under 4 bits each, against 10 for FixedBitWidth.
+  constexpr uint32_t kStreamCount{900};
+  std::vector<StreamData> streamData;
+  for (uint32_t streamId = 0; streamId < kStreamCount; streamId += 3) {
+    streamData.push_back({0, streamId, 1 + streamId % 7});
+  }
+  const auto file =
+      writeStreams(*pool_, stripeMajorOptions(), /*stripeCount=*/1, streamData);
+  const auto* root =
+      flatbuffers::GetRoot<nimble::serialization::StripeMajorStripeGroup>(
+          onlyStripeGroup(file, pool_.get()).data());
+  const auto* streams = root->stripe_streams()->Get(0)->data();
+  EXPECT_EQ(
+      nimble::EncodingPrefix::encodingType(
+          {reinterpret_cast<const char*>(streams->data()), streams->size()}),
+      nimble::EncodingType::EliasFano);
+
+  auto rawTablet = createTabletReader(writeStreams(
+      *pool_,
+      {.streamDeduplicationEnabled = false},
+      /*stripeCount=*/1,
+      streamData));
+  auto tablet = createTabletReader(file);
+  expectLocationsMatchRaw(*rawTablet, *tablet);
+
+  // A lookup of a few of the stripe's streams searches its ids for each:
+  // streams with data, a stream without data, and one past the stream count.
+  const auto rawStripe = rawTablet->stripeIdentifier(0);
+  const uint32_t streamCount = rawTablet->streamCount(rawStripe);
+  std::vector<nimble::TabletReader::StreamMetadata> rawLocations(streamCount);
+  rawTablet->streamLocations(rawStripe, rawLocations);
+  const std::vector<uint32_t> fewStreamIds{3, 4, 897, streamCount};
+  std::vector<nimble::TabletReader::StreamMetadata> fewLocations(
+      fewStreamIds.size());
+  tablet->streamLocations(
+      tablet->stripeIdentifier(0), fewStreamIds, fewLocations);
+  for (size_t i = 0; i < fewStreamIds.size(); ++i) {
+    SCOPED_TRACE(fmt::format("streamId={}", fewStreamIds[i]));
+    if (fewStreamIds[i] >= streamCount) {
+      EXPECT_EQ(fewLocations[i].size, 0);
+      continue;
+    }
+    const auto& expected = rawLocations[fewStreamIds[i]];
+    EXPECT_EQ(fewLocations[i].size, expected.size);
+    EXPECT_EQ(fewLocations[i].offset, expected.size == 0 ? 0 : expected.offset);
   }
 }
 
@@ -3576,28 +3779,38 @@ TEST_P(TabletTest, stripeGroupFlushThresholdSparseLayout) {
       }
     }
   }
-  const auto write = [&](uint32_t threshold) {
-    auto options = sparseLayoutOptions();
-    options.metadataFlushThreshold = threshold;
-    return createTabletReader(
-        writeStreams(*pool_, std::move(options), kStripeCount, streamData));
-  };
-  const uint32_t threshold = write(std::numeric_limits<uint32_t>::max())
-                                 ->stripeGroupsMetadata()[0]
-                                 .uncompressedSize()
-                                 .value() /
-      4;
+  for (const bool stripeMajor : {false, true}) {
+    SCOPED_TRACE(fmt::format("stripeMajor={}", stripeMajor));
+    const auto write = [&](uint32_t threshold) {
+      auto options = storedEntriesOptions(stripeMajor);
+      options.metadataFlushThreshold = threshold;
+      return createTabletReader(
+          writeStreams(*pool_, std::move(options), kStripeCount, streamData));
+    };
+    const uint32_t threshold = write(std::numeric_limits<uint32_t>::max())
+                                   ->stripeGroupsMetadata()[0]
+                                   .uncompressedSize()
+                                   .value() /
+        (stripeMajor ? 8 : 4);
 
-  // The first group flushes at 13 bytes per entry, which overstate the
-  // serialized entries, so it stays below the threshold. The groups after it,
-  // which the group before calibrates, land within a quarter of the threshold.
-  const auto groups = write(threshold)->stripeGroupsMetadata();
-  ASSERT_GE(groups.size(), 4);
-  EXPECT_LT(groups[0].uncompressedSize().value(), threshold);
-  for (uint32_t group = 1; group + 1 < groups.size(); ++group) {
-    SCOPED_TRACE(fmt::format("group={}", group));
-    EXPECT_GT(groups[group].uncompressedSize().value(), threshold * 0.75);
-    EXPECT_LT(groups[group].uncompressedSize().value(), threshold * 1.25);
+    // The first group flushes at 13 bytes per entry. That overstates the
+    // entries of a sparse group, so it stays below the threshold. A
+    // stripe-major group encodes three arrays per stripe, which cost more than
+    // 13 bytes per entry when stripes hold as few streams as here, so it goes
+    // over. The groups after it, which the group before calibrates, land
+    // within a quarter of the threshold.
+    const auto groups = write(threshold)->stripeGroupsMetadata();
+    ASSERT_GE(groups.size(), 4);
+    if (stripeMajor) {
+      EXPECT_GT(groups[0].uncompressedSize().value(), threshold);
+    } else {
+      EXPECT_LT(groups[0].uncompressedSize().value(), threshold);
+    }
+    for (uint32_t group = 1; group + 1 < groups.size(); ++group) {
+      SCOPED_TRACE(fmt::format("group={}", group));
+      EXPECT_GT(groups[group].uncompressedSize().value(), threshold * 0.75);
+      EXPECT_LT(groups[group].uncompressedSize().value(), threshold * 1.25);
+    }
   }
 }
 
@@ -3616,7 +3829,7 @@ TEST_P(TabletTest, stripeGroupFlushThresholdDenseLayout) {
     }
   }
   for (const auto& format : kStripeGroupFormats) {
-    if (format.sparseLayout) {
+    if (format.storesOnlyStreamsWithData()) {
       continue;
     }
     SCOPED_TRACE(format.debugString());
@@ -3701,7 +3914,7 @@ TEST_P(TabletTest, stripeGroupFlushThresholdDenseLayoutLastStripe) {
   ASSERT_NE(groups, expectedGroups(/*widest=*/true));
 
   for (const auto& format : kStripeGroupFormats) {
-    if (format.sparseLayout) {
+    if (format.storesOnlyStreamsWithData()) {
       continue;
     }
     for (const bool deduplication : {false, true}) {
@@ -3758,16 +3971,20 @@ TEST_P(TabletTest, stripeGroupFlushThresholdSparseLayoutFirstGroup) {
       expectedStripeCount(/*sparseLayout=*/true),
       expectedStripeCount(/*sparseLayout=*/false));
 
-  for (const bool deduplication : {false, true}) {
-    SCOPED_TRACE(fmt::format("deduplication={}", deduplication));
-    auto options = sparseLayoutOptions();
-    options.metadataFlushThreshold = kThreshold;
-    options.streamDeduplicationEnabled = deduplication;
-    const auto tablet = createTabletReader(
-        writeStreams(*pool_, std::move(options), kStripeCount, streamData));
-    EXPECT_EQ(
-        tablet->stripeIdentifier(0).stripeGroup()->stripeCount(),
-        expectedStripeCount(/*sparseLayout=*/true));
+  for (const bool stripeMajor : {false, true}) {
+    for (const bool deduplication : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "stripeMajor={} deduplication={}", stripeMajor, deduplication));
+      auto options = storedEntriesOptions(stripeMajor);
+      options.metadataFlushThreshold = kThreshold;
+      options.streamDeduplicationEnabled = deduplication;
+      const auto tablet = createTabletReader(
+          writeStreams(*pool_, std::move(options), kStripeCount, streamData));
+      EXPECT_EQ(
+          tablet->stripeIdentifier(0).stripeGroup()->stripeCount(),
+          expectedStripeCount(/*sparseLayout=*/true));
+    }
   }
 }
 
@@ -3789,21 +4006,35 @@ TEST_P(TabletTest, stripeGroupFlushThresholdZero) {
   }
 }
 
-TEST_P(TabletTest, stripeGroupStreamMajorWithoutStreams) {
+TEST_P(TabletTest, stripeGroupWithoutStreams) {
   // A group whose columns are all null has no streams.
-  for (const bool sparseLayout : {false, true}) {
-    SCOPED_TRACE(fmt::format("sparseLayout={}", sparseLayout));
+  struct TestParam {
+    nimble::StripeGroup::EncodingLayout layout;
+    bool sparseLayout;
+
+    std::string debugString() const {
+      return fmt::format("layout={}, sparseLayout={}", layout, sparseLayout);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {nimble::StripeGroup::EncodingLayout::kStreamMajor, false},
+      {nimble::StripeGroup::EncodingLayout::kStreamMajor, true},
+      {nimble::StripeGroup::EncodingLayout::kStripeMajor, false},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
     auto tablet = createTabletReader(writeStreams(
         *pool_,
-        {.stripeGroupEncodingLayout =
-             nimble::StripeGroup::EncodingLayout::kStreamMajor,
-         .stripeGroupSparseLayoutEnabled = sparseLayout},
+        {.stripeGroupEncodingLayout = testData.layout,
+         .stripeGroupSparseLayoutEnabled = testData.sparseLayout},
         /*stripeCount=*/1,
         /*streamData=*/{}));
     const auto stripe = tablet->stripeIdentifier(0);
     EXPECT_EQ(tablet->streamCount(stripe), 0);
     EXPECT_EQ(tablet->streamLocation(stripe, 0).size, 0);
     EXPECT_EQ(tablet->load(stripe, std::vector<uint32_t>{0})[0], nullptr);
+    std::vector<nimble::TabletReader::StreamMetadata> noLocations;
+    tablet->streamLocations(stripe, noLocations);
   }
 }
 
@@ -4111,6 +4342,245 @@ TEST_P(TabletTest, stripeGroupStreamMajorRequiresEveryArray) {
               builder.GetSize()},
           pool_.get()),
       "A dense stripe group must carry every array.");
+}
+
+TEST_P(TabletTest, stripeGroupRejectsMalformedStripeMajorArrays) {
+  const auto file = writeStreams(
+      *pool_,
+      stripeMajorOptions(),
+      /*stripeCount=*/1,
+      {{0, 1, 11}, {0, 3, 13}});
+  const auto* root =
+      flatbuffers::GetRoot<nimble::serialization::StripeMajorStripeGroup>(
+          onlyStripeGroup(file, pool_.get()).data());
+  const auto payload = [](const nimble::serialization::EncodedStream* entry) {
+    return std::string_view{
+        reinterpret_cast<const char*>(entry->data()->data()),
+        entry->data()->size()};
+  };
+  const auto streams = payload(root->stripe_streams()->Get(0));
+  const auto offsets = payload(root->stripe_offsets()->Get(0));
+  const auto sizes = payload(root->stripe_sizes()->Get(0));
+
+  // Builds a group of one stripe of `streamCount` streams holding the given
+  // arrays; an empty array is omitted.
+  const auto rebuild = [](uint32_t streamCount,
+                          std::string_view stripeStreams,
+                          std::string_view stripeOffsets,
+                          std::string_view stripeSizes) {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto entry = [&](std::string_view data) {
+      return std::vector<
+          flatbuffers::Offset<nimble::serialization::EncodedStream>>{
+          data.empty() ? nimble::serialization::CreateEncodedStream(builder)
+                       : nimble::serialization::CreateEncodedStream(
+                             builder,
+                             builder.CreateVector(
+                                 reinterpret_cast<const uint8_t*>(data.data()),
+                                 data.size())),
+      };
+    };
+    const auto streamsVector = builder.CreateVector(entry(stripeStreams));
+    const auto offsetsVector = builder.CreateVector(entry(stripeOffsets));
+    const auto sizesVector = builder.CreateVector(entry(stripeSizes));
+    builder.Finish(
+        nimble::serialization::CreateStripeMajorStripeGroup(
+            builder,
+            /*stripe_count=*/1,
+            streamCount,
+            streamsVector,
+            offsetsVector,
+            sizesVector),
+        nimble::StripeGroup::kStripeMajorLayoutIdentifier.data());
+    return std::string{
+        reinterpret_cast<const char*>(builder.GetBufferPointer()),
+        builder.GetSize()};
+  };
+
+  // The unmodified arrays form a valid group.
+  EXPECT_EQ(
+      makeStripeGroup(
+          file,
+          rebuild(/*streamCount=*/4, streams, offsets, sizes),
+          pool_.get())
+          ->streamSize(/*stripeIndex=*/0, /*streamId=*/3),
+      13);
+  NIMBLE_ASSERT_FILE_THROW(
+      makeStripeGroup(
+          file,
+          rebuild(/*streamCount=*/4, streams, offsets, /*stripeSizes=*/{}),
+          pool_.get()),
+      "A stripe must carry its stream ids, offsets and sizes, or none.");
+  NIMBLE_ASSERT_FILE_THROW(
+      makeStripeGroup(
+          file,
+          rebuild(/*streamCount=*/4, streams, /*stripeOffsets=*/{}, sizes),
+          pool_.get()),
+      "A stripe must carry its stream ids, offsets and sizes, or none.");
+
+  // The stripe lists stream 3, which a group of 3 streams does not have.
+  NIMBLE_ASSERT_FILE_THROW(
+      makeStripeGroup(
+          file,
+          rebuild(/*streamCount=*/3, streams, offsets, sizes),
+          pool_.get()),
+      "A stripe lists a stream beyond the stripe group's stream count.");
+  NIMBLE_ASSERT_FILE_THROW(
+      makeStripeGroup(
+          file,
+          rebuild(/*streamCount=*/1, streams, offsets, sizes),
+          pool_.get()),
+      "A stripe lists more streams than the stripe group has.");
+
+  // A stripe without streams with data omits its arrays rather than storing
+  // empty ones.
+  {
+    nimble::Buffer emptyBuffer{*pool_};
+    const nimble::Vector<uint32_t> noIds(pool_.get());
+    NIMBLE_ASSERT_FILE_THROW(
+        makeStripeGroup(
+            file,
+            rebuild(
+                /*streamCount=*/4,
+                nimble::test::Encoder<nimble::TrivialEncoding<uint32_t>>::
+                    encode(emptyBuffer, noIds),
+                offsets,
+                sizes),
+            pool_.get()),
+        "Empty stream id list in stripe.");
+  }
+
+  // Each of the three vectors holds one entry per stripe.
+  {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto entries = [&](std::string_view data) {
+      return builder.CreateVector(
+          std::vector<
+              flatbuffers::Offset<nimble::serialization::EncodedStream>>{
+              nimble::serialization::CreateEncodedStream(
+                  builder,
+                  builder.CreateVector(
+                      reinterpret_cast<const uint8_t*>(data.data()),
+                      data.size()))});
+    };
+    const auto streamsVector = entries(streams);
+    const auto offsetsVector = entries(offsets);
+    builder.Finish(
+        nimble::serialization::CreateStripeMajorStripeGroup(
+            builder,
+            /*stripe_count=*/1,
+            /*stream_count=*/4,
+            streamsVector,
+            offsetsVector,
+            /*stripe_sizes=*/0),
+        nimble::StripeGroup::kStripeMajorLayoutIdentifier.data());
+    NIMBLE_ASSERT_FILE_THROW(
+        makeStripeGroup(
+            file,
+            std::string{
+                reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                builder.GetSize()},
+            pool_.get()),
+        "Missing vector in StripeMajorStripeGroup: stripe_sizes");
+  }
+  {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto entries = [&](std::string_view data) {
+      return builder.CreateVector(
+          std::vector<
+              flatbuffers::Offset<nimble::serialization::EncodedStream>>{
+              nimble::serialization::CreateEncodedStream(
+                  builder,
+                  builder.CreateVector(
+                      reinterpret_cast<const uint8_t*>(data.data()),
+                      data.size()))});
+    };
+    const auto streamsVector = entries(streams);
+    const auto offsetsVector = entries(offsets);
+    const auto sizesVector = entries(sizes);
+    builder.Finish(
+        nimble::serialization::CreateStripeMajorStripeGroup(
+            builder,
+            /*stripe_count=*/2,
+            /*stream_count=*/4,
+            streamsVector,
+            offsetsVector,
+            sizesVector),
+        nimble::StripeGroup::kStripeMajorLayoutIdentifier.data());
+    NIMBLE_ASSERT_FILE_THROW(
+        makeStripeGroup(
+            file,
+            std::string{
+                reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                builder.GetSize()},
+            pool_.get()),
+        "Vector length must equal stripe_count: stripe_streams");
+  }
+
+  nimble::Buffer buffer{*pool_};
+  // The offsets and sizes hold one value per listed stream.
+  const nimble::Vector<uint32_t> threeSizes(pool_.get(), {11, 13, 15});
+  NIMBLE_ASSERT_FILE_THROW(
+      makeStripeGroup(
+          file,
+          rebuild(
+              /*streamCount=*/4,
+              streams,
+              offsets,
+              nimble::test::Encoder<nimble::TrivialEncoding<uint32_t>>::encode(
+                  buffer, threeSizes)),
+          pool_.get()),
+      "Encoded stripe-group row count mismatch.");
+
+  // A stripe lists only the streams with data, so no size is 0.
+  const nimble::Vector<uint32_t> zeroSizes(pool_.get(), {11, 0});
+  const auto zeroSizeGroup = makeStripeGroup(
+      file,
+      rebuild(
+          /*streamCount=*/4,
+          streams,
+          offsets,
+          nimble::test::Encoder<nimble::TrivialEncoding<uint32_t>>::encode(
+              buffer, zeroSizes)),
+      pool_.get());
+  EXPECT_EQ(zeroSizeGroup->streamSize(/*stripeIndex=*/0, /*streamId=*/1), 11);
+  NIMBLE_ASSERT_FILE_THROW(
+      zeroSizeGroup->streamSize(/*stripeIndex=*/0, /*streamId=*/3),
+      "A stripe-major stripe group must store only streams with data.");
+  std::vector<nimble::StripeGroup::StreamMetadata> locations(4);
+  NIMBLE_ASSERT_FILE_THROW(
+      zeroSizeGroup->streamLocations(/*stripeIndex=*/0, locations),
+      "A stripe-major stripe group must store only streams with data.");
+
+  // Stream ids must ascend. Release builds check only the last at load, and a
+  // lookup of every stream still rejects an id beyond the stream count.
+  const nimble::Vector<uint32_t> unorderedIds(pool_.get(), {5, 3});
+#ifndef NDEBUG
+  NIMBLE_ASSERT_FILE_THROW(
+      makeStripeGroup(
+          file,
+          rebuild(
+              /*streamCount=*/4,
+              nimble::test::Encoder<nimble::TrivialEncoding<uint32_t>>::encode(
+                  buffer, unorderedIds),
+              offsets,
+              sizes),
+          pool_.get()),
+      "Stream id list of a stripe is not strictly ascending.");
+#else
+  const auto unorderedGroup = makeStripeGroup(
+      file,
+      rebuild(
+          /*streamCount=*/4,
+          nimble::test::Encoder<nimble::TrivialEncoding<uint32_t>>::encode(
+              buffer, unorderedIds),
+          offsets,
+          sizes),
+      pool_.get());
+  NIMBLE_ASSERT_FILE_THROW(
+      unorderedGroup->streamLocations(/*stripeIndex=*/0, locations),
+      "A stripe lists a stream beyond the stripe group's stream count.");
+#endif
 }
 
 TEST_P(TabletTest, stripeGroupMetadataConfigurableReadFactors) {

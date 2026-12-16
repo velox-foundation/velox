@@ -2014,6 +2014,93 @@ TEST_F(DataInputTest, crossGroupCoalescing) {
   }
 }
 
+// loadGroups() reads each group into an allocation of its own, so a group's
+// bytes stay valid after the other groups are freed. Regions still coalesce
+// within a group, but not across groups.
+DEBUG_ONLY_TEST_F(DataInputTest, loadGroupsFreesGroupsApart) {
+  std::string data(10'000, '\0');
+  for (int i = 0; i < 10'000; ++i) {
+    data[i] = static_cast<char>(i % 256);
+  }
+  auto file = createFile(data);
+  DirectDataInput input(file, makeOptions(/*maxCoalesceDistance=*/1'000));
+
+  const std::vector<std::vector<std::pair<uint64_t, uint64_t>>> groups{
+      {{100, 50}, {160, 20}}, {{200, 50}}, {{300, 50}}};
+  std::vector<std::vector<uint32_t>> indices(groups.size());
+  input.reserve(4);
+  for (size_t group = 0; group < groups.size(); ++group) {
+    input.startGroup();
+    for (const auto& [offset, length] : groups[group]) {
+      indices[group].push_back(input.enqueue({offset, length}));
+    }
+  }
+
+  std::vector<uint64_t> allocatedBytes;
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::DirectDataInput::allocateBuffer",
+      std::function<void(uint64_t*)>(
+          [&](uint64_t* bytes) { allocatedBytes.push_back(*bytes); }));
+  auto handles = input.loadGroups();
+  ASSERT_EQ(handles.size(), groups.size());
+  EXPECT_EQ(allocatedBytes, (std::vector<uint64_t>{80, 50, 50}));
+  EXPECT_EQ(ioStats_->read().count(), groups.size());
+  const auto expectGroupBytes = [&](size_t group) {
+    for (size_t i = 0; i < groups[group].size(); ++i) {
+      const auto& [offset, length] = groups[group][i];
+      EXPECT_EQ(
+          refData(input.bufferRef(indices[group][i])),
+          data.substr(offset, length));
+    }
+  };
+
+  expectGroupBytes(0);
+  handles[0].reset();
+  expectGroupBytes(1);
+  expectGroupBytes(2);
+  handles[2].reset();
+  expectGroupBytes(1);
+}
+
+// loadGroups() hands each group a handle that pins only the group's cache
+// entry, so releasing one group keeps the bytes of the others.
+TEST_F(DataInputTest, cachedDataInputLoadGroupsPinEachGroup) {
+  std::string data(4'096, '\0');
+  for (size_t i{0}; i < data.size(); ++i) {
+    data[i] = static_cast<char>(i % 251);
+  }
+  auto file = createFile(data);
+  auto cache = velox::cache::AsyncDataCache::create(
+      velox::memory::memoryManager()->allocator());
+  velox::StringIdLease fileId{
+      velox::fileIds(), "CachedDataInputTest.loadGroupsPinEachGroup"};
+  CachedDataInput input{
+      file,
+      CachedDataInput::Options{
+          .pool = pool_.get(),
+          .cache = getBlockCache(cache.get()),
+          .fileId = fileId,
+          .ioStats = ioStats_,
+      }};
+  input.reserve(2);
+  input.startGroup(DataInput::Region{0, 1'000});
+  const auto first = input.enqueue(DataInput::Region{100, 50});
+  input.startGroup(DataInput::Region{1'000, 1'000});
+  const auto second = input.enqueue(DataInput::Region{1'200, 50});
+
+  auto handles = input.loadGroups();
+  ASSERT_EQ(handles.size(), 2);
+  EXPECT_NE(handles[0], nullptr);
+  EXPECT_NE(handles[1], nullptr);
+  EXPECT_NE(handles[0], handles[1]);
+  EXPECT_EQ(refData(input.bufferRef(first)), data.substr(100, 50));
+  handles[0].reset();
+  EXPECT_EQ(refData(input.bufferRef(second)), data.substr(1'200, 50));
+  handles.clear();
+  input.clear();
+  cache->shutdown();
+}
+
 TEST_F(DataInputTest, rejectsInvalidGroupBoundaries) {
   std::string data(10'000, '\0');
   auto file = createFile(data);

@@ -159,14 +159,12 @@ uint32_t DirectDataInput::enqueue(Region region) {
 }
 
 void DirectDataInput::computeIoGroups(
-    const std::vector<EnqueuedRegion>& sortedRegions) {
+    std::span<const EnqueuedRegion> sortedRegions) {
   coalesceIoRanges_.clear();
   coalesceIoRanges_.resize(sortedRegions.size());
   std::iota(coalesceIoRanges_.begin(), coalesceIoRanges_.end(), 0);
 
   int64_t coalescedBytes = 0;
-  ioGroups_.clear();
-  ioGroups_.reserve(sortedRegions.size());
 
   const auto coalesceStats = velox::coalesceIo<int32_t, char>(
       coalesceIoRanges_,
@@ -224,9 +222,7 @@ void DirectDataInput::computeIoGroups(
       coalesceStats.duplicateRegions, coalesceStats.duplicateBytes);
 }
 
-void DirectDataInput::populateBufferRefs(
-    const std::vector<IoGroup>& ioGroups,
-    const char* buffer) {
+void DirectDataInput::populateBufferRefs(const std::vector<IoGroup>& ioGroups) {
   for (const auto& group : ioGroups) {
     // group.regions is sorted by offset and then enqueueIndex. Duplicate read
     // regions are therefore contiguous, with the earliest enqueued request
@@ -238,8 +234,7 @@ void DirectDataInput::populateBufferRefs(
     const EnqueuedRegion* shared = nullptr;
     for (const auto& region : group.regions) {
       auto& bufferRef = bufferRefs_[region.enqueueIndex];
-      bufferRef.data = buffer + group.bufferOffset +
-          (region.region.offset - group.readOffset);
+      bufferRef.data = group.buffer + (region.region.offset - group.readOffset);
       bufferRef.length = region.region.length;
       if (shared != nullptr && region.sameRegionAs(*shared)) {
         bufferRef.canonicalIndex = shared->enqueueIndex;
@@ -267,9 +262,7 @@ std::pair<char*, DataInput::Handle> DirectDataInput::allocateBuffer(
   return {buffer, std::move(handle)};
 }
 
-void DirectDataInput::executeIoGroups(
-    std::vector<IoGroup>& ioGroups,
-    char* buffer) {
+void DirectDataInput::executeIoGroups(std::vector<IoGroup>& ioGroups) {
   NIMBLE_CHECK(!ioGroups.empty());
   readRegions_.clear();
   readRegions_.reserve(ioGroups.size());
@@ -278,7 +271,7 @@ void DirectDataInput::executeIoGroups(
   for (const auto& ioGroup : ioGroups) {
     readRegions_.emplace_back(ioGroup.readOffset, ioGroup.readSize);
     readBuffers_.emplace_back(
-        buffer + ioGroup.bufferOffset, static_cast<size_t>(ioGroup.readSize));
+        ioGroup.buffer, static_cast<size_t>(ioGroup.readSize));
   }
   const auto bytesRead = file_->preadv(
       folly::Range<const velox::common::Region*>(
@@ -295,6 +288,18 @@ void DirectDataInput::executeIoGroups(
 }
 
 DataInput::Handle DirectDataInput::load(LoadCallback loadCallback) {
+  auto handles = loadRegions(loadCallback, /*bufferPerGroup=*/false);
+  return std::move(handles.front());
+}
+
+std::vector<DataInput::Handle> DirectDataInput::loadGroups(
+    LoadCallback loadCallback) {
+  return loadRegions(loadCallback, /*bufferPerGroup=*/true);
+}
+
+std::vector<DataInput::Handle> DirectDataInput::loadRegions(
+    LoadCallback loadCallback,
+    bool bufferPerGroup) {
   NIMBLE_CHECK_EQ(state_, State::kEnqueuing);
   NIMBLE_CHECK(!bufferRefs_.empty(), "No regions enqueued");
   state_ = State::kLoaded;
@@ -303,12 +308,16 @@ DataInput::Handle DirectDataInput::load(LoadCallback loadCallback) {
   // enqueued in non-overlapping file order, so boundary checks ensure the
   // flat vector remains globally sorted without sorting across groups.
   const auto numGroups = groupOffsets_.size();
+
+  // Returns the end of the regions of group 'group' in 'regions_'.
+  const auto groupEnd = [&](size_t group) {
+    return group + 1 < numGroups ? groupOffsets_[group + 1]
+                                 : static_cast<uint32_t>(regions_.size());
+  };
   uint64_t prevGroupEnd{0};
   for (size_t i = 0; i < numGroups; ++i) {
     const auto start = groupOffsets_[i];
-    const auto end = (i + 1 < numGroups)
-        ? groupOffsets_[i + 1]
-        : static_cast<uint32_t>(regions_.size());
+    const auto end = groupEnd(i);
     NIMBLE_CHECK_LT(start, end, "Read group must contain a region");
     // Enqueue order is stream-index order and streams are serialised in the
     // stripe's file layout in stream-index order too, so this range is
@@ -338,18 +347,55 @@ DataInput::Handle DirectDataInput::load(LoadCallback loadCallback) {
     prevGroupEnd = lastRegion.offset + lastRegion.length;
   }
 
-  computeIoGroups(regions_);
+  ioGroups_.clear();
+  ioGroups_.reserve(regions_.size());
+
+  // End of the I/O groups of each group in 'ioGroups_', when each group gets
+  // its own allocation.
+  std::vector<size_t> ioGroupEnds;
+  if (!bufferPerGroup) {
+    computeIoGroups(regions_);
+  } else {
+    ioGroupEnds.reserve(numGroups);
+    for (size_t i = 0; i < numGroups; ++i) {
+      const auto start = groupOffsets_[i];
+      computeIoGroups(std::span{regions_}.subspan(start, groupEnd(i) - start));
+      ioGroupEnds.push_back(ioGroups_.size());
+    }
+  }
 
   const auto [readBytes, payloadBytes] = computeIoSizes(ioGroups_);
   NIMBLE_CHECK_GE(readBytes, payloadBytes);
   NIMBLE_CHECK_EQ(readBytes % alignment_, 0);
 
-  auto [buffer, handle] = allocateBuffer(readBytes);
+  std::vector<Handle> handles;
+  if (!bufferPerGroup) {
+    auto [buffer, handle] = allocateBuffer(readBytes);
+    for (auto& ioGroup : ioGroups_) {
+      ioGroup.buffer = buffer + ioGroup.bufferOffset;
+    }
+    handles.push_back(std::move(handle));
+  } else {
+    handles.reserve(numGroups);
+    size_t begin{0};
+    for (const auto end : ioGroupEnds) {
+      const auto startOffset = ioGroups_[begin].bufferOffset;
+      const auto& last = ioGroups_[end - 1];
+      auto [buffer, bufferHandle] =
+          allocateBuffer(last.bufferOffset + last.readSize - startOffset);
+      for (auto i = begin; i < end; ++i) {
+        ioGroups_[i].buffer =
+            buffer + (ioGroups_[i].bufferOffset - startOffset);
+      }
+      handles.push_back(std::move(bufferHandle));
+      begin = end;
+    }
+  }
 
   uint64_t ioUs{0};
   {
     velox::MicrosecondTimer ioTimer(&ioUs);
-    executeIoGroups(ioGroups_, buffer);
+    executeIoGroups(ioGroups_);
   }
 
   for (const auto& group : ioGroups_) {
@@ -361,14 +407,14 @@ DataInput::Handle DirectDataInput::load(LoadCallback loadCallback) {
   ioStats_->storageReadLatencyUs().increment(ioUs);
   ioStats_->incTotalScanTimeNs(ioUs * 1'000);
 
-  populateBufferRefs(ioGroups_, buffer);
+  populateBufferRefs(ioGroups_);
 
   // Only now does each region have its own {data, length}: the reads above are
   // coalesced, so the raw buffer spans several regions plus overread gaps.
   invokeLoadCallback(loadCallback);
 
   regions_.clear();
-  return handle;
+  return handles;
 }
 
 void DirectDataInput::invokeLoadCallback(LoadCallback loadCallback) {
@@ -691,7 +737,24 @@ void CachedDataInput::invokeLoadCallback(
   }
 }
 
+std::vector<DataInput::Handle> CachedDataInput::loadGroups(
+    LoadCallback loadCallback) {
+  auto cacheEntries = loadEntries(loadCallback);
+  std::vector<Handle> handles;
+  handles.reserve(cacheEntries.size());
+  for (auto& entry : cacheEntries) {
+    handles.push_back(std::make_shared<BlockCache::Entry>(std::move(entry)));
+  }
+  return handles;
+}
+
 DataInput::Handle CachedDataInput::load(LoadCallback loadCallback) {
+  return std::make_shared<std::vector<BlockCache::Entry>>(
+      loadEntries(loadCallback));
+}
+
+std::vector<BlockCache::Entry> CachedDataInput::loadEntries(
+    LoadCallback loadCallback) {
   NIMBLE_CHECK(!loaded_, "Data is already loaded");
   NIMBLE_CHECK(!bufferRefs_.empty(), "No regions enqueued");
   NIMBLE_CHECK(
@@ -701,8 +764,8 @@ DataInput::Handle CachedDataInput::load(LoadCallback loadCallback) {
 
   // Releasing an entry removes an unfinished cache entry and wakes its waiters
   // if any subsequent cache-fill work throws.
-  auto cacheEntries = std::make_shared<std::vector<BlockCache::Entry>>();
-  cacheEntries->reserve(groups_.size());
+  std::vector<BlockCache::Entry> cacheEntries;
+  cacheEntries.reserve(groups_.size());
   std::vector<CacheMissGroup> cacheMissGroups;
   cacheMissGroups.reserve(groups_.size());
   uint64_t stagingBufferSize{0};
@@ -734,16 +797,16 @@ DataInput::Handle CachedDataInput::load(LoadCallback loadCallback) {
           });
       stagingBufferSize += readRegion.length;
     }
-    cacheEntries->push_back(std::move(entry));
+    cacheEntries.push_back(std::move(entry));
   }
 
   if (!cacheMissGroups.empty()) {
     loadCacheMissGroups(
-        cacheMissGroups, stagingBufferSize, *cacheEntries, loadCallback);
+        cacheMissGroups, stagingBufferSize, cacheEntries, loadCallback);
   }
 
   regions_.clear();
-  return std::static_pointer_cast<void>(cacheEntries);
+  return cacheEntries;
 }
 
 const DataInput::BufferRef& CachedDataInput::bufferRef(uint32_t index) const {
@@ -789,6 +852,30 @@ std::pair<std::string_view, DataInput::Handle> CachedDataInput::read(
   }
   const std::string_view data{entry->data(), region.length};
   return {data, std::move(entry)};
+}
+
+std::unique_ptr<DataInput> createDataInput(
+    std::shared_ptr<velox::ReadFile> file,
+    const velox::io::ReaderOptions& options,
+    BlockCache* blockCache,
+    velox::StringIdLease fileId) {
+  if (blockCache != nullptr) {
+    return std::make_unique<CachedDataInput>(
+        std::move(file),
+        CachedDataInput::Options{
+            .pool = &options.memoryPool(),
+            .cache = blockCache,
+            .fileId = std::move(fileId),
+            .ioStats = options.dataIoStats(),
+        });
+  }
+
+  DirectDataInput::Options dataInputOptions;
+  dataInputOptions.pool = &options.memoryPool();
+  dataInputOptions.ioStats = options.dataIoStats();
+  dataInputOptions.maxCoalesceDistance = options.maxCoalesceDistance();
+  dataInputOptions.maxCoalesceBytes = options.maxCoalesceBytes();
+  return std::make_unique<DirectDataInput>(std::move(file), dataInputOptions);
 }
 
 } // namespace facebook::nimble

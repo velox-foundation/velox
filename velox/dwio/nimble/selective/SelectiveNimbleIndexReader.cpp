@@ -16,12 +16,17 @@
 
 #include "velox/dwio/nimble/selective/SelectiveNimbleIndexReader.h"
 
+#include <algorithm>
+#include <numeric>
 #include <utility>
 
 #include "velox/common/time/CpuWallTimer.h"
+#include "velox/common/time/Timer.h"
+#include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
 #include "velox/dwio/nimble/selective/ColumnReader.h"
+#include "velox/dwio/nimble/selective/FlatMapColumnReader.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/selective/RowSizeTracker.h"
 #include "velox/serializers/KeyEncoder.h"
@@ -152,9 +157,133 @@ void SelectiveNimbleIndexReader::OutputChunk::dropRef() {
   }
 }
 
+namespace {
+
+// Appends to 'streamIds' the value and in-map streams of each key of FlatMap
+// column 'flatMapType' that its column reader reads under 'columnSpec'.
+template <typename T>
+void appendFlatMapKeyStreamIds(
+    const FlatMapType& flatMapType,
+    const common::ScanSpec& columnSpec,
+    std::vector<uint32_t>& streamIds) {
+  const FlatMapKeySelection<T> keySelection(columnSpec);
+  for (uint32_t key = 0; key < flatMapType.childrenCount(); ++key) {
+    if (!keySelection.all() &&
+        !keySelection.contains(
+            dwio::common::flatmap::parseKeyValue<T>(flatMapType.nameAt(key)))) {
+      continue;
+    }
+    const auto valueStreamIds = projectionStreamOffsets(
+        *flatMapType.childAt(key), /*stringStreams=*/nullptr);
+    streamIds.insert(
+        streamIds.end(), valueStreamIds.begin(), valueStreamIds.end());
+    streamIds.push_back(flatMapType.inMapDescriptorAt(key).offset());
+  }
+}
+
+// Appends to 'streamIds' the streams that the column reader of FlatMap column
+// 'flatMapType', with keys of kind 'keyKind', reads under 'columnSpec': the
+// nulls, and the streams of the keys it reads. The one child without a name
+// that the writer gives an empty FlatMap to carry the value type has none.
+void appendFlatMapStreamIds(
+    const FlatMapType& flatMapType,
+    TypeKind keyKind,
+    const common::ScanSpec& columnSpec,
+    std::vector<uint32_t>& streamIds) {
+  streamIds.push_back(flatMapType.nullsDescriptor().offset());
+  if (flatMapType.childrenCount() == 1 && flatMapType.nameAt(0).empty()) {
+    return;
+  }
+  switch (keyKind) {
+    case TypeKind::TINYINT:
+      return appendFlatMapKeyStreamIds<int8_t>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::SMALLINT:
+      return appendFlatMapKeyStreamIds<int16_t>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::INTEGER:
+      return appendFlatMapKeyStreamIds<int32_t>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::BIGINT:
+      return appendFlatMapKeyStreamIds<int64_t>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+      return appendFlatMapKeyStreamIds<StringView>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::BOOLEAN:
+    case TypeKind::REAL:
+    case TypeKind::DOUBLE:
+    case TypeKind::TIMESTAMP:
+    case TypeKind::HUGEINT:
+    case TypeKind::ARRAY:
+    case TypeKind::MAP:
+    case TypeKind::ROW:
+    case TypeKind::UNKNOWN:
+    case TypeKind::FUNCTION:
+    case TypeKind::OPAQUE:
+    case TypeKind::INVALID:
+      break;
+  }
+  NIMBLE_UNSUPPORTED("Unsupported FlatMap key type: {}", keyKind);
+}
+
+// Returns the streams that the column readers of a stripe of 'readerBase'
+// read under 'scanSpec', in ascending order: the root nulls, the streams of
+// the projected columns, and the stripe dictionaries they use. Leaves out
+// Hybrid FlatMap columns, whose streams depend on the groups each stripe
+// holds. Takes every stream of a ROW column, including the subfields that
+// 'scanSpec' prunes.
+std::vector<uint32_t> preloadStreamIds(
+    const ReaderBase& readerBase,
+    common::ScanSpec& scanSpec) {
+  const auto& nimbleRowType = readerBase.nimbleSchema()->asRow();
+  const auto& fileRowType = readerBase.fileSchema();
+  std::vector<uint32_t> streamIds{nimbleRowType.nullsDescriptor().offset()};
+  for (const auto& childSpec : *scanSpec.stableChildren()) {
+    if (childSpec->isConstant() || !childSpec->readFromFile()) {
+      continue;
+    }
+    const auto childIndex =
+        fileRowType->getChildIdxIfExists(childSpec->fieldName());
+    if (!childIndex.has_value()) {
+      continue;
+    }
+    const auto& childType = *nimbleRowType.childAt(*childIndex);
+    if (childType.kind() == Kind::HybridFlatMap) {
+      continue;
+    }
+    if (childType.kind() == Kind::FlatMap) {
+      appendFlatMapStreamIds(
+          childType.asFlatMap(),
+          fileRowType->childAt(*childIndex)->childAt(0)->kind(),
+          *childSpec,
+          streamIds);
+      continue;
+    }
+    const auto childStreamIds =
+        projectionStreamOffsets(childType, /*stringStreams=*/nullptr);
+    streamIds.insert(
+        streamIds.end(), childStreamIds.begin(), childStreamIds.end());
+  }
+  for (const auto& [_, dictionaryStreamId] :
+       readerBase.tablet().stripeDictionaryStreamIds(streamIds)) {
+    streamIds.push_back(dictionaryStreamId);
+  }
+
+  // Value streams can share a stripe dictionary, which repeats its id.
+  std::sort(streamIds.begin(), streamIds.end());
+  streamIds.erase(
+      std::unique(streamIds.begin(), streamIds.end()), streamIds.end());
+  return streamIds;
+}
+
+} // namespace
+
 SelectiveNimbleIndexReader::SelectiveNimbleIndexReader(
     std::shared_ptr<ReaderBase> readerBase,
-    const dwio::common::RowReaderOptions& options)
+    const dwio::common::RowReaderOptions& options,
+    std::unique_ptr<DataInput> dataInput)
     : readerBase_(std::move(readerBase)),
       options_(options),
       encodingFactory_(
@@ -172,6 +301,11 @@ SelectiveNimbleIndexReader::SelectiveNimbleIndexReader(
           *readerBase_->scanSpec())),
       clusterIndex_{readerBase_->tablet().clusterIndex()},
       numStripes_{static_cast<int32_t>(readerBase_->tablet().stripeCount())},
+      dataInput_{std::move(dataInput)},
+      preloadStreamIds_{
+          dataInput_ != nullptr
+              ? preloadStreamIds(*readerBase_, *readerBase_->scanSpec())
+              : std::vector<uint32_t>{}},
       streams_{readerBase_},
       stats_{
           {std::string(dwio::common::IndexReader::kIndexStripeLoadWallNanos),
@@ -182,7 +316,24 @@ SelectiveNimbleIndexReader::SelectiveNimbleIndexReader(
            velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
           {std::string(dwio::common::IndexReader::kIndexDataDecodeCpuNanos),
            velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
-      } {}
+          {std::string(kIndexPreloadWallNanos),
+           velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
+      } {
+  // A pass of several read segments reads its rows without next(), which sets
+  // the read length that composite and read range columns take.
+  for (const auto& child : readerBase_->scanSpec()->children()) {
+    NIMBLE_USER_CHECK_NE(
+        child->columnType(),
+        common::ScanSpec::ColumnType::kComposite,
+        "Index lookups do not support composite columns: {}",
+        child->fieldName());
+    NIMBLE_USER_CHECK_NE(
+        child->columnType(),
+        common::ScanSpec::ColumnType::kReadRange,
+        "Index lookups do not support read range columns: {}",
+        child->fieldName());
+  }
+}
 
 SelectiveNimbleIndexReader::~SelectiveNimbleIndexReader() {
   columnReader_.reset();
@@ -206,6 +357,9 @@ void SelectiveNimbleIndexReader::startLookup(
 
   // Build stripe to request mapping.
   resolveRequestStripes();
+  if (dataInput_ != nullptr) {
+    preloadStripeStreams();
+  }
 
   // Initialize request output tracking.
   nextOutputRequest_ = 0;
@@ -237,12 +391,9 @@ SelectiveNimbleIndexReader::next(vector_size_t maxOutputRows) {
     // Process segments within this stripe.
     while (readSegmentIndex_ < readSegments_.size() &&
            !canProduceOutput(maxOutputRows)) {
-      auto& segment = readSegments_[readSegmentIndex_];
-      RowVectorPtr segmentOutput;
-      const uint64_t readRows = readStripeFragment(segmentOutput);
-      NIMBLE_CHECK_EQ(readRows, segment.rowRange.numRows());
-      addStripeSegmentOutput(segment, segmentOutput);
-      advanceStripeReadSegment();
+      const auto numSegments = numSegmentsToRead(maxOutputRows);
+      addStripeSegmentOutput(numSegments, readStripeFragment(numSegments));
+      advanceStripeReadSegment(numSegments);
     }
 
     advanceStripe();
@@ -331,6 +482,24 @@ void SelectiveNimbleIndexReader::resolveRequestStripes() {
   addStat(dwio::common::IndexReader::kNumIndexMatchedRows, numMatchedRows);
 }
 
+void SelectiveNimbleIndexReader::preloadStripeStreams() {
+  if (stripes_.empty()) {
+    return;
+  }
+  // TODO: Bound the memory of the preloaded streams. A lookup holds the
+  // streams of all its stripes until it reads each stripe, and with a data
+  // cache their regions stay pinned in the cache until then, so a lookup of
+  // many stripes holds many stripes' worth of memory.
+  uint64_t wallNanos{0};
+  {
+    NanosecondWallTimer timer(&wallNanos);
+    preloadedStreams_ = std::make_unique<PreloadedStreams>(
+        readerBase_->tablet(), stripes_, preloadStreamIds_, *dataInput_);
+    streams_.setPreloadedStreams(preloadedStreams_.get());
+  }
+  addStat(kIndexPreloadWallNanos, static_cast<int64_t>(wallNanos));
+}
+
 bool SelectiveNimbleIndexReader::loadStripe() {
   if (stripeLoaded_) {
     return true;
@@ -341,6 +510,7 @@ bool SelectiveNimbleIndexReader::loadStripe() {
     auto it = stripeToRequests_.find(stripeIndex);
     NIMBLE_CHECK(it != stripeToRequests_.end());
     if (it->second.empty()) {
+      releasePreloadedStripe();
       ++stripeIndex_;
       continue;
     }
@@ -402,6 +572,15 @@ void SelectiveNimbleIndexReader::prepareStripeReading(uint32_t stripeIndex) {
 
     requestRanges.emplace_back(requestIndices[i], state.stripeRowRange);
   }
+
+  // Sorts the requests by start row, so that mergeStripeRowRanges() and
+  // splitStripeRowRanges() build the read segments in one pass over them.
+  std::sort(
+      requestRanges.begin(),
+      requestRanges.end(),
+      [](const auto& lhs, const auto& rhs) {
+        return lhs.second.startRow < rhs.second.startRow;
+      });
   buildStripeReadSegments(requestRanges);
 }
 
@@ -426,50 +605,15 @@ void SelectiveNimbleIndexReader::mergeStripeRowRanges(
   NIMBLE_CHECK(!hasFilters_);
   // No filter case: merge row ranges for efficient reading with seek.
   // Each request will reference the appropriate portion of the merged read.
-
-  // Sort ranges by start row.
-  std::vector<RowRange> sortedRanges;
-  sortedRanges.reserve(requestRanges.size());
-  for (const auto& [_, range] : requestRanges) {
-    sortedRanges.push_back(range);
-  }
-  std::sort(
-      sortedRanges.begin(),
-      sortedRanges.end(),
-      [](const auto& a, const auto& b) { return a.startRow < b.startRow; });
-
-  // Merge overlapping ranges.
-  std::vector<RowRange> mergedRanges;
-  RowRange current = sortedRanges[0];
-  for (size_t i = 1; i < sortedRanges.size(); ++i) {
-    const auto& range = sortedRanges[i];
-    if (range.startRow <= current.endRow) {
-      current.endRow = std::max(current.endRow, range.endRow);
-    } else {
-      mergedRanges.push_back(current);
-      current = range;
+  // Each request falls in the one merged range that contains it.
+  for (const auto& [requestIndex, range] : requestRanges) {
+    if (readSegments_.empty() ||
+        range.startRow > readSegments_.back().rowRange.endRow) {
+      readSegments_.push_back(ReadSegment{.rowRange = range});
     }
-  }
-  mergedRanges.push_back(current);
-
-  // Create one read segment per merged range.
-  // Each segment references all requests that overlap with it.
-  for (const auto& mergedRange : mergedRanges) {
-    ReadSegment segment;
-    segment.rowRange = mergedRange;
-    for (const auto& [requestIdx, range] : requestRanges) {
-      // Check if merged range contains the request range.
-      if (mergedRange.contains(range)) {
-        segment.requestIndices.push_back(requestIdx);
-      }
-    }
-    // Each merged range must have at least one contained request.
-    NIMBLE_CHECK(
-        !segment.requestIndices.empty(),
-        "Merged range [{}, {}) has no contained requests",
-        mergedRange.startRow,
-        mergedRange.endRow);
-    readSegments_.push_back(std::move(segment));
+    auto& segment = readSegments_.back();
+    segment.rowRange.endRow = std::max(segment.rowRange.endRow, range.endRow);
+    segment.requestIndices.push_back(requestIndex);
   }
 }
 
@@ -491,27 +635,35 @@ void SelectiveNimbleIndexReader::splitStripeRowRanges(
   boundaries.erase(
       std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
 
-  // Create segments from consecutive boundary points.
+  // Creates segments from consecutive boundary points. A request covers a
+  // segment if it starts at or before the segment and ends after its start,
+  // since its end is a boundary too. Walks the requests in start row order and
+  // keeps those that cover the current segment, with their end rows.
+  std::vector<std::pair<vector_size_t, uint32_t>> coveringRequests;
+  size_t nextRangeIndex{0};
   for (size_t i = 0; i + 1 < boundaries.size(); ++i) {
-    RowRange segmentRange{boundaries[i], boundaries[i + 1]};
+    const RowRange segmentRange{boundaries[i], boundaries[i + 1]};
     NIMBLE_CHECK(!segmentRange.empty());
-
-    // Find which requests contain this segment.
-    std::vector<vector_size_t> segmentRequestIndices;
-    for (const auto& [requestIdx, range] : requestRanges) {
-      if (range.contains(segmentRange)) {
-        segmentRequestIndices.push_back(requestIdx);
-      }
+    while (nextRangeIndex < requestRanges.size() &&
+           requestRanges[nextRangeIndex].second.startRow <=
+               segmentRange.startRow) {
+      const auto& [requestIndex, range] = requestRanges[nextRangeIndex++];
+      coveringRequests.emplace_back(requestIndex, range.endRow);
     }
+    std::erase_if(coveringRequests, [&](const auto& request) {
+      return request.second <= segmentRange.startRow;
+    });
 
     // Skip segments in gaps between non-overlapping request ranges.
-    if (segmentRequestIndices.empty()) {
+    if (coveringRequests.empty()) {
       continue;
     }
-    ReadSegment segment;
+    auto& segment = readSegments_.emplace_back();
     segment.rowRange = segmentRange;
-    segment.requestIndices = std::move(segmentRequestIndices);
-    readSegments_.push_back(std::move(segment));
+    segment.requestIndices.reserve(coveringRequests.size());
+    for (const auto& [requestIndex, _] : coveringRequests) {
+      segment.requestIndices.push_back(requestIndex);
+    }
   }
 }
 
@@ -564,20 +716,67 @@ void SelectiveNimbleIndexReader::initStripeColumnReader(uint32_t stripeIndex) {
   addStat(dwio::common::IndexReader::kIndexStripeLoadCpuNanos, timing.cpuNanos);
 }
 
-uint64_t SelectiveNimbleIndexReader::readStripeFragment(RowVectorPtr& output) {
-  if (readSegmentIndex_ >= readSegments_.size()) {
-    return 0;
+size_t SelectiveNimbleIndexReader::numSegmentsToRead(
+    vector_size_t maxOutputRows) const {
+  NIMBLE_CHECK_LT(readSegmentIndex_, readSegments_.size());
+
+  // With a filter, the output of a pass cannot be split among its segments. A
+  // root reader without children produces its rows only through next(), which
+  // reads consecutive rows.
+  if (hasFilters_ || columnReader_->children().empty()) {
+    return 1;
   }
+  NIMBLE_CHECK_LT(readyOutputRows_, maxOutputRows);
+  const auto remainingOutputRows =
+      static_cast<uint64_t>(maxOutputRows - readyOutputRows_);
+  uint64_t numRows = readSegments_[readSegmentIndex_].rowRange.numRows();
+  size_t numSegments = 1;
+  while (readSegmentIndex_ + numSegments < readSegments_.size()) {
+    const auto segmentRows =
+        readSegments_[readSegmentIndex_ + numSegments].rowRange.numRows();
+    if (numRows + segmentRows > remainingOutputRows) {
+      break;
+    }
+    numRows += segmentRows;
+    ++numSegments;
+  }
+  return numSegments;
+}
 
-  const auto& segment = readSegments_[readSegmentIndex_];
-  const auto rowsToRead = segment.rowRange.endRow - segment.rowRange.startRow;
-  NIMBLE_CHECK_GT(rowsToRead, 0);
-
+RowVectorPtr SelectiveNimbleIndexReader::readStripeFragment(
+    size_t numSegments) {
+  NIMBLE_CHECK_GT(numSegments, 0);
+  NIMBLE_CHECK_LE(readSegmentIndex_ + numSegments, readSegments_.size());
+  const auto& firstSegment = readSegments_[readSegmentIndex_];
   VectorPtr readOutput = makeReadOutput(outputType_, readerBase_->pool());
   CpuWallTiming timing;
   {
     CpuWallTimer timer(timing);
-    columnReader_->next(rowsToRead, readOutput, /*mutation=*/nullptr);
+    if (numSegments == 1) {
+      columnReader_->next(
+          firstSegment.rowRange.numRows(), readOutput, /*mutation=*/nullptr);
+    } else {
+      sparseReadRows_.clear();
+      for (size_t i = 0; i < numSegments; ++i) {
+        const auto& rowRange = readSegments_[readSegmentIndex_ + i].rowRange;
+        const auto numFilledRows = sparseReadRows_.size();
+        sparseReadRows_.resize(numFilledRows + rowRange.numRows());
+        std::iota(
+            sparseReadRows_.begin() + numFilledRows,
+            sparseReadRows_.end(),
+            static_cast<vector_size_t>(
+                rowRange.startRow - firstSegment.rowRange.startRow));
+      }
+
+      // Reads the rows as next() does, without its setup of deletions, which
+      // index lookups do not use, and of the read length of composite and read
+      // range columns, which the constructor rejects.
+      columnReader_->read(
+          firstSegment.rowRange.startRow,
+          RowSet(sparseReadRows_.data(), sparseReadRows_.size()),
+          /*incomingNulls=*/nullptr);
+      columnReader_->getValues(columnReader_->outputRows(), &readOutput);
+    }
   }
   addStat(
       dwio::common::IndexReader::kIndexDataDecodeWallNanos, timing.wallNanos);
@@ -585,12 +784,11 @@ uint64_t SelectiveNimbleIndexReader::readStripeFragment(RowVectorPtr& output) {
   if (readOutput->size() > 0) {
     readOutput->loadedVector();
   }
-  output = checkedPointerCast<RowVector>(readOutput);
-  return rowsToRead;
+  return checkedPointerCast<RowVector>(readOutput);
 }
 
-void SelectiveNimbleIndexReader::advanceStripeReadSegment() {
-  ++readSegmentIndex_;
+void SelectiveNimbleIndexReader::advanceStripeReadSegment(size_t numSegments) {
+  readSegmentIndex_ += numSegments;
   prepareStripeSegmentRead();
 }
 
@@ -604,11 +802,18 @@ void SelectiveNimbleIndexReader::prepareStripeSegmentRead() {
 
 void SelectiveNimbleIndexReader::advanceStripe() {
   if (readSegmentIndex_ >= readSegments_.size()) {
+    columnReader_.reset();
+    releasePreloadedStripe();
     ++stripeIndex_;
     stripeLoaded_ = false;
     readSegments_.clear();
     readSegmentIndex_ = 0;
-    columnReader_.reset();
+  }
+}
+
+void SelectiveNimbleIndexReader::releasePreloadedStripe() {
+  if (preloadedStreams_ != nullptr) {
+    preloadedStreams_->release(stripeIndex_);
   }
 }
 
@@ -618,16 +823,36 @@ bool SelectiveNimbleIndexReader::canProduceOutput(
 }
 
 void SelectiveNimbleIndexReader::addStripeSegmentOutput(
-    const ReadSegment& segment,
+    size_t numSegments,
     RowVectorPtr output) {
   NIMBLE_CHECK_NOT_NULL(output);
   const auto outputRows = output->size();
   if (outputRows == 0) {
-    updatePendingStripes(segment);
+    NIMBLE_CHECK_EQ(numSegments, 1);
+    updatePendingStripes(readSegments_[readSegmentIndex_]);
   } else {
     outputSegments_.emplace_back(std::move(output));
     const size_t outputIndex = outputSegments_.size() - 1;
-    trackStripeSegmentOutputRefs(segment, outputIndex, outputRows);
+    if (numSegments == 1) {
+      trackStripeSegmentOutputRefs(
+          readSegments_[readSegmentIndex_],
+          outputIndex,
+          /*outputOffset=*/0,
+          outputRows);
+    } else {
+      // A pass over several segments has no filter, so it returns every row
+      // of each segment, in order.
+      vector_size_t outputOffset{0};
+      for (size_t i = 0; i < numSegments; ++i) {
+        const auto& segment = readSegments_[readSegmentIndex_ + i];
+        const auto segmentRows =
+            static_cast<vector_size_t>(segment.rowRange.numRows());
+        trackStripeSegmentOutputRefs(
+            segment, outputIndex, outputOffset, segmentRows);
+        outputOffset += segmentRows;
+      }
+      NIMBLE_CHECK_EQ(outputOffset, outputRows);
+    }
     NIMBLE_CHECK_GT(outputSegments_[outputIndex].refCount, 0);
   }
   updateReadyOutputRequests();
@@ -636,6 +861,7 @@ void SelectiveNimbleIndexReader::addStripeSegmentOutput(
 void SelectiveNimbleIndexReader::trackStripeSegmentOutputRefs(
     const ReadSegment& segment,
     size_t outputIndex,
+    vector_size_t outputOffset,
     vector_size_t outputRows) {
   NIMBLE_CHECK_GT(outputRows, 0);
   const auto startRow = segment.rowRange.startRow;
@@ -657,7 +883,9 @@ void SelectiveNimbleIndexReader::trackStripeSegmentOutputRefs(
       state.outputRefs.emplace_back(
           RequestState::OutputReference{
               outputIndex,
-              RowRange{overlapStart - startRow, overlapEnd - startRow}});
+              RowRange{
+                  outputOffset + overlapStart - startRow,
+                  outputOffset + overlapEnd - startRow}});
       outputSegments_[outputIndex].addRef();
       state.outputRows += overlapRows;
       VELOX_DCHECK(
@@ -671,7 +899,9 @@ void SelectiveNimbleIndexReader::trackStripeSegmentOutputRefs(
   } else {
     // With filter: outputRows <= readRows. Each request in the segment
     // gets the filtered output. Apply truncation if
-    // requestOptions_.maxRowsPerRequest is set.
+    // requestOptions_.maxRowsPerRequest is set. A pass with a filter reads one
+    // segment, which starts the output.
+    NIMBLE_CHECK_EQ(outputOffset, 0);
     NIMBLE_CHECK_LE(outputRows, readRows);
 
     for (vector_size_t requestIdx : segment.requestIndices) {
@@ -843,6 +1073,8 @@ void SelectiveNimbleIndexReader::reset() {
   lastReadyOutputRequest_ = -1;
   readyOutputRows_ = 0;
   columnReader_.reset();
+  streams_.setPreloadedStreams(nullptr);
+  preloadedStreams_.reset();
 }
 
 folly::F14FastMap<std::string, velox::RuntimeMetric>

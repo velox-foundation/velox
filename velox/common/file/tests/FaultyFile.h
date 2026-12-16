@@ -46,6 +46,16 @@ class FaultyReadFile : public ReadFile {
       const std::vector<folly::Range<char*>>& buffers,
       const FileIoContext& context = {}) const override;
 
+  uint64_t preadv(
+      folly::Range<const common::Region*> regions,
+      folly::Range<folly::IOBuf*> iobufs,
+      const FileIoContext& context = {}) const override;
+
+  uint64_t preadv(
+      folly::Range<const common::Region*> regions,
+      folly::Range<const folly::Range<char*>*> buffers,
+      const FileIoContext& context = {}) const override;
+
   uint64_t memoryUsage() const override {
     return delegatedFile_->memoryUsage();
   }

@@ -72,10 +72,10 @@ class TabletWriter {
     /// writer closes a group once its estimated metadata reaches this size, at
     /// 13 bytes per entry, the offset and size of a stream id in a stripe. kRaw
     /// and dense kStreamMajor count an entry for each stream of the last stripe
-    /// in every stripe. The sparse layout counts the entries it stores, one
-    /// with a stripe index for each stream with data, and after the first group
-    /// takes the last written group's serialized bytes per entry, so later
-    /// groups close near the threshold.
+    /// in every stripe. The sparse and kStripeMajor layouts count the entries
+    /// they store, one with a stripe index or stream id for each stream with
+    /// data, and after the first group take the last written group's
+    /// serialized bytes per entry, so later groups close near the threshold.
     /// See StripeGroupFlushPolicy.
     uint32_t metadataFlushThreshold{kMetadataFlushThreshold};
     uint32_t metadataCompressionThreshold{kMetadataCompressionThreshold};
@@ -106,9 +106,11 @@ class TabletWriter {
     StripeGroup::EncodingLayout stripeGroupEncodingLayout{
         StripeGroup::EncodingLayout::kRaw};
     // Candidate encodings (with read-cost weights) considered when encoding
-    // per-stripe-group offsets/sizes in the encoded layouts. Only O(1)
-    // point-access encodings are valid. Empty (default) lets the writer pick
-    // its own candidate set (Constant, Trivial, FixedBitWidth, Dictionary).
+    // per-stripe-group arrays in the encoded layouts. Only O(1) point-access
+    // encodings are valid, and EliasFano for ascending arrays. Empty (default)
+    // lets the writer pick its own candidate set (Constant, Trivial,
+    // FixedBitWidth, Dictionary), plus EliasFano for the stream ids of
+    // kStripeMajor.
     std::vector<std::pair<EncodingType, float>>
         stripeGroupEncodingLayoutReadFactors{};
     /// When true, identical kStreamMajor offsets or sizes arrays share one
@@ -206,6 +208,17 @@ class TabletWriter {
     std::vector<uint32_t> sizes;
   };
 
+  // A stripe's entries with the kStripeMajor layout: one for each stream with
+  // data in the stripe, in ascending stream id order.
+  struct StripeMajorEntries {
+    // Ids of the streams with data in the stripe.
+    std::vector<uint32_t> streams;
+    // The offset of each of those streams within the stripe.
+    std::vector<uint32_t> offsets;
+    // The size of each of those streams within the stripe.
+    std::vector<uint32_t> sizes;
+  };
+
   TabletWriter(
       velox::WriteFile* file,
       velox::memory::MemoryPool& pool,
@@ -241,7 +254,8 @@ class TabletWriter {
       size_t stripeCount);
 
   // Serialize the current stripe group's per-stream offsets/sizes into
-  // `builder` using the kRaw / kStreamMajor layout respectively.
+  // `builder` using the kRaw / kStreamMajor / kStripeMajor layout
+  // respectively.
   void writeStripeGroupWithRawLayout(
       flatbuffers::FlatBufferBuilder& builder,
       size_t streamCount,
@@ -250,6 +264,10 @@ class TabletWriter {
       flatbuffers::FlatBufferBuilder& builder,
       size_t streamCount,
       size_t stripeCount);
+  void writeStripeGroupWithStripeMajorLayout(
+      flatbuffers::FlatBufferBuilder& builder,
+      size_t streamCount);
+
   void finishStripeGroup();
 
   // Write stripes metadata section
@@ -326,9 +344,15 @@ class TabletWriter {
   // writer memory follow the entries the group stores rather than stripes times
   // streams. Empty otherwise.
   std::vector<SparseStreamEntries> sparseStreams_;
+  // With the kStripeMajor layout, the entries of each stripe of the current
+  // group. Empty otherwise.
+  std::vector<StripeMajorEntries> stripeMajorStripes_;
+  // With the kStripeMajor layout, the largest stream count of the current
+  // group's stripes.
+  size_t stripeMajorStreamCount_{0};
   // The streams with data in the current stripe group, one for each stripe
-  // that has data for the stream: the entries of a sparse group. Counted only
-  // with the sparse layout.
+  // that has data for the stream: the entries of a sparse or stripe-major
+  // group. Counted only with those layouts.
   uint64_t numNonEmptyStripeGroupStreams_{0};
   // Number of stripes in the current stripe group.
   uint32_t numGroupStripes_{0};

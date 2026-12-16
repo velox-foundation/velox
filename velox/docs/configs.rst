@@ -1280,6 +1280,16 @@ Nimble Options (prefix ``hive.nimble.``)
        of the file to load the footer and nearby metadata in a single IO operation.
        Set to 0 for adaptive mode. Configure as ``nimble.footer-speculative-io-size``; do not prepend ``hive.``.
        Session: ``nimble_footer_speculative_io_size``.
+   * - ``index-preload-stripes``
+     - bool
+     - false
+     - Read the projected streams of all the stripes of an index lookup in one batch of reads before
+       decoding them, so that a remote store pays one round of reads per lookup instead of one per
+       stripe. The lookup holds the streams of all its stripes at its start, and frees those of each
+       stripe once it has read the stripe. With a filter and a row limit per request, it also reads
+       stripes that it then skips. With a file handle and a data cache, the reads cache each stripe
+       whole. Configure as ``nimble.index-preload-stripes``; do not prepend ``hive.``.
+       Session: ``nimble_index_preload_stripes``.
    * - ``lazy-column-io``
      - boolean
      - false

@@ -26,6 +26,7 @@
 #include "velox/dwio/nimble/index/IndexLookup.h"
 
 #include "velox/common/base/RuntimeMetrics.h"
+#include "velox/common/caching/FileHandle.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
@@ -1113,12 +1114,26 @@ class SelectiveNimbleReader : public dwio::common::Reader {
   SelectiveNimbleReader(
       std::unique_ptr<dwio::common::BufferedInput> input,
       const dwio::common::ReaderOptions& options)
-      : SelectiveNimbleReader(ReaderBase::create(std::move(input), options)) {}
+      : SelectiveNimbleReader(
+            ReaderBase::create(std::move(input), options),
+            options) {}
 
   explicit SelectiveNimbleReader(std::shared_ptr<ReaderBase> readerBase)
       : readerBase_(std::move(readerBase)) {
     NIMBLE_USER_CHECK_NOT_NULL(readerBase_, "readerBase must not be null");
     detail::initHook();
+  }
+
+  // Creates a reader that retains the I/O settings for stripe preloads.
+  SelectiveNimbleReader(
+      std::shared_ptr<ReaderBase> readerBase,
+      const dwio::common::ReaderOptions& options)
+      : SelectiveNimbleReader(std::move(readerBase)) {
+    dataInputOptions_.emplace(options);
+    if (const auto* fileHandle = options.fileHandle(); fileHandle != nullptr) {
+      dataCache_ = options.cache();
+      fileId_ = fileHandle->uuid;
+    }
   }
 
   std::optional<uint64_t> numberOfRows() const override;
@@ -1141,7 +1156,22 @@ class SelectiveNimbleReader : public dwio::common::Reader {
   void validateOmittedKeyColumnStorageAccess(
       const dwio::common::RowReaderOptions& options) const;
 
+  // Creates the input that an index reader preloads the stripes of its lookups
+  // through. Caches the stripes in the block cache of the reader's data cache,
+  // as the tablet caches its metadata, when the reader has a file handle and a
+  // data cache.
+  std::unique_ptr<DataInput> createStripeDataInput() const;
+
   const std::shared_ptr<ReaderBase> readerBase_;
+
+  // Retains only I/O settings for stripe preloads, without the file handle.
+  std::optional<io::ReaderOptions> dataInputOptions_;
+
+  // The caller keeps this cache alive while the reader uses it.
+  cache::AsyncDataCache* dataCache_{nullptr};
+
+  // Keeps the source file's cache identity registered across lookups.
+  StringIdLease fileId_;
 };
 
 std::optional<uint64_t> SelectiveNimbleReader::numberOfRows() const {
@@ -1184,7 +1214,25 @@ SelectiveNimbleReader::createIndexReader(
   if (readerBase_->tablet().clusterIndex() == nullptr) {
     return nullptr;
   }
-  return std::make_unique<SelectiveNimbleIndexReader>(readerBase_, options);
+  return std::make_unique<SelectiveNimbleIndexReader>(
+      readerBase_,
+      options,
+      options.nimbleIndexPreloadStripes() ? createStripeDataInput() : nullptr);
+}
+
+std::unique_ptr<DataInput> SelectiveNimbleReader::createStripeDataInput()
+    const {
+  NIMBLE_USER_CHECK(
+      dataInputOptions_.has_value(),
+      "Preloading index lookup stripes requires ReaderOptions");
+  NIMBLE_USER_CHECK_NOT_NULL(
+      dataInputOptions_->dataIoStats(),
+      "Preloading index lookup stripes requires ReaderOptions::dataIoStats to be set");
+  return createDataInput(
+      readerBase_->input().getReadFile(),
+      *dataInputOptions_,
+      dataCache_ != nullptr ? getBlockCache(dataCache_) : nullptr,
+      fileId_);
 }
 
 void SelectiveNimbleReader::validateOmittedKeyColumnStorageAccess(
@@ -1228,7 +1276,7 @@ SelectiveNimbleReaderFactory::createReader(
   const auto cachedTablet = tabletReaderCache_->get(
       input->getReadFile(), TabletReader::configureOptions(options));
   return std::make_unique<SelectiveNimbleReader>(
-      ReaderBase::create(std::move(input), cachedTablet, options));
+      ReaderBase::create(std::move(input), cachedTablet, options), options);
 }
 
 std::unique_ptr<dwio::common::Reader>

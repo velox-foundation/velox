@@ -21,6 +21,7 @@
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/TypeUtils.h"
 #include "velox/dwio/nimble/common/tests/NimbleFileWriter.h"
+#include "velox/dwio/nimble/selective/FlatMapColumnReader.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 #include <algorithm>
@@ -2235,6 +2236,41 @@ TEST_P(FlatMapColumnReaderTest, lazyIOMultiStripe) {
   // Batch size 2 (< 3 rows/stripe) forces next() calls that cross stripe
   // boundaries while c1 is materialized via the lazy hook.
   validate(*expected, *readers.rowReader, 2);
+}
+
+TEST_P(FlatMapColumnReaderTest, keySelection) {
+  using dwio::common::flatmap::KeyValue;
+
+  // A FlatMap read as a map reads every key without a filter on its keys, or
+  // with the IsNotNull filter that the connector puts on them.
+  common::ScanSpec mapSpec("m");
+  EXPECT_TRUE(FlatMapKeySelection<int32_t>(mapSpec).all());
+  auto* keysSpec = mapSpec.getOrCreateChild(
+      common::Subfield(common::ScanSpec::kMapKeysFieldName));
+  keysSpec->setFilter(std::make_unique<common::IsNotNull>());
+  EXPECT_TRUE(FlatMapKeySelection<int32_t>(mapSpec).all());
+
+  // Reads the keys that pass a filter on its keys.
+  keysSpec->setFilter(
+      std::make_unique<common::BigintRange>(2, 4, /*nullAllowed=*/false));
+  const FlatMapKeySelection<int32_t> filtered(mapSpec);
+  EXPECT_FALSE(filtered.all());
+  EXPECT_TRUE(filtered.contains(KeyValue<int32_t>(3)));
+  EXPECT_FALSE(filtered.contains(KeyValue<int32_t>(5)));
+
+  // A FlatMap read as a struct reads the keys it names and does not make
+  // constant. Names parse as the type of the keys, so "07" names key 7.
+  common::ScanSpec structSpec("s");
+  structSpec.setFlatMapAsStruct(true);
+  structSpec.getOrCreateChild(common::Subfield("07"));
+  structSpec.getOrCreateChild(common::Subfield("9"))
+      ->setConstantValue(
+          BaseVector::createNullConstant(BIGINT(), /*size=*/1, pool()));
+  const FlatMapKeySelection<int32_t> structKeys(structSpec);
+  EXPECT_FALSE(structKeys.all());
+  EXPECT_TRUE(structKeys.contains(KeyValue<int32_t>(7)));
+  EXPECT_FALSE(structKeys.contains(KeyValue<int32_t>(9)));
+  EXPECT_FALSE(structKeys.contains(KeyValue<int32_t>(3)));
 }
 
 INSTANTIATE_TEST_SUITE_P(

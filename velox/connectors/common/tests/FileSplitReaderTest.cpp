@@ -585,6 +585,7 @@ TEST_F(FileSplitReaderTest, rowReaderOptionsFromSession) {
           {FileConfig::kNimblePreserveDictionaryEncodingSession, "true"},
           {FileConfig::kNimbleDictionaryAwareReadsSession, "true"},
           {FileConfig::kNimbleScanFastPathSession, "true"},
+          {FileConfig::kNimbleIndexPreloadStripesSession, "true"},
       });
 
   EXPECT_EQ(options.timestampPrecision(), TimestampPrecision::kMicroseconds);
@@ -597,6 +598,7 @@ TEST_F(FileSplitReaderTest, rowReaderOptionsFromSession) {
   EXPECT_TRUE(options.nimblePreserveDictionaryEncoding());
   EXPECT_TRUE(options.nimbleDictionaryAwareReads());
   EXPECT_TRUE(options.nimbleScanFastPath());
+  EXPECT_TRUE(options.nimbleIndexPreloadStripes());
 }
 
 TEST_F(FileSplitReaderTest, splitRowRange) {

@@ -25,29 +25,25 @@ using namespace facebook::velox;
 uint64_t TimestampColumnReader::skip(uint64_t numValues) {
   numValues = SelectiveColumnReader::skip(numValues);
 
-  if (numValues == 0) {
-    return 0;
+  // The nanos stream holds values only for the rows whose micros are not null.
+  // Counts those rows from the nulls of the micros, without decoding the micros
+  // themselves.
+  constexpr uint64_t kBufferWords{256};
+  constexpr uint64_t kBufferBits{64 * kBufferWords};
+  uint64_t nulls[kBufferWords];
+  uint64_t numNonNulls{0};
+  for (uint64_t remaining = numValues; remaining > 0;) {
+    const auto chunkSize = std::min(remaining, kBufferBits);
+    microsDecoder_.nextNulls(
+        nulls,
+        static_cast<vector_size_t>(chunkSize),
+        /*incomingNulls=*/nullptr);
+    numNonNulls += bits::countNonNulls(nulls, /*begin=*/0, chunkSize);
+    remaining -= chunkSize;
   }
-
-  // Read micros to temp buffer to count non-null values.
-  // We need this count because the nanos stream only contains values for
-  // non-null micros positions.
-  auto microsBuffer = velox::AlignedBuffer::allocate<int64_t>(numValues, pool_);
-  auto nullsBuffer = velox::allocateNulls(numValues, pool_);
-
-  microsDecoder_.decodeNullable<int64_t>(
-      nullsBuffer->asMutable<uint64_t>(),
-      microsBuffer->asMutable<int64_t>(),
-      numValues,
-      nullptr);
-
-  auto nonNullCount =
-      velox::bits::countNonNulls(nullsBuffer->as<uint64_t>(), 0, numValues);
-
-  if (nonNullCount > 0) {
-    nanosDecoder_.skip(nonNullCount);
+  if (numNonNulls > 0) {
+    nanosDecoder_.skip(static_cast<int64_t>(numNonNulls));
   }
-
   return numValues;
 }
 

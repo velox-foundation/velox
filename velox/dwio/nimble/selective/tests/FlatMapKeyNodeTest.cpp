@@ -146,6 +146,13 @@ TEST_F(FlatMapKeyNodeTest, putAndTake) {
 
   FlatMapKeyNodeBase takenAgain;
   EXPECT_FALSE(pool.take(/*inMapStream=*/7, takenAgain));
+
+  // Putting the taken readers back keeps them again for the next take.
+  pool.put(/*inMapStream=*/7, taken);
+  EXPECT_EQ(taken.reader, nullptr);
+  ASSERT_TRUE(pool.take(/*inMapStream=*/7, takenAgain));
+  EXPECT_EQ(takenAgain.inMap.get(), inMap);
+  EXPECT_EQ(takenAgain.reader.get(), reader);
 }
 
 // The pool keeps one node per in-map stream. Keeping a second node of the same

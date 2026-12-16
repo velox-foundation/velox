@@ -127,14 +127,19 @@ struct WriterOptions {
   /// Selects how per-stripe-group stream offsets/sizes are serialized:
   /// - kRaw: flat stripe-major uint32 arrays (default; all readers).
   /// - kStreamMajor: one encoding per stream.
+  /// - kStripeMajor: per stripe, encodings of the ids, offsets and sizes of
+  ///   the streams with data. A reader that predates it cannot read such a
+  ///   file, so every reader must support it before a writer enables it.
   StripeGroup::EncodingLayout experimentalStripeGroupEncodingLayout{
       StripeGroup::EncodingLayout::kRaw};
 
   /// Candidate encodings (with read-cost weights) the writer considers when
-  /// encoding per-stripe-group stream offsets/sizes (kStreamMajor). Only
-  /// encodings with O(1) stateless point access (via EncodingView) are valid.
-  /// Empty (default) lets the writer pick its own candidate set (Constant,
-  /// Trivial, FixedBitWidth, Dictionary).
+  /// encoding per-stripe-group stream metadata (kStreamMajor and
+  /// kStripeMajor). Only encodings with O(1) stateless point access (via
+  /// EncodingView) are valid, and EliasFano for ascending arrays. Empty
+  /// (default) lets the writer pick its own candidate set (Constant, Trivial,
+  /// FixedBitWidth, Dictionary), plus EliasFano for the stream ids of
+  /// kStripeMajor.
   std::vector<std::pair<EncodingType, float>>
       experimentalStripeGroupEncodingLayoutReadFactors{};
 

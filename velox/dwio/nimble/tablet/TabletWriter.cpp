@@ -399,7 +399,22 @@ void TabletWriter::writeStripe(uint32_t rowCount, std::vector<Stream> streams) {
     }
   }
 
-  if (options_.stripeGroupSparseLayoutEnabled) {
+  if (options_.stripeGroupEncodingLayout ==
+      StripeGroup::EncodingLayout::kStripeMajor) {
+    // The stripe-major layout keeps an entry only for each stream with data.
+    auto& entries = stripeMajorStripes_.emplace_back();
+    for (uint32_t streamId = 0; streamId < streamCount; ++streamId) {
+      if (stripeStreamSizes[streamId] == 0) {
+        continue;
+      }
+      entries.streams.push_back(streamId);
+      entries.offsets.push_back(stripeStreamOffsets[streamId]);
+      entries.sizes.push_back(stripeStreamSizes[streamId]);
+    }
+    numNonEmptyStripeGroupStreams_ += entries.streams.size();
+    stripeMajorStreamCount_ =
+        std::max<size_t>(stripeMajorStreamCount_, streamCount);
+  } else if (options_.stripeGroupSparseLayoutEnabled) {
     // The sparse layout keeps an entry only for each stream with data.
     if (sparseStreams_.size() < streamCount) {
       sparseStreams_.resize(streamCount);
@@ -543,8 +558,8 @@ std::vector<uint32_t> transposeStreamMetadata(
   return streamValues;
 }
 
-// Encodes the metadata arrays of a stream-major stripe group into
-// EncodedStream entries. With deduplication, each distinct array is encoded
+// Encodes the metadata arrays of an encoded stripe group into EncodedStream
+// entries. With deduplication, each distinct array is encoded
 // once, and every stream holding it references the same entry. Create one
 // encoder per stripe-group write so the deduplication map holds only that
 // group's arrays.
@@ -720,6 +735,73 @@ void TabletWriter::writeStripeGroupWithStreamMajorLayout(
       StripeGroup::kStreamMajorLayoutIdentifier.data());
 }
 
+void TabletWriter::writeStripeGroupWithStripeMajorLayout(
+    flatbuffers::FlatBufferBuilder& builder,
+    size_t streamCount) {
+  // Each stripe's stream ids, offsets and sizes are encoded independently, so
+  // a reader decodes one stripe's arrays without touching the others.
+  MetadataArrayEncoder encoder{
+      options_.stripeGroupEncodingLayoutReadFactors,
+      /*deduplicationEnabled=*/false,
+      builder,
+      pool_,
+  };
+  // The stream ids of a stripe ascend, which EliasFano stores in about two
+  // bits per id plus the log of the average gap, so it joins the default
+  // candidates for them. Configured candidates apply as they are.
+  auto streamIdReadFactors = options_.stripeGroupEncodingLayoutReadFactors;
+  if (streamIdReadFactors.empty()) {
+    streamIdReadFactors =
+        ManualEncodingSelectionPolicyFactory::metadataEncodingReadFactors();
+    streamIdReadFactors.emplace_back(EncodingType::EliasFano, 1.0);
+  }
+  MetadataArrayEncoder streamIdEncoder{
+      streamIdReadFactors,
+      /*deduplicationEnabled=*/false,
+      builder,
+      pool_,
+  };
+  // A stripe without streams with data omits its arrays. Those stripes share
+  // one entry without data, created on first use.
+  flatbuffers::Offset<serialization::EncodedStream> omittedEntry;
+  const auto encodeOrOmit = [&](MetadataArrayEncoder& arrayEncoder,
+                                std::vector<uint32_t> values) {
+    if (!values.empty()) {
+      return arrayEncoder.encode(std::move(values));
+    }
+    if (omittedEntry.IsNull()) {
+      omittedEntry = serialization::CreateEncodedStream(builder);
+    }
+    return omittedEntry;
+  };
+
+  std::vector<flatbuffers::Offset<serialization::EncodedStream>> encodedStreams;
+  std::vector<flatbuffers::Offset<serialization::EncodedStream>> encodedOffsets;
+  std::vector<flatbuffers::Offset<serialization::EncodedStream>> encodedSizes;
+  encodedStreams.reserve(stripeMajorStripes_.size());
+  encodedOffsets.reserve(stripeMajorStripes_.size());
+  encodedSizes.reserve(stripeMajorStripes_.size());
+  for (auto& entries : stripeMajorStripes_) {
+    encodedStreams.push_back(
+        encodeOrOmit(streamIdEncoder, std::move(entries.streams)));
+    encodedOffsets.push_back(encodeOrOmit(encoder, std::move(entries.offsets)));
+    encodedSizes.push_back(encodeOrOmit(encoder, std::move(entries.sizes)));
+  }
+
+  const auto streamsVector = builder.CreateVector(encodedStreams);
+  const auto offsetsVector = builder.CreateVector(encodedOffsets);
+  const auto sizesVector = builder.CreateVector(encodedSizes);
+  builder.Finish(
+      serialization::CreateStripeMajorStripeGroup(
+          builder,
+          static_cast<uint32_t>(stripeMajorStripes_.size()),
+          static_cast<uint32_t>(streamCount),
+          streamsVector,
+          offsetsVector,
+          sizesVector),
+      StripeGroup::kStripeMajorLayoutIdentifier.data());
+}
+
 flatbuffers::FlatBufferBuilder TabletWriter::serializeStripeGroup(
     size_t streamCount,
     size_t stripeCount) {
@@ -731,6 +813,9 @@ flatbuffers::FlatBufferBuilder TabletWriter::serializeStripeGroup(
       break;
     case StripeGroup::EncodingLayout::kStreamMajor:
       writeStripeGroupWithStreamMajorLayout(builder, streamCount, stripeCount);
+      break;
+    case StripeGroup::EncodingLayout::kStripeMajor:
+      writeStripeGroupWithStripeMajorLayout(builder, streamCount);
       break;
     default:
       NIMBLE_UNREACHABLE(
@@ -796,19 +881,25 @@ void TabletWriter::tryWriteStripeGroup(bool force) {
   }
   // kRaw and dense kStreamMajor keep the estimate they have always used, so
   // files written with them are unchanged: an entry for each stream of the last
-  // stripe in every stripe, and no calibration. The sparse layout counts the
-  // entries it stores, one for each stream with data, and calibrates.
-  const bool sparseLayout = options_.stripeGroupSparseLayoutEnabled;
-  const uint64_t numEntries = sparseLayout
+  // stripe in every stripe, and no calibration. The sparse and stripe-major
+  // layouts count the entries they store, one for each stream with data, and
+  // calibrate.
+  const bool stripeMajor = options_.stripeGroupEncodingLayout ==
+      StripeGroup::EncodingLayout::kStripeMajor;
+  const bool countsStoredEntries =
+      options_.stripeGroupSparseLayoutEnabled || stripeMajor;
+  const uint64_t numEntries = countsStoredEntries
       ? numNonEmptyStripeGroupStreams_
       : stripeCount * streamOffsets_.back().size();
   if (!force && !stripeGroupFlushPolicy_.shouldFlush(numEntries)) {
     return;
   }
 
-  // sparseStreams_ grows to the largest stream count of the group's stripes.
-  size_t streamCount = sparseStreams_.size();
-  if (!sparseLayout) {
+  // stripeMajorStreamCount_ and sparseStreams_ track the largest stream count
+  // of the group's stripes.
+  size_t streamCount =
+      stripeMajor ? stripeMajorStreamCount_ : sparseStreams_.size();
+  if (!countsStoredEntries) {
     const auto maxStreamCountIt = std::max_element(
         streamOffsets_.begin(),
         streamOffsets_.end(),
@@ -822,7 +913,7 @@ void TabletWriter::tryWriteStripeGroup(bool force) {
   // count. Handled by the |transposeStreamMetadata| helper inside
   // serializeStripeGroup.
   auto builder = serializeStripeGroup(streamCount, stripeCount);
-  if (sparseLayout) {
+  if (countsStoredEntries) {
     stripeGroupFlushPolicy_.onFlush(numEntries, builder.GetSize());
   }
   stripeGroups_.emplace_back(createMetadataSection(asView(builder)));
@@ -838,6 +929,8 @@ void TabletWriter::finishStripeGroup() {
   streamOffsets_.clear();
   streamSizes_.clear();
   sparseStreams_.clear();
+  stripeMajorStripes_.clear();
+  stripeMajorStreamCount_ = 0;
   numNonEmptyStripeGroupStreams_ = 0;
   numGroupStripes_ = 0;
   // Move to the next stripe group

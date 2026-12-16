@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -31,6 +32,7 @@
 #include "velox/dwio/nimble/index/ClusterIndex.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
+#include "velox/dwio/nimble/tablet/DataInput.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 
@@ -207,13 +209,80 @@ class LazyInput {
   bool loaded_{false};
 };
 
+/// Streams of the stripes of an index lookup, loaded before the lookup reads
+/// its first stripe. A lookup reads the same streams from each of its stripes,
+/// so loading them as one DataInput batch, one group per stripe, lets a remote
+/// store serve the lookup in one round of coalesced reads instead of one read
+/// per stripe.
+class PreloadedStreams {
+ public:
+  /// Loads streams `streamIds` of each stripe in `stripes` of `tablet` through
+  /// `dataInput`, which it clears first. `stripes` and `streamIds` must be
+  /// strictly ascending. A cached `dataInput` caches each stripe whole. The
+  /// bytes of a stripe stay valid until the stripe is released or `dataInput`
+  /// is cleared.
+  PreloadedStreams(
+      const TabletReader& tablet,
+      std::span<const uint32_t> stripes,
+      std::span<const uint32_t> streamIds,
+      DataInput& dataInput);
+
+  /// Returns the position of stripe `stripe` among the preloaded stripes, or
+  /// std::nullopt if it was not preloaded.
+  std::optional<size_t> stripePosition(uint32_t stripe) const;
+
+  /// Returns the bytes of stream `streamId` of the stripe at `stripePosition`
+  /// among the preloaded stripes, or std::nullopt if the stream was not
+  /// preloaded. An empty stream has no bytes. Fails if the stripe is released.
+  std::optional<std::string_view> bytes(
+      size_t stripePosition,
+      uint32_t streamId) const;
+
+  /// Frees the bytes of the stripe at `stripePosition`, which the caller reads
+  /// no more.
+  void release(size_t stripePosition);
+
+ private:
+  // Marks a stream with no bytes in 'enqueueIndices_'.
+  static constexpr uint32_t kEmptyStream{std::numeric_limits<uint32_t>::max()};
+
+  // Marks a stream ID that was not preloaded in 'streamPositions_'.
+  static constexpr uint32_t kNotPreloaded{std::numeric_limits<uint32_t>::max()};
+
+  // The preloaded stripes, in ascending order.
+  const std::vector<uint32_t> stripes_;
+  // Number of stream IDs given to the constructor.
+  const size_t numStreams_;
+  // Position of each preloaded stream among the stream IDs given to the
+  // constructor, by stream ID. Looked up for every stream of every stripe, so
+  // indexed rather than hashed.
+  std::vector<uint32_t> streamPositions_;
+  // Index in 'bufferRefs_' of each preloaded stream of each stripe, by stripe
+  // position and then stream position.
+  std::vector<uint32_t> enqueueIndices_;
+  // Bytes of each enqueued stream, held by the DataInput.
+  std::span<const DataInput::BufferRef> bufferRefs_;
+  // Keeps the loaded bytes of each stripe alive, by stripe position. Empty for
+  // a stripe without bytes or once released.
+  std::vector<DataInput::Handle> stripeHandles_;
+};
+
 class StripeStreams {
  public:
   explicit StripeStreams(const std::shared_ptr<ReaderBase>& readerBase)
       : readerBase_(readerBase) {}
 
+  /// Serves the streams that `preloadedStreams` holds from memory. Pass
+  /// nullptr to read every stream through the input again. The caller keeps
+  /// `preloadedStreams` alive while the streams of a stripe are in use.
+  void setPreloadedStreams(const PreloadedStreams* preloadedStreams) {
+    preloadedStreams_ = preloadedStreams;
+    updatePreloadedStripePosition();
+  }
+
   void setStripe(int stripe) {
     stripe_ = stripe;
+    updatePreloadedStripePosition();
     lazyInput_.reset();
     dictionaryInputs_.clear();
     // Keep previous stripe's shared_ptrs (StripeGroup, ChunkStatsGroup)
@@ -224,9 +293,8 @@ class StripeStreams {
     stripeIdentifier_ = readerBase_->tablet().stripeIdentifier(stripe_);
   }
 
-  bool hasStream(int streamId) const {
-    return streamRegion(streamId).has_value();
-  }
+  /// Returns true if stream `streamId` of the current stripe has bytes.
+  bool hasStream(int streamId) const;
 
   /// Enqueue a stream for loading. When lazyColumnIo is true, routes to the
   /// lazy input clone; otherwise to the main (eager) input.
@@ -270,18 +338,39 @@ class StripeStreams {
   DictionaryAlphabetLoader dictionaryAlphabetLoader(uint32_t valueStreamId);
 
  private:
-  struct DictionaryInput {
-    // Enqueued stripe dictionary stream held until its alphabet is first
-    // requested.
+  // A stream of the current stripe, enqueued on the input or served from the
+  // preloaded streams.
+  struct EnqueuedStream {
+    // Null if the stream has no bytes in the current stripe.
     std::unique_ptr<velox::dwio::common::SeekableInputStream> input;
-    // Serialized byte length of the dictionary stream.
+    // Serialized byte length of the stream.
     uint64_t size{};
   };
 
   std::optional<velox::common::Region> streamRegion(int streamId) const;
 
+  // Sets 'preloadedStripePosition_' for the current stripe.
+  void updatePreloadedStripePosition();
+
+  // Returns the bytes of stream `streamId` of the current stripe, or
+  // std::nullopt if it was not preloaded.
+  std::optional<std::string_view> preloadedBytes(int streamId) const;
+
+  // Returns stream `streamId` of the current stripe from the preloaded streams,
+  // or else enqueues it on `input`. Looks a preloaded stream up only in the
+  // preloaded streams, since the location of each stream of each FlatMap key is
+  // a cache miss in the stripe metadata.
+  EnqueuedStream enqueueStream(
+      velox::dwio::common::BufferedInput& input,
+      int streamId);
+
   const std::shared_ptr<ReaderBase> readerBase_;
 
+  const PreloadedStreams* preloadedStreams_{nullptr};
+  // Position of the current stripe among the preloaded stripes, or
+  // std::nullopt if it was not preloaded. Set with the stripe, since every
+  // stream of the stripe looks it up.
+  std::optional<size_t> preloadedStripePosition_;
   int stripe_{};
   // Owns the lazy input clone for the current stripe. Reset on
   // setStripe(). StructColumnReader holds a raw LazyInput* pointer,
@@ -289,7 +378,7 @@ class StripeStreams {
   std::unique_ptr<LazyInput> lazyInput_;
   std::optional<StripeIdentifier> stripeIdentifier_;
   // Inputs awaiting alphabet creation, keyed by projected value stream ID.
-  folly::F14FastMap<uint32_t, DictionaryInput> dictionaryInputs_;
+  folly::F14FastMap<uint32_t, EnqueuedStream> dictionaryInputs_;
 };
 
 } // namespace facebook::nimble

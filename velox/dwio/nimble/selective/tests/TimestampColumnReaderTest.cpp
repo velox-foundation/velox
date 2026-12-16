@@ -239,6 +239,30 @@ TEST_F(TimestampColumnReaderTest, timestampSkipAndRead) {
       *input, *readers.rowReader, 11, [](auto i) { return i >= 30; });
 }
 
+// The filter on c1 makes the reader skip 19'999 and 18'999 rows, more than it
+// counts the nulls of at a time, so each skip counts the null micros in two
+// chunks.
+TEST_F(TimestampColumnReaderTest, timestampLongSkips) {
+  constexpr vector_size_t kNumRows{40'000};
+  auto input = makeRowVector({
+      makeFlatVector<Timestamp>(
+          kNumRows,
+          [](auto i) { return Timestamp(1000 + i, i * 7); },
+          nullEvery(7)),
+      makeFlatIdentityVector<int64_t>(kNumRows),
+  });
+  const std::vector<int64_t> selectedRows{0, 20'000, 39'999};
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c1")->setFilter(
+      common::createBigintValues(selectedRows, /*nullAllowed=*/false));
+  auto readers = makeReaders(input, scanSpec);
+  validateWithFilter(*input, *readers.rowReader, 1'000, [&](auto i) {
+    return std::find(selectedRows.begin(), selectedRows.end(), i) !=
+        selectedRows.end();
+  });
+}
+
 // Verify nanosecond precision beyond microseconds is preserved.
 TEST_F(TimestampColumnReaderTest, subMicrosecondPrecision) {
   // Create timestamps with sub-microsecond nanos.

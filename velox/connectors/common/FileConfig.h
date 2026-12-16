@@ -143,6 +143,16 @@ class FileConfig {
       false,
       "Route Nimble encodings through the scan fast path.")
   VELOX_FILE_CONFIG_LEGACY(
+      kNimbleIndexPreloadStripesSession,
+      kNimbleIndexPreloadStripes,
+      nimbleIndexPreloadStripes,
+      "nimble_index_preload_stripes",
+      "nimble.index-preload-stripes",
+      bool,
+      false,
+      "Read the projected streams of all the stripes of a Nimble index lookup "
+      "in one batch of reads before decoding them.")
+  VELOX_FILE_CONFIG_LEGACY(
       kNimbleLazyColumnIoSession,
       kNimbleLazyColumnIo,
       nimbleLazyColumnIo,

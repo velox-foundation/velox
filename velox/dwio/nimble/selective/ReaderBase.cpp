@@ -16,7 +16,9 @@
 
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 
+#include <algorithm>
 #include <cstring>
+#include <functional>
 
 #include "velox/buffer/Buffer.h"
 #include "velox/common/file/File.h"
@@ -281,6 +283,158 @@ LazyInput* StripeStreams::createLazyInput() {
   return lazyInput_.get();
 }
 
+PreloadedStreams::PreloadedStreams(
+    const TabletReader& tablet,
+    std::span<const uint32_t> stripes,
+    std::span<const uint32_t> streamIds,
+    DataInput& dataInput)
+    : stripes_(stripes.begin(), stripes.end()),
+      numStreams_{streamIds.size()},
+      enqueueIndices_(stripes.size() * numStreams_, kEmptyStream),
+      stripeHandles_(stripes.size()) {
+  NIMBLE_CHECK(
+      std::adjacent_find(
+          streamIds.begin(), streamIds.end(), std::greater_equal<>()) ==
+          streamIds.end(),
+      "Preloaded stream ids must be strictly ascending");
+  if (numStreams_ > 0) {
+    streamPositions_.resize(streamIds.back() + 1, kNotPreloaded);
+  }
+  for (uint32_t position = 0; position < numStreams_; ++position) {
+    streamPositions_[streamIds[position]] = position;
+  }
+
+  // Locates the streams of every stripe first, so that the input reserves room
+  // for exactly the streams that have bytes.
+  const auto stripeIdentifiers = tablet.stripeIdentifiers(stripes);
+  std::vector<TabletReader::StreamMetadata> locations(enqueueIndices_.size());
+  uint32_t numRegions{0};
+  for (size_t stripePosition = 0; stripePosition < stripes.size();
+       ++stripePosition) {
+    const auto stripeLocations =
+        std::span{locations}.subspan(stripePosition * numStreams_, numStreams_);
+    tablet.streamLocations(
+        stripeIdentifiers[stripePosition], streamIds, stripeLocations);
+    numRegions += std::count_if(
+        stripeLocations.begin(),
+        stripeLocations.end(),
+        [](const auto& location) { return location.size > 0; });
+  }
+  dataInput.clear();
+  if (numRegions == 0) {
+    return;
+  }
+
+  // One load group per stripe with bytes, which caches the stripe whole with a
+  // cached input.
+  dataInput.reserve(numRegions);
+  std::vector<size_t> groupStripePositions;
+  for (size_t stripePosition = 0; stripePosition < stripes.size();
+       ++stripePosition) {
+    const auto stripe = stripes[stripePosition];
+    const auto stripeOffset = tablet.stripeOffset(stripe);
+    bool groupStarted{false};
+    for (size_t position = stripePosition * numStreams_;
+         position < (stripePosition + 1) * numStreams_;
+         ++position) {
+      const auto& location = locations[position];
+      if (location.size == 0) {
+        continue;
+      }
+      if (!groupStarted) {
+        dataInput.startGroup(
+            common::Region{stripeOffset, tablet.stripeSize(stripe)});
+        groupStarted = true;
+        groupStripePositions.push_back(stripePosition);
+      }
+      enqueueIndices_[position] = dataInput.enqueue(
+          common::Region{stripeOffset + location.offset, location.size});
+    }
+  }
+  auto groupHandles = dataInput.loadGroups();
+  NIMBLE_CHECK_EQ(groupHandles.size(), groupStripePositions.size());
+  for (size_t group = 0; group < groupHandles.size(); ++group) {
+    stripeHandles_[groupStripePositions[group]] =
+        std::move(groupHandles[group]);
+  }
+  bufferRefs_ = dataInput.bufferRefs();
+}
+
+void PreloadedStreams::release(size_t stripePosition) {
+  NIMBLE_CHECK_LT(stripePosition, stripes_.size());
+  stripeHandles_[stripePosition].reset();
+}
+
+std::optional<size_t> PreloadedStreams::stripePosition(uint32_t stripe) const {
+  const auto it = std::lower_bound(stripes_.begin(), stripes_.end(), stripe);
+  if (it == stripes_.end() || *it != stripe) {
+    return std::nullopt;
+  }
+  return it - stripes_.begin();
+}
+
+std::optional<std::string_view> PreloadedStreams::bytes(
+    size_t stripePosition,
+    uint32_t streamId) const {
+  NIMBLE_CHECK_LT(stripePosition, stripes_.size());
+  if (streamId >= streamPositions_.size() ||
+      streamPositions_[streamId] == kNotPreloaded) {
+    return std::nullopt;
+  }
+  const auto enqueueIndex = enqueueIndices_
+      [stripePosition * numStreams_ + streamPositions_[streamId]];
+  if (enqueueIndex == kEmptyStream) {
+    return std::string_view{};
+  }
+  NIMBLE_CHECK_NOT_NULL(
+      stripeHandles_[stripePosition],
+      "The preloaded bytes of the stripe are released");
+  const auto& bufferRef = bufferRefs_[enqueueIndex];
+  return std::string_view{bufferRef.data, bufferRef.length};
+}
+
+void StripeStreams::updatePreloadedStripePosition() {
+  preloadedStripePosition_ = preloadedStreams_ != nullptr
+      ? preloadedStreams_->stripePosition(static_cast<uint32_t>(stripe_))
+      : std::nullopt;
+}
+
+std::optional<std::string_view> StripeStreams::preloadedBytes(
+    int streamId) const {
+  if (!preloadedStripePosition_.has_value()) {
+    return std::nullopt;
+  }
+  return preloadedStreams_->bytes(
+      *preloadedStripePosition_, static_cast<uint32_t>(streamId));
+}
+
+StripeStreams::EnqueuedStream StripeStreams::enqueueStream(
+    dwio::common::BufferedInput& input,
+    int streamId) {
+  if (const auto bytes = preloadedBytes(streamId); bytes.has_value()) {
+    if (bytes->empty()) {
+      return {};
+    }
+    return {
+        std::make_unique<dwio::common::SeekableArrayInputStream>(
+            bytes->data(), bytes->size()),
+        bytes->size()};
+  }
+  const auto region = streamRegion(streamId);
+  if (!region.has_value()) {
+    return {};
+  }
+  const dwio::common::StreamIdentifier streamIdentifier{streamId};
+  return {input.enqueue(*region, &streamIdentifier), region->length};
+}
+
+bool StripeStreams::hasStream(int streamId) const {
+  if (const auto bytes = preloadedBytes(streamId); bytes.has_value()) {
+    return !bytes->empty();
+  }
+  return streamRegion(streamId).has_value();
+}
+
 std::optional<common::Region> StripeStreams::streamRegion(int streamId) const {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
   const auto& tablet = readerBase_->tablet();
@@ -298,26 +452,23 @@ std::optional<common::Region> StripeStreams::streamRegion(int streamId) const {
 std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
     int streamId,
     bool lazyColumnIo) {
-  const auto region = streamRegion(streamId);
-  if (!region.has_value()) {
-    return nullptr;
-  }
-  dwio::common::StreamIdentifier sid(streamId);
   auto& input =
       lazyColumnIo ? *lazyInput_->bufferedInput() : readerBase_->input();
-  auto valueInput = input.enqueue(*region, &sid);
+  auto valueInput = enqueueStream(input, streamId).input;
+  if (valueInput == nullptr) {
+    return nullptr;
+  }
 
   const auto dictionaryStreamId =
       readerBase_->tablet().stripeDictionaryStreamId(streamId);
   if (!dictionaryStreamId.has_value()) {
     return valueInput;
   }
-  const auto dictionaryStreamOffset = dictionaryStreamId.value();
-  const auto dictionaryStreamRegion =
-      streamRegion(static_cast<int>(dictionaryStreamOffset));
+  auto dictionaryInput =
+      enqueueStream(input, static_cast<int>(dictionaryStreamId.value()));
   // A value stream can use a stripe dictionary in some stripes and direct
   // encoding in others. Direct-encoded stripes omit the dictionary stream.
-  if (!dictionaryStreamRegion.has_value()) {
+  if (dictionaryInput.input == nullptr) {
     return valueInput;
   }
   // Each projected value stream is enqueued once and owns a distinct stripe
@@ -326,13 +477,7 @@ std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
   NIMBLE_DCHECK(
       !dictionaryInputs_.contains(valueStreamId),
       "Stripe dictionary stream is already enqueued.");
-  dwio::common::StreamIdentifier dictionarySid{
-      static_cast<int>(dictionaryStreamOffset)};
-  dictionaryInputs_.emplace(
-      valueStreamId,
-      DictionaryInput{
-          input.enqueue(*dictionaryStreamRegion, &dictionarySid),
-          dictionaryStreamRegion->length});
+  dictionaryInputs_.emplace(valueStreamId, std::move(dictionaryInput));
   return valueInput;
 }
 

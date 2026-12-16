@@ -23,9 +23,11 @@
 
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/views/DictionaryEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/EliasFanoEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewUtils.h"
+#include "velox/dwio/nimble/encodings/views/FixedBitWidthEncodingView.h"
 #include "velox/dwio/nimble/tablet/FooterGenerated.h"
 
 #include "flatbuffers/flatbuffers.h"
@@ -52,13 +54,18 @@ StripeGroup::EncodingLayout stripeGroupEncodingLayout(
           content.data(), StripeGroup::kStreamMajorLayoutIdentifier.data())) {
     return StripeGroup::EncodingLayout::kStreamMajor;
   }
+  if (flatbuffers::BufferHasIdentifier(
+          content.data(), StripeGroup::kStripeMajorLayoutIdentifier.data())) {
+    return StripeGroup::EncodingLayout::kStripeMajor;
+  }
   return StripeGroup::EncodingLayout::kRaw;
 }
 
 // Creates a random-access view over one encoded uint32 array and validates its
 // length against `expectedRowCount` (the number of values the array must hold —
-// stripeCount for a per-stream array). A stream's stripe list passes
-// std::nullopt, because its length is the stream's own stripe count.
+// stripeCount for a per-stream array, the number of listed streams for a
+// per-stripe one). A stream's stripe list and a stripe's stream ids pass
+// std::nullopt, because they set the length of the arrays that follow them.
 std::unique_ptr<EncodingView> makeStripeGroupView(
     const flatbuffers::Vector<uint8_t>* fbVec,
     std::optional<uint32_t> expectedRowCount,
@@ -81,7 +88,7 @@ std::unique_ptr<EncodingView> makeStripeGroupView(
   return view;
 }
 
-// Builds the views of a stream-major stripe group into `views`. Arrays that
+// Builds the views of an encoded stripe group into `views`. Arrays that
 // reference one EncodedStream payload (TabletWriter stripe-group metadata
 // deduplication) share one view, which is safe because view reads are
 // stateless.
@@ -124,19 +131,19 @@ class StripeGroupViewBuilder {
       viewMap_;
 };
 
-// Returns whether a stream-major entry carries encoded data. In a sparse group,
-// an entry without data marks an omitted array.
+// Returns whether an encoded stripe-group entry carries encoded data. An entry
+// without data marks an omitted array.
 bool hasEncodedData(
     const serialization::EncodedStream* entry,
     std::string_view fieldName) {
   NIMBLE_CHECK_FILE_NOT_NULL(
-      entry, "Null entry in StreamMajorStripeGroup: {}", fieldName);
+      entry, "Null entry in encoded stripe group: {}", fieldName);
   const auto* data = entry->data();
   if (data == nullptr) {
     return false;
   }
   NIMBLE_CHECK_FILE_GT(
-      data->size(), 0, "Empty entry in StreamMajorStripeGroup: {}", fieldName);
+      data->size(), 0, "Empty entry in encoded stripe group: {}", fieldName);
   return true;
 }
 
@@ -160,52 +167,93 @@ void checkStripeListBounds(EncodingView& stripeList, uint32_t stripeCount) {
 }
 
 #ifndef NDEBUG
-// Checks that `stripeList` is strictly ascending, as findStripe() requires.
-void checkStripeListOrder(
-    const EncodingView& stripeList,
+// Checks that `list`, which `listName` names in the error, is strictly
+// ascending, as findAscendingRow() requires.
+void checkAscendingOrder(
+    const EncodingView& list,
+    std::string_view listName,
     velox::memory::MemoryPool* pool) {
-  Vector<uint32_t> values(pool, stripeList.rowCount());
-  stripeList.read(0, stripeList.rowCount(), values.data());
+  Vector<uint32_t> values(pool, list.rowCount());
+  list.read(0, list.rowCount(), values.data());
   for (size_t row = 1; row < values.size(); ++row) {
     NIMBLE_CHECK_FILE_LT(
-        values[row - 1], values[row], "Stripe list is not strictly ascending.");
+        values[row - 1],
+        values[row],
+        "{} is not strictly ascending.",
+        listName);
   }
 }
 #endif
 
-// Returns the position of group-local stripe `stripeIndex` in an ascending
-// stripe list, or std::nullopt when the list does not contain it.
-std::optional<uint32_t> findStripe(
-    EncodingView& stripeList,
-    uint32_t stripeIndex) {
-  // EliasFano searches its index. The other encodings probe rows through
-  // readEncodingViewAt, which skips the vtable dispatch that the generic
-  // TypedEncodingView::lowerBound pays on every probe.
-  if (stripeList.encodingType() == EncodingType::EliasFano) {
-    uint32_t stripe{0};
-    const uint32_t row =
-        static_cast<EliasFanoEncodingView<uint32_t>&>(stripeList)
-            .lowerBound(0, stripeList.rowCount(), stripeIndex, stripe);
-    if (row == stripeList.rowCount() || stripe != stripeIndex) {
-      return std::nullopt;
-    }
-    return row;
-  }
+// Returns the row of `value` among the `rowCount` strictly ascending values
+// that `readRow` returns by row, or std::nullopt if they do not hold it.
+template <typename ReadRow>
+std::optional<uint32_t>
+findAscendingRow(uint32_t rowCount, uint32_t value, ReadRow readRow) {
   uint32_t begin{0};
-  uint32_t end{stripeList.rowCount()};
+  uint32_t end{rowCount};
   while (begin < end) {
     const uint32_t middle = begin + (end - begin) / 2;
-    const uint32_t stripe = readEncodingViewAt<uint32_t>(&stripeList, middle);
-    if (stripe == stripeIndex) {
+    const uint32_t middleValue = readRow(middle);
+    if (middleValue == value) {
       return middle;
     }
-    if (stripe < stripeIndex) {
+    if (middleValue < value) {
       begin = middle + 1;
     } else {
       end = middle;
     }
   }
   return std::nullopt;
+}
+
+// Returns the row of `value` in `list`, a strictly ascending stripe list or
+// list of stream ids, or std::nullopt when the list does not contain it.
+std::optional<uint32_t> findAscendingRow(EncodingView& list, uint32_t value) {
+  // EliasFano searches its index. The other encodings probe rows through
+  // readEncodingViewAt, which skips the vtable dispatch that the generic
+  // TypedEncodingView::lowerBound pays on every probe.
+  if (list.encodingType() == EncodingType::EliasFano) {
+    uint32_t foundValue{0};
+    const uint32_t row =
+        static_cast<EliasFanoEncodingView<uint32_t>&>(list).lowerBound(
+            0, list.rowCount(), value, foundValue);
+    if (row == list.rowCount() || foundValue != value) {
+      return std::nullopt;
+    }
+    return row;
+  }
+  return findAscendingRow(list.rowCount(), value, [&](uint32_t row) {
+    return readEncodingViewAt<uint32_t>(&list, row);
+  });
+}
+
+// Returns `size`, failing when it is 0, which a stripe-major group never
+// stores.
+uint32_t checkedStripeMajorSize(uint32_t size) {
+  NIMBLE_CHECK_FILE_GT(
+      size,
+      0,
+      "A stripe-major stripe group must store only streams with data.");
+  return size;
+}
+
+// Returns true if `view` is a FixedBitWidth array of uint32 values.
+bool isUint32FixedBitWidth(const EncodingView& view) {
+  return view.encodingType() == EncodingType::FixedBitWidth &&
+      view.dataType() == DataType::Uint32;
+}
+
+// Returns the largest value of `view`.
+uint64_t maxValue(const FixedBitWidthEncodingView<uint32_t>& view) {
+  const auto& values = view.fixedBitArray();
+  uint64_t maxPackedValue{0};
+  if (values.bitWidth() > 0) {
+    for (uint32_t row = 0; row < view.rowCount(); ++row) {
+      maxPackedValue = std::max<uint64_t>(maxPackedValue, values.get32(row));
+    }
+  }
+  return view.baseline() + maxPackedValue;
 }
 
 } // namespace
@@ -225,6 +273,10 @@ StripeGroup::StripeGroup(
           encodingLayout_,
           metadata_->content(),
           encodingViewDeduplicationEnabled,
+          pool)},
+      stripeMajor_{makeStripeMajorMetadata(
+          encodingLayout_,
+          metadata_->content(),
           pool)} {
   NIMBLE_CHECK_NOT_NULL(pool);
 
@@ -283,6 +335,16 @@ StripeGroup::StripeGroup(
       streamCount_ = root->stream_count();
       return;
     }
+
+    case EncodingLayout::kStripeMajor: {
+      const auto* root =
+          asFlatBuffersRoot<serialization::StripeMajorStripeGroup>(
+              metadata_->content());
+      stripeCount_ = root->stripe_count();
+      NIMBLE_CHECK_GT(stripeCount_, 0, "Unexpected stripe count");
+      streamCount_ = root->stream_count();
+      return;
+    }
   }
   NIMBLE_UNREACHABLE(
       fmt::format("Unknown StripeGroup encoding layout: {}", encodingLayout_));
@@ -306,6 +368,216 @@ StripeGroup::StreamMajorMetadata StripeGroup::makeStreamMajorMetadata(
     return {};
   }
   return {*root, root->stripe_count(), encodingViewDeduplicationEnabled, pool};
+}
+
+StripeGroup::StripeMajorMetadata StripeGroup::makeStripeMajorMetadata(
+    EncodingLayout encodingLayout,
+    std::string_view content,
+    velox::memory::MemoryPool* pool) {
+  if (encodingLayout != EncodingLayout::kStripeMajor) {
+    return {};
+  }
+  const auto* root =
+      asFlatBuffersRoot<serialization::StripeMajorStripeGroup>(content);
+  // The constructor rejects a group without stripes. A group without streams
+  // still gets an entry per stripe, which lookups of the stripe read.
+  if (root->stripe_count() == 0) {
+    return {};
+  }
+  return {*root, pool};
+}
+
+StripeGroup::StripeMajorMetadata::StripeMajorMetadata(
+    const serialization::StripeMajorStripeGroup& root,
+    velox::memory::MemoryPool* pool)
+    : pool_{pool}, streamCount_{root.stream_count()} {
+  const uint32_t stripeCount = root.stripe_count();
+  const auto checkStripeVector = [&](const auto* vector,
+                                     std::string_view fieldName) {
+    NIMBLE_CHECK_FILE_NOT_NULL(
+        vector, "Missing vector in StripeMajorStripeGroup: {}", fieldName);
+    NIMBLE_CHECK_FILE_EQ(
+        vector->size(),
+        stripeCount,
+        "Vector length must equal stripe_count: {}",
+        fieldName);
+  };
+  const auto* streamsVec = root.stripe_streams();
+  const auto* offsetsVec = root.stripe_offsets();
+  const auto* sizesVec = root.stripe_sizes();
+  checkStripeVector(streamsVec, "stripe_streams");
+  checkStripeVector(offsetsVec, "stripe_offsets");
+  checkStripeVector(sizesVec, "stripe_sizes");
+
+  // The writer encodes each array of each stripe on its own, so no two arrays
+  // share a payload, and each gets a view of its own.
+  views_.reserve(3 * static_cast<size_t>(stripeCount));
+  const auto makeView = [&](const flatbuffers::Vector<uint8_t>* data,
+                            std::optional<uint32_t> expectedRowCount) {
+    return views_
+        .emplace_back(makeStripeGroupView(data, expectedRowCount, pool))
+        .get();
+  };
+  stripes_.reserve(stripeCount);
+  for (uint32_t stripe = 0; stripe < stripeCount; ++stripe) {
+    const auto* streamsEntry = streamsVec->Get(stripe);
+    const auto* offsetsEntry = offsetsVec->Get(stripe);
+    const auto* sizesEntry = sizesVec->Get(stripe);
+    const bool hasStreams = hasEncodedData(streamsEntry, "stripe_streams");
+    const bool hasOffsets = hasEncodedData(offsetsEntry, "stripe_offsets");
+    const bool hasSizes = hasEncodedData(sizesEntry, "stripe_sizes");
+    NIMBLE_CHECK_FILE_EQ(
+        hasOffsets,
+        hasStreams,
+        "A stripe must carry its stream ids, offsets and sizes, or none.");
+    NIMBLE_CHECK_FILE_EQ(
+        hasSizes,
+        hasStreams,
+        "A stripe must carry its stream ids, offsets and sizes, or none.");
+    auto& views = stripes_.emplace_back();
+    if (!hasStreams) {
+      continue;
+    }
+    views.streams =
+        makeView(streamsEntry->data(), /*expectedRowCount=*/std::nullopt);
+    const uint32_t numStreams = views.streams->rowCount();
+    NIMBLE_CHECK_FILE_GT(numStreams, 0, "Empty stream id list in stripe.");
+    NIMBLE_CHECK_FILE_LE(
+        numStreams,
+        streamCount_,
+        "A stripe lists more streams than the stripe group has.");
+    const uint32_t lastStream =
+        readEncodingViewAt<uint32_t>(views.streams, numStreams - 1);
+    NIMBLE_CHECK_FILE_LT(
+        lastStream,
+        streamCount_,
+        "A stripe lists a stream beyond the stripe group's stream count.");
+    views.offsets = makeView(offsetsEntry->data(), numStreams);
+    views.sizes = makeView(sizesEntry->data(), numStreams);
+#ifndef NDEBUG
+    // Checking the order decodes the stream ids, so only debug builds do it.
+    // Ids out of order only make lookups miss, since they are compared, never
+    // used as indexes.
+    checkAscendingOrder(*views.streams, "Stream id list of a stripe", pool);
+#endif
+  }
+}
+
+namespace {
+
+// The stream ids, offsets and sizes of one stripe, decoded.
+struct DecodedStripe {
+  Vector<uint32_t> ids;
+  Vector<uint32_t> offsets;
+  Vector<uint32_t> sizes;
+};
+
+// Decodes the arrays of a stripe with streams.
+DecodedStripe decodeStripe(
+    const EncodingView& streams,
+    const EncodingView& offsets,
+    const EncodingView& sizes,
+    velox::memory::MemoryPool* pool) {
+  const uint32_t numStreams = streams.rowCount();
+  DecodedStripe decoded{
+      Vector<uint32_t>(pool, numStreams),
+      Vector<uint32_t>(pool, numStreams),
+      Vector<uint32_t>(pool, numStreams)};
+  streams.read(0, numStreams, decoded.ids.data());
+  offsets.read(0, numStreams, decoded.offsets.data());
+  sizes.read(0, numStreams, decoded.sizes.data());
+  return decoded;
+}
+
+} // namespace
+
+StripeGroup::StreamMetadata StripeGroup::StripeMajorMetadata::location(
+    uint32_t stripeIndex,
+    uint32_t streamId) const {
+  const auto& views = stripes_[stripeIndex];
+  if (views.streams == nullptr) {
+    return {};
+  }
+  const auto row = findAscendingRow(*views.streams, streamId);
+  if (!row.has_value()) {
+    return {};
+  }
+  return {
+      readEncodingViewAt<uint32_t>(views.offsets, *row),
+      checkedStripeMajorSize(readEncodingViewAt<uint32_t>(views.sizes, *row))};
+}
+
+void StripeGroup::StripeMajorMetadata::locations(
+    uint32_t stripeIndex,
+    std::span<const uint32_t> streamIds,
+    std::span<StreamMetadata> locations) const {
+  const auto& views = stripes_[stripeIndex];
+  if (views.streams == nullptr) {
+    std::fill(locations.begin(), locations.end(), StreamMetadata{});
+    return;
+  }
+  const uint32_t numStreams = views.streams->rowCount();
+
+  // A lookup of a few streams searches the stripe's ids for each. A lookup of
+  // many decodes the stripe's arrays in bulk, which costs less than reading
+  // most rows one at a time.
+  constexpr size_t kBulkDecodeRatio{8};
+  if (streamIds.size() * kBulkDecodeRatio < numStreams) {
+    for (size_t i = 0; i < streamIds.size(); ++i) {
+      locations[i] = streamIds[i] < streamCount_
+          ? location(stripeIndex, streamIds[i])
+          : StreamMetadata{};
+    }
+    return;
+  }
+  const auto [ids, offsets, sizes] =
+      decodeStripe(*views.streams, *views.offsets, *views.sizes, pool_);
+
+  // Ascending ids continue from the previous match, so a sorted lookup scans
+  // the stripe's ids once. An id below the previous one searches them anew.
+  uint32_t row{0};
+  uint32_t previousId{0};
+  for (size_t i = 0; i < streamIds.size(); ++i) {
+    const uint32_t streamId = streamIds[i];
+    if (streamId >= streamCount_) {
+      locations[i] = {};
+      continue;
+    }
+    if (streamId < previousId) {
+      row = static_cast<uint32_t>(
+          std::lower_bound(ids.begin(), ids.end(), streamId) - ids.begin());
+    } else {
+      while (row < numStreams && ids[row] < streamId) {
+        ++row;
+      }
+    }
+    previousId = streamId;
+    locations[i] = row < numStreams && ids[row] == streamId
+        ? StreamMetadata{offsets[row], checkedStripeMajorSize(sizes[row])}
+        : StreamMetadata{};
+  }
+}
+
+void StripeGroup::StripeMajorMetadata::locations(
+    uint32_t stripeIndex,
+    std::span<StreamMetadata> locations) const {
+  std::fill(locations.begin(), locations.end(), StreamMetadata{});
+  const auto& views = stripes_[stripeIndex];
+  if (views.streams == nullptr) {
+    return;
+  }
+  const uint32_t numStreams = views.streams->rowCount();
+  const auto [ids, offsets, sizes] =
+      decodeStripe(*views.streams, *views.offsets, *views.sizes, pool_);
+  for (uint32_t row = 0; row < numStreams; ++row) {
+    // Load checks only the last id, which bounds the others only when they
+    // ascend, as release builds do not check.
+    NIMBLE_CHECK_FILE_LT(
+        ids[row],
+        streamCount_,
+        "A stripe lists a stream beyond the stripe group's stream count.");
+    locations[ids[row]] = {offsets[row], checkedStripeMajorSize(sizes[row])};
+  }
 }
 
 StripeGroup::StreamMajorMetadata::StreamMajorMetadata(
@@ -386,16 +658,40 @@ StripeGroup::StreamMajorMetadata::StreamMajorMetadata(
     stream.sizes = viewFor(sizesEntry->data(), numRows);
   }
 
+  // Packs each distinct view once, as streams share views.
+  folly::F14FastMap<const EncodingView*, uint32_t> packedIndices;
+  const auto pack = [&](const EncodingView* view) {
+    if (view == nullptr) {
+      return kNotPacked;
+    }
+    if (const auto it = packedIndices.find(view); it != packedIndices.end()) {
+      return it->second;
+    }
+    auto packed = packView(*view, packedAlphabets_);
+    if (!packed.has_value()) {
+      return kNotPacked;
+    }
+    const auto packedIndex = static_cast<uint32_t>(packedArrays_.size());
+    packedArrays_.push_back(*packed);
+    packedIndices.emplace(view, packedIndex);
+    return packedIndex;
+  };
+  for (auto& stream : streams_) {
+    stream.packedStripeListIndex = pack(stream.stripeList);
+    stream.packedOffsetsIndex = pack(stream.offsets);
+    stream.packedSizesIndex = pack(stream.sizes);
+  }
+
 #ifndef NDEBUG
   // Checking the order decodes every stripe list, so only debug builds do it.
-  // A list out of order only makes findStripe() miss, since its values are
-  // compared, never used as indexes. Streams share deduplicated lists, so each
-  // distinct list is checked once.
+  // A list out of order only makes findListedStripe() miss, since its values
+  // are compared, never used as indexes. Streams share deduplicated lists, so
+  // each distinct list is checked once.
   folly::F14FastSet<const EncodingView*> validatedStripeLists;
   for (const auto& stream : streams_) {
     if (stream.stripeList != nullptr &&
         validatedStripeLists.insert(stream.stripeList).second) {
-      checkStripeListOrder(*stream.stripeList, pool);
+      checkAscendingOrder(*stream.stripeList, "Stripe list", pool);
     }
   }
 #endif
@@ -413,21 +709,96 @@ std::optional<uint32_t> StripeGroup::StreamMajorMetadata::row(
     return stripeIndex;
   }
   if (lastSearch.stripeList != stream.stripeList) {
-    lastSearch = {
-        stream.stripeList, findStripe(*stream.stripeList, stripeIndex)};
+    lastSearch = {stream.stripeList, findListedStripe(streamId, stripeIndex)};
   }
   return lastSearch.row;
+}
+
+std::optional<StripeGroup::StreamMajorMetadata::PackedArray>
+StripeGroup::StreamMajorMetadata::packView(
+    const EncodingView& view,
+    std::vector<uint32_t>& alphabets) {
+  const auto packFixedBitWidth =
+      [](const FixedBitWidthEncodingView<uint32_t>& fixedBitWidth) {
+        return PackedArray{
+            .values = fixedBitWidth.fixedBitArray(),
+            .baseline = fixedBitWidth.baseline(),
+            .rowCount = fixedBitWidth.rowCount()};
+      };
+  if (isUint32FixedBitWidth(view)) {
+    return packFixedBitWidth(
+        static_cast<const FixedBitWidthEncodingView<uint32_t>&>(view));
+  }
+  if (view.encodingType() != EncodingType::Dictionary ||
+      view.dataType() != DataType::Uint32) {
+    return std::nullopt;
+  }
+  const auto& dictionary =
+      static_cast<const DictionaryEncodingView<uint32_t>&>(view);
+  if (!isUint32FixedBitWidth(dictionary.indices())) {
+    return std::nullopt;
+  }
+  const auto& indices = static_cast<const FixedBitWidthEncodingView<uint32_t>&>(
+      dictionary.indices());
+  const auto& alphabet = dictionary.alphabet();
+  if (indices.rowCount() != view.rowCount() ||
+      maxValue(indices) >= alphabet.rowCount()) {
+    return std::nullopt;
+  }
+  auto packed = packFixedBitWidth(indices);
+  packed.alphabetStart = static_cast<uint32_t>(alphabets.size());
+  alphabets.resize(alphabets.size() + alphabet.rowCount());
+  alphabet.read(
+      0, alphabet.rowCount(), alphabets.data() + packed.alphabetStart);
+  return packed;
+}
+
+uint32_t StripeGroup::StreamMajorMetadata::readPacked(
+    uint32_t packedIndex,
+    uint32_t row) const {
+  const auto& array = packedArrays_[packedIndex];
+  NIMBLE_DCHECK_LT(row, array.rowCount);
+  const uint32_t value = array.values.bitWidth() == 0
+      ? array.baseline
+      : array.baseline + array.values.get32(row);
+  return array.alphabetStart == kNoAlphabet
+      ? value
+      : packedAlphabets_[array.alphabetStart + value];
+}
+
+uint32_t StripeGroup::StreamMajorMetadata::readArray(
+    uint32_t packedIndex,
+    EncodingView* view,
+    uint32_t row) const {
+  return packedIndex != kNotPacked ? readPacked(packedIndex, row)
+                                   : readEncodingViewAt<uint32_t>(view, row);
+}
+
+std::optional<uint32_t> StripeGroup::StreamMajorMetadata::findListedStripe(
+    uint32_t streamId,
+    uint32_t stripeIndex) const {
+  const auto& stream = streams_[streamId];
+  const auto packedIndex = stream.packedStripeListIndex;
+  if (packedIndex == kNotPacked) {
+    return findAscendingRow(*stream.stripeList, stripeIndex);
+  }
+  return findAscendingRow(
+      packedArrays_[packedIndex].rowCount, stripeIndex, [&](uint32_t row) {
+        return readPacked(packedIndex, row);
+      });
 }
 
 uint32_t StripeGroup::StreamMajorMetadata::offset(
     uint32_t streamId,
     uint32_t row) const {
-  return readEncodingViewAt<uint32_t>(streams_[streamId].offsets, row);
+  const auto& stream = streams_[streamId];
+  return readArray(stream.packedOffsetsIndex, stream.offsets, row);
 }
 
 uint32_t StripeGroup::StreamMajorMetadata::size(uint32_t streamId, uint32_t row)
     const {
-  const auto size = readEncodingViewAt<uint32_t>(streams_[streamId].sizes, row);
+  const auto& stream = streams_[streamId];
+  const auto size = readArray(stream.packedSizesIndex, stream.sizes, row);
   if (sparseLayout_) {
     NIMBLE_CHECK_FILE_GT(
         size, 0, "A sparse stripe group must store only stripes with data.");
@@ -451,7 +822,7 @@ StripeGroup::StreamMetadata StripeGroup::StreamMajorMetadata::location(
 }
 
 size_t StripeGroup::testingEncodingViewCount() const {
-  return streamMajor_.numViews();
+  return streamMajor_.numViews() + stripeMajor_.numViews();
 }
 
 uint32_t StripeGroup::stripeOffset(uint32_t stripeIndex) const {
@@ -476,6 +847,8 @@ uint32_t StripeGroup::streamOffset(uint32_t stripeIndex, uint32_t streamId)
       const auto row = streamMajor_.row(streamId, stripeOffset, search);
       return row.has_value() ? streamMajor_.offset(streamId, *row) : 0;
     }
+    case EncodingLayout::kStripeMajor:
+      return stripeMajor_.location(stripeOffset, streamId).offset;
   }
   NIMBLE_UNREACHABLE(
       fmt::format("Unknown StripeGroup encoding layout: {}", encodingLayout_));
@@ -494,6 +867,8 @@ uint32_t StripeGroup::streamSize(uint32_t stripeIndex, uint32_t streamId)
       const auto row = streamMajor_.row(streamId, stripeOffset, search);
       return row.has_value() ? streamMajor_.size(streamId, *row) : 0;
     }
+    case EncodingLayout::kStripeMajor:
+      return stripeMajor_.location(stripeOffset, streamId).size;
   }
   NIMBLE_UNREACHABLE(
       fmt::format("Unknown StripeGroup encoding layout: {}", encodingLayout_));
@@ -525,6 +900,9 @@ void StripeGroup::streamLocations(
       }
       return;
     }
+    case EncodingLayout::kStripeMajor:
+      stripeMajor_.locations(localStripe, locations);
+      return;
   }
   NIMBLE_UNREACHABLE(
       fmt::format("Unknown StripeGroup encoding layout: {}", encodingLayout_));
@@ -566,6 +944,9 @@ void StripeGroup::streamLocations(
       }
       return;
     }
+    case EncodingLayout::kStripeMajor:
+      stripeMajor_.locations(localStripe, streamIds, locations);
+      return;
   }
   NIMBLE_UNREACHABLE(
       fmt::format("Unknown StripeGroup encoding layout: {}", encodingLayout_));
@@ -585,6 +966,8 @@ std::string_view toString(StripeGroup::EncodingLayout layout) {
       return "kRaw";
     case StripeGroup::EncodingLayout::kStreamMajor:
       return "kStreamMajor";
+    case StripeGroup::EncodingLayout::kStripeMajor:
+      return "kStripeMajor";
   }
   return "Unknown";
 }

@@ -81,13 +81,13 @@ NimbleData::NimbleData(
       nullsDescriptor_(nullsDescriptor(*nimbleType)),
       streams_(&streams),
       pool_(&memoryPool),
-      inMapDecoder_(inMapDecoder),
       encodingFactory_(&encodingFactory),
       lazyColumnIo_(lazyColumnIo),
       preserveDictionaryEncoding_(preserveDictionaryEncoding),
       decodingStats_(decodingStats),
       dictionaryAwareReads_(dictionaryAwareReads),
-      scanFastPath_(scanFastPath) {
+      scanFastPath_(scanFastPath),
+      inMapDecoder_(inMapDecoder) {
   nullsDecoder_ = makeNullsDecoder();
 
   // Nimble encodings hand out StringViews into decoder-owned buffers, which the
@@ -96,13 +96,24 @@ NimbleData::NimbleData(
 }
 
 void NimbleData::setNullsOnlyDecoder(ChunkedDecoder* decoder) {
-  if (scanFastPath_ && inMapDecoder_ == nullptr) {
+  if (scanFastPath_) {
     nullsOnlyDecoder_ = decoder;
   }
 }
 
+void NimbleData::setInMapDecoder(ChunkedDecoder* inMapDecoder) {
+  inMapDecoder_ = inMapDecoder;
+  if (inMapDecoder_ == nullptr) {
+    inMap_.reset();
+  }
+}
+
+ChunkedDecoder* NimbleData::activeNullsOnlyDecoder() const {
+  return inMapDecoder_ == nullptr ? nullsOnlyDecoder_ : nullptr;
+}
+
 bool NimbleData::readsNullsOnly(const velox::common::ScanSpec& scanSpec) const {
-  if (nullsOnlyDecoder_ == nullptr || scanSpec.valueHook() != nullptr ||
+  if (activeNullsOnlyDecoder() == nullptr || scanSpec.valueHook() != nullptr ||
       !scanSpec.readsNullsOnly()) {
     return false;
   }
@@ -115,7 +126,8 @@ void NimbleData::readNulls(
     const uint64_t* incomingNulls,
     BufferPtr& nulls,
     bool nullsOnly) {
-  const bool readScalarNulls = nullsOnly && nullsOnlyDecoder_ != nullptr;
+  auto* const nullsOnlyDecoder = nullsOnly ? activeNullsOnlyDecoder() : nullptr;
+  const bool readScalarNulls = nullsOnlyDecoder != nullptr;
   if (!readScalarNulls && !nullsDecoder_ && !inMapDecoder_ && !incomingNulls) {
     nulls.reset();
     return;
@@ -127,7 +139,7 @@ void NimbleData::readNulls(
   nulls->setSize(numBytes);
   auto* nullsPtr = nulls->asMutable<uint64_t>();
   if (readScalarNulls) {
-    nullsOnlyDecoder_->nextNulls(nullsPtr, numValues, incomingNulls);
+    nullsOnlyDecoder->nextNulls(nullsPtr, numValues, incomingNulls);
   } else if (inMapDecoder_) {
     if (nullsDecoder_) {
       dwio::common::ensureCapacity<char>(inMap_, numBytes, pool_);
@@ -153,8 +165,9 @@ const velox::BufferPtr& NimbleData::getPreloadedValues() {
 }
 
 uint64_t NimbleData::skipNulls(uint64_t numValues, bool nullsOnly) {
-  if (nullsOnly && nullsOnlyDecoder_ != nullptr) {
-    nullsOnlyDecoder_->skip(static_cast<int64_t>(numValues));
+  auto* const nullsOnlyDecoder = nullsOnly ? activeNullsOnlyDecoder() : nullptr;
+  if (nullsOnlyDecoder != nullptr) {
+    nullsOnlyDecoder->skip(static_cast<int64_t>(numValues));
     return 0;
   }
   if (!nullsDecoder_ && !inMapDecoder_) {
@@ -187,6 +200,12 @@ uint64_t NimbleData::skipNulls(uint64_t numValues, bool nullsOnly) {
     numValues -= nullCount;
   }
   return numValues;
+}
+
+const uint64_t* NimbleData::readSkippedNulls(velox::vector_size_t numValues) {
+  readNulls(
+      numValues, /*incomingNulls=*/nullptr, skippedNulls_, /*nullsOnly=*/false);
+  return skippedNulls_ != nullptr ? skippedNulls_->as<uint64_t>() : nullptr;
 }
 
 ChunkedDecoder NimbleData::makeScalarDecoder() {

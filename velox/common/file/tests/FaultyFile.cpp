@@ -59,6 +59,40 @@ uint64_t FaultyReadFile::preadv(
   return delegatedFile_->preadv(offset, buffers, context);
 }
 
+namespace {
+
+// Passes a read of 'regions' to 'injectionHook', which cannot skip it.
+void injectReadRegionsFault(
+    const FileFaultInjectionHook& injectionHook,
+    const std::string& path,
+    folly::Range<const common::Region*> regions) {
+  if (injectionHook == nullptr) {
+    return;
+  }
+  FaultFileReadRegionsOperation op(path, regions);
+  injectionHook(&op);
+  VELOX_CHECK(
+      op.delegate, "A file hook cannot skip a read of regions: {}", path);
+}
+
+} // namespace
+
+uint64_t FaultyReadFile::preadv(
+    folly::Range<const common::Region*> regions,
+    folly::Range<folly::IOBuf*> iobufs,
+    const FileIoContext& context) const {
+  injectReadRegionsFault(injectionHook_, path_, regions);
+  return delegatedFile_->preadv(regions, iobufs, context);
+}
+
+uint64_t FaultyReadFile::preadv(
+    folly::Range<const common::Region*> regions,
+    folly::Range<const folly::Range<char*>*> buffers,
+    const FileIoContext& context) const {
+  injectReadRegionsFault(injectionHook_, path_, regions);
+  return delegatedFile_->preadv(regions, buffers, context);
+}
+
 folly::SemiFuture<uint64_t> FaultyReadFile::preadvAsync(
     uint64_t offset,
     const std::vector<folly::Range<char*>>& buffers,

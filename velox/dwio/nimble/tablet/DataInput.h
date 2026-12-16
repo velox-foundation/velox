@@ -64,8 +64,9 @@ class DataInput {
     uint32_t canonicalIndex{0};
   };
 
-  /// Opaque handle keeping all loaded allocations alive.
-  /// Callers must hold this until done with all BufferRefs.
+  /// Opaque handle keeping loaded allocations alive: all those of a load(), or
+  /// those of one group of a loadGroups(). Callers must hold it until done with
+  /// the BufferRefs it backs.
   using Handle = std::shared_ptr<void>;
 
   /// Invoked on one region once its bytes are loaded, given the region's
@@ -105,6 +106,11 @@ class DataInput {
   /// done with all BufferRefs (e.g., capture in IOBuf destructors).
   virtual Handle load(LoadCallback loadCallback = {}) = 0;
 
+  /// Loads like load(), and returns a handle for each group, in group order,
+  /// that keeps the bytes of the group alive. A caller done with a group can
+  /// drop its handle to free the group's bytes before the others.
+  virtual std::vector<Handle> loadGroups(LoadCallback loadCallback = {}) = 0;
+
   /// Get the loaded buffer for a previously enqueued request. The returned
   /// BufferRef::canonicalIndex identifies the stored copy when the region is an
   /// exact duplicate of an earlier enqueued request (see BufferRef). Only valid
@@ -130,7 +136,8 @@ class DataInput {
 
 /// Direct data loading with IO coalescing and alignment for direct I/O.
 ///
-/// After coalescing, one aligned buffer backs every I/O group of a load. Reads
+/// After coalescing, one aligned buffer backs every I/O group of a load(), and
+/// one buffer per group backs the I/O groups of a loadGroups(). Reads
 /// are submitted through the file's positioned vector read API.
 ///
 /// NOTE: The batch API of DirectDataInput is not thread-safe. Each thread must
@@ -168,6 +175,10 @@ class DirectDataInput : public DataInput {
 
   Handle load(LoadCallback loadCallback = {}) override;
 
+  /// Reads each group into its own allocation, so reads do not coalesce across
+  /// groups. All the reads still go out in one positioned vector read.
+  std::vector<Handle> loadGroups(LoadCallback loadCallback = {}) override;
+
   const BufferRef& bufferRef(uint32_t index) const override;
 
   std::span<const BufferRef> bufferRefs() const override;
@@ -199,16 +210,24 @@ class DirectDataInput : public DataInput {
     // Unique physical bytes requested by the logical regions, excluding
     // exact duplicate ranges and alignment/coalescing overread.
     uint64_t payloadSize{0};
-    // Byte offset within the shared read buffer.
+    // Byte offset within the read buffers of the load, laid end to end.
     uint64_t bufferOffset{0};
+    // Destination of the read, set once its buffer is allocated.
+    char* buffer{nullptr};
     std::span<const EnqueuedRegion> regions;
   };
 
   // Coalesces sorted regions into physical IO groups. Exact duplicate ranges
   // can share one physical read when the caller maps them to the same bytes.
-  // Populates ioGroups_ and reuses coalesceIoRanges_ so a per-load() alloc
+  // Appends to ioGroups_ and reuses coalesceIoRanges_ so a per-load() alloc
   // is not required.
-  void computeIoGroups(const std::vector<EnqueuedRegion>& sortedRegions);
+  void computeIoGroups(std::span<const EnqueuedRegion> sortedRegions);
+
+  // Loads the enqueued regions. Returns the handle of one allocation per group
+  // with `bufferPerGroup`, and otherwise of one allocation for all groups.
+  std::vector<Handle> loadRegions(
+      LoadCallback loadCallback,
+      bool bufferPerGroup);
 
   // Computes the unique payload size for a sorted span of regions. Exact
   // duplicate ranges do not add payload bytes. Returns {payloadSize, lastEnd}
@@ -217,14 +236,14 @@ class DirectDataInput : public DataInput {
       std::span<const EnqueuedRegion> sortedRegions);
 
   // Computes total read and payload bytes, and sets each group's buffer offset
-  // in the shared read buffer. Returns {readBytes, payloadBytes}.
+  // in the read buffers of the load, laid end to end. Returns {readBytes,
+  // payloadBytes}.
   static std::pair<uint64_t, uint64_t> computeIoSizes(
       std::vector<IoGroup>& ioGroups);
 
-  // Points each logical buffer ref at its slice inside the shared read buffer.
-  void populateBufferRefs(
-      const std::vector<IoGroup>& ioGroups,
-      const char* buffer);
+  // Points each logical buffer ref at its slice inside the read buffer of its
+  // I/O group.
+  void populateBufferRefs(const std::vector<IoGroup>& ioGroups);
 
   // Runs `loadCallback`, when set, over every loaded region. Skips duplicates,
   // which share an already-visited region's bytes. Must run after
@@ -237,7 +256,7 @@ class DirectDataInput : public DataInput {
   std::pair<char*, Handle> allocateBuffer(uint64_t bytes) const;
 
   // Executes all physical IO groups through ReadFile's positioned vector API.
-  void executeIoGroups(std::vector<IoGroup>& ioGroups, char* buffer);
+  void executeIoGroups(std::vector<IoGroup>& ioGroups);
 
   // File to read from. Shared, so the file lives as long as this input.
   const std::shared_ptr<velox::ReadFile> file_;
@@ -328,6 +347,10 @@ class CachedDataInput final : public DataInput {
   /// pointers remain valid until the returned handle is released.
   Handle load(LoadCallback loadCallback = {}) override;
 
+  /// Returns, for each group, a handle that pins only the cache entry of the
+  /// group.
+  std::vector<Handle> loadGroups(LoadCallback loadCallback = {}) override;
+
   /// Returns the loaded bytes for a previously enqueued stream region.
   const BufferRef& bufferRef(uint32_t index) const override;
 
@@ -371,6 +394,9 @@ class CachedDataInput final : public DataInput {
     // Distinct bytes requested from this group by the caller.
     uint64_t payloadBytes{0};
   };
+
+  // Loads all groups and returns their cache entries, in group order.
+  std::vector<BlockCache::Entry> loadEntries(LoadCallback loadCallback);
 
   // Returns the number of distinct requested bytes in the group.
   uint64_t populateBufferRefs(
@@ -424,6 +450,16 @@ class CachedDataInput final : public DataInput {
   // Loaded zero-copy slices corresponding to regions_.
   std::vector<BufferRef> bufferRefs_;
 };
+
+/// Creates the input that reads the stripe data of `file` for a reader with
+/// `options`: a CachedDataInput on `blockCache`, keyed by `fileId`, when
+/// `blockCache` is not null, or else a DirectDataInput that coalesces reads as
+/// `options` sets. Requires `options.dataIoStats()`, which receives the reads.
+std::unique_ptr<DataInput> createDataInput(
+    std::shared_ptr<velox::ReadFile> file,
+    const velox::io::ReaderOptions& options,
+    BlockCache* blockCache,
+    velox::StringIdLease fileId);
 
 } // namespace facebook::nimble
 
