@@ -53,6 +53,11 @@ class SpillerBase {
   std::string toString() const;
 
  protected:
+  // The pool spill write buffers, runs and extracted vectors allocate from.
+  memory::MemoryPool* writePool() const {
+    return state_.pool();
+  }
+
   SpillerBase(
       RowContainer* container,
       RowTypePtr rowType,

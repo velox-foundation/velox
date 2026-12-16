@@ -23,6 +23,10 @@
 #include "velox/common/base/PrefixSortConfig.h"
 #include "velox/common/compression/Compression.h"
 
+namespace facebook::velox::memory {
+class MemoryPool;
+} // namespace facebook::velox::memory
+
 namespace facebook::velox::common {
 
 #define VELOX_SPILL_LIMIT_EXCEEDED(errorMessage)                    \
@@ -177,5 +181,11 @@ struct SpillConfig {
 
   /// The minimum number of rows to read when processing spilled window data.
   uint32_t windowMinReadBatchRows;
+
+  /// The pool spill write buffers, spill runs and the vectors rows are
+  /// extracted into for spilling allocate from, owned by the query; null for
+  /// the process-wide spill pool (memory::spillMemoryPool()). See
+  /// exec::spillPool().
+  memory::MemoryPool* pool{nullptr};
 };
 } // namespace facebook::velox::common

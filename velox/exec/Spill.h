@@ -34,6 +34,11 @@
 
 namespace facebook::velox::exec {
 
+/// The pool spilling under 'config' allocates its write buffers, runs and
+/// extracted vectors from: the config's pool when set, else the process-wide
+/// spill pool.
+memory::MemoryPool* spillPool(const common::SpillConfig* config);
+
 class SpillMergeStream;
 
 /// Testing gatherMerge without exposing the interface in the header. Used in
@@ -626,6 +631,11 @@ class SpillState {
 
   const std::optional<common::PrefixSortConfig>& prefixSortConfig() const {
     return prefixSortConfig_;
+  }
+
+  /// The pool spill write buffers allocate from.
+  memory::MemoryPool* pool() const {
+    return pool_;
   }
 
   const std::vector<SpillSortKey>& sortingKeys() const {

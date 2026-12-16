@@ -474,7 +474,7 @@ void MarkDistinct::spill() {
 
   setupInputSpiller(spillPartitionIdSet);
   if (input_ != nullptr) {
-    spillInput(input_, memory::spillMemoryPool());
+    spillInput(input_, spillPool(spillConfig()));
     input_ = nullptr;
   }
   results_.clear();

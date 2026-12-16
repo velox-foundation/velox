@@ -26,6 +26,12 @@ using facebook::velox::common::testutil::TestValue;
 
 namespace facebook::velox::exec {
 
+memory::MemoryPool* spillPool(const common::SpillConfig* config) {
+  return config != nullptr && config->pool != nullptr
+      ? config->pool
+      : memory::spillMemoryPool();
+}
+
 namespace {
 /// gatherMerge merges & sorts with the mergeTree and gatherCopy the
 /// results into target. 'target' is the result RowVector, and the copying
