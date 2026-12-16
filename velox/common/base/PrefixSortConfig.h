@@ -43,5 +43,9 @@ struct PrefixSortConfig {
   /// Maximum number of bytes to be stored in prefix-sort buffer for a string
   /// column.
   uint32_t maxStringPrefixLength{16};
+
+  /// Use MSD radix sort when all keys fit in a complete fixed-width encoding.
+  /// This includes short VARCHAR and VARBINARY keys that are fully encoded.
+  bool enabledRadixSort{false};
 };
 } // namespace facebook::velox::common

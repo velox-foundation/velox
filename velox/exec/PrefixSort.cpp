@@ -15,16 +15,18 @@
  */
 #include "velox/exec/PrefixSort.h"
 
+#include <cstring>
+#include <type_traits>
+
+#include "velox/common/testutil/TestValue.h"
+
 using namespace facebook::velox::exec::prefixsort;
 
 namespace facebook::velox::exec {
 
 namespace {
 
-// For alignment, 8 is faster than 4.
-// If the alignment is changed from 8 to 4, you need to change bitswap64
-// to bitswap32.
-static constexpr int32_t kAlignment = 8;
+constexpr uint32_t kAlignment = sizeof(uint64_t);
 
 template <typename T>
 FOLLY_ALWAYS_INLINE void encodeRowColumn(
@@ -33,18 +35,30 @@ FOLLY_ALWAYS_INLINE void encodeRowColumn(
     const RowColumn& rowColumn,
     char* row,
     char* prefixBuffer) {
+  const bool hasNullByte = prefixSortLayout.normalizedKeyHasNullByte[index];
   std::optional<T> value;
-  if (!prefixSortLayout.normalizedKeyHasNullByte[index] ||
-      !RowContainer::isNullAt(row, rowColumn)) {
-    value = *(reinterpret_cast<T*>(row + rowColumn.offset()));
-  } else {
-    value = std::nullopt;
+  if (!hasNullByte || !RowContainer::isNullAt(row, rowColumn)) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    std::memcpy(&value.emplace(), row + rowColumn.offset(), sizeof(T));
+  }
+  auto size = prefixSortLayout.encodeSizes[index];
+  if constexpr (std::is_same_v<T, StringView>) {
+    // A complete, variable-width string reserves one byte beyond the
+    // maximum length to distinguish trailing zeros from padding. A uniform
+    // string occupies its entire payload. Nulls have a separate marker.
+    if (index < prefixSortLayout.nonPrefixSortStartIndex && value &&
+        value->size() < size - hasNullByte) {
+      const auto length = value->size();
+      --size;
+      prefixBuffer[prefixSortLayout.prefixOffsets[index] + size] =
+          prefixSortLayout.encoders[index].isAscending() ? length : ~length;
+    }
   }
   prefixSortLayout.encoders[index].encode(
       value,
       prefixBuffer + prefixSortLayout.prefixOffsets[index],
-      prefixSortLayout.encodeSizes[index],
-      prefixSortLayout.normalizedKeyHasNullByte[index]);
+      size,
+      hasNullByte);
 }
 
 FOLLY_ALWAYS_INLINE void extractRowColumnToPrefix(
@@ -55,6 +69,16 @@ FOLLY_ALWAYS_INLINE void extractRowColumnToPrefix(
     char* row,
     char* prefixBuffer) {
   switch (typeKind) {
+    case TypeKind::BOOLEAN: {
+      encodeRowColumn<bool>(
+          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      return;
+    }
+    case TypeKind::TINYINT: {
+      encodeRowColumn<int8_t>(
+          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      return;
+    }
     case TypeKind::SMALLINT: {
       encodeRowColumn<int16_t>(
           prefixSortLayout, index, rowColumn, row, prefixBuffer);
@@ -104,12 +128,13 @@ FOLLY_ALWAYS_INLINE void extractRowColumnToPrefix(
   }
 }
 
-FOLLY_ALWAYS_INLINE int32_t alignmentPadding(int32_t size, int32_t alignment) {
+FOLLY_ALWAYS_INLINE uint32_t
+alignmentPadding(uint32_t size, uint32_t alignment) {
   const auto extra = size % alignment;
   return extra == 0 ? 0 : alignment - extra;
 }
 
-FOLLY_ALWAYS_INLINE void bitsSwapByWord(uint64_t* address, int32_t bytes) {
+FOLLY_ALWAYS_INLINE void bitsSwapByWord(uint64_t* address, uint32_t bytes) {
   while (bytes != 0) {
     *address = __builtin_bswap64(*address);
     ++address;
@@ -118,7 +143,7 @@ FOLLY_ALWAYS_INLINE void bitsSwapByWord(uint64_t* address, int32_t bytes) {
 }
 
 FOLLY_ALWAYS_INLINE int
-compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
+compareByWord(uint64_t* left, uint64_t* right, uint32_t bytes) {
   while (bytes != 0) {
     if (*left == *right) {
       ++left;
@@ -135,16 +160,23 @@ compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
   return 0;
 }
 
-} // namespace
+struct ColumnInfo {
+  bool hasNulls;
+  std::optional<uint32_t> maxStringLength;
+  bool fixedStringLength;
+};
 
-// static.
-PrefixSortLayout PrefixSortLayout::generate(
+template <typename GetColumnInfo>
+PrefixSortLayout generateLayout(
     const std::vector<TypePtr>& types,
-    const std::vector<bool>& columnHasNulls,
     const std::vector<CompareFlags>& compareFlags,
     uint32_t maxNormalizedKeySize,
     uint32_t maxStringPrefixLength,
-    const std::vector<std::optional<uint32_t>>& maxStringLengths) {
+    bool enabledRadixSort,
+    GetColumnInfo getColumnInfo) {
+  // Leave room for word alignment within the signed 32-bit size limit.
+  maxNormalizedKeySize =
+      std::min(maxNormalizedKeySize, INT32_MAX - (kAlignment - 1));
   const uint32_t numKeys = types.size();
   std::vector<bool> normalizedKeyHasNullByte;
   normalizedKeyHasNullByte.reserve(numKeys);
@@ -163,29 +195,49 @@ PrefixSortLayout PrefixSortLayout::generate(
 
   bool lastPrefixKeyPartial{false};
   for (auto i = 0; i < numKeys; ++i) {
-    const std::optional<uint32_t> encodedSize = PrefixSortEncoder::encodedSize(
-        types[i]->kind(),
-        maxStringLengths[i].has_value()
-            ? std::min(maxStringLengths[i].value(), maxStringPrefixLength)
-            : maxStringPrefixLength,
-        columnHasNulls[i]);
-    if (!encodedSize.has_value() ||
-        normalizedKeySize + encodedSize.value() > maxNormalizedKeySize) {
+    if (types[i]->providesCustomComparison()) {
       break;
+    }
+    const auto info = getColumnInfo(i);
+    const auto maxLength = info.maxStringLength;
+    auto encodedSize = PrefixSortEncoder::encodedSize(
+        types[i]->kind(),
+        std::min(
+            maxLength.value_or(maxStringPrefixLength), maxStringPrefixLength),
+        info.hasNulls);
+    if (!encodedSize.has_value() ||
+        encodedSize.value() > maxNormalizedKeySize - normalizedKeySize) {
+      break;
+    }
+    if (types[i]->isVarchar() || types[i]->isVarbinary()) {
+      if (!maxLength || *maxLength > maxStringPrefixLength) {
+        lastPrefixKeyPartial = true;
+      } else if (!info.fixedStringLength) {
+        // A fully stored variable-width string also needs its length byte.
+        if (*maxLength <= UINT8_MAX &&
+            *encodedSize < maxNormalizedKeySize - normalizedKeySize) {
+          ++*encodedSize;
+        } else {
+          lastPrefixKeyPartial = true;
+        }
+      }
     }
     prefixOffsets.push_back(normalizedKeySize);
     encoders.push_back({compareFlags[i].ascending, compareFlags[i].nullsFirst});
     encodeSizes.push_back(encodedSize.value());
-    normalizedKeyHasNullByte.push_back(columnHasNulls[i]);
+    normalizedKeyHasNullByte.push_back(info.hasNulls);
     normalizedKeySize += encodedSize.value();
     ++numNormalizedKeys;
-    if ((types[i]->kind() == TypeKind::VARCHAR ||
-         types[i]->kind() == TypeKind::VARBINARY) &&
-        (!maxStringLengths[i].has_value() ||
-         maxStringPrefixLength < maxStringLengths[i].value())) {
-      lastPrefixKeyPartial = true;
+    if (lastPrefixKeyPartial) {
       break;
     }
+  }
+
+  uint32_t radixKeyBytes = 0;
+  if (enabledRadixSort && numNormalizedKeys == numKeys &&
+      !lastPrefixKeyPartial &&
+      normalizedKeySize <= PrefixSortRunner::kMaxRadixKeyBytes) {
+    radixKeyBytes = normalizedKeySize;
   }
 
   const auto numPaddingBytes = alignmentPadding(normalizedKeySize, kAlignment);
@@ -205,7 +257,66 @@ PrefixSortLayout PrefixSortLayout::generate(
       std::move(prefixOffsets),
       std::move(encodeSizes),
       std::move(encoders),
-      numPaddingBytes};
+      numPaddingBytes,
+      radixKeyBytes};
+}
+
+} // namespace
+
+// static.
+PrefixSortLayout PrefixSortLayout::generate(
+    const std::vector<TypePtr>& types,
+    const std::vector<bool>& columnHasNulls,
+    const std::vector<CompareFlags>& compareFlags,
+    uint32_t maxNormalizedKeySize,
+    uint32_t maxStringPrefixLength,
+    const std::vector<std::optional<uint32_t>>& maxStringLengths,
+    bool enabledRadixSort,
+    const std::vector<bool>& fixedStringLengths) {
+  VELOX_CHECK(
+      fixedStringLengths.empty() || fixedStringLengths.size() == types.size());
+  return generateLayout(
+      types,
+      compareFlags,
+      maxNormalizedKeySize,
+      maxStringPrefixLength,
+      enabledRadixSort,
+      [&](auto i) {
+        return ColumnInfo{
+            columnHasNulls[i],
+            maxStringLengths[i],
+            !fixedStringLengths.empty() && fixedStringLengths[i]};
+      });
+}
+
+// static.
+PrefixSortLayout PrefixSort::generateSortLayout(
+    const RowContainer* rowContainer,
+    const std::vector<CompareFlags>& compareFlags,
+    const common::PrefixSortConfig& config) {
+  const auto& types = rowContainer->keyTypes();
+  return generateLayout(
+      types,
+      compareFlags,
+      config.maxNormalizedKeyBytes,
+      config.maxStringPrefixLength,
+      config.enabledRadixSort,
+      [&](auto i) {
+        const auto& stats = rowContainer->columnStats(i);
+        const bool hasNulls = stats.nullCount() != 0;
+        if (!types[i]->isVarchar() && !types[i]->isVarbinary()) {
+          return ColumnInfo{hasNulls, std::nullopt, false};
+        }
+        // A removed value can leave maxBytes above the current maximum.
+        // A zero sum proves every remaining value is empty or null.
+        // Otherwise the average can reach the upper bound only when every
+        // non-null value has exactly that size.
+        const uint32_t maxLength = stats.sumBytes() == 0 ? 0 : stats.maxBytes();
+        return ColumnInfo{
+            hasNulls,
+            maxLength,
+            stats.avgBytes(rowContainer->numRows()) == maxLength};
+      });
 }
 
 // static.
@@ -217,6 +328,9 @@ void PrefixSortLayout::optimizeSortKeysOrder(
   for (const auto& projection : keyColumnProjections) {
     // Set maxStringPrefixLength to UINT_MAX - 1 to ensure VARCHAR columns are
     // placed after all other supported types and before un-supported types.
+    if (rowType->childAt(projection.inputChannel)->providesCustomComparison()) {
+      continue;
+    }
     encodedKeySizes[projection.inputChannel] = PrefixSortEncoder::encodedSize(
         rowType->childAt(projection.inputChannel)->kind(), UINT_MAX - 1, true);
   }
@@ -290,7 +404,7 @@ void PrefixSort::extractRowAndEncodePrefixKeys(char* row, char* prefixBuffer) {
         prefixBuffer);
   }
 
-  simd::memset(
+  std::memset(
       prefixBuffer + sortLayout_.normalizedBufferSize -
           sortLayout_.numPaddingBytes,
       0,
@@ -313,8 +427,11 @@ uint64_t PrefixSort::maxRequiredBytes(
     const RowContainer* rowContainer,
     const std::vector<CompareFlags>& compareFlags,
     const velox::common::PrefixSortConfig& config,
-    memory::MemoryPool* pool) {
-  if (rowContainer->numRows() < config.minNumRows) {
+    memory::MemoryPool* pool,
+    size_t numRows) {
+  VELOX_CHECK_EQ(compareFlags.size(), rowContainer->keyTypes().size());
+  if (numRows < 2 || numRows < config.minNumRows ||
+      config.maxNormalizedKeyBytes == 0) {
     return 0;
   }
   const auto sortLayout =
@@ -324,11 +441,12 @@ uint64_t PrefixSort::maxRequiredBytes(
   }
 
   const PrefixSort prefixSort(rowContainer, sortLayout, pool);
-  return prefixSort.maxRequiredBytes();
+  return prefixSort.maxRequiredBytes(numRows);
 }
 
 namespace {
-// Checks cancellation once every kCancellationCheckRowInterval comparisons.
+// Checks cancellation once every kCancellationCheckRowInterval rows or
+// comparisons.
 class CancellationChecker {
  public:
   static constexpr uint32_t kCancellationCheckRowInterval{1 << 16};
@@ -339,6 +457,8 @@ class CancellationChecker {
   FOLLY_ALWAYS_INLINE void tick() {
     if (FOLLY_UNLIKELY(--countdown_ == 0)) {
       countdown_ = kCancellationCheckRowInterval;
+      common::testutil::TestValue::adjust(
+          "facebook::velox::exec::PrefixSort::checkCancellation", nullptr);
       if (FOLLY_UNLIKELY(token_.isCancellationRequested())) {
         VELOX_USER_FAIL("Task cancelled");
       }
@@ -352,36 +472,45 @@ class CancellationChecker {
 } // namespace
 
 // static
-void PrefixSort::stdSort(
-    std::vector<char*, memory::StlAllocator<char*>>& rows,
+void PrefixSort::sortRange(
     const RowContainer* rowContainer,
     const std::vector<CompareFlags>& compareFlags,
+    const velox::common::PrefixSortConfig& config,
+    memory::MemoryPool* pool,
+    std::span<char*> rows,
     const folly::CancellationToken& cancellationToken) {
-  const auto less = [&](const char* leftRow, const char* rightRow) {
-    for (auto i = 0; i < compareFlags.size(); ++i) {
-      if (auto result =
-              rowContainer->compare(leftRow, rightRow, i, compareFlags[i])) {
-        return result < 0;
-      }
+  VELOX_CHECK_EQ(compareFlags.size(), rowContainer->keyTypes().size());
+  if (rows.size() < 2) {
+    return;
+  }
+  if (rows.size() >= config.minNumRows && config.maxNormalizedKeyBytes != 0) {
+    auto layout = generateSortLayout(rowContainer, compareFlags, config);
+    if (layout.hasNormalizedKeys) {
+      PrefixSort(rowContainer, layout, pool)
+          .sortInternal(rows, cancellationToken);
+      return;
     }
-    return false;
+  }
+  const auto less = [&](char* lhs, char* rhs) {
+    return rowContainer->compareRows(lhs, rhs, compareFlags) < 0;
   };
   if (!cancellationToken.canBeCancelled()) {
     std::sort(rows.begin(), rows.end(), less);
     return;
   }
+  if (FOLLY_UNLIKELY(cancellationToken.isCancellationRequested())) {
+    VELOX_USER_FAIL("Task cancelled");
+  }
   CancellationChecker cancellationChecker{cancellationToken};
-  std::sort(
-      rows.begin(), rows.end(), [&](const char* leftRow, const char* rightRow) {
-        cancellationChecker.tick();
-        return less(leftRow, rightRow);
-      });
+  std::sort(rows.begin(), rows.end(), [&](char* lhs, char* rhs) {
+    cancellationChecker.tick();
+    return less(lhs, rhs);
+  });
 }
 
-uint64_t PrefixSort::maxRequiredBytes() const {
-  const auto numRows = rowContainer_->numRows();
-  const auto numPages =
-      memory::AllocationTraits::numPages(numRows * sortLayout_.entrySize);
+uint64_t PrefixSort::maxRequiredBytes(size_t numRows) const {
+  const auto numPages = memory::AllocationTraits::numPages(
+      checkedMultiply<uint64_t>(numRows, sortLayout_.entrySize));
   // Prefix data size + swap buffer size.
   return memory::AllocationTraits::pageBytes(numPages) +
       pool_->preferredSize(
@@ -391,22 +520,21 @@ uint64_t PrefixSort::maxRequiredBytes() const {
 }
 
 void PrefixSort::sortInternal(
-    std::vector<char*, memory::StlAllocator<char*>>& rows,
+    std::span<char*> rows,
     const folly::CancellationToken& cancellationToken) {
   const auto numRows = rows.size();
   const auto entrySize = sortLayout_.entrySize;
   memory::ContiguousAllocation prefixBufferAlloc;
   // Allocates prefix sort buffer.
   {
-    const auto numPages =
-        memory::AllocationTraits::numPages(numRows * entrySize);
+    const auto numPages = memory::AllocationTraits::numPages(
+        checkedMultiply<uint64_t>(numRows, entrySize));
     pool_->allocateContiguous(numPages, prefixBufferAlloc);
   }
   char* prefixBuffer = prefixBufferAlloc.data<char>();
   const auto checkCancellation = [&](size_t row) {
-    static constexpr size_t kCancellationCheckRowInterval{1 << 16};
     if (cancellationToken.canBeCancelled() &&
-        row % kCancellationCheckRowInterval == 0 &&
+        row % CancellationChecker::kCancellationCheckRowInterval == 0 &&
         FOLLY_UNLIKELY(cancellationToken.isCancellationRequested())) {
       VELOX_USER_FAIL("Task cancelled");
     }
@@ -414,7 +542,7 @@ void PrefixSort::sortInternal(
 
   // Extracts rows, and stores the serialized normalized keys plus the row
   // address (in row container) to prefix sort buffer.
-  for (auto i = 0; i < rows.size(); ++i) {
+  for (size_t i = 0; i < numRows; ++i) {
     checkCancellation(i);
     extractRowAndEncodePrefixKeys(rows[i], prefixBuffer + entrySize * i);
   }
@@ -449,14 +577,43 @@ void PrefixSort::sortInternal(
         return comparePartNormalizedKeys(lhs, rhs);
       });
     } else {
-      quickSort([&](char* lhs, char* rhs) {
+      auto compare = [&](char* lhs, char* rhs) {
         return compareAllNormalizedKeys(lhs, rhs);
-      });
+      };
+      if (sortLayout_.radixKeyBytes > 0 &&
+          numRows >= PrefixSortRunner::minRadixRows(entrySize)) {
+        addThreadLocalRuntimeStat(
+            "numFixedWidthRadixSortRows", RuntimeCounter(numRows));
+        if (!cancellationToken.canBeCancelled()) {
+          sortRunner.radixSort(
+              prefixBufferStart,
+              prefixBufferEnd,
+              sortLayout_.radixKeyBytes,
+              compare);
+        } else {
+          if (FOLLY_UNLIKELY(cancellationToken.isCancellationRequested())) {
+            VELOX_USER_FAIL("Task cancelled");
+          }
+          CancellationChecker cancellationChecker{cancellationToken};
+          sortRunner.radixSort(
+              prefixBufferStart,
+              prefixBufferEnd,
+              sortLayout_.radixKeyBytes,
+              [&](char* lhs, char* rhs) {
+                cancellationChecker.tick();
+                return compare(lhs, rhs);
+              },
+              /*completeKey=*/true,
+              [&] { cancellationChecker.tick(); });
+        }
+      } else {
+        quickSort(compare);
+      }
     }
   }
 
   // Output sorted row addresses.
-  for (auto i = 0; i < rows.size(); ++i) {
+  for (size_t i = 0; i < numRows; ++i) {
     checkCancellation(i);
     rows[i] = getRowAddrFromPrefixBuffer(prefixBuffer + i * entrySize);
   }

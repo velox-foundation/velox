@@ -278,7 +278,9 @@ vector_size_t SortBenchmarkCase::resolveNumRows() const {
       compareFlags(),
       defaultConfig.maxNormalizedKeyBytes,
       defaultConfig.maxStringPrefixLength,
-      maxStringLengths);
+      maxStringLengths,
+      defaultConfig.enabledRadixSort,
+      std::vector<bool>(keyTypes.size(), !variableStringLength));
 
   // Each row takes an entry, if any key is normalized, and a row pointer.
   const uint64_t bytesPerRow =

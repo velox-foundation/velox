@@ -16,8 +16,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
-#include "velox/common/base/SimdUtil.h"
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
@@ -53,7 +53,7 @@ class PrefixSortEncoder {
       encodeNoNulls(value.value(), dest + 1, encodeSize - 1);
     } else {
       dest[0] = nullsFirst_ ? 0 : 1;
-      simd::memset(dest + 1, 0, encodeSize - 1);
+      std::memset(dest + 1, 0, encodeSize - 1);
     }
   }
 
@@ -84,6 +84,8 @@ class PrefixSortEncoder {
 #define SCALAR_CASE(kind) \
   case TypeKind::kind:    \
     return nullByteSize + sizeof(TypeTraits<TypeKind::kind>::NativeType);
+      SCALAR_CASE(BOOLEAN)
+      SCALAR_CASE(TINYINT)
       SCALAR_CASE(SMALLINT)
       SCALAR_CASE(INTEGER)
       SCALAR_CASE(BIGINT)
@@ -95,6 +97,9 @@ class PrefixSortEncoder {
       case TypeKind::VARBINARY:
         [[fallthrough]];
       case TypeKind::VARCHAR: {
+        if (maxStringPrefixLength > UINT32_MAX - nullByteSize) {
+          return std::nullopt;
+        }
         return nullByteSize + maxStringPrefixLength;
       }
       default:
@@ -106,6 +111,23 @@ class PrefixSortEncoder {
   const bool ascending_;
   const bool nullsFirst_;
 };
+
+template <>
+FOLLY_ALWAYS_INLINE void PrefixSortEncoder::encodeNoNulls(
+    bool value,
+    char* dest,
+    uint32_t /*encodeSize*/) const {
+  *dest = ascending_ ? value : !value;
+}
+
+template <>
+FOLLY_ALWAYS_INLINE void PrefixSortEncoder::encodeNoNulls(
+    int8_t value,
+    char* dest,
+    uint32_t /*encodeSize*/) const {
+  const uint8_t byte = static_cast<uint8_t>(value) ^ 0x80;
+  *dest = ascending_ ? byte : ~byte;
+}
 
 /// Assuming that value is little-endian encoded, means:
 /// for an unsigned integer '0x aa bb cc dd', The content of bytes,
@@ -120,11 +142,8 @@ FOLLY_ALWAYS_INLINE void PrefixSortEncoder::encodeNoNulls(
     uint32_t value,
     char* dest,
     uint32_t /*encodeSize*/) const {
-  auto& v = *reinterpret_cast<uint32_t*>(dest);
-  v = __builtin_bswap32(value);
-  if (!ascending_) {
-    v = ~v;
-  }
+  const uint32_t encoded = __builtin_bswap32(ascending_ ? value : ~value);
+  std::memcpy(dest, &encoded, sizeof(encoded));
 }
 
 /// Compare two positive signed integers: storage layout is as same as
@@ -147,11 +166,8 @@ FOLLY_ALWAYS_INLINE void PrefixSortEncoder::encodeNoNulls(
     uint64_t value,
     char* dest,
     uint32_t /*encodeSize*/) const {
-  auto& v = *reinterpret_cast<uint64_t*>(dest);
-  v = __builtin_bswap64(value);
-  if (!ascending_) {
-    v = ~v;
-  }
+  const uint64_t encoded = __builtin_bswap64(ascending_ ? value : ~value);
+  std::memcpy(dest, &encoded, sizeof(encoded));
 }
 
 template <>
@@ -168,11 +184,8 @@ FOLLY_ALWAYS_INLINE void PrefixSortEncoder::encodeNoNulls(
     uint16_t value,
     char* dest,
     uint32_t /*encodeSize*/) const {
-  auto& v = *reinterpret_cast<uint16_t*>(dest);
-  v = __builtin_bswap16(value);
-  if (!ascending_) {
-    v = ~v;
-  }
+  const uint16_t encoded = __builtin_bswap16(ascending_ ? value : ~value);
+  std::memcpy(dest, &encoded, sizeof(encoded));
 }
 
 template <>
