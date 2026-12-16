@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 #include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <shared_mutex>
 
 #include <fmt/ranges.h>
@@ -55,6 +57,7 @@
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/TableScanStatNames.h"
+#include "velox/exec/tests/utils/ArbitratorTestUtil.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/LocalExchangeSource.h"
@@ -5931,6 +5934,321 @@ TEST_F(TableScanTest, flatMapReuseWithRemainingFilter) {
         numAllocsWithoutFilter + kNumRows / kBatchRows * kNumKeys / 2);
   }
 }
+
+enum class BlockedRead {
+  // DirectInputStream::loadSync(), as in the production stacks.
+  kLoadSync,
+  kPreload,
+  // DirectCoalescedLoad::loadData() run by the driver.
+  kCoalescedLoad,
+  // The driver waits for a DirectCoalescedLoad run by the IO executor.
+  kCoalescedLoadWait,
+};
+
+std::string blockedReadName(BlockedRead blockedRead) {
+  switch (blockedRead) {
+    case BlockedRead::kLoadSync:
+      return "loadSync";
+    case BlockedRead::kPreload:
+      return "preload";
+    case BlockedRead::kCoalescedLoad:
+      return "coalescedLoad";
+    case BlockedRead::kCoalescedLoadWait:
+      return "coalescedLoadWait";
+  }
+  VELOX_UNREACHABLE();
+}
+
+bool& inCoalescedLoad() {
+  static thread_local bool inLoad{false};
+  return inLoad;
+}
+
+// The blocked read, and whether the other driver pushes a filter to the scan
+// while another thread's arbitration pauses the task.
+class TableScanBlockedReadTest
+    : public TableScanTest,
+      public testing::WithParamInterface<std::tuple<BlockedRead, bool>> {};
+
+// One driver blocks in a storage read while the other runs local arbitration,
+// which must pause the task and spill; the paused time must not count as IO.
+DEBUG_ONLY_TEST_P(TableScanBlockedReadTest, memoryArbitration) {
+  const auto blockedRead = std::get<0>(GetParam());
+  const bool pushFilter = std::get<1>(GetParam());
+  constexpr int kNumFiles = 4;
+  constexpr int64_t kQueryCapacity = 64 * MB;
+  const auto rowType = ROW({{"c0", BIGINT()}, {"c1", VARCHAR()}});
+  VectorFuzzer::Options fuzzerOpts;
+  fuzzerOpts.vectorSize = 1'000;
+  fuzzerOpts.nullRatio = 0;
+  fuzzerOpts.stringLength = 100;
+  fuzzerOpts.stringVariableLength = false;
+  VectorFuzzer fuzzer(fuzzerOpts, pool_.get());
+  std::vector<std::shared_ptr<TempFilePath>> filePaths;
+  std::vector<RowVectorPtr> vectors;
+  for (int i = 0; i < kNumFiles; ++i) {
+    const std::vector<RowVectorPtr> fileVectors{
+        fuzzer.fuzzInputRow(rowType), fuzzer.fuzzInputRow(rowType)};
+    filePaths.push_back(TempFilePath::create(/*enableFaultInjection=*/true));
+    writeToFile(filePaths.back()->tempFilePath(), fileVectors);
+    vectors.insert(vectors.end(), fileVectors.begin(), fileVectors.end());
+  }
+  createDuckDbTable(vectors);
+  core::PlanNodeId scanId;
+  core::PlanNodeId orderById;
+
+  gflags::FlagSaver flagSaver;
+  const bool coalescedLoad = blockedRead == BlockedRead::kCoalescedLoad ||
+      blockedRead == BlockedRead::kCoalescedLoadWait;
+  if (coalescedLoad) {
+    // Coalesces and prefetches every data stream.
+    FLAGS_cache_prefetch_min_pct = 0;
+  }
+  // Only kCoalescedLoadWait reads off the driver threads.
+  std::unordered_map<std::string, std::string> connectorConfig;
+  if (blockedRead != BlockedRead::kPreload) {
+    connectorConfig.emplace(
+        connector::hive::HiveConfig::kFilePreloadThreshold, "0");
+  }
+  connector::ConnectorRegistry::global().erase(kHiveConnectorId);
+  connector::hive::HiveConnectorFactory factory;
+  auto hiveConnector = factory.newConnector(
+      kHiveConnectorId,
+      std::make_shared<config::ConfigBase>(std::move(connectorConfig)),
+      blockedRead == BlockedRead::kCoalescedLoadWait ? ioExecutor_.get()
+                                                     : nullptr);
+  connector::ConnectorRegistry::global().insert(
+      hiveConnector->connectorId(), hiveConnector);
+
+  auto memoryManager = createMemoryManager(
+      kMemoryCapacity, kMemoryPoolInitCapacity, /*maxReclaimWaitMs=*/1'000);
+
+  // Blocks a first-split read until reclaim runs, i.e. after the task pauses.
+  // The cap lets the query finish if the pause times out instead.
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool readBlocked{false};
+  bool readResumed{false};
+  bool readReturned{false};
+  bool reclaimedWhileReadBlocked{false};
+  bool pauseHeld{false};
+  constexpr auto kPauseHold = std::chrono::milliseconds(500);
+  std::optional<uint32_t> blockedDriverId;
+  faultyFileSystem()->setFileInjectionHook([&](FaultFileOperation* op) {
+    if (op->path != filePaths[0]->getPath()) {
+      return;
+    }
+    if (auto* driverCtx = driverThreadContext()) {
+      std::lock_guard<std::mutex> l(mutex);
+      if (!blockedDriverId.has_value()) {
+        blockedDriverId = driverCtx->driverCtx()->driverId;
+      }
+    }
+    if (coalescedLoad &&
+        (!inCoalescedLoad() ||
+         (driverThreadContext() == nullptr) !=
+             (blockedRead == BlockedRead::kCoalescedLoadWait))) {
+      return;
+    }
+    std::unique_lock<std::mutex> l(mutex);
+    if (readBlocked) {
+      return;
+    }
+    readBlocked = true;
+    cv.notify_all();
+    cv.wait_for(l, std::chrono::seconds(10), [&]() { return readResumed; });
+    readReturned = true;
+    cv.notify_all();
+  });
+  SCOPE_EXIT {
+    {
+      std::lock_guard<std::mutex> l(mutex);
+      readResumed = true;
+    }
+    cv.notify_all();
+    faultyFileSystem()->clearFileFaultInjections();
+    TaskMonitor::waitForAllTasksDeleted();
+  };
+  const auto waitForBlockedRead = [&]() {
+    std::unique_lock<std::mutex> l(mutex);
+    cv.wait_for(l, std::chrono::seconds(10), [&]() { return readBlocked; });
+  };
+
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::cache::CoalescedLoad::loadOrFuture::loading",
+      std::function<void(cache::CoalescedLoad*)>(
+          [&](cache::CoalescedLoad*) { inCoalescedLoad() = true; }));
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::cache::DirectCoalescedLoad::loadData",
+      std::function<void(cache::CoalescedLoad*)>(
+          [&](cache::CoalescedLoad*) { inCoalescedLoad() = false; }));
+  // Makes the drivers find the blocked load in flight instead of running it.
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::cache::CoalescedLoad::loadOrFuture",
+      std::function<void(cache::CoalescedLoad*)>([&](cache::CoalescedLoad*) {
+        if (blockedRead == BlockedRead::kCoalescedLoadWait &&
+            driverThreadContext() != nullptr) {
+          waitForBlockedRead();
+        }
+      }));
+  bool pauseRequested{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Task::requestPauseLocked",
+      std::function<void(Task*)>([&](Task*) {
+        std::lock_guard<std::mutex> l(mutex);
+        pauseRequested = true;
+        cv.notify_all();
+      }));
+  std::string reclaimError;
+  // Holds the other driver (OrderBy loads lazy input) until the read blocks,
+  // then fills the query pool so that reserving more runs local arbitration.
+  std::atomic_bool arbitrationTriggered{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal::addInput",
+      std::function<void(Operator*)>([&](Operator* op) {
+        if (pushFilter || op->operatorType() != "OrderBy") {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> l(mutex);
+          if (blockedDriverId == op->operatorCtx()->driverCtx()->driverId) {
+            return;
+          }
+        }
+        waitForBlockedRead();
+        auto* pool = op->pool();
+        if (pool->usedBytes() == 0 || arbitrationTriggered.exchange(true)) {
+          return;
+        }
+        constexpr int64_t kFillBytes = kQueryCapacity * 3 / 4;
+        void* buffer = pool->allocate(kFillBytes);
+        SCOPE_EXIT {
+          pool->free(buffer, kFillBytes);
+        };
+        ASSERT_FALSE(pool->maybeReserve(kQueryCapacity / 2));
+      }));
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal::isBlocked",
+      std::function<void(Operator*)>([&](Operator* op) {
+        if (!pushFilter || op->operatorType() != "TableScan") {
+          return;
+        }
+        auto* driver = op->operatorCtx()->driver();
+        auto* orderBy = driver->findOperator(orderById);
+        {
+          std::lock_guard<std::mutex> l(mutex);
+          if (!blockedDriverId.has_value() ||
+              blockedDriverId == op->operatorCtx()->driverCtx()->driverId ||
+              orderBy->pool()->usedBytes() == 0) {
+            return;
+          }
+        }
+        waitForBlockedRead();
+        if (arbitrationTriggered.exchange(true)) {
+          return;
+        }
+        std::thread arbitration([&]() {
+          constexpr int64_t kFillBytes = kQueryCapacity * 3 / 4;
+          void* buffer = orderBy->pool()->allocate(kFillBytes);
+          try {
+            orderBy->pool()->maybeReserve(kQueryCapacity / 2);
+          } catch (const VeloxException& e) {
+            reclaimError = e.message();
+          }
+          orderBy->pool()->free(buffer, kFillBytes);
+        });
+        {
+          std::unique_lock<std::mutex> l(mutex);
+          cv.wait_for(
+              l, std::chrono::seconds(10), [&]() { return pauseRequested; });
+        }
+        // The blocked driver holds the scan's filter lock this push needs.
+        driver->pushdownFilters(orderBy, {0}, [](column_index_t) {
+          return std::make_shared<common::BigintRange>(
+              std::numeric_limits<int64_t>::min(),
+              std::numeric_limits<int64_t>::max(),
+              /*nullAllowed=*/false);
+        });
+        arbitration.join();
+      }));
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Operator::MemoryReclaimer::reclaim",
+      std::function<void(memory::MemoryPool*)>([&](memory::MemoryPool*) {
+        std::unique_lock<std::mutex> l(mutex);
+        if (readBlocked && !readReturned) {
+          reclaimedWhileReadBlocked = true;
+        }
+        readResumed = true;
+        cv.notify_all();
+        if (!reclaimedWhileReadBlocked || pauseHeld) {
+          return;
+        }
+        pauseHeld = true;
+        cv.wait_for(
+            l, std::chrono::seconds(10), [&]() { return readReturned; });
+        l.unlock();
+        std::this_thread::sleep_for(kPauseHold);
+      }));
+
+  // No cache, so the scan reads through DirectBufferedInput.
+  auto queryCtx = core::QueryCtx::Builder()
+                      .executor(executor_.get())
+                      .pool(memoryManager->addRootPool(
+                          "memoryArbitrationWithBlockedRead", kQueryCapacity))
+                      .asyncDataCache(nullptr)
+                      .build();
+  const auto plan = PlanBuilder()
+                        .tableScan(rowType)
+                        .capturePlanNodeId(scanId)
+                        .orderBy({"c0"}, /*isPartial=*/true)
+                        .capturePlanNodeId(orderById)
+                        .planNode();
+  const auto spillDirectory = TempDirectoryPath::create();
+  const auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                        .plan(plan)
+                        .splits(makeHiveConnectorSplits(filePaths))
+                        .queryCtx(queryCtx)
+                        .maxDrivers(2)
+                        .spillDirectory(spillDirectory->getPath())
+                        .config(core::QueryConfig::kSpillEnabled, true)
+                        .config(core::QueryConfig::kOrderBySpillEnabled, true)
+                        .config(core::QueryConfig::kMaxSplitPreloadPerDriver, 0)
+                        .assertResults("SELECT * FROM tmp");
+  ASSERT_EQ(reclaimError, "");
+  ASSERT_TRUE(reclaimedWhileReadBlocked);
+  ASSERT_GT(toPlanStats(task->taskStats()).at(orderById).spilledBytes, 0);
+
+  // ioWaitWallNanos of an inline coalesced load times all of
+  // CoalescedLoad::loadOrFuture(), including the wait to resume.
+  std::vector<std::string> ioTimes{"storageReadWallNanos", "totalScanTime"};
+  if (blockedRead != BlockedRead::kCoalescedLoad) {
+    ioTimes.emplace_back("ioWaitWallNanos");
+  }
+  const auto planStats = toPlanStats(task->taskStats());
+  const auto& scanStats = planStats.at(scanId);
+  for (const auto& ioTime : ioTimes) {
+    ASSERT_LT(
+        scanStats.customSum(ioTime),
+        std::chrono::nanoseconds(kPauseHold).count())
+        << ioTime;
+  }
+}
+
+VELOX_INSTANTIATE_TEST_SUITE_P(
+    TableScanBlockedReadTest,
+    TableScanBlockedReadTest,
+    // Only the footer read and the preload block under the scan's filter lock.
+    testing::Values(
+        std::make_tuple(BlockedRead::kLoadSync, false),
+        std::make_tuple(BlockedRead::kPreload, false),
+        std::make_tuple(BlockedRead::kCoalescedLoad, false),
+        std::make_tuple(BlockedRead::kCoalescedLoadWait, false),
+        std::make_tuple(BlockedRead::kLoadSync, true),
+        std::make_tuple(BlockedRead::kPreload, true)),
+    [](const testing::TestParamInfo<std::tuple<BlockedRead, bool>>& info) {
+      return blockedReadName(std::get<0>(info.param)) +
+          (std::get<1>(info.param) ? "_pushFilter" : "");
+    });
 
 TEST_F(TableScanTest, noCacheRetention) {
   const auto vectors = makeVectors(10, 1'000);

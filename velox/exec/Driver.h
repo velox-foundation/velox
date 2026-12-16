@@ -381,6 +381,17 @@ struct PushdownFilters {
 using PipelinePushdownFilters =
     std::vector<folly::Synchronized<PushdownFilters>>;
 
+/// Locks 'filters' for reading. Waits suspended while the lock is busy, as the
+/// holder may be a driver suspended in a read while its task is paused.
+folly::Synchronized<PushdownFilters>::RLockedPtr readLockFilters(
+    folly::Synchronized<PushdownFilters>& filters,
+    memory::MemoryPool* pool);
+
+/// Locks 'filters' for writing, waiting like readLockFilters().
+folly::Synchronized<PushdownFilters>::WLockedPtr writeLockFilters(
+    folly::Synchronized<PushdownFilters>& filters,
+    memory::MemoryPool* pool);
+
 class Driver : public std::enable_shared_from_this<Driver> {
  public:
   ~Driver();

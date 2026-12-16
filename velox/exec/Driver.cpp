@@ -20,6 +20,7 @@
 
 #include <folly/ExceptionString.h>
 
+#include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/process/TraceContext.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorType.h"
@@ -33,6 +34,28 @@ namespace facebook::velox::exec {
 Driver::Driver() = default;
 
 Driver::~Driver() = default;
+
+folly::Synchronized<PushdownFilters>::RLockedPtr readLockFilters(
+    folly::Synchronized<PushdownFilters>& filters,
+    memory::MemoryPool* pool) {
+  auto locked = filters.rlock(std::chrono::milliseconds::zero());
+  if (!locked) {
+    memory::MemoryPoolSuspendedSection suspended(pool);
+    locked = filters.rlock();
+  }
+  return locked;
+}
+
+folly::Synchronized<PushdownFilters>::WLockedPtr writeLockFilters(
+    folly::Synchronized<PushdownFilters>& filters,
+    memory::MemoryPool* pool) {
+  auto locked = filters.wlock(std::chrono::milliseconds::zero());
+  if (!locked) {
+    memory::MemoryPoolSuspendedSection suspended(pool);
+    locked = filters.wlock();
+  }
+  return locked;
+}
 
 namespace {
 
@@ -1236,10 +1259,12 @@ int Driver::pushdownFilters(
     if (!(j >= 0 && operators_[j]->canAddDynamicFilter())) {
       continue;
     }
-    auto lkSource = pushdownFilters_->at(filterSourceIndex).wlock();
+    auto lkSource = writeLockFilters(
+        pushdownFilters_->at(filterSourceIndex), filterSource->pool());
     if (lkSource->producedFilters.contains(i)) {
       // Another driver of the node produced the filter.
-      auto lkTarget = pushdownFilters_->at(j).rlock();
+      auto lkTarget =
+          readLockFilters(pushdownFilters_->at(j), filterSource->pool());
       VELOX_CHECK_NOT_NULL(lkTarget->filters.at(channel));
       VELOX_CHECK(lkTarget->dynamicFilteredColumns.contains(channel));
     } else {
@@ -1247,7 +1272,8 @@ int Driver::pushdownFilters(
       if (filter == nullptr) {
         continue;
       }
-      auto lkTarget = pushdownFilters_->at(j).wlock();
+      auto lkTarget =
+          writeLockFilters(pushdownFilters_->at(j), filterSource->pool());
       common::Filter::merge(filter, lkTarget->filters[channel]);
       lkTarget->dynamicFilteredColumns.insert(channel);
       lkSource->producedFilters.insert(i);
@@ -1260,7 +1286,7 @@ int Driver::pushdownFilters(
       continue;
     }
     {
-      auto lk = pushdownFilters_->at(j).rlock();
+      auto lk = readLockFilters(pushdownFilters_->at(j), filterSource->pool());
       operators_[j]->addDynamicFilterLocked(filterSource->planNodeId(), *lk);
     }
     operators_[j]->addRuntimeStat(
