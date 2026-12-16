@@ -365,6 +365,60 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareCoalescedRead) {
   }
 }
 
+// A stream destroyed after enqueue() leaves its request behind. When a later
+// stream gets its address, the stale request must not take over that stream's
+// load. The collision needs the allocator to reuse the address, which ASAN
+// builds never do; there the test checks the plain case.
+TEST_F(DirectBufferedInputTest, staleRequestOfDestroyedStream) {
+  constexpr int32_t kContentSize = 4 << 20; // 4MB
+  constexpr uint64_t kFarOffset = 2 << 20;
+  constexpr uint64_t kSize = 1000;
+  std::string content;
+  content.resize(kContentSize);
+  for (int32_t i = 0; i < kContentSize; ++i) {
+    content[i] = static_cast<char>(i % 251);
+  }
+  auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
+
+  io::ReaderOptions readerOptions(pool_.get());
+  readerOptions.setDataIoStats(dataIoStats_);
+  readerOptions.setMetadataIoStats(metadataIoStats_);
+
+  auto& ids = fileIds();
+  DirectBufferedInput input(
+      readFile,
+      MetricsLog::voidLog(),
+      StringIdLease(ids, "staleRequestOfDestroyedStream"),
+      tracker_,
+      StringIdLease(ids, "staleRequestOfDestroyedStreamGroup"),
+      dataIoStats_,
+      nullptr,
+      nullptr,
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
+
+  auto near1 = input.enqueue(common::Region{0, kSize}, nullptr);
+  auto near2 = input.enqueue(common::Region{kSize, kSize}, nullptr);
+  auto far = input.enqueue(common::Region{kFarOffset, kSize}, nullptr);
+  // Destroyed right away. 'near3' gets its address if the allocator reuses it.
+  input.enqueue(common::Region{kFarOffset, kSize}, nullptr).reset();
+  auto near3 = input.enqueue(common::Region{2 * kSize, kSize}, nullptr);
+  input.load(LogType::TEST);
+
+  auto expectNext = [&](SeekableInputStream& stream, uint64_t offset) {
+    auto next = getNext(stream);
+    ASSERT_TRUE(next.has_value());
+    EXPECT_EQ(next.value(), content.substr(offset, kSize));
+  };
+  // 'near1' runs the load that covers all three near regions.
+  expectNext(*near1, 0);
+  const auto numNearReads = readFile->numReads();
+  expectNext(*near2, kSize);
+  expectNext(*near3, 2 * kSize);
+  EXPECT_EQ(readFile->numReads(), numNearReads);
+  expectNext(*far, kFarOffset);
+}
+
 // Shared-allocation path with a duplicate region: each region is read once and
 // the duplicate shares the source's slice.
 TEST_F(DirectBufferedInputTest, duplicateRegionsShareAllocationRead) {

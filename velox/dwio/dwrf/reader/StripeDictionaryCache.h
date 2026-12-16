@@ -32,6 +32,8 @@ class StripeDictionaryCache {
       const EncodingKey& encodingKey,
       folly::Function<BufferPtr(velox::memory::MemoryPool*)>&& dictGen);
 
+  bool hasIntDictionary(const EncodingKey& encodingKey) const;
+
   BufferPtr getIntDictionary(const EncodingKey& encodingKey);
 
  private:
