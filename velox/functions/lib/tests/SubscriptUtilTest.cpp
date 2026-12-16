@@ -18,7 +18,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 
-using namespace facebook::velox::test;
+using facebook::velox::test::assertEqualVectors;
 
 namespace facebook::velox::functions {
 namespace {
