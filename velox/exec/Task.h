@@ -692,7 +692,9 @@ class Task : public std::enable_shared_from_this<Task> {
   /// inside one worker. This is used for example for multithreaded hash join
   /// build to ensure all build threads are completed before allowing the probe
   /// pipeline to proceed.
-  /// Throws a cancelled error if 'this' is in an error state.
+  /// Throws if the task has an error. After successful task completion, no
+  /// arrival is recorded. Returns false if 'future' is null, otherwise throws
+  /// an INVALID_STATE error because the caller can no longer wait for peers.
   ///
   /// NOTE: if 'future' is null, then the caller doesn't intend to wait for the
   /// other peers to arrive. The function won't set its promise and record it in

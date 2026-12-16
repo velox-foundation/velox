@@ -2858,6 +2858,23 @@ bool Task::allPeersArrivedImpl(
         "Task is terminating because of error: {}",
         errorMessageImpl(exception_));
   }
+  if (!isRunningLocked()) {
+    // A new barrier could retain the driver and its task after termination.
+    // Non-waiting callers can finish closing their operators.
+    if (future == nullptr) {
+      return false;
+    }
+    // Early completion is expected. Avoid logging a query error.
+    throw VeloxRuntimeError(
+        __FILE__,
+        __LINE__,
+        __FUNCTION__,
+        /*expression=*/"",
+        fmt::format("Task is not running: {}", state_),
+        error_source::kErrorSourceRuntime,
+        error_code::kInvalidState,
+        /*isRetriable=*/false);
+  }
   const auto splitGroupId = caller->driverCtx()->splitGroupId;
   auto& splitGroupState = splitGroupStates_[splitGroupId];
   auto& barriers = splitGroupState.barriers;
