@@ -384,7 +384,7 @@ TEST_F(KllSketchTest, mergeSparseSketchWithLargeK) {
   EXPECT_EQ(result.estimateQuantile(1), 17);
 }
 
-TEST_F(KllSketchTest, insertAfterSparseMerge) {
+TEST_F(KllSketchTest, growAfterSparseMerge) {
   constexpr uint32_t k = 200;
   KllSketch<int> sketch(k, {}, 0);
   for (int i = 0; i < 8; ++i) {
@@ -393,8 +393,12 @@ TEST_F(KllSketchTest, insertAfterSparseMerge) {
   sketch.merge(KllSketch<int>::fromRepeatedValue(8, 512, k, {}, 0));
 
   // Level zero is at capacity, but the sketch still has room to grow.
+  auto merged = sketch;
   sketch.insert(9);
   sketch.finish();
+
+  merged.merge(KllSketch<int>::fromRepeatedValue(9, 1, k, {}, 0));
+  merged.finish();
 
   const std::vector<std::pair<int, uint64_t>> expected = {
       {0, 1},
@@ -409,6 +413,7 @@ TEST_F(KllSketchTest, insertAfterSparseMerge) {
       {9, 1},
   };
   EXPECT_EQ(sketch.getFrequencies(), expected);
+  EXPECT_EQ(merged.getFrequencies(), expected);
 }
 
 TEST_F(KllSketchTest, fromRepeatedValue) {
