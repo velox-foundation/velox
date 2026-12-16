@@ -15,14 +15,38 @@
  */
 #pragma once
 
+#include <folly/small_vector.h>
+#include <optional>
 #include <string_view>
 #include <vector>
 
+#include "velox/common/base/BitUtil.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
+#include "velox/vector/FlatVector.h"
 #include "velox/vector/SimpleVector.h"
 
 namespace facebook::velox::connector::paimon::aggregate {
+
+/// Whether row 'row' of 'vector' is null. Reads the nulls of a flat vector
+/// without the virtual call of BaseVector::isNullAt().
+inline bool isNullAt(const BaseVector& vector, vector_size_t row) {
+  if (vector.isFlatEncoding()) {
+    const auto* nulls = vector.rawNulls();
+    return nulls != nullptr && bits::isBitNull(nulls, row);
+  }
+  return vector.isNullAt(row);
+}
+
+/// Returns the non-null value at row 'row' of 'vector', of type T. Reads a
+/// flat vector without the virtual call of SimpleVector::valueAt().
+template <typename T>
+T valueAt(const BaseVector& vector, vector_size_t row) {
+  if (vector.isFlatEncoding()) {
+    return vector.asUnchecked<FlatVector<T>>()->valueAtFast(row);
+  }
+  return vector.asUnchecked<SimpleVector<T>>()->valueAt(row);
+}
 
 /// Reference to a value in a vector of any encoding. A null 'vector' stands for
 /// a null value.
@@ -31,14 +55,62 @@ struct ValueRef {
   vector_size_t index{0};
 
   bool isNull() const {
-    return vector == nullptr || vector->isNullAt(index);
+    return vector == nullptr || isNullAt(*vector, index);
   }
 };
 
 /// Returns the non-null value 'value', of type T.
 template <typename T>
 T valueAt(const ValueRef& value) {
-  return value.vector->asUnchecked<SimpleVector<T>>()->valueAt(value.index);
+  return valueAt<T>(*value.vector, value.index);
+}
+
+/// Copies 'count' values to rows 'offset' to 'offset + count - 1' of
+/// 'target': 'valueAt(i)', a ValueRef, to row 'offset + i'. Copies each run
+/// of consecutive rows of one vector with one BaseVector::copyRanges(), which
+/// costs about as much as a copy of a single row: a copy into a RowVector, for
+/// one, allocates in proportion to the rows of the RowVector. Copies once it
+/// has kMaxRanges runs, so that it never allocates the runs.
+template <typename ValueAt>
+void copyValues(
+    vector_size_t count,
+    ValueAt valueAt,
+    vector_size_t offset,
+    BaseVector& target) {
+  constexpr size_t kMaxRanges{16};
+  folly::small_vector<BaseVector::CopyRange, kMaxRanges> ranges;
+  const BaseVector* source{nullptr};
+  const auto flush = [&] {
+    if (!ranges.empty()) {
+      target.copyRanges(source, folly::Range(ranges.data(), ranges.size()));
+      ranges.clear();
+    }
+  };
+  for (vector_size_t i = 0; i < count; ++i) {
+    const ValueRef& value = valueAt(i);
+    const auto row = offset + i;
+    if (value.isNull()) {
+      target.setNull(row, true);
+      continue;
+    }
+    if (value.vector != source) {
+      flush();
+      source = value.vector;
+    }
+    if (!ranges.empty()) {
+      auto& range = ranges.back();
+      if (range.sourceIndex + range.count == value.index &&
+          range.targetIndex + range.count == row) {
+        ++range.count;
+        continue;
+      }
+      if (ranges.size() == kMaxRanges) {
+        flush();
+      }
+    }
+    ranges.push_back({value.index, row, 1});
+  }
+  flush();
 }
 
 /// An entry of a map value.
@@ -59,8 +131,21 @@ ValueRef rowField(const ValueRef& row, column_index_t field);
 /// Returns the fields of the non-null row 'row'.
 std::vector<ValueRef> rowFields(const ValueRef& row);
 
-/// Copies 'value' to row 'index' of 'target'.
+/// Copies 'value' to row 'index' of 'target' with BaseVector::copyRanges(),
+/// which unlike a copy() of a RowVector does not allocate in proportion to the
+/// rows of 'target'.
 void copyValue(const ValueRef& value, vector_size_t index, BaseVector& target);
+
+/// Writes the non-null value at row 'sourceRow' of 'source' to row 'row' of
+/// 'output', a flat vector of the type of 'source'. Sets fixed-width values and
+/// strings that a StringView holds inline, which costs less than a copy, and
+/// copies other values with copyValue(), so that a longer string shares the
+/// string buffer of 'source' rather than copying its bytes.
+void writeValue(
+    const BaseVector& source,
+    vector_size_t sourceRow,
+    vector_size_t row,
+    BaseVector& output);
 
 /// Writes 'elements' to row 'row' of 'output', a flat array vector, after the
 /// elements of its other rows.
@@ -88,13 +173,33 @@ int32_t hashBytes(std::string_view bytes);
 /// are never equal.
 bool comparesByIdentity(const Type& type);
 
-/// Java's hashCode of the non-null value 'value' of 'type', a type that
+/// Java's hashCode and equals of the non-null values of one type, a type that
 /// Paimon Java's element getters return as a boxed primitive, BinaryString,
-/// Decimal or Timestamp.
+/// Decimal or Timestamp. Resolves the type once for the values of a column,
+/// as Type::isDecimal() costs a dynamic_cast for each BIGINT value.
+class JavaValueType {
+ public:
+  /// Takes values of 'type', which must outlive this.
+  explicit JavaValueType(const Type& type);
+
+  /// Java's hashCode of 'value'.
+  int32_t hashCode(const ValueRef& value) const;
+
+  /// Java's equals of 'left' and 'right'.
+  bool equals(const ValueRef& left, const ValueRef& right) const;
+
+ private:
+  const Type& type_;
+  // Scale of a decimal type, or nullopt for other types.
+  const std::optional<uint8_t> decimalScale_;
+};
+
+/// Java's hashCode of the non-null value 'value' of 'type', a type that
+/// JavaValueType takes.
 int32_t javaHashCode(const Type& type, const ValueRef& value);
 
 /// Java's equals of the non-null values 'left' and 'right' of 'type', a type
-/// that javaHashCode() takes.
+/// that JavaValueType takes.
 bool javaEquals(const Type& type, const ValueRef& left, const ValueRef& right);
 
 /// Whether Java can hash the values of 'type', which it cannot for rows and
@@ -127,5 +232,11 @@ int32_t compareValues(
     vector_size_t leftRow,
     const BaseVector& right,
     vector_size_t rightRow);
+
+/// Compares the non-null values 'left' and 'right' of type T as
+/// compareValues() compares values of T: int8_t, int16_t, int32_t, int64_t,
+/// int128_t, float, double, Timestamp or StringView. Returns -1, 0 or 1.
+template <typename T>
+int32_t compareValues(const T& left, const T& right);
 
 } // namespace facebook::velox::connector::paimon::aggregate

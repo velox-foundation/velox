@@ -49,7 +49,7 @@ class PickAggregator : public PaimonFieldAggregator {
       output.setNull(row, true);
       return;
     }
-    output.copy(vector_, row, row_, 1);
+    writeValue(*vector_, row_, row, output);
   }
 
  protected:
@@ -64,10 +64,15 @@ class PickAggregator : public PaimonFieldAggregator {
 
   // Makes row 'row' of 'input' the accumulator. A null value clears it.
   void pick(const BaseVector& input, vector_size_t row) {
-    if (input.isNullAt(row)) {
+    if (isNullAt(input, row)) {
       clear();
       return;
     }
+    pickNonNull(input, row);
+  }
+
+  // Makes the non-null value at row 'row' of 'input' the accumulator.
+  void pickNonNull(const BaseVector& input, vector_size_t row) {
     vector_ = &input;
     row_ = row;
   }
@@ -134,8 +139,8 @@ class LastNonNullValueAggregator final : public PickAggregator {
   using PickAggregator::PickAggregator;
 
   void add(const BaseVector& input, vector_size_t row) override {
-    if (!input.isNullAt(row)) {
-      pick(input, row);
+    if (!isNullAt(input, row)) {
+      pickNonNull(input, row);
     }
   }
 
@@ -148,7 +153,7 @@ class LastNonNullValueAggregator final : public PickAggregator {
   }
 
   void retract(const BaseVector& input, vector_size_t row) override {
-    if (!input.isNullAt(row)) {
+    if (!isNullAt(input, row)) {
       clear();
     }
   }
@@ -168,7 +173,7 @@ class FirstValueAggregator final : public PickAggregator {
   }
 
   void add(const BaseVector& input, vector_size_t row) override {
-    if (initialized_ || (nonNull_ && input.isNullAt(row))) {
+    if (initialized_ || (nonNull_ && isNullAt(input, row))) {
       return;
     }
     initialized_ = true;
@@ -196,63 +201,99 @@ class FirstValueAggregator final : public PickAggregator {
   bool initialized_{false};
 };
 
-// FieldMinAgg and FieldMaxAgg. On ties, min takes the input and max keeps the
-// accumulator.
+// FieldMinAgg and FieldMaxAgg of values of type T. On ties, min takes the
+// input and max keeps the accumulator.
+template <typename T>
 class MinMaxAggregator final : public PickAggregator {
  public:
   MinMaxAggregator(std::string function, std::string column, bool min)
       : PickAggregator(std::move(function), std::move(column)), min_(min) {}
 
   void add(const BaseVector& input, vector_size_t row) override {
-    if (input.isNullAt(row)) {
+    if (isNullAt(input, row)) {
       return;
     }
-    if (accumulatorVector() == nullptr) {
-      pick(input, row);
-      return;
+    const auto value = valueAt<T>(input, row);
+    if (accumulatorVector() != nullptr) {
+      const auto result = compareValues(value_, value);
+      if (min_ ? result < 0 : result >= 0) {
+        return;
+      }
     }
-    const auto result =
-        compareValues(*accumulatorVector(), accumulatorRow(), input, row);
-    if (min_ ? result >= 0 : result < 0) {
-      pick(input, row);
-    }
+    take(input, row, value);
   }
 
   // Takes the value add() would take, but with the older value first: on
   // ties, min keeps the accumulator and max takes the input.
   void addReversed(const BaseVector& input, vector_size_t row) override {
-    if (input.isNullAt(row)) {
+    if (isNullAt(input, row)) {
       return;
     }
-    if (accumulatorVector() == nullptr) {
-      pick(input, row);
+    const auto value = valueAt<T>(input, row);
+    if (accumulatorVector() != nullptr) {
+      const auto result = compareValues(value, value_);
+      if (min_ ? result >= 0 : result < 0) {
+        return;
+      }
+    }
+    take(input, row, value);
+  }
+
+  void set(const BaseVector& input, vector_size_t row) override {
+    if (isNullAt(input, row)) {
+      clear();
       return;
     }
-    const auto result =
-        compareValues(input, row, *accumulatorVector(), accumulatorRow());
-    if (min_ ? result < 0 : result >= 0) {
-      pick(input, row);
-    }
+    take(input, row, valueAt<T>(input, row));
   }
 
  private:
+  // Makes 'value', the non-null value at row 'row' of 'input', the
+  // accumulator.
+  void take(const BaseVector& input, vector_size_t row, const T& value) {
+    pickNonNull(input, row);
+    value_ = value;
+  }
+
   const bool min_;
+  // Value of the accumulator unless accumulatorVector() is nullptr. A string
+  // refers to the input vector, which stays alive until write().
+  T value_{};
 };
 
-// Returns true for the types Paimon Java's min and max compare.
-bool isComparable(const Type& type) {
+template <typename T>
+std::unique_ptr<PaimonFieldAggregator>
+makeMinMax(const std::string& function, const std::string& column, bool min) {
+  return std::make_unique<MinMaxAggregator<T>>(function, column, min);
+}
+
+// Creates 'min' or 'max' of the types Paimon Java's min and max compare, and
+// returns nullptr for other types.
+std::unique_ptr<PaimonFieldAggregator> createMinMax(
+    const std::string& function,
+    const std::string& column,
+    const Type& type,
+    bool min) {
   switch (type.kind()) {
     case TypeKind::TINYINT:
+      return makeMinMax<int8_t>(function, column, min);
     case TypeKind::SMALLINT:
+      return makeMinMax<int16_t>(function, column, min);
     case TypeKind::INTEGER:
+      return makeMinMax<int32_t>(function, column, min);
     case TypeKind::BIGINT:
+      return makeMinMax<int64_t>(function, column, min);
     case TypeKind::HUGEINT:
+      return makeMinMax<int128_t>(function, column, min);
     case TypeKind::REAL:
+      return makeMinMax<float>(function, column, min);
     case TypeKind::DOUBLE:
+      return makeMinMax<double>(function, column, min);
     case TypeKind::TIMESTAMP:
+      return makeMinMax<Timestamp>(function, column, min);
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY:
-      return true;
+      return makeMinMax<StringView>(function, column, min);
     case TypeKind::BOOLEAN:
     case TypeKind::ARRAY:
     case TypeKind::MAP:
@@ -261,7 +302,7 @@ bool isComparable(const Type& type) {
     case TypeKind::FUNCTION:
     case TypeKind::OPAQUE:
     case TypeKind::INVALID:
-      return false;
+      return nullptr;
     default:
       VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type.kind()));
   }
@@ -294,11 +335,14 @@ std::unique_ptr<PaimonFieldAggregator> createPickAggregator(
   }
   if (function == PaimonAggregateFunction::kMin ||
       function == PaimonAggregateFunction::kMax) {
-    checkType(isComparable(*type), function, column, type);
-    return std::make_unique<MinMaxAggregator>(
+    auto aggregator = createMinMax(
         function,
         column,
+        *type,
         /*min=*/function == PaimonAggregateFunction::kMin);
+    // Java compares only these types.
+    checkType(aggregator != nullptr, function, column, type);
+    return aggregator;
   }
   return nullptr;
 }
