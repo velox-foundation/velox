@@ -3433,9 +3433,37 @@ TEST_F(TableScanTest, integerMembershipMask) {
     stream.sync();
     input->set_null_mask(std::move(nulls), 1);
     auto bitmap = copyColumn(std::vector<uint32_t>{5});
+    auto readMask = [&](const cudf::column& mask) {
+      std::array<bool, 7> actual;
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          actual.data(),
+          mask.view().data<bool>(),
+          sizeof(actual),
+          cudaMemcpyDeviceToHost,
+          stream.get()));
+      stream.sync();
+      return actual;
+    };
+
+    // The first probe is below the bitmap minimum. Only lo + 1 and NULL pass.
+    std::unique_ptr<cudf::column> bitmapMask;
+    applyIntegerBitmapToMask(
+        input->view(), bitmap->view(), lo + 1, true, bitmapMask, stream, mr);
+    EXPECT_EQ(
+        readMask(*bitmapMask),
+        (std::array<bool, 7>{false, true, false, false, false, false, true}));
+
+    applyIntegerRangeToMask(
+        input->view(), lo, 0, false, bitmapMask, stream, mr);
+    EXPECT_EQ(
+        readMask(*bitmapMask),
+        (std::array<bool, 7>{false, true, false, false, false, false, false}));
+    if constexpr (sizeof(T) < sizeof(int32_t)) {
+      return;
+    }
+
     cudf_velox::connector::hive::CudfIntegerHashSet hash(
         input->type(), {static_cast<int64_t>(lo + 2), hi}, stream, mr);
-
     // Each representation initializes the mask once. Their intersection keeps
     // only lo + 2; NULL passes both sets but fails the range.
     for (int first = 0; first < 3; ++first) {
@@ -3455,16 +3483,8 @@ TEST_F(TableScanTest, integerMembershipMask) {
             break;
         }
       }
-      std::array<bool, 7> actual;
-      CUDF_CUDA_TRY(cudaMemcpyAsync(
-          actual.data(),
-          mask->view().data<bool>(),
-          sizeof(actual),
-          cudaMemcpyDeviceToHost,
-          stream.get()));
-      stream.sync();
       EXPECT_EQ(
-          actual,
+          readMask(*mask),
           (std::array<bool, 7>{
               false, false, true, false, false, false, false}));
     }
@@ -3473,6 +3493,48 @@ TEST_F(TableScanTest, integerMembershipMask) {
   check.template operator()<int16_t>();
   check.template operator()<int32_t>();
   check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, invalidIntegerMembershipInputs) {
+  using cudf_velox::connector::hive::applyIntegerBitmapToMask;
+  using cudf_velox::connector::hive::applyIntegerRangeToMask;
+  using cudf_velox::connector::hive::CudfIntegerHashSet;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  const cudf::data_type type{cudf::type_id::INT32};
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  EXPECT_THROW(
+      CudfIntegerHashSet(type, {kMin + 1, kMin}, stream, mr),
+      cudf::logic_error);
+  EXPECT_THROW(
+      CudfIntegerHashSet(
+          cudf::data_type{cudf::type_id::INT16}, {1}, stream, mr),
+      cudf::logic_error);
+  CudfIntegerHashSet hash(type, {1}, stream, mr);
+  auto input = cudf::make_fixed_width_column(
+      type, 2, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto bitmap = cudf::make_fixed_width_column(
+      cudf::data_type{cudf::type_id::UINT32},
+      1,
+      cudf::mask_state::UNALLOCATED,
+      stream,
+      mr);
+  auto check = [&](cudf::type_id id, int size, cudf::mask_state state) {
+    auto mask = cudf::make_fixed_width_column(
+        cudf::data_type{id}, size, state, stream, mr);
+    EXPECT_THROW(
+        applyIntegerRangeToMask(input->view(), 0, 1, false, mask, stream, mr),
+        cudf::logic_error);
+    EXPECT_THROW(
+        applyIntegerBitmapToMask(
+            input->view(), bitmap->view(), 0, false, mask, stream, mr),
+        cudf::logic_error);
+    EXPECT_THROW(
+        hash.apply(input->view(), false, mask, stream, mr), cudf::logic_error);
+  };
+  check(cudf::type_id::BOOL8, 1, cudf::mask_state::UNALLOCATED);
+  check(cudf::type_id::INT8, 2, cudf::mask_state::UNALLOCATED);
+  check(cudf::type_id::BOOL8, 2, cudf::mask_state::ALL_VALID);
 }
 
 TEST_F(TableScanTest, cachedIntegerHashMembership) {
@@ -3534,7 +3596,6 @@ TEST_F(TableScanTest, cachedIntegerHashMembership) {
         {lo, static_cast<T>(lo + 2), static_cast<T>(lo + 2), hi},
         buildStream,
         mr);
-    buildStream.sync();
     auto slices = cudf::slice(input->view(), {1, 8}, probeStream);
     const auto probe = slices.front();
     const std::unordered_set<T> expectedKeys{lo, static_cast<T>(lo + 2), hi};
@@ -3566,7 +3627,6 @@ TEST_F(TableScanTest, cachedIntegerHashMembership) {
       }
     }
     CudfIntegerHashSet empty(input->type(), {}, buildStream, mr);
-    buildStream.sync();
     for (bool nullAllowed : {false, true}) {
       std::unique_ptr<cudf::column> mask;
       empty.apply(probe, nullAllowed, mask, probeStream, mr);
@@ -3583,8 +3643,6 @@ TEST_F(TableScanTest, cachedIntegerHashMembership) {
       }
     }
   };
-  check.template operator()<int8_t>();
-  check.template operator()<int16_t>();
   check.template operator()<int32_t>();
   check.template operator()<int64_t>();
 }
