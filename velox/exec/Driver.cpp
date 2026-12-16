@@ -259,12 +259,14 @@ void BlockingState::setResume(std::shared_ptr<BlockingState> state) {
         auto& task = driver->task();
 
         std::lock_guard<std::timed_mutex> l(task->mutex());
-        if (!driver->state().isTerminated) {
-          state->operator_->recordBlockingTime(state->sinceUs_, state->reason_);
-          driver->addDriverBlockedTime(
-              (SteadyTime::now<std::chrono::microseconds>() - state->sinceUs_) *
-              1'000);
+        if (driver->isTerminated()) {
+          // closeByTask() accounts for the blocked time outside the task lock.
+          return;
         }
+        state->operator_->recordBlockingTime(state->sinceUs_, state->reason_);
+        driver->addDriverBlockedTime(
+            (SteadyTime::now<std::chrono::microseconds>() - state->sinceUs_) *
+            1'000);
         VELOX_CHECK(!driver->state().suspended());
         VELOX_CHECK(driver->state().hasBlockingFuture);
         driver->state().hasBlockingFuture = false;

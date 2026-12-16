@@ -2858,6 +2858,10 @@ bool Task::allPeersArrivedImpl(
         "Task is terminating because of error: {}",
         errorMessageImpl(exception_));
   }
+  const bool finished = isFinishedLocked();
+  if (finished && future == nullptr) {
+    return false;
+  }
   const auto splitGroupId = caller->driverCtx()->splitGroupId;
   auto& splitGroupState = splitGroupStates_[splitGroupId];
   auto& barriers = splitGroupState.barriers;
@@ -2886,24 +2890,37 @@ bool Task::allPeersArrivedImpl(
     ++numFinishedPeers;
   }
   if (allArrived) {
+    // A late peer may have closed before the last driver arrived.
+    if (std::ranges::any_of(barrierState.lateDriverSlots, [&](auto slot) {
+          return drivers_[slot] == nullptr;
+        })) {
+      *future = ContinueFuture{folly::Unit{}};
+      return false;
+    }
     peers = std::move(barrierState.drivers);
+    for (const auto slot : barrierState.lateDriverSlots) {
+      peers.push_back(drivers_[slot]);
+    }
     promises = std::move(barrierState.allPeersArrivedPromises);
     barriers.erase(planNodeId);
     return true;
   }
-  std::shared_ptr<Driver> callerShared;
-  for (auto& driver : drivers_) {
-    if (driver.get() == caller) {
-      callerShared = driver;
-      break;
-    }
+  const auto driver = std::ranges::find_if(
+      drivers_, [&](const auto& entry) { return entry.get() == caller; });
+  VELOX_CHECK(
+      driver != drivers_.end(),
+      "Caller of Task::allPeersArrived is not a valid Driver");
+  if (finished) {
+    // terminate() may already have cleared the barriers. Keep only the slot
+    // so an incomplete round cannot retain the driver and its task.
+    barrierState.lateDriverSlots.push_back(driver - drivers_.begin());
+    *future = ContinueFuture{folly::Unit{}};
+    return false;
   }
-  VELOX_CHECK_NOT_NULL(
-      callerShared, "Caller of Task::allPeersArrived is not a valid Driver");
   // NOTE: we only set a promise for the caller if it wants to wait for all the
   // peers to arrive.
   if (future != nullptr) {
-    barrierState.drivers.push_back(callerShared);
+    barrierState.drivers.push_back(*driver);
     barrierState.allPeersArrivedPromises.emplace_back(
         fmt::format("Task::allPeersArrived {}", taskId_));
     *future = barrierState.allPeersArrivedPromises.back().getSemiFuture();
@@ -3168,6 +3185,17 @@ ContinueFuture Task::terminate(TaskState terminalState) {
     removeFromOutputBufferManager = outputBufferInitializationFinished_;
 
     barrierPromises.swap(barrierFinishPromises_);
+    if (isFinishedLocked()) {
+      // A closing driver can clear its peer barrier under mutex_. Move the
+      // promises out first so their callbacks can safely re-enter the task.
+      for (auto& [_, group] : splitGroupStates_) {
+        for (auto& [nodeId, barrier] : group.barriers) {
+          auto& waiters = barrier.allPeersArrivedPromises;
+          std::ranges::move(waiters, std::back_inserter(barrierPromises));
+          waiters.clear();
+        }
+      }
+    }
     // Clear the barrier flag to ensure underBarrier() returns false after task
     // termination.
     barrierRequested_ = false;
