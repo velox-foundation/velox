@@ -69,6 +69,9 @@ struct BarrierState {
   std::optional<uint32_t> pipelineId;
   /// Holds drivers waiting at the current barrier round.
   std::vector<std::shared_ptr<Driver>> drivers;
+  /// Slots in Task::drivers_ for peers arriving after successful completion.
+  /// Slots are not reused once the task has finished.
+  std::vector<size_t> lateDriverSlots;
   /// Promises given to non-last peer drivers. After the last driver completes
   /// the barrier's coordinated work, the promises are fulfilled and the
   /// non-last drivers can continue.

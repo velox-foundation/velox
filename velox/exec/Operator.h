@@ -50,6 +50,8 @@ class OperatorCtx {
   /// Synchronizes this operator with its peers in the same pipeline. Returns
   /// true only to the last peer, populating 'peerOperators' and the
   /// corresponding 'promises'. Other peers receive 'future' and return false.
+  /// After successful task completion, peers that would wait get a ready
+  /// future and may appear in 'peerOperators' without a matching promise.
   /// The last peer must fulfill every promise, including when an exception
   /// occurs. If 'future' is null, non-last peers do not wait and are not
   /// returned. Each peer operator retains its owning driver until released.
