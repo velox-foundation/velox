@@ -329,9 +329,13 @@ CudfSplitReader::CudfSplitReader(
     const auto filterRowType = ROW(readColumnNames_, readColumnTypes_);
     for (const auto& [field, filter] : *dynamicFilters) {
       auto name = field.baseName();
-      const auto type = filterRowType->findChild(name);
-      readerDynamicFilters_.emplace_back(
-          std::move(name), veloxToCudfDataType(type), filter);
+      const auto index = filterRowType->getChildIdxIfExists(name);
+      if (!index) {
+        continue;
+      }
+      if (auto type = tryVeloxToCudfDataType(filterRowType->childAt(*index))) {
+        readerDynamicFilters_.emplace_back(std::move(name), *type, filter);
+      }
     }
   }
   baseReaderOpts_.setDataIoStats(ioStatistics_);
@@ -1145,14 +1149,15 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses(
           groups, [&](auto group) { return !dynamicRowGroups_[group]; });
     }
   }
-  ioStats_->addCounter(
-      "cudfDynamicFilterSkippedRowGroups",
-      RuntimeCounter(numDynamicFilterSkippedRowGroups));
-
   const auto numRowGroups = countRowGroups(rowGroupIndices);
   runtimeStats.skippedStrides += numCandidateRowGroups - numRowGroups;
   runtimeStats.processedStrides += numRowGroups;
-  ioStats_->addCounter("cudfSelectedRowGroups", RuntimeCounter(numRowGroups));
+  if (ioStats_) {
+    ioStats_->addCounter(
+        "cudfDynamicFilterSkippedRowGroups",
+        RuntimeCounter(numDynamicFilterSkippedRowGroups));
+    ioStats_->addCounter("cudfSelectedRowGroups", RuntimeCounter(numRowGroups));
+  }
 
   // No row groups to read.
   if (numRowGroups == 0) {
