@@ -17,6 +17,7 @@
 
 #include "velox/exec/NestedLoopJoinBuild.h"
 #include "velox/exec/Operator.h"
+#include "velox/exec/OperatorUtils.h"
 #include "velox/exec/ProbeOperatorState.h"
 
 namespace facebook::velox::exec {
@@ -31,8 +32,15 @@ namespace facebook::velox::exec {
 /// nullptr.
 ///
 /// The output follows the order of the probe side rows (for inner and left
-/// joins). All build vectors are materialized upfront (check buildVectors_),
-/// but probe batches are processed one-by-one as a stream.
+/// joins). All build vectors are materialized upfront (check buildData_), but
+/// probe batches are processed one-by-one as a stream.
+///
+/// If the build side spilled, probe batches are instead buffered into a chunk
+/// until memory reservation fails or the probe input ends. The build spill
+/// files are then replayed once per chunk, joining each build batch with every
+/// probe row in the chunk. Probe-side results (left, full, semi and anti) are
+/// emitted after the replay. Output then follows the build batch order within
+/// a chunk rather than the probe row order.
 ///
 /// To produce output, the operator processes each probe record from probe
 /// input, using the following steps:
@@ -80,7 +88,7 @@ class NestedLoopJoinProbe : public Operator {
 
   bool needsInput() const override {
     return state_ == ProbeOperatorState::kRunning && input_ == nullptr &&
-        !noMoreInput_;
+        !processingProbeChunk_ && !noMoreInput_;
   }
 
   void noMoreInput() override;
@@ -89,6 +97,10 @@ class NestedLoopJoinProbe : public Operator {
 
   bool isFinished() override {
     return state_ == ProbeOperatorState::kFinish;
+  }
+
+  bool canReclaim() const override {
+    return false;
   }
 
   void close() override;
@@ -101,11 +113,55 @@ class NestedLoopJoinProbe : public Operator {
       const RowTypePtr& leftType,
       const RowTypePtr& rightType);
 
-  // Materializes build data from nested loop join bridge into `buildVectors_`.
-  // Returns whether the data has been materialized and is ready for use. Nested
-  // loop join requires all build data to be materialized and available in
-  // `buildVectors_` before it can produce output.
+  // Gets build data from nested loop join bridge. Returns whether the data is
+  // ready for use. Nested loop join requires the build side to be complete
+  // before it can produce output.
   bool getBuildData(ContinueFuture* future);
+
+  // Buffers spilled-build probe input into the current chunk, and starts
+  // processing the chunk once memory reservation fails.
+  void addProbeChunkInput(RowVectorPtr input);
+
+  // Checks for enough reservation to flatten 'input' and replay build data.
+  bool reserveProbeChunk(const RowVector& input);
+
+  // Starts replaying the build spill files for the buffered probe chunk.
+  void startProbeChunk();
+
+  // Produces the next output for the probe chunk while the build side is
+  // spilled. Returns nullptr when more probe input is needed, or when the
+  // probe side has finished.
+  RowVectorPtr getSpilledOutput();
+
+  // Joins the current build batch with the next probe rows of the chunk, and
+  // advances the chunk and build cursors.
+  RowVectorPtr joinProbeChunk();
+
+  // Evaluates the cross product of 'numProbeRows' chunk rows and
+  // 'buildVector', records the matched probe and build rows, and returns the
+  // number of matched pairs. Leaves the pairs in probeIndices_ and
+  // buildIndices_.
+  vector_size_t matchProbeChunkRows(
+      vector_size_t numProbeRows,
+      const RowVectorPtr& buildVector);
+
+  // Generates dictionary mappings for consecutive probe rows crossed with a
+  // build batch. Returns the number of pairs.
+  vector_size_t prepareCrossProductIndices(
+      vector_size_t firstProbeRow,
+      vector_size_t numProbeRows,
+      vector_size_t numBuildRows);
+
+  // Emits the probe-side result of chunk batch 'index' after the build replay.
+  RowVectorPtr getProbeChunkOutput(size_t index);
+
+  // Releases the processed chunk and finishes the probe side after its input
+  // ends.
+  void finishProbeChunk();
+
+  // Finishes the operator, or starts emitting build mismatches for right and
+  // full joins, once all probe input has been processed.
+  void finishProbeSide();
 
   // Generates output from join matches between probe and build sides, as well
   // as probe mismatches (for left and full outer joins). As much as possible,
@@ -141,16 +197,16 @@ class NestedLoopJoinProbe : public Operator {
   // receive rows. Batches have space for `outputBatchSize_`.
   void prepareOutput();
 
-  // Evaluates the joinCondition for a given build vector. This method sets
-  // `filterOutput_` and `decodedFilterResult_`, which will be ready to be used
-  // by `isJoinConditionMatch(buildRow)` below.
+  // Evaluates and decodes the join condition for the in-memory probe loop.
   void evaluateJoinFilter(const RowVectorPtr& buildVector);
+
+  // Evaluates the join condition over a prepared cross-product batch.
+  void evaluateJoinCondition(const RowVectorPtr& filterInput);
 
   // Checks if the join condition matched for a particular row.
   bool isJoinConditionMatch(vector_size_t i) const {
-    return (
-        !decodedFilterResult_.isNullAt(i) &&
-        decodedFilterResult_.valueAt<bool>(i));
+    const auto& result = filterEvalCtx_.decodedResult;
+    return !result.isNullAt(i) && result.valueAt<bool>(i);
   }
 
   // Processes a decoded filter batch that corresponds to a single probe row.
@@ -167,7 +223,7 @@ class NestedLoopJoinProbe : public Operator {
   bool addMultiProbeRowsOutput(const RowVectorPtr& buildVector);
 
   // Shared implementation for processing filtered join output.
-  // `singleProbeRow` indicates whether decodedFilterResult_ covers one probe
+  // `singleProbeRow` indicates whether the filter result covers one probe
   // row or a batch of probe rows.
   bool addFilteredOutput(const RowVectorPtr& buildVector, bool singleProbeRow);
 
@@ -265,16 +321,18 @@ class NestedLoopJoinProbe : public Operator {
         noMoreInput_;
   }
 
-  // Whether we have processed all build data for the current probe row (based
-  // on buildIndex_'s value).
-  bool hasProbedAllBuildData() const {
-    return (buildIndex_ >= buildVectors_.value().size());
+  bool isBuildDataSpilled() const {
+    return !buildData_->spillFiles.empty();
   }
+
+  // Returns whether the current probe row, probe chunk or unmatched-build scan
+  // has exhausted the build input.
+  bool hasProbedAllBuildData() const;
 
   // Whether processing last batch of build data or processed all build data for
   // the current probe row (based on buildIndex_'s value).
   bool isLastBuildIndex() const {
-    return buildIndex_ + 1 >= buildVectors_.value().size();
+    return buildIndex_ + 1 >= buildData_->vectors.size();
   }
 
   // Cross joins are translated into NLJ's without a join conditition.
@@ -286,18 +344,16 @@ class NestedLoopJoinProbe : public Operator {
   // dictionaries and produce as many combinations of probe and build rows,
   // until `numOutputRows_` is filled.
   bool isSingleBuildVector() const {
-    return buildVectors_->size() == 1;
+    return buildData_->vectors.size() == 1;
   }
 
   // If there are no incoming records in the build side.
-  bool isBuildSideEmpty() const {
-    return buildVectors_->empty();
-  }
+  bool isBuildSideEmpty() const;
 
   // If build has a single row, we can simply add it as a constant to probe
   // batches.
   bool isSingleBuildRow() const {
-    return isSingleBuildVector() && buildVectors_->front()->size() == 1;
+    return isSingleBuildVector() && buildData_->vectors.front()->size() == 1;
   }
 
   // Check if this is a probe-only join (left semi filter/project, anti) with
@@ -311,12 +367,33 @@ class NestedLoopJoinProbe : public Operator {
   // condition.
   void handleProbeOnlyNoCondition();
 
+  // Returns the current in-memory or deserialized build batch.
+  const RowVectorPtr& currentBuildVector() const;
+
+  // Advances the batch index and loads the next spilled batch, if needed.
+  void advanceBuildVector();
+
+  // Rewinds build input for a new probe chunk or unmatched-build output.
+  void resetBuildCursor();
+
+  // Releases replay buffers and resets the batch and file indices.
+  void clearBuildCursor();
+
+  // Opens spill files one at a time to bound replay memory and file handles.
+  void loadNextSpilledBuildVector();
+
+  // Allocates the current batch's match bitmap on first use.
+  SelectivityVector& buildMatched(vector_size_t size);
+
+  // Unions peer matches in the shared file and batch order.
+  void mergeBuildMatched(const NestedLoopJoinProbe& peer);
+
   // Wraps rows of 'data' that are not selected in 'matched' and projects
   // to the output according to 'projections'. 'nullProjections' is used to
   // create null column vectors in output for outer join. 'unmatchedMapping' is
   // the reusable buffer to record the mismatched row numbers for output
   // projections.
-  RowVectorPtr getBuildMismatchedOutput(
+  RowVectorPtr getMismatchedOutput(
       const RowVectorPtr& data,
       const SelectivityVector& matched,
       BufferPtr& unmatchedMapping,
@@ -363,7 +440,9 @@ class NestedLoopJoinProbe : public Operator {
   // generation of successive output buffers.
   SelectivityVector filterInputRows_;
   VectorPtr filterOutput_;
-  DecodedVector decodedFilterResult_;
+
+  // Reuses decoding and selection buffers across filter batches.
+  FilterEvalCtx filterEvalCtx_;
 
   // Join metadata and state.
   std::shared_ptr<const core::NestedLoopJoinNode> joinNode_;
@@ -394,27 +473,59 @@ class NestedLoopJoinProbe : public Operator {
   // for mismatched output producing.
   bool probeSideEmpty_{true};
 
+  // Buffered probe input, used only when the build side spilled. Copies are
+  // charged to this operator's pool.
+  std::vector<RowVectorPtr> probeChunk_;
+
+  // Probe rows of each probeChunk_ batch that matched any build row.
+  std::vector<SelectivityVector> probeChunkMatched_;
+
+  // Whether probeChunk_ is being joined with the replayed build input.
+  bool processingProbeChunk_{false};
+
+  // The probeChunk_ batch being joined, or being emitted after the replay.
+  size_t probeChunkBatch_{0};
+
+  // The next probe row to join in the current probeChunk_ batch.
+  vector_size_t probeChunkRow_{0};
+
   // Build side state.
 
-  // Stores the data for build vectors (right side of the join).
-  std::optional<std::vector<RowVectorPtr>> buildVectors_;
+  // Shares completed build input with all probe drivers.
+  std::shared_ptr<const NestedLoopJoinBuildData> buildData_;
 
-  // Index into `buildVectors_` for the build vector being currently processed.
+  // Keeps only the current spill file open during replay.
+  std::unique_ptr<SpillReadFile> spillReader_;
+
+  // Spill pages are sized in bytes and may span multiple output batches.
+  RowVectorPtr spillPage_;
+
+  // First row of the next batch in spillPage_.
+  vector_size_t spillPageOffset_{0};
+
+  // Holds the current batch. Returned output may retain its data.
+  RowVectorPtr spilledBuildVector_;
+
+  // Identifies the next spill file to open in buildData_->spillFiles.
+  size_t spillFileIndex_{0};
+
+  // Identifies the current build batch, in memory or in the spill file
+  // sequence. All probe drivers use the same order to index buildMatched_.
   size_t buildIndex_{0};
 
-  // Row being currently processed from `decodedFilterResult_`.
+  // Row being currently processed from the decoded filter result.
   // For multi-probe fast paths this is a linear offset within one decoded
   // batch, not a buildRow_ for the current probe row.
   vector_size_t filterResultRow_{0};
 
-  // Probe row used to generate the current decodedFilterResult_. This stays
+  // Probe row used to generate the current filter result. This stays
   // fixed while resuming the same decoded filter batch across multiple calls to
   // addToOutput(). probeRow_ advances while emitting rows from that batch, so
   // it cannot be used as the stable batch origin for restoring filterResultRow_
   // after yield.
   vector_size_t filterProbeRow_{0};
 
-  // Row being currently processed from `buildVector_[buildIndex_]`.
+  // Identifies the row being processed in the current build batch.
   vector_size_t buildRow_{0};
 
   // Keep track of the build rows that had matches (only used for right or full

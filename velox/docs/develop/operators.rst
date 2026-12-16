@@ -582,6 +582,14 @@ and emitting results. Nested loop join supports non-equality joins, and emit out
 rows in the same order as the probe input (for inner and left outer joins) for each
 thread of execution.
 
+When both ``spill_enabled`` and ``join_spill_enabled`` are enabled, the build
+side can spill under memory pressure while collecting input. If any build driver
+spills, all build input is spilled before probing begins. Each probe driver
+then buffers its input into chunks sized by memory reservation, and replays the
+build files once per chunk. Output within a chunk follows the build file order
+rather than the probe row order. Right and full joins also retain match bitmaps
+and replay the files once more to emit unmatched build rows.
+
 .. list-table::
    :widths: 10 30
    :align: left

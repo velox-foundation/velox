@@ -14,8 +14,12 @@
  * limitations under the License.
  */
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/core/PlanNode.h"
 #include "velox/exec/NestedLoopJoinBuild.h"
+#include "velox/exec/Operator.h"
+#include "velox/exec/TaskStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/BackpressureTestNode.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
@@ -27,6 +31,7 @@
 namespace facebook::velox::exec::test {
 namespace {
 
+using facebook::velox::common::testutil::TempDirectoryPath;
 using facebook::velox::test::assertEqualVectors;
 
 class NestedLoopJoinTest : public HiveConnectorTestBase {
@@ -57,6 +62,72 @@ class NestedLoopJoinTest : public HiveConnectorTestBase {
 
   void setJoinTypes(std::vector<core::JoinType> joinTypes) {
     joinTypes_ = std::move(joinTypes);
+  }
+
+  std::vector<RowVectorPtr> makeSpillProbeVectors() {
+    return {
+        makeRowVector({"t0"}, {makeFlatVector<int64_t>({0, 1, 2, 3})}),
+        makeRowVector({"t0"}, {makeFlatVector<int64_t>({4, 5, 9})})};
+  }
+
+  std::vector<RowVectorPtr> makeSpillBuildVectors() {
+    return {
+        makeRowVector({"u0"}, {makeFlatVector<int64_t>({-1, 0})}),
+        makeRowVector({"u0"}, {makeFlatVector<int64_t>({2, 4})}),
+        makeRowVector({"u0"}, {makeFlatVector<int64_t>({6, 8})}),
+        makeRowVector({"u0"}, {makeFlatVector<int64_t>({9, 10})})};
+  }
+
+  core::PlanNodePtr makeSpillJoinPlan(
+      const std::vector<RowVectorPtr>& probeVectors,
+      const std::vector<RowVectorPtr>& buildVectors,
+      const std::string& joinCondition,
+      const std::vector<std::string>& outputLayout,
+      core::JoinType joinType) {
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto buildPlan = PlanBuilder(planNodeIdGenerator)
+                         .values(buildVectors)
+                         .localPartition({buildKeyName_})
+                         .planNode();
+
+    auto probePlan = PlanBuilder(planNodeIdGenerator)
+                         .values(probeVectors)
+                         .localPartition({probeKeyName_});
+    return probePlan
+        .nestedLoopJoin(buildPlan, joinCondition, outputLayout, joinType)
+        .planNode();
+  }
+
+  TaskPtr assertSpillQuery(
+      const core::PlanNodePtr& plan,
+      const std::string& duckDbSql,
+      uint64_t expectedSpilledRows) {
+    const auto spillDirectory = TempDirectoryPath::create();
+    std::atomic<bool> arbitrated{false};
+    // The build barrier must spill any input buffered after arbitration.
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::Driver::runInternal::noMoreInput",
+        std::function<void(Operator*)>([&](Operator* build) {
+          if (build->operatorType() != "NestedLoopJoinBuild" ||
+              build->stats().rlock()->inputPositions == 0 ||
+              arbitrated.exchange(true)) {
+            return;
+          }
+          testingRunArbitration(build->pool());
+        }));
+
+    auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                    .spillDirectory(spillDirectory->getPath())
+                    .config(core::QueryConfig::kSpillEnabled, true)
+                    .config(core::QueryConfig::kJoinSpillEnabled, true)
+                    .config(core::QueryConfig::kMaxOutputBatchRows, "4")
+                    .config(core::QueryConfig::kPreferredOutputBatchRows, "4")
+                    .maxDrivers(4)
+                    .assertResults(duckDbSql);
+
+    const auto stats = task->taskStats().operatorStats();
+    EXPECT_EQ(stats.at("NestedLoopJoinBuild").spilledRows, expectedSpilledRows);
+    return task;
   }
 
   RowVectorPtr makeOutputOrderProbeVector() {
@@ -1057,6 +1128,169 @@ TEST_F(NestedLoopJoinTest, leftSemiJoinWithNullsAndFilter) {
   auto result = queryBuilder.copyResults(pool());
 
   assertEqualVectors(expected, result);
+}
+
+DEBUG_ONLY_TEST_F(NestedLoopJoinTest, spillReplay) {
+  // Each batch fits as a dictionary, but flattening it exceeds the query limit.
+  const auto probe = makeRowVector(
+      {"payload"},
+      {wrapInDictionary(
+          makeIndices(32, [](auto) { return 0; }),
+          makeFlatVector<std::string>({std::string(512 << 10, 'x')}))});
+  const auto buildVectors = makeSpillBuildVectors();
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan =
+      PlanBuilder(planNodeIdGenerator)
+          .values({probe, probe})
+          .nestedLoopJoin(
+              PlanBuilder(planNodeIdGenerator).values(buildVectors).planNode(),
+              "length(payload) > u0",
+              {"u0"},
+              core::JoinType::kInner)
+          .planNode();
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal::addInput",
+      std::function<void(Operator*)>([](Operator* build) {
+        if (build->operatorType() == "NestedLoopJoinBuild" &&
+            build->stats().rlock()->inputVectors == 2) {
+          testingRunArbitration(build->pool());
+        }
+      }));
+  const auto spillDirectory = TempDirectoryPath::create();
+  auto task = AssertQueryBuilder(plan)
+                  .spillDirectory(spillDirectory->getPath())
+                  .config(core::QueryConfig::kSpillEnabled, true)
+                  .config(core::QueryConfig::kJoinSpillEnabled, true)
+                  .config(core::QueryConfig::kMaxSpillFileSize, "1")
+                  .config(core::QueryConfig::kSpillWriteBufferSize, "0")
+                  .config(core::QueryConfig::kMaxOutputBatchRows, "1")
+                  .config(core::QueryConfig::kPreferredOutputBatchRows, "1")
+                  .maxQueryCapacity(8 << 20)
+                  .maxDrivers(1)
+                  .assertTypeAndNumRows(plan->outputType(), 2 * 32 * 8);
+  const auto stats = task->taskStats().operatorStats();
+  const auto& buildStats = stats.at("NestedLoopJoinBuild");
+  ASSERT_GT(buildStats.spilledFiles, 1);
+  const auto& probeStats = stats.at("NestedLoopJoinProbe");
+  ASSERT_EQ(probeStats.outputVectors, probeStats.outputPositions);
+  ASSERT_EQ(
+      probeStats.runtimeStats.at(std::string(Operator::kSpillReadBytes)).sum,
+      2 * buildStats.spilledBytes);
+}
+
+DEBUG_ONLY_TEST_F(NestedLoopJoinTest, spillSemiJoinWithoutCondition) {
+  const auto probe = makeSpillProbeVectors();
+  const auto build = makeSpillBuildVectors();
+  createDuckDbTable("t", probe);
+  auto task = assertSpillQuery(
+      makeSpillJoinPlan(
+          probe, build, "", {"t0", "match"}, core::JoinType::kLeftSemiProject),
+      "SELECT t0, true FROM t",
+      8);
+  const auto stats = task->taskStats().operatorStats();
+  ASSERT_EQ(
+      stats.at("NestedLoopJoinProbe")
+          .runtimeStats.count(std::string(Operator::kSpillReadBytes)),
+      0);
+}
+
+DEBUG_ONLY_TEST_F(NestedLoopJoinTest, spillJoins) {
+  const auto probeVectors = makeSpillProbeVectors();
+  const auto buildVectors = makeSpillBuildVectors();
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  struct {
+    core::JoinType joinType;
+    std::string joinCondition;
+    std::vector<std::string> outputLayout;
+    std::string duckDbSql;
+  } testSettings[] = {
+      {core::JoinType::kInner,
+       "t0 < u0 AND u0 < 8",
+       {"t0", "u0"},
+       "SELECT t0, u0 FROM t JOIN u ON t.t0 < u.u0 AND u.u0 < 8"},
+      {core::JoinType::kInner, "", {"t0", "u0"}, "SELECT t0, u0 FROM t, u"},
+      {core::JoinType::kLeft,
+       "t0 = u0",
+       {"t0", "u0"},
+       "SELECT t0, u0 FROM t LEFT JOIN u ON t.t0 = u.u0"},
+      {core::JoinType::kRight,
+       "t0 = u0",
+       {"t0", "u0"},
+       "SELECT t0, u0 FROM t RIGHT JOIN u ON t.t0 = u.u0"},
+      {core::JoinType::kFull,
+       "t0 = u0",
+       {"t0", "u0"},
+       "SELECT t0, u0 FROM t FULL JOIN u ON t.t0 = u.u0"},
+      {core::JoinType::kLeftSemiProject,
+       "t0 = u0",
+       {"t0", "match"},
+       "SELECT t0, EXISTS(SELECT 1 FROM u WHERE t.t0 = u.u0) FROM t"},
+      {core::JoinType::kLeftSemiFilter,
+       "t0 = u0",
+       {"t0"},
+       "SELECT t0 FROM t WHERE EXISTS(SELECT 1 FROM u WHERE t.t0 = u.u0)"},
+      {core::JoinType::kAnti,
+       "t0 = u0",
+       {"t0"},
+       "SELECT t0 FROM t WHERE NOT EXISTS(SELECT 1 FROM u WHERE t.t0 = u.u0)"},
+  };
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.duckDbSql);
+    assertSpillQuery(
+        makeSpillJoinPlan(
+            probeVectors,
+            buildVectors,
+            testData.joinCondition,
+            testData.outputLayout,
+            testData.joinType),
+        testData.duckDbSql,
+        8);
+  }
+}
+
+DEBUG_ONLY_TEST_F(NestedLoopJoinTest, spillEmptyProbe) {
+  const std::vector<RowVectorPtr> probeVectors = {
+      makeRowVector({"t0"}, {makeFlatVector<int64_t>({})})};
+  const auto buildVectors = makeSpillBuildVectors();
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  assertSpillQuery(
+      makeSpillJoinPlan(
+          probeVectors,
+          buildVectors,
+          "t0 = u0",
+          {"t0", "u0"},
+          core::JoinType::kRight),
+      "SELECT t0, u0 FROM t RIGHT JOIN u ON t.t0 = u.u0",
+      8);
+}
+
+TEST_F(NestedLoopJoinTest, mergeBuildVectorsUnderMemoryPressure) {
+  // The build fits in memory, but a second copy of all batches does not.
+  const auto build = makeRowVector(
+      {"u0"}, {makeFlatVector<int64_t>(4'000, [](auto row) { return row; })});
+  PlanBuilder builder;
+  auto plan =
+      builder.newPlan()
+          .values(makeRowVector({"t0"}, {makeFlatVector<int64_t>({1})}))
+          .nestedLoopJoin(
+              builder.newPlan()
+                  .values(
+                      {build}, /*parallelizable=*/false, /*repeatTimes=*/160)
+                  .planNode(),
+              {"u0"})
+          .planNode();
+  const auto spillDirectory = TempDirectoryPath::create();
+  AssertQueryBuilder(plan)
+      .spillDirectory(spillDirectory->getPath())
+      .config(core::QueryConfig::kSpillEnabled, true)
+      .maxQueryCapacity(8 << 20)
+      .maxDrivers(1)
+      .assertTypeAndNumRows(plan->outputType(), 4'000 * 160);
 }
 
 TEST_F(NestedLoopJoinTest, mergeBuildVectorsOverflow) {

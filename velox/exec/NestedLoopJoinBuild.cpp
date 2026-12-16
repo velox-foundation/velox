@@ -17,7 +17,12 @@
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/Task.h"
 
+#include <iterator>
+
 namespace facebook::velox::exec {
+namespace {
+const SpillPartitionId kNestedLoopJoinSpillPartitionId{0};
+} // namespace
 
 NestedLoopJoinBuild::NestedLoopJoinBuild(
     int32_t operatorId,
@@ -28,16 +33,32 @@ NestedLoopJoinBuild::NestedLoopJoinBuild(
           nullptr,
           operatorId,
           joinNode->id(),
-          OperatorType::kNestedLoopJoinBuild) {}
+          OperatorType::kNestedLoopJoinBuild,
+          joinNode->canSpill(driverCtx->queryConfig())
+              ? driverCtx->makeSpillConfig(
+                    operatorId,
+                    OperatorType::kNestedLoopJoinBuild)
+              : std::nullopt),
+      buildType_(joinNode->sources()[1]->outputType()) {}
 
 void NestedLoopJoinBuild::addInput(RowVectorPtr input) {
-  if (input->size() > 0) {
-    // Load lazy vectors before storing.
-    for (auto& child : input->children()) {
-      child->loadedVector();
-    }
-    dataVectors_.emplace_back(std::move(input));
+  if (input->size() == 0) {
+    return;
   }
+  {
+    Operator::ReclaimableSectionGuard guard(this);
+    input->loadedVector();
+    if (canSpill() && spiller_ == nullptr) {
+      // Charge retained input to the build pool so arbitration can reclaim it.
+      input = BaseVector::copy<RowVector>(*input, pool());
+    }
+  }
+  // Copying input may have triggered reclamation and started spilling.
+  if (spiller_ != nullptr) {
+    spiller_->spill(kNestedLoopJoinSpillPartitionId, input);
+    return;
+  }
+  dataVectors_.emplace_back(std::move(input));
 }
 
 BlockingReason NestedLoopJoinBuild::isBlocked(ContinueFuture* future) {
@@ -48,16 +69,11 @@ BlockingReason NestedLoopJoinBuild::isBlocked(ContinueFuture* future) {
   return BlockingReason::kWaitForJoinBuild;
 }
 
-// Merge adjacent vectors to larger vectors as long as the result do not exceed
-// the size limit.  This is important for performance because each small vector
-// here would be duplicated by the number of rows on probe side, result in huge
-// number of small vectors in the output.
-std::vector<RowVectorPtr> NestedLoopJoinBuild::mergeDataVectors() const {
+std::vector<RowVectorPtr> NestedLoopJoinBuild::mergeDataVectors() {
   const auto maxBatchRows =
       operatorCtx_->task()->queryCtx()->queryConfig().maxOutputBatchRows();
   std::vector<RowVectorPtr> merged;
-  for (int i = 0; i < dataVectors_.size();) {
-    // convert int32_t to int64_t to avoid sum overflow
+  for (size_t i = 0; i < dataVectors_.size();) {
     int64_t batchSize = dataVectors_[i]->size();
     auto j = i + 1;
     while (j < dataVectors_.size() &&
@@ -65,35 +81,76 @@ std::vector<RowVectorPtr> NestedLoopJoinBuild::mergeDataVectors() const {
       batchSize += dataVectors_[j++]->size();
     }
     if (j == i + 1) {
-      merged.push_back(dataVectors_[i++]);
-    } else {
-      auto batch = BaseVector::create<RowVector>(
-          dataVectors_[i]->type(), batchSize, pool());
-      batchSize = 0;
-      while (i < j) {
-        auto* source = dataVectors_[i++].get();
-        batch->copy(source, batchSize, 0, source->size());
-        batchSize += source->size();
-      }
-      merged.push_back(std::move(batch));
+      merged.push_back(std::move(dataVectors_[i++]));
+      continue;
     }
+    // Coalescing reduces the number of batches visited per probe row. Skip
+    // this optimization if the next batch would exceed the memory budget.
+    if (canSpill()) {
+      uint64_t bytes{0};
+      for (auto k = i; k < j; ++k) {
+        bytes += dataVectors_[k]->retainedSize();
+      }
+      if (pool()->availableReservation() < bytes &&
+          !pool()->maybeReserve(bytes)) {
+        merged.insert(
+            merged.end(),
+            std::make_move_iterator(dataVectors_.begin() + i),
+            std::make_move_iterator(dataVectors_.end()));
+        break;
+      }
+    }
+    auto batch = BaseVector::create<RowVector>(
+        dataVectors_[i]->type(), batchSize, pool());
+    vector_size_t offset{0};
+    while (i < j) {
+      auto source = std::move(dataVectors_[i++]);
+      batch->copy(source.get(), offset, 0, source->size());
+      offset += source->size();
+    }
+    merged.push_back(std::move(batch));
   }
+  dataVectors_.clear();
+  pool()->release();
   return merged;
+}
+
+void NestedLoopJoinBuild::spillBufferedVectors() {
+  if (dataVectors_.empty()) {
+    return;
+  }
+  if (spiller_ == nullptr) {
+    spiller_ = std::make_unique<NoRowContainerSpiller>(
+        buildType_,
+        std::nullopt,
+        HashBitRange{},
+        spillConfig(),
+        spillStats_.get());
+  }
+  for (const auto& vector : dataVectors_) {
+    spiller_->spill(kNestedLoopJoinSpillPartitionId, vector);
+  }
+  dataVectors_.clear();
+  pool()->release();
+}
+
+void NestedLoopJoinBuild::reclaim(
+    uint64_t /*targetBytes*/,
+    memory::MemoryReclaimer::Stats& /*stats*/) {
+  VELOX_CHECK(canSpill());
+  VELOX_CHECK(!nonReclaimableSection_);
+  spillBufferedVectors();
 }
 
 void NestedLoopJoinBuild::noMoreInput() {
   Operator::noMoreInput();
   std::vector<ContinuePromise> promises;
   std::vector<std::shared_ptr<Operator>> peerOperators;
-  // The last Driver to hit NestedLoopJoinBuild::finish gathers the data from
-  // all build Drivers and hands it over to the probe side. At this
-  // point all build Drivers are continued and will free their
-  // state. allPeersArrived is true only for the last Driver of the
-  // build pipeline.
   if (!operatorCtx_->allPeersArrived(&future_, promises, peerOperators)) {
     return;
   }
 
+  SpillPartitionSet spillPartitions;
   {
     SCOPE_EXIT {
       // Realize the promises so that the other Drivers (which were not
@@ -107,18 +164,48 @@ void NestedLoopJoinBuild::noMoreInput() {
     for (const auto& peer : peerOperators) {
       auto* build = peer->as<NestedLoopJoinBuild>();
       VELOX_CHECK_NOT_NULL(build);
-      dataVectors_.insert(
-          dataVectors_.begin(),
-          build->dataVectors_.begin(),
-          build->dataVectors_.end());
+      std::unique_ptr<NoRowContainerSpiller> spiller;
+      {
+        std::lock_guard<std::mutex> lock(build->mutex_);
+        dataVectors_.insert(
+            dataVectors_.begin(),
+            std::make_move_iterator(build->dataVectors_.begin()),
+            std::make_move_iterator(build->dataVectors_.end()));
+        build->dataVectors_.clear();
+        spiller = std::move(build->spiller_);
+      }
+      if (spiller != nullptr) {
+        spiller->finishSpill(spillPartitions);
+      }
     }
   }
 
-  dataVectors_ = mergeDataVectors();
+  auto data = std::make_shared<NestedLoopJoinBuildData>();
+  if (spiller_ != nullptr || !spillPartitions.empty()) {
+    // All probes must see one representation of the complete build side.
+    spillBufferedVectors();
+    if (spiller_ != nullptr) {
+      spiller_->finishSpill(spillPartitions);
+      spiller_.reset();
+    }
+    data->spillFiles =
+        spillPartitions.at(kNestedLoopJoinSpillPartitionId)->files();
+  } else {
+    data->vectors = mergeDataVectors();
+  }
   operatorCtx_->task()
       ->getNestedLoopJoinBridge(
           operatorCtx_->driverCtx()->splitGroupId, planNodeId())
-      ->setData(std::move(dataVectors_));
+      ->setData(std::move(data));
+}
+
+void NestedLoopJoinBuild::close() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    dataVectors_.clear();
+    spiller_.reset();
+  }
+  Operator::close();
 }
 
 bool NestedLoopJoinBuild::isFinished() {

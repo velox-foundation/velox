@@ -15,14 +15,30 @@
  */
 #pragma once
 
+#include <mutex>
+
 #include "velox/exec/JoinBridge.h"
 #include "velox/exec/Operator.h"
+#include "velox/exec/Spiller.h"
 
 namespace facebook::velox::exec {
 
-class NestedLoopJoinBridge
-    : public BuildResultBridge<std::vector<RowVectorPtr>> {};
+/// Shares completed build input with all probe drivers as either in-memory
+/// batches or spill files. Both are empty for an empty build side.
+struct NestedLoopJoinBuildData {
+  /// Holds in-memory batches until all probes have finished.
+  std::vector<RowVectorPtr> vectors;
 
+  /// Preserves file order so every probe uses the same build-row identities.
+  SpillFiles spillFiles;
+};
+
+/// Publishes build input once all build drivers have finished.
+class NestedLoopJoinBridge
+    : public BuildResultBridge<std::shared_ptr<const NestedLoopJoinBuildData>> {
+};
+
+/// Buffers build input and spills it when memory arbitration requests reclaim.
 class NestedLoopJoinBuild : public Operator {
  public:
   NestedLoopJoinBuild(
@@ -46,15 +62,31 @@ class NestedLoopJoinBuild : public Operator {
 
   bool isFinished() override;
 
-  void close() override {
-    dataVectors_.clear();
-    Operator::close();
-  }
+  /// Spills buffered input while the task is paused for memory arbitration.
+  void reclaim(uint64_t targetBytes, memory::MemoryReclaimer::Stats& stats)
+      override;
 
-  std::vector<RowVectorPtr> mergeDataVectors() const;
+  void close() override;
+
+  /// Consumes buffered input, merging adjacent batches that fit in memory.
+  std::vector<RowVectorPtr> mergeDataVectors();
 
  private:
+  // Starts spilling on the first non-empty reclaim and releases buffered input.
+  void spillBufferedVectors();
+
+  // Describes the spill schema even when this driver receives no input.
+  const RowTypePtr buildType_;
+
+  // Serializes the last driver's transfer of buffers and spiller with close()
+  // on a waiting driver during task cancellation.
+  std::mutex mutex_;
+
+  // Owns buffered input in this operator's pool when spilling is enabled.
   std::vector<RowVectorPtr> dataVectors_;
+
+  // Once created, receives all subsequent input until the build barrier.
+  std::unique_ptr<NoRowContainerSpiller> spiller_;
 
   // Future for synchronizing with other Drivers of the same pipeline. All build
   // Drivers must be completed before making data available for the probe side.
