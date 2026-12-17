@@ -224,6 +224,8 @@ CudfIntegerHashSet::CudfIntegerHashSet(
       }
     }
     impl_->emptyKey = emptyKey;
+    // cuco frees the storage on 'stream' and the allocator keeps 'mr', so
+    // both must outlive the set.
     auto& set = impl_->storage<Key>();
     set = std::make_unique<IntegerSet<Key>>(
         cuco::extent<uint32_t>{
