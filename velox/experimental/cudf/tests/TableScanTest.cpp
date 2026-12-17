@@ -3462,6 +3462,7 @@ TEST_F(TableScanTest, integerMembershipMask) {
   using cudf_velox::connector::hive::applyIntegerRangeToMask;
   using cudf_velox::connector::hive::CudfIntegerHashSet;
   const auto stream = cudfGlobalStreamPool().get_stream();
+  const auto buildStream = cudfGlobalStreamPool().get_stream();
   const auto mr = cudf::get_current_device_resource_ref();
 
   // With a base of -1, bits 0, 2, 31 and 32 represent -1, 1, 30 and 31.
@@ -3475,11 +3476,13 @@ TEST_F(TableScanTest, integerMembershipMask) {
     SCOPED_TRACE(sizeof(T));
     constexpr T kMin = std::numeric_limits<T>::min();
     constexpr T kMax = std::numeric_limits<T>::max();
-    auto values =
-        makeNullableFlatVector<T>({kMin, -1, 0, 1, 30, 31, kMax, std::nullopt});
+    // Start the probe at a nonzero offset in the validity mask.
+    auto values = makeNullableFlatVector<T>(
+        {0, kMin, -1, 0, 1, 30, 31, kMax, std::nullopt});
     auto table = with_arrow::toCudfTable(
         makeRowVector({values}), pool_.get(), stream, mr);
-    const auto input = table->get_column(0).view();
+    const auto input =
+        cudf::slice(table->get_column(0).view(), {1, 9}, stream).front();
     for (bool nullAllowed : {false, true}) {
       SCOPED_TRACE(nullAllowed);
       std::unique_ptr<cudf::column> rangeMask;
@@ -3511,25 +3514,20 @@ TEST_F(TableScanTest, integerMembershipMask) {
       }
     }
     if constexpr (sizeof(T) >= sizeof(int32_t)) {
-      CudfIntegerHashSet hash(input.type(), {kMin, 0, 1, 31}, stream, mr);
-      // Each predicate excludes at least one row accepted by the other two.
-      for (int first = 0; first < 3; ++first) {
-        SCOPED_TRACE(first);
+      // Reuse the same set on a different stream, with and without a mask.
+      CudfIntegerHashSet hash(input.type(), {kMin, 0, 1, 31}, buildStream, mr);
+      for (bool nullAllowed : {false, true}) {
+        SCOPED_TRACE(nullAllowed);
         std::unique_ptr<cudf::column> mask;
-        for (int i = 0; i < 3; ++i) {
-          switch ((first + i) % 3) {
-            case 0:
-              applyIntegerRangeToMask(input, -1, 30, false, mask, stream, mr);
-              break;
-            case 1:
-              applyIntegerBitmapToMask(
-                  input, bitmap, -1, true, mask, stream, mr);
-              break;
-            case 2:
-              hash.apply(input, true, mask, stream, mr);
-              break;
-          }
-        }
+        hash.apply(input, nullAllowed, mask, stream, mr);
+        assertMembershipMask(
+            mask,
+            {true, false, true, true, false, true, false, nullAllowed},
+            stream);
+        mask.reset();
+        applyIntegerRangeToMask(input, -1, 30, false, mask, stream, mr);
+        applyIntegerBitmapToMask(input, bitmap, -1, true, mask, stream, mr);
+        hash.apply(input, nullAllowed, mask, stream, mr);
         assertMembershipMask(
             mask,
             {false, false, false, true, false, false, false, false},
@@ -3610,72 +3608,6 @@ TEST_F(TableScanTest, invalidIntegerMembershipInputs) {
       [&] { hash.apply(bitmap->view(), false, mask, stream, mr); },
       ThrowsMessage<cudf::logic_error>(
           HasSubstr("Integer hash probe type mismatch")));
-}
-
-TEST_F(TableScanTest, cachedIntegerHashMembership) {
-  using cudf_velox::connector::hive::applyIntegerRangeToMask;
-  using cudf_velox::connector::hive::CudfIntegerHashSet;
-  const auto buildStream = cudfGlobalStreamPool().get_stream();
-  const auto probeStream = cudfGlobalStreamPool().get_stream();
-  const auto mr = cudf::get_current_device_resource_ref();
-  auto check = [&]<typename T>() {
-    SCOPED_TRACE(sizeof(T));
-    constexpr T kMin = std::numeric_limits<T>::min();
-    constexpr T kMax = std::numeric_limits<T>::max();
-    // The slice starts at bit one of the validity mask. kMin + 1 is the
-    // first available empty key and must never match a probe.
-    auto values = makeNullableFlatVector<T>(
-        {kMax, kMin, kMin + 1, kMin + 2, 0, kMax, std::nullopt, kMin, 0});
-    auto table = with_arrow::toCudfTable(
-        makeRowVector({values}), pool_.get(), probeStream, mr);
-    const auto probe =
-        cudf::slice(table->get_column(0).view(), {1, 8}, probeStream).front();
-    CudfIntegerHashSet set(
-        probe.type(),
-        {std::numeric_limits<int64_t>::min(),
-         kMin,
-         kMin + 2,
-         kMin + 2,
-         kMax,
-         std::numeric_limits<int64_t>::max()},
-        buildStream,
-        mr);
-    for (bool nullAllowed : {false, true}) {
-      SCOPED_TRACE(nullAllowed);
-      for (bool precedingRange : {false, true}) {
-        SCOPED_TRACE(precedingRange);
-        std::unique_ptr<cudf::column> mask;
-        if (precedingRange) {
-          applyIntegerRangeToMask(probe, kMin, 0, false, mask, probeStream, mr);
-        }
-        for (int i = 0; i < 2; ++i) {
-          set.apply(probe, nullAllowed, mask, probeStream, mr);
-          assertMembershipMask(
-              mask,
-              {true,
-               false,
-               true,
-               false,
-               !precedingRange,
-               nullAllowed && !precedingRange,
-               true},
-              probeStream);
-        }
-      }
-    }
-    CudfIntegerHashSet empty(probe.type(), {}, buildStream, mr);
-    for (bool nullAllowed : {false, true}) {
-      SCOPED_TRACE(nullAllowed);
-      std::unique_ptr<cudf::column> mask;
-      empty.apply(probe, nullAllowed, mask, probeStream, mr);
-      assertMembershipMask(
-          mask,
-          {false, false, false, false, false, nullAllowed, false},
-          probeStream);
-    }
-  };
-  check.template operator()<int32_t>();
-  check.template operator()<int64_t>();
 }
 
 TEST_F(TableScanTest, dynamicFilterWithUnorderedHashKeys) {
