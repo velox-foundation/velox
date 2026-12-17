@@ -45,10 +45,12 @@
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/dwio/parquet/RegisterParquetReader.h"
 #include "velox/dwio/parquet/writer/Writer.h"
+#include "velox/exec/Driver.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/TableScanStatNames.h"
+#include "velox/exec/Task.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/LocalExchangeSource.h"
@@ -3608,6 +3610,100 @@ TEST_F(TableScanTest, invalidIntegerMembershipInputs) {
       [&] { hash.apply(bitmap->view(), false, mask, stream, mr); },
       ThrowsMessage<cudf::logic_error>(
           HasSubstr("Integer hash probe type mismatch")));
+}
+
+TEST_F(TableScanTest, integerDynamicFiltersAcrossSplits) {
+  constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+  constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+  auto keys = makeNullableFlatVector<int32_t>(
+      {kMin, kMin + 1, -1, 0, 1, 30, 31, kMax, std::nullopt});
+  auto input = makeRowVector(
+      {"range_key", "bitmap_key", "sparse_key", "row_id"},
+      {keys, keys, keys, makeFlatIdentityVector<int32_t>(keys->size())});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), input);
+  core::PlanNodeId scanId;
+  core::PlanNodeId projectId;
+  const auto plan =
+      PlanBuilder(pool())
+          .startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(input->rowType())
+          .dataColumns(input->rowType())
+          .assignments(
+              HiveConnectorTestBase::allRegularColumns(input->rowType()))
+          .endTableScan()
+          .capturePlanNodeId(scanId)
+          .project({"row_id"})
+          .capturePlanNodeId(projectId)
+          .planFragment();
+
+  for (bool nullAllowed : {false, true}) {
+    SCOPED_TRACE(nullAllowed);
+    std::vector<common::FilterPtr> filters{
+        std::make_shared<common::BigintRange>(-1, 30, nullAllowed),
+        common::createBigintValues({-1, 1, 30, 31}, nullAllowed),
+        common::createBigintValues({kMin, 0, 1, 31, kMax}, nullAllowed)};
+    ASSERT_EQ(
+        filters[1]->kind(), common::FilterKind::kBigintValuesUsingBitmask);
+    ASSERT_EQ(
+        filters[2]->kind(), common::FilterKind::kBigintValuesUsingHashTable);
+    auto check = [&](const std::vector<column_index_t>& channels,
+                     std::vector<int32_t> expectedRows) {
+      SCOPED_TRACE(fmt::format("channels: {}", fmt::join(channels, ", ")));
+      // Use one scan to apply the same predicates to both splits.
+      auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
+      queryCtx->testingOverrideConfigUnsafe(
+          {{core::QueryConfig::kMaxSplitPreloadPerDriver, "0"}});
+      auto task = Task::create(
+          "integerFilters", plan, 0, queryCtx, Task::ExecutionMode::kSerial);
+      std::shared_ptr<Driver> driver;
+      task->testingVisitDrivers(
+          [&](Driver* active) { driver = active->shared_from_this(); });
+      ASSERT_NE(driver, nullptr);
+      // Deliver the filters from the project without requiring a join producer.
+      auto* project = driver->findOperator(projectId);
+      ASSERT_NE(project, nullptr);
+      ASSERT_EQ(
+          driver->pushdownFilters(
+              project,
+              channels,
+              [&](column_index_t index) {
+                return filters.at(channels.at(index));
+              }),
+          channels.size());
+      task->addSplit(scanId, makeCudfHiveSplit(file->getPath()));
+      task->addSplit(scanId, makeCudfHiveSplit(file->getPath()));
+      task->noMoreSplits(scanId);
+      std::vector<RowVectorPtr> actual;
+      while (auto batch = task->next()) {
+        actual.push_back(std::move(batch));
+      }
+      if (nullAllowed) {
+        expectedRows.push_back(8);
+      }
+      auto expected =
+          makeNamedRowVector("row_id", makeFlatVector<int32_t>(expectedRows));
+      assertEqualResults({expected, expected}, actual);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(task, "cudfDynamicFilterRowsRemoved"),
+          2 * (input->size() - expected->size()));
+    };
+
+    check({0}, {2, 3, 4, 5});
+    // Keys 30 and 31 straddle the word boundary of the bitmap based at -1.
+    check({1}, {2, 4, 5, 6});
+    check({2}, {0, 3, 4, 6, 7});
+    // Each predicate removes a row that passes the other two.
+    check({0, 1, 2}, {4});
+
+    // Both keys fall outside INT32. Only NULL can pass the empty set.
+    filters[2] = common::createBigintValues(
+        {std::numeric_limits<int64_t>::min(),
+         std::numeric_limits<int64_t>::max()},
+        nullAllowed);
+    check({2}, {});
+  }
 }
 
 TEST_F(TableScanTest, dynamicFilterWithUnorderedHashKeys) {
