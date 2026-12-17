@@ -39,7 +39,7 @@ namespace {
 
 enum class FilterKind { kRange, kBitmap, kHash };
 
-constexpr double kDesiredLoadFactor = 0.5;
+constexpr double kDesiredLoadFactor = 0.25;
 
 template <FilterKind kind, typename Fn>
 void dispatchSignedInteger(cudf::data_type type, Fn&& fn) {
