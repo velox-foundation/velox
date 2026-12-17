@@ -954,7 +954,8 @@ void IcebergSplitReader::configureEqualityDeleteColumns() {
         connectorQueryCtx_->memoryPool(),
         fileConfig_->readTimestampPartitionValueAsLocalTime(
             connectorQueryCtx_->sessionProperties()),
-        isDaysSinceEpoch);
+        isDaysSinceEpoch,
+        adjustTimestampToTimezone_ ? sessionTimezone_ : nullptr);
     extraSpecs[i]->setConstantValue(constant);
     // Keeps 'adaptColumns' from clearing the constant when the file also
     // carries the column: the value must come from the partition metadata.
@@ -1335,7 +1336,8 @@ std::vector<TypePtr> IcebergSplitReader::adaptColumns(
           iter->second,
           connectorQueryCtx_->memoryPool(),
           readTimestampAsLocalTime,
-          false);
+          false,
+          adjustTimestampToTimezone_ ? sessionTimezone_ : nullptr);
       childSpec->setConstantValue(constant);
     } else {
       auto fileTypeIdx = fileType->getChildIdxIfExists(fieldName);
@@ -1462,7 +1464,8 @@ std::vector<TypePtr> IcebergSplitReader::adaptColumns(
                     it->second->initialDefaultValue().value(),
                     connectorQueryCtx_->memoryPool(),
                     /*isLocalTimestamp=*/false,
-                    /*isDaysSinceEpoch=*/false));
+                    /*isDaysSinceEpoch=*/false,
+                    adjustTimestampToTimezone_ ? sessionTimezone_ : nullptr));
           } else {
             // Fall back to NULL if no default value.
             // Feature projection can request a MAP column as a ROW.

@@ -54,7 +54,11 @@ velox_add_library(
 velox_link_libraries(
   velox_file_connector
   PUBLIC velox_file_config velox_connector velox_caching velox_dwio_common
-  PRIVATE velox_common_io velox_dwio_dwrf_common velox_exec
+  PRIVATE
+    velox_common_io
+    velox_dwio_dwrf_common
+    velox_exec
+    velox_presto_types
 )
 
 if(VELOX_ENABLE_PARQUET)
