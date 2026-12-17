@@ -15,6 +15,9 @@
  */
 
 #include "SortBuffer.h"
+#include <folly/container/F14Set.h>
+#include "velox/common/base/AsyncSource.h"
+#include "velox/common/base/RuntimeMetrics.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Spiller.h"
 
@@ -44,6 +47,7 @@ SortBuffer::SortBuffer(
 }
 
 SortBuffer::~SortBuffer() {
+  drainPendingGatherTasks();
   pool_->release();
 }
 
@@ -105,11 +109,33 @@ RowVectorPtr SortBuffer::getOutput(vector_size_t maxOutputRows) {
   // feeds another blocking operator in the same pipeline would otherwise hold
   // its rows until the whole task completes.
   if (numOutputRows_ == numInputRows_) {
+    recordParallelGatherStats();
+    drainPendingGatherTasks();
     sorter_.clear();
     return nullptr;
   }
   VELOX_CHECK_GT(maxOutputRows, 0);
   VELOX_CHECK_GT(numInputRows_, numOutputRows_);
+
+  if (hasSpilled()) {
+    prepareOutputWithSpill();
+    if (parallelGather_.has_value()) {
+      const vector_size_t targetRows = static_cast<vector_size_t>(
+          std::min<uint64_t>(numInputRows_ - numOutputRows_, maxOutputRows));
+      while (parallelGather_->numDispatchedRows < numInputRows_) {
+        const vector_size_t nextBatchRows =
+            static_cast<vector_size_t>(std::min<uint64_t>(
+                numInputRows_ - parallelGather_->numDispatchedRows,
+                maxOutputRows));
+        if (!canPrefetchNextGatherBatch(nextBatchRows, targetRows)) {
+          break;
+        }
+        scheduleParallelGatherBatch(nextBatchRows);
+      }
+      return popNextParallelGatherBatch(targetRows);
+    }
+  }
+
   const vector_size_t batchSize =
       std::min<uint64_t>(numInputRows_ - numOutputRows_, maxOutputRows);
   ensureOutputFits(batchSize);
@@ -133,6 +159,12 @@ bool SortBuffer::hasSpilled() const {
 void SortBuffer::spill() {
   VELOX_CHECK_NOT_NULL(
       spillConfig_, "spill config is null when SortBuffer spill is called");
+
+  // During output merge, wait for any in-flight parallel gather tasks and
+  // release their pinned source batches on this thread before pool_->release().
+  if (parallelGather_.has_value() && !parallelGather_->pendingTasks.empty()) {
+    reclaimPendingGatherMemory();
+  }
 
   // Check if sort buffer is empty or not, and skip spill if it is empty.
   if (sorter_.numRows() == 0) {
@@ -420,9 +452,335 @@ void SortBuffer::finishSpill() {
   VELOX_CHECK_EQ(spillPartitionSet_.size(), 1);
 }
 
+// Requires scalar columns, a spill executor, at least 2 merge streams, and
+// enough rows to amortize async task dispatch.
+bool SortBuffer::canParallelGatherMerge() const {
+  static constexpr uint64_t kMinParallelGatherRows{4'096};
+  return spillConfig_ != nullptr && spillConfig_->parallelMergeEnabled &&
+      spillConfig_->executor != nullptr && spillMerger_ != nullptr &&
+      spillMerger_->numStreams() >= 2 && numInputRows_ > numOutputRows_ &&
+      (numInputRows_ - numOutputRows_) >= kMinParallelGatherRows &&
+      canGatherCopyNoAlloc(input_);
+}
+
+// Bounds in-flight prefetch purely by queue depth and estimated bytes without
+// calling maybeReserve(), avoiding per-batch root-pool lock round-trips.
+bool SortBuffer::canPrefetchNextGatherBatch(
+    vector_size_t nextBatchRows,
+    vector_size_t targetRows) const {
+  static constexpr size_t kMaxPrefetchGatherBatches{4};
+  static constexpr uint64_t kMaxPrefetchGatherBytes{32ULL << 20};
+  VELOX_CHECK(parallelGather_.has_value());
+  const uint64_t unreadPendingRows = parallelGather_->pendingOutput != nullptr
+      ? static_cast<uint64_t>(
+            parallelGather_->pendingOutput->size() -
+            parallelGather_->pendingOutputOffset)
+      : 0;
+  if (parallelGather_->pendingTasks.empty() &&
+      unreadPendingRows < static_cast<uint64_t>(targetRows)) {
+    // Always schedule when no tasks are in flight and 'pendingOutput' alone
+    // cannot satisfy 'targetRows'.
+    return true;
+  }
+  if (spillMerger_ == nullptr || !estimatedOutputRowSize_.has_value() ||
+      parallelGather_->pendingTasks.size() >= kMaxPrefetchGatherBatches) {
+    return false;
+  }
+  uint64_t bufferedRows =
+      unreadPendingRows + static_cast<uint64_t>(nextBatchRows);
+  for (const auto& task : parallelGather_->pendingTasks) {
+    if (task.output != nullptr) {
+      bufferedRows += static_cast<uint64_t>(task.output->size());
+    }
+  }
+  const uint64_t rowBytes = estimatedOutputRowSize_.value();
+  return rowBytes == 0 || bufferedRows <= kMaxPrefetchGatherBytes / rowBytes;
+}
+
+// Advances TreeOfLosers on the driver thread for 'batchSize' rows and pins or
+// detaches source RowVectors so background workers never race stream->pop().
+SortBuffer::ParallelGatherState::MergeBatchInputs SortBuffer::collectMergeBatch(
+    vector_size_t batchSize) {
+  VELOX_CHECK(parallelGather_.has_value());
+  VELOX_CHECK_NOT_NULL(spillMerger_);
+  ParallelGatherState::MergeBatchInputs inputs;
+  inputs.sources.resize(batchSize);
+  inputs.sourceRows.resize(batchSize);
+
+  folly::F14FastSet<const RowVector*> pinnedSet;
+  const RowVector* lastSourceRaw{nullptr};
+
+  for (vector_size_t row{0}; row < batchSize; ++row) {
+    SpillMergeStream* stream = spillMerger_->next();
+    VELOX_CHECK_NOT_NULL(stream);
+
+    bool isEndOfBatch{false};
+    const RowVector* currentRaw{stream->current().get()};
+    inputs.sources[row] = currentRaw;
+    inputs.sourceRows[row] = stream->currentIndex(&isEndOfBatch);
+
+    if (currentRaw != lastSourceRaw) {
+      lastSourceRaw = currentRaw;
+      if (pinnedSet.insert(currentRaw).second) {
+        inputs.pinnedBatches.push_back(stream->current());
+      }
+    }
+    if (isEndOfBatch) {
+      stream->detachCurrentBatch();
+    }
+    stream->pop();
+  }
+
+  parallelGather_->numDispatchedRows += batchSize;
+  if (parallelGather_->numDispatchedRows == numInputRows_) {
+    // All rows have been popped from the merge tree; release SpillReadFile
+    // buffers immediately rather than waiting for the trailing nullptr call.
+    spillMerger_.reset();
+  }
+  return inputs;
+}
+
+// Pre-allocates the output batch on the driver thread, collects merge pointers,
+// and dispatches flat scalar gatherCopy onto the spill executor.
+void SortBuffer::scheduleParallelGatherBatch(vector_size_t batchSize) {
+  VELOX_CHECK(parallelGather_.has_value());
+  VELOX_CHECK_GT(batchSize, 0);
+  ensureOutputFits(batchSize);
+  RowVectorPtr targetBatch =
+      BaseVector::create<RowVector>(input_, batchSize, pool_);
+
+  auto inputs = collectMergeBatch(batchSize);
+
+  // Validate flat scalar invariants and pre-allocate required null bitmaps on
+  // the driver thread. If any source requires allocation (e.g. ConstantVector),
+  // execute gatherCopy synchronously on the driver thread and still enqueue
+  // 'targetBatch' (with 'asyncTask == nullptr') to preserve FIFO row order.
+  if (!prepareGatherCopyNoAlloc(
+          targetBatch.get(), batchSize, inputs.sources, sorter_.columnMap())) {
+    gatherCopy(
+        targetBatch.get(),
+        0,
+        batchSize,
+        inputs.sources,
+        inputs.sourceRows,
+        sorter_.columnMap());
+    inputs.pinnedBatches.clear();
+    parallelGather_->pendingTasks.push_back(
+        ParallelGatherState::PendingTask{
+            nullptr,
+            std::move(targetBatch),
+            {},
+            nullptr,
+        });
+    return;
+  }
+
+  RowVector* targetRaw{targetBatch.get()};
+  const vector_size_t numRows{targetBatch->size()};
+  const uint64_t batchOrdinal{parallelGather_->numBatches};
+  const auto* columnMapPtr = &sorter_.columnMap();
+  // Capture only raw pointers and moved index vectors inside the worker lambda
+  // so 'output' and 'pinnedSources' stay owned by 'pendingTasks' and are never
+  // destroyed on the executor thread even if an exception occurs.
+  auto asyncTask = std::make_shared<AsyncSource<bool>>(
+      [targetRaw,
+       numRows,
+       batchOrdinal,
+       sources = std::move(inputs.sources),
+       sourceRows = std::move(inputs.sourceRows),
+       columnMapPtr]() {
+        uint64_t ordinal{batchOrdinal};
+        velox::common::testutil::TestValue::adjust(
+            "facebook::velox::exec::SortBuffer::parallelGather", &ordinal);
+        gatherCopyNoAlloc(
+            targetRaw, numRows, sources, sourceRows, *columnMapPtr);
+        return std::make_unique<bool>(true);
+      });
+  try {
+    parallelGather_->pendingTasks.push_back(
+        ParallelGatherState::PendingTask{
+            asyncTask,
+            std::move(targetBatch),
+            std::move(inputs.pinnedBatches),
+            nullptr,
+        });
+  } catch (...) {
+    asyncTask->close();
+    throw;
+  }
+  try {
+    spillConfig_->executor->add([asyncTask]() { asyncTask->prepare(); });
+    ++parallelGather_->numBatches;
+  } catch (...) {
+    // Executor rejected submission; run 'asyncTask' inline on the driver thread
+    // and clear 'asyncTask' so 'popRawParallelGatherBatch' returns 'output'
+    // without attributing driver-thread fallback to 'cpuNanos'.
+    asyncTask->prepare();
+    try {
+      auto completed = asyncTask->move();
+      VELOX_CHECK_NOT_NULL(completed);
+    } catch (...) {
+      parallelGather_->pendingTasks.back().asyncTask.reset();
+      parallelGather_->pendingTasks.back().pinnedSources.clear();
+      parallelGather_->pendingTasks.pop_back();
+      throw;
+    }
+    parallelGather_->pendingTasks.back().asyncTask.reset();
+    parallelGather_->pendingTasks.back().pinnedSources.clear();
+  }
+}
+
+// Pops the front PendingTask in FIFO order, waits for completion if still
+// running, and releases pinned source batches on the driver thread.
+RowVectorPtr SortBuffer::popRawParallelGatherBatch() {
+  VELOX_CHECK(parallelGather_.has_value());
+  VELOX_CHECK(!parallelGather_->pendingTasks.empty());
+  auto entry = std::move(parallelGather_->pendingTasks.front());
+  parallelGather_->pendingTasks.pop_front();
+  if (entry.asyncTask != nullptr) {
+    try {
+      auto completed = entry.asyncTask->move();
+      VELOX_CHECK_NOT_NULL(completed);
+    } catch (...) {
+      entry.pinnedSources.clear();
+      throw;
+    }
+    parallelGather_->cpuNanos += entry.asyncTask->prepareTiming().cpuNanos;
+  }
+  entry.pinnedSources.clear();
+  if (entry.error != nullptr) {
+    std::rethrow_exception(entry.error);
+  }
+  return std::move(entry.output);
+}
+
+RowVectorPtr SortBuffer::popNextParallelGatherBatch(vector_size_t targetRows) {
+  VELOX_CHECK(parallelGather_.has_value());
+  VELOX_CHECK_GT(targetRows, 0);
+  if (parallelGather_->pendingOutput == nullptr) {
+    parallelGather_->pendingOutput = popRawParallelGatherBatch();
+    VELOX_CHECK_NOT_NULL(parallelGather_->pendingOutput);
+    parallelGather_->pendingOutputOffset = 0;
+  }
+
+  RowVectorPtr result;
+  if (parallelGather_->pendingOutputOffset == 0 &&
+      parallelGather_->pendingOutput->size() == targetRows) {
+    // Zero-copy fast path when 'maxOutputRows' is unchanged: 'pendingOutput'
+    // was already reserved and allocated in scheduleParallelGatherBatch().
+    result = std::move(parallelGather_->pendingOutput);
+  } else {
+    // Fallback when caller varies 'maxOutputRows' across calls; only this path
+    // allocates a new combined RowVector.
+    ensureOutputFits(targetRows);
+    result = BaseVector::create<RowVector>(input_, targetRows, pool_);
+    vector_size_t copied{0};
+    while (copied < targetRows) {
+      if (parallelGather_->pendingOutput == nullptr) {
+        if (parallelGather_->pendingTasks.empty()) {
+          scheduleParallelGatherBatch(
+              static_cast<vector_size_t>(std::min<uint64_t>(
+                  numInputRows_ - parallelGather_->numDispatchedRows,
+                  targetRows - copied)));
+        }
+        parallelGather_->pendingOutput = popRawParallelGatherBatch();
+        VELOX_CHECK_NOT_NULL(parallelGather_->pendingOutput);
+        parallelGather_->pendingOutputOffset = 0;
+      }
+      const vector_size_t take{std::min<vector_size_t>(
+          parallelGather_->pendingOutput->size() -
+              parallelGather_->pendingOutputOffset,
+          targetRows - copied)};
+      result->copy(
+          parallelGather_->pendingOutput.get(),
+          copied,
+          parallelGather_->pendingOutputOffset,
+          take);
+      copied += take;
+      parallelGather_->pendingOutputOffset += take;
+      if (parallelGather_->pendingOutputOffset ==
+          parallelGather_->pendingOutput->size()) {
+        parallelGather_->pendingOutput.reset();
+        parallelGather_->pendingOutputOffset = 0;
+      }
+    }
+  }
+
+  numOutputRows_ += targetRows;
+  if (numOutputRows_ == numInputRows_) {
+    recordParallelGatherStats();
+  }
+  return result;
+}
+
+// Flushes accumulated counters once on merge completion to avoid per-batch
+// runtime-stat map lookups and keep ~SortBuffer() non-allocating.
+void SortBuffer::recordParallelGatherStats() {
+  if (!parallelGather_.has_value()) {
+    return;
+  }
+  if (parallelGather_->numBatches > 0) {
+    addThreadLocalRuntimeStat(
+        kNumParallelGatherBatches,
+        RuntimeCounter(
+            static_cast<int64_t>(parallelGather_->numBatches),
+            RuntimeCounter::Unit::kNone));
+    parallelGather_->numBatches = 0;
+  }
+  if (parallelGather_->cpuNanos > 0) {
+    addThreadLocalRuntimeStat(
+        kParallelGatherCpuNanos,
+        RuntimeCounter(
+            static_cast<int64_t>(parallelGather_->cpuNanos),
+            RuntimeCounter::Unit::kNanos));
+    parallelGather_->cpuNanos = 0;
+  }
+}
+
+// Invoked during SortBuffer::spill() memory reclamation: waits for in-flight
+// workers and frees pinned source batches in place while keeping gathered
+// output (or any deferred worker exception) intact for subsequent getOutput().
+void SortBuffer::reclaimPendingGatherMemory() noexcept {
+  if (!parallelGather_.has_value()) {
+    return;
+  }
+  for (auto& entry : parallelGather_->pendingTasks) {
+    if (entry.asyncTask == nullptr) {
+      continue;
+    }
+    try {
+      entry.asyncTask->move();
+      parallelGather_->cpuNanos += entry.asyncTask->prepareTiming().cpuNanos;
+    } catch (...) {
+      entry.error = std::current_exception();
+      entry.output.reset();
+    }
+    entry.asyncTask.reset();
+    entry.pinnedSources.clear();
+  }
+}
+
+void SortBuffer::drainPendingGatherTasks() noexcept {
+  if (!parallelGather_.has_value()) {
+    return;
+  }
+  // Use AsyncSource::close() to discard unstarted tasks without running them
+  // inline while still waiting for any actively executing worker before freeing
+  // 'output' and 'pinnedSources'. Kept strictly non-allocating because this
+  // runs from ~SortBuffer().
+  for (auto& entry : parallelGather_->pendingTasks) {
+    if (entry.asyncTask != nullptr) {
+      entry.asyncTask->close();
+      entry.asyncTask.reset();
+    }
+    entry.pinnedSources.clear();
+  }
+  parallelGather_.reset();
+}
+
 void SortBuffer::prepareOutputWithSpill() {
   VELOX_CHECK(hasSpilled());
-  if (spillMerger_ != nullptr) {
+  if (spillMerger_ != nullptr || parallelGather_.has_value()) {
     VELOX_CHECK(spillPartitionSet_.empty());
     return;
   }
@@ -431,5 +789,9 @@ void SortBuffer::prepareOutputWithSpill() {
   spillMerger_ = spillPartitionSet_.begin()->second->createOrderedReader(
       *spillConfig_, pool(), spillStats_);
   spillPartitionSet_.clear();
+  if (canParallelGatherMerge()) {
+    auto& state = parallelGather_.emplace();
+    state.numDispatchedRows = numOutputRows_;
+  }
 }
 } // namespace facebook::velox::exec
