@@ -201,11 +201,8 @@ std::unique_ptr<cudf::column> castTimestampColumns(
 const cudf::io::parquet::SchemaElement* findIntegerFilterColumn(
     std::span<const cudf::io::parquet::SchemaElement> schema,
     const std::string& name,
-    cudf::data_type type,
+    const Type& type,
     bool caseInsensitive) {
-  if (!cudf::is_integral(type) || !cudf::is_signed(type)) {
-    return nullptr;
-  }
   const auto isAscii = [](const std::string& columnName) {
     return functions::stringCore::isAscii(columnName.data(), columnName.size());
   };
@@ -234,7 +231,7 @@ const cudf::io::parquet::SchemaElement* findIntegerFilterColumn(
       !field->children_idx.empty()) {
     return nullptr;
   }
-  const auto width = cudf::size_of(type) * 8;
+  const auto width = type.cppSizeInBytes() * 8;
   if (field->logical_type.has_value()) {
     const auto& logicalType = *field->logical_type;
     const bool matches =
@@ -246,6 +243,51 @@ const cudf::io::parquet::SchemaElement* findIntegerFilterColumn(
   const bool matches = (field->type == ParquetType::INT32 && width == 32) ||
       (field->type == ParquetType::INT64 && width == 64);
   return matches ? field : nullptr;
+}
+
+bool allRowsMatchRange(
+    const cudf::io::parquet::RowGroup& group,
+    const std::string& name,
+    const common::Filter& range) {
+  const auto chunk =
+      std::ranges::find_if(group.columns, [&](const auto& column) {
+        const auto& path = column.meta_data.path_in_schema;
+        return path.size() == 1 && path.front() == name;
+      });
+  if (chunk == group.columns.end()) {
+    return false;
+  }
+  const auto& stats = chunk->meta_data.statistics;
+  if (stats.null_count.has_value()) {
+    if (*stats.null_count < 0 || *stats.null_count > group.num_rows) {
+      return false;
+    }
+    if (*stats.null_count == group.num_rows) {
+      return range.testNull();
+    }
+  }
+  if (stats.null_count.value_or(1) != 0 && !range.testNull()) {
+    return false;
+  }
+  const auto& lower = stats.min_value.has_value() ? stats.min_value : stats.min;
+  const auto& upper = stats.max_value.has_value() ? stats.max_value : stats.max;
+  using ParquetType = cudf::io::parquet::Type;
+  const auto width = chunk->meta_data.type == ParquetType::INT32 ? 4
+      : chunk->meta_data.type == ParquetType::INT64              ? 8
+                                                                 : 0;
+  if (width == 0 || !lower || !upper || lower->size() != width ||
+      upper->size() != width) {
+    return false;
+  }
+  const auto decode = [width](const auto& bytes) -> int64_t {
+    return width == 4
+        ? folly::Endian::little(folly::loadUnaligned<int32_t>(bytes.data()))
+        : folly::Endian::little(folly::loadUnaligned<int64_t>(bytes.data()));
+  };
+  const auto minimum = decode(*lower);
+  const auto maximum = decode(*upper);
+  return minimum <= maximum && range.testInt64(minimum) &&
+      range.testInt64(maximum);
 }
 
 } // namespace
@@ -324,17 +366,18 @@ CudfSplitReader::CudfSplitReader(
   }
   VELOX_DCHECK_EQ(readColumnNames_.size(), readColumnTypes_.size());
   if (dynamicFilters) {
-    const auto filterRowType = ROW(readColumnNames_, readColumnTypes_);
     for (const auto& [field, filter] : *dynamicFilters) {
-      auto name = field.baseName();
-      const auto index = filterRowType->getChildIdxIfExists(name);
-      if (!index) {
+      if (!filter || field.path().size() != 1) {
         continue;
       }
-      if (auto type = tryVeloxToCudfDataType(filterRowType->childAt(*index))) {
-        readerDynamicFilters_.emplace_back(std::move(name), *type, filter);
+      const auto it = std::ranges::find(readColumnNames_, field.baseName());
+      if (it != readColumnNames_.end() &&
+          readColumnTypes_[it - readColumnNames_.begin()]->isIntegral()) {
+        readerDynamicFilters_.emplace(field.clone(), filter);
       }
     }
+    completeDynamicFilters_ =
+        readerDynamicFilters_.size() == dynamicFilters->size();
   }
   baseReaderOpts_.setDataIoStats(ioStatistics_);
   baseReaderOpts_.setMetadataIoStats(ioStatistics_);
@@ -919,81 +962,63 @@ void CudfSplitReader::classifyDynamicRowGroups() {
     return;
   }
   const auto& metadata = fileMetaDatas_.front();
-  dynamicRowGroups_.assign(metadata.row_groups.size(), RowGroupMatch::kAll);
-  for (const auto& [name, type, filter] : readerDynamicFilters_) {
-    const auto* column = findIntegerFilterColumn(
-        metadata.schema, name, type, caseInsensitiveColumnNames_);
-    if (column == nullptr) {
-      // An unavailable predicate cannot prove all rows match, but other
-      // predicates can still reject row groups independently.
-      std::ranges::replace(
-          dynamicRowGroups_, RowGroupMatch::kAll, RowGroupMatch::kSome);
+  // cuDF may include a group outside the host's byte-range selection. Such a
+  // group has not been tested and cannot qualify for the all-rows shortcut.
+  dynamicRowGroups_.assign(metadata.row_groups.size(), RowGroupMatch::kSome);
+  const auto candidates = splitRowGroupIndices();
+  auto prepared = prepareRowGroupPruningFilters(
+      readerDynamicFilters_, *ROW(readColumnNames_, readColumnTypes_));
+  // The host test uses the first matching name. A dynamic predicate must
+  // also agree with the decoded column's identity and integer width.
+  HostRowGroupPruningFilters filters;
+  for (auto& column : prepared.columns) {
+    const auto* field = findIntegerFilterColumn(
+        metadata.schema,
+        column.name,
+        *column.type,
+        caseInsensitiveColumnNames_);
+    if (field != nullptr) {
+      column.name = field->name;
+      filters.columns.push_back(std::move(column));
+    }
+  }
+  if (std::ranges::any_of(filters.columns, [](const auto& column) {
+        return column.filter->kind() == common::FilterKind::kAlwaysFalse;
+      })) {
+    for (auto group : candidates) {
+      dynamicRowGroups_[group] = RowGroupMatch::kNone;
+    }
+    return;
+  }
+
+  // Both static and dynamic predicates use the same host statistics test.
+  const auto pruning = pruneRowGroupsWithStatistics(
+      fileMetaDatas_,
+      {candidates},
+      filters,
+      /*caseInsensitiveColumnNames=*/false);
+  for (auto group : pruning.prunedRowGroupIndices.front()) {
+    dynamicRowGroups_[group] = RowGroupMatch::kNone;
+  }
+
+  // Only a contiguous range can prove that every value between two matching
+  // endpoints also passes. An IN list, for example, can have gaps.
+  if (!completeDynamicFilters_ ||
+      filters.columns.size() != readerDynamicFilters_.size() ||
+      !std::ranges::all_of(filters.columns, [](const auto& column) {
+        return column.filter->kind() == common::FilterKind::kBigintRange;
+      })) {
+    return;
+  }
+  for (auto group : candidates) {
+    if (dynamicRowGroups_[group] == RowGroupMatch::kNone) {
       continue;
     }
-    for (size_t groupIndex = 0; groupIndex < metadata.row_groups.size();
-         ++groupIndex) {
-      auto& match = dynamicRowGroups_[groupIndex];
-      if (match == RowGroupMatch::kNone) {
-        continue;
-      }
-      const auto& group = metadata.row_groups[groupIndex];
-      if (filter->kind() == common::FilterKind::kAlwaysFalse) {
-        match = RowGroupMatch::kNone;
-        continue;
-      }
-      const auto chunk = std::find_if(
-          group.columns.begin(),
-          group.columns.end(),
-          [&](const auto& columnChunk) {
-            const auto& path = columnChunk.meta_data.path_in_schema;
-            return path.size() == 1 && path.front() == column->name;
-          });
-      if (chunk == group.columns.end() ||
-          filter->kind() != common::FilterKind::kBigintRange) {
-        match = RowGroupMatch::kSome;
-        continue;
-      }
-      const auto& stats = chunk->meta_data.statistics;
-      if (stats.null_count.has_value() && *stats.null_count == group.num_rows) {
-        if (!filter->testNull()) {
-          match = RowGroupMatch::kNone;
-        }
-        continue;
-      }
-      const auto& lower =
-          stats.min_value.has_value() ? stats.min_value : stats.min;
-      const auto& upper =
-          stats.max_value.has_value() ? stats.max_value : stats.max;
-      using ParquetType = cudf::io::parquet::Type;
-      const auto width = chunk->meta_data.type == ParquetType::INT32 ? 4
-          : chunk->meta_data.type == ParquetType::INT64              ? 8
-                                                                     : 0;
-      if (width == 0 || !lower || !upper || lower->size() != width ||
-          upper->size() != width) {
-        match = RowGroupMatch::kSome;
-        continue;
-      }
-      const auto decode = [width](const auto& bytes) -> int64_t {
-        return width == 4
-            ? folly::Endian::little(folly::loadUnaligned<int32_t>(bytes.data()))
-            : folly::Endian::little(
-                  folly::loadUnaligned<int64_t>(bytes.data()));
-      };
-      const auto minimum = decode(*lower);
-      const auto maximum = decode(*upper);
-      if (minimum > maximum) {
-        match = RowGroupMatch::kSome;
-        continue;
-      }
-      const auto& range = *filter->as<common::BigintRange>();
-      const bool hasNulls = stats.null_count.value_or(1) != 0;
-      if (!range.testInt64Range(minimum, maximum, hasNulls)) {
-        match = RowGroupMatch::kNone;
-      } else if (
-          !range.testInt64(minimum) || !range.testInt64(maximum) ||
-          (hasNulls && !range.testNull())) {
-        match = RowGroupMatch::kSome;
-      }
+    const auto& rowGroup = metadata.row_groups[group];
+    if (std::ranges::all_of(filters.columns, [&](const auto& column) {
+          return allRowsMatchRange(rowGroup, column.name, *column.filter);
+        })) {
+      dynamicRowGroups_[group] = RowGroupMatch::kAll;
     }
   }
 }
@@ -1097,6 +1122,20 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses(
   };
   const auto numCandidateRowGroups = countRowGroups(rowGroupIndices);
 
+  // A row group ruled out by both filters counts as a dynamic rejection.
+  const auto dropDynamic = [&](RowGroupIndicesBySplit& indices) {
+    int64_t skipped{0};
+    if (!dynamicRowGroups_.empty()) {
+      for (auto& groups : indices) {
+        skipped += std::erase_if(groups, [&](auto group) {
+          return dynamicRowGroups_[group] == RowGroupMatch::kNone;
+        });
+      }
+    }
+    return skipped;
+  };
+  int64_t numDynamicFilterSkippedRowGroups{0};
+
   // Filter row groups using column chunk statistics. The host decision made
   // while preparing the split drops the row groups it ruled out, and cuDF's
   // pass is skipped when the host decided every filter on the remaining row
@@ -1120,10 +1159,14 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses(
       }
     };
     bool hostDecided{false};
-    if (hostPruning_.has_value()) {
+    if (hostPruning_.has_value() || !dynamicRowGroups_.empty()) {
       auto hostLeft = rowGroupIndices;
-      dropHostPruned(hostLeft);
-      hostDecided = hostPruning_->complete || countRowGroups(hostLeft) == 0;
+      numDynamicFilterSkippedRowGroups = dropDynamic(hostLeft);
+      if (hostPruning_.has_value()) {
+        dropHostPruned(hostLeft);
+      }
+      hostDecided = (hostPruning_ && hostPruning_->complete) ||
+          countRowGroups(hostLeft) == 0;
       if (hostDecided) {
         rowGroupIndices = std::move(hostLeft);
       }
@@ -1132,36 +1175,32 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses(
       statsTestedStrides_ = numCandidateRowGroups;
       rowGroupIndices = splitReader_->filter_row_groups_with_stats(
           rowGroupIndices, readerOptions_, stream_);
+      dropDynamic(rowGroupIndices);
       if (hostPruning_.has_value()) {
         dropHostPruned(rowGroupIndices);
       }
     }
+  } else {
+    numDynamicFilterSkippedRowGroups = dropDynamic(rowGroupIndices);
   }
 
-  size_t numDynamicFilterSkippedRowGroups{0};
   if (!dynamicRowGroups_.empty()) {
-    // Groups excluded by the split or by static filters cannot require a
-    // dynamic row check on the remaining data.
-    dynamicFiltersSatisfied_ = true;
-    for (auto& groups : rowGroupIndices) {
-      numDynamicFilterSkippedRowGroups +=
-          std::erase_if(groups, [&](auto group) {
-            return dynamicRowGroups_[group] == RowGroupMatch::kNone;
-          });
-      if (std::ranges::any_of(groups, [&](auto group) {
-            return dynamicRowGroups_[group] == RowGroupMatch::kSome;
-          })) {
-        dynamicFiltersSatisfied_ = false;
-      }
-    }
+    dynamicFiltersSatisfied_ =
+        completeDynamicFilters_ &&
+        std::ranges::none_of(
+            rowGroupIndices | std::views::join, [&](auto group) {
+              return dynamicRowGroups_[group] == RowGroupMatch::kSome;
+            });
   }
   const auto numRowGroups = countRowGroups(rowGroupIndices);
   runtimeStats.skippedStrides += numCandidateRowGroups - numRowGroups;
   runtimeStats.processedStrides += numRowGroups;
   if (ioStats_) {
-    ioStats_->addCounter(
-        kDynamicFilterSkippedRowGroups,
-        RuntimeCounter(numDynamicFilterSkippedRowGroups));
+    if (!dynamicRowGroups_.empty()) {
+      ioStats_->addCounter(
+          kDynamicFilterSkippedRowGroups,
+          RuntimeCounter(numDynamicFilterSkippedRowGroups));
+    }
     ioStats_->addCounter(kSelectedRowGroups, RuntimeCounter(numRowGroups));
   }
 
