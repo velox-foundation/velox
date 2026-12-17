@@ -63,16 +63,38 @@ class StoredValueFilterTest : public testing::Test {
   }
 };
 
-TEST_F(StoredValueFilterTest, needsStoredValueFilter) {
-  EXPECT_FALSE(needsStoredValueFilter(*DECIMAL(7, 2), *DECIMAL(10, 2)));
-  EXPECT_FALSE(needsStoredValueFilter(*INTEGER(), *DECIMAL(10, 0)));
-  EXPECT_FALSE(needsStoredValueFilter(*INTEGER(), *BIGINT()));
-  EXPECT_FALSE(needsStoredValueFilter(*INTEGER(), *DOUBLE()));
-  EXPECT_TRUE(needsStoredValueFilter(*DECIMAL(7, 2), *DECIMAL(12, 4)));
-  EXPECT_TRUE(needsStoredValueFilter(*INTEGER(), *DECIMAL(12, 2)));
-  EXPECT_TRUE(needsStoredValueFilter(*DECIMAL(7, 2), *DECIMAL(20, 2)));
-  EXPECT_FALSE(needsStoredValueFilter(*DECIMAL(38, 18), *DECIMAL(38, 2)));
-  EXPECT_FALSE(needsStoredValueFilter(*DECIMAL(20, 4), *DECIMAL(10, 2)));
+TEST_F(StoredValueFilterTest, storedValueTranslation) {
+  const auto translation = [](const TypePtr& fileType,
+                              const TypePtr& readType) {
+    return storedValueTranslation(*fileType, *readType);
+  };
+  using T = StoredValueTranslation;
+  // The values read are the stored values.
+  EXPECT_EQ(translation(DECIMAL(7, 2), DECIMAL(10, 2)), T::kNotNeeded);
+  EXPECT_EQ(translation(DECIMAL(20, 2), DECIMAL(22, 2)), T::kNotNeeded);
+  EXPECT_EQ(translation(INTEGER(), DECIMAL(10, 0)), T::kNotNeeded);
+  EXPECT_EQ(translation(INTEGER(), BIGINT()), T::kNotNeeded);
+  EXPECT_EQ(translation(INTEGER(), DOUBLE()), T::kNotNeeded);
+  // The values read are wider: a larger scale or a long decimal.
+  EXPECT_EQ(translation(DECIMAL(7, 2), DECIMAL(12, 4)), T::kNeeded);
+  EXPECT_EQ(translation(INTEGER(), DECIMAL(12, 2)), T::kNeeded);
+  EXPECT_EQ(translation(DECIMAL(7, 2), DECIMAL(20, 2)), T::kNeeded);
+  EXPECT_EQ(translation(BIGINT(), DECIMAL(25, 0)), T::kNeeded);
+  EXPECT_EQ(translation(DECIMAL(20, 2), DECIMAL(22, 4)), T::kNeeded);
+  // The values read are narrower: a smaller scale or a short decimal read from
+  // a long decimal.
+  EXPECT_EQ(translation(DECIMAL(38, 18), DECIMAL(38, 2)), T::kNotPossible);
+  EXPECT_EQ(translation(DECIMAL(20, 4), DECIMAL(10, 2)), T::kNotPossible);
+  EXPECT_EQ(translation(DECIMAL(20, 2), DECIMAL(18, 2)), T::kNotPossible);
+  EXPECT_EQ(translation(DECIMAL(20, 2), DECIMAL(18, 4)), T::kNotPossible);
+}
+
+TEST_F(StoredValueFilterTest, translationNotNeededOrNotPossible) {
+  const auto filter = Filter::greaterThanOrEqual(0);
+  VELOX_ASSERT_THROW(
+      toStoredValueFilter(*filter, *DECIMAL(7, 2), *DECIMAL(10, 2)), "");
+  VELOX_ASSERT_THROW(
+      toStoredValueFilter(*filter, *DECIMAL(20, 2), *DECIMAL(18, 2)), "");
 }
 
 TEST_F(StoredValueFilterTest, bigintRange) {

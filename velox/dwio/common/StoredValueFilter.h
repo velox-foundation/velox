@@ -21,18 +21,32 @@
 
 namespace facebook::velox::dwio::common {
 
+/// Whether a filter on the values read of a column must be translated to
+/// apply to the stored values, see storedValueTranslation().
+enum class StoredValueTranslation {
+  /// The values read are the stored values, so the filter applies to them.
+  kNotNeeded,
+  /// The values read are wider than the stored values. toStoredValueFilter()
+  /// translates the filter.
+  kNeeded,
+  /// The values read are narrower than the stored values, e.g. a smaller scale
+  /// that a reader such as ORC rescales per value. No filter on the stored
+  /// values is equivalent, so a statistics check must skip the filter.
+  kNotPossible,
+};
+
 /// A reader returns a stored integer v of a column of 'fileType' read as the
 /// decimal 'readType' as v * 10^k, where k is the scale of 'readType' minus the
-/// scale of 'fileType' (0 for integers). Returns true if a filter on the values
-/// read must be translated to apply to the stored values, i.e. if k > 0 or the
-/// read values are wider than the stored values. Returns false if k < 0: a
-/// reader that reads a smaller scale rescales each value, and a filter on the
-/// values read has no equivalent on the stored values.
-bool needsStoredValueFilter(const Type& fileType, const Type& readType);
+/// scale of 'fileType' (0 for integers). Returns kNeeded if k > 0 or a short
+/// decimal or an integer is read as a long decimal, and kNotPossible if k < 0
+/// or a long decimal is read as a short decimal.
+StoredValueTranslation storedValueTranslation(
+    const Type& fileType,
+    const Type& readType);
 
 /// Returns a filter on the stored values of a column of 'fileType' that passes
 /// the same rows as 'filter' passes on these values read as 'readType'.
-/// Requires needsStoredValueFilter(fileType, readType).
+/// Requires storedValueTranslation(fileType, readType) to be kNeeded.
 ///
 /// Returns nullptr if 'filter' has no equivalent on the stored values, e.g. a
 /// DoubleRange or a bloom filter.

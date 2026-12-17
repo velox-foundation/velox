@@ -37,7 +37,8 @@ void ParquetData::filterRowGroups(
     const common::ScanSpec& scanSpec,
     uint64_t /*rowsPerRowGroup*/,
     const dwio::common::StatsContext& writerContext,
-    FilterRowGroupsResult& result) {
+    FilterRowGroupsResult& result,
+    const Type* readType) {
   auto parquetStatsContext =
       reinterpret_cast<const ParquetStatsContext*>(&writerContext);
   if (type_->parquetType_.has_value() &&
@@ -59,16 +60,27 @@ void ParquetData::filterRowGroups(
   if (scanSpec.filter() || scanSpec.numMetadataFilters() > 0) {
     // The statistics are on the stored values. A filter without an equivalent
     // on them becomes nullptr, which the statistics do not test.
+    const auto translation = readType == nullptr
+        ? dwio::common::StoredValueTranslation::kNotNeeded
+        : dwio::common::storedValueTranslation(*type_->type(), *readType);
     std::vector<std::unique_ptr<common::Filter>> storedValueFilters;
     const auto statsFilter =
         [&](const common::Filter* filter) -> const common::Filter* {
-      if (filter == nullptr || storedValueFilterType_ == nullptr) {
-        return filter;
+      switch (translation) {
+        case dwio::common::StoredValueTranslation::kNotNeeded:
+          return filter;
+        case dwio::common::StoredValueTranslation::kNotPossible:
+          return nullptr;
+        case dwio::common::StoredValueTranslation::kNeeded:
+          if (filter == nullptr) {
+            return nullptr;
+          }
+          storedValueFilters.push_back(
+              dwio::common::toStoredValueFilter(
+                  *filter, *type_->type(), *readType));
+          return storedValueFilters.back().get();
       }
-      storedValueFilters.push_back(
-          dwio::common::toStoredValueFilter(
-              *filter, *type_->type(), *storedValueFilterType_));
-      return storedValueFilters.back().get();
+      VELOX_UNREACHABLE();
     };
     const auto* filter = statsFilter(scanSpec.filter());
     std::vector<const common::Filter*> metadataFilters;

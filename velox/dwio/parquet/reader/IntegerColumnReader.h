@@ -40,17 +40,27 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
             std::move(fileType)),
         needsStoredValueFilter_(
             !isUnsigned() &&
-            dwio::common::needsStoredValueFilter(
+            dwio::common::storedValueTranslation(
                 *fileType_->type(),
-                *requestedType_)) {
-    if (needsStoredValueFilter_) {
-      formatData_->as<ParquetData>().setStoredValueFilterType(requestedType_);
-    }
+                *requestedType_) ==
+                dwio::common::StoredValueTranslation::kNeeded) {}
+
+  void filterRowGroups(
+      uint64_t rowGroupSize,
+      const dwio::common::StatsContext& context,
+      dwio::common::FormatData::FilterRowGroupsResult& result) const override {
+    // The statistics are on the stored values. Unsigned integers are read as
+    // the stored values, see getUnsignedIntValues().
+    formatData_->as<ParquetData>().filterRowGroups(
+        *scanSpec_,
+        rowGroupSize,
+        context,
+        result,
+        isUnsigned() ? nullptr : requestedType_.get());
   }
 
   void resetFilterCaches() override {
     SelectiveIntegerColumnReader::resetFilterCaches();
-    storedValueFilterSource_ = nullptr;
     storedValueFilter_.reset();
   }
 
@@ -132,10 +142,11 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
         !*logicalType->INTEGER()->isSigned();
   }
 
-  // Returns the translation of 'filter' to the stored values. Translates only
+  // Returns the translation of 'filter', the filter of the scan spec, to the
+  // stored values. Translates once until resetFilterCaches(), which is called
   // when the filter of the scan spec changes.
   const common::Filter* storedValueFilter(const common::Filter& filter) {
-    if (&filter != storedValueFilterSource_) {
+    if (storedValueFilter_ == nullptr) {
       storedValueFilter_ = dwio::common::toStoredValueFilter(
           filter, *fileType_->type(), *requestedType_);
       if (storedValueFilter_ == nullptr) {
@@ -146,7 +157,6 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
             fileType_->type()->toString(),
             requestedType_->toString());
       }
-      storedValueFilterSource_ = &filter;
     }
     return storedValueFilter_.get();
   }
@@ -210,12 +220,10 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
       }
     }
   }
-  // True if the requested type reads the stored values as different numbers,
-  // see dwio::common::needsStoredValueFilter(). False for unsigned integers:
+  // True if the requested type reads the stored values as wider numbers, see
+  // dwio::common::storedValueTranslation(). False for unsigned integers:
   // getUnsignedIntValues() does not rescale them.
   const bool needsStoredValueFilter_;
-  // The scan spec filter that 'storedValueFilter_' translates.
-  const common::Filter* storedValueFilterSource_{nullptr};
   std::unique_ptr<common::Filter> storedValueFilter_;
 };
 

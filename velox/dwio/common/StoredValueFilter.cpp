@@ -373,34 +373,39 @@ std::unique_ptr<Filter> mapFilter(
 
 } // namespace
 
-bool needsStoredValueFilter(const Type& fileType, const Type& readType) {
+StoredValueTranslation storedValueTranslation(
+    const Type& fileType,
+    const Type& readType) {
   if (!readType.isDecimal() ||
       !(fileType.isDecimal() || fileType.isBigint() || fileType.isInteger() ||
         fileType.isSmallint() || fileType.isTinyint())) {
-    return false;
+    return StoredValueTranslation::kNotNeeded;
   }
   const int32_t fileScale =
       fileType.isDecimal() ? getDecimalPrecisionScale(fileType).second : 0;
   const int32_t readScale = getDecimalPrecisionScale(readType).second;
-  // A reader that reads a smaller scale, e.g. ORC, rescales each value, so a
-  // filter on the values read has no equivalent on the stored values.
-  if (readScale < fileScale) {
-    return false;
+  if (readScale < fileScale ||
+      (fileType.isLongDecimal() && readType.isShortDecimal())) {
+    return StoredValueTranslation::kNotPossible;
   }
-  return readScale != fileScale ||
-      fileType.isLongDecimal() != readType.isLongDecimal();
+  if (readScale > fileScale ||
+      (readType.isLongDecimal() && !fileType.isLongDecimal())) {
+    return StoredValueTranslation::kNeeded;
+  }
+  return StoredValueTranslation::kNotNeeded;
 }
 
 std::unique_ptr<filters::Filter> toStoredValueFilter(
     const filters::Filter& filter,
     const Type& fileType,
     const Type& readType) {
-  VELOX_CHECK(needsStoredValueFilter(fileType, readType));
+  VELOX_CHECK(
+      storedValueTranslation(fileType, readType) ==
+      StoredValueTranslation::kNeeded);
   const int32_t fileScale =
       fileType.isDecimal() ? getDecimalPrecisionScale(fileType).second : 0;
   const int32_t scaleIncrease =
       getDecimalPrecisionScale(readType).second - fileScale;
-  VELOX_CHECK_GE(scaleIncrease, 0);
   VELOX_CHECK_LE(scaleIncrease, LongDecimalType::kMaxPrecision);
   return mapFilter(
       StoredValueMapper(

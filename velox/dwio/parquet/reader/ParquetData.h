@@ -97,17 +97,23 @@ class ParquetData : public dwio::common::FormatData {
       const common::ScanSpec& scanSpec,
       uint64_t rowsPerRowGroup,
       const dwio::common::StatsContext& writerContext,
-      FilterRowGroupsResult&) override;
+      FilterRowGroupsResult& result) override {
+    filterRowGroups(scanSpec, rowsPerRowGroup, writerContext, result, nullptr);
+  }
+
+  /// Same as above. If 'readType' is not nullptr, the column values are read
+  /// as 'readType', and the filters, which are on the values read, are
+  /// translated to the stored values that the statistics are on, see
+  /// dwio::common::storedValueTranslation().
+  void filterRowGroups(
+      const common::ScanSpec& scanSpec,
+      uint64_t rowsPerRowGroup,
+      const dwio::common::StatsContext& writerContext,
+      FilterRowGroupsResult& result,
+      const Type* readType);
 
   PageReader* reader() const {
     return reader_.get();
-  }
-
-  /// Sets the type the column values are read as if a filter on them must be
-  /// translated to the stored values, see
-  /// dwio::common::needsStoredValueFilter().
-  void setStoredValueFilterType(TypePtr type) {
-    storedValueFilterType_ = std::move(type);
   }
 
   // Reads null flags for 'numValues' next top level rows. The first
@@ -248,7 +254,6 @@ class ParquetData : public dwio::common::FormatData {
   int64_t rowsInRowGroup_;
   dwio::common::ColumnRuntimeStats& stats_;
   const tz::TimeZone* sessionTimezone_;
-  TypePtr storedValueFilterType_;
   std::unique_ptr<PageReader> reader_;
 
   // Nulls derived from leaf repdefs for non-leaf readers.

@@ -1894,6 +1894,34 @@ TEST_F(ParquetReaderWideningTest, decimalShortToLongWideningWithFilter) {
               {500'000'000, 1'000'000'000}, DECIMAL(10, 7))));
 }
 
+// A short decimal read as a long decimal at the same scale: the decoder tests
+// int64 values, which an IN list or a MultiRange on int128 values does not.
+TEST_F(ParquetReaderWideningTest, decimalShortToLongWideningWithValuesFilter) {
+  auto writeData = makeNamedRowVector(
+      "col",
+      makeNullableFlatVector<int64_t>(
+          {-1'000, std::nullopt, 0, 5'000, 10'000}, DECIMAL(5, 2)));
+  const auto readType = DECIMAL(20, 2);
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", readType),
+      common::createHugeintValues({-1'000, 5'000, 7}, /*nullAllowed=*/false),
+      makeNamedRowVector(
+          "col", makeFlatVector<int128_t>({-1'000, 5'000}, readType)));
+  std::vector<std::unique_ptr<Filter>> ranges;
+  ranges.push_back(Filter::lessThanHugeint(0));
+  ranges.push_back(Filter::greaterThanOrEqualHugeint(int128_t(10'000)));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", readType),
+      std::make_unique<common::MultiRange>(
+          std::move(ranges), /*nullAllowed=*/true),
+      makeNamedRowVector(
+          "col",
+          makeNullableFlatVector<int128_t>(
+              {-1'000, std::nullopt, 10'000}, readType)));
+}
+
 TEST_F(ParquetReaderWideningTest, decimalLongToLongWideningWithFilter) {
   auto writeData = makeNamedRowVector(
       "col",
