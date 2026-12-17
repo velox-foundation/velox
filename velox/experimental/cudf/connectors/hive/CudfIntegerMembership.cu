@@ -43,20 +43,21 @@ constexpr double kDesiredLoadFactor = 0.5;
 
 template <FilterKind kind, typename Fn>
 void dispatchSignedInteger(cudf::data_type type, Fn&& fn) {
-  // Even a full INT16 domain fits in an 8 KiB bitmap.
-  if constexpr (kind != FilterKind::kHash) {
-    if (type.id() == cudf::type_id::INT8) {
-      return fn.template operator()<int8_t>();
-    }
-    if (type.id() == cudf::type_id::INT16) {
-      return fn.template operator()<int16_t>();
-    }
-  }
   switch (type.id()) {
     case cudf::type_id::INT32:
       return fn.template operator()<int32_t>();
     case cudf::type_id::INT64:
       return fn.template operator()<int64_t>();
+    case cudf::type_id::INT8:
+      if constexpr (kind != FilterKind::kHash) {
+        return fn.template operator()<int8_t>();
+      }
+      [[fallthrough]];
+    case cudf::type_id::INT16:
+      if constexpr (kind != FilterKind::kHash) {
+        return fn.template operator()<int16_t>();
+      }
+      [[fallthrough]];
     default:
       if constexpr (kind == FilterKind::kHash) {
         CUDF_FAIL("Integer hash membership requires INT32 or INT64");
