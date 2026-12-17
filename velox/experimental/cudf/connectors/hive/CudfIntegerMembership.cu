@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -25,16 +26,17 @@
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
-#include <cuda/buffer>
 #include <cuda/iterator>
 #include <thrust/transform.h>
 
 #include <algorithm>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace facebook::velox::cudf_velox::connector::hive {
 namespace {
+
 enum class FilterKind { kRange, kBitmap, kHash };
 
 constexpr double kDesiredLoadFactor = 0.5;
@@ -56,7 +58,11 @@ void dispatchSignedInteger(cudf::data_type type, Fn&& fn) {
     case cudf::type_id::INT64:
       return fn.template operator()<int64_t>();
     default:
-      CUDF_FAIL("Unsupported input type for integer membership");
+      if constexpr (kind == FilterKind::kHash) {
+        CUDF_FAIL("Integer hash membership requires INT32 or INT64");
+      } else {
+        CUDF_FAIL("Integer membership requires a signed integer column");
+      }
   }
 }
 
@@ -81,74 +87,81 @@ bool* prepareMask(
   return mask->mutable_view().data<bool>();
 }
 
-template <typename T, FilterKind kind>
+// Apply the same slice offset, NULL policy and intersection rules to every
+// representation. A previously rejected row stays rejected even if it is NULL.
+template <typename T, typename Predicate>
 struct IntegerMembership {
   const T* values;
   const cudf::bitmask_type* nulls;
   cudf::size_type offset;
-  const void* filter;
-  cudf::size_type filterSize;
-  int64_t minimum;
-  int64_t maximum;
   bool nullAllowed;
-  bool* mask;
-  bool initialize;
+  const bool* previous;
+  Predicate contains;
 
   __device__ bool operator()(cudf::size_type row) const {
-    if (!initialize && !mask[row]) {
+    if (previous && !previous[row]) {
       return false;
     }
     if (nulls && !cudf::bit_is_set(nulls, row + offset)) {
       return nullAllowed;
     }
-    if constexpr (kind == FilterKind::kRange) {
-      return values[row] >= minimum && values[row] <= maximum;
-    } else {
-      const auto index =
-          static_cast<uint64_t>(values[row]) - static_cast<uint64_t>(minimum);
-      const auto* bitmap = static_cast<const uint32_t*>(filter);
-      return index < static_cast<uint64_t>(filterSize) * 32 &&
-          (bitmap[index / 32] & (uint32_t{1} << (index % 32))) != 0;
-    }
+    return contains(values[row]);
   }
 };
 
-template <FilterKind kind>
+template <typename T, typename Predicate>
 void applyIntegerFilter(
     const cudf::column_view& input,
-    const cudf::column_view& filter,
-    int64_t minimum,
-    int64_t maximum,
+    Predicate contains,
     bool nullAllowed,
     std::unique_ptr<cudf::column>& mask,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
   const bool initialize = !mask;
   auto* output = prepareMask(input.size(), mask, stream, mr);
-  dispatchSignedInteger<kind>(input.type(), [&]<typename T>() {
-    const void* filterData = nullptr;
-    if constexpr (kind == FilterKind::kBitmap) {
-      filterData = filter.data<uint32_t>();
-    }
-    auto rows = cuda::counting_iterator<cudf::size_type>{0};
-    thrust::transform(
-        rmm::exec_policy_nosync(stream, get_temp_mr()),
-        rows,
-        rows + input.size(),
-        output,
-        IntegerMembership<T, kind>{
-            input.data<T>(),
-            input.null_mask(),
-            input.offset(),
-            filterData,
-            filter.size(),
-            minimum,
-            maximum,
-            nullAllowed,
-            output,
-            initialize});
-  });
+  auto rows = cuda::counting_iterator<cudf::size_type>{0};
+  thrust::transform(
+      rmm::exec_policy_nosync(stream, get_temp_mr()),
+      rows,
+      rows + input.size(),
+      output,
+      IntegerMembership<T, Predicate>{
+          input.data<T>(),
+          input.null_mask(),
+          input.offset(),
+          nullAllowed,
+          initialize ? nullptr : output,
+          contains});
 }
+
+struct RangeMembership {
+  int64_t lower;
+  int64_t upper;
+
+  __device__ bool operator()(int64_t value) const {
+    return value >= lower && value <= upper;
+  }
+};
+
+struct BitmapMembership {
+  const cudf::bitmask_type* words;
+  cudf::size_type numWords;
+  int64_t minimum;
+
+  __device__ bool operator()(int64_t value) const {
+    if (value < minimum) {
+      return false;
+    }
+    // The distance between signed keys can exceed INT64_MAX. Only the
+    // position within a word is narrowed to cuDF's 32-bit bit index.
+    constexpr auto kWordBits = cudf::detail::size_in_bits<cudf::bitmask_type>();
+    const auto index =
+        static_cast<uint64_t>(value) - static_cast<uint64_t>(minimum);
+    const auto word = index / kWordBits;
+    return word < static_cast<uint64_t>(numWords) &&
+        cudf::bit_is_set(words + word, index % kWordBits);
+  }
+};
 
 template <typename Key>
 using IntegerSet = cuco::static_set<
@@ -159,28 +172,16 @@ using IntegerSet = cuco::static_set<
     cuco::linear_probing<1, cuco::default_hash_function<Key>>,
     rmm::mr::polymorphic_allocator<Key>>;
 
-template <typename T, typename SetRef>
+template <typename Key, typename SetRef>
 struct HashMembership {
-  const T* values;
-  const cudf::bitmask_type* nulls;
-  cudf::size_type offset;
   SetRef set;
-  T emptyKey;
-  bool nullAllowed;
-  bool* mask;
-  bool initialize;
+  Key emptyKey;
 
-  __device__ bool operator()(cudf::size_type row) const {
-    if (!initialize && !mask[row]) {
-      return false;
-    }
-    if (nulls && !cudf::bit_is_set(nulls, row + offset)) {
-      return nullAllowed;
-    }
-    const auto key = values[row];
+  __device__ bool operator()(Key key) const {
     return key != emptyKey && set.contains(key);
   }
 };
+
 } // namespace
 
 struct CudfIntegerHashSet::Impl {
@@ -206,16 +207,14 @@ CudfIntegerHashSet::CudfIntegerHashSet(
     rmm::device_async_resource_ref mr)
     : impl_(std::make_unique<Impl>()) {
   CUDF_EXPECTS(
-      std::is_sorted(values.begin(), values.end()),
-      "Integer hash keys must be sorted");
+      std::ranges::is_sorted(values), "Integer hash keys must be sorted");
   impl_->type = type;
   dispatchSignedInteger<FilterKind::kHash>(type, [&]<typename Key>() {
     std::vector<Key> keys;
     keys.reserve(values.size());
     Key emptyKey = std::numeric_limits<Key>::min();
     for (auto value : values) {
-      if (value < std::numeric_limits<Key>::min() ||
-          value > std::numeric_limits<Key>::max()) {
+      if (!std::in_range<Key>(value)) {
         continue;
       }
       keys.push_back(static_cast<Key>(value));
@@ -237,14 +236,8 @@ CudfIntegerHashSet::CudfIntegerHashSet(
         rmm::mr::polymorphic_allocator<Key>{mr},
         stream);
     if (!keys.empty()) {
-      cuda::device_buffer<Key> deviceKeys(
-          stream, get_temp_mr(), keys.size(), cuda::no_init);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(
-          deviceKeys.data(),
-          keys.data(),
-          keys.size() * sizeof(Key),
-          cudaMemcpyHostToDevice,
-          stream.get()));
+      auto deviceKeys =
+          cudf::detail::make_device_buffer_async(keys, stream, tempMrs());
       set->insert_async(deviceKeys.begin(), deviceKeys.end(), stream);
     }
     // cuco initializes even an empty set asynchronously. A different stream
@@ -262,25 +255,16 @@ void CudfIntegerHashSet::apply(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) const {
   CUDF_EXPECTS(input.type() == impl_->type, "Integer hash probe type mismatch");
-  const bool initialize = !mask;
-  auto* output = prepareMask(input.size(), mask, stream, mr);
   dispatchSignedInteger<FilterKind::kHash>(input.type(), [&]<typename Key>() {
     auto ref = impl_->storage<Key>()->ref(cuco::contains);
-    auto rows = cuda::counting_iterator<cudf::size_type>{0};
-    thrust::transform(
-        rmm::exec_policy_nosync(stream, get_temp_mr()),
-        rows,
-        rows + input.size(),
-        output,
+    applyIntegerFilter<Key>(
+        input,
         HashMembership<Key, decltype(ref)>{
-            input.data<Key>(),
-            input.null_mask(),
-            input.offset(),
-            ref,
-            static_cast<Key>(impl_->emptyKey),
-            nullAllowed,
-            output,
-            initialize});
+            ref, static_cast<Key>(impl_->emptyKey)},
+        nullAllowed,
+        mask,
+        stream,
+        mr);
   });
 }
 
@@ -293,10 +277,13 @@ void applyIntegerBitmapToMask(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
   CUDF_EXPECTS(
-      filter.type().id() == cudf::type_id::UINT32,
-      "Integer bitmap must contain UINT32 words");
-  applyIntegerFilter<FilterKind::kBitmap>(
-      input, filter, minimum, 0, nullAllowed, mask, stream, mr);
+      filter.type().id() == cudf::type_id::UINT32 && !filter.nullable(),
+      "Integer bitmap must contain non-nullable UINT32 words");
+  const BitmapMembership contains{
+      filter.data<cudf::bitmask_type>(), filter.size(), minimum};
+  dispatchSignedInteger<FilterKind::kBitmap>(input.type(), [&]<typename T>() {
+    applyIntegerFilter<T>(input, contains, nullAllowed, mask, stream, mr);
+  });
 }
 
 void applyIntegerRangeToMask(
@@ -307,7 +294,10 @@ void applyIntegerRangeToMask(
     std::unique_ptr<cudf::column>& mask,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
-  applyIntegerFilter<FilterKind::kRange>(
-      input, {}, lower, upper, nullAllowed, mask, stream, mr);
+  dispatchSignedInteger<FilterKind::kRange>(input.type(), [&]<typename T>() {
+    applyIntegerFilter<T>(
+        input, RangeMembership{lower, upper}, nullAllowed, mask, stream, mr);
+  });
 }
+
 } // namespace facebook::velox::cudf_velox::connector::hive

@@ -30,11 +30,11 @@ namespace facebook::velox::cudf_velox::connector::hive {
 
 /// Owns an INT32 or INT64 GPU hash set reused across probe batches.
 /// Use a bitmap for INT8 and INT16 probes.
-/// Input values are sorted. Values outside the probe type are ignored.
 /// The construction stream and memory resource must outlive the set. cuco
 /// frees the storage on that stream. Finish all probes before destruction.
 class CudfIntegerHashSet {
  public:
+  /// Build from sorted keys, ignoring values outside the probe type.
   CudfIntegerHashSet(
       cudf::data_type type,
       const std::vector<int64_t>& values,
@@ -43,7 +43,8 @@ class CudfIntegerHashSet {
   ~CudfIntegerHashSet();
 
   /// Intersects an existing retention mask with the set, or creates a mask
-  /// when absent. Null input rows are retained if nullAllowed is true.
+  /// when absent. An existing mask must be non-nullable BOOL8 with one entry
+  /// per input row. A NULL can pass only when nullAllowed is true.
   void apply(
       const cudf::column_view& input,
       bool nullAllowed,
@@ -57,7 +58,8 @@ class CudfIntegerHashSet {
 };
 
 /// Intersects a non-nullable retention mask with an exact integer bitmap.
-/// UINT32 filter words are based at minimum. Creates the mask if absent.
+/// Bit zero of the non-nullable UINT32 words represents minimum. Creates
+/// the mask if absent.
 void applyIntegerBitmapToMask(
     const cudf::column_view& input,
     const cudf::column_view& filter,
