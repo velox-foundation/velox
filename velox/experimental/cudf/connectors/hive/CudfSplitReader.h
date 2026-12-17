@@ -40,7 +40,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -71,8 +70,7 @@ cudf::type_id constantTimestampType(
 
 class CudfSplitReader : public NvtxHelper {
  public:
-  /// Count row groups excluded by dynamic filters after split and static
-  /// pruning.
+  /// Count row groups excluded by dynamic filters after split pruning.
   static constexpr const char* kDynamicFilterSkippedRowGroups =
       "cudfDynamicFilterSkippedRowGroups";
 
@@ -94,7 +92,7 @@ class CudfSplitReader : public NvtxHelper {
       const std::shared_ptr<io::IoStatistics>& ioStatistics,
       const std::shared_ptr<IoStats>& ioStats,
       const cudf::ast::expression* subfieldFilterAst,
-      const common::SubfieldFilters* dynamicFilters = nullptr);
+      const common::SubfieldFilters* dynamicFilters);
 
   virtual ~CudfSplitReader();
 
@@ -154,11 +152,6 @@ class CudfSplitReader : public NvtxHelper {
   /// satisfy every captured dynamic predicate.
   bool dynamicFiltersSatisfied() const {
     return dynamicFiltersSatisfied_;
-  }
-
-  /// Returns the number of predicates captured for this reader's pruning.
-  size_t numDynamicFilters() const {
-    return readerDynamicFilters_.size();
   }
 
   /// Releases the reader, data source, parquet metadata and any pending
@@ -313,12 +306,18 @@ class CudfSplitReader : public NvtxHelper {
 
   std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
   memory::MemoryPool* pool_;
-  // The immutable integer bounds supplied when this reader was created.
-  std::vector<std::tuple<
-      std::string,
-      cudf::data_type,
-      std::shared_ptr<const common::Filter>>>
-      readerDynamicFilters_;
+  // Retain the predicates used to classify groups before handing cuDF the
+  // footer.
+  struct DynamicFilter {
+    std::string name;
+    cudf::data_type type;
+    std::shared_ptr<const common::Filter> filter;
+  };
+  std::vector<DynamicFilter> readerDynamicFilters_;
+
+  // An unprojected or unsupported field prevents skipping the row check.
+  bool completeDynamicFilters_{false};
+
   // Missing statistics leave a possible match and require row filtering.
   enum class RowGroupMatch : uint8_t { kNone, kSome, kAll };
   std::vector<RowGroupMatch> dynamicRowGroups_;
