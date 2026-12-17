@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <folly/OperationCancelled.h>
+#include <folly/ScopeGuard.h>
 #include <folly/Unit.h>
 #include <folly/init/Init.h>
 #include <velox/exec/Driver.h>
@@ -23,6 +24,7 @@
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/Cursor.h"
+#include "velox/exec/Limit.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Values.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
@@ -1101,6 +1103,45 @@ TEST_F(DriverTest, driverCreationThrow) {
   // Ensure execution threw correct error.
   VELOX_ASSERT_THROW(cursor->moveNext(), "Too many drivers");
   EXPECT_EQ(TaskState::kFailed, task->state());
+}
+
+TEST_F(DriverTest, filterSlotsFollowAdaptedPipeline) {
+  // Removing a redundant limit changes the operator count after planning.
+  auto& adapters = DriverFactory::adapters;
+  adapters.insert(
+      adapters.begin(),
+      DriverAdapter{
+          "removeLimit", {}, [](const DriverFactory& factory, Driver& driver) {
+            const auto operators = driver.operators();
+            VELOX_CHECK_EQ(operators.size(), 2);
+            VELOX_CHECK(operators.back()->is<Limit>());
+            factory.replaceOperators(driver, 1, 2, {});
+            return true;
+          }});
+  SCOPE_EXIT {
+    adapters.erase(adapters.begin());
+  };
+  auto rows = makeRowVector({makeFlatVector<int32_t>({1, 2})});
+  auto plan = PlanBuilder()
+                  .values({rows})
+                  .limit(/*offset=*/0, /*count=*/2, /*isPartial=*/false)
+                  .planFragment();
+  auto task = Task::create(
+      "adaptedSlots",
+      std::move(plan),
+      0,
+      core::QueryCtx::create(driverExecutor_.get()),
+      Task::ExecutionMode::kSerial);
+  ASSERT_NE(task->next(), nullptr);
+  bool visited = false;
+  task->testingVisitDrivers([&](Driver* driver) {
+    visited = true;
+    const auto operators = driver->operators();
+    ASSERT_EQ(operators.size(), 1);
+    EXPECT_EQ(driver->pushdownFilters()->size(), operators.size());
+  });
+  EXPECT_TRUE(visited);
+  EXPECT_EQ(task->next(), nullptr);
 }
 
 TEST_F(DriverTest, blockedNoFuture) {
