@@ -100,19 +100,7 @@ class CudfSplitReaderTest : public ::facebook::velox::cudf_velox::exec::test::
 TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
   auto properties = std::make_shared<config::ConfigBase>(
       std::unordered_map<std::string, std::string>{}, true);
-  ::facebook::velox::connector::ConnectorQueryCtx context(
-      pool_.get(),
-      pool_.get(),
-      properties.get(),
-      nullptr,
-      common::PrefixSortConfig{},
-      nullptr,
-      nullptr,
-      "query",
-      "task",
-      "scan",
-      0,
-      "");
+  auto context = makeConnectorQueryCtx(properties.get());
   FileHandleFactory files(
       std::make_unique<FileHandleCache>(1'000),
       std::make_unique<FileHandleGenerator>());
@@ -120,7 +108,8 @@ TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
                    const TypePtr& declaredType,
                    bool matches,
                    bool statistics = true,
-                   const std::vector<std::string>& physicalNames = {"c0"}) {
+                   const std::vector<std::string>& physicalNames = {"key"}) {
+    SCOPED_TRACE(::testing::PrintToString(physicalNames));
     SCOPED_TRACE(
         fmt::format(
             "file: {}, declared: {}",
@@ -136,7 +125,7 @@ TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
       auto table = with_arrow::toCudfTable(
           data, pool_.get(), stream, cudf::get_current_device_resource_ref());
       cudf::io::table_input_metadata metadata(table->view());
-      metadata.column_metadata[0].set_name("c0");
+      metadata.column_metadata[0].set_name("key");
       auto options =
           cudf::io::parquet_writer_options::builder(
               cudf::io::sink_info(file->getPath()), table->view())
@@ -145,30 +134,23 @@ TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
               .build();
       cudf::io::write_parquet(options, stream);
     }
-    auto rowType = ROW({"c0"}, {declaredType});
-    auto split =
-        CudfHiveConnectorSplitBuilder(file->getPath())
-            .connectorId(
-                ::facebook::velox::cudf_velox::exec::test::kCudfHiveConnectorId)
-            .build();
+    auto rowType = ROW({"key"}, {declaredType});
     common::SubfieldFilters filters;
     filters.emplace(
-        common::Subfield("c0"),
+        common::Subfield("key"),
         std::make_shared<common::BigintRange>(1, 3, false));
-    cudf::ast::column_reference staticFilter{0};
-    MetadataOnlySplitReader reader(
-        split,
-        ::facebook::velox::cudf_velox::exec::test::CudfHiveConnectorTestBase::
-            makeTableHandle("parquet_table", rowType),
+    CudfSplitReader reader(
+        CudfHiveConnectorSplitBuilder(file->getPath()).build(),
+        makeTableHandle("parquet_table", rowType),
         rowType,
-        {"c0"},
+        {"key"},
         &files,
         ioExecutor_.get(),
-        &context,
+        context.get(),
         std::make_shared<CudfHiveConfig>(properties),
         std::make_shared<io::IoStatistics>(),
         std::make_shared<IoStats>(),
-        &staticFilter,
+        nullptr,
         &filters);
     dwio::common::RuntimeStats stats;
     reader.prepareSplit(stats);
@@ -191,13 +173,31 @@ TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
   auto decimal = makeFlatVector<int64_t>({1, 2, 3});
   decimal->setType(DECIMAL(9, 2));
   check(decimal, BIGINT(), false);
-  check(makeFlatVector<int64_t>({1, 2, 3}), BIGINT(), false, false);
+  check(values.back(), BIGINT(), /*matches=*/false, /*statistics=*/false);
   properties->set(
       ::facebook::velox::connector::hive::HiveConfig::
           kFileColumnNamesReadAsLowerCaseSession,
       "true");
-  check(values.back(), BIGINT(), true, true, {"C0"});
-  check(values.back(), BIGINT(), false, true, {"c0", "C0"});
+  check(
+      values.back(), BIGINT(), /*matches=*/true, /*statistics=*/true, {"KEY"});
+  check(
+      values.back(),
+      BIGINT(),
+      /*matches=*/true,
+      /*statistics=*/true,
+      {"KEY", "备注"});
+  check(
+      values.back(),
+      BIGINT(),
+      /*matches=*/false,
+      /*statistics=*/true,
+      {"key", "KEY"});
+  check(
+      values.back(),
+      BIGINT(),
+      /*matches=*/false,
+      /*statistics=*/true,
+      {"KEY", "\u212Aey"});
 }
 
 TEST_F(
@@ -231,7 +231,8 @@ TEST_F(
     filters.emplace(
         common::Subfield(unavailable),
         std::make_shared<common::BigintRange>(1, 3, false));
-    MetadataOnlySplitReader reader(
+    auto ioStats = std::make_shared<IoStats>();
+    CudfSplitReader reader(
         CudfHiveConnectorSplitBuilder(file->getPath()).build(),
         makeTableHandle("parquet_table", rowType),
         rowType,
@@ -242,15 +243,18 @@ TEST_F(
         std::make_shared<CudfHiveConfig>(std::make_shared<config::ConfigBase>(
             std::unordered_map<std::string, std::string>{})),
         std::make_shared<io::IoStatistics>(),
-        std::make_shared<IoStats>(),
+        ioStats,
         nullptr,
         &filters);
     dwio::common::RuntimeStats stats;
     reader.prepareSplit(stats);
     EXPECT_EQ(reader.numDynamicFilters(), expectedFilters);
-    // The usable predicate rejects every group, even though the other
-    // predicate cannot be evaluated from this file's statistics.
-    EXPECT_TRUE(reader.dynamicFiltersSatisfied());
+    // The filter on key rejects the only group, regardless of the other field.
+    const auto counters = ioStats->stats();
+    EXPECT_EQ(
+        counters.at(CudfSplitReader::kDynamicFilterSkippedRowGroups).sum, 1);
+    EXPECT_EQ(counters.at(CudfSplitReader::kSelectedRowGroups).sum, 0);
+    EXPECT_FALSE(reader.next(100).has_value());
   }
 }
 
@@ -271,6 +275,7 @@ TEST_F(CudfSplitReaderTest, dynamicFilterSelectsRowGroups) {
 
   auto check = [&](common::FilterPtr filter,
                    const std::vector<RowVectorPtr>& expected,
+                   bool allRowsMatch,
                    bool collectStats = true) {
     SCOPED_TRACE(filter->toString());
     common::SubfieldFilters filters;
@@ -292,6 +297,7 @@ TEST_F(CudfSplitReaderTest, dynamicFilterSelectsRowGroups) {
     dwio::common::RuntimeStats stats;
     ASSERT_EQ(reader.fileMetaDatas().front().row_groups.size(), 3);
     reader.prepareSplit(stats);
+    EXPECT_EQ(reader.dynamicFiltersSatisfied(), allRowsMatch);
     std::vector<RowVectorPtr> actual;
     while (auto chunk = reader.next(100)) {
       actual.push_back(
@@ -310,16 +316,77 @@ TEST_F(CudfSplitReaderTest, dynamicFilterSelectsRowGroups) {
     }
     if (ioStats) {
       const auto counters = ioStats->stats();
-      EXPECT_EQ(counters.at("cudfSelectedRowGroups").sum, expected.size());
       EXPECT_EQ(
-          counters.at("cudfDynamicFilterSkippedRowGroups").sum,
+          counters.at(CudfSplitReader::kSelectedRowGroups).sum,
+          expected.size());
+      EXPECT_EQ(
+          counters.at(CudfSplitReader::kDynamicFilterSkippedRowGroups).sum,
           3 - expected.size());
     }
   };
-  check(std::make_shared<common::BigintRange>(-9, -3, false), {negative});
-  check(std::make_shared<common::BigintRange>(-9, -3, true), {negative, nulls});
-  check(std::make_shared<common::AlwaysFalse>(), {});
-  check(std::make_shared<common::BigintRange>(2, 5, false), {positive}, false);
+  check(std::make_shared<common::BigintRange>(-9, -3, false), {negative}, true);
+  check(
+      std::make_shared<common::BigintRange>(-9, -3, true),
+      {negative, nulls},
+      true);
+  // The reader retains the whole group, but -9 still needs row filtering.
+  check(
+      std::make_shared<common::BigintRange>(-4, -3, false), {negative}, false);
+  check(std::make_shared<common::AlwaysFalse>(), {}, true);
+  check(
+      std::make_shared<common::BigintRange>(2, 5, false),
+      {positive},
+      true,
+      /*collectStats=*/false);
+}
+
+TEST_F(CudfSplitReaderTest, dynamicFilterChecksOnlyGroupsInSplit) {
+  auto file = common::testutil::TempFilePath::create();
+  auto first = makeNamedRowVector("key", makeFlatVector<int64_t>({1, 2}));
+  auto second = makeNamedRowVector("key", makeFlatVector<int64_t>({2, 5}));
+  writeToFile(file->getPath(), {first, second});
+  const auto rowType = first->rowType();
+  auto properties = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto context = makeConnectorQueryCtx(properties.get());
+  FileHandleFactory files(
+      std::make_unique<FileHandleCache>(1'000),
+      std::make_unique<FileHandleGenerator>());
+  common::SubfieldFilters filters;
+  filters.emplace(
+      common::Subfield("key"),
+      std::make_shared<common::BigintRange>(1, 3, false));
+  auto makeReader = [&](uint64_t length) {
+    return std::make_unique<CudfSplitReader>(
+        CudfHiveConnectorSplitBuilder(file->getPath()).length(length).build(),
+        makeTableHandle("parquet_table", rowType),
+        rowType,
+        rowType->names(),
+        &files,
+        ioExecutor_.get(),
+        context.get(),
+        std::make_shared<CudfHiveConfig>(properties),
+        std::make_shared<io::IoStatistics>(),
+        nullptr,
+        nullptr,
+        &filters);
+  };
+  auto full = makeReader(std::numeric_limits<uint64_t>::max());
+  const auto& groups = full->fileMetaDatas().front().row_groups;
+  ASSERT_EQ(groups.size(), 2);
+  ASSERT_FALSE(groups.front().columns.empty());
+  // End the split in the first group. Only the second group contains a 5.
+  auto partial =
+      makeReader(groups.front().columns.front().meta_data.data_page_offset + 1);
+  dwio::common::RuntimeStats stats;
+  full->prepareSplit(stats);
+  EXPECT_FALSE(full->dynamicFiltersSatisfied());
+  partial->prepareSplit(stats);
+  EXPECT_TRUE(partial->dynamicFiltersSatisfied());
+  const auto chunk = partial->next(100);
+  ASSERT_TRUE(chunk.has_value());
+  EXPECT_EQ(chunk->numRows, first->size());
+  EXPECT_FALSE(partial->next(100).has_value());
 }
 
 TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {
