@@ -337,10 +337,6 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
     template <typename Filter>
     DynamicIntegerFilter(const Filter& filter, const TypePtr& probeType);
 
-    // Bounds from the original filter, independent of key order.
-    int64_t minimum;
-    int64_t maximum;
-
     // Sorted keys for sparse hash membership.
     std::vector<int64_t> values;
 
@@ -366,7 +362,8 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Keeps ranges and other merged filters by physical subfield.
   common::SubfieldFilters dynamicFilters_;
 
-  // Bounds that can be used by the split reader alone.
+  // Pass pruning-only bounds and the original exact sets to the reader.
+  // Exact sets also have a device representation for row filtering.
   common::SubfieldFilters pruningFilters_;
 
   // Keeps exact integer filters indexed by their physical column.

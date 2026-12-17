@@ -729,16 +729,8 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
       }
     }
   }
-  // Exact set bounds provide a conservative filter for row-group statistics.
-  for (const auto& [channel, filter] : dynamicIntegerFilters_) {
-    if (channel >= readColumnNames_.size()) {
-      continue;
-    }
-    readerFilters.emplace(
-        common::Subfield::create(readColumnNames_[channel])->clone(),
-        std::make_unique<common::BigintRange>(
-            filter.minimum, filter.maximum, filter.nullAllowed));
-  }
+  readerFiltersCurrent_ =
+      readerFilters.size() == dynamicFilters_.size() + pruningFilters_.size();
   return std::make_unique<CudfSplitReader>(
       split_,
       tableHandle_,
@@ -819,11 +811,6 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   }
 
   cudfSplitReader_ = createCudfSplitReader();
-  // An override may omit the snapshot, as the Iceberg reader does while it
-  // resolves field IDs and injected columns separately.
-  readerFiltersCurrent_ = cudfSplitReader_->numDynamicFilters() ==
-      dynamicFilters_.size() + pruningFilters_.size() +
-          dynamicIntegerFilters_.size();
 
   // No row of the split can pass the filter, so open nothing.
   if (remainingFilterRejectsAllRows_) {
@@ -1001,9 +988,7 @@ template <typename Filter>
 CudfHiveDataSource::DynamicIntegerFilter::DynamicIntegerFilter(
     const Filter& filter,
     const TypePtr& probeType)
-    : minimum(filter.min()),
-      maximum(filter.max()),
-      nullAllowed(filter.testNull()) {
+    : nullAllowed(filter.testNull()) {
   const bool narrow = probeType == TINYINT() || probeType == SMALLINT();
   if (!narrow &&
       filter.kind() == common::FilterKind::kBigintValuesUsingHashTable) {
@@ -1016,13 +1001,13 @@ CudfHiveDataSource::DynamicIntegerFilter::DynamicIntegerFilter(
 
   // Clip to the probe domain before sizing the bitmap. A sparse set of
   // BIGINT literals may span the full 64-bit range even for an INT16 probe.
-  bitmapMinimum = minimum;
-  auto upper = maximum;
+  bitmapMinimum = filter.min();
+  auto upper = filter.max();
   if (narrow) {
     const int64_t low = probeType == TINYINT() ? INT8_MIN : INT16_MIN;
     const int64_t high = probeType == TINYINT() ? INT8_MAX : INT16_MAX;
-    bitmapMinimum = std::clamp(minimum, low, high);
-    upper = std::clamp(maximum, low, high);
+    bitmapMinimum = std::clamp(filter.min(), low, high);
+    upper = std::clamp(filter.max(), low, high);
   }
   const auto span =
       static_cast<uint64_t>(upper) - static_cast<uint64_t>(bitmapMinimum);
@@ -1092,6 +1077,8 @@ void CudfHiveDataSource::addDynamicFilter(
   } else if (
       kind == common::FilterKind::kBigintValuesUsingHashTable ||
       kind == common::FilterKind::kBigintValuesUsingBitmask) {
+    // A row group may fall entirely in a gap between the keys.
+    pruningFilters_.emplace(field->clone(), filter);
     dynamicIntegerFilters_.insert_or_assign(
         channel,
         kind == common::FilterKind::kBigintValuesUsingBitmask

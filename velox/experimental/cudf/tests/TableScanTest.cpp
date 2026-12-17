@@ -21,6 +21,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveTableHandle.h"
 #include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
+#include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -89,6 +90,7 @@ using namespace facebook::velox::tests::utils;
 using namespace facebook::velox::cudf_velox;
 using namespace facebook::velox::cudf_velox::exec;
 using namespace facebook::velox::cudf_velox::exec::test;
+using facebook::velox::cudf_velox::connector::hive::CudfSplitReader;
 
 namespace {
 struct StatsFilterMetrics {
@@ -3649,7 +3651,8 @@ TEST_F(TableScanTest, integerDynamicFiltersAcrossSplits) {
     ASSERT_EQ(
         filters[2]->kind(), common::FilterKind::kBigintValuesUsingHashTable);
     auto check = [&](const std::vector<column_index_t>& channels,
-                     std::vector<int32_t> expectedRows) {
+                     std::vector<int32_t> expectedRows,
+                     int64_t skippedGroups = 0) {
       SCOPED_TRACE(fmt::format("channels: {}", fmt::join(channels, ", ")));
       // Use one scan to apply the same predicates to both splits.
       auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
@@ -3685,9 +3688,17 @@ TEST_F(TableScanTest, integerDynamicFiltersAcrossSplits) {
       auto expected =
           makeNamedRowVector("row_id", makeFlatVector<int32_t>(expectedRows));
       assertEqualResults({expected, expected}, actual);
+      // Each split has one group. Only decoded rows reach the GPU mask.
+      EXPECT_EQ(
+          getTableScanRuntimeStat(
+              task, CudfSplitReader::kDynamicFilterSkippedRowGroups),
+          skippedGroups);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(task, CudfSplitReader::kSelectedRowGroups),
+          2 - skippedGroups);
       EXPECT_EQ(
           getTableScanRuntimeStat(task, "cudfDynamicFilterRowsRemoved"),
-          2 * (input->size() - expected->size()));
+          (2 - skippedGroups) * input->size() - 2 * expected->size());
     };
 
     check({0}, {2, 3, 4, 5});
@@ -3697,12 +3708,12 @@ TEST_F(TableScanTest, integerDynamicFiltersAcrossSplits) {
     // Each predicate removes a row that passes the other two.
     check({0, 1, 2}, {4});
 
-    // Both keys fall outside INT32. Only NULL can pass the empty set.
+    // Neither key fits in INT32. Skip both groups unless NULL can pass.
     filters[2] = common::createBigintValues(
         {std::numeric_limits<int64_t>::min(),
          std::numeric_limits<int64_t>::max()},
         nullAllowed);
-    check({2}, {});
+    check({2}, {}, /*skippedGroups=*/nullAllowed ? 0 : 2);
   }
 }
 
@@ -3719,6 +3730,26 @@ TEST_F(TableScanTest, dynamicFilterWithUnorderedHashKeys) {
         source.addSplit(split);
       },
       {3, 50, 90});
+}
+
+TEST_F(TableScanTest, dynamicFilterSparseKeys) {
+  // The bounds include both groups, but only the second contains a key.
+  checkDynamicFilterScan(
+      /*aliases=*/false,
+      [](auto& source, auto split) {
+        common::FilterPtr keys =
+            common::createBigintValues({1, 90, 10'000}, false);
+        ASSERT_EQ(
+            keys->kind(), common::FilterKind::kBigintValuesUsingHashTable);
+        source.addDynamicFilter(0, keys);
+        source.addSplit(split);
+        const auto counters = source.getRuntimeStats();
+        EXPECT_EQ(
+            counters.at(CudfSplitReader::kDynamicFilterSkippedRowGroups).sum,
+            1);
+        EXPECT_EQ(counters.at(CudfSplitReader::kSelectedRowGroups).sum, 1);
+      },
+      {90});
 }
 
 TEST_F(TableScanTest, dynamicFilterOnAliases) {
