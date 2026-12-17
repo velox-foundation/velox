@@ -3944,16 +3944,13 @@ TEST_F(TestReader, mapAsStructConstantField) {
       makeMapVector<int32_t, int64_t>({{{1, 4}, {2, 5}}, {{1, 6}, {3, 7}}}),
   });
   auto outType = ROW("c0", ROW({"3", "1"}, BIGINT()));
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   auto* c0Spec = spec->childByName("c0");
   c0Spec->setFlatMapAsStruct(true);
   c0Spec->childByName("1")->setConstantValue(
       BaseVector::createNullConstant(BIGINT(), 1, pool()));
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(rowReader->next(10, batch), 2);
   auto expected = makeRowVector({
@@ -3974,16 +3971,13 @@ TEST_F(TestReader, mapAsStructConstantFieldCleared) {
       makeMapVector<int32_t, int64_t>({{{1, 4}, {2, 5}}, {{1, 6}, {3, 7}}}),
   });
   auto outType = ROW("c0", ROW({"3", "1"}, BIGINT()));
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   auto* c0Spec = spec->childByName("c0");
   c0Spec->setFlatMapAsStruct(true);
   auto* field1 = c0Spec->childByName("1");
   field1->setConstantValue(BaseVector::createNullConstant(BIGINT(), 1, pool()));
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(rowReader->next(1, batch), 1);
   assertEqualVectors(
