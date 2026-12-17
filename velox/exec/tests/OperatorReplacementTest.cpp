@@ -16,6 +16,7 @@
 #include "velox/exec/HashBuild.h"
 #include "velox/exec/HashProbe.h"
 #include "velox/exec/JoinBridge.h"
+#include "velox/exec/Limit.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -334,17 +335,8 @@ void registerOperatorReplacement() {
 }
 } // namespace
 
-/// This test will show the operator replacement with other operators using
-/// driver adapter and usage of custom join bridge for replaced velox
-/// join operators. It uses same custom operators from CustomJoinTest,
-/// which will emit number of input rows.
 class OperatorReplacementTest : public OperatorTestBase {
  protected:
-  void SetUp() override {
-    OperatorTestBase::SetUp();
-    registerOperatorReplacement();
-  }
-
   RowVectorPtr makeSimpleRowVector(vector_size_t size) {
     return makeRowVector(
         {makeFlatVector<int32_t>(size, [](auto row) { return row; })});
@@ -377,31 +369,35 @@ class OperatorReplacementTest : public OperatorTestBase {
   }
 };
 
+// Replace the hash join with operators that use a custom join bridge.
 TEST_F(OperatorReplacementTest, basic) {
+  registerOperatorReplacement();
   auto leftBatch = {makeSimpleRowVector(100)};
   auto rightBatch = {makeSimpleRowVector(10)};
   testOperatorReplacement(
       1, leftBatch, rightBatch, "SELECT c0 FROM t LIMIT 10");
 }
 
-TEST_F(OperatorTestBase, filterSlotsFollowAdaptedPipeline) {
+TEST_F(OperatorReplacementTest, filterSlotsFollowAdaptedPipeline) {
   // Remove the redundant limit before any other registered adapter runs.
   auto& adapters = DriverFactory::adapters;
   adapters.insert(
       adapters.begin(),
       DriverAdapter{
           "removeLimit", {}, [](const DriverFactory& factory, Driver& driver) {
-            auto ops = driver.operators();
-            VELOX_CHECK_EQ(ops.size(), 2);
-            VELOX_CHECK_EQ(ops.back()->operatorType(), "Limit");
+            const auto operators = driver.operators();
+            VELOX_CHECK_EQ(operators.size(), 2);
+            VELOX_CHECK(operators.back()->is<Limit>());
             factory.replaceOperators(driver, 1, 2, {});
             return true;
           }});
   SCOPE_EXIT {
     adapters.erase(adapters.begin());
   };
-  auto input = makeRowVector({makeFlatVector<int64_t>({1, 2})});
-  auto plan = PlanBuilder().values({input}).limit(0, 2, false).planFragment();
+  auto plan = PlanBuilder()
+                  .values({makeSimpleRowVector(2)})
+                  .limit(/*offset=*/0, /*count=*/2, /*isPartial=*/false)
+                  .planFragment();
   auto task = Task::create(
       "adaptedSlots",
       std::move(plan),
@@ -412,8 +408,9 @@ TEST_F(OperatorTestBase, filterSlotsFollowAdaptedPipeline) {
   bool visited = false;
   task->testingVisitDrivers([&](Driver* driver) {
     visited = true;
-    ASSERT_EQ(driver->operators().size(), 1);
-    EXPECT_EQ(driver->pushdownFilters()->size(), driver->operators().size());
+    const auto operators = driver->operators();
+    ASSERT_EQ(operators.size(), 1);
+    EXPECT_EQ(driver->pushdownFilters()->size(), operators.size());
   });
   EXPECT_TRUE(visited);
   EXPECT_EQ(task->next(), nullptr);
