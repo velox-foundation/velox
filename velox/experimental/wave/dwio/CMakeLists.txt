@@ -24,4 +24,7 @@ target_link_libraries(velox_wave_split_reader velox_wave_dwio velox_wave_exec)
 
 if(${VELOX_ENABLE_NIMBLE})
   add_subdirectory(nimble)
+  if(${VELOX_ENABLE_PARQUET})
+    add_subdirectory(parquet)
+  endif()
 endif()

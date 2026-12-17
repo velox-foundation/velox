@@ -51,12 +51,25 @@ struct NimbleStream {
     return bits::roundUp(streamSize, sizeof(int64_t));
   }
 
+  /// Returns the prepare function of node 'nodeIdx' and its template
+  /// arguments after the block size, e.g. "prepareRunEnds, NFbw<uint32_t>".
+  /// 'nodeIdx' may also be one of the GpuDecode::Encoded node constants. See
+  /// DecodeSignature::call().
+  std::string prepareFunction(int32_t nodeIdx) const;
+
+  /// Returns the size of the aux data that the prepare op of 'node' makes.
+  int32_t auxBytes(const EncodingNode& node) const;
+
+  /// Size of the aux data of a Nullable or MainlyConstant node of 'numRows'
+  /// rows. See RankBitmap.
+  static int32_t rankBitmapSize(int32_t numRows);
+
   /// Returns the accessor types of the chunks as a comma separated list. The
   /// shape of a chunk is the position of its accessor in the list.
   std::string accessorList() const;
 
   std::vector<ChunkDesc> chunks;
-  std::vector<NimbleNode> nodes;
+  std::vector<EncodingNode> nodes;
   /// Distinct accessor types of the chunks' trees, e.g. "NFbw<uint64_t>".
   std::vector<std::string> accessors;
   /// The accessor type of each node, e.g. "NFbw<uint32_t>" or
@@ -67,6 +80,12 @@ struct NimbleStream {
   /// MainlyConstant, RLE, Varint and Trivial strings. A node comes after the
   /// nodes below it.
   std::vector<int32_t> prepareNodes;
+  /// Nodes whose prepare op runs in a TB of its own, as {node, stage}, e.g. the
+  /// run tables of the hybrid streams of each Parquet page. A node's op runs
+  /// in prepare stage 'stage' and may read the aux data of the nodes of
+  /// earlier stages. The ops of 'prepareNodes' run in one TB in the stage
+  /// after the last of these. See ReadStream::prepareStage().
+  std::vector<std::pair<int32_t, int32_t>> pagePrepareNodes;
   /// Decompressed payloads of compressed leaves. Copied to device after the
   /// stream at decompressedOffset().
   std::string decompressed;
@@ -74,6 +93,16 @@ struct NimbleStream {
   int32_t numRows{0};
   /// True if a chunk is Nullable.
   bool hasNulls{false};
+  /// True if the stream has a row per row of the stripe even below nullable
+  /// structs, and its nulls include the nulls of the enclosing structs, as
+  /// the definition levels of a Parquet leaf give them. The rows of the
+  /// column are then not mapped through the nulls of the structs.
+  bool topRows{false};
+  /// True for the lengths of a Parquet array or map, whose chunks are
+  /// kLevelLengths nodes over the levels of a leaf. The elements of a row are
+  /// the entries of the leaf, so the lengths have the ends of the rows like
+  /// an array with offsets. See prepareLevelLengths().
+  bool levelLengths{false};
 };
 
 } // namespace facebook::velox::wave
