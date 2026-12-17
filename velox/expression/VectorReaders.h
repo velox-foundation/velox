@@ -283,6 +283,17 @@ inline DecodedVector* decode(DecodedVector& decoder, const BaseVector& vector) {
   decoder.decode(vector);
   return &decoder;
 }
+
+inline DecodedVector* decodeRowChild(
+    DecodedVector& decoder,
+    VectorPtr& maskedChild,
+    const RowVector& parent,
+    const VectorPtr& child) {
+  maskedChild = velox::detail::applyParentNulls(
+      child, parent.rawNulls(), parent.size(), parent.pool());
+  decoder.decode(*maskedChild);
+  return &decoder;
+}
 } // namespace detail
 
 template <typename K, typename V>
@@ -479,6 +490,7 @@ struct VectorReader<Row<T...>> {
   explicit VectorReader(const DecodedVector* decoded)
       : decoded_(*decoded),
         vector_(detail::getDecoded<in_vector_t>(decoded_)),
+        maskedChildren_{vector_.childrenSize()},
         childrenDecoders_{vector_.childrenSize()},
         childReaders_{prepareChildReaders(
             vector_,
@@ -547,12 +559,16 @@ struct VectorReader<Row<T...>> {
   child_readers_t prepareChildReaders(
       const in_vector_t& vector,
       std::index_sequence<I...>) {
-    return {std::make_unique<VectorReader<FieldType<T>>>(
-        detail::decode(childrenDecoders_[I], *vector_.childAt(I)))...};
+    return {std::make_unique<VectorReader<FieldType<T>>>(detail::decodeRowChild(
+        childrenDecoders_[I],
+        maskedChildren_[I],
+        vector,
+        vector.childAt(I)))...};
   }
 
   const DecodedVector& decoded_;
   const in_vector_t& vector_;
+  std::vector<VectorPtr> maskedChildren_;
   std::vector<DecodedVector> childrenDecoders_;
   child_readers_t childReaders_;
 };
@@ -768,11 +784,15 @@ struct VectorReader<DynamicRow> {
   explicit VectorReader(const DecodedVector* decoded)
       : decoded_(*decoded),
         vector_(detail::getDecoded<in_vector_t>(decoded_)),
+        maskedChildren_{vector_.childrenSize()},
         childrenDecoders_{vector_.childrenSize()} {
     for (int i = 0; i < vector_.childrenSize(); i++) {
       childReaders_.push_back(
-          std::make_unique<VectorReader<Any>>(
-              detail::decode(childrenDecoders_[i], *vector_.childAt(i))));
+          std::make_unique<VectorReader<Any>>(detail::decodeRowChild(
+              childrenDecoders_[i],
+              maskedChildren_[i],
+              vector_,
+              vector_.childAt(i))));
     }
   }
 
@@ -801,6 +821,7 @@ struct VectorReader<DynamicRow> {
  private:
   const DecodedVector& decoded_;
   const in_vector_t& vector_;
+  std::vector<VectorPtr> maskedChildren_;
   std::vector<DecodedVector> childrenDecoders_;
   std::vector<std::unique_ptr<VectorReader<Any>>> childReaders_;
 };

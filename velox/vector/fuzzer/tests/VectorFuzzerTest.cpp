@@ -558,6 +558,61 @@ TEST_F(VectorFuzzerTest, fuzzDataBehindNulls) {
     }
     EXPECT_TRUE(sawNull);
   }
+
+  // RowVectors: at null rows, dictionary/array/map/nested-row children carry
+  // out-of-range indices and offsets, while validate() still passes.
+  {
+    VectorFuzzer::Options opts;
+    opts.nullRatio = 0.5;
+    opts.dictionaryHasNulls = false;
+    VectorFuzzer fuzzer(opts, pool());
+
+    std::vector<VectorPtr> nestedChildren;
+    nestedChildren.push_back(
+        fuzzer.fuzzDictionary(fuzzer.fuzzFlat(BIGINT(), kSize), kSize));
+
+    std::vector<VectorPtr> children;
+    children.push_back(
+        fuzzer.fuzzDictionary(fuzzer.fuzzFlat(BIGINT(), kSize), kSize));
+    children.push_back(
+        fuzzer.fuzzArray(fuzzer.fuzzFlat(BIGINT(), kSize), kSize));
+    children.push_back(fuzzer.fuzzMap(
+        fuzzer.fuzzFlatNotNull(INTEGER(), kSize),
+        fuzzer.fuzzFlat(BIGINT(), kSize),
+        kSize));
+    children.push_back(fuzzer.fuzzRow(std::move(nestedChildren), kSize));
+    children.push_back(
+        BaseVector::wrapInConstant(
+            kSize,
+            0,
+            fuzzer.fuzzArray(fuzzer.fuzzFlat(BIGINT(), kSize * 4), kSize * 4)));
+    auto row = fuzzer.fuzzRow(std::move(children), kSize);
+    ASSERT_NO_THROW(row->validate({}));
+    ASSERT_NO_THROW(row->slice(1, kSize - 1)->validate({}));
+    ASSERT_NO_THROW(fuzzer.fuzzDictionary(row, kSize)->validate({}));
+
+    const auto* rawIndices = row->childAt(0)->wrapInfo()->as<vector_size_t>();
+    const auto* arr = row->childAt(1)->as<ArrayVector>();
+    const auto* map = row->childAt(2)->as<MapVector>();
+    const auto* nestedIndices = row->childAt(3)
+                                    ->as<RowVector>()
+                                    ->childAt(0)
+                                    ->wrapInfo()
+                                    ->as<vector_size_t>();
+    const auto mapBound =
+        std::min(map->mapKeys()->size(), map->mapValues()->size());
+    bool sawNull = false;
+    for (vector_size_t i = 0; i < kSize; ++i) {
+      if (row->isNullAt(i)) {
+        sawNull = true;
+        EXPECT_GE(rawIndices[i], kSize);
+        EXPECT_GT(arr->offsetAt(i), arr->elements()->size());
+        EXPECT_GT(map->offsetAt(i), mapBound);
+        EXPECT_GE(nestedIndices[i], kSize);
+      }
+    }
+    EXPECT_TRUE(sawNull);
+  }
 }
 
 TEST_F(VectorFuzzerTest, verifyEmptyContainersGenerated) {
@@ -1473,5 +1528,31 @@ TEST_F(VectorFuzzerTest, nullRatioPatternVariety) {
   EXPECT_EQ(patternsObserved, 3)
       << "Expected to observe multiple NULL patterns, but only saw "
       << patternsObserved;
+}
+
+TEST_F(VectorFuzzerTest, fuzzRowPreservesSharedChildren) {
+  VectorFuzzer::Options opts;
+  opts.vectorSize = 64;
+  opts.nullRatio = 0.5;
+  VectorFuzzer fuzzer(opts, pool(), 42);
+
+  auto base = fuzzer.fuzzFlat(BIGINT(), 32);
+  auto dictChild = fuzzer.fuzzDictionary(base, 64);
+  auto nestedRow = fuzzer.fuzzRow(
+      {fuzzer.fuzzDictionary(fuzzer.fuzzFlat(BIGINT(), 32), 64)}, {"n0"}, 64);
+  VectorPtr expectedDict = BaseVector::copy(*dictChild);
+  VectorPtr expectedNestedRow = BaseVector::copy(*nestedRow);
+
+  // Retain 'dictChild' and 'nestedRow' across fuzzRow(children, size) so
+  // use_count() > 1.
+  std::vector<VectorPtr> children = {dictChild, nestedRow};
+  auto row = fuzzer.fuzzRow(std::move(children), {"c0", "c1"}, 64);
+
+  dictChild->validate({});
+  nestedRow->validate({});
+  SelectivityVector allRows(64);
+  assertEqualVectors(&allRows, expectedDict, dictChild);
+  assertEqualVectors(&allRows, expectedNestedRow, nestedRow);
+  row->validate({});
 }
 } // namespace

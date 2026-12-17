@@ -1109,6 +1109,7 @@ TEST_P(EncodedVectorCopyTest, fuzzer) {
       VectorPtr target;
       range.targetIndex = 0;
       copy(source, folly::Range(&range, 1), target);
+      target->validate();
       test::assertEqualVectors(
           source->slice(range.sourceIndex, range.count), target);
     }
@@ -1121,11 +1122,13 @@ TEST_P(EncodedVectorCopyTest, fuzzer) {
         expected->resize(range.targetIndex + range.count);
       }
       expected->copyRanges(source.get(), folly::Range(&range, 1));
+      expected->validate();
     };
     {
       SCOPED_TRACE("Immutable target");
       auto actual = target;
       copy(source, folly::Range(&range, 1), actual);
+      actual->validate();
       auto expected = BaseVector::copy(*target);
       makeExpected(expected);
       test::assertEqualVectors(expected, actual);
@@ -1134,6 +1137,7 @@ TEST_P(EncodedVectorCopyTest, fuzzer) {
       SCOPED_TRACE("Mutable target");
       auto expected = BaseVector::copy(*target);
       copy(source, folly::Range(&range, 1), target);
+      target->validate();
       makeExpected(expected);
       test::assertEqualVectors(expected, target);
     }
@@ -1437,6 +1441,30 @@ TEST_P(EncodedVectorCopyTest, rowWithUnprojectedChild) {
     VELOX_ASSERT_THROW(
         encodedVectorCopy(options, source, folly::Range(&range, 1), target),
         "Source and target must project the same row children");
+  }
+
+  {
+    SCOPED_TRACE("Nested unprojected child with parent nulls");
+    const auto outerType = ROW({{"nested", rowType}});
+    auto outerNulls = allocateNulls(2, pool());
+    bits::setNull(outerNulls->asMutable<uint64_t>(), 0);
+    auto nestedSource = std::make_shared<RowVector>(
+        pool(),
+        outerType,
+        outerNulls,
+        2,
+        std::vector<VectorPtr>{makeRow({10, 20})});
+    BaseVector::CopyRange range = {0, 0, 2};
+    VectorPtr newTarget;
+    encodedVectorCopy(
+        options, nestedSource, folly::Range(&range, 1), newTarget);
+    newTarget->validate();
+    EXPECT_EQ(
+        newTarget->asChecked<RowVector>()
+            ->childAt(0)
+            ->asChecked<RowVector>()
+            ->childAt(1),
+        nullptr);
   }
 }
 
@@ -1753,14 +1781,16 @@ bool coinFlip(fuzzer::FuzzerGenerator& rng, double probability) {
 VectorPtr addReaderShapes(
     const VectorPtr& vector,
     memory::MemoryPool* pool,
-    fuzzer::FuzzerGenerator& rng);
+    fuzzer::FuzzerGenerator& rng,
+    const uint64_t* parentNulls = nullptr);
 
 // Returns 'row' with every row null over empty children, or with each child
 // cut, at random, to end anywhere after the last non-null row.
 VectorPtr addReaderShapesToRow(
     const RowVector& row,
     memory::MemoryPool* pool,
-    fuzzer::FuzzerGenerator& rng) {
+    fuzzer::FuzzerGenerator& rng,
+    const uint64_t* outerNulls = nullptr) {
   const auto size = row.size();
   if (size > 0 && coinFlip(rng, 0.05)) {
     std::vector<VectorPtr> emptyChildren;
@@ -1775,7 +1805,17 @@ VectorPtr addReaderShapesToRow(
         size,
         std::move(emptyChildren));
   }
-  const auto* rawNulls = row.rawNulls();
+  BufferPtr mergedNulls = row.nulls();
+  if (outerNulls) {
+    mergedNulls = allocateNulls(size, pool);
+    auto* rawMerged = mergedNulls->asMutable<uint64_t>();
+    if (row.rawNulls()) {
+      bits::andBits(rawMerged, row.rawNulls(), outerNulls, 0, size);
+    } else {
+      bits::copyBits(outerNulls, 0, rawMerged, 0, size);
+    }
+  }
+  const auto* rawNulls = mergedNulls ? mergedNulls->as<uint64_t>() : nullptr;
   const vector_size_t minChildSize =
       rawNulls ? bits::findLastBit(rawNulls, 0, size) + 1 : size;
   std::vector<VectorPtr> children;
@@ -1785,7 +1825,7 @@ VectorPtr addReaderShapesToRow(
       children.push_back(nullptr);
       continue;
     }
-    auto shaped = addReaderShapes(child, pool, rng);
+    auto shaped = addReaderShapes(child, pool, rng, rawNulls);
     if (!shaped->isLazy() && minChildSize < shaped->size() &&
         coinFlip(rng, 0.5)) {
       const auto childSize = folly::Random::rand32(
@@ -1795,7 +1835,7 @@ VectorPtr addReaderShapesToRow(
     children.push_back(std::move(shaped));
   }
   return std::make_shared<RowVector>(
-      pool, row.type(), row.nulls(), size, std::move(children));
+      pool, row.type(), std::move(mergedNulls), size, std::move(children));
 }
 
 // Returns 'vector' with shapes that readers produce and VectorFuzzer does not:
@@ -1804,7 +1844,8 @@ VectorPtr addReaderShapesToRow(
 VectorPtr addReaderShapes(
     const VectorPtr& vector,
     memory::MemoryPool* pool,
-    fuzzer::FuzzerGenerator& rng) {
+    fuzzer::FuzzerGenerator& rng,
+    const uint64_t* parentNulls) {
   const auto size = vector->size();
   if (size > 0 && coinFlip(rng, 0.05)) {
     return BaseVector::wrapInDictionary(
@@ -1822,14 +1863,25 @@ VectorPtr addReaderShapes(
            base->asUnchecked<RowVector>()->containsLazyNotLoaded())) {
         return vector;
       }
+      BufferPtr nulls = vector->nulls();
+      if (parentNulls) {
+        nulls = allocateNulls(size, pool);
+        auto* rawNulls = nulls->asMutable<uint64_t>();
+        if (vector->rawNulls()) {
+          bits::andBits(rawNulls, vector->rawNulls(), parentNulls, 0, size);
+        } else {
+          bits::copyBits(parentNulls, 0, rawNulls, 0, size);
+        }
+      }
       return BaseVector::wrapInDictionary(
-          vector->nulls(),
+          std::move(nulls),
           vector->wrapInfo(),
           size,
           addReaderShapes(base, pool, rng));
     }
     case VectorEncoding::Simple::ROW:
-      return addReaderShapesToRow(*vector->asUnchecked<RowVector>(), pool, rng);
+      return addReaderShapesToRow(
+          *vector->asUnchecked<RowVector>(), pool, rng, parentNulls);
     default:
       return vector;
   }

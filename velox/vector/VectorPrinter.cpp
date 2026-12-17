@@ -75,6 +75,7 @@ class VectorPrinterBase {
 
   virtual std::string summarizeNonNull(vector_size_t index) const = 0;
 
+  std::vector<VectorPtr> retainedVectors_;
   DecodedVector decoded_;
   std::vector<std::unique_ptr<VectorPrinterBase>> children_;
 };
@@ -226,7 +227,13 @@ class RowVectorPrinter : public VectorPrinterBase {
       : VectorPrinterBase(vector) {
     auto* rowVector = decoded_.base()->as<RowVector>();
     for (const auto& child : rowVector->children()) {
-      children_.emplace_back(createVectorPrinter(*child));
+      retainedVectors_.push_back(
+          detail::applyParentNulls(
+              child,
+              rowVector->rawNulls(),
+              rowVector->size(),
+              rowVector->pool()));
+      children_.emplace_back(createVectorPrinter(*retainedVectors_.back()));
     }
   }
 

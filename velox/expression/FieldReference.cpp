@@ -151,6 +151,10 @@ void FieldReference::apply(
       !context.lazyDereference()) {
     child = BaseVector::loadedVectorShared(child);
   }
+  if (!inputs_.empty()) {
+    child = velox::detail::applyParentNulls(
+        child, row->rawNulls(), row->size(), context.pool());
+  }
   if (result.get()) {
     if (useDecode) {
       child = peeledEncoding->wrap(type_, context.pool(), child, *nonNullRows);

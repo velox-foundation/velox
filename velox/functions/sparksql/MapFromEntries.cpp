@@ -50,7 +50,10 @@ class MapFromEntriesFunction : public exec::VectorFunction {
     exec::LocalDecodedVector decodedEntries(
         context, *arrayVector->elements(), elementRows);
     const auto* entries = decodedEntries->base()->as<RowVector>();
-    const auto& keys = entries->childAt(0);
+    const auto keys = velox::detail::applyParentNulls(
+        entries->childAt(0), entries->rawNulls(), entries->size(), pool);
+    const auto values = velox::detail::applyParentNulls(
+        entries->childAt(1), entries->rawNulls(), entries->size(), pool);
     BufferPtr entryNulls = allocateNulls(numElements, pool, bits::kNull);
     auto* rawEntryNulls = entryNulls->asMutable<uint64_t>();
     BufferPtr entryIndices = allocateIndices(numElements, pool);
@@ -106,7 +109,7 @@ class MapFromEntriesFunction : public exec::VectorFunction {
             std::move(entryNulls),
             std::move(entryIndices),
             numElements,
-            entries->childAt(1)),
+            values),
         throwOnDuplicateKey_,
         /*normalizedKeyElements=*/nullptr);
     if (nulls != nullptr) {

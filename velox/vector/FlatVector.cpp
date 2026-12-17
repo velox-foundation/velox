@@ -272,7 +272,10 @@ void FlatVector<StringView>::copy(
     copyValuesAndNulls(source, rows, toSourceRow);
     acquireSharedStringBuffers(source);
   } else {
-    DecodedVector decoded(*source);
+    SelectivityVector sourceRows;
+    const auto& rowsToDecode = BaseVector::selectSourceRows(
+        source->size(), rows, toSourceRow, sourceRows);
+    DecodedVector decoded(*source, rowsToDecode);
     uint64_t* rawNulls = const_cast<uint64_t*>(BaseVector::rawNulls_);
     if (decoded.mayHaveNulls()) {
       rawNulls = BaseVector::mutableRawNulls();
@@ -418,7 +421,8 @@ void FlatVector<StringView>::validate(
   auto rawValues = values_->as<StringView>();
 
   for (auto i = 0; i < BaseVector::length_; ++i) {
-    if (isNullAt(i)) {
+    if (isNullAt(i) ||
+        (options.parentNulls && bits::isBitNull(options.parentNulls, i))) {
       continue;
     }
     auto stringView = rawValues[i];

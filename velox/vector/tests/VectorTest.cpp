@@ -28,6 +28,7 @@
 #include "velox/common/memory/ByteStream.h"
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/common/testutil/PageBeforeGuard.h"
+#include "velox/common/testutil/RandomSeed.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/vector/BaseVector.h"
@@ -3501,6 +3502,89 @@ TEST_F(VectorTest, rowCopyRangesWithGap) {
   test::assertEqualVectors(expected, target);
 }
 
+TEST_F(VectorTest, fuzzCopyAndCopyRanges) {
+  constexpr vector_size_t kSize = 64;
+  constexpr vector_size_t kMappedSize = 32;
+  VectorFuzzer::Options options;
+  options.vectorSize = kSize;
+  options.nullRatio = 0.3;
+  options.dictionaryHasNulls = true;
+  options.allowConstantVector = true;
+  options.allowDictionaryVector = true;
+  options.allowFlatMapVector = true;
+
+  auto seed = common::testutil::getRandomSeed(42);
+  VectorFuzzer fuzzer(options, pool(), seed);
+  std::mt19937 rng(seed);
+  auto otherPool = rootPool_->addLeafChild("fuzzCopyOtherPool");
+
+#ifndef NDEBUG
+  constexpr int kNumIterations = 20;
+#else
+  constexpr int kNumIterations = 50;
+#endif
+  for (int iter = 0; iter < kNumIterations; ++iter) {
+    auto type = fuzzer.randType();
+    SCOPED_TRACE(
+        fmt::format("seed={} iter={} type={}", seed, iter, type->toString()));
+    auto source = fuzzer.fuzz(type);
+    source->validate();
+
+    SelectivityVector rows(kSize, false);
+    for (vector_size_t i = 0; i < kSize; ++i) {
+      rows.setValid(i, rng() % 2 == 0);
+    }
+    rows.updateBounds();
+
+    auto toSource = allocateIndices(kMappedSize, pool());
+    auto* rawToSource = toSource->asMutable<vector_size_t>();
+    SelectivityVector mappedRows(kMappedSize, false);
+    for (vector_size_t i = 0; i < kMappedSize; ++i) {
+      if (rng() % 2 == 0) {
+        mappedRows.setValid(i, true);
+        rawToSource[i] = static_cast<vector_size_t>(rng() % kSize);
+      }
+    }
+    mappedRows.updateBounds();
+
+    std::vector<BaseVector::CopyRange> ranges;
+    for (vector_size_t offset = 0; offset < kMappedSize;) {
+      const vector_size_t count =
+          std::min<vector_size_t>((rng() % 4) + 1, kMappedSize - offset);
+      const vector_size_t src =
+          static_cast<vector_size_t>(rng() % (kSize - count + 1));
+      ranges.push_back({src, offset, count});
+      offset += count;
+    }
+
+    for (auto* targetPool : {pool(), otherPool.get()}) {
+      auto target = BaseVector::create(type, kSize, targetPool);
+      target->copy(source.get(), rows, nullptr);
+      target->validate();
+      rows.applyToSelected([&](vector_size_t r) {
+        EXPECT_TRUE(target->equalValueAt(source.get(), r, r));
+      });
+
+      target = BaseVector::create(type, kMappedSize, targetPool);
+      target->copy(source.get(), mappedRows, rawToSource);
+      target->validate();
+      mappedRows.applyToSelected([&](vector_size_t r) {
+        EXPECT_TRUE(target->equalValueAt(source.get(), r, rawToSource[r]));
+      });
+
+      target = BaseVector::create(type, kMappedSize, targetPool);
+      target->copyRanges(source.get(), ranges);
+      target->validate();
+      for (const auto& range : ranges) {
+        for (vector_size_t i = 0; i < range.count; ++i) {
+          EXPECT_TRUE(target->equalValueAt(
+              source.get(), range.targetIndex + i, range.sourceIndex + i));
+        }
+      }
+    }
+  }
+}
+
 TEST_F(VectorTest, containsNullAtIntegers) {
   VectorPtr data = makeFlatVector<int32_t>({1, 2, 3});
   for (auto i = 0; i < data->size(); ++i) {
@@ -5069,6 +5153,25 @@ TEST_F(VectorTest, createMapOfArraysVectorWithNullRows) {
   // Row 2, key 2 → [30].
   EXPECT_EQ(arrays->sizeAt(1), 1);
   EXPECT_EQ(elements->valueAt(arrays->offsetAt(1)), 30);
+}
+
+TEST_F(VectorTest, flattenRowWithNullsAndInvalidChildSlots) {
+  VectorFuzzer::Options opts;
+  opts.vectorSize = 64;
+  opts.nullRatio = 0.4;
+  VectorFuzzer fuzzer(opts, pool_.get(), 841739893);
+
+  auto rowType =
+      ROW({"s", "nested"},
+          {VARCHAR(),
+           ROW({"a", "m"}, {ARRAY(VARCHAR()), MAP(INTEGER(), VARCHAR())})});
+  for (int iter = 0; iter < 20; ++iter) {
+    VectorPtr row = fuzzer.fuzzRow(rowType);
+    VectorPtr expected = BaseVector::copy(*row);
+    BaseVector::flattenVector(row);
+    row->validate({});
+    test::assertEqualVectors(expected, row);
+  }
 }
 
 } // namespace

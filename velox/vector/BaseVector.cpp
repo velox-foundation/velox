@@ -483,8 +483,21 @@ VectorPtr BaseVector::createEmptyLikeInternal(
     vector_size_t size,
     memory::MemoryPool* pool) {
   VELOX_CHECK_NOT_NULL(source);
-  auto* wrapped = source->wrappedVector();
   const auto& type = source->type();
+  const BaseVector* current = source;
+  while (current->encoding() == VectorEncoding::Simple::DICTIONARY ||
+         (current->encoding() == VectorEncoding::Simple::CONSTANT &&
+          current->valueVector() != nullptr)) {
+    current = current->valueVector().get();
+  }
+  if (current->encoding() == VectorEncoding::Simple::CONSTANT ||
+      (current->isLazy() && !current->asUnchecked<LazyVector>()->isLoaded())) {
+    return BaseVector::create(type, size, pool);
+  }
+  auto* wrapped = current->wrappedVector();
+  if (wrapped->encoding() == VectorEncoding::Simple::CONSTANT) {
+    return BaseVector::create(type, size, pool);
+  }
 
   switch (type->kind()) {
     case TypeKind::ROW: {
@@ -493,8 +506,9 @@ VectorPtr BaseVector::createEmptyLikeInternal(
       std::vector<VectorPtr> children;
       children.reserve(rowType.size());
       for (size_t i = 0; i < rowType.size(); ++i) {
+        const auto& child = sourceRow->childAt(i);
         children.push_back(
-            createEmptyLikeInternal(sourceRow->childAt(i).get(), size, pool));
+            child ? createEmptyLikeInternal(child.get(), size, pool) : nullptr);
       }
       return std::make_shared<RowVector>(
           pool, type, nullptr, size, std::move(children));
@@ -1254,6 +1268,42 @@ bool detail::isLazyNotLoadedImpl(const BaseVector& vector) {
   }
 }
 
+const SelectivityVector& BaseVector::selectSourceRows(
+    vector_size_t sourceSize,
+    const SelectivityVector& rows,
+    const vector_size_t* toSourceRow,
+    SelectivityVector& sourceRows) {
+  if (toSourceRow == nullptr) {
+    VELOX_CHECK_GE(sourceSize, rows.end());
+    return rows;
+  }
+  sourceRows.resizeFill(sourceSize, false);
+  rows.applyToSelected([&](vector_size_t row) {
+    const auto sourceRow = toSourceRow[row];
+    VELOX_DCHECK_GE(sourceRow, 0);
+    VELOX_DCHECK_GT(sourceSize, sourceRow);
+    sourceRows.setValid(sourceRow, true);
+  });
+  sourceRows.updateBounds();
+  return sourceRows;
+}
+
+void BaseVector::selectSourceRows(
+    vector_size_t sourceSize,
+    const folly::Range<const CopyRange*>& ranges,
+    SelectivityVector& sourceRows) {
+  sourceRows.resizeFill(sourceSize, false);
+  for (const auto& range : ranges) {
+    if (range.count > 0) {
+      VELOX_DCHECK_GE(range.sourceIndex, 0);
+      VELOX_DCHECK_LE(range.sourceIndex + range.count, sourceSize);
+      sourceRows.setValidRange(
+          range.sourceIndex, range.sourceIndex + range.count, true);
+    }
+  }
+  sourceRows.updateBounds();
+}
+
 uint64_t BaseVector::estimateFlatSize() const {
   if (length_ == 0) {
     return 0;
@@ -1331,8 +1381,50 @@ bool BaseVector::recursivelyReusable(const VectorPtr& vector) {
   }
 }
 
-// static
-void BaseVector::flattenVector(VectorPtr& vector) {
+namespace {
+SelectivityVector selectContainerElementRows(
+    const ArrayVectorBase& container,
+    vector_size_t elementsSize,
+    const SelectivityVector& validRows) {
+  SelectivityVector elementRows(elementsSize, false);
+  const auto* rawOffsets = container.rawOffsets();
+  const auto* rawSizes = container.rawSizes();
+  validRows.applyToSelected([&](vector_size_t row) {
+    if (row < container.size() && !container.isNullAt(row) &&
+        rawSizes[row] > 0) {
+      elementRows.setValidRange(
+          rawOffsets[row], rawOffsets[row] + rawSizes[row], true);
+    }
+  });
+  elementRows.updateBounds();
+  return elementRows;
+}
+
+SelectivityVector clipValidRows(
+    const SelectivityVector* validRows,
+    const uint64_t* rawNulls,
+    vector_size_t rowSize,
+    vector_size_t targetSize) {
+  const auto limit = std::min(rowSize, targetSize);
+  SelectivityVector result(targetSize, false);
+  if (validRows) {
+    const auto end = std::min(limit, validRows->end());
+    validRows->applyToSelected([&](vector_size_t row) {
+      if (row < end) {
+        result.setValid(row, true);
+      }
+    });
+  } else {
+    result.setValidRange(0, limit, true);
+  }
+  result.updateBounds();
+  if (rawNulls && limit > 0) {
+    result.deselectNulls(rawNulls, 0, limit);
+  }
+  return result;
+}
+
+void flattenVectorImpl(VectorPtr& vector, const SelectivityVector* validRows) {
   if (!vector) {
     return;
   }
@@ -1341,31 +1433,82 @@ void BaseVector::flattenVector(VectorPtr& vector) {
       return;
     case VectorEncoding::Simple::ROW: {
       auto* rowVector = vector->asUnchecked<RowVector>();
+      const auto rowSize = rowVector->size();
+      const auto* rawNulls = rowVector->rawNulls();
+      std::optional<SelectivityVector> sharedRows;
+      if (validRows || rawNulls) {
+        sharedRows = clipValidRows(validRows, rawNulls, rowSize, rowSize);
+      }
       for (auto& child : rowVector->children()) {
-        BaseVector::flattenVector(child);
+        if (!child) {
+          continue;
+        }
+        if (!sharedRows.has_value()) {
+          flattenVectorImpl(child, nullptr);
+        } else if (child->size() == rowSize) {
+          flattenVectorImpl(child, &sharedRows.value());
+        } else {
+          auto childRows =
+              clipValidRows(validRows, rawNulls, rowSize, child->size());
+          flattenVectorImpl(child, &childRows);
+        }
       }
       return;
     }
     case VectorEncoding::Simple::ARRAY: {
       auto* arrayVector = vector->asUnchecked<ArrayVector>();
-      BaseVector::flattenVector(arrayVector->elements());
+      if (!validRows) {
+        flattenVectorImpl(arrayVector->elements(), nullptr);
+      } else {
+        auto elementRows = selectContainerElementRows(
+            *arrayVector, arrayVector->elements()->size(), *validRows);
+        flattenVectorImpl(arrayVector->elements(), &elementRows);
+      }
       return;
     }
     case VectorEncoding::Simple::MAP: {
       auto* mapVector = vector->asUnchecked<MapVector>();
-      BaseVector::flattenVector(mapVector->mapKeys());
-      BaseVector::flattenVector(mapVector->mapValues());
+      if (!validRows) {
+        flattenVectorImpl(mapVector->mapKeys(), nullptr);
+        flattenVectorImpl(mapVector->mapValues(), nullptr);
+      } else {
+        const auto childrenSize = std::min(
+            mapVector->mapKeys()->size(), mapVector->mapValues()->size());
+        auto elementRows =
+            selectContainerElementRows(*mapVector, childrenSize, *validRows);
+        flattenVectorImpl(mapVector->mapKeys(), &elementRows);
+        flattenVectorImpl(mapVector->mapValues(), &elementRows);
+      }
       return;
     }
     case VectorEncoding::Simple::LAZY: {
+      auto* lazy = vector->asUnchecked<LazyVector>();
+      if (validRows && !lazy->isLoaded()) {
+        DecodedVector decoded;
+        SelectivityVector baseRows;
+        LazyVector::ensureLoadedRows(vector, *validRows, decoded, baseRows);
+      }
       vector = vector->asUnchecked<LazyVector>()->loadedVectorShared();
-      BaseVector::flattenVector(vector);
+      flattenVectorImpl(vector, validRows);
       return;
     }
-    default:
-      BaseVector::ensureWritable(
-          SelectivityVector::empty(), vector->type(), vector->pool(), vector);
+    default: {
+      if (!validRows) {
+        BaseVector::ensureWritable(
+            SelectivityVector::empty(), vector->type(), vector->pool(), vector);
+      } else {
+        auto invalidRows = validRows->complement(vector->size());
+        BaseVector::ensureWritable(
+            invalidRows, vector->type(), vector->pool(), vector);
+      }
+    }
   }
+}
+} // namespace
+
+// static
+void BaseVector::flattenVector(VectorPtr& vector) {
+  flattenVectorImpl(vector, nullptr);
 }
 
 void BaseVector::prepareForReuse(VectorPtr& vector, vector_size_t size) {

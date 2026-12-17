@@ -57,6 +57,11 @@ struct VectorValidateOptions {
   /// can modify how it's handled by downstream code-paths.
   bool loadLazy = false;
 
+  /// Optional null bitmap from enclosing RowVector(s). Positions marked null
+  /// here are skipped when validating child indices/offsets because child
+  /// values under a null struct are undefined.
+  const uint64_t* parentNulls = nullptr;
+
   /// Any optional checks you want to execute on the vector.
   std::function<void(const BaseVector&)> callback;
 };
@@ -1017,6 +1022,20 @@ class BaseVector {
   }
 
  protected:
+  /// Returns the source rows referenced by 'rows' through 'toSourceRow',
+  /// populating 'sourceRows' when 'toSourceRow' is non-null.
+  static const SelectivityVector& selectSourceRows(
+      vector_size_t sourceSize,
+      const SelectivityVector& rows,
+      const vector_size_t* toSourceRow,
+      SelectivityVector& sourceRows);
+
+  /// Populates 'sourceRows' with the source rows referenced by 'ranges'.
+  static void selectSourceRows(
+      vector_size_t sourceSize,
+      const folly::Range<const CopyRange*>& ranges,
+      SelectivityVector& sourceRows);
+
   // Returns a brief summary of the vector. The default implementation includes
   // encoding, type, number of rows and number of nulls.
   //
@@ -1138,6 +1157,18 @@ inline uint64_t BaseVector::byteSize<UnknownValue>(vector_size_t) {
 
 namespace detail {
 bool isLazyNotLoadedImpl(const BaseVector& vector);
+
+/// Returns a shallow view of 'child' (optionally sliced to [offset, offset +
+/// length) when length >= 0) with null positions from 'parentNulls' (and any
+/// positions >= 'parentSize') added to its nulls mask so it can be validated,
+/// decoded, or wrapped standalone.
+VectorPtr applyParentNulls(
+    const VectorPtr& child,
+    const uint64_t* parentNulls,
+    vector_size_t parentSize,
+    velox::memory::MemoryPool* pool,
+    vector_size_t offset = 0,
+    vector_size_t length = -1);
 } // namespace detail
 
 /// Returns true if vector is a Lazy vector, possibly wrapped, that hasn't

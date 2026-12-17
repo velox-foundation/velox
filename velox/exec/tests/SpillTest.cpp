@@ -1309,7 +1309,7 @@ TEST_P(SpillTest, spillPartitionFunctionBasic) {
     options.vectorSize = 100;
     options.nullRatio = 0.3;
     options.allowDictionaryVector = true;
-    inputVectors.push_back(VectorFuzzer(options, pool()).fuzzRow(rowType));
+    inputVectors.push_back(VectorFuzzer(options, pool()).fuzzInputRow(rowType));
   }
 
   {
@@ -1318,7 +1318,7 @@ TEST_P(SpillTest, spillPartitionFunctionBasic) {
     options.nullRatio = 0.2;
     options.stringVariableLength = true;
     options.allowDictionaryVector = true;
-    inputVectors.push_back(VectorFuzzer(options, pool()).fuzzRow(rowType));
+    inputVectors.push_back(VectorFuzzer(options, pool()).fuzzInputRow(rowType));
   }
 
   struct TestData {

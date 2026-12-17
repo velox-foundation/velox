@@ -35,6 +35,17 @@ void copyImpl(
     VectorPtr& target,
     bool targetMutable);
 
+bool maySkipRows(
+    vector_size_t oldSize,
+    const folly::Range<const BaseVector::CopyRange*>& ranges);
+
+void setCopiedNulls(
+    vector_size_t oldSize,
+    vector_size_t newSize,
+    const uint64_t* FOLLY_NULLABLE sourceNulls,
+    const folly::Range<const BaseVector::CopyRange*>& ranges,
+    uint64_t* rawNulls);
+
 // Calculate the expected target size given the old target size and the copy
 // ranges.
 vector_size_t targetSize(
@@ -429,11 +440,20 @@ VectorPtr newDictionary(
   auto indices = allocateIndices(size, options.pool);
   VectorPtr alphabet;
   if (options.reuseSource) {
-    copyIndices(
-        decodedSource.indices(),
-        ranges,
-        0,
-        indices->asMutable<vector_size_t>());
+    auto* rawIndices = indices->asMutable<vector_size_t>();
+    if (!decodedSource.mayHaveNulls()) {
+      copyIndices(decodedSource.indices(), ranges, 0, rawIndices);
+    } else {
+      const auto* sourceIndices = decodedSource.indices();
+      for (const auto& range : ranges) {
+        for (vector_size_t i = 0; i < range.count; ++i) {
+          if (!decodedSource.isNullAt(range.sourceIndex + i)) {
+            rawIndices[range.targetIndex + i] =
+                sourceIndices[range.sourceIndex + i];
+          }
+        }
+      }
+    }
     alphabet = sourceBase;
   } else {
     auto baseRanges = toBaseRanges(
@@ -448,45 +468,61 @@ VectorPtr newFlat(
     const EncodedVectorCopyOptions& options,
     const VectorPtr& source,
     const folly::Range<const BaseVector::CopyRange*>& ranges) {
-  if (options.reuseSource && ranges.size() == 1) {
+  const auto size = newTargetSize(ranges);
+  if (options.reuseSource && ranges.size() == 1 && ranges[0].targetIndex == 0 &&
+      ranges[0].count == size) {
     if (ranges[0].sourceIndex == 0 && ranges[0].count == source->size()) {
       return source;
     } else {
       return source->slice(ranges[0].sourceIndex, ranges[0].count);
     }
   } else {
-    auto target =
-        BaseVector::create(source->type(), newTargetSize(ranges), options.pool);
+    auto target = BaseVector::create(source->type(), size, options.pool);
     target->copyRanges(source.get(), ranges);
     return target;
   }
 }
 
-// Returns the part of 'ranges' that falls within the first 'childSize' rows. A
-// row vector child may be shorter than its parent when the parent rows past its
-// end are null, and those rows need no child values. Returns 'ranges' itself
-// when no clipping is needed, else fills and returns 'clipped'.
+// Returns the non-null parent rows of 'ranges' that fall within the first
+// 'childSize' rows. A row vector child may be shorter than its parent when the
+// parent rows past its end are null, and null parent rows may carry arbitrary
+// child values. Returns 'ranges' itself when no filtering is needed, else fills
+// and returns 'clipped'.
 folly::Range<const BaseVector::CopyRange*> toChildRanges(
     const folly::Range<const BaseVector::CopyRange*>& ranges,
     vector_size_t childSize,
+    const uint64_t* FOLLY_NULLABLE sourceNulls,
     std::vector<BaseVector::CopyRange>& clipped) {
-  // Most children are as long as their parent: copy the ranges as they are.
-  const bool fitsChild =
+  if (!sourceNulls &&
       std::all_of(ranges.begin(), ranges.end(), [&](const auto& range) {
         return range.sourceIndex + range.count <= childSize;
-      });
-  if (fitsChild) {
+      })) {
     return ranges;
   }
 
-  // Drop the rows past the end of the child.
   clipped.clear();
   for (const auto& range : ranges) {
-    if (range.sourceIndex < childSize) {
-      clipped.push_back(
-          {range.sourceIndex,
-           range.targetIndex,
-           std::min(range.count, childSize - range.sourceIndex)});
+    if (range.sourceIndex >= childSize) {
+      continue;
+    }
+    const auto count = std::min(range.count, childSize - range.sourceIndex);
+    if (!sourceNulls) {
+      clipped.push_back({range.sourceIndex, range.targetIndex, count});
+      continue;
+    }
+    for (vector_size_t i = 0; i < count; ++i) {
+      if (bits::isBitNull(sourceNulls, range.sourceIndex + i)) {
+        continue;
+      }
+      if (!clipped.empty() &&
+          clipped.back().sourceIndex + clipped.back().count ==
+              range.sourceIndex + i &&
+          clipped.back().targetIndex + clipped.back().count ==
+              range.targetIndex + i) {
+        ++clipped.back().count;
+      } else {
+        clipped.push_back({range.sourceIndex + i, range.targetIndex + i, 1});
+      }
     }
   }
   return clipped;
@@ -509,7 +545,8 @@ VectorPtr newRow(
     const RowVector& source,
     const folly::Range<const BaseVector::CopyRange*>& ranges) {
   auto size = newTargetSize(ranges);
-  auto nulls = newNulls(size, options.pool, source.rawNulls(), ranges);
+  const auto* sourceNulls = source.rawNulls();
+  auto nulls = newNulls(size, options.pool, sourceNulls, ranges);
   std::vector<VectorPtr> children(source.childrenSize());
   std::vector<BaseVector::CopyRange> clipped;
   for (column_index_t i = 0; i < children.size(); ++i) {
@@ -517,12 +554,20 @@ VectorPtr newRow(
     if (!child) {
       continue;
     }
-    copyImpl(
-        options,
-        child,
-        toChildRanges(ranges, child->size(), clipped),
-        children[i],
-        false);
+    auto childRanges =
+        toChildRanges(ranges, child->size(), sourceNulls, clipped);
+    if (!childRanges.empty() && !maySkipRows(0, childRanges)) {
+      copyImpl(options, child, childRanges, children[i], false);
+    } else if (
+        child->isConstantEncoding() && child->size() > 0 &&
+        !maySkipRows(0, ranges)) {
+      copyImpl(options, child, ranges, children[i], false);
+    } else {
+      children[i] = BaseVector::createEmptyLike(child.get(), 0, options.pool);
+      if (!childRanges.empty()) {
+        copyImpl(options, child, childRanges, children[i], true);
+      }
+    }
   }
   return std::make_shared<RowVector>(
       options.pool, source.type(), std::move(nulls), size, std::move(children));
@@ -659,6 +704,7 @@ void copyIntoConstant(
     DecodedVector& decodedSource,
     const VectorPtr& sourceBase,
     DecodedVector& decodedTarget,
+    const VectorPtr& targetBase,
     VectorPtr& target,
     bool targetMutable) {
   const auto size = targetSize(target->size(), ranges);
@@ -667,13 +713,15 @@ void copyIntoConstant(
           decodedTarget.base(),
           decodedSource.index(0),
           decodedTarget.index(0))) {
-    if (target->size() != size) {
-      if (targetMutable) {
+    if (target->encoding() == VectorEncoding::Simple::CONSTANT &&
+        targetMutable) {
+      if (target->size() != size) {
         target->resize(size);
         target->resetDataDependentFlags(nullptr);
-      } else {
-        target = BaseVector::wrapInConstant(size, 0, target);
       }
+    } else {
+      target =
+          BaseVector::wrapInConstant(size, decodedTarget.index(0), targetBase);
     }
     return;
   }
@@ -681,11 +729,14 @@ void copyIntoConstant(
     copyIntoFlat(options, source, ranges, target, false);
     return;
   }
+  const auto oldSize = target->size();
+  const bool skipsRows = maySkipRows(oldSize, ranges);
   BufferPtr nulls;
   auto indices = allocateIndices(size, options.pool);
   auto* rawIndices = indices->asMutable<vector_size_t>();
-  std::fill(rawIndices, rawIndices + target->size(), 0);
+  std::fill(rawIndices, rawIndices + size, 0);
   VectorPtr alphabet;
+  const uint64_t* sourceNulls = nullptr;
   if (decodedSource.isConstantMapping()) {
     fillIndices(1, ranges, rawIndices);
     alphabet =
@@ -693,12 +744,20 @@ void copyIntoConstant(
     alphabet->copy(decodedTarget.base(), 0, decodedTarget.index(0), 1);
     alphabet->copy(decodedSource.base(), 1, decodedSource.index(0), 1);
   } else {
-    nulls = newNulls(size, options.pool, decodedSource.nulls(), ranges);
+    sourceNulls = decodedSource.nulls();
+    if (!skipsRows) {
+      nulls = newNulls(size, options.pool, sourceNulls, ranges);
+    }
     auto baseRanges = toBaseRanges(decodedSource, ranges, 1, rawIndices);
     alphabet =
         BaseVector::createEmptyLike(decodedTarget.base(), 1, options.pool);
     alphabet->copy(decodedTarget.base(), 0, decodedTarget.index(0), 1);
     copyImpl(options, sourceBase, baseRanges, alphabet, true);
+  }
+  if (skipsRows) {
+    nulls = allocateNulls(size, options.pool);
+    setCopiedNulls(
+        oldSize, size, sourceNulls, ranges, nulls->asMutable<uint64_t>());
   }
   target = BaseVector::wrapInDictionary(
       std::move(nulls), std::move(indices), size, std::move(alphabet));
@@ -802,18 +861,90 @@ void copyIntoDictionary(
       std::move(nulls), std::move(indices), size, std::move(targetBase));
 }
 
+// Clips oversized row children to 'parentSize' and propagates 'parentNulls'
+// onto 'child' so downstream copy paths skip undefined child positions under
+// null struct rows using their existing self-null checks.
+void applyParentNullsToTargetChild(
+    VectorPtr& child,
+    bool& childMutable,
+    vector_size_t parentSize,
+    const uint64_t* FOLLY_NULLABLE parentNulls,
+    memory::MemoryPool* pool) {
+  if (child->isLazy()) {
+    auto loaded = child->asUnchecked<LazyVector>()->loadedVectorShared();
+    childMutable = childMutable && loaded.use_count() <= 2;
+    child = std::move(loaded);
+  }
+  const auto childSize = std::min(child->size(), parentSize);
+  const bool needsNullMerge = parentNulls && childSize > 0 &&
+      (child->encoding() == VectorEncoding::Simple::DICTIONARY ||
+       child->encoding() == VectorEncoding::Simple::ROW ||
+       child->encoding() == VectorEncoding::Simple::ARRAY ||
+       child->encoding() == VectorEncoding::Simple::MAP ||
+       child->encoding() == VectorEncoding::Simple::FLAT_MAP);
+  if (!needsNullMerge) {
+    if (child->size() > parentSize) {
+      if (childMutable) {
+        resizeKeepingShortChildren(*child, parentSize);
+      } else {
+        child = child->slice(0, parentSize);
+      }
+    }
+    return;
+  }
+  if (childMutable) {
+    if (child->size() > parentSize) {
+      resizeKeepingShortChildren(*child, parentSize);
+    }
+    auto* rawNulls = child->mutableRawNulls();
+    bits::andBits(rawNulls, rawNulls, parentNulls, 0, childSize);
+    child->resetDataDependentFlags(nullptr);
+    return;
+  }
+  child = detail::applyParentNulls(child, parentNulls, childSize, pool);
+  if (child->size() > childSize) {
+    child = child->slice(0, childSize);
+  }
+}
+
 void copyIntoRow(
     const EncodedVectorCopyOptions& options,
     const RowVector& source,
     const folly::Range<const BaseVector::CopyRange*>& ranges,
     VectorPtr& target,
     bool targetMutable) {
-  const auto size = targetSize(target->size(), ranges);
+  const auto oldSize = target->size();
+  const auto size = targetSize(oldSize, ranges);
   auto* targetRow = target->asUnchecked<RowVector>();
   auto* sourceNulls = source.rawNulls();
+  auto* oldTargetNulls = target->rawNulls();
   std::vector<BaseVector::CopyRange> clipped;
   if (targetMutable) {
-    const auto oldSize = target->size();
+    for (column_index_t i = 0; i < targetRow->childrenSize(); ++i) {
+      auto& targetChild = targetRow->childAt(i);
+      const auto& sourceChild = source.childAt(i);
+      if (isUnprojectedChild(sourceChild, targetChild)) {
+        continue;
+      }
+      auto childRanges =
+          toChildRanges(ranges, sourceChild->size(), sourceNulls, clipped);
+      bool targetChildMutable = targetChild.use_count() == 1;
+      if (childRanges.empty()) {
+        if (targetChildMutable && !targetChild->isLazy() &&
+            targetChild->size() > oldSize) {
+          resizeKeepingShortChildren(*targetChild, oldSize);
+        }
+        continue;
+      }
+      applyParentNullsToTargetChild(
+          targetChild,
+          targetChildMutable,
+          oldSize,
+          oldTargetNulls,
+          options.pool);
+      copyImpl(
+          options, sourceChild, childRanges, targetChild, targetChildMutable);
+    }
     targetRow->unsafeResize(size);
     targetRow->resetDataDependentFlags(nullptr);
     if (maySkipRows(oldSize, ranges)) {
@@ -824,46 +955,19 @@ void copyIntoRow(
     } else {
       setSourceNulls(sourceNulls, *target, ranges);
     }
-    for (column_index_t i = 0; i < targetRow->childrenSize(); ++i) {
-      auto& targetChild = targetRow->childAt(i);
-      const auto& sourceChild = source.childAt(i);
-      if (isUnprojectedChild(sourceChild, targetChild)) {
-        continue;
-      }
-      bool targetChildMutable = targetChild.use_count() == 1;
-      if (targetChildMutable && targetChild->size() > oldSize) {
-        // Shrink the size to allow unreferenced nested rows to be released.
-        resizeKeepingShortChildren(*targetChild, oldSize);
-      }
-      copyImpl(
-          options,
-          sourceChild,
-          toChildRanges(ranges, sourceChild->size(), clipped),
-          targetChild,
-          targetChildMutable);
-    }
     targetRow->invalidateContainsLazyNotLoaded();
   } else {
     BufferPtr nulls;
-    if (target->rawNulls() || sourceNulls) {
+    if (oldTargetNulls || sourceNulls) {
       nulls = combineNulls(
-          size,
-          options.pool,
-          target->rawNulls(),
-          target->size(),
-          sourceNulls,
-          ranges);
+          size, options.pool, oldTargetNulls, oldSize, sourceNulls, ranges);
     }
-    if (maySkipRows(target->size(), ranges)) {
+    if (maySkipRows(oldSize, ranges)) {
       if (!nulls) {
         nulls = allocateNulls(size, options.pool);
       }
       setCopiedNulls(
-          target->size(),
-          size,
-          sourceNulls,
-          ranges,
-          nulls->asMutable<uint64_t>());
+          oldSize, size, sourceNulls, ranges, nulls->asMutable<uint64_t>());
     }
     auto children = targetRow->children();
     for (column_index_t i = 0; i < children.size(); ++i) {
@@ -871,12 +975,15 @@ void copyIntoRow(
       if (isUnprojectedChild(sourceChild, children[i])) {
         continue;
       }
-      copyImpl(
-          options,
-          sourceChild,
-          toChildRanges(ranges, sourceChild->size(), clipped),
-          children[i],
-          false);
+      auto childRanges =
+          toChildRanges(ranges, sourceChild->size(), sourceNulls, clipped);
+      if (childRanges.empty()) {
+        continue;
+      }
+      bool childMutable = false;
+      applyParentNullsToTargetChild(
+          children[i], childMutable, oldSize, oldTargetNulls, options.pool);
+      copyImpl(options, sourceChild, childRanges, children[i], false);
     }
     target = std::make_shared<RowVector>(
         options.pool,
@@ -1177,6 +1284,49 @@ void copyMapIntoFlatMap(
   copyImpl(options, flatMap, flatMapRanges, target, targetMutable);
 }
 
+void wrapTargetWithEncodedSource(
+    const EncodedVectorCopyOptions& options,
+    DecodedVector& decodedSource,
+    const VectorPtr& sourceBase,
+    const folly::Range<const BaseVector::CopyRange*>& ranges,
+    VectorPtr& target,
+    bool targetMutable) {
+  const auto size = targetSize(target->size(), ranges);
+  auto indices = allocateIndices(size, options.pool);
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  std::iota(rawIndices, rawIndices + target->size(), 0);
+  std::vector<BaseVector::CopyRange> baseRanges;
+  const uint64_t* sourceNulls = nullptr;
+  if (decodedSource.isConstantMapping()) {
+    if (decodedSource.isNullAt(0)) {
+      sourceNulls = decodedSource.nulls();
+      fillIndices(0, ranges, rawIndices);
+    } else {
+      fillIndices(target->size(), ranges, rawIndices);
+      baseRanges.push_back({decodedSource.index(0), target->size(), 1});
+    }
+  } else {
+    sourceNulls = decodedSource.nulls();
+    baseRanges =
+        toBaseRanges(decodedSource, ranges, target->size(), rawIndices);
+  }
+  BufferPtr nulls;
+  if (sourceNulls || maySkipRows(target->size(), ranges)) {
+    nulls = allocateNulls(size, options.pool);
+    setCopiedNulls(
+        target->size(),
+        size,
+        sourceNulls,
+        ranges,
+        nulls->asMutable<uint64_t>());
+  }
+  if (!baseRanges.empty()) {
+    copyImpl(options, sourceBase, baseRanges, target, targetMutable);
+  }
+  target = BaseVector::wrapInDictionary(
+      std::move(nulls), std::move(indices), size, target);
+}
+
 void copyIntoFlatMap(
     const EncodedVectorCopyOptions& options,
     const VectorPtr& source,
@@ -1194,37 +1344,8 @@ void copyIntoFlatMap(
     }
     return;
   }
-  const auto size = targetSize(target->size(), ranges);
-  auto indices = allocateIndices(size, options.pool);
-  auto* rawIndices = indices->asMutable<vector_size_t>();
-  std::iota(rawIndices, rawIndices + target->size(), 0);
-  BaseVector::CopyRange baseRange;
-  baseRange.targetIndex = target->size();
-  const uint64_t* sourceNulls = nullptr;
-  if (decodedSource.isConstantMapping()) {
-    fillIndices(target->size(), ranges, rawIndices);
-    baseRange.sourceIndex = decodedSource.index(0);
-    baseRange.count = 1;
-  } else {
-    sourceNulls = decodedSource.nulls();
-    copyIndices(decodedSource.indices(), ranges, target->size(), rawIndices);
-    baseRange.sourceIndex = 0;
-    baseRange.count = sourceBase->size();
-  }
-  BufferPtr nulls;
-  if (sourceNulls || maySkipRows(target->size(), ranges)) {
-    nulls = allocateNulls(size, options.pool);
-    setCopiedNulls(
-        target->size(),
-        size,
-        sourceNulls,
-        ranges,
-        nulls->asMutable<uint64_t>());
-  }
-  copyImpl(
-      options, sourceBase, folly::Range(&baseRange, 1), target, targetMutable);
-  target = BaseVector::wrapInDictionary(
-      std::move(nulls), std::move(indices), size, target);
+  wrapTargetWithEncodedSource(
+      options, decodedSource, sourceBase, ranges, target, targetMutable);
 }
 
 void copyIntoComplex(
@@ -1265,37 +1386,8 @@ void copyIntoComplex(
     }
     return;
   }
-  const auto size = targetSize(target->size(), ranges);
-  auto indices = allocateIndices(size, options.pool);
-  auto* rawIndices = indices->asMutable<vector_size_t>();
-  std::iota(rawIndices, rawIndices + target->size(), 0);
-  BaseVector::CopyRange baseRange;
-  baseRange.targetIndex = target->size();
-  const uint64_t* sourceNulls = nullptr;
-  if (decodedSource.isConstantMapping()) {
-    fillIndices(target->size(), ranges, rawIndices);
-    baseRange.sourceIndex = decodedSource.index(0);
-    baseRange.count = 1;
-  } else {
-    sourceNulls = decodedSource.nulls();
-    copyIndices(decodedSource.indices(), ranges, target->size(), rawIndices);
-    baseRange.sourceIndex = 0;
-    baseRange.count = sourceBase->size();
-  }
-  BufferPtr nulls;
-  if (sourceNulls || maySkipRows(target->size(), ranges)) {
-    nulls = allocateNulls(size, options.pool);
-    setCopiedNulls(
-        target->size(),
-        size,
-        sourceNulls,
-        ranges,
-        nulls->asMutable<uint64_t>());
-  }
-  copyImpl(
-      options, sourceBase, folly::Range(&baseRange, 1), target, targetMutable);
-  target = BaseVector::wrapInDictionary(
-      std::move(nulls), std::move(indices), size, target);
+  wrapTargetWithEncodedSource(
+      options, decodedSource, sourceBase, ranges, target, targetMutable);
 }
 
 void copyIntoLazy(
@@ -1338,6 +1430,7 @@ void copyIntoExisting(
         decodedSource,
         sourceBase,
         decodedTarget,
+        targetBase,
         target,
         targetMutable);
     return;
@@ -1417,7 +1510,28 @@ void copyImpl(
     return;
   }
   DecodedVector decodedSource;
-  auto sourceBase = decodedSource.decodeAndGetBase(source);
+  VectorPtr sourceBase;
+  if (VectorEncoding::isDictionary(source->encoding()) ||
+      source->isConstantEncoding() ||
+      source->encoding() == VectorEncoding::Simple::SEQUENCE ||
+      source->isLazy() || isLazyNotLoaded(*source)) {
+    SelectivityVector sourceRows(source->size(), false);
+    for (const auto& range : ranges) {
+      if (range.count > 0 && range.sourceIndex < source->size()) {
+        sourceRows.setValidRange(
+            range.sourceIndex,
+            std::min<vector_size_t>(
+                range.sourceIndex + range.count, source->size()),
+            true);
+      }
+    }
+    sourceRows.updateBounds();
+    sourceBase = decodedSource.decodeAndGetBase(source, sourceRows);
+    decodedSource.nulls(&sourceRows);
+  } else {
+    sourceBase = decodedSource.decodeAndGetBase(source);
+    decodedSource.nulls();
+  }
   if (target) {
     copyIntoExisting(
         options,
