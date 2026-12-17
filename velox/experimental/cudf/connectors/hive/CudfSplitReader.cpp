@@ -200,15 +200,13 @@ const cudf::io::parquet::SchemaElement* findIntegerFilterColumn(
   const cudf::io::parquet::SchemaElement* field = nullptr;
   for (auto index : schema.front().children_idx) {
     const auto& child = schema[index];
-    // A non-ASCII sibling can make the case-insensitive mapping ambiguous.
-    if (caseInsensitive && !isAscii(child.name)) {
-      return nullptr;
-    }
     const bool matchesName = caseInsensitive
         ? functions::stringImpl::utf8StrToLowerCopy(child.name) == foldedName
         : child.name == name;
     if (matchesName) {
-      if (field != nullptr) {
+      // Only trust a unique ASCII match when folding case. For example, a
+      // Kelvin sign can fold to the same name as an ASCII K.
+      if (field != nullptr || (caseInsensitive && !isAscii(child.name))) {
         return nullptr;
       }
       field = &child;
@@ -456,7 +454,6 @@ void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
   if (emptySplit_) {
     return;
   }
-  filterDynamicRowGroups();
   prepareSplitInternal(runtimeStats);
 
   // Update runtime stats.
@@ -897,30 +894,31 @@ CudfSplitReader::fileMetaDatas() {
   return fileMetaDatas_;
 }
 
-void CudfSplitReader::filterDynamicRowGroups() {
+void CudfSplitReader::classifyDynamicRowGroups() {
   if (readerDynamicFilters_.empty()) {
     return;
   }
   const auto& metadata = fileMetaDatas_.front();
-  dynamicRowGroups_.assign(metadata.row_groups.size(), true);
-  std::vector<bool> allRowsMatch(metadata.row_groups.size(), true);
+  dynamicRowGroups_.assign(metadata.row_groups.size(), RowGroupMatch::kAll);
   for (const auto& [name, type, filter] : readerDynamicFilters_) {
     const auto* column = findIntegerFilterColumn(
         metadata.schema, name, type, caseInsensitiveColumnNames_);
     if (column == nullptr) {
       // An unavailable predicate cannot prove all rows match, but other
       // predicates can still reject row groups independently.
-      std::fill(allRowsMatch.begin(), allRowsMatch.end(), false);
+      std::ranges::replace(
+          dynamicRowGroups_, RowGroupMatch::kAll, RowGroupMatch::kSome);
       continue;
     }
     for (size_t groupIndex = 0; groupIndex < metadata.row_groups.size();
          ++groupIndex) {
-      if (!dynamicRowGroups_[groupIndex]) {
+      auto& match = dynamicRowGroups_[groupIndex];
+      if (match == RowGroupMatch::kNone) {
         continue;
       }
       const auto& group = metadata.row_groups[groupIndex];
       if (filter->kind() == common::FilterKind::kAlwaysFalse) {
-        dynamicRowGroups_[groupIndex] = false;
+        match = RowGroupMatch::kNone;
         continue;
       }
       const auto chunk = std::find_if(
@@ -932,12 +930,14 @@ void CudfSplitReader::filterDynamicRowGroups() {
           });
       if (chunk == group.columns.end() ||
           filter->kind() != common::FilterKind::kBigintRange) {
-        allRowsMatch[groupIndex] = false;
+        match = RowGroupMatch::kSome;
         continue;
       }
       const auto& stats = chunk->meta_data.statistics;
       if (stats.null_count.has_value() && *stats.null_count == group.num_rows) {
-        dynamicRowGroups_[groupIndex] = filter->testNull();
+        if (!filter->testNull()) {
+          match = RowGroupMatch::kNone;
+        }
         continue;
       }
       const auto& lower =
@@ -950,7 +950,7 @@ void CudfSplitReader::filterDynamicRowGroups() {
                                                                      : 0;
       if (width == 0 || !lower || !upper || lower->size() != width ||
           upper->size() != width) {
-        allRowsMatch[groupIndex] = false;
+        match = RowGroupMatch::kSome;
         continue;
       }
       const auto decode = [width](const auto& bytes) -> int64_t {
@@ -962,23 +962,18 @@ void CudfSplitReader::filterDynamicRowGroups() {
       const auto minimum = decode(*lower);
       const auto maximum = decode(*upper);
       if (minimum > maximum) {
-        allRowsMatch[groupIndex] = false;
+        match = RowGroupMatch::kSome;
         continue;
       }
-      const auto& range = static_cast<const common::BigintRange&>(*filter);
+      const auto& range = *filter->as<common::BigintRange>();
       const bool hasNulls = stats.null_count.value_or(1) != 0;
-      dynamicRowGroups_[groupIndex] =
-          range.testInt64Range(minimum, maximum, hasNulls);
-      allRowsMatch[groupIndex] = allRowsMatch[groupIndex] &&
-          range.lower() <= minimum && range.upper() >= maximum &&
-          (!hasNulls || range.testNull());
-    }
-  }
-  dynamicFiltersSatisfied_ = true;
-  for (size_t i = 0; i < dynamicRowGroups_.size(); ++i) {
-    if (dynamicRowGroups_[i] && !allRowsMatch[i]) {
-      dynamicFiltersSatisfied_ = false;
-      break;
+      if (!range.testInt64Range(minimum, maximum, hasNulls)) {
+        match = RowGroupMatch::kNone;
+      } else if (
+          !range.testInt64(minimum) || !range.testInt64(maximum) ||
+          (hasNulls && !range.testNull())) {
+        match = RowGroupMatch::kSome;
+      }
     }
   }
 }
@@ -1012,6 +1007,8 @@ void CudfSplitReader::createCudfReader() {
   passReadLimit_ = cudfHiveConfig_->maxPassReadLimitSession(sessionProperties);
   serializeIoRequests_ =
       cudfHiveConfig_->serializeIoRequestsSession(sessionProperties);
+
+  classifyDynamicRowGroups();
 
   // Create a hybrid scan reader over all sources of the split
   splitReader_ = std::make_unique<CudfParquetReader>(
@@ -1056,9 +1053,19 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses() {
 
   size_t numDynamicFilterSkippedRowGroups{0};
   if (!dynamicRowGroups_.empty()) {
+    // Groups excluded by the split or by static filters cannot require a
+    // dynamic row check on the remaining data.
+    dynamicFiltersSatisfied_ = true;
     for (auto& groups : rowGroupIndices) {
-      numDynamicFilterSkippedRowGroups += std::erase_if(
-          groups, [&](auto group) { return !dynamicRowGroups_[group]; });
+      numDynamicFilterSkippedRowGroups +=
+          std::erase_if(groups, [&](auto group) {
+            return dynamicRowGroups_[group] == RowGroupMatch::kNone;
+          });
+      if (std::ranges::any_of(groups, [&](auto group) {
+            return dynamicRowGroups_[group] == RowGroupMatch::kSome;
+          })) {
+        dynamicFiltersSatisfied_ = false;
+      }
     }
   }
   const auto numRowGroups = std::accumulate(
@@ -1070,9 +1077,9 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses() {
       });
   if (ioStats_) {
     ioStats_->addCounter(
-        "cudfDynamicFilterSkippedRowGroups",
+        kDynamicFilterSkippedRowGroups,
         RuntimeCounter(numDynamicFilterSkippedRowGroups));
-    ioStats_->addCounter("cudfSelectedRowGroups", RuntimeCounter(numRowGroups));
+    ioStats_->addCounter(kSelectedRowGroups, RuntimeCounter(numRowGroups));
   }
 
   // No row groups to read.

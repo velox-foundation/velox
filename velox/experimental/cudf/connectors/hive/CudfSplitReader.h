@@ -71,8 +71,16 @@ cudf::type_id constantTimestampType(
 
 class CudfSplitReader : public NvtxHelper {
  public:
-  /// Snapshots dynamicFilters for reader pruning. Later filters remain in the
-  /// data source for post-read filtering.
+  /// Count row groups excluded by dynamic filters after split and static
+  /// pruning.
+  static constexpr const char* kDynamicFilterSkippedRowGroups =
+      "cudfDynamicFilterSkippedRowGroups";
+
+  /// Count row groups that the reader will decode.
+  static constexpr const char* kSelectedRowGroups = "cudfSelectedRowGroups";
+
+  /// Capture the predicates available at construction for footer pruning.
+  /// The caller is responsible for any predicates delivered later.
   CudfSplitReader(
       std::shared_ptr<CudfHiveConnectorSplit> split,
       std::shared_ptr<const ::facebook::velox::connector::hive::HiveTableHandle>
@@ -142,8 +150,8 @@ class CudfSplitReader : public NvtxHelper {
     return stream_;
   }
 
-  /// Whether footer statistics prove all retained rows satisfy the dynamic
-  /// snapshot.
+  /// Return true if the footer proves that all rows selected for this split
+  /// satisfy every captured dynamic predicate.
   bool dynamicFiltersSatisfied() const {
     return dynamicFiltersSatisfied_;
   }
@@ -286,9 +294,8 @@ class CudfSplitReader : public NvtxHelper {
   // Setup the cuDF reader options
   void setupReaderOptions();
 
-  // Use the parsed integer statistics to prune groups and prove redundant
-  // ranges.
-  void filterDynamicRowGroups();
+  // Classify each group before cuDF takes ownership of the footer.
+  void classifyDynamicRowGroups();
 
   // Setup Parquet column and offset indexes for the cudf split reader.
   void setupPageIndexes();
@@ -312,9 +319,11 @@ class CudfSplitReader : public NvtxHelper {
       cudf::data_type,
       std::shared_ptr<const common::Filter>>>
       readerDynamicFilters_;
-  // One entry per row group; empty if dynamic statistics cannot be used.
-  std::vector<bool> dynamicRowGroups_;
-  // Every row in a retained group satisfies the captured dynamic bounds.
+  // Missing statistics leave a possible match and require row filtering.
+  enum class RowGroupMatch : uint8_t { kNone, kSome, kAll };
+  std::vector<RowGroupMatch> dynamicRowGroups_;
+
+  // Only groups retained by this split contribute to the all-rows check.
   bool dynamicFiltersSatisfied_{false};
 
   // cuDF split reader stuff.

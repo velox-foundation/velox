@@ -17,6 +17,8 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfBatchConcat.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
+#include "velox/experimental/cudf/exec/CudfFilterProject.h"
+#include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -31,9 +33,9 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 
 #include <folly/ScopeGuard.h>
+#include <gmock/gmock.h>
 
 #include <algorithm>
-#include <unordered_set>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -574,6 +576,14 @@ TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
       return true;
     }
   };
+  using testing::ElementsAre;
+  using testing::IsEmpty;
+  auto mapsChannel = [](column_index_t input, column_index_t output) {
+    return testing::AllOf(
+        testing::Field(&IdentityProjection::inputChannel, input),
+        testing::Field(&IdentityProjection::outputChannel, output));
+  };
+
   auto& adapters = DriverFactory::adapters;
   auto it = std::ranges::find(adapters, "cuDF", &DriverAdapter::label);
   ASSERT_NE(it, adapters.end());
@@ -584,7 +594,14 @@ TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
   };
   adapt = [&](const DriverFactory& factory, Driver& driver) {
     const bool changed = original(factory, driver);
-    for (auto* op : driver.operators()) {
+    const auto operators = driver.operators();
+    // Only the probe pipeline has a projection. Leave the build input alone.
+    if (!std::ranges::any_of(operators, [](const Operator* op) {
+          return op->is<CudfFilterProject>();
+        })) {
+      return changed;
+    }
+    for (auto* op : operators) {
       if (op->is<CudfFromVelox>()) {
         const auto id = op->operatorId();
         std::vector<std::unique_ptr<Operator>> replacement;
@@ -645,40 +662,30 @@ TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
       EXPECT_EQ(driver->pushdownFilters()->size(), operators.size());
       for (auto* op : operators) {
         const auto& mappings = op->identityProjections();
-        if (op->operatorType() == "CudfBatchConcat" &&
-            op->planNodeId() == joinId) {
+        if (op->is<CudfBatchConcat>() && op->planNodeId() == joinId) {
           sawConcat = true;
-          ASSERT_EQ(mappings.size(), 2);
-          for (column_index_t channel = 0; channel < mappings.size();
-               ++channel) {
-            EXPECT_EQ(mappings[channel].inputChannel, channel);
-            EXPECT_EQ(mappings[channel].outputChannel, channel);
-          }
+          EXPECT_THAT(
+              mappings, ElementsAre(mapsChannel(0, 0), mapsChannel(1, 1)));
         } else if (
-            op->operatorType() == "CudfFilterProject" &&
-            op->planNodeId() == projectId) {
+            op->is<CudfFilterProject>() && op->planNodeId() == projectId) {
           sawProject = true;
-          ASSERT_EQ(mappings.size(), 1);
-          EXPECT_EQ(mappings.front().inputChannel, 1);
-          EXPECT_EQ(mappings.front().outputChannel, 0);
-        } else if (
-            op->operatorType() == "CudfHashJoinProbe" &&
-            op->planNodeId() == joinId) {
+          EXPECT_THAT(mappings, ElementsAre(mapsChannel(1, 0)));
+        } else if (op->is<CudfHashJoinProbe>() && op->planNodeId() == joinId) {
           sawProbe = true;
-          // A downstream filter can cross the join only on the renamed probe
-          // column. The build column and computed expression have no route.
-          const auto routes = driver->canPushdownFilters(
-              operators.at(op->operatorId() + 1), {0, 1, 2});
+          // The project forwards renamed and stops computed before the join.
+          EXPECT_THAT(driver->canPushdownFilters(op, {0, 1}), ElementsAre(0));
+          const auto downstream = driver->operatorIndex(op) + 1;
+          ASSERT_LT(downstream, operators.size());
+          const auto routes =
+              driver->canPushdownFilters(operators[downstream], {0, 1, 2});
           if (joinType == core::JoinType::kInner) {
-            EXPECT_EQ(routes, (std::unordered_set<column_index_t>{1}));
-            ASSERT_EQ(mappings.size(), 2);
-            EXPECT_EQ(mappings[0].inputChannel, 0);
-            EXPECT_EQ(mappings[0].outputChannel, 1);
-            EXPECT_EQ(mappings[1].inputChannel, 1);
-            EXPECT_EQ(mappings[1].outputChannel, 2);
+            // Both probe outputs cross the join. Only renamed reaches the scan.
+            EXPECT_THAT(
+                mappings, ElementsAre(mapsChannel(0, 1), mapsChannel(1, 2)));
+            EXPECT_THAT(routes, ElementsAre(1));
           } else {
-            EXPECT_TRUE(routes.empty());
-            EXPECT_TRUE(mappings.empty());
+            EXPECT_THAT(mappings, IsEmpty());
+            EXPECT_THAT(routes, IsEmpty());
           }
         }
       }

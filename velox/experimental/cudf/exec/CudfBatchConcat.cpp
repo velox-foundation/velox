@@ -81,7 +81,9 @@ CudfBatchConcat::CudfBatchConcat(
           planNode),
       targetBytes_(getTargetBytes(outputType_)),
       targetRows_(getTargetRows()) {
-  for (column_index_t i = 0; i < outputType_->size(); ++i) {
+  const auto numColumns = outputType_->size();
+  identityProjections_.reserve(numColumns);
+  for (column_index_t i = 0; i < numColumns; ++i) {
     identityProjections_.emplace_back(i, i);
   }
 }
