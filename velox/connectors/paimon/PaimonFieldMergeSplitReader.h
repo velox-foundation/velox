@@ -32,9 +32,9 @@ namespace facebook::velox::connector::paimon {
 /// looks up keys, as Paimon Java's LookupMergeFunction does. A key whose single
 /// or merged row is a DELETE or UPDATE_BEFORE is dropped, as Paimon Java's
 /// DropDeleteReader does, and rows deleted by a deletion vector take no part.
-/// The merged rows then take the filters, sampling and partition values of the
-/// scan. Paimon Java pushes only key filters below its merge, so filtering
-/// merged rows returns the same result.
+/// The reads apply only the filters that read primary keys that are not
+/// partition columns, as PaimonMergeSplitReader's merge reads do. The merged
+/// rows then take every filter, sampling and partition values of the scan.
 class PaimonFieldMergeSplitReader : public PaimonSplitReader {
  public:
   PaimonFieldMergeSplitReader(
@@ -53,8 +53,9 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
       const std::shared_ptr<common::ScanSpec>& scanSpec);
 
   /// Merges up to 'size' keys and returns their rows that pass the filters in
-  /// 'output'. Returns the number of file rows merged, which is 0 only at the
-  /// end of the split.
+  /// 'output'. Returns the number of file rows the reads scanned: those merged
+  /// and those the reads dropped by filters or deletion vectors. Returns 0
+  /// only at the end of the split.
   uint64_t next(uint64_t size, VectorPtr& output) override;
 
  private:
@@ -103,6 +104,11 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
 
   // Null until the first next().
   std::unique_ptr<TreeOfLosers<PaimonMergeStream>> merge_;
+  // Streams of 'merge_', which owns them.
+  std::vector<const PaimonMergeStream*> streams_;
+  // Sum of PaimonMergeStream::numSkippedRows() over 'streams_' that next()
+  // has already returned.
+  uint64_t numReportedSkippedRows_{0};
   bool atEnd_{false};
 
   std::vector<KeyRow> keyRows_;

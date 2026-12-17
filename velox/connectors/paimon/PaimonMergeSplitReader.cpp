@@ -15,6 +15,7 @@
  */
 #include "velox/connectors/paimon/PaimonMergeSplitReader.h"
 
+#include <fmt/format.h>
 #include <algorithm>
 
 #include "velox/common/base/BitUtil.h"
@@ -193,33 +194,43 @@ const uint64_t* PaimonMergeSplitReader::rowSelection() const {
   return rowSelections_[currentDataFileIndex()]->as<uint64_t>();
 }
 
+bool PaimonMergeSplitReader::skipsCurrentFile() const {
+  return rowSelections_[currentDataFileIndex()] == nullptr;
+}
+
 void PaimonMergeSplitReader::mergeKeys(uint64_t batchSize) {
   const auto& dataFiles = paimonSplit_->dataFiles();
-  // Picking whole rows needs only the merge columns.
+  // Picking whole rows needs only the merge columns. The reads after the merge
+  // report the stats of the files.
   auto streams = openMergeStreams(
       *paimonTableHandle_,
       ROW(std::vector<std::string>{}, std::vector<TypePtr>{}),
-      batchSize);
-  std::vector<BufferPtr> rowSelections;
-  rowSelections.reserve(streams.size());
-  for (const auto& stream : streams) {
-    // A bit per row the metadata of the file counts, which the merge stream of
-    // the file checks.
-    rowSelections.emplace_back(
-        AlignedBuffer::allocate<uint64_t>(
-            std::max<uint64_t>(
-                bits::nwords(dataFiles[stream->fileIndex()].rowCount), 1),
-            pool_,
-            0));
-  }
+      batchSize,
+      /*reportRuntimeStats=*/false,
+      /*selectsRows=*/true);
+  // Allocated on the first row picked from a file, so a file of which the
+  // merge picks no row, such as one that key filters skip, has no row
+  // selection and is not read again.
+  std::vector<BufferPtr> rowSelections(streams.size());
 
   TreeOfLosers<PaimonMergeStream> merge(std::move(streams));
   MergeFunction mergeFunction(dataFiles, paimonTableHandle_->mergeOptions());
   const auto finishKey = [&]() {
-    if (const auto picked = mergeFunction.finish()) {
-      bits::setBit(
-          rowSelections[picked->fileIndex]->asMutable<uint64_t>(), picked->row);
+    const auto picked = mergeFunction.finish();
+    if (!picked.has_value()) {
+      return;
     }
+    auto& rowSelection = rowSelections[picked->fileIndex];
+    if (rowSelection == nullptr) {
+      // A bit per row the metadata of the file counts, which the merge read
+      // of the file checked when its reader counts rows.
+      rowSelection = AlignedBuffer::allocate<uint64_t>(
+          std::max<uint64_t>(
+              bits::nwords(dataFiles[picked->fileIndex].rowCount), 1),
+          pool_,
+          0);
+    }
+    bits::setBit(rowSelection->asMutable<uint64_t>(), picked->row);
   };
   // First row of the current key. Holding its batch keeps the row readable
   // after its stream moves on.
@@ -235,6 +246,13 @@ void PaimonMergeSplitReader::mergeKeys(uint64_t batchSize) {
     stream->pop();
   }
   finishKey();
+  VLOG(1) << fmt::format(
+      "Paimon merge picks rows from {} of {} files",
+      std::count_if(
+          rowSelections.begin(),
+          rowSelections.end(),
+          [](const auto& rowSelection) { return rowSelection != nullptr; }),
+      rowSelections.size());
   rowSelections_ = std::move(rowSelections);
 }
 

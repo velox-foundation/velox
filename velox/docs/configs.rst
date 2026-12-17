@@ -1011,7 +1011,8 @@ Common Options
    * - ``index-enabled``
      - bool
      - false
-     - Use the cluster index for filter-based row pruning. Session: ``index_enabled``.
+     - Use the cluster index for filter-based row pruning. Session: ``index_enabled``. The merge
+       reads of Paimon primary-key splits do not use the cluster index yet.
    * - ``reader.timestamp-unit``
      - integer
      - 3

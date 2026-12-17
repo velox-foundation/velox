@@ -37,8 +37,8 @@ namespace {
 
 const std::string kConnectorId{"test-paimon"};
 
-// Table handle of the merge reads, which read the merge columns of a file with
-// no filters, as PaimonSplitReader::openMergeStreams() builds it.
+// Table handle of the merge reads, which read the merge columns of a file, as
+// PaimonSplitReader::openMergeStreams() builds it.
 class MergeTableHandle final : public connector::FileTableHandle {
  public:
   MergeTableHandle(
@@ -204,14 +204,24 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
 
   // Opens the merge stream of 'dataFile', the file at 'fileIndex' of a split,
   // which reads the columns of 'layout' 'batchSize' rows at a time, as
-  // PaimonSplitReader::openMergeStreams() does. 'dataFile' must outlive the
-  // stream.
+  // PaimonSplitReader::openMergeStreams() does. A stream with 'filters' reads
+  // only the rows that pass them, and their row numbers if 'readsRowNumbers'.
+  // 'dataFile' must outlive the stream.
   std::unique_ptr<PaimonMergeStream> openStream(
       size_t fileIndex,
       const PaimonDataFile& dataFile,
       const PaimonTableHandle& tableHandle,
       const std::shared_ptr<const PaimonMergeLayout>& layout,
-      uint64_t batchSize) {
+      uint64_t batchSize,
+      const common::SubfieldFilters& filters,
+      bool readsRowNumbers) {
+    const bool maySkipRows = !filters.empty();
+    const auto& readType =
+        readsRowNumbers ? layout->typeWithRowNumbers : layout->type;
+    connector::SpecialColumnNames specialColumns;
+    if (readsRowNumbers) {
+      specialColumns.rowIndex = layout->rowNumberColumn;
+    }
     const PaimonConnectorSplit split(
         kConnectorId,
         /*snapshotId=*/1,
@@ -226,20 +236,20 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
         &partitionKeys_,
         connectorQueryCtx_.get(),
         fileConfig_,
-        layout->type,
+        readType,
         ioStats_,
         metadataIoStats_,
         connectorIoStats_,
         &fileHandleFactory_,
         /*ioExecutor=*/nullptr,
         connector::FileDataSource::makeScanSpec(
-            layout->type,
+            readType,
             /*outputSubfields=*/{},
-            /*subfieldFilters=*/{},
+            filters,
             layout->type,
             /*partitionKeys=*/{},
             /*infoColumns=*/{},
-            /*specialColumns=*/{},
+            specialColumns,
             /*disableStatsBasedFilterReorder=*/false,
             pool()));
     reader->initialize(/*randomSkip=*/nullptr, /*remainingFilterColumns=*/{});
@@ -255,6 +265,9 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
         fileIndex,
         dataFile,
         std::move(reader),
+        maySkipRows,
+        readsRowNumbers,
+        /*runtimeStats=*/nullptr,
         std::move(deletionVectorReader),
         layout,
         batchSize,
@@ -324,6 +337,18 @@ TEST_F(PaimonMergeStreamTest, layout) {
     for (const auto& flags : layout.compareFlags) {
       EXPECT_TRUE(flags.nullsFirst);
     }
+    EXPECT_EQ(layout.rowNumberColumn, "_row_number");
+    EXPECT_THAT(
+        layout.typeWithRowNumbers->names(),
+        testing::ElementsAre(
+            "id",
+            "ts",
+            "_SEQUENCE_NUMBER",
+            "_VALUE_KIND",
+            "total",
+            "name",
+            "_row_number"));
+    EXPECT_EQ(*layout.typeWithRowNumbers->childAt(6), *BIGINT());
   }
   {
     const auto layout = PaimonMergeLayout::create(
@@ -331,6 +356,25 @@ TEST_F(PaimonMergeStreamTest, layout) {
     EXPECT_THAT(
         layout.type->names(),
         testing::ElementsAre("id", "ts", "_sequence_number", "_value_kind"));
+  }
+
+  // The row number column takes a name that no table column has in any
+  // capitalization, including a partition column, which the merge does not
+  // read.
+  {
+    const auto tableHandle = makeTableHandle(
+        ROW(
+            {{"__row_number", VARCHAR()},
+             {"id", BIGINT()},
+             {"_ROW_NUMBER", BIGINT()}}),
+        /*primaryKeys=*/{"__row_number", "id"},
+        /*partitionKeys=*/{"__row_number"});
+    const auto layout = PaimonMergeLayout::create(
+        *tableHandle,
+        ROW({{"_ROW_NUMBER", BIGINT()}}),
+        /*lowerCaseSystemColumns=*/false);
+    EXPECT_EQ(layout.rowNumberColumn, "___row_number");
+    EXPECT_EQ(layout.typeWithRowNumbers->nameOf(4), "___row_number");
   }
 
   // A key or a sequence field is already a merge column.
@@ -349,52 +393,156 @@ TEST_F(PaimonMergeStreamTest, layout) {
 }
 
 // A stream returns the rows of its file in file order, reading batches as
-// needed and skipping the rows its deletion vector deletes.
+// needed and skipping the rows its deletion vector deletes. A stream whose
+// reader skips rows by a filter reads past batches with no row left, and with
+// row numbers takes the file position of each row from the reader and applies
+// the deletion vector at those positions. A file whose statistics rule out
+// every row is skipped without reading.
 TEST_F(PaimonMergeStreamTest, readRows) {
   const auto rowType = ROW({{"id", BIGINT()}, {"total", BIGINT()}});
   const auto tableHandle = makeTableHandle(rowType, {"id"});
   const auto layout = makeLayout(*tableHandle, ROW({{"total", BIGINT()}}));
   const auto totalChannel = layout->type->getChildIdx("total");
+  // Ids 1 to 10 at rows 0 to 9, with totals of 10 times the id.
   const auto rows = makeRowVector(
       {"id", "total"},
-      {makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
-       makeFlatVector<int64_t>({10, 20, 30, 40, 50})});
+      {makeFlatVector<int64_t>(10, [](auto row) { return row + 1; }),
+       makeFlatVector<int64_t>(10, [](auto row) { return (row + 1) * 10; })});
 
   struct TestParam {
+    // Filter on the ids the reader keeps, or null to keep every row.
+    std::shared_ptr<const common::Filter> idFilter;
     std::vector<int64_t> deletedRows;
     std::vector<uint64_t> expectedFileRows;
-    std::vector<int64_t> expectedTotals;
+    bool skipsFile;
 
     std::string debugString() const {
-      return fmt::format("deletedRows [{}]", fmt::join(deletedRows, ", "));
+      return fmt::format(
+          "ids {}, deletedRows [{}]",
+          idFilter != nullptr ? idFilter->toString() : "all",
+          fmt::join(deletedRows, ", "));
     }
   };
-  // Batches of 2 rows: deleting rows 2 and 3 deletes the whole second batch.
+  const auto idRange = [](int64_t lower, int64_t upper) {
+    return std::make_shared<common::BigintRange>(lower, upper, false);
+  };
+  // Batches of 3 rows. Deleting rows 3 to 5 deletes the whole second batch.
+  // Ids 3 to 8 keep 1 row of the first batch and none of the last. Ids 1, 3, 5
+  // and 6 keep rows 0 and 2 of the first batch, so the deletion vector applies
+  // across the skipped row 1. Id 10 keeps no row of the first three batches,
+  // so the stream reads past them to the last row.
   const std::vector<TestParam> testSettings{
-      {{}, {0, 1, 2, 3, 4}, {10, 20, 30, 40, 50}},
-      {{0, 2, 3}, {1, 4}, {20, 50}},
-      {{0, 1, 2, 3, 4}, {}, {}},
+      {nullptr, {}, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, false},
+      {nullptr, {0, 3, 4, 5, 9}, {1, 2, 6, 7, 8}, false},
+      {nullptr, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {}, false},
+      {idRange(3, 8), {}, {2, 3, 4, 5, 6, 7}, false},
+      {idRange(3, 8), {0, 3, 5, 6, 9}, {2, 4, 7}, false},
+      {common::createBigintValues({1, 3, 5, 6}, false),
+       {1, 2, 4},
+       {0, 5},
+       false},
+      {idRange(9, 9), {8}, {}, false},
+      {idRange(10, 10), {}, {9}, false},
+      {idRange(20, 30), {}, {}, true},
   };
   for (const auto& testData : testSettings) {
-    SCOPED_TRACE(testData.debugString());
-    auto dataFile = writeFile({"id"}, rows, {1, 2, 3, 4, 5});
-    if (!testData.deletedRows.empty()) {
-      dataFile.deletionFile = writeDeletionVector(testData.deletedRows);
+    const bool maySkipRows = testData.idFilter != nullptr;
+    for (bool readsRowNumbers : {true, false}) {
+      // Only a stream that skips rows reads row numbers. Without them, it
+      // cannot apply a deletion vector or tell the file positions of its rows.
+      if (readsRowNumbers ? !maySkipRows
+                          : maySkipRows && !testData.deletedRows.empty()) {
+        continue;
+      }
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, readsRowNumbers {}",
+              testData.debugString(),
+              readsRowNumbers));
+      auto dataFile = writeFile({"id"}, rows, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+      if (!testData.deletedRows.empty()) {
+        dataFile.deletionFile = writeDeletionVector(testData.deletedRows);
+      }
+      common::SubfieldFilters filters;
+      if (testData.idFilter != nullptr) {
+        filters.emplace(common::Subfield("id"), testData.idFilter->clone());
+      }
+      const auto numSkippedSplits = runtimeStats_.skippedSplits;
+      auto stream = openStream(
+          0,
+          dataFile,
+          *tableHandle,
+          layout,
+          /*batchSize=*/3,
+          filters,
+          readsRowNumbers);
+      EXPECT_EQ(
+          runtimeStats_.skippedSplits - numSkippedSplits,
+          testData.skipsFile ? 1 : 0);
+      std::vector<uint64_t> fileRows;
+      std::vector<int64_t> totals;
+      while (stream->hasData()) {
+        if (readsRowNumbers || !maySkipRows) {
+          fileRows.push_back(stream->fileRow());
+        }
+        totals.push_back(stream->batch()
+                             ->childAt(totalChannel)
+                             ->asChecked<SimpleVector<int64_t>>()
+                             ->valueAt(stream->row()));
+        stream->pop();
+      }
+      if (readsRowNumbers || !maySkipRows) {
+        EXPECT_EQ(fileRows, testData.expectedFileRows);
+      }
+      std::vector<int64_t> expectedTotals;
+      for (const auto fileRow : testData.expectedFileRows) {
+        expectedTotals.push_back(static_cast<int64_t>(fileRow + 1) * 10);
+      }
+      EXPECT_EQ(totals, expectedTotals);
+      // The reads scan every row of a file that its statistics keep, and the
+      // stream skips those it does not return.
+      EXPECT_EQ(
+          stream->numSkippedRows(),
+          testData.skipsFile ? 0
+                             : rows->size() - testData.expectedFileRows.size());
     }
-    auto stream =
-        openStream(0, dataFile, *tableHandle, layout, /*batchSize=*/2);
-    std::vector<uint64_t> fileRows;
-    std::vector<int64_t> totals;
-    while (stream->hasData()) {
-      fileRows.push_back(stream->fileRow());
-      totals.push_back(stream->batch()
-                           ->childAt(totalChannel)
-                           ->asChecked<SimpleVector<int64_t>>()
-                           ->valueAt(stream->row()));
-      stream->pop();
-    }
-    EXPECT_EQ(fileRows, testData.expectedFileRows);
-    EXPECT_EQ(totals, testData.expectedTotals);
+  }
+}
+
+// A stream that reads every row fails on a file with more rows than its
+// metadata counts at the batch past the count, and on one with fewer at the
+// end of the file.
+TEST_F(PaimonMergeStreamTest, rowCount) {
+  const auto rowType = ROW({{"id", BIGINT()}, {"total", BIGINT()}});
+  const auto tableHandle = makeTableHandle(rowType, {"id"});
+  const auto layout = makeLayout(*tableHandle, ROW({{"total", BIGINT()}}));
+  const auto rows = makeRowVector(
+      {"id", "total"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<int64_t>({10, 20, 30})});
+  for (const uint64_t rowCount : {2, 4}) {
+    SCOPED_TRACE(fmt::format("rowCount {}", rowCount));
+    auto dataFile = writeFile({"id"}, rows, {1, 2, 3});
+    dataFile.rowCount = rowCount;
+    const auto readAll = [&]() {
+      auto stream = openStream(
+          0,
+          dataFile,
+          *tableHandle,
+          layout,
+          /*batchSize=*/3,
+          /*filters=*/{},
+          /*readsRowNumbers=*/false);
+      while (stream->hasData()) {
+        stream->pop();
+      }
+    };
+    VELOX_ASSERT_THROW(
+        readAll(),
+        fmt::format(
+            "(3 vs. {}) Paimon data file row count must match its metadata: {}",
+            rowCount,
+            dataFile.path));
   }
 }
 
@@ -424,8 +572,22 @@ TEST_F(PaimonMergeStreamTest, hasSameKey) {
            makeFlatVector<std::string>({"a", "b"}),
            makeFlatVector<int64_t>({12, 21})}),
       {4, 5});
-  auto older = openStream(0, olderFile, *tableHandle, layout, /*batchSize=*/10);
-  auto newer = openStream(1, newerFile, *tableHandle, layout, /*batchSize=*/10);
+  auto older = openStream(
+      0,
+      olderFile,
+      *tableHandle,
+      layout,
+      /*batchSize=*/10,
+      /*filters=*/{},
+      /*readsRowNumbers=*/false);
+  auto newer = openStream(
+      1,
+      newerFile,
+      *tableHandle,
+      layout,
+      /*batchSize=*/10,
+      /*filters=*/{},
+      /*readsRowNumbers=*/false);
   const auto& olderBatch = *older->batch();
 
   // 'newer' is at key (1, a).
@@ -456,7 +618,14 @@ TEST_F(PaimonMergeStreamTest, rowKind) {
       makeRowVector({"id"}, {makeFlatVector<int64_t>({1, 2, 3, 4})}),
       {1, 2, 3, 4},
       rowKinds);
-  auto stream = openStream(0, dataFile, *tableHandle, layout, /*batchSize=*/10);
+  auto stream = openStream(
+      0,
+      dataFile,
+      *tableHandle,
+      layout,
+      /*batchSize=*/10,
+      /*filters=*/{},
+      /*readsRowNumbers=*/false);
   for (const auto kind : rowKinds) {
     SCOPED_TRACE(fmt::format("{}", kind));
     ASSERT_TRUE(stream->hasData());
@@ -481,10 +650,22 @@ TEST_F(PaimonMergeStreamTest, compare) {
         writeFile({"id"}, makeRowVector({"id"}, {ids}), {5, 5});
     const auto newerFile =
         writeFile({"id"}, makeRowVector({"id"}, {ids}), {6, 5});
-    auto older =
-        openStream(0, olderFile, *tableHandle, layout, /*batchSize=*/10);
-    auto newer =
-        openStream(1, newerFile, *tableHandle, layout, /*batchSize=*/10);
+    auto older = openStream(
+        0,
+        olderFile,
+        *tableHandle,
+        layout,
+        /*batchSize=*/10,
+        /*filters=*/{},
+        /*readsRowNumbers=*/false);
+    auto newer = openStream(
+        1,
+        newerFile,
+        *tableHandle,
+        layout,
+        /*batchSize=*/10,
+        /*filters=*/{},
+        /*readsRowNumbers=*/false);
 
     // Key 1 with sequence numbers 5 and 6.
     EXPECT_LT(older->compare(*newer), 0);
@@ -524,10 +705,22 @@ TEST_F(PaimonMergeStreamTest, compare) {
             {"id", "ts"},
             {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({20})}),
         {2});
-    auto older =
-        openStream(0, olderFile, *tableHandle, layout, /*batchSize=*/10);
-    auto newer =
-        openStream(1, newerFile, *tableHandle, layout, /*batchSize=*/10);
+    auto older = openStream(
+        0,
+        olderFile,
+        *tableHandle,
+        layout,
+        /*batchSize=*/10,
+        /*filters=*/{},
+        /*readsRowNumbers=*/false);
+    auto newer = openStream(
+        1,
+        newerFile,
+        *tableHandle,
+        layout,
+        /*batchSize=*/10,
+        /*filters=*/{},
+        /*readsRowNumbers=*/false);
     EXPECT_GT(older->compare(*newer), 0);
     EXPECT_LT(newer->compare(*older), 0);
   }

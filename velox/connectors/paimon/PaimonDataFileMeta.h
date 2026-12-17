@@ -96,7 +96,7 @@ struct PaimonDataFile {
   /// without a format.
   dwio::common::FileFormat fileFormat{dwio::common::FileFormat::UNKNOWN};
 
-  /// Size of the file in bytes.
+  /// Size of the file in bytes, or 0 if unknown. Reads do not depend on it.
   uint64_t size{0};
 
   /// Number of rows in this file.

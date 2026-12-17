@@ -32,11 +32,13 @@ namespace facebook::velox::connector::paimon {
 /// LookupMergeFunction does. A key whose picked row is a DELETE or
 /// UPDATE_BEFORE returns nothing. Rows deleted by a deletion vector take no
 /// part, as Paimon Java applies the deletion vector of each file before it
-/// merges. The picked rows of each file form its row selection. The files are
-/// then read one by one as for raw splits, with the rows outside the selection
-/// deleted, so filters, sampling and lazy loading see merged rows only. Paimon
-/// Java pushes only key filters below its merge, so filtering merged rows
-/// returns the same result.
+/// merges. The picked rows of each file form its row selection. The files with
+/// a picked row are then read one by one as for raw splits, with the rows
+/// outside the selection deleted, so every filter of the scan, sampling and
+/// lazy loading see merged rows only. The reads that merge the keys also apply
+/// the filters that read only primary keys that are not partition columns,
+/// which keep every row of a key or none, to skip files, row groups or stripes,
+/// and rows of keys the scan does not return.
 ///
 /// Supports the deduplicate and first-row merge engines.
 class PaimonMergeSplitReader : public PaimonSplitReader {
@@ -61,6 +63,8 @@ class PaimonMergeSplitReader : public PaimonSplitReader {
  protected:
   const uint64_t* rowSelection() const override;
 
+  bool skipsCurrentFile() const override;
+
  private:
   // Merges the keys of all files into rowSelections_, reading 'batchSize' rows
   // of a file at a time.
@@ -71,8 +75,8 @@ class PaimonMergeSplitReader : public PaimonSplitReader {
   // Primary keys and merge options of the table.
   const std::shared_ptr<const PaimonTableHandle> paimonTableHandle_;
 
-  // Row selection of each data file, as rowSelection() returns it. Empty until
-  // the keys are merged.
+  // Row selection of each data file, as rowSelection() returns it, or null for
+  // a file of which the merge picks no row. Empty until the keys are merged.
   std::vector<BufferPtr> rowSelections_;
 };
 

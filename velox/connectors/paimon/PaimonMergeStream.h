@@ -56,6 +56,16 @@ struct PaimonMergeLayout {
   /// Names and types of the columns, in the order above.
   RowTypePtr type;
 
+  /// Name of the file row number column, which no column of the table or of
+  /// 'type' has in any capitalization, so it cannot match a file column, a
+  /// partition column or a column of the merge.
+  std::string rowNumberColumn;
+
+  /// 'type' followed by the BIGINT 'rowNumberColumn', which reads that may skip
+  /// rows return: the zero-based position of each row in its file, counting
+  /// the rows the reads skip.
+  RowTypePtr typeWithRowNumbers;
+
   /// Number of leading key columns, which group the rows of a key.
   column_index_t numKeys{0};
 
@@ -69,13 +79,22 @@ struct PaimonMergeLayout {
 class PaimonMergeStream final : public MergeStream {
  public:
   /// 'dataFile' must outlive the stream. 'reader' reads the columns of
-  /// 'layout' from the file. 'deletionVectorReader' is null if the file has no
-  /// deletion vector. Fails if the file does not have the number of rows its
-  /// metadata counts.
+  /// layout->typeWithRowNumbers from the file if 'readsRowNumbers', else
+  /// those of layout->type. Unless 'maySkipRows', it reads every row. If
+  /// 'maySkipRows', such as by filters on primary keys, fileRow() needs
+  /// 'readsRowNumbers', and so does a deletion vector.
+  /// 'runtimeStats' receives the row reader stats of 'reader' at the end of
+  /// the file and must outlive the stream, or is null to drop them.
+  /// 'deletionVectorReader' is null if the file has no deletion vector. Fails
+  /// on a row past the number of rows the metadata of the file counts, and,
+  /// unless 'maySkipRows', on a file with fewer rows.
   PaimonMergeStream(
       size_t fileIndex,
       const PaimonDataFile& dataFile,
       std::unique_ptr<connector::FileSplitReader> reader,
+      bool maySkipRows,
+      bool readsRowNumbers,
+      dwio::common::RuntimeStats* runtimeStats,
       std::unique_ptr<PaimonDeletionVectorReader> deletionVectorReader,
       std::shared_ptr<const PaimonMergeLayout> layout,
       uint64_t batchSize,
@@ -105,8 +124,13 @@ class PaimonMergeStream final : public MergeStream {
     return dataFile_.level;
   }
 
-  /// Position of the current row in the file.
+  /// Zero-based position of the current row in the file, counting the rows
+  /// the reader skips. Needs 'readsRowNumbers' if 'maySkipRows'.
   uint64_t fileRow() const {
+    if (rowNumbers_ != nullptr) {
+      return rowNumbers_->valueAt(row_);
+    }
+    VELOX_DCHECK(!maySkipRows_);
     return batchStartRow_ + row_;
   }
 
@@ -135,6 +159,13 @@ class PaimonMergeStream final : public MergeStream {
   /// Returns true if the current row is a DELETE or UPDATE_BEFORE.
   bool isRetract() const;
 
+  /// Number of rows the reads of the file scanned that the stream skips: those
+  /// the filters of the reads drop and those the deletion vector deletes. With
+  /// the rows the stream returns, they make up the rows the reads scanned.
+  uint64_t numSkippedRows() const {
+    return numSkippedRows_;
+  }
+
  private:
   // Moves from row_ past deleted rows, reading batches as needed. Sets atEnd_
   // past the last row.
@@ -143,14 +174,28 @@ class PaimonMergeStream final : public MergeStream {
   // Reads the next batch. Returns false at the end of the file.
   bool loadBatch();
 
+  // Sets deletedRows_ for the rows of batch_ the deletion vector deletes.
+  void readDeletedRows();
+
   // Position of the file in the split, which orders rows that tie.
   const size_t fileIndex_;
   // File the stream reads, named in error messages.
   const PaimonDataFile& dataFile_;
-  // Reads the columns of 'layout_' from the file.
+  // Reads the columns of 'readType_' from the file.
   const std::unique_ptr<connector::FileSplitReader> reader_;
-  // Layout of the rows 'reader_' returns, shared by the streams of a split.
+  // True if 'reader_' may skip rows, so a read may return fewer rows than it
+  // scans, or none.
+  const bool maySkipRows_;
+  // True if 'reader_' returns the file row number of each row it returns.
+  const bool readsRowNumbers_;
+  // Receives the row reader stats of 'reader_' at the end of the file, or
+  // null to drop them.
+  dwio::common::RuntimeStats* const runtimeStats_;
+  // Layout of the rows of batch_, shared by the streams of a split.
   const std::shared_ptr<const PaimonMergeLayout> layout_;
+  // Columns 'reader_' returns: those of 'layout_', followed by the row number
+  // column if readsRowNumbers_.
+  const RowTypePtr readType_;
   // Maximum number of rows a read returns.
   const uint64_t batchSize_;
   // Pool of the batches the reads return.
@@ -161,12 +206,24 @@ class PaimonMergeStream final : public MergeStream {
   // hasDeletedRows_.
   const BufferPtr deletedRows_;
 
+  // Bitmap of the deleted rows among the file rows from the first to the last
+  // row of batch_, skipped rows included, for reads that return row numbers.
+  // Allocated on the first such batch with deletes and reused for later
+  // batches.
+  BufferPtr spanDeletedRows_;
+
   // True if the deletion vector may delete rows of batch_.
   bool hasDeletedRows_{false};
 
-  // Rows of the last read, or null past the end of the file.
+  // Rows of the last read, or null past the end of the file. Holds the
+  // columns of 'layout_' only.
   RowVectorPtr batch_;
-  // File position of the first row of batch_.
+  // Output of the last read, which holds the row number column after the
+  // columns of batch_. Null unless readsRowNumbers_.
+  VectorPtr readBatch_;
+  // File position of each row of batch_. Null unless readsRowNumbers_.
+  const SimpleVector<int64_t>* rowNumbers_{nullptr};
+  // File position of the first row of batch_, unless maySkipRows_.
   uint64_t batchStartRow_{0};
   // Number of rows in batch_.
   vector_size_t numBatchRows_{0};
@@ -177,6 +234,9 @@ class PaimonMergeStream final : public MergeStream {
   const SimpleVector<int8_t>* rowKinds_{nullptr};
   // True once the file has no row left that is not deleted.
   bool atEnd_{false};
+  // Rows the reads scanned that the stream skipped, as numSkippedRows()
+  // describes.
+  uint64_t numSkippedRows_{0};
 };
 
 } // namespace facebook::velox::connector::paimon

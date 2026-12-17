@@ -18,6 +18,7 @@
 
 #include <fmt/format.h>
 #include <folly/Conv.h>
+#include <algorithm>
 
 #include "velox/common/caching/CacheTTLController.h"
 #include "velox/connectors/common/BufferedInputBuilder.h"
@@ -259,6 +260,7 @@ void FileSplitReader::createReader(
     fileHandleCachePtr = fileHandleFactory_->generate(
         fileHandleKey, &fileProperties, ioStats_ ? ioStats_.get() : nullptr);
     VELOX_CHECK_NOT_NULL(fileHandleCachePtr.get());
+    fileSize_ = fileHandleCachePtr->file->size();
   } catch (const VeloxRuntimeError& e) {
     if (e.errorCode() == error_code::kFileNotFound &&
         fileConfig_->ignoreMissingFiles(
@@ -416,7 +418,12 @@ bool FileSplitReader::filterOnStats(
   VLOG(1) << "Skipping " << fileSplit_->filePath
           << " based on partition values, constants or file statistics";
   ++runtimeStats.skippedSplits;
-  runtimeStats.skippedSplitBytes += fileSplit_->length;
+  // A split that reads to the end of its file may have a length past the end,
+  // such as std::numeric_limits<uint64_t>::max(), so count only the bytes of
+  // the split that are in the file.
+  const auto start = std::min(fileSplit_->start, fileSize_);
+  runtimeStats.skippedSplitBytes +=
+      std::min(fileSplit_->length, fileSize_ - start);
   return false;
 }
 
