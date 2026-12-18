@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveTableHandle.h"
+#include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -57,8 +58,12 @@
 #include "velox/type/Type.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -66,8 +71,10 @@
 #include <folly/ScopeGuard.h>
 #include <folly/synchronization/Baton.h>
 #include <folly/synchronization/Latch.h>
+#include <gmock/gmock.h>
 
 #include <functional>
+#include <limits>
 
 using namespace facebook::velox;
 using namespace facebook::velox::common::testutil;
@@ -131,6 +138,23 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
   static void TearDownTestCase() {
     parquet::unregisterParquetReaderFactory();
     CudfHiveConnectorTestBase::TearDownTestCase();
+  }
+
+  void assertMembershipMask(
+      const std::unique_ptr<cudf::column>& mask,
+      const std::vector<bool>& expected,
+      cuda::stream_ref stream) {
+    ASSERT_NE(mask, nullptr);
+    ASSERT_EQ(mask->type().id(), cudf::type_id::BOOL8);
+    ASSERT_FALSE(mask->nullable());
+    auto actual = with_arrow::toVeloxColumn(
+        cudf::table_view{{mask->view()}},
+        pool_.get(),
+        "mask",
+        stream,
+        cudf::get_current_device_resource_ref());
+    facebook::velox::test::assertEqualVectors(
+        makeFlatVector<bool>(expected), actual->childAt(0));
   }
 
   // Writes 'data' to 'filePath' and returns a cuDF Hive scan of it with
@@ -3383,6 +3407,159 @@ TEST_F(TableScanTest, queryConfigAloneDisablingCudf) {
         {actual});
     EXPECT_FALSE(wasCudfScanUsed(task, plan->sources()[0]->id()));
   }
+}
+
+TEST_F(TableScanTest, integerMembershipMask) {
+  using cudf_velox::connector::hive::applyIntegerBitmapToMask;
+  using cudf_velox::connector::hive::applyIntegerRangeToMask;
+  using cudf_velox::connector::hive::CudfIntegerHashSet;
+  const auto stream = cudfGlobalStreamPool().get_stream();
+  const auto buildStream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+
+  // With a base of -1, bits 0, 2, 31 and 32 represent -1, 1, 30 and 31.
+  const auto words = cudf::detail::make_device_buffer(
+      std::vector<uint32_t>{0x80000005, 1},
+      stream,
+      cudf::memory_resources{mr, mr});
+  const cudf::column_view bitmap(
+      cudf::data_type{cudf::type_id::UINT32}, 2, words.data(), nullptr, 0);
+  auto check = [&]<typename T>() {
+    SCOPED_TRACE(sizeof(T));
+    constexpr T kMin = std::numeric_limits<T>::min();
+    constexpr T kMax = std::numeric_limits<T>::max();
+    // Start the probe at a nonzero offset in the validity mask.
+    auto values = makeNullableFlatVector<T>(
+        {0, kMin, -1, 0, 1, 30, 31, kMax, std::nullopt});
+    auto table = with_arrow::toCudfTable(
+        makeRowVector({values}), pool_.get(), stream, mr);
+    const auto input =
+        cudf::slice(table->get_column(0).view(), {1, 9}, stream).front();
+    for (bool nullAllowed : {false, true}) {
+      SCOPED_TRACE(nullAllowed);
+      std::unique_ptr<cudf::column> rangeMask;
+      applyIntegerRangeToMask(
+          input, -1, 30, nullAllowed, rangeMask, stream, mr);
+      assertMembershipMask(
+          rangeMask,
+          {false, true, true, true, true, false, false, nullAllowed},
+          stream);
+      std::unique_ptr<cudf::column> bitmapMask;
+      applyIntegerBitmapToMask(
+          input, bitmap, -1, nullAllowed, bitmapMask, stream, mr);
+      assertMembershipMask(
+          bitmapMask,
+          {false, true, false, true, true, true, false, nullAllowed},
+          stream);
+
+      // Intersect in both orders. A later predicate cannot restore a rejected
+      // row.
+      applyIntegerRangeToMask(
+          input, -1, 30, !nullAllowed, bitmapMask, stream, mr);
+      applyIntegerBitmapToMask(
+          input, bitmap, -1, !nullAllowed, rangeMask, stream, mr);
+      for (const auto* mask : {&rangeMask, &bitmapMask}) {
+        assertMembershipMask(
+            *mask,
+            {false, true, false, true, true, false, false, false},
+            stream);
+      }
+    }
+    if constexpr (sizeof(T) >= sizeof(int32_t)) {
+      // Reuse the same set on a different stream, with and without a mask.
+      CudfIntegerHashSet hash(input.type(), {kMin, 0, 1, 31}, buildStream, mr);
+      for (bool nullAllowed : {false, true}) {
+        SCOPED_TRACE(nullAllowed);
+        std::unique_ptr<cudf::column> mask;
+        hash.apply(input, nullAllowed, mask, stream, mr);
+        assertMembershipMask(
+            mask,
+            {true, false, true, true, false, true, false, nullAllowed},
+            stream);
+        mask.reset();
+        applyIntegerRangeToMask(input, -1, 30, false, mask, stream, mr);
+        applyIntegerBitmapToMask(input, bitmap, -1, true, mask, stream, mr);
+        hash.apply(input, nullAllowed, mask, stream, mr);
+        assertMembershipMask(
+            mask,
+            {false, false, false, true, false, false, false, false},
+            stream);
+      }
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, invalidIntegerMembershipInputs) {
+  using cudf_velox::connector::hive::applyIntegerBitmapToMask;
+  using cudf_velox::connector::hive::applyIntegerRangeToMask;
+  using cudf_velox::connector::hive::CudfIntegerHashSet;
+  using testing::HasSubstr;
+  using testing::ThrowsMessage;
+  const auto stream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  const cudf::data_type type{cudf::type_id::INT32};
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  EXPECT_THAT(
+      [&] { CudfIntegerHashSet(type, {kMin + 1, kMin}, stream, mr); },
+      ThrowsMessage<cudf::logic_error>(
+          HasSubstr("Integer hash keys must be sorted")));
+  EXPECT_THAT(
+      [&] {
+        CudfIntegerHashSet(
+            cudf::data_type{cudf::type_id::INT16}, {1}, stream, mr);
+      },
+      ThrowsMessage<cudf::logic_error>(
+          HasSubstr("Integer hash membership requires INT32 or INT64")));
+  CudfIntegerHashSet hash(type, {1}, stream, mr);
+  auto makeColumn = [&](cudf::type_id id, int size, cudf::mask_state state) {
+    return cudf::make_fixed_width_column(
+        cudf::data_type{id}, size, state, stream, mr);
+  };
+  auto input =
+      makeColumn(cudf::type_id::INT32, 2, cudf::mask_state::UNALLOCATED);
+  auto bitmap =
+      makeColumn(cudf::type_id::UINT32, 1, cudf::mask_state::UNALLOCATED);
+  auto check = [&](cudf::type_id id, int size, cudf::mask_state state) {
+    auto mask = makeColumn(id, size, state);
+    const auto invalidMask = ThrowsMessage<cudf::logic_error>(HasSubstr(
+        "Expected a non-nullable BOOL8 mask with one entry per input row"));
+    EXPECT_THAT(
+        [&] {
+          applyIntegerRangeToMask(input->view(), 0, 1, false, mask, stream, mr);
+        },
+        invalidMask);
+    EXPECT_THAT(
+        [&] {
+          applyIntegerBitmapToMask(
+              input->view(), bitmap->view(), 0, false, mask, stream, mr);
+        },
+        invalidMask);
+    EXPECT_THAT(
+        [&] { hash.apply(input->view(), false, mask, stream, mr); },
+        invalidMask);
+  };
+  check(cudf::type_id::BOOL8, 1, cudf::mask_state::UNALLOCATED);
+  check(cudf::type_id::INT8, 2, cudf::mask_state::UNALLOCATED);
+  check(cudf::type_id::BOOL8, 2, cudf::mask_state::ALL_VALID);
+
+  std::unique_ptr<cudf::column> mask;
+  auto nullable =
+      makeColumn(cudf::type_id::UINT32, 1, cudf::mask_state::ALL_NULL);
+  EXPECT_THAT(
+      [&] {
+        applyIntegerBitmapToMask(
+            input->view(), nullable->view(), 0, false, mask, stream, mr);
+      },
+      ThrowsMessage<cudf::logic_error>(
+          HasSubstr("Integer bitmap must contain non-nullable UINT32 words")));
+  EXPECT_THAT(
+      [&] { hash.apply(bitmap->view(), false, mask, stream, mr); },
+      ThrowsMessage<cudf::logic_error>(
+          HasSubstr("Integer hash probe type mismatch")));
 }
 
 TEST_F(TableScanTest, decimalSubfieldFilter) {
