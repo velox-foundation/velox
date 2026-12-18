@@ -96,6 +96,15 @@ class CudfHiveConfig {
   static constexpr const char* kSerializeIoRequestsSession =
       "cudf.hive.serialize_io_requests";
 
+  /// Maximum estimated host bytes of parsed data file footers per Hive or
+  /// Iceberg connector. Zero (the default) disables caching. Only splits
+  /// marked cacheable with a known size and a positive modification time
+  /// qualify. Custom open options, ignored missing files and remote KvikIO
+  /// reads bypass the cache.
+  /// No memory pool tracks this memory.
+  static constexpr const char* kParsedFooterCacheBytes =
+      "cudf.hive.parsed-footer-cache-bytes";
+
   // Writer config options
 
   /// Whether new data can be inserted into a CudfHive file
@@ -168,6 +177,8 @@ class CudfHiveConfig {
 
   bool serializeIoRequests() const;
   bool serializeIoRequestsSession(const config::ConfigBase* session) const;
+
+  std::size_t parsedFooterCacheBytes() const;
 
   bool immutableFiles() const;
 
