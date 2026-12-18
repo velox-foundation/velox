@@ -247,6 +247,7 @@ std::optional<std::string> tableScanCannotReadReason(
   return connector::hive::CudfHiveDataSource::cannotReadReason(
       tableScanNode.outputType(),
       tableScanNode.tableHandle(),
+      tableScanNode.assignments(),
       *connectorQueryCtx);
 }
 
