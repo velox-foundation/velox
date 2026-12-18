@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/core/Expressions.h"
 #include "velox/type/Timestamp.h"
@@ -35,6 +36,7 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <algorithm>
 #include <optional>
 
 namespace facebook::velox::cudf_velox {
@@ -247,7 +249,14 @@ std::unique_ptr<cudf::scalar> makeScalarFromValue(
       stream.sync();
       return scalar;
     } else if (type->isIntervalYearMonth()) {
-      VELOX_FAIL("Interval year month not supported");
+      // A count of months as the plain integer it is stored as: cuDF has no
+      // month interval.
+      if constexpr (std::is_same_v<T, int32_t>) {
+        auto scalar = std::make_unique<cudf::numeric_scalar<T>>(
+            value, !isNull, stream, withTempMr(mr));
+        stream.sync();
+        return scalar;
+      }
     } else if (type->isIntervalDayTime()) {
       using CudfDurationType = cudf::duration_ms;
       if constexpr (std::is_same_v<T, CudfDurationType::rep>) {
@@ -390,10 +399,25 @@ cudf::ast::literal makeScalarAndLiteral(
 }
 
 /// Returns true if expr is non-null and its output type is one the AST/JIT
-/// evaluator does not support (currently TIMESTAMP and DECIMAL).
+/// evaluator does not support: TIMESTAMP, DECIMAL, and types that provide a
+/// custom comparison, whose values native == and < compare incorrectly.
 inline bool isAstUnsupportedType(const core::TypedExprPtr& expr) {
   return expr && expr->type() &&
-      (expr->type()->isTimestamp() || expr->type()->isDecimal());
+      (expr->type()->isTimestamp() || expr->type()->isDecimal() ||
+       containsCustomComparison(expr->type()));
+}
+
+/// Returns true if expr yields, or takes as a direct input, a type that
+/// contains a custom comparison. An evaluator that binds such values by their
+/// physical type declines the node so the operator stays on the CPU.
+inline bool hasCustomComparisonOperand(const core::TypedExprPtr& expr) {
+  if (containsCustomComparison(expr->type())) {
+    return true;
+  }
+  return std::any_of(
+      expr->inputs().begin(), expr->inputs().end(), [](const auto& input) {
+        return containsCustomComparison(input->type());
+      });
 }
 
 /// Returns true if expr's own output type or any direct input type is one

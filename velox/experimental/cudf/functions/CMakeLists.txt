@@ -32,9 +32,10 @@
 # function into a __host__ one an error. nvcc otherwise only warns, for a
 # template and a plain function alike, and the kernel computes garbage.
 # --diag-error=940 makes a value-returning function that can run off its end an
-# error. The shadow failure macros fall through instead of throwing, so a body
-# that used to end by throwing, such as a switch whose default is VELOX_FAIL,
-# would otherwise return garbage with only a warning.
+# error. The shadow failure macros do not return, like the real ones, so a body
+# that ends in one, such as a switch whose default is VELOX_FAIL, is complete;
+# the flag keeps a failure macro that stops being [[noreturn]] from letting such
+# a body return garbage with only a warning.
 #
 # The Exceptions.h shadow redefines Velox's check macros, in nvcc's host pass
 # too, so Velox code compiled against the shadows differs from the same code in
@@ -45,7 +46,11 @@
 #   function or template whose body expands a check macro, such as
 #   functions::abs<int64_t>. Where the call is not inlined, as in an -O0 build,
 #   the .cu emits a second definition under the same name, and the linker keeps
-#   one of the two for every caller in the binary.
+#   one of the two for every caller in the binary. Where Velox code compiled
+#   here has to make such a call, as an initialize() body may, a shadow header
+#   renames the function, as the CheckedArithmetic.h shadow does. On the host
+#   the shadow macros throw the error the real ones throw, with the same type,
+#   source and code, but the message and the failing expression can differ.
 function(velox_cudf_use_gpu_shadows target)
   target_include_directories(
     ${target}
@@ -60,3 +65,64 @@ function(velox_cudf_use_gpu_shadows target)
       $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=940>
   )
 endfunction()
+
+# The simple functions compiled for the device, with the registry they register
+# into, which registerPrestoFunctions() and registerSparkFunctions() fill. Only
+# its CUDA sources get the shadow include path, and it exposes only cudf, rmm
+# and standard library types, so no shadowed type reaches a real-Velox
+# translation unit. GpuSparkFunctions.cu needs only Presto's structs, so it is
+# built whether or not the Spark functions are, as SparkFunctions.cpp is.
+add_library(
+  velox_cudf_gpu_simple_functions
+  GpuFunctionRegistry.cpp
+  GpuPrestoFunctions.cu
+  GpuSparkFunctions.cu
+)
+
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_simple_functions)
+
+# Whole-program device compilation: every kernel is instantiated in the
+# translation unit that launches it, and the host reaches them only through
+# GpuLaunchFn. Separable compilation would add a device-link step that each
+# consumer would have to repeat.
+set_target_properties(
+  velox_cudf_gpu_simple_functions
+  PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON
+)
+
+# Host half of the shadow-compiled functions, compiled against real Velox:
+# what initialize() and a check failing on the host reach that needs
+# tz::TimeZone, QueryConfig, the unit parser or VeloxException. The shadow
+# side calls it through the POD-only GpuTimeZone.h, GpuTimeZoneDatabase.h,
+# GpuDateTimeUnit.h and GpuCheckFailure.h.
+add_library(
+  velox_cudf_gpu_sfi_host
+  GpuCheckFailure.cpp
+  GpuDateTimeUnit.cpp
+  GpuTimeZone.cpp
+  GpuTimeZoneDatabase.cpp
+)
+
+target_link_libraries(
+  velox_cudf_gpu_sfi_host
+  PRIVATE cudf::cudf velox_core velox_exception velox_functions_lib velox_type_tz
+)
+
+# cudf is PUBLIC because GpuFunctionRegistry.h, which consumers include, names
+# cudf types in GpuLaunchFn. velox_type_tz is named directly: the shadow side
+# links to the real string overloads of tz::getTimeZoneID().
+target_link_libraries(
+  velox_cudf_gpu_simple_functions
+  PUBLIC cudf::cudf
+  PRIVATE velox_expression velox_cudf_gpu_sfi_host velox_type_tz
+)
+
+# The evaluator, compiled against real Velox headers. It reaches the device code
+# above only through GpuLaunchFn, a function pointer over cudf and rmm types.
+add_library(velox_cudf_gpu_function_bridge GpuSfiExpression.cpp)
+
+target_link_libraries(
+  velox_cudf_gpu_function_bridge
+  PUBLIC velox_cudf_gpu_simple_functions
+  PRIVATE velox_cudf_expression velox_cudf_expression_registry
+)
