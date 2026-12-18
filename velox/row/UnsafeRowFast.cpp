@@ -20,6 +20,7 @@ namespace facebook::velox::row {
 
 namespace {
 static const int32_t kFieldWidth = 8;
+constexpr int32_t kLongDecimalBytes = 16;
 using TRowSize = uint32_t;
 
 int32_t alignBits(int32_t numBits) {
@@ -33,12 +34,19 @@ int32_t alignBytes(int32_t numBytes) {
 bool isFixedWidth(const TypePtr& type) {
   return type->isFixedWidth() && !type->isLongDecimal();
 }
+
+void writeOffsetAndSize(char* slot, int64_t offset, int32_t size) {
+  *reinterpret_cast<uint64_t*>(slot) = offset << 32 | size;
+}
 } // namespace
 
 // static
 std::optional<int32_t> UnsafeRowFast::fixedRowSize(const RowTypePtr& rowType) {
+  int32_t decimalBytes{0};
   for (const auto& child : rowType->children()) {
-    if (!isFixedWidth(child)) {
+    if (child->isLongDecimal()) {
+      decimalBytes += kLongDecimalBytes;
+    } else if (!isFixedWidth(child)) {
       return std::nullopt;
     }
   }
@@ -46,7 +54,7 @@ std::optional<int32_t> UnsafeRowFast::fixedRowSize(const RowTypePtr& rowType) {
   const size_t numFields = rowType->size();
   const size_t nullLength = alignBits(numFields);
 
-  return nullLength + numFields * kFieldWidth;
+  return nullLength + numFields * kFieldWidth + decimalBytes;
 }
 
 UnsafeRowFast::UnsafeRowFast(const RowVectorPtr& vector)
@@ -60,6 +68,7 @@ UnsafeRowFast::UnsafeRowFast(const VectorPtr& vector)
 }
 
 void UnsafeRowFast::initialize(const TypePtr& type) {
+  isLongDecimal_ = type->isLongDecimal();
   auto base = decoded_.base();
   switch (typeKind_) {
     case TypeKind::ARRAY: {
@@ -371,10 +380,10 @@ int32_t UnsafeRowFast::serializeAsArray(
         auto serializedBytes = elements.serializeVariableWidth(
             offset + i, buffer + variableWidthOffset);
 
-        // Write size and offset.
-        uint64_t sizeAndOffset = variableWidthOffset << 32 | serializedBytes;
-        reinterpret_cast<uint64_t*>(buffer + fixedWidthOffset)[i] =
-            sizeAndOffset;
+        writeOffsetAndSize(
+            buffer + fixedWidthOffset + i * kFieldWidth,
+            variableWidthOffset,
+            serializedBytes);
 
         variableWidthOffset += alignBytes(serializedBytes);
       }
@@ -390,7 +399,9 @@ int32_t UnsafeRowFast::rowRowSize(vector_size_t index) const {
   int32_t size = rowNullBytes_ + numFields * kFieldWidth;
 
   for (auto i = 0; i < numFields; ++i) {
-    if (!childIsFixedWidth_[i] && !children_[i].isNullAt(childIndex)) {
+    if (children_[i].isLongDecimal_) {
+      size += kLongDecimalBytes;
+    } else if (!childIsFixedWidth_[i] && !children_[i].isNullAt(childIndex)) {
       size += alignBytes(children_[i].variableWidthRowSize(childIndex));
     }
   }
@@ -406,6 +417,20 @@ int32_t UnsafeRowFast::serializeRow(vector_size_t index, char* buffer) const {
   for (auto i = 0; i < children_.size(); ++i) {
     auto& child = children_[i];
 
+    if (child.isLongDecimal_) {
+      int32_t size{0};
+      if (child.isNullAt(childIndex)) {
+        bits::setBit(buffer, i, true);
+      } else {
+        size = child.serializeVariableWidth(
+            childIndex, buffer + variableWidthOffset);
+      }
+      writeOffsetAndSize(
+          buffer + rowNullBytes_ + i * kFieldWidth, variableWidthOffset, size);
+      variableWidthOffset += kLongDecimalBytes;
+      continue;
+    }
+
     // Write null bit.
     if (child.isNullAt(childIndex)) {
       bits::setBit(buffer, i, true);
@@ -419,9 +444,8 @@ int32_t UnsafeRowFast::serializeRow(vector_size_t index, char* buffer) const {
     } else {
       auto size = child.serializeVariableWidth(
           childIndex, buffer + variableWidthOffset);
-      // Write size and offset.
-      uint64_t sizeAndOffset = variableWidthOffset << 32 | size;
-      reinterpret_cast<uint64_t*>(buffer + rowNullBytes_)[i] = sizeAndOffset;
+      writeOffsetAndSize(
+          buffer + rowNullBytes_ + i * kFieldWidth, variableWidthOffset, size);
 
       variableWidthOffset += alignBytes(size);
     }

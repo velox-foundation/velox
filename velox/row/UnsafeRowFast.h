@@ -31,8 +31,8 @@ class UnsafeRowFast {
       const folly::Range<const vector_size_t*>& rows,
       vector_size_t** sizes) const;
 
-  /// Returns row size if all fields are fixed width. Return std::nullopt if
-  /// there are variable-width fields.
+  /// Returns a constant row size for fixed-width fields and long decimals.
+  /// Returns std::nullopt if other variable-width fields are present.
   static std::optional<int32_t> fixedRowSize(const RowTypePtr& rowType);
 
   /// Returns serialized size of the row at specified index. Use only if
@@ -123,6 +123,9 @@ class UnsafeRowFast {
 
   /// True if values of 'typeKind_' have fixed width.
   bool fixedWidthTypeKind_{false};
+
+  // Identifies values that reserve 16 bytes when stored as row fields.
+  bool isLongDecimal_{false};
 
   /// ARRAY, MAP and ROW types only.
   std::vector<UnsafeRowFast> children_;

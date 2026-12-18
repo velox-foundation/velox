@@ -15,6 +15,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <array>
+#include <cstring>
 
 #include <folly/Random.h>
 #include <folly/init/Init.h>
@@ -149,6 +151,145 @@ TEST_F(UnsafeRowTest, fixedWidthMapPadding) {
   const auto* map =
       reinterpret_cast<const uint64_t*>(buffer->as<char>() + mapOffset);
   EXPECT_EQ(map[0], 24);
+}
+
+TEST_F(UnsafeRowTest, longDecimalRowPadding) {
+  auto decimals = makeNullableFlatVector<int128_t>(
+      {1, -1, int128_t{1} << 100, std::nullopt}, DECIMAL(38, 0));
+  auto data = makeRowVector({
+      decimals,
+      makeFlatVector<StringView>({"after", "after", "after", "after"}),
+  });
+  UnsafeRowFast serializer(data);
+  std::string wideDecimal(13, char{0});
+  wideDecimal[0] = char{16};
+  const std::vector<std::string> decimalBytes{
+      std::string(1, char{1}),
+      std::string(1, static_cast<char>(0xff)),
+      wideDecimal,
+      std::string{},
+  };
+  for (vector_size_t i = 0; i < data->size(); ++i) {
+    SCOPED_TRACE(fmt::format("row={}", i));
+    constexpr int32_t kRowSize = 48;
+    EXPECT_EQ(serializer.rowSize(i), kRowSize);
+    auto buffer = AlignedBuffer::allocate<char>(kRowSize, pool_.get(), 0);
+    ASSERT_EQ(serializer.serialize(i, buffer->asMutable<char>()), kRowSize);
+
+    // Match Spark UnsafeRowWriter frames: null bits, two field slots, a
+    // 16-byte decimal region, and an eight-byte padded string region.
+    const std::array<uint64_t, 3> words{
+        i == 3 ? 1ULL : 0ULL,
+        (24ULL << 32) | decimalBytes[i].size(),
+        (40ULL << 32) | 5ULL,
+    };
+    std::string expected(kRowSize, char{0});
+    std::memcpy(expected.data(), words.data(), sizeof(words));
+    std::memcpy(
+        expected.data() + 24, decimalBytes[i].data(), decimalBytes[i].size());
+    std::memcpy(expected.data() + 40, "after", 5);
+    EXPECT_EQ(std::string(buffer->as<char>(), kRowSize), expected);
+  }
+  testRoundTrip(data);
+}
+
+TEST_F(UnsafeRowTest, constantLongDecimalRowSize) {
+  auto decimals =
+      makeNullableFlatVector<int128_t>({1, std::nullopt}, DECIMAL(38, 0));
+  for (const bool dictionary : {false, true}) {
+    SCOPED_TRACE(fmt::format("dictionary={}", dictionary));
+    auto values = dictionary ? BaseVector::wrapInDictionary(
+                                   nullptr, makeIndices({1, 0}), 2, decimals)
+                             : decimals;
+    auto data = makeRowVector({values});
+    const auto fixedSize = UnsafeRowFast::fixedRowSize(asRowType(data->type()));
+    ASSERT_TRUE(fixedSize.has_value());
+    EXPECT_EQ(fixedSize.value(), 32);
+    testRoundTrip(data);
+  }
+  auto shortDecimals = makeRowVector({
+      makeNullableFlatVector<int64_t>({1, std::nullopt}, DECIMAL(18, 0)),
+  });
+  EXPECT_EQ(UnsafeRowFast::fixedRowSize(asRowType(shortDecimals->type())), 16);
+  testRoundTrip(shortDecimals);
+}
+
+TEST_F(UnsafeRowTest, nestedLongDecimalRowPadding) {
+  auto decimals = makeNullableFlatVector<int128_t>(
+      {1, std::nullopt, int128_t{1} << 100}, DECIMAL(38, 0));
+  auto nested = makeRowVector({decimals});
+  nested->setNull(2, true);
+  auto arrays = makeArrayVector({0, 2, 3}, decimals);
+  auto maps =
+      makeMapVector({0, 2, 3}, makeFlatVector<int64_t>({1, 2, 3}), decimals);
+  for (const bool dictionary : {false, true}) {
+    SCOPED_TRACE(fmt::format("dictionary={}", dictionary));
+    const auto indices = makeIndices({2, 1, 0});
+    const auto encoded = [&](const VectorPtr& value) {
+      return dictionary
+          ? BaseVector::wrapInDictionary(nullptr, indices, 3, value)
+          : value;
+    };
+    auto data =
+        makeRowVector({encoded(nested), encoded(arrays), encoded(maps)});
+    UnsafeRowFast serializer(data);
+    const std::array<int32_t, 3> sizes{184, 176, 64};
+    for (vector_size_t i = 0; i < data->size(); ++i) {
+      EXPECT_EQ(serializer.rowSize(i), sizes[dictionary ? 2 - i : i]);
+    }
+    testRoundTrip(data);
+  }
+}
+
+TEST_F(UnsafeRowTest, decimalRowFieldsInsideCollections) {
+  auto decimals =
+      makeNullableFlatVector<int128_t>({1, std::nullopt}, DECIMAL(38, 0));
+  auto rows = makeRowVector({decimals});
+  auto arrays = makeArrayVector({0}, rows);
+  auto maps = makeMapVector({0}, makeFlatVector<int64_t>({1, 2}), rows);
+  auto data = makeRowVector({arrays, maps});
+  UnsafeRowFast serializer(data);
+  constexpr int32_t kDecimalRow = 8 + 8 + 16;
+  constexpr int32_t kArrayPrefix = 8 + 8 + 2 * 8;
+  constexpr int32_t kMapKeys = 8 + kArrayPrefix;
+  constexpr int32_t kOuterRow = 8 + 2 * 8;
+  EXPECT_EQ(
+      serializer.rowSize(0),
+      kOuterRow + (kArrayPrefix + 2 * kDecimalRow) +
+          (kMapKeys + kArrayPrefix + 2 * kDecimalRow));
+  testRoundTrip(data);
+}
+
+TEST_F(UnsafeRowTest, readOldLongDecimalRows) {
+  std::vector<std::string> buffers;
+  buffers.emplace_back(40, char{0});
+  buffers.emplace_back(32, char{0});
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    const auto stringOffset = i == 0 ? 32 : 24;
+    const std::array<uint64_t, 3> words{
+        i == 0 ? 0ULL : 1ULL,
+        i == 0 ? (24ULL << 32) | 1ULL : 0ULL,
+        (static_cast<uint64_t>(stringOffset) << 32) | 5ULL,
+    };
+    std::memcpy(buffers[i].data(), words.data(), sizeof(words));
+    if (i == 0) {
+      buffers[i][24] = char{1};
+    }
+    std::memcpy(buffers[i].data() + stringOffset, "after", 5);
+  }
+  auto expected = makeRowVector({
+      makeNullableFlatVector<int128_t>({1, std::nullopt}, DECIMAL(38, 0)),
+      makeFlatVector<StringView>({"after", "after"}),
+  });
+  std::vector<char*> serialized;
+  serialized.reserve(buffers.size());
+  for (auto& buffer : buffers) {
+    serialized.push_back(buffer.data());
+  }
+  assertEqualVectors(
+      expected,
+      UnsafeRowFast::deserialize(
+          serialized, asRowType(expected->type()), pool_.get()));
 }
 
 TEST_F(UnsafeRowTest, fuzz) {
