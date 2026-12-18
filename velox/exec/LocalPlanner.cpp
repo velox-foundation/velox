@@ -887,7 +887,10 @@ std::shared_ptr<Driver> DriverFactory::createDriver(
   if (filters->empty()) {
     filters->resize(driver->operators_.size());
   } else {
-    VELOX_CHECK_EQ(filters->size(), driver->operators_.size());
+    VELOX_CHECK_EQ(
+        filters->size(),
+        driver->operators_.size(),
+        "Drivers in a pipeline must have the same operators after adaptation");
   }
   driver->isAdaptable_ = false;
   driver->pushdownFilters_ = std::move(filters);
