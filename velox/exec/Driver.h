@@ -814,6 +814,7 @@ struct DriverFactory;
 using AdaptDriverFunction =
     std::function<bool(const DriverFactory& factory, Driver& driver)>;
 
+/// Every driver in a pipeline must have the same operators after adaptation.
 struct DriverAdapter {
   std::string label;
   std::function<void(const core::PlanFragment&)> inspect;

@@ -36,6 +36,8 @@
 #include <gmock/gmock.h>
 
 #include <algorithm>
+#include <numeric>
+#include <unordered_set>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -619,15 +621,38 @@ TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
   };
 
   CudfConfig::getInstance().concatOptimizationEnabled = true;
+  // The second probe row has no match, so the anti join also produces output.
   auto probe = makeRowVector(
       {"p", "payload"},
-      {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({2})});
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({2, 3})});
   auto build = makeNamedRowVector("b", makeFlatVector<int64_t>({2}));
-  for (auto joinType :
-       {core::JoinType::kInner,
-        core::JoinType::kRight,
-        core::JoinType::kFull}) {
-    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+
+  using core::JoinType;
+  struct Case {
+    JoinType joinType;
+    std::vector<std::string> output;
+    testing::Matcher<const std::vector<IdentityProjection>&> expectedMappings;
+    std::unordered_set<column_index_t> expectedRoutes;
+  };
+  const std::vector<std::string> allColumns{"b", "renamed", "computed"};
+  const std::vector<std::string> probeColumns{"renamed", "computed"};
+  const auto shifted = ElementsAre(mapsChannel(0, 1), mapsChannel(1, 2));
+  const auto unshifted = ElementsAre(mapsChannel(0, 0), mapsChannel(1, 1));
+  const std::vector<Case> cases{
+      {JoinType::kInner, allColumns, shifted, {1}},
+      {JoinType::kLeft, allColumns, shifted, {1}},
+      {JoinType::kRight, allColumns, IsEmpty(), {}},
+      {JoinType::kFull, allColumns, IsEmpty(), {}},
+      {JoinType::kLeftSemiFilter, probeColumns, unshifted, {0}},
+      {JoinType::kLeftSemiProject,
+       {"renamed", "computed", "match"},
+       unshifted,
+       {0}},
+      {JoinType::kAnti, probeColumns, unshifted, {0}},
+      {JoinType::kRightSemiFilter, {"b"}, IsEmpty(), {}},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(core::JoinTypeName::toName(testCase.joinType));
     PlanBuilder builder(pool_.get());
     core::PlanNodeId projectId;
     core::PlanNodeId joinId;
@@ -639,8 +664,8 @@ TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
                         {"b"},
                         builder.newPlan().values({build}).planNode(),
                         "",
-                        {"b", "renamed", "computed"},
-                        joinType)
+                        testCase.output,
+                        testCase.joinType)
                     .capturePlanNodeId(joinId)
                     .planFragment();
     // Exercise routing without sending a real filter to the test input.
@@ -664,8 +689,7 @@ TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
         const auto& mappings = op->identityProjections();
         if (op->is<CudfBatchConcat>() && op->planNodeId() == joinId) {
           sawConcat = true;
-          EXPECT_THAT(
-              mappings, ElementsAre(mapsChannel(0, 0), mapsChannel(1, 1)));
+          EXPECT_THAT(mappings, unshifted);
         } else if (
             op->is<CudfFilterProject>() && op->planNodeId() == projectId) {
           sawProject = true;
@@ -674,19 +698,14 @@ TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
           sawProbe = true;
           // The project forwards renamed and stops computed before the join.
           EXPECT_THAT(driver->canPushdownFilters(op, {0, 1}), ElementsAre(0));
+          EXPECT_THAT(mappings, testCase.expectedMappings);
           const auto downstream = driver->operatorIndex(op) + 1;
           ASSERT_LT(downstream, operators.size());
-          const auto routes =
-              driver->canPushdownFilters(operators[downstream], {0, 1, 2});
-          if (joinType == core::JoinType::kInner) {
-            // Both probe outputs cross the join. Only renamed reaches the scan.
-            EXPECT_THAT(
-                mappings, ElementsAre(mapsChannel(0, 1), mapsChannel(1, 2)));
-            EXPECT_THAT(routes, ElementsAre(1));
-          } else {
-            EXPECT_THAT(mappings, IsEmpty());
-            EXPECT_THAT(routes, IsEmpty());
-          }
+          std::vector<column_index_t> channels(testCase.output.size());
+          std::iota(channels.begin(), channels.end(), 0);
+          EXPECT_EQ(
+              driver->canPushdownFilters(operators[downstream], channels),
+              testCase.expectedRoutes);
         }
       }
     });
