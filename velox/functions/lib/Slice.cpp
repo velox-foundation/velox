@@ -50,7 +50,8 @@ namespace {
 /// rawSizes vector   [2, 2, 2]
 class SliceFunction : public exec::VectorFunction {
  public:
-  SliceFunction(TypeKind kind) : kind_(kind) {
+  SliceFunction(TypeKind kind, SliceErrorHandlers errorHandlers)
+      : kind_(kind), errorHandlers_(errorHandlers) {
     VELOX_CHECK(
         kind == TypeKind::BIGINT || kind == TypeKind::INTEGER,
         "Unsupported parameter type {} to register slice function",
@@ -97,6 +98,7 @@ class SliceFunction : public exec::VectorFunction {
  private:
   // The type kind of start and length.
   TypeKind kind_;
+  const SliceErrorHandlers errorHandlers_;
   // Use template parameter rather than hard-coded TypeKind to specify array
   // data type.
   template <typename T>
@@ -125,6 +127,9 @@ class SliceFunction : public exec::VectorFunction {
                                           vector_size_t adjustedStart) {
       auto length = decodedLength->valueAt<T>(row);
       if (length < 0) {
+        if (errorHandlers_.negativeLength != nullptr) {
+          errorHandlers_.negativeLength(length);
+        }
         VELOX_USER_FAIL(
             "The value of length argument of slice() function should not be negative");
       }
@@ -176,6 +181,9 @@ class SliceFunction : public exec::VectorFunction {
   vector_size_t adjustIndex(vector_size_t index) const {
     // If it's zero, throw.
     if (UNLIKELY(index == 0)) {
+      if (errorHandlers_.zeroStart != nullptr) {
+        errorHandlers_.zeroStart();
+      }
       VELOX_USER_FAIL("SQL array indices start at 1");
     }
 
@@ -218,7 +226,8 @@ class SliceFunction : public exec::VectorFunction {
 void registerSliceFunction(
     const std::string& prefix,
     TypeKind kind,
-    std::string_view defaultOwner) {
+    std::string_view defaultOwner,
+    SliceErrorHandlers errorHandlers) {
   auto kindName = exec::sanitizeName(std::string(TypeKindName::toName(kind)));
 
   std::vector<std::shared_ptr<exec::FunctionSignature>> signatures = {
@@ -232,7 +241,7 @@ void registerSliceFunction(
   exec::registerVectorFunction(
       prefix + "slice",
       signatures,
-      std::make_unique<SliceFunction>(kind),
+      std::make_unique<SliceFunction>(kind, errorHandlers),
       {},
       /*overwrite=*/true,
       defaultOwner);
@@ -242,13 +251,15 @@ void registerSliceFunction(
 void registerBigintSliceFunction(
     const std::string& prefix,
     std::string_view defaultOwner) {
-  registerSliceFunction(prefix, TypeKind::BIGINT, defaultOwner);
+  registerSliceFunction(
+      prefix, TypeKind::BIGINT, defaultOwner, /*errorHandlers=*/{});
 }
 
 void registerIntegerSliceFunction(
     const std::string& prefix,
-    std::string_view defaultOwner) {
-  registerSliceFunction(prefix, TypeKind::INTEGER, defaultOwner);
+    std::string_view defaultOwner,
+    SliceErrorHandlers errorHandlers) {
+  registerSliceFunction(prefix, TypeKind::INTEGER, defaultOwner, errorHandlers);
 }
 
 } // namespace facebook::velox::functions

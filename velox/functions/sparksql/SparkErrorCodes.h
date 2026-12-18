@@ -35,6 +35,11 @@ inline constexpr std::string_view kArithmeticOverflow =
     "SPARK:ARITHMETIC_OVERFLOW";
 inline constexpr std::string_view kCannotParseTimestamp =
     "SPARK:CANNOT_PARSE_TIMESTAMP";
+/// PARAMETER is a sub-condition of COLLECTION_SIZE_LIMIT_EXCEEDED. Spark raises
+/// it when sequence would create an array with more than
+/// ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH (2147483632) elements.
+inline constexpr std::string_view kCollectionSizeLimitExceededParameter =
+    "SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER";
 inline constexpr std::string_view kDatetimeFieldOutOfBoundsWithoutSuggestion =
     "SPARK:DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION";
 inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
@@ -46,7 +51,18 @@ inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
     "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
 inline constexpr std::string_view kInvalidFractionOfSecond =
     "SPARK:INVALID_FRACTION_OF_SECOND";
+/// LENGTH and START are sub-conditions of INVALID_PARAMETER_VALUE. Spark raises
+/// them when slice has a negative length or a start of 0.
+inline constexpr std::string_view kInvalidParameterValueLength =
+    "SPARK:INVALID_PARAMETER_VALUE.LENGTH";
+inline constexpr std::string_view kInvalidParameterValueStart =
+    "SPARK:INVALID_PARAMETER_VALUE.START";
 inline constexpr std::string_view kInvalidTimezone = "SPARK:INVALID_TIMEZONE";
+/// Spark raises _LEGACY_ERROR_TEMP_3243 as a SparkIllegalArgumentException
+/// when the step of a sequence does not lead from start to stop, e.g. a step
+/// of 0 with start != stop.
+inline constexpr std::string_view kLegacyErrorTemp3243 =
+    "SPARK:_LEGACY_ERROR_TEMP_3243";
 inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code
