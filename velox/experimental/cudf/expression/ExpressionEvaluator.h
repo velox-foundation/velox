@@ -17,6 +17,7 @@
 #pragma once
 
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
+#include "velox/experimental/cudf/functions/GpuSfiErrors.h"
 
 #include "velox/core/Expressions.h"
 #include "velox/expression/FunctionSignature.h"
@@ -143,6 +144,15 @@ std::shared_ptr<CudfFunction> createCudfFunction(
 
 bool registerBuiltinFunctions(const std::string& prefix);
 
+/// Registers round() over TINYINT, SMALLINT, INTEGER and BIGINT under 'name',
+/// with and without a constant number of decimals. 'roundsToNegativeScale'
+/// gives the dialect's result for a negative number of decimals: true rounds to
+/// that many digits left of the point, as Spark does; false returns the input
+/// unchanged, as Presto does.
+void registerIntegralRoundFunction(
+    const std::string& name,
+    bool roundsToNegativeScale);
+
 void unregisterFunctions();
 
 /// Turns the GPU casts that follow Presto's rules on or off: the cast from
@@ -161,7 +171,8 @@ class CudfExpression {
       std::vector<cudf::column_view> inputColumnViews,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr,
-      bool finalize = false) = 0;
+      bool finalize = false,
+      gpu_sfi::GpuSfiErrors* errors = nullptr) = 0;
 };
 
 using CudfExpressionPtr = std::shared_ptr<CudfExpression>;
@@ -179,7 +190,8 @@ class FunctionExpression : public CudfExpression {
       std::vector<cudf::column_view> inputColumnViews,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr,
-      bool finalize = false) override;
+      bool finalize = false,
+      gpu_sfi::GpuSfiErrors* errors = nullptr) override;
 
   void close() override;
 

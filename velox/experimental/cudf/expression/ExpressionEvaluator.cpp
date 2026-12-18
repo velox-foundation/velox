@@ -22,6 +22,7 @@
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/NullMask.h"
+#include "velox/experimental/cudf/functions/GpuFunctionLookup.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/Memory.h"
@@ -78,6 +79,7 @@
 
 #include <cuda/std/chrono>
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -1151,7 +1153,13 @@ class IsNotNullFunction : public CudfFunction {
 
 class RoundFunction : public CudfFunction {
  public:
-  RoundFunction(const core::TypedExprPtr& expr, memory::MemoryPool* pool) {
+  // 'roundsIntegralToNegativeScale' says what an integral input does with a
+  // negative number of decimals: Spark rounds it, Presto returns it unchanged.
+  RoundFunction(
+      const core::TypedExprPtr& expr,
+      memory::MemoryPool* pool,
+      bool roundsIntegralToNegativeScale)
+      : roundsIntegralToNegativeScale_(roundsIntegralToNegativeScale) {
     const auto argSize = expr->inputs().size();
     VELOX_CHECK(argSize >= 1 && argSize <= 2, "round expects 1 or 2 inputs");
     VELOX_CHECK(
@@ -1261,6 +1269,11 @@ __device__ void velox_round_double(
       return std::move(transformed->release().front());
     }
 
+    if (scale_ < 0 && cudf::is_integral_not_bool(inputCol.type()) &&
+        !roundsIntegralToNegativeScale_) {
+      return std::make_unique<cudf::column>(inputCol, stream, withTempMr(mr));
+    }
+
     return cudf::round_decimal(
         inputCol,
         scale_,
@@ -1270,6 +1283,7 @@ __device__ void velox_round_double(
   }
 
  private:
+  const bool roundsIntegralToNegativeScale_;
   int32_t scale_ = 0;
   std::unique_ptr<cudf::numeric_scalar<int32_t>> decimalsScalar_;
   std::unique_ptr<cudf::numeric_scalar<double>> factorScalar_;
@@ -2955,6 +2969,59 @@ std::shared_ptr<CudfFunction> createCudfFunction(
   return nullptr;
 }
 
+void registerIntegralRoundFunction(
+    const std::string& name,
+    bool roundsToNegativeScale) {
+  using exec::FunctionSignatureBuilder;
+
+  registerCudfFunction(
+      name,
+      [roundsToNegativeScale](
+          const std::string&,
+          const core::TypedExprPtr& expr,
+          memory::MemoryPool* pool,
+          const core::QueryConfig&) {
+        return std::make_shared<RoundFunction>(
+            expr, pool, roundsToNegativeScale);
+      },
+      {FunctionSignatureBuilder()
+           .returnType("tinyint")
+           .argumentType("tinyint")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("tinyint")
+           .argumentType("tinyint")
+           .constantArgumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("smallint")
+           .argumentType("smallint")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("smallint")
+           .argumentType("smallint")
+           .constantArgumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("integer")
+           .argumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("integer")
+           .argumentType("integer")
+           .constantArgumentType("integer")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("bigint")
+           .argumentType("bigint")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("bigint")
+           .argumentType("bigint")
+           .constantArgumentType("integer")
+           .build()});
+}
+
 bool registerBuiltinFunctions(const std::string& prefix) {
   using exec::FunctionSignatureBuilder;
 
@@ -3055,13 +3122,16 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .argumentType("T")
            .build()});
 
+  // The integral overloads are registered per dialect; see
+  // registerIntegralRoundFunction().
   registerCudfFunction(
       prefix + "round",
       [](const std::string&,
          const core::TypedExprPtr& expr,
          memory::MemoryPool* pool,
          const core::QueryConfig&) {
-        return std::make_shared<RoundFunction>(expr, pool);
+        return std::make_shared<RoundFunction>(
+            expr, pool, /*roundsIntegralToNegativeScale=*/false);
       },
       {FunctionSignatureBuilder()
            .integerVariable("p")
@@ -3074,42 +3144,6 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .integerVariable("s")
            .returnType("decimal(p,s)")
            .argumentType("decimal(p,s)")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("tinyint")
-           .argumentType("tinyint")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("tinyint")
-           .argumentType("tinyint")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("smallint")
-           .argumentType("smallint")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("smallint")
-           .argumentType("smallint")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("integer")
-           .argumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("integer")
-           .argumentType("integer")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("bigint")
-           .argumentType("bigint")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("bigint")
-           .argumentType("bigint")
            .constantArgumentType("integer")
            .build(),
        FunctionSignatureBuilder()
@@ -3883,7 +3917,8 @@ ColumnOrView FunctionExpression::eval(
     std::vector<cudf::column_view> inputColumnViews,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
-    bool finalize) {
+    bool finalize,
+    gpu_sfi::GpuSfiErrors* errors) {
   // Top-level field access (or chain of field accesses on input columns) maps
   // directly to a column_view zero-copy.
   if (isInputFieldReference(expr_)) {
@@ -3913,7 +3948,8 @@ ColumnOrView FunctionExpression::eval(
         subexpressions_.size(),
         1,
         "Nested field reference expects exactly one subexpression");
-    auto parent = subexpressions_[0]->eval(inputColumnViews, stream, mr);
+    auto parent = subexpressions_[0]->eval(
+        inputColumnViews, stream, mr, /*finalize=*/false, errors);
     VELOX_DCHECK_GE(fieldIndex_, 0);
     auto child = FunctionExpression::makeStructChildColumn(
         parent, static_cast<cudf::size_type>(fieldIndex_), stream, mr);
@@ -3945,7 +3981,8 @@ ColumnOrView FunctionExpression::eval(
       // conditional discards. Hand each branch inputs whose null mask excludes
       // the rows it does not supply; the kernels already skip null rows. Velox
       // CPU narrows a SelectivityVector per branch instead.
-      auto condition = subexpressions_[0]->eval(inputColumnViews, stream, mr);
+      auto condition = subexpressions_[0]->eval(
+          inputColumnViews, stream, mr, /*finalize=*/false, errors);
       const auto conditionView = asView(condition);
       subexprResults.push_back(std::move(condition));
 
@@ -3965,11 +4002,16 @@ ColumnOrView FunctionExpression::eval(
             mr));
         subexprResults.push_back(
             subexpressions_[branch]->eval(
-                branchInputs.back().views, stream, mr));
+                branchInputs.back().views,
+                stream,
+                mr,
+                /*finalize=*/false,
+                errors));
       }
     } else {
       for (const auto& subexpr : subexpressions_) {
-        subexprResults.push_back(subexpr->eval(inputColumnViews, stream, mr));
+        subexprResults.push_back(subexpr->eval(
+            inputColumnViews, stream, mr, /*finalize=*/false, errors));
       }
     }
 
@@ -4009,6 +4051,13 @@ bool FunctionExpression::canEvaluate(
   if (expr->isFieldAccessKind() || expr->isDereferenceKind()) {
     return !expr->inputs().empty() && !expr->inputs()[0]->isInputKind() &&
         expr->inputs()[0]->type()->kind() == TypeKind::ROW;
+  }
+
+  // A cast or a registered function would compare or convert these values by
+  // their physical type. Declining every such node, including ones that only
+  // pass the value through, is deliberately conservative.
+  if (hasCustomComparisonOperand(expr)) {
+    return false;
   }
 
   const auto opName = exprRegistryName(expr);
@@ -4291,6 +4340,7 @@ std::shared_ptr<CudfExpression> createCudfExpression(
 void unregisterFunctions() {
   auto& registry = getCudfFunctionRegistry();
   registry.clear();
+  gpu_sfi::clearGpuFunctionRegistry();
   prestoCastEnabled = false;
 }
 
