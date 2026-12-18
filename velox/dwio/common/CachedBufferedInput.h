@@ -47,7 +47,8 @@ struct CacheRequest {
   /// accessed large columns where hitting one piece should not load the
   /// adjacent pieces.
   bool coalesces{true};
-  const SeekableInputStream* stream;
+  /// Null for the parts of a request split at the load quantum.
+  const SeekableInputStream* stream{nullptr};
 };
 
 class CachedBufferedInput : public BufferedInput {
@@ -222,8 +223,9 @@ class CachedBufferedInput : public BufferedInput {
 
   // Makes a CoalescedLoad for 'requests' to be read together, coalescing IO is
   // appropriate. If 'prefetch' is set, schedules the CoalescedLoad on
-  // 'executor_'. Links the CoalescedLoad to all CacheInputStreams that it
-  // concerns.
+  // 'executor_'. Links the CoalescedLoad to the stream of each request that has
+  // one. Parts of a request split at the load quantum have no stream; the
+  // split request's stream reads their data from the cache.
   void readRegion(const std::vector<CacheRequest*>& requests, bool prefetch);
 
   // Read coalesced regions.  Regions are grouped together using `groupEnds'.

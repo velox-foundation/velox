@@ -579,7 +579,9 @@ void CachedBufferedInput::readRegion(
   coalescedLoads_.push_back(load);
   streamToCoalescedLoad_.withWLock([&](auto& loads) {
     for (auto& request : requests) {
-      loads[request->stream] = load;
+      if (request->stream != nullptr) {
+        loads[request->stream] = load;
+      }
     }
   });
 }

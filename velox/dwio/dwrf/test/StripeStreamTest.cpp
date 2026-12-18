@@ -930,11 +930,14 @@ TEST_F(StripeStreamTest, shareDictionary) {
       .WillOnce(Return(&sharedDictionaryEncoding2_21));
   char sharedDictBuffer[2048];
   size_t sharedDictBufferSize = writeRange(sharedDictBuffer, 100, 200);
-  EXPECT_CALL(ss, getStreamProxy(2, 0, proto::Stream_Kind_DICTIONARY_DATA, _))
-      .WillRepeatedly([&]() {
+  // Only the first key fetches the shared dictionary stream.
+  ON_CALL(ss, getStreamProxy(2, 0, proto::Stream_Kind_DICTIONARY_DATA, _))
+      .WillByDefault([&]() {
         return new SeekableArrayInputStream(
             sharedDictBuffer, sharedDictBufferSize);
       });
+  EXPECT_CALL(ss, getStreamProxy(2, 0, proto::Stream_Kind_DICTIONARY_DATA, _))
+      .Times(1);
   EXPECT_CALL(
       ss, getStreamProxy(2, Not(0), proto::Stream_Kind_DICTIONARY_DATA, _))
       .WillRepeatedly(Return(nullptr));
@@ -970,5 +973,8 @@ TEST_F(StripeStreamTest, shareDictionary) {
 
   for (auto& dictInit : dictInits) {
     EXPECT_NO_THROW(dictInit());
+  }
+  for (size_t i = 2; i < dictInits.size(); ++i) {
+    EXPECT_EQ(dictInits[i]().get(), dictInits[1]().get());
   }
 }

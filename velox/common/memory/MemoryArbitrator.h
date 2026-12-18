@@ -345,6 +345,14 @@ class MemoryReclaimer {
   /// enterArbitration has been called.
   virtual void leaveArbitration() noexcept {}
 
+  /// Invoked by MemoryPoolSuspendedSection before a call that blocks outside of
+  /// Velox. Does nothing by default; operator reclaimers suspend the driver.
+  virtual void enterSuspendedSection() {}
+
+  /// Invoked by MemoryPoolSuspendedSection after the blocking call, also on
+  /// failure. Resumes a suspended driver, waiting while its task is paused.
+  virtual void leaveSuspendedSection() noexcept {}
+
   /// Invoked by upper layer reclaimer, to return the priority of this
   /// reclaimer. The priority determines the reclaiming order of self among all
   /// same level reclaimers. The smaller the number, the higher the priority.
@@ -512,6 +520,25 @@ class MemoryPoolArbitrationSection {
 
  private:
   MemoryPool* const pool_;
+};
+
+/// Suspends the calling driver while it blocks outside of Velox (e.g. a storage
+/// read) so arbitration can pause its task; must not hold what others wait on.
+class MemoryPoolSuspendedSection {
+ public:
+  explicit MemoryPoolSuspendedSection(MemoryPool* pool);
+
+  ~MemoryPoolSuspendedSection();
+
+  MemoryPoolSuspendedSection(const MemoryPoolSuspendedSection&) = delete;
+  MemoryPoolSuspendedSection& operator=(const MemoryPoolSuspendedSection&) =
+      delete;
+  MemoryPoolSuspendedSection(MemoryPoolSuspendedSection&&) = delete;
+  MemoryPoolSuspendedSection& operator=(MemoryPoolSuspendedSection&&) = delete;
+
+ private:
+  // The reclaimer of 'pool', or null if it has none.
+  MemoryReclaimer* const reclaimer_;
 };
 
 /// Returns the memory arbitration context set by a per-thread local variable if

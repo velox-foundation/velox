@@ -505,6 +505,26 @@ MemoryPoolArbitrationSection::~MemoryPoolArbitrationSection() {
   pool_->leaveArbitration();
 }
 
+namespace {
+MemoryReclaimer* reclaimerOf(const MemoryPool* pool) {
+  VELOX_CHECK_NOT_NULL(pool);
+  return pool->reclaimer();
+}
+} // namespace
+
+MemoryPoolSuspendedSection::MemoryPoolSuspendedSection(MemoryPool* pool)
+    : reclaimer_(reclaimerOf(pool)) {
+  if (reclaimer_ != nullptr) {
+    reclaimer_->enterSuspendedSection();
+  }
+}
+
+MemoryPoolSuspendedSection::~MemoryPoolSuspendedSection() {
+  if (reclaimer_ != nullptr) {
+    reclaimer_->leaveSuspendedSection();
+  }
+}
+
 bool underMemoryArbitration() {
   return memoryArbitrationContext() != nullptr;
 }

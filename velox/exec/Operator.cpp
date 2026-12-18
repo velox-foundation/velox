@@ -778,6 +778,16 @@ void Operator::MemoryReclaimer::leaveArbitration() noexcept {
   runningDriver->task()->leaveSuspended(runningDriver->state());
 }
 
+// The arbitration hooks only suspend and resume the calling driver, which is
+// what a suspended section needs.
+void Operator::MemoryReclaimer::enterSuspendedSection() {
+  enterArbitration();
+}
+
+void Operator::MemoryReclaimer::leaveSuspendedSection() noexcept {
+  leaveArbitration();
+}
+
 bool Operator::MemoryReclaimer::reclaimableBytes(
     const memory::MemoryPool& pool,
     uint64_t& reclaimableBytes) const {

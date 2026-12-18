@@ -41,8 +41,9 @@ std::unique_ptr<connector::DataSource> createDataSource(
     VELOX_CHECK(!connector.canAddDynamicFilter());
     return dataSource;
   }
+  auto* pool = connectorQueryCtx->memoryPool();
   {
-    auto lk = pushdownFilters.rlock();
+    auto lk = readLockFilters(pushdownFilters, pool);
     if (lk->staticFiltersInitialized) {
       for (auto outIndex : lk->dynamicFilteredColumns) {
         dataSource->addDynamicFilter(outIndex, lk->filters.at(outIndex));
@@ -50,7 +51,7 @@ std::unique_ptr<connector::DataSource> createDataSource(
       return dataSource;
     }
   }
-  auto lk = pushdownFilters.wlock();
+  auto lk = writeLockFilters(pushdownFilters, pool);
   if (!lk->staticFiltersInitialized) {
     for (column_index_t i = 0, size = outputType->size(); i < size; ++i) {
       auto handle = columnHandles.find(outputType->nameOf(i));
@@ -220,7 +221,8 @@ RowVectorPtr TableScan::getOutput() {
     std::optional<RowVectorPtr> dataOptional;
     {
       MicrosecondWallTimer timer(&ioTimeUs);
-      auto lk = driverCtx_->driver->pushdownFilters()->at(0).rlock();
+      auto lk =
+          readLockFilters(driverCtx_->driver->pushdownFilters()->at(0), pool());
       dataOptional = dataSource_->next(readBatchSize, blockingFuture_);
     }
 
@@ -420,7 +422,8 @@ bool TableScan::getSplit() {
     uint64_t addSplitTimeUs{0};
     {
       MicrosecondWallTimer timer(&addSplitTimeUs);
-      auto lk = driverCtx_->driver->pushdownFilters()->at(0).rlock();
+      auto lk =
+          readLockFilters(driverCtx_->driver->pushdownFilters()->at(0), pool());
       dataSource_->addSplit(connectorSplit);
     }
     stats_.wlock()->addRuntimeStat(
