@@ -32,12 +32,14 @@
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/parse/TypeResolver.h"
 #include "velox/type/Time.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 #include <cudf/table/table.hpp>
 #include <cudf/unary.hpp>
 
 #include <fmt/format.h>
 #include <folly/ScopeGuard.h>
+#include <gmock/gmock.h>
 
 #include <atomic>
 #include <limits>
@@ -1001,6 +1003,157 @@ TEST_F(CudfFilterProjectTest, timestampLiteralComparisonsAcrossUnits) {
       assertFilterIds(vectors, testCase.filter, testCase.expectedIds);
     }
   }
+}
+
+// TIMESTAMP WITH TIME ZONE packs UTC millis over a zone key in one int64, and
+// two values naming the same instant in different zones compare equal. cuDF
+// sees the column as INT64, so an evaluator that compares or casts the number
+// answers for the packed bits; these expressions have to run on the CPU.
+TEST_F(CudfFilterProjectTest, timestampWithTimeZoneExpressionsRunOnCpu) {
+  const auto losAngeles = tz::getTimeZoneID("America/Los_Angeles");
+  const auto utc = tz::getTimeZoneID("UTC");
+  // The same instants in two zones, in both orders since the zone keys sort
+  // one way, one row where the instants differ, and a null.
+  auto data = makeRowVector(
+      {"c0", "c1"},
+      {makeNullableFlatVector<int64_t>(
+           {pack(0, losAngeles),
+            pack(1'000, losAngeles),
+            pack(-1'000, losAngeles),
+            pack(1'700'000'000'000, losAngeles),
+            pack(5'000, utc),
+            pack(1'000, losAngeles),
+            std::nullopt},
+           TIMESTAMP_WITH_TIME_ZONE()),
+       makeNullableFlatVector<int64_t>(
+           {pack(0, utc),
+            pack(1'000, utc),
+            pack(-1'000, utc),
+            pack(1'700'000'000'000, utc),
+            pack(5'000, losAngeles),
+            pack(2'000, utc),
+            pack(0, utc)},
+           TIMESTAMP_WITH_TIME_ZONE())});
+
+  // The operator declines these expressions at plan time, which is observable
+  // only when the plan may continue on the CPU.
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousFallback = config.allowCpuFallback;
+  SCOPE_EXIT {
+    config.allowCpuFallback = previousFallback;
+  };
+  config.allowCpuFallback = true;
+
+  for (const auto& projection :
+       {"c0 = c1",
+        "c0 <> c1",
+        "c0 < c1",
+        "c0 <= c1",
+        "c0 > c1",
+        "c0 >= c1",
+        "c0 between c1 and c1",
+        "cast(c0 as varchar)",
+        "cast(c0 as timestamp)"}) {
+    SCOPED_TRACE(projection);
+    assertProjectMatchesVelox({data}, {projection});
+  }
+
+  for (const auto& filter : {"c0 = c1", "c0 between c1 and c1"}) {
+    SCOPED_TRACE(filter);
+    assertFilterMatchesVelox({data}, filter, {"c0", "c1"});
+  }
+
+  // Presto has no cast from TIMESTAMP WITH TIME ZONE to BIGINT, so the plan
+  // reports the CPU's error rather than handing back the packed bits.
+  auto plan =
+      PlanBuilder().values({data}).project({"cast(c0 as bigint)"}).planNode();
+  VELOX_ASSERT_THROW(
+      runPlan(plan), "Cannot cast TIMESTAMP WITH TIME ZONE to BIGINT");
+}
+
+// coalesce, if, IS NULL and cardinality only move or count these values, so
+// they run on the GPU over the packed bits and keep each value's zone.
+TEST_F(CudfFilterProjectTest, timestampWithTimeZonePassThroughRunsOnGpu) {
+  const auto losAngeles = tz::getTimeZoneID("America/Los_Angeles");
+  const auto utc = tz::getTimeZoneID("UTC");
+  auto data = makeRowVector(
+      {"k", "c0", "c1", "a0"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeNullableFlatVector<int64_t>(
+           {pack(0, losAngeles), std::nullopt, pack(1'000, utc), std::nullopt},
+           TIMESTAMP_WITH_TIME_ZONE()),
+       makeNullableFlatVector<int64_t>(
+           {pack(0, utc),
+            pack(2'000, losAngeles),
+            pack(1'000, losAngeles),
+            std::nullopt},
+           TIMESTAMP_WITH_TIME_ZONE()),
+       makeArrayVector<int64_t>(
+           {{pack(0, losAngeles)},
+            {},
+            {pack(0, utc), pack(0, losAngeles)},
+            {pack(1, utc)}},
+           TIMESTAMP_WITH_TIME_ZONE())});
+
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .project(
+                      {"coalesce(c0, c1) AS coalesced",
+                       "if(k > 2, c0, c1) AS chosen",
+                       "case when k > 2 then c0 end AS chosen_or_null",
+                       "c0 is null AS missing",
+                       "cardinality(a0) AS size"})
+                  .planNode();
+  std::shared_ptr<exec::Task> task;
+  auto result = AssertQueryBuilder(plan).copyResults(pool(), task);
+
+  std::vector<std::string> operatorTypes;
+  for (const auto& pipelineStats : task->taskStats().pipelineStats) {
+    for (const auto& operatorStats : pipelineStats.operatorStats) {
+      operatorTypes.push_back(operatorStats.operatorType);
+    }
+  }
+  EXPECT_THAT(operatorTypes, testing::Contains("CudfFilterProject"));
+  EXPECT_THAT(operatorTypes, testing::Not(testing::Contains("FilterProject")));
+
+  // The type compares only the instants, so read the packed values directly.
+  const auto packedValues = [&](const std::string& name) {
+    const auto* values =
+        result->childAt(name)->loadedVector()->as<SimpleVector<int64_t>>();
+    std::vector<std::optional<int64_t>> packed;
+    for (vector_size_t row = 0; row < values->size(); ++row) {
+      packed.push_back(
+          values->isNullAt(row) ? std::nullopt
+                                : std::optional(values->valueAt(row)));
+    }
+    return packed;
+  };
+  EXPECT_THAT(
+      packedValues("coalesced"),
+      testing::ElementsAre(
+          pack(0, losAngeles),
+          pack(2'000, losAngeles),
+          pack(1'000, utc),
+          std::nullopt));
+  EXPECT_THAT(
+      packedValues("chosen"),
+      testing::ElementsAre(
+          pack(0, utc),
+          pack(2'000, losAngeles),
+          pack(1'000, utc),
+          std::nullopt));
+  EXPECT_THAT(
+      packedValues("chosen_or_null"),
+      testing::ElementsAre(
+          std::nullopt, std::nullopt, pack(1'000, utc), std::nullopt));
+  EXPECT_TRUE(result->childAt("coalesced")
+                  ->type()
+                  ->equivalent(*TIMESTAMP_WITH_TIME_ZONE()));
+  facebook::velox::test::assertEqualVectors(
+      makeFlatVector<bool>({false, true, false, true}),
+      result->childAt("missing"));
+  facebook::velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 0, 2, 1}), result->childAt("size"));
 }
 
 TEST_F(CudfFilterProjectTest, dateLiteralComparisons) {
