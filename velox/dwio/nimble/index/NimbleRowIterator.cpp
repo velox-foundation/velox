@@ -119,8 +119,9 @@ void clearStringBuffers(velox::BaseVector& vector) {
 // Decodes a stripe's selected rows into a vector and converts them to entries
 // on the consumer thread. The materializer builds one stream reader for the
 // first stripe and keeps it for its lifetime, so that an iterator that a caller
-// keeps between lookups reuses the reader. A scan decodes each stripe once and
-// releases the stripe and its decoded rows. A point lookup keeps its stripe
+// keeps between lookups reuses the reader. A scan decodes the rows it reads,
+// then frees the stripe and its decoded rows, except that a progressive seek
+// keeps its first stripe until its last slice. A point lookup keeps its stripe
 // bound to the reader until another stripe replaces it or the iterator resets,
 // so that the next lookups of a batch, such as a MultiGet, read their rows of
 // the stripe without loading and decompressing it again. The reads of a point
@@ -327,7 +328,8 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   // Decodes the rows that the selection of 'stripe' holds. A get keeps the
   // stripe for the next gets. A progressive slice keeps it for the next slice
   // of the scan, and the last slice reads the kept stripe and releases it. A
-  // scan decodes any other stripe once and releases it.
+  // scan decodes the selected rows of any other stripe each time it reads
+  // them, and releases the stripe.
   folly::coro::Task<velox::RowVectorPtr> co_decode(
       ProjectedStripe stripe,
       bool retainStripe) {
@@ -395,8 +397,7 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
     rows_ = velox::BaseVector::create(rowType_, numRows, pool_);
   }
 
-  // Decodes the selected rows of 'stripe' for a scan, which reads each stripe
-  // once, and releases the stripe.
+  // Decodes the selected rows of 'stripe' for a scan and releases the stripe.
   folly::coro::Task<velox::RowVectorPtr> co_decodeScan(ProjectedStripe stripe) {
     const auto selection = stripe.selection;
     auto& streamReader =
@@ -449,6 +450,9 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
         entries->valueStorage,
         entries->keys,
         entries->values);
+    // The entries can outlive the factory, which the materializer owns.
+    entries->keyStorage.setIOBufFactory(nullptr);
+    entries->valueStorage.setIOBufFactory(nullptr);
     NIMBLE_CHECK_EQ(
         entries->values.size(),
         entries->keys.size(),
@@ -501,6 +505,18 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
 // Serves the entries of the stripes that its cursor materializes on demand.
 // The base class navigates the file rows and stays at the first selected row
 // of a stripe while this class serves its entries.
+//
+// A forward scan sets the row range of the base class to the selected rows, or
+// after a turn to the rows from the decoded rows to the end of the file (see
+// NimbleIterator), and nextRow() advances the current row past each stripe. A
+// reverse scan sets the row range to the selected rows of the current stripe,
+// or to its decoded rows after a turn. prevRow() moves the range to the
+// selected rows of the stripe before, which the cursor reads next (see
+// IndexScanCursor::nextStripeRows()), and moves the entry index from the last
+// entry of a stripe down to 0. For example, with stripes [0, 4), [4, 8) and
+// [8, 12), seekToLast() sets the range to [11, 12), and prevRow() then sets it
+// to [8, 11), [4, 8) and [0, 4) as it moves back, before it resets the
+// iterator.
 class NimbleRowIterator final : public NimbleIterator {
  public:
   NimbleRowIterator(
@@ -537,9 +553,23 @@ class NimbleRowIterator final : public NimbleIterator {
     setRowRange(cursor_->seek(bounds));
   }
 
+  void seekForPrev(const velox::serializer::EncodedKeyBounds& bounds) override {
+    resetState();
+    if (cursor_->seekForPrev(bounds).has_value()) {
+      startReverseScan();
+    }
+  }
+
   void seekToFirst() override {
     resetState();
     setRowRange(cursor_->seekToFirst());
+  }
+
+  void seekToLast() override {
+    resetState();
+    if (cursor_->seekToLast().has_value()) {
+      startReverseScan();
+    }
   }
 
   void reset() override {
@@ -551,20 +581,55 @@ class NimbleRowIterator final : public NimbleIterator {
   void nextRow() override {
     checkOnEntry();
     prepareStripe();
-    if (++entryIndex_ < entries_->keys.size()) {
+    setDirection(/*reverse=*/false);
+    if (entryIndex_ + 1 < entries_->keys.size()) {
+      ++entryIndex_;
       return;
     }
+    if (restartCursor_) {
+      cursor_->seekRows({stripeEndRow_, cursor_->numRows()}, /*reverse=*/false);
+      restartCursor_ = false;
+    }
+
     // Moves to the first row after the stripe. The stripe after it loads when
     // it is read.
     entryIndex_ = 0;
     advanceRows(stripeEndRow_ - currentRow());
   }
 
+  void prevRow() override {
+    checkOnEntry();
+    prepareStripe();
+    setDirection(/*reverse=*/true);
+    if (entryIndex_ > 0) {
+      --entryIndex_;
+      return;
+    }
+    if (restartCursor_) {
+      cursor_->seekRows({0, stripeStartRow_}, /*reverse=*/true);
+      restartCursor_ = false;
+    }
+    const auto rows = cursor_->nextStripeRows();
+    if (!rows.has_value()) {
+      reset();
+      return;
+    }
+
+    // The stripe before loads when it is read, as in nextRow(). A call that
+    // fails to load a stripe then has not moved the iterator, so its retry
+    // moves it once.
+    setRowRange(rows);
+  }
+
   bool hasNext() const override {
     checkOnEntry();
     prepareStripe();
+
+    // In a reverse scan, nextRow() turns the scan forward to the end of the
+    // file, without the bounds of the seek.
     return entryIndex_ + 1 < entries_->keys.size() ||
-        isBeforeEndRow(stripeEndRow_);
+        (reverse_ ? stripeEndRow_ < cursor_->numRows()
+                  : isBeforeEndRow(stripeEndRow_));
   }
 
   std::string_view value() override {
@@ -577,6 +642,12 @@ class NimbleRowIterator final : public NimbleIterator {
     checkOnEntry();
     prepareStripe();
     return entries_->keys.at(entryIndex_);
+  }
+
+  const std::shared_ptr<const void>& entryOwner() const override {
+    checkOnEntry();
+    prepareStripe();
+    return entryOwner_;
   }
 
   void setVerifyStreamChecksums(bool verifyStreamChecksums) override {
@@ -601,10 +672,48 @@ class NimbleRowIterator final : public NimbleIterator {
   }
 
  private:
-  // Drops the current stripe, preserving row navigation.
+  // Clears decoded entries and resets row navigation.
   void resetState() {
     resetValues();
     setRowRange(std::nullopt);
+    reverse_ = false;
+    restartCursor_ = false;
+  }
+
+  // Positions the iterator on the last entry of the reverse scan that the
+  // cursor started, and loads it. A failure leaves the iterator invalid,
+  // because the stripe that failed may have left the prefetch queue.
+  void startReverseScan() {
+    reverse_ = true;
+    setRowRange(cursor_->nextStripeRows());
+    auto resetOnFailure = folly::makeGuard([this] { resetState(); });
+    prepareStripe();
+    resetOnFailure.dismiss();
+  }
+
+  // Turns the scan, so that moves within the decoded entries load nothing:
+  // 1. Keeps the decoded entries, and sets the row range to their rows, or for
+  //    a forward turn to the rows from them to the end of the file. The key
+  //    bounds of the last seek no longer limit the scan.
+  // 2. Sets 'restartCursor_' and leaves the cursor as it is.
+  // 3. Moves within the decoded entries load nothing.
+  // 4. When the scan leaves them, nextRow() or prevRow() restarts the cursor
+  //    with IndexScanCursor::seekRows() past them in the new direction,
+  //    without key bounds. That stops the old prefetch and starts a new one
+  //    when prefetch is on.
+  // For example, when the decoded rows are [5, 8) of the stripe [4, 8), a turn
+  // backward sets the range to [5, 8). prevRow() at the first entry of row 5
+  // then restarts the cursor over [0, 5) in reverse and moves the range to
+  // [4, 5), and the next read loads the stripe again and decodes row 4.
+  void setDirection(bool reverse) {
+    if (reverse == reverse_) {
+      return;
+    }
+    setRowRange(
+        reverse ? RowRange{stripeStartRow_, stripeEndRow_}
+                : RowRange{stripeStartRow_, cursor_->numRows()});
+    reverse_ = reverse;
+    restartCursor_ = true;
   }
 
   // Loads the stripe of the current row, when the previous entries did not, and
@@ -625,7 +734,8 @@ class NimbleRowIterator final : public NimbleIterator {
 
   // Drops the current stripe, preserving row navigation.
   void resetValues() const {
-    entries_.reset();
+    entries_ = nullptr;
+    entryOwner_.reset();
     entryIndex_ = 0;
     stripeStartRow_ = 0;
     stripeEndRow_ = 0;
@@ -638,10 +748,15 @@ class NimbleRowIterator final : public NimbleIterator {
     }
 
     resetValues();
-    entries_ = co_await cursor_->co_nextStripe(row);
-    NIMBLE_CHECK_NOT_NULL(entries_);
+    auto entries = co_await cursor_->co_nextStripe(row);
+    NIMBLE_CHECK_NOT_NULL(entries);
+    entries_ = entries.get();
+    entryOwner_ = std::move(entries);
     stripeStartRow_ = row;
     stripeEndRow_ = row + static_cast<uint32_t>(entries_->numRows);
+    if (reverse_) {
+      entryIndex_ = entries_->keys.size() - 1;
+    }
   }
 
   // Materializes the stripes loaded by the cursor.
@@ -652,14 +767,24 @@ class NimbleRowIterator final : public NimbleIterator {
   // The stripe loads when a read needs it, which reads do from const methods.
   //
   // The entries of the current stripe, or null.
-  mutable std::unique_ptr<IndexScanCursor::StripeMaterializer::Entries>
-      entries_;
+  mutable const IndexScanCursor::StripeMaterializer::Entries* entries_{nullptr};
+  // Owns 'entries_' for this iterator and for the callers of entryOwner().
+  mutable std::shared_ptr<const void> entryOwner_;
   // The position in the entries of the current stripe.
   mutable size_t entryIndex_{0};
-  // File-level row represented by the first row of the current stripe.
+  // File-level row represented by the first decoded row of the current stripe.
+  // A stripe is decoded in parts after a turn inside it, by seekToLast() and by
+  // a progressive seek.
   mutable uint32_t stripeStartRow_{0};
-  // Exclusive file-level end of the rows of the current stripe.
+  // Exclusive file-level end of the decoded rows of the current stripe.
   mutable uint32_t stripeEndRow_{0};
+  // Whether the scan moves backward. In a reverse scan, the row range of the
+  // base class holds the selected rows of the current stripe, or its decoded
+  // rows after a turn.
+  bool reverse_{false};
+  // Whether a turn happened and the cursor has not restarted yet (see
+  // setDirection()).
+  bool restartCursor_{false};
 };
 
 } // namespace

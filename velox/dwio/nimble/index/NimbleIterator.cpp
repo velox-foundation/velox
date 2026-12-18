@@ -24,8 +24,9 @@ namespace facebook::nimble {
 
 void NimbleIterator::setRowRange(std::optional<RowRange> rowRange) {
   // An unset range invalidates the iterator on reset, before a seek completes,
-  // or when lookup finds no matching rows. Normal exhaustion keeps the range
-  // set and row_ at its exclusive end.
+  // or when lookup finds no matching rows. Normal exhaustion of a forward scan
+  // keeps the range set and row_ at its exclusive end. A reverse scan resets
+  // the iterator when it moves before its first row.
   rowRange_ = rowRange;
   row_ = rowRange_.has_value() ? rowRange_->startRow : 0;
 }
