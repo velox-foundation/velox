@@ -22,6 +22,7 @@
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/SelectivityVector.h"
 #include "velox/vector/arrow/Bridge.h"
 
 #include <cudf/interop.hpp>
@@ -160,6 +161,44 @@ bool hasWrappedComplexEncoding(const BaseVector& vector) {
   return true;
 }
 
+RowVectorPtr flattenWrappedComplexChildren(
+    const RowVectorPtr& input,
+    memory::MemoryPool* pool) {
+  input->loadedVector();
+  std::vector<VectorPtr> children;
+  SelectivityVector rows;
+  for (column_index_t i = 0; i < input->childrenSize(); ++i) {
+    const auto& child = input->childAt(i);
+    if (!child || !hasWrappedComplexEncoding(*child)) {
+      continue;
+    }
+
+    if (children.empty()) {
+      children = input->children();
+      rows.resizeFill(input->size());
+      // Children need not have values where the enclosing row is null.
+      if (const auto* nulls = input->rawNulls()) {
+        rows.deselectNulls(nulls, 0, input->size());
+      }
+    }
+
+    auto flattened = BaseVector::create(child->type(), input->size(), pool);
+    flattened->copy(child->loadedVector(), rows, nullptr);
+    children[i] = std::move(flattened);
+  }
+
+  if (children.empty()) {
+    return input;
+  }
+  return std::make_shared<RowVector>(
+      pool,
+      input->type(),
+      input->nulls(),
+      input->size(),
+      std::move(children),
+      input->getNullCount());
+}
+
 } // namespace
 
 std::unique_ptr<cudf::table> toCudfTable(
@@ -195,15 +234,9 @@ std::unique_ptr<cudf::table> toCudfTable(
       .timestampTimeZone = timestampTimeZone,
       .exportVarbinaryAsString = true,
       .useDecimalTypeWidth = true};
-  // Arrow's flattenDictionary and flattenConstant options handle scalars.
-  // Copy batches with wrapped complex values into a writable row vector so
-  // Arrow sees plain array, map, and row encodings.
-  auto input = veloxTable;
-  if (hasWrappedComplexEncoding(*veloxTable)) {
-    input = BaseVector::create<RowVector>(
-        veloxTable->type(), veloxTable->size(), pool);
-    input->copy(veloxTable.get(), 0, 0, veloxTable->size());
-  }
+  // Arrow flattens wrapped scalars. Materialize only columns containing
+  // wrapped complex values and reuse the other children for export.
+  const auto input = flattenWrappedComplexChildren(veloxTable, pool);
 
   ArrowArray arrowArray{};
   ArrowSchema arrowSchema{};
