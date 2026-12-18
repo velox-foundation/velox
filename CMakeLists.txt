@@ -677,6 +677,42 @@ if(VELOX_ENABLE_CUVS)
   endif()
   velox_set_source(cuvs)
   velox_resolve_dependency(cuvs)
+
+  if(VELOX_ENABLE_CUDF AND VELOX_ENABLE_FAISS AND cuvs_SOURCE STREQUAL "SYSTEM")
+    # System packages bypass the bundled rowwise_distance patch. Check both
+    # overloads used by the cuDF Presto functions before building Velox.
+    try_compile(
+      VELOX_SYSTEM_CUVS_HAS_ROWWISE_DISTANCE
+      SOURCE_FROM_CONTENT
+        rowwise_distance.cu
+        [=[
+          #include <cstdint>
+          #include <cuvs/distance/distance.hpp>
+
+          int main() {
+            using namespace cuvs::distance;
+            raft::resources resources;
+            auto input = raft::make_device_matrix_view<const float, std::int64_t>(
+                nullptr, 0, 0);
+            auto scores = raft::make_device_vector_view<float, std::int64_t>(nullptr, 0);
+            auto mask = raft::make_device_vector_view<std::uint32_t, std::int64_t>(
+                nullptr, 0);
+            const auto metric = DistanceType::L2Unexpanded;
+            rowwise_distance(resources, input, input, scores, metric);
+            const InputValidity validity{};
+            rowwise_distance(resources, input, input, scores, metric, validity, validity, mask);
+          }
+        ]=]
+      LINK_LIBRARIES cuvs::cuvs
+      NO_CACHE
+    )
+    if(NOT VELOX_SYSTEM_CUVS_HAS_ROWWISE_DISTANCE)
+      message(
+        FATAL_ERROR
+        "The system cuVS package cannot compile and link the rowwise_distance API required by Presto vector distances. Set -Dcuvs_SOURCE=BUNDLED to use Velox's backport, or install a compatible cuVS package."
+      )
+    endif()
+  endif()
 endif()
 
 if(VELOX_ENABLE_FAISS_GPU)
