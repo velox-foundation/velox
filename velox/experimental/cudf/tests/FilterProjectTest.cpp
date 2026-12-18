@@ -18,7 +18,11 @@
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/functions/GpuSfiExpression.h"
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
+#include "velox/experimental/cudf/tests/GpuTestFunctions.h"
+#include "velox/experimental/cudf/tests/utils/CpuErrorParity.h"
+#include "velox/experimental/cudf/tests/utils/PreferGpuSfi.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
@@ -31,6 +35,7 @@
 #include "velox/functions/prestosql/types/JsonType.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/parse/TypeResolver.h"
+#include "velox/type/DecimalUtil.h"
 #include "velox/type/Time.h"
 
 #include <cudf/table/table.hpp>
@@ -41,7 +46,10 @@
 
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -858,6 +866,129 @@ TEST_F(CudfFilterProjectTest, lengthFunction) {
   createDuckDbTable(vectors);
 
   testLengthFunction(vectors);
+}
+
+// GPU SFI reads a child's result as the type the plan gives it, so the child
+// has to finalize that result: length() counts characters into INT32 and casts
+// to its BIGINT result type only on finalize.
+TEST_F(CudfFilterProjectTest, gpuSfiOverLength) {
+  auto data = makeRowVector({makeNullableFlatVector<std::string>(
+      {"", "a", "abc", std::nullopt, "hello, world"})});
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .project({"bitwise_not(length(c0))"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<int64_t>({-1, -2, -4, std::nullopt, -13})});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// and, or, not and is_null follow Kleene logic through the GPU SFI kernel:
+// variadic slots read real null masks, and a result is non-null whenever one
+// input decides it, such as false AND null. Every other evaluator is demoted,
+// since AST otherwise claims these calls.
+TEST_F(CudfFilterProjectTest, gpuSfiKleeneLogic) {
+  auto& registry = cudf_velox::getCudfExpressionEvaluatorRegistry();
+  std::unordered_map<std::string, int> priorities;
+  for (auto& [name, entry] : registry) {
+    priorities[name] = entry.priority;
+    if (name != cudf_velox::kGpuSfiEvaluatorName) {
+      entry.priority = 0;
+    }
+  }
+  SCOPE_EXIT {
+    for (const auto& [name, priority] : priorities) {
+      registry.at(name).priority = priority;
+    }
+  };
+
+  // All 27 combinations of null, false and true over three columns.
+  const std::vector<std::optional<bool>> values{std::nullopt, false, true};
+  std::vector<std::optional<bool>> a;
+  std::vector<std::optional<bool>> b;
+  std::vector<std::optional<bool>> c;
+  for (const auto& x : values) {
+    for (const auto& y : values) {
+      for (const auto& z : values) {
+        a.push_back(x);
+        b.push_back(y);
+        c.push_back(z);
+      }
+    }
+  }
+
+  // Kleene conjunction and disjunction, from the definition.
+  auto kleeneAnd = [](std::optional<bool> left, std::optional<bool> right) {
+    if (left == false || right == false) {
+      return std::optional<bool>{false};
+    }
+    if (!left.has_value() || !right.has_value()) {
+      return std::optional<bool>{};
+    }
+    return std::optional<bool>{true};
+  };
+  auto kleeneOr = [](std::optional<bool> left, std::optional<bool> right) {
+    if (left == true || right == true) {
+      return std::optional<bool>{true};
+    }
+    if (!left.has_value() || !right.has_value()) {
+      return std::optional<bool>{};
+    }
+    return std::optional<bool>{false};
+  };
+
+  std::vector<std::optional<bool>> conjunction;
+  std::vector<std::optional<bool>> disjunction;
+  std::vector<std::optional<bool>> negation;
+  std::vector<bool> isNull;
+  for (size_t i = 0; i < a.size(); ++i) {
+    conjunction.push_back(kleeneAnd(kleeneAnd(a[i], b[i]), c[i]));
+    disjunction.push_back(kleeneOr(kleeneOr(a[i], b[i]), c[i]));
+    negation.push_back(
+        a[i].has_value() ? std::optional<bool>{!*a[i]} : std::nullopt);
+    isNull.push_back(!a[i].has_value());
+  }
+
+  auto data = makeRowVector(
+      {makeNullableFlatVector<bool>(a),
+       makeNullableFlatVector<bool>(b),
+       makeNullableFlatVector<bool>(c)});
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .project(
+              {"c0 AND c1 AND c2", "c0 OR c1 OR c2", "NOT c0", "c0 IS NULL"})
+          .planNode();
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<bool>(conjunction),
+       makeNullableFlatVector<bool>(disjunction),
+       makeNullableFlatVector<bool>(negation),
+       makeFlatVector<bool>(isNull)});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// The bitwise functions take every integral type, as on the CPU: a narrow
+// argument is not widened to BIGINT first, and a shift keeps its type.
+TEST_F(CudfFilterProjectTest, bitwiseOverNarrowIntegers) {
+  auto data = makeRowVector(
+      {makeFlatVector<int8_t>({-1, 12, 127}),
+       makeFlatVector<int8_t>({10, -7, 1}),
+       makeFlatVector<int16_t>({1, -2, 16'384})});
+  parse::ParseOptions options;
+  options.parseIntegerAsBigint = false;
+  auto plan = PlanBuilder()
+                  .setParseOptions(options)
+                  .values({data})
+                  .project(
+                      {"bitwise_and(c0, c1)",
+                       "bitwise_not(c0)",
+                       "bitwise_left_shift(c2, 1)"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {makeFlatVector<int64_t>({10, 8, 1}),
+       makeFlatVector<int64_t>({0, -13, -128}),
+       makeFlatVector<int16_t>({2, -4, -32'768})});
+  AssertQueryBuilder(plan).assertResults(expected);
 }
 
 TEST_F(CudfFilterProjectTest, yearFunction) {
@@ -2019,13 +2150,24 @@ TEST_F(CudfFilterProjectTest, round) {
              .planNode();
   AssertQueryBuilder(plan).assertResults(data);
 
+  // Presto's round returns an integral argument unchanged for negative
+  // digits. GPU SFI runs Velox's own body; the function tier, which runs when
+  // GPU SFI is outranked, has to agree.
   plan = PlanBuilder()
              .setParseOptions(options)
              .values({data})
              .project({"round(c0, -3) as c1"})
              .planNode();
-  auto expected = makeRowVector({makeFlatVector<int64_t>({4000, 456789000})});
-  AssertQueryBuilder(plan).assertResults(expected);
+  AssertQueryBuilder(plan).assertResults(data);
+
+  auto& gpuSfi = cudf_velox::getCudfExpressionEvaluatorRegistry().at(
+      cudf_velox::kGpuSfiEvaluatorName);
+  const auto gpuSfiPriority = gpuSfi.priority;
+  SCOPE_EXIT {
+    gpuSfi.priority = gpuSfiPriority;
+  };
+  gpuSfi.priority = 0;
+  AssertQueryBuilder(plan).assertResults(data);
 }
 
 TEST_F(CudfFilterProjectTest, roundDecimal) {
@@ -4440,6 +4582,275 @@ TEST_F(CudfFilterProjectTest, constantProjectionsOverZeroColumns) {
   AssertQueryBuilder(plan)
       .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
       .assertResults(expected);
+}
+
+// Integral arithmetic and the checked bitwise functions on GPU SFI return the
+// CPU's result when every check passes, and when a check fails only in a branch
+// the condition excludes: a GPU conditional computes both branches for every
+// row, so `c0 + c0` overflows on the device for the excluded row, and
+// re-running the whole expression through Velox, not the subtree, returns the
+// CPU's answer.
+TEST_F(CudfFilterProjectTest, deviceChecksDoNotRaiseWhereTheCpuDoesNot) {
+  // Integral arithmetic would otherwise go to the AST evaluator, which carries
+  // no checks.
+  cudf_velox::test_utils::PreferGpuSfi preferGpuSfi;
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  // Number, shift and width: a negative number inside the width, then a shift
+  // that reaches the width and the full 64 bits, which pass every check.
+  auto bitwise = makeRowVector({
+      makeFlatVector<int64_t>({-9, 9}),
+      makeFlatVector<int64_t>({3, 63}),
+      makeFlatVector<int64_t>({8, 64}),
+  });
+  struct Case {
+    const char* what;
+    RowVectorPtr data;
+    const char* projection;
+  };
+  const std::vector<Case> cases{
+      {"clean rows",
+       makeRowVector({makeFlatVector<int64_t>({1, 2, 3})}),
+       "c0 + c0 AS c1"},
+      {"masked overflow",
+       makeRowVector({makeFlatVector<int64_t>({1, kMax})}),
+       "if(c0 = 1, c0 + c0, c0) AS c1"},
+      {"bit_count", bitwise, "bit_count(c0, c2) AS out"},
+      {"arithmetic shift right",
+       bitwise,
+       "bitwise_arithmetic_shift_right(c0, c1) AS out"},
+      {"shift left", bitwise, "bitwise_shift_left(c0, c1, c2) AS out"},
+      {"logical shift right",
+       bitwise,
+       "bitwise_logical_shift_right(c0, c1, c2) AS out"},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.what);
+    assertProjectMatchesVelox({testCase.data}, {testCase.projection});
+  }
+}
+
+// No cuDF evaluator claims "try", so a tree containing it stays on the CPU and
+// TRY behaves as Velox's. If an evaluator ever claims it, a declined row must
+// become a null rather than an error, and this test fails first.
+TEST_F(CudfFilterProjectTest, tryIsNotGpuEligible) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>({100, 200}, DECIMAL(10, 2)),
+      makeFlatVector<int64_t>({5, 0}, DECIMAL(10, 2)),
+  });
+
+  auto plan =
+      PlanBuilder().values({data}).project({"try(c0 / c1) AS c2"}).planNode();
+
+  // The fixture forbids CPU fallback, so a plan the GPU cannot take fails.
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan).copyResults(pool()),
+      "Replacement with cuDF operator failed");
+
+  // With fallback, Velox runs it: 1.00 / 0.05 = 20.00 and the division by zero
+  // becomes a null. Re-registered because the adapter reads the flag then.
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousFallback = config.allowCpuFallback;
+  SCOPE_EXIT {
+    cudf_velox::unregisterCudf();
+    config.allowCpuFallback = previousFallback;
+    cudf_velox::registerCudf();
+  };
+  cudf_velox::unregisterCudf();
+  config.allowCpuFallback = true;
+  cudf_velox::registerCudf();
+
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<int64_t>({2000, std::nullopt}, DECIMAL(12, 2))});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// Every reachable check in the registered functions, the Checked* integral
+// operators, the checked bitwise functions and the decimal operators, raises
+// Velox's own user error, message included, in a projection and in a filter,
+// where the failure is detected before the declined row is dropped.
+TEST_F(CudfFilterProjectTest, deviceChecksRaiseTheCpuError) {
+  // Integral arithmetic would otherwise go to the AST evaluator, which carries
+  // no checks.
+  cudf_velox::test_utils::PreferGpuSfi preferGpuSfi;
+
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  constexpr auto kMin = std::numeric_limits<int64_t>::min();
+
+  // The second row of each pair fails, next to a clean first row.
+  auto integral = makeRowVector({
+      makeFlatVector<int64_t>({1, kMax}),
+      makeFlatVector<int64_t>({1, 0}),
+  });
+  auto extremes = makeRowVector({
+      makeFlatVector<int64_t>({1, kMin}),
+      makeFlatVector<int64_t>({1, 1}),
+  });
+  // Number, shift and width, each failing row tripping one check only: a
+  // negative shift, with a number that 8 bits cannot hold for bit_count, and a
+  // width outside 2..64 with a clean shift.
+  auto negativeShift = makeRowVector({
+      makeFlatVector<int64_t>({9, 200}),
+      makeFlatVector<int64_t>({3, -1}),
+      makeFlatVector<int64_t>({8, 8}),
+  });
+  auto narrowBits = makeRowVector({
+      makeFlatVector<int64_t>({9, 9}),
+      makeFlatVector<int64_t>({3, 3}),
+      makeFlatVector<int64_t>({8, 1}),
+  });
+  auto decimals = makeRowVector({
+      makeFlatVector<int64_t>({100, 200}, DECIMAL(10, 2)),
+      makeFlatVector<int64_t>({5, 0}, DECIMAL(10, 2)),
+  });
+  // A short and a long decimal column, for the storage-width combinations
+  // with a short result from a long operand, and a long constant over the
+  // short column, with a long result.
+  auto mixedWidthDecimals = makeRowVector({
+      makeFlatVector<int64_t>({1'000, 0}, DECIMAL(7, 2)),
+      makeFlatVector<int128_t>({2'000, 0}, DECIMAL(20, 3)),
+  });
+  auto wideDecimals = makeRowVector({
+      makeFlatVector<int128_t>(
+          {1, DecimalUtil::kLongDecimalMax}, DECIMAL(38, 0)),
+      // Negated, so that subtracting it overflows the same way adding the
+      // positive one does.
+      makeFlatVector<int128_t>(
+          {1, -DecimalUtil::kLongDecimalMax}, DECIMAL(38, 0)),
+  });
+
+  auto nearLimit = makeRowVector({
+      makeFlatVector<int128_t>(
+          {1, static_cast<int128_t>(6) * DecimalUtil::kPowersOfTen[37]},
+          DECIMAL(38, 0)),
+      makeFlatVector<int128_t>({1, 2}, DECIMAL(38, 0)),
+  });
+
+  struct Case {
+    const char* what;
+    RowVectorPtr data;
+    const char* expression;
+    bool isFilter;
+  };
+
+  const std::vector<Case> cases{
+      {"checkedPlus", integral, "c0 + c0", false},
+      {"checkedMinus", extremes, "c0 - c1", false},
+      {"checkedMultiply", integral, "c0 * c0", false},
+      {"checkedDivide", integral, "c0 / c1", false},
+      {"checkedModulus", integral, "c0 % c1", false},
+      {"checkedNegate", extremes, "negate(c0)", false},
+      // abs rejects the minimum value of its type.
+      {"abs", extremes, "abs(c0)", false},
+      // The decimal operators. At scale 0, plus and minus overflow in
+      // checkedPlus rather than in their own "Decimal overflow" branch, and
+      // checkedMultiply fires first when the product leaves int128 entirely.
+      {"decimalPlus", wideDecimals, "c0 + c0", false},
+      {"decimalMinus", wideDecimals, "c0 - c1", false},
+      {"decimalMultiply", wideDecimals, "c0 * c0", false},
+      // 6e37 * 2 fits int128 but not decimal(38,0), so valueInRange fails.
+      {"decimalMultiplyRange", nearLimit, "c0 * c1", false},
+      {"decimalDivide", decimals, "c0 / c1", false},
+      {"decimalDivideMixedWidths",
+       mixedWidthDecimals,
+       "CAST('2.000' AS DECIMAL(20, 3)) / c0",
+       false},
+      {"decimalDivideShortByLong", mixedWidthDecimals, "c0 / c1", false},
+      {"decimalModulus", decimals, "mod(c0, c1)", false},
+      {"decimalModulusShortByLong", mixedWidthDecimals, "mod(c0, c1)", false},
+      {"decimalModulusLongByShort", mixedWidthDecimals, "mod(c1, c0)", false},
+      {"filter", integral, "c0 / c1 > 1", true},
+      {"bitCountNumber", negativeShift, "bit_count(c0, c2)", false},
+      {"bitCountBits", narrowBits, "bit_count(c0, c2)", false},
+      // Widths past the one word a number occupies, as a constant so every
+      // row fails: the device must stop at the width check, before anything
+      // reads past the number.
+      {"bitCountOneWordPast", narrowBits, "bit_count(c0, 65)", false},
+      {"bitCountFarPast", narrowBits, "bit_count(c0, 1048576)", false},
+      {"bitCountMaxWidth", narrowBits, "bit_count(c0, 2147483647)", false},
+      {"arithmeticShiftRightShift",
+       negativeShift,
+       "bitwise_arithmetic_shift_right(c0, c1)",
+       false},
+      {"shiftLeftShift",
+       negativeShift,
+       "bitwise_shift_left(c0, c1, c2)",
+       false},
+      {"shiftLeftBits", narrowBits, "bitwise_shift_left(c0, c1, c2)", false},
+      {"logicalShiftRightShift",
+       negativeShift,
+       "bitwise_logical_shift_right(c0, c1, c2)",
+       false},
+      {"logicalShiftRightBits",
+       narrowBits,
+       "bitwise_logical_shift_right(c0, c1, c2)",
+       false},
+  };
+
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.what);
+    auto builder = PlanBuilder().values({testCase.data});
+    auto plan = testCase.isFilter
+        ? builder.filter(testCase.expression).planNode()
+        : builder.project({fmt::format("{} AS out", testCase.expression)})
+              .planNode();
+    cudf_velox::test_utils::assertGpuRaisesCpuError(plan, pool());
+  }
+}
+
+// A literal argument's value reaches the function's initialize(), and a column
+// in the same position does not. The test function answers with what
+// initialize() saw, so the kernel's output is the only evidence. Built as typed
+// expressions because the CPU has no such function to parse against.
+TEST_F(CudfFilterProjectTest, literalArgumentsReachInitialize) {
+  cudf_velox::gpu_sfi::registerGpuTestFunctions();
+  auto data = makeRowVector(
+      {makeFlatVector<int64_t>({1, 2, 3}), makeFlatVector<int64_t>({7, 8, 9})});
+
+  auto column = [](const std::string& name) {
+    return std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), name);
+  };
+  auto call = [](std::vector<core::TypedExprPtr> inputs) {
+    return std::make_shared<core::CallTypedExpr>(
+        BIGINT(), std::move(inputs), "test_initialize_constant");
+  };
+
+  auto withLiteral = PlanBuilder()
+                         .values({data})
+                         .projectExpressions({call(
+                             {column("c0"),
+                              std::make_shared<core::ConstantTypedExpr>(
+                                  BIGINT(), Variant(int64_t{42}))})})
+                         .planNode();
+  AssertQueryBuilder(withLiteral)
+      .assertResults(makeRowVector({makeFlatVector<int64_t>({42, 42, 42})}));
+
+  auto withColumn =
+      PlanBuilder()
+          .values({data})
+          .projectExpressions({call({column("c0"), column("c1")})})
+          .planNode();
+  AssertQueryBuilder(withColumn)
+      .assertResults(makeRowVector({makeFlatVector<int64_t>({-1, -1, -1})}));
+
+  // A string literal, short enough to be inline in its StringView or not,
+  // reaches initialize() whole; the function answers with its length.
+  for (const std::string text : {"UTC", "America/Los_Angeles"}) {
+    SCOPED_TRACE(text);
+    auto withText =
+        PlanBuilder()
+            .values({data})
+            .projectExpressions({std::make_shared<core::CallTypedExpr>(
+                BIGINT(),
+                std::vector<core::TypedExprPtr>{
+                    column("c0"),
+                    std::make_shared<core::ConstantTypedExpr>(
+                        VARCHAR(), Variant(text))},
+                "test_constant_varchar_length")})
+            .planNode();
+    const auto length = static_cast<int64_t>(text.size());
+    AssertQueryBuilder(withText).assertResults(
+        makeRowVector({makeFlatVector<int64_t>({length, length, length})}));
+  }
 }
 
 } // namespace
