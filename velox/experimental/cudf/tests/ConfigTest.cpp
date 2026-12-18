@@ -78,4 +78,25 @@ TEST(ConfigTest, rejectsNonPositiveBatchConcatTargets) {
       "cuDF BatchConcat minimum byte target must be a positive integer: -1");
 }
 
+TEST(ConfigTest, cacheCopyThreads) {
+  auto initialize = [](const char* value) {
+    CudfConfig config;
+    config.initialize({{CudfConfig::kCudfCacheCopyThreads, value}});
+  };
+
+  // Invalid values.
+  VELOX_ASSERT_USER_THROW(
+      initialize("0"), "cudf.cache_copy_threads must be positive");
+  VELOX_ASSERT_USER_THROW(
+      initialize("-1"), "cudf.cache_copy_threads must be positive");
+
+  // Default value.
+  CudfConfig config;
+  EXPECT_EQ(config.cacheCopyThreads, 16);
+
+  // Valid non-default value.
+  config.initialize({{CudfConfig::kCudfCacheCopyThreads, "4"}});
+  EXPECT_EQ(config.cacheCopyThreads, 4);
+}
+
 } // namespace facebook::velox::cudf_velox::test
