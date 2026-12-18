@@ -596,6 +596,10 @@ class Operator : public BaseRuntimeStatWriter {
 
     void leaveArbitration() noexcept override;
 
+    void enterSuspendedSection() override;
+
+    void leaveSuspendedSection() noexcept override;
+
     bool reclaimableBytes(
         const memory::MemoryPool& pool,
         uint64_t& reclaimableBytes) const override;
