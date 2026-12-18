@@ -80,7 +80,13 @@ CudfBatchConcat::CudfBatchConcat(
           std::nullopt,
           planNode),
       targetBytes_(getTargetBytes(outputType_)),
-      targetRows_(getTargetRows()) {}
+      targetRows_(getTargetRows()) {
+  const auto numColumns = outputType_->size();
+  identityProjections_.reserve(numColumns);
+  for (column_index_t i = 0; i < numColumns; ++i) {
+    identityProjections_.emplace_back(i, i);
+  }
+}
 
 bool CudfBatchConcat::meetsTarget(size_t numRows, uint64_t numBytes) const {
   if (targetBytes_.has_value()) {
