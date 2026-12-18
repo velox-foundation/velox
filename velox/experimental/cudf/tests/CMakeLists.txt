@@ -310,7 +310,7 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_test_lib
 )
 
-if(VELOX_ENABLE_FAISS_GPU AND VELOX_ENABLE_FAISS)
+if(VELOX_ENABLE_CUVS AND VELOX_ENABLE_FAISS)
   velox_add_cudf_test(
     NAME velox_cudf_vector_distance_functions_test
     SOURCES Main.cpp VectorDistanceFunctionsTest.cpp

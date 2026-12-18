@@ -56,7 +56,7 @@ target_link_libraries(
     velox_expression
 )
 
-if(VELOX_ENABLE_FAISS_GPU AND VELOX_ENABLE_FAISS)
+if(VELOX_ENABLE_CUVS AND VELOX_ENABLE_FAISS)
   target_sources(
     velox_cudf_expression
     PRIVATE prestosql/VectorDistanceFunctions.cpp prestosql/VectorDistanceKernels.cu

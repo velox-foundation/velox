@@ -101,7 +101,7 @@ block(SCOPE_FOR VARIABLES)
   if(VELOX_ENABLE_CUDF)
     set(VELOX_cuvs_DECLARE_OPTIONS SYSTEM)
   endif()
-  if(VELOX_ENABLE_FAISS)
+  if(VELOX_ENABLE_CUDF AND VELOX_ENABLE_FAISS)
     # Presto vector distances use the row-wise API with FAISS FP32 cosine behavior.
     list(
       APPEND
