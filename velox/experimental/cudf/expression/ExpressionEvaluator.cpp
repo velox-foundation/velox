@@ -347,10 +347,14 @@ size_t countNonConstantOrNullInputs(const core::TypedExprPtr& expr) {
 #ifdef VELOX_ENABLE_CUVS_DISTANCE
 bool containsVectorDistanceCall(const core::TypedExprPtr& expr) {
   if (expr->isCallKind()) {
-    // Presto function names may have a registration prefix.
     const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
-    if (name.ends_with("cosine_similarity") || name.ends_with("l2_squared") ||
-        name.ends_with("dot_product")) {
+    const auto& registry = getCudfFunctionRegistry();
+    const auto it = registry.find(name);
+    if (it != registry.end() &&
+        std::ranges::any_of(it->second, [&](const CudfFunctionSpec& spec) {
+          return spec.isVectorDistance &&
+              matchCallAgainstSignatures(expr, spec.signatures);
+        })) {
       return true;
     }
   }
@@ -2964,12 +2968,21 @@ bool registerCudfFunction(
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite,
     CudfCanEvaluate canEvaluate) {
-  auto& registry = getCudfFunctionRegistry();
-  if (!overwrite && !registry[name].empty()) {
+  return registerCudfFunction(
+      name,
+      CudfFunctionSpec{std::move(factory), signatures, std::move(canEvaluate)},
+      overwrite);
+}
+
+bool registerCudfFunction(
+    const std::string& name,
+    CudfFunctionSpec spec,
+    bool overwrite) {
+  auto& specs = getCudfFunctionRegistry()[name];
+  if (!overwrite && !specs.empty()) {
     return false;
   }
-  registry[name].push_back(
-      CudfFunctionSpec{std::move(factory), signatures, std::move(canEvaluate)});
+  specs.push_back(std::move(spec));
   return true;
 }
 

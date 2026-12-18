@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/expression/prestosql/VectorDistanceFunctions.h"
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -265,6 +266,52 @@ TEST_F(CudfVectorDistanceFunctionsTest, nullArgumentSkipsDistanceOnCpu) {
   auto result = functions::test::FunctionBaseTest::evaluate(*exprSet, input);
   facebook::velox::test::assertEqualVectors(
       makeNullableFlatVector<double>({std::nullopt, 7.0}), result);
+}
+
+TEST_F(CudfVectorDistanceFunctionsTest, fallbackMatchesRegisteredDistances) {
+  cudf_velox::prestosql::registerVectorDistanceFunctions("prefixed_");
+  // Register addition both under a lookalike name and as another overload of
+  // the registered distance name.
+  cudf_velox::registerCudfFunctions(
+      {"my_dot_product", "prefixed_dot_product"},
+      [](const std::string&,
+         const core::TypedExprPtr& expr,
+         memory::MemoryPool* pool,
+         const core::QueryConfig& config) {
+        return cudf_velox::createCudfFunction("plus", expr, pool, config);
+      },
+      {exec::FunctionSignatureBuilder()
+           .returnType("double")
+           .argumentType("double")
+           .argumentType("double")
+           .build()});
+
+  // These calls are only registered with cuDF, so construct typed expressions
+  // directly and check routing without the CPU expression optimizer.
+  const auto call = [](const TypePtr& type,
+                       std::vector<core::TypedExprPtr> inputs,
+                       const std::string& name) {
+    return std::make_shared<core::CallTypedExpr>(type, std::move(inputs), name);
+  };
+  const auto scalar =
+      std::make_shared<core::FieldAccessTypedExpr>(DOUBLE(), "s");
+  const auto left =
+      std::make_shared<core::FieldAccessTypedExpr>(ARRAY(DOUBLE()), "a");
+  const auto right =
+      std::make_shared<core::FieldAccessTypedExpr>(ARRAY(DOUBLE()), "b");
+  const auto zero = std::make_shared<core::ConstantTypedExpr>(DOUBLE(), 0.0);
+
+  const auto checkRouting = [&](const core::TypedExprPtr& inner, bool gpu) {
+    SCOPED_TRACE(inner->toString());
+    const auto guarded = call(DOUBLE(), {scalar, inner}, "plus");
+    EXPECT_EQ(cudf_velox::canExprRunOnGpu(guarded, nullptr, nullptr), gpu);
+    const auto filter = call(BOOLEAN(), {inner, zero}, "gt");
+    ASSERT_TRUE(cudf_velox::canExprRunOnGpu(filter, nullptr, nullptr));
+    EXPECT_EQ(cudf_velox::canJoinFilterRunOnGpu(filter, nullptr, nullptr), gpu);
+  };
+  checkRouting(call(DOUBLE(), {left, right}, "prefixed_dot_product"), false);
+  checkRouting(call(DOUBLE(), {scalar, scalar}, "my_dot_product"), true);
+  checkRouting(call(DOUBLE(), {scalar, scalar}, "prefixed_dot_product"), true);
 }
 
 TEST_F(CudfVectorDistanceFunctionsTest, innerJoinFilterSkipsUnmatchedRows) {

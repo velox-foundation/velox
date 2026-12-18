@@ -172,18 +172,22 @@ void registerVectorDistanceFunctions(const std::string& prefix) {
   for (const auto& [name, kind] : functions) {
     registerCudfFunction(
         prefix + name,
-        [kind](
-            const std::string&,
-            const core::TypedExprPtr& expr,
-            memory::MemoryPool* pool,
-            const core::QueryConfig&) {
-          return std::make_shared<VectorDistanceFunction>(kind, expr, pool);
-        },
-        signatures,
-        /*overwrite=*/true,
-        [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
-          return VectorDistanceFunction::canEvaluate(expr);
-        });
+        CudfFunctionSpec{
+            .factory =
+                [kind](
+                    const std::string&,
+                    const core::TypedExprPtr& expr,
+                    memory::MemoryPool* pool,
+                    const core::QueryConfig&) {
+                  return std::make_shared<VectorDistanceFunction>(
+                      kind, expr, pool);
+                },
+            .signatures = signatures,
+            .canEvaluate =
+                [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+                  return VectorDistanceFunction::canEvaluate(expr);
+                },
+            .isVectorDistance = true});
   }
 }
 
