@@ -85,6 +85,32 @@ class CudfHiveConnectorTestBase
 
   static std::vector<std::shared_ptr<TempFilePath>> makeFilePaths(int count);
 
+  /// Writes 'input' to a new Parquet file with the Velox writer, which keeps
+  /// the precision of a DECIMAL column, so the CPU reader accepts the file
+  /// too.
+  std::shared_ptr<TempFilePath> writeWithVeloxWriter(const RowVectorPtr& input);
+
+  /// Writes 'input' to a new Parquet file at 'filePath' with the Velox writer.
+  void writeWithVeloxWriter(
+      const std::string& filePath,
+      const RowVectorPtr& input);
+
+  /// Returns whether the connector read the scan 'planNodeId' of 'task' with
+  /// the cuDF data source, the only one that reports kDwioStorageReadBytes. It
+  /// reports it only for bytes read from storage, so each scan reads a file no
+  /// earlier scan read, which is not yet cached.
+  static bool wasCudfDataSourceUsed(
+      const std::shared_ptr<facebook::velox::exec::Task>& task,
+      const core::PlanNodeId& planNodeId);
+
+  /// Returns whether the scan 'planNodeId' of 'task' ran on the GPU, and
+  /// expects the table scan adapter and the connector to agree on it. The
+  /// adapter adds a CudfToVelox operator after a GPU scan whose consumer runs
+  /// on the CPU; see wasCudfDataSourceUsed() for the connector's side.
+  static bool wasCudfScanUsed(
+      const std::shared_ptr<facebook::velox::exec::Task>& task,
+      const core::PlanNodeId& planNodeId);
+
   static std::shared_ptr<facebook::velox::connector::hive::HiveConnectorSplit>
   makeCudfHiveConnectorSplit(
       const std::string& filePath,

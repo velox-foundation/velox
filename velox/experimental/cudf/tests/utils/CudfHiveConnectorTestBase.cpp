@@ -28,7 +28,9 @@
 #include "velox/connectors/hive/storage_adapters/s3fs/RegisterS3FileSystem.h"
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
+#include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/Driver.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 
 #include <cudf/io/parquet.hpp>
@@ -166,6 +168,52 @@ CudfHiveConnectorTestBase::makeFilePaths(int count) {
     filePaths.emplace_back(TempFilePath::create());
   }
   return filePaths;
+}
+
+std::shared_ptr<TempFilePath> CudfHiveConnectorTestBase::writeWithVeloxWriter(
+    const RowVectorPtr& input) {
+  auto filePath = TempFilePath::create();
+  writeWithVeloxWriter(filePath->getPath(), input);
+  return filePath;
+}
+
+void CudfHiveConnectorTestBase::writeWithVeloxWriter(
+    const std::string& filePath,
+    const RowVectorPtr& input) {
+  auto fs = filesystems::getFileSystem(filePath, {});
+  auto writeFile = fs->openFileForWrite(
+      filePath,
+      {.shouldCreateParentDirectories = true,
+       .shouldThrowOnFileAlreadyExists = false});
+  auto sink = std::make_unique<dwio::common::WriteFileSink>(
+      std::move(writeFile), filePath);
+  auto writerPool =
+      rootPool_->addAggregateChild("CudfHiveConnectorTestBase.VeloxWriter");
+  dwio::common::WriterOptions options;
+  options.memoryPool = writerPool.get();
+  facebook::velox::parquet::Writer writer(
+      std::move(sink), options, writerPool, asRowType(input->type()));
+  writer.write(input);
+  writer.close();
+}
+
+bool CudfHiveConnectorTestBase::wasCudfDataSourceUsed(
+    const std::shared_ptr<facebook::velox::exec::Task>& task,
+    const core::PlanNodeId& planNodeId) {
+  return facebook::velox::exec::PlanNodeStats::extract(
+             task->taskStats(), planNodeId)
+      .hasCustomStat(
+          connector::hive::CudfHiveDataSource::kDwioStorageReadBytes);
+}
+
+bool CudfHiveConnectorTestBase::wasCudfScanUsed(
+    const std::shared_ptr<facebook::velox::exec::Task>& task,
+    const core::PlanNodeId& planNodeId) {
+  const bool adapterUsedCudf = facebook::velox::exec::PlanNodeStats::extract(
+                                   task->taskStats(), planNodeId)
+                                   .operatorStats.count("CudfToVelox") > 0;
+  EXPECT_EQ(adapterUsedCudf, wasCudfDataSourceUsed(task, planNodeId));
+  return adapterUsedCudf;
 }
 
 void CudfHiveConnectorTestBase::writeToFile(
