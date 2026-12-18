@@ -27,8 +27,10 @@
 #include "velox/connectors/hive/FileHandle.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/type/Filter.h"
 #include "velox/type/Type.h"
 
+#include <cudf/ast/expressions.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
 #include <cudf/io/parquet.hpp>
@@ -68,6 +70,15 @@ cudf::type_id constantTimestampType(
 
 class CudfSplitReader : public NvtxHelper {
  public:
+  /// Count row groups excluded by dynamic filters after split pruning.
+  static constexpr const char* kDynamicFilterSkippedRowGroups =
+      "cudfDynamicFilterSkippedRowGroups";
+
+  /// Count row groups that the reader will decode.
+  static constexpr const char* kSelectedRowGroups = "cudfSelectedRowGroups";
+
+  /// Capture the predicates available at construction for footer pruning.
+  /// The caller is responsible for any predicates delivered later.
   CudfSplitReader(
       std::shared_ptr<CudfHiveConnectorSplit> split,
       std::shared_ptr<const ::facebook::velox::connector::hive::HiveTableHandle>
@@ -80,7 +91,8 @@ class CudfSplitReader : public NvtxHelper {
       const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
       const std::shared_ptr<io::IoStatistics>& ioStatistics,
       const std::shared_ptr<IoStats>& ioStats,
-      const cudf::ast::expression* subfieldFilterAst);
+      const cudf::ast::expression* subfieldFilterAst,
+      const common::SubfieldFilters* dynamicFilters);
 
   virtual ~CudfSplitReader();
 
@@ -134,6 +146,12 @@ class CudfSplitReader : public NvtxHelper {
   /// Get the stream.
   cuda::stream_ref stream() const {
     return stream_;
+  }
+
+  /// Return true if the footer proves that all rows selected for this split
+  /// satisfy every captured dynamic predicate.
+  bool dynamicFiltersSatisfied() const {
+    return dynamicFiltersSatisfied_;
   }
 
   /// Releases the reader, data source, parquet metadata and any pending
@@ -269,6 +287,9 @@ class CudfSplitReader : public NvtxHelper {
   // Setup the cuDF reader options
   void setupReaderOptions();
 
+  // Classify each group before cuDF takes ownership of the footer.
+  void classifyDynamicRowGroups();
+
   // Setup Parquet column and offset indexes for the cudf split reader.
   void setupPageIndexes();
 
@@ -285,6 +306,24 @@ class CudfSplitReader : public NvtxHelper {
 
   std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
   memory::MemoryPool* pool_;
+  // Retain the predicates used to classify groups before handing cuDF the
+  // footer.
+  struct DynamicFilter {
+    std::string name;
+    cudf::data_type type;
+    std::shared_ptr<const common::Filter> filter;
+  };
+  std::vector<DynamicFilter> readerDynamicFilters_;
+
+  // An unprojected or unsupported field prevents skipping the row check.
+  bool completeDynamicFilters_{false};
+
+  // Missing statistics leave a possible match and require row filtering.
+  enum class RowGroupMatch : uint8_t { kNone, kSome, kAll };
+  std::vector<RowGroupMatch> dynamicRowGroups_;
+
+  // Only groups retained by this split contribute to the all-rows check.
+  bool dynamicFiltersSatisfied_{false};
 
   // cuDF split reader stuff.
   std::shared_ptr<cudf::io::datasource> dataSource_;
