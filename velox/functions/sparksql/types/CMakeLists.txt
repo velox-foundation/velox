@@ -22,7 +22,12 @@ velox_add_library(
   HEADERS
   CalendarIntervalRegistration.h
 )
-velox_link_libraries(velox_spark_type_registration velox_spark_types velox_expression)
+velox_link_libraries(
+  velox_spark_type_registration
+  velox_spark_types
+  velox_expression
+  velox_row_fast
+)
 
 if(VELOX_BUILD_TESTING)
   add_subdirectory(tests)
