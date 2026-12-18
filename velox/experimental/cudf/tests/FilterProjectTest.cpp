@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/functions/GpuSfiExpression.h"
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -41,7 +42,10 @@
 
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -858,6 +862,129 @@ TEST_F(CudfFilterProjectTest, lengthFunction) {
   createDuckDbTable(vectors);
 
   testLengthFunction(vectors);
+}
+
+// GPU SFI reads a child's result as the type the plan gives it, so the child
+// has to finalize that result: length() counts characters into INT32 and casts
+// to its BIGINT result type only on finalize.
+TEST_F(CudfFilterProjectTest, gpuSfiOverLength) {
+  auto data = makeRowVector({makeNullableFlatVector<std::string>(
+      {"", "a", "abc", std::nullopt, "hello, world"})});
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .project({"bitwise_not(length(c0))"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<int64_t>({-1, -2, -4, std::nullopt, -13})});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// and, or, not and is_null follow Kleene logic through the GPU SFI kernel:
+// variadic slots read real null masks, and a result is non-null whenever one
+// input decides it, such as false AND null. Every other evaluator is demoted,
+// since AST otherwise claims these calls.
+TEST_F(CudfFilterProjectTest, gpuSfiKleeneLogic) {
+  auto& registry = cudf_velox::getCudfExpressionEvaluatorRegistry();
+  std::unordered_map<std::string, int> priorities;
+  for (auto& [name, entry] : registry) {
+    priorities[name] = entry.priority;
+    if (name != cudf_velox::kGpuSfiEvaluatorName) {
+      entry.priority = 0;
+    }
+  }
+  SCOPE_EXIT {
+    for (const auto& [name, priority] : priorities) {
+      registry.at(name).priority = priority;
+    }
+  };
+
+  // All 27 combinations of null, false and true over three columns.
+  const std::vector<std::optional<bool>> values{std::nullopt, false, true};
+  std::vector<std::optional<bool>> a;
+  std::vector<std::optional<bool>> b;
+  std::vector<std::optional<bool>> c;
+  for (const auto& x : values) {
+    for (const auto& y : values) {
+      for (const auto& z : values) {
+        a.push_back(x);
+        b.push_back(y);
+        c.push_back(z);
+      }
+    }
+  }
+
+  // Kleene conjunction and disjunction, from the definition.
+  auto kleeneAnd = [](std::optional<bool> left, std::optional<bool> right) {
+    if (left == false || right == false) {
+      return std::optional<bool>{false};
+    }
+    if (!left.has_value() || !right.has_value()) {
+      return std::optional<bool>{};
+    }
+    return std::optional<bool>{true};
+  };
+  auto kleeneOr = [](std::optional<bool> left, std::optional<bool> right) {
+    if (left == true || right == true) {
+      return std::optional<bool>{true};
+    }
+    if (!left.has_value() || !right.has_value()) {
+      return std::optional<bool>{};
+    }
+    return std::optional<bool>{false};
+  };
+
+  std::vector<std::optional<bool>> conjunction;
+  std::vector<std::optional<bool>> disjunction;
+  std::vector<std::optional<bool>> negation;
+  std::vector<bool> isNull;
+  for (size_t i = 0; i < a.size(); ++i) {
+    conjunction.push_back(kleeneAnd(kleeneAnd(a[i], b[i]), c[i]));
+    disjunction.push_back(kleeneOr(kleeneOr(a[i], b[i]), c[i]));
+    negation.push_back(
+        a[i].has_value() ? std::optional<bool>{!*a[i]} : std::nullopt);
+    isNull.push_back(!a[i].has_value());
+  }
+
+  auto data = makeRowVector(
+      {makeNullableFlatVector<bool>(a),
+       makeNullableFlatVector<bool>(b),
+       makeNullableFlatVector<bool>(c)});
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .project(
+              {"c0 AND c1 AND c2", "c0 OR c1 OR c2", "NOT c0", "c0 IS NULL"})
+          .planNode();
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<bool>(conjunction),
+       makeNullableFlatVector<bool>(disjunction),
+       makeNullableFlatVector<bool>(negation),
+       makeFlatVector<bool>(isNull)});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// The bitwise functions take every integral type, as on the CPU: a narrow
+// argument is not widened to BIGINT first, and a shift keeps its type.
+TEST_F(CudfFilterProjectTest, bitwiseOverNarrowIntegers) {
+  auto data = makeRowVector(
+      {makeFlatVector<int8_t>({-1, 12, 127}),
+       makeFlatVector<int8_t>({10, -7, 1}),
+       makeFlatVector<int16_t>({1, -2, 16'384})});
+  parse::ParseOptions options;
+  options.parseIntegerAsBigint = false;
+  auto plan = PlanBuilder()
+                  .setParseOptions(options)
+                  .values({data})
+                  .project(
+                      {"bitwise_and(c0, c1)",
+                       "bitwise_not(c0)",
+                       "bitwise_left_shift(c2, 1)"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {makeFlatVector<int64_t>({10, 8, 1}),
+       makeFlatVector<int64_t>({0, -13, -128}),
+       makeFlatVector<int16_t>({2, -4, -32'768})});
+  AssertQueryBuilder(plan).assertResults(expected);
 }
 
 TEST_F(CudfFilterProjectTest, yearFunction) {
@@ -2019,13 +2146,24 @@ TEST_F(CudfFilterProjectTest, round) {
              .planNode();
   AssertQueryBuilder(plan).assertResults(data);
 
+  // Presto's round returns an integral argument unchanged for negative
+  // digits. GPU SFI runs Velox's own body; the function tier, which runs when
+  // GPU SFI is outranked, has to agree.
   plan = PlanBuilder()
              .setParseOptions(options)
              .values({data})
              .project({"round(c0, -3) as c1"})
              .planNode();
-  auto expected = makeRowVector({makeFlatVector<int64_t>({4000, 456789000})});
-  AssertQueryBuilder(plan).assertResults(expected);
+  AssertQueryBuilder(plan).assertResults(data);
+
+  auto& gpuSfi = cudf_velox::getCudfExpressionEvaluatorRegistry().at(
+      cudf_velox::kGpuSfiEvaluatorName);
+  const auto gpuSfiPriority = gpuSfi.priority;
+  SCOPE_EXIT {
+    gpuSfi.priority = gpuSfiPriority;
+  };
+  gpuSfi.priority = 0;
+  AssertQueryBuilder(plan).assertResults(data);
 }
 
 TEST_F(CudfFilterProjectTest, roundDecimal) {
