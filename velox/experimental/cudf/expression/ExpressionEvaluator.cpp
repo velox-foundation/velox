@@ -78,6 +78,7 @@
 
 #include <cuda/std/chrono>
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -335,6 +336,58 @@ const CudfExpressionEvaluatorEntry* findBestEvaluator(
   return best;
 }
 
+size_t countNonConstantOrNullInputs(const core::TypedExprPtr& expr) {
+  return std::ranges::count_if(
+      expr->inputs(), [](const core::TypedExprPtr& input) {
+        return !input->isConstantKind() ||
+            input->asUnchecked<core::ConstantTypedExpr>()->isNull();
+      });
+}
+
+#ifdef VELOX_ENABLE_CUVS_DISTANCE
+bool containsVectorDistanceCall(const core::TypedExprPtr& expr) {
+  if (expr->isCallKind()) {
+    const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+    const auto& registry = getCudfFunctionRegistry();
+    const auto it = registry.find(name);
+    if (it != registry.end() &&
+        std::ranges::any_of(it->second, [&](const CudfFunctionSpec& spec) {
+          return spec.isVectorDistance &&
+              matchCallAgainstSignatures(expr, spec.signatures);
+        })) {
+      return true;
+    }
+  }
+  return std::ranges::any_of(expr->inputs(), containsVectorDistanceCall);
+}
+
+// Returns true if the GPU would evaluate a distance call in 'expr' on rows the
+// CPU skips. A size mismatch on such a row is not an error on the CPU, but the
+// GPU evaluates every input on every row and fails the batch.
+// - AND and OR: ConjunctExpr masks errors on rows another input decides.
+// - A default-null function skips rows where another argument is NULL, so
+//   c0 + dot_product(a, b) never evaluates the distance where c0 is NULL.
+// - IF, SWITCH and COALESCE evaluate later arguments only on selected rows.
+bool vectorDistanceNeedsCpu(const core::TypedExprPtr& expr) {
+  if (!expr->isCallKind()) {
+    return false;
+  }
+  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  const auto& inputs = expr->inputs();
+  if (name == "and" || name == "or") {
+    return std::ranges::any_of(inputs, containsVectorDistanceCall);
+  }
+  if (name == "if" || name == "switch" || name == "coalesce") {
+    return inputs.size() > 1 &&
+        std::any_of(
+               inputs.begin() + 1, inputs.end(), containsVectorDistanceCall);
+  }
+  return countNonConstantOrNullInputs(expr) >= 2 &&
+      std::ranges::any_of(inputs, containsVectorDistanceCall);
+}
+
+#endif
+
 // Returns true if the tree holds a CAST from VARCHAR, which fails on a string
 // that spells no value of the target type; a TRY_CAST gives NULL instead.
 bool containsFailingCastFromVarchar(const core::TypedExprPtr& expr) {
@@ -373,12 +426,8 @@ bool castFromVarcharNeedsCpu(const core::TypedExprPtr& expr) {
   if (!expr->isCallKind()) {
     return false;
   }
-  size_t nonConstantOrNullInputs{0};
-  for (const auto& input : expr->inputs()) {
-    nonConstantOrNullInputs += !input->isConstantKind() ||
-        input->asUnchecked<core::ConstantTypedExpr>()->isNull();
-  }
-  return nonConstantOrNullInputs >= 2 && containsFailingCastFromVarchar(expr);
+  return countNonConstantOrNullInputs(expr) >= 2 &&
+      containsFailingCastFromVarchar(expr);
 }
 
 // Recursively checks that some cuDF evaluator supports every node with the
@@ -410,6 +459,15 @@ bool canBeEvaluatedByCudf(
             expr->toString()));
     return false;
   }
+
+#ifdef VELOX_ENABLE_CUVS_DISTANCE
+  if (vectorDistanceNeedsCpu(expr)) {
+    LOG_FALLBACK(
+        fmt::format(
+            "Distance call requires lazy row selection: {}", expr->toString()));
+    return false;
+  }
+#endif
 
   for (const auto& input : expr->inputs()) {
     if (input->isConstantKind() || input->isInputKind()) {
@@ -2910,12 +2968,21 @@ bool registerCudfFunction(
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite,
     CudfCanEvaluate canEvaluate) {
-  auto& registry = getCudfFunctionRegistry();
-  if (!overwrite && !registry[name].empty()) {
+  return registerCudfFunction(
+      name,
+      CudfFunctionSpec{std::move(factory), signatures, std::move(canEvaluate)},
+      overwrite);
+}
+
+bool registerCudfFunction(
+    const std::string& name,
+    CudfFunctionSpec spec,
+    bool overwrite) {
+  auto& specs = getCudfFunctionRegistry()[name];
+  if (!overwrite && !specs.empty()) {
     return false;
   }
-  registry[name].push_back(
-      CudfFunctionSpec{std::move(factory), signatures, std::move(canEvaluate)});
+  specs.push_back(std::move(spec));
   return true;
 }
 
@@ -4274,6 +4341,16 @@ bool canJoinFilterRunOnGpu(
         "only the pairs the join matches");
     return false;
   }
+#ifdef VELOX_ENABLE_CUVS_DISTANCE
+  // GPU precomputation can raise a size mismatch on rows outside the CPU
+  // join's filter input.
+  if (containsVectorDistanceCall(checked)) {
+    LOG_FALLBACK(
+        "Vector distances in a join filter stay on the CPU to preserve "
+        "Velox filter evaluation");
+    return false;
+  }
+#endif
   return canOptimizedExprRunOnGpu(checked, queryCtx);
 }
 

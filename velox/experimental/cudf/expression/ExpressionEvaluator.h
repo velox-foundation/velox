@@ -112,6 +112,8 @@ struct CudfFunctionSpec {
   std::vector<exec::FunctionSignaturePtr> signatures;
   // If set, this must return true before the factory is selected.
   CudfCanEvaluate canEvaluate;
+  // Vector distances can raise size errors on rows the CPU would skip.
+  bool isVectorDistance{false};
 };
 
 /// Registers a function implementation with an optional eligibility predicate.
@@ -123,6 +125,11 @@ bool registerCudfFunction(
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite = true,
     CudfCanEvaluate canEvaluate = nullptr);
+
+bool registerCudfFunction(
+    const std::string& name,
+    CudfFunctionSpec spec,
+    bool overwrite = true);
 
 /// Registers the same function implementation under each alias.
 void registerCudfFunctions(
