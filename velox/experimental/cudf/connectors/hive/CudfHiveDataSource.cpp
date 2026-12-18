@@ -387,19 +387,49 @@ ScanFilters splitAndFoldFilters(
   return filters;
 }
 
+// Returns the type of the top-level column 'name', from the scan's column
+// handles or the table schema, or null if the scan does not know it.
+TypePtr scanColumnType(
+    const std::string& name,
+    const HiveTableHandle& tableHandle,
+    const ColumnHandleMap& columnHandles) {
+  for (const auto& [_, handle] : columnHandles) {
+    const auto* fileHandle =
+        dynamic_cast<const ::facebook::velox::connector::FileColumnHandle*>(
+            handle.get());
+    if (fileHandle != nullptr && fileHandle->name() == name) {
+      return fileHandle->dataType();
+    }
+  }
+  for (const auto& handle : tableHandle.hiveFilterColumnHandles()) {
+    if (handle->name() == name) {
+      return handle->dataType();
+    }
+  }
+  const auto& dataColumns = tableHandle.dataColumns();
+  return dataColumns != nullptr && dataColumns->containsChild(name)
+      ? dataColumns->findChild(name)
+      : nullptr;
+}
+
 // Returns why the data source cannot scan with 'filters' on the GPU, or
 // std::nullopt if it can. cannotReadReason() and the constructor share it, so
 // that the connectors pick this data source only for a scan the constructor
 // accepts.
 std::optional<std::string> unsupportedFiltersReason(
     const ScanFilters& filters,
+    const HiveTableHandle& tableHandle,
+    const ColumnHandleMap& columnHandles,
     core::QueryCtx* remainingFilterQueryCtx) {
   // The cuDF data source does not sample rows.
   if (filters.sampleRate < 1) {
     return fmt::format("Sampling is not supported: {}", filters.sampleRate);
   }
   for (const auto& [subfield, filter] : filters.subfieldFilters) {
-    if (!canCreateAstFromSubfieldFilter(subfield, *filter)) {
+    if (!canCreateAstFromSubfieldFilter(
+            subfield,
+            *filter,
+            scanColumnType(subfield.baseName(), tableHandle, columnHandles))) {
       return fmt::format(
           "Subfield filter is not supported by the cuDF AST: {} {}",
           subfield.toString(),
@@ -454,6 +484,7 @@ bool cudfIsEnabledForCatalog(const ConnectorQueryCtx& connectorQueryCtx) {
 std::optional<std::string> CudfHiveDataSource::cannotReadReason(
     const RowTypePtr& outputType,
     const ConnectorTableHandlePtr& tableHandle,
+    const ColumnHandleMap& columnHandles,
     const ConnectorQueryCtx& connectorQueryCtx) {
   if (!cudfIsEnabledForCatalog(connectorQueryCtx)) {
     return fmt::format(
@@ -478,7 +509,8 @@ std::optional<std::string> CudfHiveDataSource::cannotReadReason(
       connectorQueryCtx.expressionEvaluator(),
       queryCtx.get(),
       connectorQueryCtx.memoryPool());
-  return unsupportedFiltersReason(filters, queryCtx.get());
+  return unsupportedFiltersReason(
+      filters, *hiveTableHandle, columnHandles, queryCtx.get());
 }
 
 CudfHiveDataSource::CudfHiveDataSource(
@@ -599,8 +631,8 @@ CudfHiveDataSource::CudfHiveDataSource(
   optimizeQueryCtx_ = makeRemainingFilterQueryCtx(*connectorQueryCtx);
   auto filters = splitAndFoldFilters(
       *tableHandle_, expressionEvaluator_, optimizeQueryCtx_.get(), pool_);
-  const auto reason =
-      unsupportedFiltersReason(filters, optimizeQueryCtx_.get());
+  const auto reason = unsupportedFiltersReason(
+      filters, *tableHandle_, columnHandles, optimizeQueryCtx_.get());
   VELOX_CHECK(
       !reason.has_value(),
       "Table scan must run on the CPU data source: {}",
