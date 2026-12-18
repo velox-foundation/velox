@@ -41,31 +41,40 @@ class TimestampWithTimeZoneRenderZone {
       SessionZoneResolution resolution)
       : ignoreTimeZoneLabel_(config.ignoreTimeZoneLabel()),
         sessionTimeZoneName_(config.sessionTimezone()),
-        sessionRenderZone_(
+        fixedZone_(
             ignoreTimeZoneLabel_ && resolution == SessionZoneResolution::kEager
                 ? functions::getSessionTimeZone(sessionTimeZoneName_)
                 : nullptr) {}
 
-  /// Returns the session zone when the stored label is ignored and the value's
-  /// stored zone otherwise.
+  /// Renders every value in 'zone', the constant zone argument of a function,
+  /// whatever the query's policy.
+  explicit TimestampWithTimeZoneRenderZone(const tz::TimeZone* zone)
+      : ignoreTimeZoneLabel_(true), fixedZone_(zone) {
+    VELOX_CHECK_NOT_NULL(zone);
+  }
+
+  /// Returns the zone argument if given, the session zone when the stored label
+  /// is ignored, and the value's stored zone otherwise.
   VELOX_GPU_COMPATIBLE const tz::TimeZone* get(
       int64_t timestampWithTimeZone) const {
     if (!ignoreTimeZoneLabel_) {
       return tz::locateZone(unpackZoneKeyId(timestampWithTimeZone));
     }
-    if (sessionRenderZone_ == nullptr) {
-      sessionRenderZone_ = functions::getSessionTimeZone(sessionTimeZoneName_);
+    if (fixedZone_ == nullptr) {
+      fixedZone_ = functions::getSessionTimeZone(sessionTimeZoneName_);
     }
-    return sessionRenderZone_;
+    return fixedZone_;
   }
 
  private:
-  // Captures the render-zone policy at construction.
+  // True when the stored zone is ignored: under the query's
+  // ignore_time_zone_label, or when a zone argument fixes the render zone.
   const bool ignoreTimeZoneLabel_;
   // Retains the configured name for on-demand resolution.
   const std::string sessionTimeZoneName_;
-  // Caches the first successful eager or on-demand session-zone resolution.
-  mutable const tz::TimeZone* sessionRenderZone_;
+  // Renders every value when the label is ignored: the zone argument, or the
+  // session zone once resolved.
+  mutable const tz::TimeZone* fixedZone_;
 };
 
 } // namespace facebook::velox
