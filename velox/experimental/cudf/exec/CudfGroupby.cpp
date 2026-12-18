@@ -46,6 +46,7 @@
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/numeric>
 
 #include <folly/ScopeGuard.h>
@@ -92,7 +93,7 @@ std::unique_ptr<cudf::column> castStreamingOutput(
     std::unique_ptr<cudf::column> column,
     const TypePtr& type,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   const auto outputType = cudf_velox::veloxToCudfDataType(type);
   if (column->type() != outputType) {
     column = cudf::cast(*column, outputType, stream, withTempMr(mr));
@@ -128,7 +129,7 @@ struct SimpleStreamingGroupbyAggregator final : StreamingGroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     return castStreamingOutput(
         std::move(results[resultIndex_].results[0]), resultType, stream, mr);
   }
@@ -197,7 +198,7 @@ struct StreamingGroupbyDecimalAggregator final : StreamingGroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     auto sum = std::move(results[resultIndex_].results[0]);
     if (average_) {
       return finalizeDecimalAverage(
@@ -254,7 +255,7 @@ struct StreamingGroupbyAverageAggregator final : StreamingGroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     auto sum = std::move(results[sumResultIndex_].results[0]);
     auto count = std::move(results[countResultIndex_].results[0]);
     auto average = cudf::binary_operation(
@@ -306,7 +307,7 @@ struct SimpleGroupbyAggregator final : GroupbyAggregator {
       cudf::table_view const& tbl,
       std::vector<cudf::groupby::aggregation_request>& requests,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     VELOX_CHECK(
         constant == nullptr,
         "Simple groupby aggregator does not yet support constant input");
@@ -319,14 +320,14 @@ struct SimpleGroupbyAggregator final : GroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     return castResult(std::move(results[outputIndex_].results[0]), stream, mr);
   }
 
   std::unique_ptr<cudf::column> finalize(
       std::unique_ptr<cudf::column> state,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     VELOX_CHECK_EQ(step, core::AggregationNode::Step::kFinal);
     return castResult(std::move(state), stream, mr);
   }
@@ -335,7 +336,7 @@ struct SimpleGroupbyAggregator final : GroupbyAggregator {
   std::unique_ptr<cudf::column> castResult(
       std::unique_ptr<cudf::column> column,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cuda::mr::device_resource_ref mr) {
     const auto cudfType = cudf_velox::veloxToCudfDataType(resultType);
     if (column->type() != cudfType) {
       column = cudf::cast(*column, cudfType, stream, withTempMr(mr));
@@ -471,7 +472,7 @@ struct GroupbyDecimalSumAggregator : GroupbyAggregator {
       cudf::table_view const& tbl,
       std::vector<cudf::groupby::aggregation_request>& requests,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     if (step == core::AggregationNode::Step::kIntermediate) {
       addDecimalDecodedSumCountRequests(
           tbl,
@@ -504,7 +505,7 @@ struct GroupbyDecimalSumAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     auto col = std::move(results[sumIdx_].results[0]);
     if (step == core::AggregationNode::Step::kPartial) {
       auto count = std::move(results[sumIdx_].results[1]);
@@ -526,7 +527,7 @@ struct GroupbyDecimalSumAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> finalize(
       std::unique_ptr<cudf::column> state,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     VELOX_CHECK_EQ(step, core::AggregationNode::Step::kFinal);
     const auto scale = getDecimalPrecisionScale(*resultType).second;
     auto decoded = cudf_velox::deserializeDecimalSumState(
@@ -568,7 +569,7 @@ struct GroupbyDecimalAvgAggregator : GroupbyAggregator {
       cudf::table_view const& tbl,
       std::vector<cudf::groupby::aggregation_request>& requests,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     if (step == core::AggregationNode::Step::kIntermediate ||
         step == core::AggregationNode::Step::kFinal) {
       addDecimalDecodedSumCountRequests(
@@ -597,7 +598,7 @@ struct GroupbyDecimalAvgAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     auto col = std::move(results[sumIdx_].results[0]);
     if (step == core::AggregationNode::Step::kSingle) {
       auto count = std::move(results[sumIdx_].results[1]);
@@ -626,7 +627,7 @@ struct GroupbyDecimalAvgAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> finalize(
       std::unique_ptr<cudf::column> state,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     VELOX_CHECK_EQ(step, core::AggregationNode::Step::kFinal);
     const auto scale = getDecimalPrecisionScale(*resultType).second;
     auto decoded = cudf_velox::deserializeDecimalSumState(
@@ -670,7 +671,7 @@ struct GroupbyCountAggregator : GroupbyAggregator {
       cudf::table_view const& tbl,
       std::vector<cudf::groupby::aggregation_request>& requests,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     // kCountAll and kNullConstant both submit a count-all-rows request;
     // kNullConstant overrides the result with zeros in makeOutputColumn.
     const bool countAll = (inputKind_ != CountInputKind::kColumn);
@@ -711,7 +712,7 @@ struct GroupbyCountAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     return makeCountResult(
         std::move(results[outputIndex_].results[0]), stream, mr);
   }
@@ -719,7 +720,7 @@ struct GroupbyCountAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> finalize(
       std::unique_ptr<cudf::column> state,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     VELOX_CHECK_EQ(step, core::AggregationNode::Step::kFinal);
     return makeCountResult(std::move(state), stream, mr);
   }
@@ -728,7 +729,7 @@ struct GroupbyCountAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> makeCountResult(
       std::unique_ptr<cudf::column> col,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cuda::mr::device_resource_ref mr) {
     if (inputKind_ == CountInputKind::kNullConstant) {
       auto zero = cudf::numeric_scalar<int64_t>(0, true, stream, tempMrs());
       col = cudf::make_column_from_scalar(
@@ -762,7 +763,7 @@ std::unique_ptr<cudf::column> makeSumCountState(
     std::unique_ptr<cudf::column> sum,
     std::unique_ptr<cudf::column> count,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   auto const size = count->size();
   cudf::numeric_scalar<int64_t> zero(
       0,
@@ -807,7 +808,7 @@ struct GroupbyMeanAggregator : GroupbyAggregator {
       cudf::table_view const& tbl,
       std::vector<cudf::groupby::aggregation_request>& requests,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     // Null-inject masked rows at the raw-input steps so cuDF's null-excluding
     // mean, sum and count skip them.
     switch (step) {
@@ -857,7 +858,7 @@ struct GroupbyMeanAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     const auto& outputType = asRowType(resultType);
     switch (step) {
       case core::AggregationNode::Step::kSingle: {
@@ -927,7 +928,7 @@ struct GroupbyMeanAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> finalize(
       std::unique_ptr<cudf::column> state,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     VELOX_CHECK_EQ(step, core::AggregationNode::Step::kFinal);
     VELOX_CHECK(state->type().id() == cudf::type_id::STRUCT);
     auto contents = state->release();
@@ -944,7 +945,7 @@ struct GroupbyMeanAggregator : GroupbyAggregator {
       std::unique_ptr<cudf::column> sum,
       std::unique_ptr<cudf::column> count,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cuda::mr::device_resource_ref mr) {
     auto avg = cudf::binary_operation(
         *sum,
         *count,
@@ -990,7 +991,7 @@ struct GroupbyStddevSampAggregator : GroupbyAggregator {
       cudf::table_view const& tbl,
       std::vector<cudf::groupby::aggregation_request>& requests,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     auto& request = requests.emplace_back();
     outputIdx_ = requests.size() - 1;
     // Null-inject masked rows at the raw-input steps so cuDF's null-excluding
@@ -1027,7 +1028,7 @@ struct GroupbyStddevSampAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     switch (step) {
       case core::AggregationNode::Step::kSingle:
         return std::move(results[outputIdx_].results[0]);
@@ -1082,7 +1083,7 @@ struct GroupbyStddevSampAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> finalize(
       std::unique_ptr<cudf::column> state,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     VELOX_CHECK_EQ(step, core::AggregationNode::Step::kFinal);
     return finalizeM2State(std::move(state), stream, mr);
   }
@@ -1091,7 +1092,7 @@ struct GroupbyStddevSampAggregator : GroupbyAggregator {
   std::unique_ptr<cudf::column> finalizeM2State(
       std::unique_ptr<cudf::column> state,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cuda::mr::device_resource_ref mr) {
     // State is struct(count, mean, m2). Compute sqrt(m2 / (count - 1)),
     // with NULL where count < 2.
     auto stateView = state->view();
@@ -1138,7 +1139,7 @@ struct GroupbyStddevSampAggregator : GroupbyAggregator {
       std::unique_ptr<cudf::column> mean,
       std::unique_ptr<cudf::column> m2,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cuda::mr::device_resource_ref mr) {
     const auto& outputType = asRowType(resultType);
     auto const cudfCountType =
         cudf_velox::veloxToCudfDataType(outputType->childAt(0));
@@ -1179,7 +1180,7 @@ struct GroupbyStddevSampAggregator : GroupbyAggregator {
 std::unique_ptr<cudf::column> nullifyEmptyLists(
     std::unique_ptr<cudf::column> lists,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   auto sizes = cudf::lists::count_elements(
       cudf::lists_column_view{lists->view()}, stream, tempMrs());
   cudf::numeric_scalar<cudf::size_type> zero(
@@ -1227,7 +1228,7 @@ struct GroupbyArrayAggAggregator final : GroupbyAggregator {
       cudf::table_view const& table,
       std::vector<cudf::groupby::aggregation_request>& requests,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     VELOX_CHECK_NULL(constant, "array_agg does not support constant input");
     auto& request = requests.emplace_back();
     outputIndex_ = requests.size() - 1;
@@ -1250,7 +1251,7 @@ struct GroupbyArrayAggAggregator final : GroupbyAggregator {
   std::unique_ptr<cudf::column> makeOutputColumn(
       std::vector<cudf::groupby::aggregation_result>& results,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     auto lists = std::move(results[outputIndex_].results[0]);
     if (maskIndex.has_value() && !ignoreNulls_) {
       // Unwraps the one-field struct of nullMaskedRows().
@@ -1280,7 +1281,7 @@ struct GroupbyArrayAggAggregator final : GroupbyAggregator {
   std::unique_ptr<cudf::column> finalize(
       std::unique_ptr<cudf::column> /*state*/,
       cuda::stream_ref /*stream*/,
-      rmm::device_async_resource_ref /*mr*/) override {
+      cuda::mr::device_resource_ref /*mr*/) override {
     // Only incremental aggregation finalizes a buffered state, and a node
     // with this aggregator never aggregates incrementally.
     VELOX_UNREACHABLE("array_agg is not aggregated incrementally");
@@ -1354,7 +1355,7 @@ struct GroupbyArrayAggAggregator final : GroupbyAggregator {
   cudf::column_view mergeInput(
       cudf::column_view const& lists,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cuda::mr::device_resource_ref mr) {
     if (!lists.nullable()) {
       return lists;
     }
@@ -1577,7 +1578,7 @@ cudf::column_view GroupbyAggregator::materializeMaskedInput(
     cudf::table_view const& tbl,
     uint32_t valueIdx,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   if (!maskIndex.has_value()) {
     return tbl.column(valueIdx);
   }
@@ -2231,7 +2232,7 @@ CudfVectorPtr CudfGroupby::doGroupByAggregation(
     std::vector<std::unique_ptr<GroupbyAggregator>>& aggregators,
     TypePtr const& outputType,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   auto groupbyKeyView =
       tableView.select(groupByKeys.begin(), groupByKeys.end());
 

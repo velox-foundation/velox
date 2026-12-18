@@ -76,6 +76,7 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/chrono>
 
 #include <cctype>
@@ -111,7 +112,7 @@ bool decimalScalarIsZero(const cudf::scalar& scalar, cuda::stream_ref stream) {
 bool hasDecimalZero(
     const cudf::column_view& col,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   if (col.is_empty()) {
     return false;
   }
@@ -150,7 +151,7 @@ std::unique_ptr<cudf::scalar> castDecimalScalar(
     const cudf::scalar& src,
     cudf::data_type targetType,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   if (!src.is_valid(stream)) {
     VELOX_CHECK(
         targetType.id() == cudf::type_id::DECIMAL64 ||
@@ -429,7 +430,7 @@ void checkAllTrue(
     cudf::column_view cond,
     std::string_view userMessage,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   if (cond.is_empty() || cond.null_count() == cond.size()) {
     return;
   }
@@ -804,7 +805,7 @@ std::string makeYearUdf(cudf::data_type type) {
 std::unique_ptr<cudf::column> yearsOf(
     cudf::column_view input,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   const cudf::transform_input inputs[] = {input};
   const cudf::transform_output outputs[] = {
       {cudf::data_type{cudf::type_id::INT32},
@@ -839,7 +840,7 @@ std::unique_ptr<cudf::column> castTemporalToVarchar(
     cudf::column_view input,
     bool isDate,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   const std::string afterYear{isDate ? "-%m-%d" : "-%m-%d %H:%M:%S.%3f"};
   switch (yearRangeOf(input, stream)) {
     case YearRange::kFourDigits:
@@ -955,7 +956,7 @@ class CastFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     if (fromVarchar_) {
       return castFromVarchar(inputCol, stream, mr);
@@ -975,7 +976,7 @@ class CastFunction : public CudfFunction {
       cudf::column_view input,
       std::initializer_list<cudf::data_type> outputTypes,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cuda::mr::device_resource_ref mr) {
     const cudf::transform_input inputs[] = {input};
     std::vector<cudf::transform_output> outputs;
     outputs.reserve(outputTypes.size());
@@ -1003,7 +1004,7 @@ class CastFunction : public CudfFunction {
   std::unique_ptr<cudf::column> castFromVarchar(
       cudf::column_view input,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const {
+      cuda::mr::device_resource_ref mr) const {
     auto tempMr = get_temp_mr();
     const auto boolType = cudf::data_type{cudf::type_id::BOOL8};
     // 'valid' is false where the string spells no value and null where the
@@ -1128,7 +1129,7 @@ class CardinalityFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     return cudf::lists::count_elements(inputCol, stream, withTempMr(mr));
   }
@@ -1143,7 +1144,7 @@ class IsNotNullFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     VELOX_CHECK_EQ(inputColumns.size(), 1, "isnotnull expects 1 input");
     return cudf::is_valid(asView(inputColumns[0]), stream, withTempMr(mr));
   }
@@ -1178,7 +1179,7 @@ class RoundFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     auto inputTypeId = inputCol.type().id();
 
@@ -1294,7 +1295,7 @@ std::unique_ptr<cudf::column> finalizeDecimalDivision(
     std::unique_ptr<cudf::column> result,
     cudf::data_type resultType,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   if (result->type() == resultType) {
     return result;
   }
@@ -1327,7 +1328,7 @@ class BinaryFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto isComparisonOp = [](cudf::binary_operator op) {
       switch (op) {
         case cudf::binary_operator::EQUAL:
@@ -1594,7 +1595,7 @@ class LogicalFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     // If there are no input columns, the result is a scalar.
     const size_t rowCount =
         inputColumns.empty() ? 1 : asView(inputColumns[0]).size();
@@ -1712,7 +1713,7 @@ class UnaryFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     return cudf::unary_operation(
         asView(inputColumns[0]), op_, stream, withTempMr(mr));
   }
@@ -1744,7 +1745,7 @@ class BetweenFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     // return (value >= min) && (value <= max)
     std::unique_ptr<cudf::column> geResultColumn, leResultColumn;
     if (minLiteral_) {
@@ -1851,7 +1852,7 @@ class GreatestLeastFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     // All inputs were constant -- return the pre-folded scalar as a column.
     if (order_.empty()) {
       return cudf::make_column_from_scalar(
@@ -1944,7 +1945,7 @@ class SwitchFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     std::unique_ptr<cudf::scalar> nullElse;
     const auto* right = right_.get();
     if (!hasElseClause_) {
@@ -2008,7 +2009,7 @@ class CoalesceFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     // Coalesce is practically a cudf::replace_nulls over multiple columns.
     // Starting from first column, we keep calling replace nulls with
     // subsequent cols until we get an all valid col or run out of columns
@@ -2067,7 +2068,7 @@ class ExtractComponentFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     return cudf::datetime::extract_datetime_component(
         inputCol, component_, stream, withTempMr(mr));
@@ -2101,7 +2102,7 @@ class QuarterFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     return cudf::datetime::extract_quarter(inputCol, stream, withTempMr(mr));
   }
@@ -2117,7 +2118,7 @@ class DayOfYearFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     return cudf::datetime::day_of_year(inputCol, stream, withTempMr(mr));
   }
@@ -2133,7 +2134,7 @@ class WeekFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     auto weekStrings = cudf::strings::from_timestamps(
         inputCol, "%V", cudf::strings_column_view{}, stream, withTempMr(mr));
@@ -2157,7 +2158,7 @@ class YearOfWeekFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     auto yearStrings = cudf::strings::from_timestamps(
         inputCol, "%G", cudf::strings_column_view{}, stream, withTempMr(mr));
@@ -2179,7 +2180,7 @@ class LengthFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     return cudf::strings::count_characters(inputCol, stream, withTempMr(mr));
   }
@@ -2195,7 +2196,7 @@ class LowerFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     return cudf::strings::to_lower(inputCol, stream, withTempMr(mr));
   }
@@ -2211,7 +2212,7 @@ class UpperFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     return cudf::strings::to_upper(inputCol, stream, withTempMr(mr));
   }
@@ -2254,7 +2255,7 @@ class ReplaceFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     VELOX_CHECK(
         !inputColumns.empty(),
         "replace requires at least one non-literal input column");
@@ -2354,7 +2355,7 @@ class LikeFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     size_t nextInput = 0;
     VELOX_CHECK(
         !inputColumns.empty(),
@@ -2440,17 +2441,17 @@ class LikeFunction : public CudfFunction {
   static std::unique_ptr<cudf::column> makeEscapeTargetsColumn(
       char escape,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr);
+      cuda::mr::device_resource_ref mr);
 
   static std::unique_ptr<cudf::column> makeEscapeReplacementsColumn(
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr);
+      cuda::mr::device_resource_ref mr);
 
   void validatePatternColumn(
       cudf::column_view patternColumn,
       char escape,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const;
+      cuda::mr::device_resource_ref mr) const;
 
   bool inputIsConstant_{false};
   bool inputIsNull_{false};
@@ -2490,7 +2491,7 @@ void LikeFunction::validateConstantPattern(
 std::unique_ptr<cudf::column> LikeFunction::makeEscapeTargetsColumn(
     char escape,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   // Build the three legal escape sequences so column-pattern LIKE ESCAPE can
   // strip them before checking whether any invalid escape usage remains. This
   // keeps cuDF aligned with Velox CPU pattern validation semantics.
@@ -2520,7 +2521,7 @@ std::unique_ptr<cudf::column> LikeFunction::makeEscapeTargetsColumn(
 
 std::unique_ptr<cudf::column> LikeFunction::makeEscapeReplacementsColumn(
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   cudf::string_scalar emptyString("", true, stream, withTempMr(mr));
   auto replacementsColumn =
       cudf::make_column_from_scalar(emptyString, 1, stream, withTempMr(mr));
@@ -2534,7 +2535,7 @@ void LikeFunction::validatePatternColumn(
     cudf::column_view patternColumn,
     char escape,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const {
+    cuda::mr::device_resource_ref mr) const {
   VELOX_CHECK_NOT_NULL(targetsColumn_);
   VELOX_CHECK_NOT_NULL(replacementsColumn_);
 
@@ -2615,7 +2616,7 @@ class StringPatternPredicateFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     size_t nextInput = 0;
     auto rowCount = inputColumns.empty() ? vector_size_t{1}
                                          : asView(inputColumns[0]).size();
@@ -2658,13 +2659,13 @@ class StringPatternPredicateFunction : public CudfFunction {
       cudf::column_view inputCol,
       cudf::string_scalar const& patternScalar,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const = 0;
+      cuda::mr::device_resource_ref mr) const = 0;
 
   virtual std::unique_ptr<cudf::column> evaluateMatch(
       cudf::column_view inputCol,
       cudf::column_view patternCol,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const = 0;
+      cuda::mr::device_resource_ref mr) const = 0;
 
   bool inputIsConstant_{false};
   bool inputIsNull_{false};
@@ -2684,7 +2685,7 @@ class StartswithFunction : public StringPatternPredicateFunction {
       cudf::column_view inputCol,
       cudf::string_scalar const& patternScalar,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     return cudf::strings::starts_with(
         inputCol, patternScalar, stream, withTempMr(mr));
   }
@@ -2693,7 +2694,7 @@ class StartswithFunction : public StringPatternPredicateFunction {
       cudf::column_view inputCol,
       cudf::column_view patternCol,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     return cudf::strings::starts_with(
         inputCol, patternCol, stream, withTempMr(mr));
   }
@@ -2709,7 +2710,7 @@ class EndswithFunction : public StringPatternPredicateFunction {
       cudf::column_view inputCol,
       cudf::string_scalar const& patternScalar,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     return cudf::strings::ends_with(
         inputCol, patternScalar, stream, withTempMr(mr));
   }
@@ -2718,7 +2719,7 @@ class EndswithFunction : public StringPatternPredicateFunction {
       cudf::column_view inputCol,
       cudf::column_view patternCol,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     return cudf::strings::ends_with(
         inputCol, patternCol, stream, withTempMr(mr));
   }
@@ -2734,7 +2735,7 @@ class ContainsFunction : public StringPatternPredicateFunction {
       cudf::column_view inputCol,
       cudf::string_scalar const& patternScalar,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     return cudf::strings::contains(
         inputCol, patternScalar, stream, withTempMr(mr));
   }
@@ -2743,7 +2744,7 @@ class ContainsFunction : public StringPatternPredicateFunction {
       cudf::column_view inputCol,
       cudf::column_view patternCol,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     return cudf::strings::contains(
         inputCol, patternCol, stream, withTempMr(mr));
   }
@@ -2766,7 +2767,7 @@ class ConcatFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     // Validate sizes.
     VELOX_CHECK_EQ(
         inputColumns.size() + inputIndexToLiteral_.size(),
@@ -2845,7 +2846,7 @@ class RowConstructorFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     VELOX_CHECK(
         !inputColumns.empty(),
         "row_constructor requires at least one non-literal input column");
@@ -2882,7 +2883,7 @@ class RowConstructorFunction : public CudfFunction {
   static std::unique_ptr<cudf::column> makeOwnedColumn(
       ColumnOrView& holder,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr);
+      cuda::mr::device_resource_ref mr);
 
   std::vector<std::unique_ptr<cudf::scalar>> literals_;
   size_t numInputs_{0};
@@ -2891,7 +2892,7 @@ class RowConstructorFunction : public CudfFunction {
 std::unique_ptr<cudf::column> RowConstructorFunction::makeOwnedColumn(
     ColumnOrView& holder,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   return std::visit(
       [&](auto& value) -> std::unique_ptr<cudf::column> {
         using T = std::decay_t<decltype(value)>;
@@ -3726,7 +3727,7 @@ std::unique_ptr<cudf::column> FunctionExpression::makeStructChildColumn(
     ColumnOrView& structColumn,
     cudf::size_type childIndex,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   return std::visit(
       [&](auto& value) -> std::unique_ptr<cudf::column> {
         using T = std::decay_t<decltype(value)>;
@@ -3793,7 +3794,7 @@ cuda::device_buffer<cudf::bitmask_type> makeBranchRowMask(
     const cudf::column_view& condition,
     bool takeWhenTrue,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   // bools_to_mask clears false and null alike, already the then branch's set.
   if (takeWhenTrue) {
     auto [mask, unusedUnsetCount] =
@@ -3830,7 +3831,7 @@ MaskedInputs maskInputRows(
     const std::vector<cudf::column_view>& inputs,
     const cudf::bitmask_type* rowMask,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   MaskedInputs masked;
   masked.views.reserve(inputs.size());
   masked.masks.reserve(inputs.size());
@@ -3882,7 +3883,7 @@ MaskedInputs maskInputRows(
 ColumnOrView FunctionExpression::eval(
     std::vector<cudf::column_view> inputColumnViews,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr,
+    cuda::mr::device_resource_ref mr,
     bool finalize) {
   // Top-level field access (or chain of field accesses on input columns) maps
   // directly to a column_view zero-copy.

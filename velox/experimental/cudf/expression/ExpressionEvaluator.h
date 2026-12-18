@@ -25,6 +25,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/table/table_view.hpp>
 
+#include <cuda/memory_resource>
+
 #include <functional>
 #include <memory>
 #include <optional>
@@ -78,7 +80,7 @@ void checkAllTrue(
     cudf::column_view cond,
     std::string_view userMessage,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    cuda::mr::device_resource_ref mr);
 
 class CudfFunction {
  public:
@@ -86,7 +88,7 @@ class CudfFunction {
   virtual ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const = 0;
+      cuda::mr::device_resource_ref mr) const = 0;
 };
 
 /// Builds a function using the session config. The config is valid only for
@@ -160,7 +162,7 @@ class CudfExpression {
   virtual ColumnOrView eval(
       std::vector<cudf::column_view> inputColumnViews,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr,
+      cuda::mr::device_resource_ref mr,
       bool finalize = false) = 0;
 };
 
@@ -178,7 +180,7 @@ class FunctionExpression : public CudfExpression {
   ColumnOrView eval(
       std::vector<cudf::column_view> inputColumnViews,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr,
+      cuda::mr::device_resource_ref mr,
       bool finalize = false) override;
 
   void close() override;
@@ -194,7 +196,7 @@ class FunctionExpression : public CudfExpression {
       ColumnOrView& structColumn,
       cudf::size_type childIndex,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr);
+      cuda::mr::device_resource_ref mr);
 
   core::TypedExprPtr expr_;
   std::shared_ptr<CudfFunction> function_;
