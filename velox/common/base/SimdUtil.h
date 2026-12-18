@@ -393,10 +393,9 @@ uint16_t gather8Bits(
     const int32_t* indices,
     int32_t numIndices,
     const A& arch = {}) {
+  constexpr int32_t kBatchSize = xsimd::batch<int32_t, A>::size;
   VELOX_DCHECK_LE(
-      numIndices,
-      xsimd::batch<int32_t, A>::size,
-      "gather8Bits takes at most a batch of indices.");
+      numIndices, kBatchSize, "gather8Bits takes at most a batch of indices.");
   return gather8Bits(
       bits,
       loadGatherIndices<int32_t>(indices, numIndices, arch),
