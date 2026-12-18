@@ -66,6 +66,9 @@ block(SCOPE_FOR VARIABLES)
     SOURCE_SUBDIR
     no-cmake
     UPDATE_DISCONNECTED 1
+    # Backports NVIDIA/raft@547fcd7 so RAFT builds against the CCCL in cuDF
+    # 27.02. Remove when RAFT moves to 27.02.
+    PATCH_COMMAND git init && git apply ${CMAKE_CURRENT_LIST_DIR}/cuvs/raft-cudf-27.02.patch
   )
   FetchContent_MakeAvailable(velox_raft)
   set(CPM_raft_SOURCE ${velox_raft_SOURCE_DIR})
@@ -85,6 +88,9 @@ block(SCOPE_FOR VARIABLES)
     cpp
     UPDATE_DISCONNECTED 1
     SYSTEM
+    # Backports NVIDIA/cuvs@b79ba33 and NVIDIA/cuvs@3f280f5 so cuVS 26.12 builds
+    # against the cuco and CCCL in cuDF 27.02. Remove when cuVS moves to 27.02.
+    PATCH_COMMAND git init && git apply ${CMAKE_CURRENT_LIST_DIR}/cuvs/cuvs-cudf-27.02.patch
   )
   FetchContent_MakeAvailable(cuvs)
   unset(BUILD_TESTING CACHE)
