@@ -19,7 +19,12 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <thread>
+
+#include <folly/ScopeGuard.h>
+#include <folly/Synchronized.h>
 
 #include "velox/external/hdfs/ArrowHdfsInternal.h"
 
@@ -74,9 +79,8 @@ struct HdfsFile {
   }
 
   // Close the current handle (if any) and reopen the file. Used by
-  // preadInternal to recover a thread-local handle whose stream went bad after
-  // a transient read failure. file_ is a folly::ThreadLocal in the owning Impl,
-  // so each thread reopens its own handle; the shared HDFS client is untouched.
+  // preadInternal to recover an exclusively borrowed handle whose stream went
+  // bad after a transient read failure. The shared HDFS client is untouched.
   void reopen(const std::string& path) {
     if (handle_) {
       // Ignore the close result: the stream is already in a bad state and is
@@ -150,16 +154,32 @@ class HdfsReadFile::Impl {
 
   void preadInternal(uint64_t offset, uint64_t length, char* pos) const {
     checkFileReadParameters(offset, length);
-    if (!file_->handle_) {
-      file_->open(driver_, hdfsClient_, filePath_);
+    std::list<HdfsFile> borrowedFile;
+    {
+      auto idleFiles = idleFiles_.lock();
+      if (!idleFiles->empty()) {
+        borrowedFile.splice(
+            borrowedFile.begin(), *idleFiles, idleFiles->begin());
+      }
     }
-    file_->seek(offset);
+    if (borrowedFile.empty()) {
+      borrowedFile.emplace_back();
+    }
+    auto returnFile = folly::makeGuard([&] {
+      auto idleFiles = idleFiles_.lock();
+      idleFiles->splice(idleFiles->begin(), borrowedFile);
+    });
+    auto& file = borrowedFile.front();
+    if (!file.handle_) {
+      file.open(driver_, hdfsClient_, filePath_);
+    }
+    file.seek(offset);
     uint64_t totalBytesRead = 0;
     // attempt counts the read attempts for this pread. maxReadAttempts_ == 1
     // means fail-fast with no retries; the budget spans the whole pread.
     int attempt = 1;
     while (totalBytesRead < length) {
-      auto bytesRead = file_->read(pos, length - totalBytesRead);
+      auto bytesRead = file.read(pos, length - totalBytesRead);
       // checkFileReadParameters guarantees offset + length stays within the
       // file, so we never legitimately hit EOF here. A non-positive result is
       // therefore always a failure to make progress: a negative value is an
@@ -191,8 +211,8 @@ class HdfsReadFile::Impl {
         ++attempt;
         // Rebuild the handle and reposition to the first unread byte; already
         // read bytes are kept.
-        file_->reopen(filePath_);
-        file_->seek(offset + totalBytesRead);
+        file.reopen(filePath_);
+        file.seek(offset + totalBytesRead);
         continue;
       }
       totalBytesRead += bytesRead;
@@ -252,7 +272,11 @@ class HdfsReadFile::Impl {
   hdfsFileInfo* fileInfo_;
   const int maxReadAttempts_;
   const int retryBaseDelayMs_;
-  folly::ThreadLocal<HdfsFile> file_;
+  // A Java-created thread loses its JNI environment before pthread TLS
+  // destructors run. Keep handles owned by the reader so their cleanup does
+  // not call libhdfs from a thread-local destructor. Each read borrows a handle
+  // exclusively and returns it even if reading throws.
+  mutable folly::Synchronized<std::list<HdfsFile>, std::mutex> idleFiles_;
 };
 
 HdfsReadFile::HdfsReadFile(
