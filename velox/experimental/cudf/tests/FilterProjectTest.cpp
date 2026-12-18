@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/functions/GpuSfiExpression.h"
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -32,6 +33,7 @@
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/parse/TypeResolver.h"
 #include "velox/type/Time.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 #include <cudf/table/table.hpp>
 #include <cudf/unary.hpp>
@@ -41,7 +43,10 @@
 
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -860,6 +865,129 @@ TEST_F(CudfFilterProjectTest, lengthFunction) {
   testLengthFunction(vectors);
 }
 
+// GPU SFI reads a child's result as the type the plan gives it, so the child
+// has to finalize that result: length() counts characters into INT32 and casts
+// to its BIGINT result type only on finalize.
+TEST_F(CudfFilterProjectTest, gpuSfiOverLength) {
+  auto data = makeRowVector({makeNullableFlatVector<std::string>(
+      {"", "a", "abc", std::nullopt, "hello, world"})});
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .project({"bitwise_not(length(c0))"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<int64_t>({-1, -2, -4, std::nullopt, -13})});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// and, or, not and is_null follow Kleene logic through the GPU SFI kernel:
+// variadic slots read real null masks, and a result is non-null whenever one
+// input decides it, such as false AND null. Every other evaluator is demoted,
+// since AST otherwise claims these calls.
+TEST_F(CudfFilterProjectTest, gpuSfiKleeneLogic) {
+  auto& registry = cudf_velox::getCudfExpressionEvaluatorRegistry();
+  std::unordered_map<std::string, int> priorities;
+  for (auto& [name, entry] : registry) {
+    priorities[name] = entry.priority;
+    if (name != cudf_velox::kGpuSfiEvaluatorName) {
+      entry.priority = 0;
+    }
+  }
+  SCOPE_EXIT {
+    for (const auto& [name, priority] : priorities) {
+      registry.at(name).priority = priority;
+    }
+  };
+
+  // All 27 combinations of null, false and true over three columns.
+  const std::vector<std::optional<bool>> values{std::nullopt, false, true};
+  std::vector<std::optional<bool>> a;
+  std::vector<std::optional<bool>> b;
+  std::vector<std::optional<bool>> c;
+  for (const auto& x : values) {
+    for (const auto& y : values) {
+      for (const auto& z : values) {
+        a.push_back(x);
+        b.push_back(y);
+        c.push_back(z);
+      }
+    }
+  }
+
+  // Kleene conjunction and disjunction, from the definition.
+  auto kleeneAnd = [](std::optional<bool> left, std::optional<bool> right) {
+    if (left == false || right == false) {
+      return std::optional<bool>{false};
+    }
+    if (!left.has_value() || !right.has_value()) {
+      return std::optional<bool>{};
+    }
+    return std::optional<bool>{true};
+  };
+  auto kleeneOr = [](std::optional<bool> left, std::optional<bool> right) {
+    if (left == true || right == true) {
+      return std::optional<bool>{true};
+    }
+    if (!left.has_value() || !right.has_value()) {
+      return std::optional<bool>{};
+    }
+    return std::optional<bool>{false};
+  };
+
+  std::vector<std::optional<bool>> conjunction;
+  std::vector<std::optional<bool>> disjunction;
+  std::vector<std::optional<bool>> negation;
+  std::vector<bool> isNull;
+  for (size_t i = 0; i < a.size(); ++i) {
+    conjunction.push_back(kleeneAnd(kleeneAnd(a[i], b[i]), c[i]));
+    disjunction.push_back(kleeneOr(kleeneOr(a[i], b[i]), c[i]));
+    negation.push_back(
+        a[i].has_value() ? std::optional<bool>{!*a[i]} : std::nullopt);
+    isNull.push_back(!a[i].has_value());
+  }
+
+  auto data = makeRowVector(
+      {makeNullableFlatVector<bool>(a),
+       makeNullableFlatVector<bool>(b),
+       makeNullableFlatVector<bool>(c)});
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .project(
+              {"c0 AND c1 AND c2", "c0 OR c1 OR c2", "NOT c0", "c0 IS NULL"})
+          .planNode();
+  auto expected = makeRowVector(
+      {makeNullableFlatVector<bool>(conjunction),
+       makeNullableFlatVector<bool>(disjunction),
+       makeNullableFlatVector<bool>(negation),
+       makeFlatVector<bool>(isNull)});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// The bitwise functions take every integral type, as on the CPU: a narrow
+// argument is not widened to BIGINT first, and a shift keeps its type.
+TEST_F(CudfFilterProjectTest, bitwiseOverNarrowIntegers) {
+  auto data = makeRowVector(
+      {makeFlatVector<int8_t>({-1, 12, 127}),
+       makeFlatVector<int8_t>({10, -7, 1}),
+       makeFlatVector<int16_t>({1, -2, 16'384})});
+  parse::ParseOptions options;
+  options.parseIntegerAsBigint = false;
+  auto plan = PlanBuilder()
+                  .setParseOptions(options)
+                  .values({data})
+                  .project(
+                      {"bitwise_and(c0, c1)",
+                       "bitwise_not(c0)",
+                       "bitwise_left_shift(c2, 1)"})
+                  .planNode();
+  auto expected = makeRowVector(
+      {makeFlatVector<int64_t>({10, 8, 1}),
+       makeFlatVector<int64_t>({0, -13, -128}),
+       makeFlatVector<int16_t>({2, -4, -32'768})});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
 TEST_F(CudfFilterProjectTest, yearFunction) {
   // Update row type to use TIMESTAMP directly
   auto rowType =
@@ -1001,6 +1129,72 @@ TEST_F(CudfFilterProjectTest, timestampLiteralComparisonsAcrossUnits) {
       assertFilterIds(vectors, testCase.filter, testCase.expectedIds);
     }
   }
+}
+
+// TIMESTAMP WITH TIME ZONE packs UTC millis over a zone key in one int64, and
+// two values naming the same instant in different zones compare equal. cuDF
+// sees the column as INT64, so an evaluator that compares or casts the number
+// answers for the packed bits; these expressions have to run on the CPU.
+TEST_F(CudfFilterProjectTest, timestampWithTimeZoneExpressionsRunOnCpu) {
+  const auto losAngeles = tz::getTimeZoneID("America/Los_Angeles");
+  const auto utc = tz::getTimeZoneID("UTC");
+  // The same instants in two zones, in both orders since the zone keys sort
+  // one way, one row where the instants differ, and a null.
+  auto data = makeRowVector(
+      {"c0", "c1"},
+      {makeNullableFlatVector<int64_t>(
+           {pack(0, losAngeles),
+            pack(1'000, losAngeles),
+            pack(-1'000, losAngeles),
+            pack(1'700'000'000'000, losAngeles),
+            pack(5'000, utc),
+            pack(1'000, losAngeles),
+            std::nullopt},
+           TIMESTAMP_WITH_TIME_ZONE()),
+       makeNullableFlatVector<int64_t>(
+           {pack(0, utc),
+            pack(1'000, utc),
+            pack(-1'000, utc),
+            pack(1'700'000'000'000, utc),
+            pack(5'000, losAngeles),
+            pack(2'000, utc),
+            pack(0, utc)},
+           TIMESTAMP_WITH_TIME_ZONE())});
+
+  // The operator declines these expressions at plan time, which is observable
+  // only when the plan may continue on the CPU.
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousFallback = config.allowCpuFallback;
+  SCOPE_EXIT {
+    config.allowCpuFallback = previousFallback;
+  };
+  config.allowCpuFallback = true;
+
+  for (const auto& projection :
+       {"c0 = c1",
+        "c0 <> c1",
+        "c0 < c1",
+        "c0 <= c1",
+        "c0 > c1",
+        "c0 >= c1",
+        "c0 between c1 and c1",
+        "cast(c0 as varchar)",
+        "cast(c0 as timestamp)"}) {
+    SCOPED_TRACE(projection);
+    assertProjectMatchesVelox({data}, {projection});
+  }
+
+  for (const auto& filter : {"c0 = c1", "c0 between c1 and c1"}) {
+    SCOPED_TRACE(filter);
+    assertFilterMatchesVelox({data}, filter, {"c0", "c1"});
+  }
+
+  // Presto has no cast from TIMESTAMP WITH TIME ZONE to BIGINT, so the plan
+  // reports the CPU's error rather than handing back the packed bits.
+  auto plan =
+      PlanBuilder().values({data}).project({"cast(c0 as bigint)"}).planNode();
+  VELOX_ASSERT_THROW(
+      runPlan(plan), "Cannot cast TIMESTAMP WITH TIME ZONE to BIGINT");
 }
 
 TEST_F(CudfFilterProjectTest, dateLiteralComparisons) {
@@ -2019,13 +2213,24 @@ TEST_F(CudfFilterProjectTest, round) {
              .planNode();
   AssertQueryBuilder(plan).assertResults(data);
 
+  // Presto's round returns an integral argument unchanged for negative
+  // digits. GPU SFI runs Velox's own body; the function tier, which runs when
+  // GPU SFI is outranked, has to agree.
   plan = PlanBuilder()
              .setParseOptions(options)
              .values({data})
              .project({"round(c0, -3) as c1"})
              .planNode();
-  auto expected = makeRowVector({makeFlatVector<int64_t>({4000, 456789000})});
-  AssertQueryBuilder(plan).assertResults(expected);
+  AssertQueryBuilder(plan).assertResults(data);
+
+  auto& gpuSfi = cudf_velox::getCudfExpressionEvaluatorRegistry().at(
+      cudf_velox::kGpuSfiEvaluatorName);
+  const auto gpuSfiPriority = gpuSfi.priority;
+  SCOPE_EXIT {
+    gpuSfi.priority = gpuSfiPriority;
+  };
+  gpuSfi.priority = 0;
+  AssertQueryBuilder(plan).assertResults(data);
 }
 
 TEST_F(CudfFilterProjectTest, roundDecimal) {
