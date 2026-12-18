@@ -427,9 +427,13 @@ TEST_F(DateTimeFunctionsTest, dayOfXxxSignatures) {
   for (const auto& name : {"day", "day_of_month"}) {
     SCOPED_TRACE(name);
     auto signatures = getSignatureStrings(name);
-    ASSERT_EQ(4, signatures.size());
+    ASSERT_EQ(5, signatures.size());
 
     ASSERT_EQ(1, signatures.count("(timestamp with time zone) -> bigint"));
+    ASSERT_EQ(
+        1,
+        signatures.count(
+            "(timestamp with time zone,constant varchar) -> bigint"));
     ASSERT_EQ(1, signatures.count("(date) -> bigint"));
     ASSERT_EQ(1, signatures.count("(timestamp) -> bigint"));
     ASSERT_EQ(1, signatures.count("(interval day to second) -> bigint"));
@@ -438,9 +442,13 @@ TEST_F(DateTimeFunctionsTest, dayOfXxxSignatures) {
   for (const auto& name : {"day_of_year", "doy", "day_of_week", "dow"}) {
     SCOPED_TRACE(name);
     auto signatures = getSignatureStrings(name);
-    ASSERT_EQ(3, signatures.size());
+    ASSERT_EQ(4, signatures.size());
 
     ASSERT_EQ(1, signatures.count("(timestamp with time zone) -> bigint"));
+    ASSERT_EQ(
+        1,
+        signatures.count(
+            "(timestamp with time zone,constant varchar) -> bigint"));
     ASSERT_EQ(1, signatures.count("(date) -> bigint"));
     ASSERT_EQ(1, signatures.count("(timestamp) -> bigint"));
   }
@@ -1108,6 +1116,86 @@ TEST_F(DateTimeFunctionsTest, hourInZone) {
       "Unknown time zone: 'Mars/Olympus'");
 }
 
+TEST_F(DateTimeFunctionsTest, fieldsInZone) {
+  // Instants labeled New York; the zone argument decides the result.
+  // 2027-01-01 03:30:45.123 UTC is 2026-12-31 19:30:45 in Los Angeles and
+  // 2027-01-01 09:00:45 in Kolkata.
+  const auto newYear =
+      packTimestampWithTimeZone(1'798'774'245'123, "America/New_York");
+  // 2027-01-04 03:30 UTC is the Monday of ISO week 1 of 2027 in UTC and
+  // Kolkata, and the Sunday of ISO week 53 of 2026 in Los Angeles.
+  const auto firstMonday =
+      packTimestampWithTimeZone(1'799'033'400'123, "America/New_York");
+
+  struct TestCase {
+    std::string_view function;
+    int64_t timestampWithTimezone;
+    int64_t utc;
+    int64_t losAngeles;
+    int64_t kolkata;
+  };
+  const std::vector<TestCase> testCases{
+      {"year", newYear, 2027, 2026, 2027},
+      {"quarter", newYear, 1, 4, 1},
+      {"month", newYear, 1, 12, 1},
+      {"day", newYear, 1, 31, 1},
+      {"day_of_month", newYear, 1, 31, 1},
+      {"day_of_week", newYear, 5, 4, 5},
+      {"dow", newYear, 5, 4, 5},
+      {"day_of_year", newYear, 1, 365, 1},
+      {"doy", newYear, 1, 365, 1},
+      {"minute", newYear, 30, 30, 0},
+      {"second", newYear, 45, 45, 45},
+      {"millisecond", newYear, 123, 123, 123},
+      {"week", firstMonday, 1, 53, 1},
+      {"week_of_year", firstMonday, 1, 53, 1},
+      {"year_of_week", firstMonday, 2027, 2026, 2027},
+      {"yow", firstMonday, 2027, 2026, 2027},
+  };
+
+  testAllTimestampModes([&] {
+    for (const auto& testCase : testCases) {
+      SCOPED_TRACE(testCase.function);
+      const auto field = [&](std::string_view zone) {
+        return evaluateOnce<int64_t>(
+            fmt::format("{}(c0, '{}')", testCase.function, zone),
+            TIMESTAMP_WITH_TIME_ZONE(),
+            std::optional(testCase.timestampWithTimezone));
+      };
+      EXPECT_EQ(testCase.utc, field("UTC"));
+      EXPECT_EQ(testCase.losAngeles, field("America/Los_Angeles"));
+      EXPECT_EQ(testCase.kolkata, field("Asia/Kolkata"));
+    }
+
+    const auto lastDayOfMonth = [&](std::string_view zone) {
+      return evaluateOnce<int32_t>(
+          fmt::format("last_day_of_month(c0, '{}')", zone),
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(newYear));
+    };
+    EXPECT_EQ(parseDate("2027-01-31"), lastDayOfMonth("UTC"));
+    EXPECT_EQ(parseDate("2026-12-31"), lastDayOfMonth("America/Los_Angeles"));
+
+    const auto toIso8601 = [&](std::string_view zone) {
+      return evaluateOnce<std::string>(
+          fmt::format("to_iso8601(c0, '{}')", zone),
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(newYear));
+    };
+    EXPECT_EQ("2027-01-01T03:30:45.123Z", toIso8601("UTC"));
+    EXPECT_EQ(
+        "2026-12-31T19:30:45.123-08:00", toIso8601("America/Los_Angeles"));
+    EXPECT_EQ("2027-01-01T09:00:45.123+05:30", toIso8601("Asia/Kolkata"));
+  });
+
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<int64_t>(
+          "millisecond(c0, 'Mars/Olympus')",
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(newYear)),
+      "Unknown time zone: 'Mars/Olympus'");
+}
+
 TEST_F(DateTimeFunctionsTest, zoneArgumentMustBeConstant) {
   const auto data = makeRowVector({
       makeFlatVector<int64_t>(
@@ -1118,6 +1206,21 @@ TEST_F(DateTimeFunctionsTest, zoneArgumentMustBeConstant) {
        std::vector<std::pair<std::string, int>>{
            {"date(c0, c1)", 2},
            {"hour(c0, c1)", 2},
+           {"year(c0, c1)", 2},
+           {"quarter(c0, c1)", 2},
+           {"month(c0, c1)", 2},
+           {"week(c0, c1)", 2},
+           {"year_of_week(c0, c1)", 2},
+           {"day(c0, c1)", 2},
+           {"day_of_week(c0, c1)", 2},
+           {"day_of_year(c0, c1)", 2},
+           {"minute(c0, c1)", 2},
+           {"second(c0, c1)", 2},
+           {"millisecond(c0, c1)", 2},
+           {"last_day_of_month(c0, c1)", 2},
+           {"to_iso8601(c0, c1)", 2},
+           {"date_add('day', 1, c0, c1)", 4},
+           {"date_diff('day', c0, c0, c1)", 4},
            {"date_trunc('day', c0, c1)", 3},
            {"date_format(c0, '%H', c1)", 3},
            {"format_datetime(c0, 'HH', c1)", 3}}) {
@@ -3998,6 +4101,38 @@ TEST_F(DateTimeFunctionsTest, dateAddHourTimestampWithTimezoneFallback) {
               TimestampWithTimezone(1'710'014'400'000, "+05:30"))));
 }
 
+TEST_F(DateTimeFunctionsTest, dateAddInZone) {
+  // Day and longer units add on the calendar of the zone argument; the result
+  // is labeled with that zone. 2027-03-14 06:30 UTC is 03-13 22:30 in Los
+  // Angeles, the evening before it skips 02:xx.
+  testAllTimestampModes([&] {
+    const auto dateAdd = [&](std::string_view unit, std::string_view zone) {
+      return evaluateOnce<int64_t>(
+          fmt::format("date_add('{}', 1, c0, '{}')", unit, zone),
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(
+              packTimestampWithTimeZone(1'805'005'800'000, "Asia/Kolkata")));
+    };
+    // 03-14 22:30 in Los Angeles is 23 hours later.
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'805'088'600'000, "America/Los_Angeles"),
+        dateAdd("day", "America/Los_Angeles"));
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'805'092'200'000, "UTC"),
+        dateAdd("day", "UTC"));
+    // 04-13 22:30 in Los Angeles is 04-14 05:30 UTC.
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'807'680'600'000, "America/Los_Angeles"),
+        dateAdd("month", "America/Los_Angeles"));
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'807'684'200'000, "UTC"),
+        dateAdd("month", "UTC"));
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'805'009'400'000, "America/Los_Angeles"),
+        dateAdd("hour", "America/Los_Angeles"));
+  });
+}
+
 TEST_F(DateTimeFunctionsTest, dateAddTime) {
   const auto dateAdd = [&](const std::string& unit,
                            std::optional<int32_t> value,
@@ -4825,6 +4960,30 @@ TEST_F(DateTimeFunctionsTest, dateDiffDayTimestampWithTimezoneSpringForward) {
       TimestampWithTimezone::pack(
           TimestampWithTimezone(1'710'057'600'000, "UTC")));
   EXPECT_EQ(1, result);
+}
+
+TEST_F(DateTimeFunctionsTest, dateDiffInZone) {
+  // 2027-03-14 06:30 UTC to 2027-03-15 05:30 UTC spans 23 hours: one calendar
+  // day in Los Angeles, which skips 02:xx in between, and none in UTC. The
+  // labels play no part.
+  const auto from =
+      packTimestampWithTimeZone(1'805'005'800'000, "America/New_York");
+  const auto to = packTimestampWithTimeZone(1'805'088'600'000, "Asia/Kolkata");
+
+  testAllTimestampModes([&] {
+    const auto dateDiff = [&](std::string_view unit, std::string_view zone) {
+      return evaluateOnce<int64_t>(
+          fmt::format("date_diff('{}', c0, c1, '{}')", unit, zone),
+          makeRowVector({
+              makeFlatVector<int64_t>({from}, TIMESTAMP_WITH_TIME_ZONE()),
+              makeFlatVector<int64_t>({to}, TIMESTAMP_WITH_TIME_ZONE()),
+          }));
+    };
+    EXPECT_EQ(1, dateDiff("day", "America/Los_Angeles"));
+    EXPECT_EQ(0, dateDiff("day", "UTC"));
+    EXPECT_EQ(23, dateDiff("hour", "America/Los_Angeles"));
+    EXPECT_EQ(23, dateDiff("hour", "UTC"));
+  });
 }
 
 TEST_F(DateTimeFunctionsTest, parseDatetimeRoundtrip) {
