@@ -78,6 +78,7 @@
 
 #include <cuda/std/chrono>
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -335,6 +336,14 @@ const CudfExpressionEvaluatorEntry* findBestEvaluator(
   return best;
 }
 
+size_t countNonConstantOrNullInputs(const core::TypedExprPtr& expr) {
+  return std::ranges::count_if(
+      expr->inputs(), [](const core::TypedExprPtr& input) {
+        return !input->isConstantKind() ||
+            input->asUnchecked<core::ConstantTypedExpr>()->isNull();
+      });
+}
+
 #ifdef VELOX_ENABLE_CUVS_DISTANCE
 bool containsVectorDistanceCall(const core::TypedExprPtr& expr) {
   if (expr->isCallKind()) {
@@ -369,12 +378,7 @@ bool vectorDistanceNeedsCpu(const core::TypedExprPtr& expr) {
         std::any_of(
                inputs.begin() + 1, inputs.end(), containsVectorDistanceCall);
   }
-  size_t nonConstantOrNullInputs{0};
-  for (const auto& input : inputs) {
-    nonConstantOrNullInputs += !input->isConstantKind() ||
-        input->asUnchecked<core::ConstantTypedExpr>()->isNull();
-  }
-  return nonConstantOrNullInputs >= 2 &&
+  return countNonConstantOrNullInputs(expr) >= 2 &&
       std::ranges::any_of(inputs, containsVectorDistanceCall);
 }
 
@@ -418,12 +422,8 @@ bool castFromVarcharNeedsCpu(const core::TypedExprPtr& expr) {
   if (!expr->isCallKind()) {
     return false;
   }
-  size_t nonConstantOrNullInputs{0};
-  for (const auto& input : expr->inputs()) {
-    nonConstantOrNullInputs += !input->isConstantKind() ||
-        input->asUnchecked<core::ConstantTypedExpr>()->isNull();
-  }
-  return nonConstantOrNullInputs >= 2 && containsFailingCastFromVarchar(expr);
+  return countNonConstantOrNullInputs(expr) >= 2 &&
+      containsFailingCastFromVarchar(expr);
 }
 
 // Recursively checks that some cuDF evaluator supports every node with the
