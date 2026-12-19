@@ -73,36 +73,36 @@ for :doc:`all <functions/spark/coverage>` functions.
     ==================================================  ==================================================  ==================================================  ==  ==================================================  ==  ==================================================
     Scalar Functions                                                                                                                                                Aggregate Functions                                     Window Functions
     ==========================================================================================================================================================  ==  ==================================================  ==  ==================================================
-    :spark:func:`abs`                                   :spark:func:`elt`                                   :spark:func:`random`                                    :spark:func:`approx_percentile`                         :spark:func:`dense_rank`
-    :spark:func:`acos`                                  :spark:func:`empty2null`                            :spark:func:`randstr`                                   :spark:func:`avg`                                       :spark:func:`nth_value`
-    :spark:func:`acosh`                                 :spark:func:`encode`                                :spark:func:`read_side_padding`                         :spark:func:`bit_and`                                   :spark:func:`ntile`
-    :spark:func:`add`                                   :spark:func:`endswith`                              :spark:func:`regexp_extract`                            :spark:func:`bit_or`                                    :spark:func:`rank`
-    :spark:func:`add_deny_precision_loss`               :spark:func:`equalnullsafe`                         :spark:func:`regexp_extract_all`                        :spark:func:`bit_xor`                                   :spark:func:`row_number`
-    :spark:func:`add_months`                            :spark:func:`equalto`                               :spark:func:`regexp_instr`                              :spark:func:`bitmap_construct_agg`
-    :spark:func:`aggregate`                             :spark:func:`exists`                                :spark:func:`regexp_replace`                            :spark:func:`bitmap_or_agg`
-    :spark:func:`array`                                 :spark:func:`exp`                                   :spark:func:`remainder`                                 :spark:func:`bloom_filter_agg`
-    :spark:func:`array_append`                          :spark:func:`expm1`                                 :spark:func:`repeat`                                    :spark:func:`collect_list`
-    :spark:func:`array_compact`                         :spark:func:`factorial`                             :spark:func:`replace`                                   :spark:func:`collect_set`
-    :spark:func:`array_contains`                        :spark:func:`filter`                                :spark:func:`reverse`                                   :spark:func:`corr`
-    :spark:func:`array_distinct`                        :spark:func:`find_in_set`                           :spark:func:`right`                                     :spark:func:`covar_samp`
-    :spark:func:`array_except`                          :spark:func:`flatten`                               :spark:func:`rint`                                      :spark:func:`first`
-    :spark:func:`array_insert`                          :spark:func:`floor`                                 :spark:func:`rlike`                                     :spark:func:`first_ignore_null`
-    :spark:func:`array_intersect`                       :spark:func:`forall`                                :spark:func:`round`                                     :spark:func:`kurtosis`
-    :spark:func:`array_join`                            :spark:func:`format_number`                         :spark:func:`rpad`                                      :spark:func:`last`
-    :spark:func:`array_max`                             :spark:func:`from_unixtime`                         :spark:func:`rtrim`                                     :spark:func:`last_ignore_null`
-    :spark:func:`array_min`                             :spark:func:`from_utc_timestamp`                    :spark:func:`sec`                                       :spark:func:`max`
-    :spark:func:`array_position`                        :spark:func:`get`                                   :spark:func:`second`                                    :spark:func:`max_by`
-    :spark:func:`array_prepend`                         :spark:func:`get_json_object`                       :spark:func:`sequence`                                  :spark:func:`min`
-    :spark:func:`array_remove`                          :spark:func:`get_timestamp`                         :spark:func:`sha1`                                      :spark:func:`min_by`
-    :spark:func:`array_repeat`                          :spark:func:`greaterthan`                           :spark:func:`sha2`                                      :spark:func:`mode`
-    :spark:func:`array_sort`                            :spark:func:`greaterthanorequal`                    :spark:func:`shiftleft`                                 :spark:func:`regr_replacement`
-    :spark:func:`array_sort_desc`                       :spark:func:`greatest`                              :spark:func:`shiftright`                                :spark:func:`skewness`
-    :spark:func:`array_union`                           :spark:func:`hash`                                  :spark:func:`shiftrightunsigned`                        :spark:func:`stddev`
-    :spark:func:`arrays_overlap`                        :spark:func:`hash_with_seed`                        :spark:func:`shuffle`                                   :spark:func:`stddev_samp`
-    :spark:func:`arrays_zip`                            :spark:func:`hex`                                   :spark:func:`sign`                                      :spark:func:`sum`
-    :spark:func:`ascii`                                 :spark:func:`hour`                                  :spark:func:`sin`                                       :spark:func:`var_samp`
-    :spark:func:`asin`                                  :spark:func:`hypot`                                 :spark:func:`sinh`                                      :spark:func:`variance`
-    :spark:func:`asinh`                                 :spark:func:`initcap`                               :spark:func:`size`
+    :spark:func:`abs`                                   :spark:func:`elt`                                   :spark:func:`random`                                    :spark:func:`approx_count_distinct_for_intervals`       :spark:func:`dense_rank`
+    :spark:func:`acos`                                  :spark:func:`empty2null`                            :spark:func:`randstr`                                   :spark:func:`approx_percentile`                         :spark:func:`nth_value`
+    :spark:func:`acosh`                                 :spark:func:`encode`                                :spark:func:`read_side_padding`                         :spark:func:`avg`                                       :spark:func:`ntile`
+    :spark:func:`add`                                   :spark:func:`endswith`                              :spark:func:`regexp_extract`                            :spark:func:`bit_and`                                   :spark:func:`rank`
+    :spark:func:`add_deny_precision_loss`               :spark:func:`equalnullsafe`                         :spark:func:`regexp_extract_all`                        :spark:func:`bit_or`                                    :spark:func:`row_number`
+    :spark:func:`add_months`                            :spark:func:`equalto`                               :spark:func:`regexp_instr`                              :spark:func:`bit_xor`
+    :spark:func:`aggregate`                             :spark:func:`exists`                                :spark:func:`regexp_replace`                            :spark:func:`bitmap_construct_agg`
+    :spark:func:`array`                                 :spark:func:`exp`                                   :spark:func:`remainder`                                 :spark:func:`bitmap_or_agg`
+    :spark:func:`array_append`                          :spark:func:`expm1`                                 :spark:func:`repeat`                                    :spark:func:`bloom_filter_agg`
+    :spark:func:`array_compact`                         :spark:func:`factorial`                             :spark:func:`replace`                                   :spark:func:`collect_list`
+    :spark:func:`array_contains`                        :spark:func:`filter`                                :spark:func:`reverse`                                   :spark:func:`collect_set`
+    :spark:func:`array_distinct`                        :spark:func:`find_in_set`                           :spark:func:`right`                                     :spark:func:`corr`
+    :spark:func:`array_except`                          :spark:func:`flatten`                               :spark:func:`rint`                                      :spark:func:`covar_samp`
+    :spark:func:`array_insert`                          :spark:func:`floor`                                 :spark:func:`rlike`                                     :spark:func:`first`
+    :spark:func:`array_intersect`                       :spark:func:`forall`                                :spark:func:`round`                                     :spark:func:`first_ignore_null`
+    :spark:func:`array_join`                            :spark:func:`format_number`                         :spark:func:`rpad`                                      :spark:func:`kurtosis`
+    :spark:func:`array_max`                             :spark:func:`from_unixtime`                         :spark:func:`rtrim`                                     :spark:func:`last`
+    :spark:func:`array_min`                             :spark:func:`from_utc_timestamp`                    :spark:func:`sec`                                       :spark:func:`last_ignore_null`
+    :spark:func:`array_position`                        :spark:func:`get`                                   :spark:func:`second`                                    :spark:func:`max`
+    :spark:func:`array_prepend`                         :spark:func:`get_json_object`                       :spark:func:`sequence`                                  :spark:func:`max_by`
+    :spark:func:`array_remove`                          :spark:func:`get_timestamp`                         :spark:func:`sha1`                                      :spark:func:`min`
+    :spark:func:`array_repeat`                          :spark:func:`greaterthan`                           :spark:func:`sha2`                                      :spark:func:`min_by`
+    :spark:func:`array_sort`                            :spark:func:`greaterthanorequal`                    :spark:func:`shiftleft`                                 :spark:func:`mode`
+    :spark:func:`array_sort_desc`                       :spark:func:`greatest`                              :spark:func:`shiftright`                                :spark:func:`regr_replacement`
+    :spark:func:`array_union`                           :spark:func:`hash`                                  :spark:func:`shiftrightunsigned`                        :spark:func:`skewness`
+    :spark:func:`arrays_overlap`                        :spark:func:`hash_with_seed`                        :spark:func:`shuffle`                                   :spark:func:`stddev`
+    :spark:func:`arrays_zip`                            :spark:func:`hex`                                   :spark:func:`sign`                                      :spark:func:`stddev_samp`
+    :spark:func:`ascii`                                 :spark:func:`hour`                                  :spark:func:`sin`                                       :spark:func:`sum`
+    :spark:func:`asin`                                  :spark:func:`hypot`                                 :spark:func:`sinh`                                      :spark:func:`var_samp`
+    :spark:func:`asinh`                                 :spark:func:`initcap`                               :spark:func:`size`                                      :spark:func:`variance`
     :spark:func:`assert_not_null`                       :spark:func:`instr`                                 :spark:func:`slice`
     :spark:func:`atan`                                  :spark:func:`isnan`                                 :spark:func:`sort_array`
     :spark:func:`atan2`                                 :spark:func:`isnotnull`                             :spark:func:`soundex`
