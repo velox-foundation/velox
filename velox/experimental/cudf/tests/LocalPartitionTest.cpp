@@ -174,6 +174,60 @@ TEST_F(LocalPartitionTest, partition) {
       queryBuilder.assertResults("SELECT c0, max(c0) FROM tmp GROUP BY 1");
 }
 
+TEST_F(LocalPartitionTest, hashJoinBuildKeepsWholeBatches) {
+  auto probe = makeRowVector({"pk"}, {makeFlatSequence<int32_t>(0, 1'000)});
+  auto build = makeRowVector(
+      {"k", "v"},
+      {makeFlatVector<int32_t>(
+           1'000, [](auto row) { return row; }, nullEvery(3)),
+       makeFlatSequence<int32_t>(0, 1'000)});
+  createDuckDbTable("p", {probe});
+  createDuckDbTable("b", {build});
+
+  PlanBuilder builder;
+  auto buildPlan = builder.newPlan()
+                       .values({build})
+                       .localPartition({"k"})
+                       .filter("v > 10")
+                       .project({"k", "v + 1 AS v"})
+                       .planNode();
+  auto plan = builder.values({probe})
+                  .localPartition({"pk"})
+                  .hashJoin({"pk"}, {"k"}, buildPlan, "", {"pk", "v"})
+                  .planNode();
+  AssertQueryBuilder query(plan, duckDbQueryRunner_);
+  const auto task =
+      query.maxDrivers(4)
+          .config(core::QueryConfig::kMaxLocalExchangePartitionCount, "4")
+          .assertResults(
+              "SELECT pk, v + 1 FROM p JOIN b ON pk = k WHERE v > 10");
+  int64_t buildBatches = 0;
+  int64_t dropped = 0;
+  int64_t probeBatches = 0;
+  for (const auto& pipeline : task->taskStats().pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      if (op.operatorType == "CudfHashJoinBuild") {
+        EXPECT_EQ(op.numDrivers, 4);
+        buildBatches += op.inputVectors;
+        auto it = op.runtimeStats.find("droppedNullKeyRows");
+        if (it != op.runtimeStats.end()) {
+          dropped += it->second.sum;
+        }
+      } else if (op.operatorType == "CudfHashJoinProbe") {
+        EXPECT_EQ(op.numDrivers, 4);
+        probeBatches += op.inputVectors;
+      }
+    }
+  }
+  // The build consumes the producer's single batch. The probe still sees
+  // the hash partition's four batches, one per local driver.
+  EXPECT_EQ(buildBatches, 1);
+  EXPECT_EQ(probeBatches, 4);
+  // One build batch already fits. A parallel exchange alone does not
+  // justify copying the rows with non-null keys.
+  EXPECT_EQ(dropped, 0);
+}
+
 TEST_F(LocalPartitionTest, hashAfterRemoteHashUsesAllLocalDrivers) {
   // Model remote cuDF partitioning before the local exchange. Repeated keys
   // also verify that local routing preserves grouping correctness.

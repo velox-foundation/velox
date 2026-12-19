@@ -61,11 +61,17 @@ class CudfHashJoinBuild : public CudfJoinBuild {
       std::shared_ptr<const core::HashJoinNode> joinNode);
 
  protected:
-  void recordInputStats(const CudfVector& input) override;
+  bool shouldSkipInput(const CudfVector& input) override;
   void buildAndPublish(std::vector<CudfVectorPtr> inputs) override;
 
  private:
+  void maybeCombineBuildTables(
+      std::vector<std::unique_ptr<cudf::table>>& tables,
+      cuda::stream_ref stream);
+
   std::shared_ptr<const core::HashJoinNode> joinNode_;
+  std::vector<cudf::size_type> buildKeyIndices_;
+  const bool canDropNullKeys_;
 };
 
 /**
