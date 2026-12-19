@@ -3725,6 +3725,31 @@ TEST_F(CastExprTest, varcharToTimeCast) {
   }
 
   {
+    // Test that a long fraction is rejected without overflowing. Also test
+    // that an empty fraction and a sign in any field are rejected.
+    auto castExpr = makeCastExpr(
+        std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "c0"),
+        TIME(),
+        false);
+    const std::vector<std::pair<std::string, std::string>> invalid{
+        {"12:30:45.12345678901234567890",
+         "fractional precision exceeds 3 digits"},
+        {"12:30:45.", "fractional seconds incomplete"},
+        {"-0:30", "failed to parse hour"},
+        {"12:-0", "failed to parse minute"},
+        {"12:30:-0", "failed to parse second"},
+        {"12:30:45.-0", "failed to parse fractional seconds"},
+    };
+    for (const auto& [value, reason] : invalid) {
+      SCOPED_TRACE(value);
+      VELOX_ASSERT_THROW(
+          evaluate(
+              castExpr, makeRowVector({makeFlatVector<std::string>({value})})),
+          fmt::format("Invalid time format: {}", reason));
+    }
+  }
+
+  {
     // Test timezone-aware VARCHAR to TIME casting with America/Los_Angeles
     // timezone When casting VARCHAR to TIME, the string is interpreted as local
     // time and converted to UTC (the reverse of TIME to VARCHAR)

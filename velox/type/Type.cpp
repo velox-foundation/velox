@@ -1871,12 +1871,16 @@ int64_t TimeMilliPrecisionType::valueToTime(
 
 int64_t TimeMicroPrecisionUtcType::valueToTime(
     StringView timeStr,
-    bool requireSeconds) const {
+    bool requireSeconds,
+    bool truncateExtraFractionalDigits,
+    bool allowEmptyFraction) const {
   auto componentsResult = util::parseTimeComponents(
       timeStr.data(),
       timeStr.size(),
       requireSeconds,
-      TimePrecision::kMicroseconds);
+      TimePrecision::kMicroseconds,
+      truncateExtraFractionalDigits,
+      allowEmptyFraction);
   if (componentsResult.hasError()) {
     VELOX_USER_FAIL("{}", componentsResult.error().message());
   }

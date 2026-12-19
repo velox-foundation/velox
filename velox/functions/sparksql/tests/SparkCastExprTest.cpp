@@ -2086,14 +2086,24 @@ TEST_F(SparkCastExprTest, stringToTime) {
            "12:03:17.123",
            "12:03:17.123456",
            " 12:30:45 ",
-           "12:30"}),
+           "12:30",
+           // A '.' with no digits after it means zero fractional seconds.
+           "12:30:45.",
+           // Digits beyond microseconds are truncated.
+           "12:30:45.1234567",
+           "12:30:45.12345678901234567890",
+           "23:59:59.9999999"}),
       makeFlatVector<int64_t>(
           {0,
            5'400'000'000,
            43'397'123'000,
            43'397'123'456,
            45'045'000'000,
-           45'000'000'000},
+           45'000'000'000,
+           45'045'000'000,
+           45'045'123'456,
+           45'045'123'456,
+           86'399'999'999},
           TIME_MICRO_UTC()));
 
   for (const auto* value : {
@@ -2102,8 +2112,6 @@ TEST_F(SparkCastExprTest, stringToTime) {
            "12:30:60",
            "abc",
            "",
-           // TODO: Spark truncates the value to microseconds.
-           "12:30:45.1234567",
        }) {
     SCOPED_TRACE(value);
     testInvalid(
@@ -2113,6 +2121,27 @@ TEST_F(SparkCastExprTest, stringToTime) {
             "Cannot cast VARCHAR '{}' to {}",
             value,
             TIME_MICRO_UTC()->toString()));
+  }
+
+  // Digits beyond microseconds are dropped, but characters after them are
+  // still invalid. A sign is invalid in every field.
+  const std::vector<std::pair<std::string, std::string>> invalid{
+      {"12:30:45.1234567abc", "unexpected trailing characters at position 16"},
+      {"-0:30", "failed to parse hour"},
+      {"12:-0", "failed to parse minute"},
+      {"12:30:-0", "failed to parse second"},
+      {"12:30:45.-0", "failed to parse fractional seconds"},
+  };
+  for (const auto& [value, reason] : invalid) {
+    SCOPED_TRACE(value);
+    testInvalid(
+        makeFlatVector<std::string>({value}),
+        TIME_MICRO_UTC(),
+        fmt::format(
+            "Cannot cast VARCHAR '{}' to {}. Invalid time format: {}",
+            value,
+            TIME_MICRO_UTC()->toString(),
+            reason));
   }
 }
 
