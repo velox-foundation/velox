@@ -128,9 +128,9 @@ class QDigestAggResultVerifier : public ResultVerifier {
       const StringView& result,
       const StringView& altResult) {
     functions::qdigest::QuantileDigest<T, std::allocator<T>> resultDigest{
-        std::allocator<T>(), result.data()};
+        std::allocator<T>(), result.data(), result.size()};
     functions::qdigest::QuantileDigest<T, std::allocator<T>> altResultDigest{
-        std::allocator<T>(), altResult.data()};
+        std::allocator<T>(), altResult.data(), altResult.size()};
 
     for (auto quantile : kQuantiles) {
       variant resultValue = resultDigest.estimateQuantile(quantile);

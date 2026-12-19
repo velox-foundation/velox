@@ -327,7 +327,9 @@ class QuantileDigestTest : public QuantileDigestTestBase {
       }();
 
       QuantileDigest<T> digest{
-          StlAllocator<T>(allocator()), serializeStr.data()};
+          StlAllocator<T>(allocator()),
+          serializeStr.data(),
+          serializeStr.size()};
       const auto expectedData = getExpectedQuantileAtValue<T>();
 
       testQuantileAtValueWithDigest(digest, testData, expectedData, kTolerance);
@@ -547,7 +549,8 @@ class QuantileDigestTest : public QuantileDigestTestBase {
     if (mergeSerialized) {
       digest.mergeSerialized(data.data());
     } else {
-      QuantileDigest<T> digestJava{StlAllocator<T>(allocator()), data.data()};
+      QuantileDigest<T> digestJava{
+          StlAllocator<T>(allocator()), data.data(), data.size()};
       digest.testingMerge(digestJava);
     }
     std::sort(std::begin(values), std::end(values));
@@ -643,13 +646,13 @@ TEST_F(QuantileDigestTest, checkQuantilesAfterSerDe) {
   for (auto i = 1; i <= 3; ++i) {
     std::string buf(1 + digestBigint.serializedByteSize(), '\0');
     digestBigint.serialize(buf.data());
-    digestBigint =
-        QuantileDigest<int64_t>{StlAllocator<int64_t>(allocator()), buf.data()};
+    digestBigint = QuantileDigest<int64_t>{
+        StlAllocator<int64_t>(allocator()), buf.data(), buf.size()};
 
     buf.resize(1 + digestDouble.serializedByteSize(), '\0');
     digestDouble.serialize(buf.data());
-    digestDouble =
-        QuantileDigest<double>{StlAllocator<double>(allocator()), buf.data()};
+    digestDouble = QuantileDigest<double>{
+        StlAllocator<double>(allocator()), buf.data(), buf.size()};
   }
 
   std::vector<double> quantiles{
@@ -738,21 +741,25 @@ TEST_F(QuantileDigestTest, serializedMatchJava) {
     bufReal.resize(length);
     for (auto i = 1; i <= 3; ++i) {
       digestBigint = QuantileDigest<int64_t>{
-          StlAllocator<int64_t>(allocator()), bufBigint.data()};
+          StlAllocator<int64_t>(allocator()),
+          bufBigint.data(),
+          bufBigint.size()};
       bufBigint.clear();
       bufBigint.resize(1 + digestBigint.serializedByteSize(), '\0');
       length = digestBigint.serialize(bufBigint.data());
       bufBigint.resize(length);
 
       digestDouble = QuantileDigest<double>{
-          StlAllocator<double>(allocator()), bufDouble.data()};
+          StlAllocator<double>(allocator()),
+          bufDouble.data(),
+          bufDouble.size()};
       bufDouble.clear();
       bufDouble.resize(1 + digestDouble.serializedByteSize(), '\0');
       length = digestDouble.serialize(bufDouble.data());
       bufDouble.resize(length);
 
       digestReal = QuantileDigest<float>{
-          StlAllocator<float>(allocator()), bufReal.data()};
+          StlAllocator<float>(allocator()), bufReal.data(), bufReal.size()};
       bufReal.clear();
       bufReal.resize(1 + digestReal.serializedByteSize(), '\0');
       length = digestReal.serialize(bufReal.data());
@@ -828,6 +835,89 @@ TEST_F(QuantileDigestTest, mergeSerializedFullRangeReal) {
   EXPECT_EQ(1.0f, merged.estimateQuantile(0.5));
 }
 
+namespace {
+// Builds the Java serialization directly, so a test can give the deserializer
+// a tree no serializer would write.
+std::string serializeNodes(
+    const std::vector<std::tuple<int8_t, double, int64_t>>& nodes,
+    int64_t min,
+    int64_t max,
+    int32_t declaredNodeCount) {
+  std::string out;
+  auto append = [&](const auto& value) {
+    out.append(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  append(static_cast<int8_t>(0)); // version
+  append(0.01); // maxError
+  append(0.0); // alpha
+  append(static_cast<int64_t>(0)); // landmark
+  append(min);
+  append(max);
+  append(declaredNodeCount);
+  for (const auto& [structure, count, value] : nodes) {
+    append(structure);
+    append(count);
+    append(value);
+  }
+  return out;
+}
+} // namespace
+
+TEST_F(QuantileDigestTest, deserializeTooManyRoots) {
+  // Every node is childless, so each one is pushed as a new subtree root. The
+  // stack holds at most 'height' of them.
+  std::vector<std::tuple<int8_t, double, int64_t>> nodes;
+  nodes.reserve(1'000);
+  for (auto i = 0; i < 1'000; ++i) {
+    nodes.emplace_back(static_cast<int8_t>(0), 1.0, i);
+  }
+  const auto serialized = serializeNodes(
+      nodes, -(1LL << 62), 1LL << 62, static_cast<int32_t>(nodes.size()));
+
+  VELOX_ASSERT_USER_THROW(
+      (QuantileDigest<int64_t>{
+          StlAllocator<int64_t>(allocator()),
+          serialized.data(),
+          serialized.size()}),
+      "Tree is corrupted. More roots than the tree can hold");
+}
+
+TEST_F(QuantileDigestTest, deserializeMissingChild) {
+  // The first node claims a left child, but nothing precedes it.
+  const auto serialized =
+      serializeNodes({{static_cast<int8_t>(1), 1.0, 7}}, 0, 1LL << 62, 1);
+
+  VELOX_ASSERT_USER_THROW(
+      (QuantileDigest<int64_t>{
+          StlAllocator<int64_t>(allocator()),
+          serialized.data(),
+          serialized.size()}),
+      "Tree is corrupted. A node has no left child");
+}
+
+TEST_F(QuantileDigestTest, deserializeTruncated) {
+  QuantileDigest<int64_t> digest{StlAllocator<int64_t>(allocator()), 0.01};
+  digest.add(7, 1);
+  std::string serialized(digest.serializedByteSize(), '\0');
+  serialized.resize(digest.serialize(serialized.data()));
+
+  VELOX_ASSERT_USER_THROW(
+      (QuantileDigest<int64_t>{
+          StlAllocator<int64_t>(allocator()), serialized.data(), 44}),
+      "Serialized qdigest is too short for its header");
+  VELOX_ASSERT_USER_THROW(
+      (QuantileDigest<int64_t>{
+          StlAllocator<int64_t>(allocator()),
+          serialized.data(),
+          serialized.size() - 1}),
+      "Serialized qdigest is too short for its node count");
+
+  QuantileDigest<int64_t> deserialized{
+      StlAllocator<int64_t>(allocator()), serialized.data(), serialized.size()};
+  EXPECT_DOUBLE_EQ(1.0, deserialized.getCount());
+  EXPECT_EQ(7, deserialized.getMin());
+}
+
 TEST_F(QuantileDigestTest, serDeChildlessFullRangeReal) {
   // compress() folds children lighter than 1e-5 into the root, leaving a
   // full-range root without children.
@@ -840,7 +930,7 @@ TEST_F(QuantileDigestTest, serDeChildlessFullRangeReal) {
 
   // Expect a childless node to decode one level lower, matching Java.
   QuantileDigest<float> deserialized{
-      StlAllocator<float>(allocator()), serialized.data()};
+      StlAllocator<float>(allocator()), serialized.data(), serialized.size()};
   EXPECT_DOUBLE_EQ(digest.getCount(), deserialized.getCount());
   EXPECT_EQ(-1.0f, deserialized.getMin());
   EXPECT_EQ(0.0f, deserialized.getMax());
@@ -897,7 +987,9 @@ TEST_F(QuantileDigestTest, scaleMatchesJava) {
         "AK5H4XoUru8/AAAAAAAAAAAAAAAAAAAAAHjs////////hxMAAAAAAABUAAAAFAAAAAAA4HJAeOz//////38MAAAAAACAWUAa7v//////fxAAAAAAAABnQAHv//////9/IwAAAAAAwGNAGu7//////38nAAAAAAAAAAB47P//////fxAAAAAAAIBtQBTw//////9/EAAAAAAAAGFADPL//////38QAAAAAAAAb0AI8///////fyMAAAAAAAAAAAzy//////9/JwAAAAAAAHFAFPD//////38UAAAAAABgdEAg9P//////fxQAAAAAAKBzQAr2//////9/JwAAAAAAgGdAIPT//////38rAAAAAACAZEAU8P//////fxAAAAAAAMBvQAL4//////9/EAAAAAAAAHBAAPn//////38jAAAAAAAAAAAC+P//////fyUAAAAAAIBvQAL4//////9/EAAAAAAAgGlANP3//////38AAAAAAAAAAED+////////fx4AAAAAAABlQFb///////9/IgAAAAAAAHVABv7//////38nAAAAAADAckAO/P//////fysAAAAAACBxQAL4//////9/LwAAAAAAAAAAFPD//////38zAAAAAABAdEB47P//////fwgAAAAAAABNQEYAAAAAAACADAAAAAAAQF5AhwAAAAAAAIAfAAAAAAAAAAAAAAAAAAAAgAwAAAAAAABgQAABAAAAAACADAAAAAAAAGBAgAEAAAAAAIAfAAAAAAAAAAAAAQAAAAAAgCMAAAAAAAAAAAAAAAAAAACADAAAAAAAAGBAAAIAAAAAAIAMAAAAAAAAYECAAgAAAAAAgB8AAAAAAAAAAAACAAAAAACAIQAAAAAAQFtAAAIAAAAAAIAnAAAAAABgYkAAAAAAAAAAgAwAAAAAAABgQAAEAAAAAACADAAAAAAAAGBAgAQAAAAAAIAfAAAAAAAAAAAABAAAAAAAgAwAAAAAAEBZQJsFAAAAAACAIwAAAAAAQFBAAAQAAAAAAIAMAAAAAAAAYEAABgAAAAAAgAwAAAAAAABgQIAGAAAAAACAHwAAAAAAAAAAAAYAAAAAAIAMAAAAAABAV0CjBwAAAAAAgB4AAAAAAEBQQGIHAAAAAACAIwAAAAAAgFhAAAYAAAAAAIAnAAAAAACAVkAABAAAAAAAgCsAAAAAAAAAAAAAAAAAAACADAAAAAAAAGBAAAgAAAAAAIAMAAAAAAAAYECACAAAAAAAgB8AAAAAAAAAAAAIAAAAAACAIQAAAAAAwGJAAAgAAAAAAIAMAAAAAAAAYEAACgAAAAAAgAwAAAAAAABgQIAKAAAAAACAHwAAAAAAAAAAAAoAAAAAAIAQAAAAAADAYUByCwAAAAAAgCMAAAAAAIBcQAAKAAAAAACAJwAAAAAAAAAAAAgAAAAAAIAMAAAAAAAAYEAADAAAAAAAgAwAAAAAAABgQIAMAAAAAACAHwAAAAAAAAAAAAwAAAAAAIAhAAAAAADAYEAADAAAAAAAgAwAAAAAAABgQAAOAAAAAACADAAAAAAAAGBAgA4AAAAAAIAfAAAAAAAAAAAADgAAAAAAgAwAAAAAAIBfQIIPAAAAAACAIwAAAAAAQGBAAA4AAAAAAIAnAAAAAAAAAAAADAAAAAAAgCsAAAAAAIBeQAAIAAAAAACALwAAAAAAgFpAAAAAAAAAAIAMAAAAAACAXkCGEAAAAAAAgAwAAAAAAIBdQIoRAAAAAACAHgAAAAAAQGBACBEAAAAAAIAjAAAAAAAAAAAEEAAAAAAAgAwAAAAAAIBcQI4SAAAAAACAHgAAAAAAwGFAABIAAAAAAIAQAAAAAAAAYUAAEwAAAAAAgCMAAAAAAAAAAAASAAAAAACAJwAAAAAAQGFABBAAAAAAAIAzAAAAAABAVEAAAAAAAAAAgP8AAAAAAAAAAHjs//////9/";
     std::string decodedBuf = decodeBase64(encodedBuf);
     QuantileDigest<int64_t> digest{
-        StlAllocator<int64_t>(allocator()), decodedBuf.data()};
+        StlAllocator<int64_t>(allocator()),
+        decodedBuf.data(),
+        decodedBuf.size()};
 
     double scaleFactor = 2.5;
     digest.scale(scaleFactor);
@@ -919,7 +1011,9 @@ TEST_F(QuantileDigestTest, scaleMatchesJava) {
     std::string decodedBuf = decodeBase64(encodedBuf);
 
     QuantileDigest<double> digest{
-        StlAllocator<double>(allocator()), decodedBuf.data()};
+        StlAllocator<double>(allocator()),
+        decodedBuf.data(),
+        decodedBuf.size()};
 
     double scaleFactor = 2.5;
     digest.scale(scaleFactor);
@@ -940,7 +1034,7 @@ TEST_F(QuantileDigestTest, scaleMatchesJava) {
     std::string decodedBuf = decodeBase64(encodedBuf);
 
     QuantileDigest<float> digest{
-        StlAllocator<float>(allocator()), decodedBuf.data()};
+        StlAllocator<float>(allocator()), decodedBuf.data(), decodedBuf.size()};
 
     // Scale the digest
     double scaleFactor = 2.5;
