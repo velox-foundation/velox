@@ -17,6 +17,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -377,13 +379,15 @@ class SharedDictionaryWriterPolicyEncodingTest
               kDictionaryId, externalAlphabetValues, pool_.get())
         : nullptr;
     externalResolver_ = resolver;
-    return TestSharedDictionaryWriter{
-        pool_.get(),
-        writerOptions(
-            GetParam(),
-            kDictionaryId,
-            std::move(resolver),
-            std::move(valueEncodingReadFactors))};
+    auto options = writerOptions(
+        GetParam(),
+        kDictionaryId,
+        std::move(resolver),
+        std::move(valueEncodingReadFactors));
+    // These tests check encoding through the writer's policy, not the stripe
+    // decision, so a stripe keeps the dictionary however distinct its values.
+    options.integerEfficacyThreshold = std::numeric_limits<float>::infinity();
+    return TestSharedDictionaryWriter{pool_.get(), options};
   }
 
   void encodeBatch(
