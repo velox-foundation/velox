@@ -222,9 +222,14 @@ PartitionedOutput::PartitionedOutput(
       // out of the partitioned output buffer manager such as in Prestissimo,
       // the http server holds the buffers while sending the data response.
       bufferReleaseFn_([task = operatorCtx_->task()]() {}),
-      maxBufferedBytes_(ctx->task->queryCtx()
-                            ->queryConfig()
-                            .maxPartitionedOutputBufferSize()),
+      pageTargetBytes_(
+          std::clamp<uint64_t>(
+              ctx->queryConfig().maxPartitionedOutputBufferSize() /
+                  numDestinations_,
+              ctx->queryConfig().partitionedOutputSmallPages()
+                  ? 16 << 10
+                  : kMinDestinationSize,
+              1 << 20)),
       eagerFlush_(
           eagerFlush ||
           ctx->task->queryCtx()->queryConfig().partitionedOutputEagerFlush()),
@@ -434,19 +439,13 @@ RowVectorPtr PartitionedOutput::getOutput() {
   VELOX_CHECK_NOT_NULL(
       bufferManager, "DefaultOutputBufferManager was already destructed");
 
-  // Limit serialized pages to 1MB.
-  static const uint64_t kMaxPageSize = 1 << 20;
-  const uint64_t maxPageSize = std::max<uint64_t>(
-      kMinDestinationSize,
-      std::min<uint64_t>(kMaxPageSize, maxBufferedBytes_ / numDestinations_));
-
   bool workLeft;
   do {
     workLeft = false;
     for (auto& destination : destinations_) {
       bool atEnd = false;
       blockingReason_ = destination->advance(
-          maxPageSize,
+          pageTargetBytes_,
           rowSize_,
           output_,
           outputCompactRow_.get(),
