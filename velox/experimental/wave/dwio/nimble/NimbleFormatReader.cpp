@@ -86,6 +86,11 @@ testOnHost(const common::Filter& filter, uint8_t dataType, int64_t bits) {
 // dictionary of 'dataType'. Null filters need no test of values.
 bool hasAlphabetFilter(const common::Filter& filter, uint8_t dataType) {
   switch (filter.kind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case common::FilterKind::kBytesRange:
+    case common::FilterKind::kNegatedBytesRange:
+    case common::FilterKind::kBytesValues:
+    case common::FilterKind::kNegatedBytesValues:
+      return dataType == static_cast<uint8_t>(DataType::String);
     case common::FilterKind::kBigintRange:
     case common::FilterKind::kNegatedBigintRange:
     case common::FilterKind::kBigintValuesUsingBitmask:
@@ -104,15 +109,7 @@ bool hasAlphabetFilter(const common::Filter& filter, uint8_t dataType) {
 // Returns true if the device tests 'filter' on the value of each run of an
 // RLE with values of 'dataType'. Null filters need no test of values.
 bool hasRunFilter(const common::Filter& filter, uint8_t dataType) {
-  switch (filter.kind()) { // NOLINT(clang-diagnostic-switch-enum)
-    case common::FilterKind::kBytesRange:
-    case common::FilterKind::kNegatedBytesRange:
-    case common::FilterKind::kBytesValues:
-    case common::FilterKind::kNegatedBytesValues:
-      return dataType == static_cast<uint8_t>(DataType::String);
-    default:
-      return hasAlphabetFilter(filter, dataType);
-  }
+  return hasAlphabetFilter(filter, dataType);
 }
 
 } // namespace
@@ -177,8 +174,12 @@ void NimbleFormatData::bind(
     stream_ = NimbleStream{};
     return;
   }
-  NimbleStream::parse(
-      data_->data, &pool, role_ == ColumnRole::kStructNulls, stream_);
+  if (data_->parsed != nullptr) {
+    stream_ = *data_->parsed;
+  } else {
+    NimbleStream::parse(
+        data_->data, &pool, role_ == ColumnRole::kStructNulls, stream_);
+  }
   if (!stream_.decompressed.empty()) {
     // The decompressed payloads follow the stream in one device buffer.
     withDecompressed_.reserve(
@@ -229,6 +230,9 @@ void NimbleFormatData::bind(
     auto& node = stream_.nodes[nodeIdx];
     node.aux = auxSize_;
     auxSize_ += bits::roundUp(stream_.auxBytes(node), sizeof(int64_t));
+  }
+  for (const auto& [nodeIdx, owner] : sharedAlphabets_) {
+    stream_.nodes[nodeIdx].aux = stream_.nodes[owner].aux;
   }
   if (role_ == ColumnRole::kLengths) {
     lengthsAux_ = auxSize_;
@@ -332,6 +336,9 @@ int64_t NimbleFormatData::sumOfLengths(memory::MemoryPool& pool) const {
 
 void NimbleFormatData::setFilterPreparation() {
   const auto& filter = *filter_;
+  sharedAlphabets_.clear();
+  // The dictionary node with the alphabet filter of each alphabet.
+  folly::F14FastMap<int32_t, int32_t> alphabetOwners;
   for (const auto& chunk : stream_.chunks) {
     int32_t top = chunk.root;
     if (isEncoding(stream_.nodes[top], EncodingType::Nullable)) {
@@ -354,9 +361,15 @@ void NimbleFormatData::setFilterPreparation() {
           isEncoding(alphabet, EncodingType::Varint) ||
           isEncoding(alphabet, EncodingType::SimdForBitpack) ||
           isEncoding(alphabet, EncodingType::BlockBitPacking) ||
-          isEncoding(alphabet, EncodingType::BlockBitPackingV2);
+          isEncoding(alphabet, EncodingType::BlockBitPackingV2) ||
+          alphabet.encoding == ParquetEncoding::kPlainByteArray;
       if (isScalar && hasAlphabetFilter(filter, alphabet.dataType)) {
-        prepareNodes_.push_back(top);
+        const auto [it, isNew] = alphabetOwners.emplace(node.children[0], top);
+        if (isNew) {
+          prepareNodes_.push_back(top);
+        } else if (it->second != top) {
+          sharedAlphabets_.emplace_back(top, it->second);
+        }
       }
     } else if (
         isEncoding(node, EncodingType::RLE) && node.children[1] >= 0 &&
@@ -1140,6 +1153,29 @@ class NimbleRepeatedColumnReader : public RepeatedColumnReader {
 } // namespace
 
 // static
+namespace {
+
+// Throws if a scalar column of 'fileType' is read as 'requestedType'. The
+// readers decode the values of the file type. Strings and binaries have the
+// same values.
+void checkScalarType(
+    const Type& requestedType,
+    const Type& fileType,
+    const common::ScanSpec& scanSpec) {
+  if (requestedType.equivalent(fileType) ||
+      ((requestedType.isVarchar() || requestedType.isVarbinary()) &&
+       (fileType.isVarchar() || fileType.isVarbinary()))) {
+    return;
+  }
+  VELOX_NYI(
+      "Reading a column as a type other than its type in the file is not supported in the Wave reader: {} {}, file type {}",
+      scanSpec.fieldName(),
+      requestedType.toString(),
+      fileType.toString());
+}
+
+} // namespace
+
 std::unique_ptr<ColumnReader> NimbleFormatReader::build(
     const TypePtr& requestedType,
     const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
@@ -1152,6 +1188,8 @@ std::unique_ptr<ColumnReader> NimbleFormatReader::build(
   params.setNimbleType(nimbleType);
   switch (fileType->type()->kind()) { // NOLINT(clang-diagnostic-switch-enum)
     case TypeKind::BOOLEAN:
+    case TypeKind::TIMESTAMP:
+    case TypeKind::HUGEINT:
     case TypeKind::TINYINT:
     case TypeKind::SMALLINT:
     case TypeKind::INTEGER:
@@ -1161,6 +1199,7 @@ std::unique_ptr<ColumnReader> NimbleFormatReader::build(
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY:
       VELOX_CHECK(!nimbleType || nimbleType->isScalar());
+      checkScalarType(*requestedType, *fileType->type(), scanSpec);
       return std::make_unique<ColumnReader>(
           requestedType,
           fileType,

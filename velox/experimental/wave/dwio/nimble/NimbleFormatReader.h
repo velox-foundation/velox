@@ -39,6 +39,10 @@ struct NimbleStreamBytes {
   std::shared_ptr<StagedBuffers> stripeBuffers;
   /// Offset of 'data' in the buffer of 'stripeBuffers'.
   int64_t stripeOffset{0};
+  /// The chunks and encoding trees of 'data' if the producer made them, e.g.
+  /// for the pages of a Parquet column chunk. Then 'data' is not parsed as a
+  /// Nimble stream.
+  std::shared_ptr<const NimbleStream> parsed;
 };
 
 /// The streams of a Nimble stripe that a scan reads, in host memory.
@@ -210,6 +214,10 @@ class NimbleFormatData : public FormatData {
   NimbleStream stream_;
   // Nodes with a prepare op.
   std::vector<int32_t> prepareNodes_;
+  // Dictionary nodes that share the alphabet filter of an earlier dictionary
+  // node with the same alphabet, e.g. the pages of a Parquet column chunk, as
+  // {node, node with the prepare op}.
+  std::vector<std::pair<int32_t, int32_t>> sharedAlphabets_;
   // Total size of the aux data.
   int32_t auxSize_{0};
   // The chunks of 'stream_', the nodes and 'filterValues_', copied to device.

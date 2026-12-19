@@ -783,6 +783,18 @@ std::string NimbleStream::prepareFunction(int32_t nodeIdx) const {
   }
   VELOX_CHECK_LT(nodeIdx, nodes.size());
   const auto& node = nodes[nodeIdx];
+  if (node.encoding == ParquetEncoding::kRleBp) {
+    return "prepareRleBpRuns";
+  }
+  if (node.encoding == ParquetEncoding::kPlainByteArray) {
+    return "preparePlainByteArray";
+  }
+  if (node.encoding == ParquetEncoding::kDeltaBinaryPacked) {
+    return "prepareDeltaBinaryPacked";
+  }
+  if (node.encoding == ParquetEncoding::kDeltaLengthByteArray) {
+    return "prepareDeltaLengthByteArray";
+  }
   // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
   switch (static_cast<EncodingType>(node.encoding)) {
     case EncodingType::Trivial:
@@ -837,6 +849,25 @@ int32_t NimbleStream::rankBitmapSize(int32_t numRows) {
 }
 
 int32_t NimbleStream::auxBytes(const EncodingNode& node) const {
+  if (node.encoding == ParquetEncoding::kRleBp) {
+    // A run has at least one value and one byte of header.
+    const auto maxRuns = static_cast<int32_t>(std::min<int64_t>(
+        node.numRows, std::max<int64_t>(0, node.extra - node.dataOffset)));
+    return rleBpTableBytes(maxRuns);
+  }
+  if (node.encoding == ParquetEncoding::kPlainByteArray) {
+    // An offset per value and one after the last.
+    return static_cast<int32_t>((node.numRows + 1) * sizeof(int32_t));
+  }
+  if (node.encoding == ParquetEncoding::kDeltaBinaryPacked) {
+    return static_cast<int32_t>(node.numRows * sizeof(int64_t));
+  }
+  if (node.encoding == ParquetEncoding::kDeltaLengthByteArray) {
+    // The offsets as for kPlainByteArray, then the lengths as 64 bits.
+    return static_cast<int32_t>(
+        bits::roundUp((node.numRows + 1) * sizeof(int32_t), 8) +
+        node.numRows * sizeof(int64_t));
+  }
   if (isEncoding(node, EncodingType::RLE)) {
     const int32_t numRuns = nodes[node.children[0]].numRows;
     const auto ends =
