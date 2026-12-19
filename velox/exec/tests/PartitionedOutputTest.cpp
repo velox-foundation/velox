@@ -166,6 +166,105 @@ TEST_P(PartitionedOutputTest, flush) {
       static_cast<int64_t>(VectorSerde::kindByName(GetParam())));
 }
 
+TEST_P(PartitionedOutputTest, wideShuffle) {
+  // At 32 KiB of BIGINTs per destination on average, a 16 KiB target
+  // requires flushing before end of input, even at the largest jitter.
+  constexpr int32_t kDestinations = 128;
+  constexpr int32_t kBatchSize = 32'768;
+  constexpr int32_t kBatches = 16;
+  constexpr int32_t kTargetBytes = 16 << 10;
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>(kBatchSize, [](auto row) { return row; })});
+  const auto plan = PlanBuilder()
+                        .setShuffleOptions({.serdeKind = GetParam()})
+                        .values({input}, false, kBatches)
+                        .partitionedOutput({"c0"}, kDestinations)
+                        .planNode();
+  for (bool smallPages : {false, true}) {
+    SCOPED_TRACE(smallPages);
+    const auto taskId =
+        smallPages ? "local://wide-small" : "local://wide-default";
+    std::unordered_map<std::string, std::string> config{
+        {core::QueryConfig::kMaxPartitionedOutputBufferSize,
+         std::to_string(kDestinations * kTargetBytes)}};
+    if (smallPages) {
+      config[core::QueryConfig::kPartitionedOutputSmallPages] = "true";
+    }
+    auto task = Task::create(
+        taskId,
+        core::PlanFragment{plan},
+        0,
+        createQueryContext(std::move(config)),
+        Task::ExecutionMode::kParallel);
+    task->start(1);
+
+    std::vector<int32_t> counts(kBatchSize);
+    size_t largestPage{0};
+    for (int32_t destination = 0; destination < kDestinations; ++destination) {
+      const auto pages = getAllData(taskId, destination);
+      for (const auto& page : pages) {
+        largestPage = std::max(largestPage, page->computeChainDataLength());
+        const auto rows = IOBufToRowVector(
+            *page,
+            plan->outputType(),
+            *pool(),
+            getNamedVectorSerde(GetParam()));
+        const auto* keys = rows->childAt(0)->as<SimpleVector<int64_t>>();
+        for (vector_size_t row = 0; row < rows->size(); ++row) {
+          ++counts.at(keys->valueAt(row));
+        }
+      }
+    }
+    ASSERT_TRUE(TaskMonitor::waitForCompletion(*task, 10'000'000));
+    EXPECT_EQ(counts, std::vector<int32_t>(kBatchSize, kBatches));
+    if (smallPages) {
+      // Allow for 20% target jitter, the last row and page headers.
+      EXPECT_LE(largestPage, kTargetBytes * 12 / 10 + 1'024);
+    } else {
+      // With a 60 KiB floor even the smallest jitter exceeds the average
+      // payload, so at least one page holds 32 KiB of BIGINTs.
+      EXPECT_GE(largestPage, 32 << 10);
+    }
+  }
+}
+
+TEST_P(PartitionedOutputTest, deferredBroadcastWithNoReaders) {
+  // Force a flush before the end of input. Even one page would block this
+  // producer if the buffer waited for a reader to acknowledge it.
+  constexpr int32_t kRows = 32'768;
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+  auto fragment = PlanBuilder()
+                      .setShuffleOptions({.serdeKind = GetParam()})
+                      .values({input})
+                      .partitionedOutputBroadcast()
+                      .planFragment();
+  fragment.outputTransportOptions =
+      DefaultOutputBufferManager::transportOptions(
+          *fragment.planNode->as<core::PartitionedOutputNode>(),
+          /*numReaders=*/2);
+  const auto outputId = fragment.planNode->id();
+  const auto manager = DefaultOutputBufferManager::getInstanceRef();
+  const auto taskId = "local://test-deferred-broadcast";
+  auto task = Task::create(
+      taskId,
+      std::move(fragment),
+      0,
+      createQueryContext({{core::QueryConfig::kMaxOutputBufferSize, "1"}}),
+      Task::ExecutionMode::kParallel);
+  manager->deferTask(taskId);
+  manager->deleteResults(taskId, 0);
+  manager->deleteResults(taskId, 1);
+  task->start(1);
+  if (!TaskMonitor::waitForCompletion(*task, 5'000'000)) {
+    const auto detail = manager->toString(taskId);
+    task->requestAbort().wait();
+    FAIL() << detail;
+  }
+  EXPECT_EQ(
+      PlanNodeStats::extract(task->taskStats(), outputId).outputRows, kRows);
+}
+
 TEST_P(PartitionedOutputTest, keyChannelNotAtBeginningWithNulls) {
   // This test verifies that PartitionedOutput can handle the case where a key
   // channel is not at the beginning of the input type when nulls are present

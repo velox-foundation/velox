@@ -247,6 +247,13 @@ struct FixedPointOptions {
   /// produce a single verdict row.  The default of 1 runs all of them
   /// single-driver.
   uint32_t iterationMaxDrivers{1};
+
+  /// Called once per split source of a top-level initial plan, just before
+  /// routing its splits. An application can start that source's producers
+  /// here instead of buffering their output while earlier plans run. Runs
+  /// on the orchestration executor in parallel mode. Must not block. A throw
+  /// fails the loop. Optional.
+  std::function<void(const std::string& sourceId)> prepareInitialSource;
 };
 
 } // namespace facebook::velox::exec

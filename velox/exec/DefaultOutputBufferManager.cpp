@@ -16,6 +16,7 @@
 #include "velox/exec/DefaultOutputBufferManager.h"
 
 #include <folly/json.h>
+#include <utility>
 
 #include "velox/core/PlanNode.h"
 #include "velox/exec/OutputTransportRegistry.h"
@@ -111,10 +112,71 @@ void DefaultOutputBufferManager::acknowledge(
   }
 }
 
+void DefaultOutputBufferManager::deferTask(const std::string& taskId) {
+  buffers_.withLock([&](auto& buffers) {
+    VELOX_CHECK(!buffers.contains(taskId));
+    auto& deferred = deferredTasks_[taskId];
+    VELOX_CHECK(!deferred.has_value());
+    deferred.emplace();
+  });
+}
+
+void DefaultOutputBufferManager::DeferredTask::notifyWaiters(bool started) {
+  for (auto& [_, readers] : waiters) {
+    for (auto& reader : readers) {
+      if (reader.activeCheck()) {
+        reader.notify(started);
+      }
+    }
+  }
+}
+
+bool DefaultOutputBufferManager::waitForDeferredTask(
+    const std::string& taskId,
+    int destination,
+    std::function<void(bool)> notify,
+    DataConsumerActiveCheckCallback activeCheck) {
+  VELOX_CHECK_NOT_NULL(activeCheck);
+  bool started;
+  {
+    auto buffers = buffers_.lock();
+    const auto it = deferredTasks_.find(taskId);
+    if (it == deferredTasks_.end()) {
+      if (!buffers->contains(taskId)) {
+        return false;
+      }
+      started = true;
+    } else if (!it->second) {
+      started = false;
+    } else {
+      // Renewals can overlap. Prune expired reads only for this destination,
+      // not all the other workers waiting on the same producer.
+      auto& readers = it->second->waiters[destination];
+      std::erase_if(
+          readers, [](const auto& reader) { return !reader.activeCheck(); });
+      readers.push_back({std::move(notify), std::move(activeCheck)});
+      return true;
+    }
+  }
+  notify(started);
+  return true;
+}
+
 void DefaultOutputBufferManager::deleteResults(
     const std::string& taskId,
     int destination) {
-  if (auto buffer = getBufferIfExists(taskId)) {
+  auto buffer =
+      buffers_.withLock([&](auto& buffers) -> std::shared_ptr<OutputBuffer> {
+        if (auto it = buffers.find(taskId); it != buffers.end()) {
+          return it->second;
+        }
+        if (auto it = deferredTasks_.find(taskId);
+            it != deferredTasks_.end() && it->second) {
+          it->second->deletedDestinations.insert(destination);
+        }
+        return nullptr;
+      });
+  if (buffer != nullptr) {
     buffer->deleteResults(destination);
   }
 }
@@ -298,12 +360,25 @@ void DefaultOutputBufferManager::initializeTask(
 
   std::shared_ptr<OutputBuffer> buffer;
   PendingBuffer pending;
+  std::optional<DeferredTask> deferred;
   buffers_.withLock([&](auto& buffers) {
     auto it = buffers.find(taskId);
     if (it == buffers.end()) {
+      // A deferred producer can receive a delete as soon as its buffer
+      // becomes visible, before updateOutputBuffers() seals a broadcast.
+      const auto reservation = deferredTasks_.find(taskId);
+      const bool isDeferred = reservation != deferredTasks_.end() &&
+          reservation->second.has_value();
       buffer = std::make_shared<OutputBuffer>(
-          std::move(task), kind, numDestinations, numDrivers);
+          std::move(task),
+          kind,
+          isDeferred ? numReaders.value_or(numDestinations) : numDestinations,
+          numDrivers,
+          isDeferred);
       buffers[taskId] = buffer;
+      if (reservation != deferredTasks_.end()) {
+        deferred = std::move(deferredTasks_.extract(reservation).mapped());
+      }
     } else {
       VELOX_FAIL(
           "Registering an output buffer for pre-existing taskId {}", taskId);
@@ -316,6 +391,12 @@ void DefaultOutputBufferManager::initializeTask(
   });
   if (numReaders.has_value()) {
     buffer->updateOutputBuffers(*numReaders, /*noMoreBuffers=*/true);
+  }
+  if (deferred) {
+    for (auto destination : deferred->deletedDestinations) {
+      buffer->deleteResults(destination);
+    }
+    deferred->notifyWaiters(/*started=*/true);
   }
   for (auto destination : pending.deletedDestinations) {
     buffer->deleteResults(destination);
@@ -354,8 +435,12 @@ bool DefaultOutputBufferManager::updateNumDrivers(
 }
 
 void DefaultOutputBufferManager::removeTask(const std::string& taskId) {
+  std::optional<DeferredTask> aborted;
   auto buffer =
       buffers_.withLock([&](auto& buffers) -> std::shared_ptr<OutputBuffer> {
+        if (auto it = deferredTasks_.find(taskId); it != deferredTasks_.end()) {
+          aborted = std::exchange(it->second, std::nullopt);
+        }
         if (auto subTaskIds = pendingSubTaskIds_.find(taskId);
             subTaskIds != pendingSubTaskIds_.end()) {
           for (const auto& subTaskId : subTaskIds->second) {
@@ -372,6 +457,9 @@ void DefaultOutputBufferManager::removeTask(const std::string& taskId) {
         buffers.erase(taskId);
         return taskBuffer;
       });
+  if (aborted) {
+    aborted->notifyWaiters(/*started=*/false);
+  }
   if (buffer != nullptr) {
     buffer->terminate();
   }
@@ -393,6 +481,15 @@ std::string DefaultOutputBufferManager::toString(const std::string& taskId) {
   auto buffer = getBufferIfExists(taskId);
   if (buffer != nullptr) {
     return buffer->toString();
+  }
+  const auto lock = buffers_.lock();
+  if (auto it = deferredTasks_.find(taskId); it != deferredTasks_.end()) {
+    if (!it->second) {
+      return "[deferred: aborted]";
+    }
+    return fmt::format(
+        "[deferred: {}]",
+        it->second->waiters.empty() ? "no waiters" : "notify registered");
   }
   return "";
 }

@@ -95,7 +95,16 @@ class DefaultOutputBufferManagerTest : public testing::Test {
       std::unordered_map<std::string, std::string> configSettings = {},
       const std::string& transportOptions = "") {
     bufferManager_->removeTask(taskId);
+    auto task = makeTask(taskId, rowType, std::move(configSettings));
+    bufferManager_->initializeTask(
+        task, kind, numDestinations, numDrivers, transportOptions);
+    return task;
+  }
 
+  std::shared_ptr<Task> makeTask(
+      const std::string& taskId,
+      const RowTypePtr& rowType,
+      std::unordered_map<std::string, std::string> configSettings) {
     auto planFragment = exec::test::PlanBuilder()
                             .values({std::dynamic_pointer_cast<RowVector>(
                                 BatchMaker::createBatch(rowType, 100, *pool_))})
@@ -103,17 +112,13 @@ class DefaultOutputBufferManagerTest : public testing::Test {
     auto queryCtx = core::QueryCtx::create(
         executor_.get(), core::QueryConfig(std::move(configSettings)));
 
-    auto task = Task::create(
+    return Task::create(
         taskId,
         std::move(planFragment),
         0,
         std::move(queryCtx),
         Task::ExecutionMode::kParallel,
         exec::Consumer{});
-
-    bufferManager_->initializeTask(
-        task, kind, numDestinations, numDrivers, transportOptions);
-    return task;
   }
 
   // Returns the transport options of a broadcast or arbitrary output that
@@ -1615,6 +1620,58 @@ TEST_P(DefaultOutputBufferManagerSerdeTest, getDataOnFailedTask) {
 
   // Missing tasks should be ignored in this call.
   ASSERT_FALSE(bufferManager_->updateNumDrivers("test.0.2", 1));
+}
+
+TEST_F(DefaultOutputBufferManagerTest, unreservedTask) {
+  // Without a reservation, a lookup misses and a delete has no effect on
+  // the buffer that later registers under the same ID.
+  const std::string taskId{"unreserved"};
+  EXPECT_FALSE(bufferManager_->waitForDeferredTask(
+      taskId, 0, [](bool) { FAIL(); }, [] { return true; }));
+  bufferManager_->deleteResults(taskId, 0);
+  constexpr auto kBroadcast = PartitionedOutputNode::Kind::kBroadcast;
+  bufferManager_->initializeTask(
+      makeTask(taskId, rowType_, {}),
+      kBroadcast,
+      1,
+      1,
+      readerOptions(kBroadcast, 1));
+  EXPECT_FALSE(bufferManager_->isFinished(taskId));
+  noMoreData(taskId);
+  fetchEndMarker(taskId, 0, 0);
+  bufferManager_->removeTask(taskId);
+}
+
+TEST_F(DefaultOutputBufferManagerTest, deferredTask) {
+  // A consumer may finish before the producer even starts. Unlike a read,
+  // a delete won't be retried when the output buffer appears.
+  bufferManager_->deferTask("later");
+  bufferManager_->deleteResults("later", 0);
+  bufferManager_->deleteResults("later", 0);
+  bufferManager_->deleteResults("later", 1);
+  constexpr auto kBroadcast = PartitionedOutputNode::Kind::kBroadcast;
+  bufferManager_->initializeTask(
+      makeTask("later", rowType_, {}),
+      kBroadcast,
+      1,
+      1,
+      readerOptions(kBroadcast, 2));
+  ASSERT_TRUE(bufferManager_->isFinished("later"));
+  bufferManager_->removeTask("later");
+
+  bufferManager_->deferTask("aborted");
+  bufferManager_->deleteResults("aborted", 0);
+  bufferManager_->removeTask("aborted");
+  bufferManager_->initializeTask(
+      makeTask("aborted", rowType_, {}),
+      PartitionedOutputNode::Kind::kPartitioned,
+      1,
+      1,
+      "");
+  EXPECT_FALSE(bufferManager_->isFinished("aborted"));
+  noMoreData("aborted");
+  fetchEndMarker("aborted", 0, 0);
+  bufferManager_->removeTask("aborted");
 }
 
 // A request for a sub-task whose buffer does not exist yet is served once the
