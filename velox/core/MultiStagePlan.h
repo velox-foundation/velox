@@ -38,6 +38,12 @@ enum class StageType {
   kSingle,
   /// Exactly 1 task, on coordinator.
   kCoordinator,
+  /// As many tasks as the runtime decides while the stage runs: for example,
+  /// one task at first, then more while its producers back up. All its rows
+  /// come through arbitrary exchanges, which give a batch of rows to whichever
+  /// task asks for it, so a new task reads from the same producers as the
+  /// others.
+  kScaled,
 };
 
 VELOX_DECLARE_ENUM_NAME(StageType);
@@ -64,9 +70,9 @@ struct Stage {
 
   /// Number of tasks the runtime must run for this stage. Required for
   /// kFixed. Optional for kSource, where it overrides the count the runtime
-  /// would decide. std::nullopt for kSingle and kCoordinator. Splits tagged
-  /// with a remotePartition in [0, numRemotePartitions) go to the task with
-  /// that index.
+  /// would decide. std::nullopt for kSingle, kCoordinator and kScaled. Splits
+  /// tagged with a remotePartition in [0, numRemotePartitions) go to the task
+  /// with that index.
   std::optional<int32_t> numRemotePartitions{};
 
   /// The plan node each task of the stage runs.
@@ -77,7 +83,8 @@ struct Stage {
 
   /// Returns the number of tasks that run this stage: 'numRemotePartitions'
   /// when set, 'numSourceTasks' -- the partitions of its data source -- for any
-  /// other kSource, and 1 otherwise.
+  /// other kSource, and 1 otherwise. A runtime that does not add tasks to a
+  /// kScaled stage runs 'numSourceTasks' of them too.
   int32_t numTasks(int32_t numSourceTasks) const;
 };
 
@@ -115,7 +122,10 @@ struct Stage {
 ///  - each stage other than the root has exactly one consumer, and every stage
 ///    feeds the root;
 ///  - a partitioned producer has one partition per consumer task, unless the
-///    consumer is kSource, whose task count the runtime decides.
+///    consumer is kSource, whose task count the runtime decides;
+///  - a kScaled stage reads its rows only from other stages: each leaf of its
+///    plan is an ExchangeNode, and each of its producers writes an arbitrary
+///    output.
 class MultiStagePlan {
  public:
   explicit MultiStagePlan(std::vector<Stage> stages);
