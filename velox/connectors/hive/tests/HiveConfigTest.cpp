@@ -393,6 +393,22 @@ TEST(HiveConfigTest, registeredPropertiesHaveUniqueNames) {
       1);
 }
 
+TEST(HiveConfigTest, registeredNimbleProperties) {
+  const auto& properties = HiveConfig::registeredProperties();
+  for (const auto* name :
+       {HiveConfig::kNimbleFooterSpeculativeIoSizeSession,
+        HiveConfig::kNimbleFsstDecodeRepeatedPayloadsSession,
+        HiveConfig::kNimblePreserveDictionaryEncodingSession,
+        HiveConfig::kNimbleDictionaryAwareReadsSession,
+        HiveConfig::kNimbleScanFastPathSession,
+        HiveConfig::kNimbleLazyColumnIoSession,
+        HiveConfig::kNimbleDirectBufferedInputEnabledSession,
+        HiveConfig::kNimbleLazyFileStatsSession}) {
+    SCOPED_TRACE(name);
+    EXPECT_TRUE(hasProperty(properties, name));
+  }
+}
+
 TEST(HiveConfigTest, configProviderDefaultsAndOverrides) {
   const auto& expected = HiveConfig::registeredProperties();
   const auto defaults = HiveConfigProvider().properties();
