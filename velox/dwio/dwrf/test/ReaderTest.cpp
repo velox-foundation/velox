@@ -760,9 +760,16 @@ TEST_F(TestReader, testStatsCallbackFiredWithFiltering) {
         selectedKeyStreamsAggregate += keySelectionStats.selectedKeys;
       });
 
-  auto reader = openReader(getFMSmallFile());
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addFieldRecursively("map2", *getFlatmapSchema()->childAt(2), 2);
+  scanSpec->childByName("map2")
+      ->childByName(common::ScanSpec::kMapKeysFieldName)
+      ->setFilter(
+          std::make_unique<common::BytesValues>(
+              std::vector<std::string>{"key-1"}, false));
+  auto reader = openReader(getFMSmallFile(), makeReaderOptions(scanSpec));
   auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   do {
     bool result = rowReader->next(1000, batch);
@@ -771,7 +778,7 @@ TEST_F(TestReader, testStatsCallbackFiredWithFiltering) {
     }
   } while (true);
 
-  // Features were projected, so we expect selected keys > total keys
+  // Features were projected, so we expect selected keys < total keys
   EXPECT_EQ(totalKeyStreamsAggregate, 16);
   EXPECT_EQ(selectedKeyStreamsAggregate, 4);
 }
@@ -794,11 +801,12 @@ TEST_F(TestReader, testBlockedIoCallbackFiredBlocking) {
       });
   rowReaderOpts.setEagerFirstStripeLoad(false);
 
-  auto reader = openReader(getFMLargeFile());
+  auto scanSpec = common::ScanSpec::allFieldsRoot(*getFlatmapSchema());
+  auto reader = openReader(getFMLargeFile(), makeReaderOptions(scanSpec));
   auto rowReader = reader->createRowReader(rowReaderOpts);
   // We didn't preload first stripe, so we expect metric to not be populated yet
   EXPECT_EQ(metricToIncrement, std::nullopt);
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   auto lastMetric = metricToIncrement;
   do {
@@ -895,9 +903,11 @@ TEST_F(TestReader, testStatsCallbackFiredWithoutFiltering) {
         selectedKeyStreamsAggregate += keySelectionStats.selectedKeys;
       });
 
-  auto reader = openReader(getFMSmallFile());
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addFieldRecursively("map2", *getFlatmapSchema()->childAt(2), 2);
+  auto reader = openReader(getFMSmallFile(), makeReaderOptions(scanSpec));
   auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   do {
     bool result = rowReader->next(1000, batch);
