@@ -49,13 +49,15 @@ class ColumnChunkMetaDataPtr {
   /// Check the presence of the index page offset in ColumnChunk metadata.
   bool hasIndexPage() const;
 
-  /// Return the ColumnChunk statistics. Timestamp columns require
-  /// convertedType and logicalType to produce min/max statistics.
+  /// Return the ColumnChunk statistics. Logical annotations identify how to
+  /// decode the bounds. For unsigned small integers, the requested kind
+  /// determines whether those bounds are safe to use for pruning.
   std::unique_ptr<dwio::common::ColumnStatistics> getColumnStatistics(
       const TypePtr type,
       int64_t numRows,
       std::optional<thrift::ConvertedType> convertedType = std::nullopt,
-      const std::optional<thrift::LogicalType>& logicalType = std::nullopt);
+      const std::optional<thrift::LogicalType>& logicalType = std::nullopt,
+      std::optional<TypeKind> requestedKind = std::nullopt);
 
   /// Return the Column Metadata Statistics Min Value
   std::string getColumnMetadataStatsMinValue();
