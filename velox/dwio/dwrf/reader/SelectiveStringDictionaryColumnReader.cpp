@@ -239,9 +239,10 @@ void SelectiveStringDictionaryColumnReader::read(
     scanState_.rawState.inDictionary = scanState_.inDictionary->as<uint64_t>();
 
     inDictionaryReader_->next(
-        scanState_.inDictionary->asMutable<char>(),
+        paddedMutableData<char>(*scanState_.inDictionary),
         numFlags,
-        isBulk ? nullptr : nullsPtr);
+        isBulk || !nullsPtr ? nullptr
+                            : paddedData<uint64_t>(*nullsInReadRange_));
     loadStrideDictionary();
   }
 
