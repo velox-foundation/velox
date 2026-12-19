@@ -15,10 +15,12 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <string_view>
 #include "folly/CPortability.h"
+#include "folly/Range.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/SimdUtil.h"
 #include "velox/external/utf8proc/utf8procImpl.h"
@@ -121,6 +123,18 @@ lowerAscii(char* output, const char* input, size_t length) {
       output[i] = input[i];
     }
   }
+}
+
+/// Returns true if 'text' equals 'expected' ignoring ASCII letter case.
+FOLLY_ALWAYS_INLINE bool equalsIgnoreAsciiCase(
+    std::string_view text,
+    std::string_view expected) {
+  return text.size() == expected.size() &&
+      std::equal(
+             text.begin(),
+             text.end(),
+             expected.begin(),
+             folly::AsciiCaseInsensitive{});
 }
 
 /// Converts a utf8 string to uppercase or titlecase. The output should be

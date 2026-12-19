@@ -25,8 +25,6 @@
 #include <string_view>
 #include <utility>
 
-#include <folly/Range.h>
-
 #include "velox/common/base/Exceptions.h"
 #include "velox/functions/Registerer.h"
 #include "velox/functions/lib/Utf8Utils.h"
@@ -105,15 +103,6 @@ std::strong_ordering compareCharsetAlias(
     }
   }
   return (value.size() - position) <=> (expected.size() - expectedPosition);
-}
-
-bool equalsIgnoreAsciiCase(std::string_view value, std::string_view expected) {
-  return value.size() == expected.size() &&
-      std::equal(
-             value.begin(),
-             value.end(),
-             expected.begin(),
-             folly::AsciiCaseInsensitive{});
 }
 
 size_t decodeCodePoint(
@@ -373,7 +362,7 @@ Status encodeUtf32(
 
 Charset resolveCharset(const StringView& charset, bool legacyJavaCharsets) {
   for (const auto& [name, type] : kStandardCharsets) {
-    if (equalsIgnoreAsciiCase(charset, name)) {
+    if (stringCore::equalsIgnoreAsciiCase(charset, name)) {
       return {type};
     }
   }

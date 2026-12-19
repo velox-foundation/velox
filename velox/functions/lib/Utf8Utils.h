@@ -114,6 +114,9 @@ void writeUtf16Escape(char16_t value, char*& out);
 /// caller must ensure `out` has room (6 bytes for BMP, 12 for supplementary).
 void encodeUtf16Hex(char32_t codePoint, char*& out);
 
+/// Returns the value of a hexadecimal digit, or -1 if 'character' is not one.
+int hexDigitValue(char character);
+
 /// Reads the unicode escape of four hexadecimal digits that starts at the
 /// given position of the input into the UTF-16 code unit. Returns false if
 /// there is no complete escape at that position.
