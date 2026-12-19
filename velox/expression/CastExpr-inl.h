@@ -527,7 +527,7 @@ VectorPtr CastExpr::applyDecimalToIntegralCast(
   const auto precisionScale = getDecimalPrecisionScale(*fromType);
   const auto simpleInput = input.as<SimpleVector<FromNativeType>>();
   const auto scaleFactor = DecimalUtil::kPowersOfTen[precisionScale.second];
-  if (hooks_->truncate()) {
+  if (hooks_->truncateDecimalToIntegral()) {
     applyToSelectedNoThrowLocal(context, rows, result, [&](vector_size_t row) {
       resultBuffer[row] =
           static_cast<To>(simpleInput->valueAt(row) / scaleFactor);
@@ -701,6 +701,13 @@ void CastExpr::applyCastPrimitives(
     case SparkAnsiCastPolicy:
       applyToSelectedNoThrowLocal(context, rows, result, [&](int row) {
         applyCastKernel<ToKind, FromKind, util::SparkAnsiCastPolicy>(
+            row, context, inputSimpleVector, resultFlatVector);
+      });
+      break;
+
+    case FlinkCastPolicy:
+      applyToSelectedNoThrowLocal(context, rows, result, [&](int row) {
+        applyCastKernel<ToKind, FromKind, util::FlinkCastPolicy>(
             row, context, inputSimpleVector, resultFlatVector);
       });
       break;

@@ -36,7 +36,8 @@ enum PolicyType {
   LegacyCastPolicy = 1,
   PrestoCastPolicy,
   SparkCastPolicy,
-  SparkAnsiCastPolicy
+  SparkAnsiCastPolicy,
+  FlinkCastPolicy,
 };
 
 fmt::underlying_t<PolicyType> format_as(PolicyType f);
@@ -121,8 +122,15 @@ class CastHooks {
   /// timezone adjustment.
   virtual TimestampToStringOptions timestampUtcToStringOptions() const = 0;
 
-  /// Returns whether to cast to int by truncate.
-  virtual bool truncate() const = 0;
+  /// Returns true if casting a DECIMAL to an integer type cuts the fraction
+  /// toward zero, and false if it rounds half away from zero.
+  virtual bool truncateDecimalToIntegral() const = 0;
+
+  /// Returns true if an out-of-range date or timestamp cast to TIMESTAMP_UTC
+  /// fails, and false if it returns NULL.
+  virtual bool throwOnTimestampUtcOverflow() const {
+    return false;
+  }
 
   /// Returns whether to apply try_cast recursively rather than only at the top
   /// level. E.g. if true, an element inside an array would be null rather than
