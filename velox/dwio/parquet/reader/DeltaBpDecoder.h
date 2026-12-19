@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include <folly/Varint.h>
 #include <folly/lang/Bits.h>
 #include <folly/small_vector.h>
@@ -37,6 +39,19 @@ class DeltaBpDecoder {
 
   explicit DeltaBpDecoder(const char* start) : bufferStart_(start) {
     initHeader();
+  }
+
+  /// Bounds a byte-array length stream by the enclosing page and value count.
+  /// The backing buffer must provide kRequiredTrailingPadding readable bytes
+  /// past 'end' for the packed-bit loads.
+  DeltaBpDecoder(const char* start, const char* end, int32_t maxValues)
+      : bufferStart_(start), bufferEnd_(end) {
+    VELOX_CHECK_GE(maxValues, 0, "Negative delta bit-packed page value count");
+    initHeader();
+    VELOX_CHECK_LE(
+        totalValueCount_,
+        static_cast<uint64_t>(maxValues),
+        "Delta bit-packed value count exceeds the page value count");
   }
 
   void skip(uint64_t numValues) {
@@ -308,7 +323,8 @@ class DeltaBpDecoder {
 
       if (miniBlockRemaining == valuesPerMiniBlock &&
           static_cast<uint64_t>(n - i) >= valuesPerMiniBlock &&
-          totalRemaining >= valuesPerMiniBlock && deltaBitWidth <= 32) {
+          totalRemaining >= valuesPerMiniBlock && deltaBitWidth <= 32 &&
+          valuesPerMiniBlock <= std::numeric_limits<int32_t>::max() / 32) {
         const int32_t miniBlockValues =
             static_cast<int32_t>(valuesPerMiniBlock);
         DataType* dst = out + i;
@@ -508,7 +524,13 @@ class DeltaBpDecoder {
   bool getVlqInt(uint64_t& v) {
     uint64_t tmp = 0;
     for (int i = 0; i < folly::kMaxVarintLength64; i++) {
+      if (bufferEnd_ && bufferStart_ == bufferEnd_) {
+        return false;
+      }
       uint8_t byte = *(bufferStart_++);
+      if (bufferEnd_ && i == folly::kMaxVarintLength64 - 1 && byte > 1) {
+        return false;
+      }
       tmp |= static_cast<uint64_t>(byte & 0x7F) << (7 * i);
       if ((byte & 0x80) == 0) {
         v = tmp;
@@ -550,10 +572,13 @@ class DeltaBpDecoder {
         "the number of values in a miniblock must be multiple of 32, but it's {}",
         valuesPerMiniBlock_);
 
+    if (bufferEnd_) {
+      VELOX_CHECK_EQ(
+          valuesPerBlock_ % miniBlocksPerBlock_,
+          0,
+          "Delta bit-packed block values must divide evenly into miniblocks");
+    }
     totalValuesRemaining_ = totalValueCount_;
-    // Size the bit-width storage to the block's miniblock count. small_vector
-    // keeps this allocation-free for the common case (<= 8 miniblocks).
-    deltaBitWidths_.resize(miniBlocksPerBlock_);
     firstBlockInitialized_ = false;
     valuesRemainingCurrentMiniBlock_ = 0;
   }
@@ -565,8 +590,16 @@ class DeltaBpDecoder {
       VELOX_FAIL("initBlock EOF");
     }
 
-    // read the bitwidth of each miniblock
-    for (uint32_t i = 0; i < miniBlocksPerBlock_; ++i) {
+    if (bufferEnd_) {
+      VELOX_CHECK_LE(
+          miniBlocksPerBlock_,
+          bufferEnd_ - bufferStart_,
+          "Delta bit-packed miniblock widths extend past the end of the page");
+    }
+    if (!firstBlockInitialized_) {
+      deltaBitWidths_.resize(miniBlocksPerBlock_);
+    }
+    for (uint64_t i = 0; i < miniBlocksPerBlock_; ++i) {
       deltaBitWidths_[i] = *(bufferStart_++);
       // Note that non-conformant bitwidth entries are allowed by the Parquet
       // spec for extraneous miniblocks in the last block (GH-14923), so we
@@ -583,6 +616,19 @@ class DeltaBpDecoder {
         bitWidth,
         kMaxDeltaBitWidth,
         "delta bit width larger than integer bit width");
+    if (bufferEnd_) {
+      VELOX_CHECK_LE(
+          bitWidth,
+          32,
+          "Delta bit-packed length miniblock width exceeds 32 bits");
+      // Each miniblock has a multiple of 32 values, so packed bytes are exact.
+      if (bitWidth != 0) {
+        VELOX_CHECK_LE(
+            valuesPerMiniBlock_ / 8,
+            (bufferEnd_ - bufferStart_) / bitWidth,
+            "Delta bit-packed miniblock extends past the end of the page");
+      }
+    }
     deltaBitWidth_ = bitWidth;
     valuesRemainingCurrentMiniBlock_ = valuesPerMiniBlock_;
   }
@@ -653,6 +699,8 @@ class DeltaBpDecoder {
       static_cast<int>(sizeof(int64_t) * 8);
 
   const char* bufferStart_;
+  // Logical page end for byte-array length streams.
+  const char* bufferEnd_{nullptr};
 
   uint64_t valuesPerBlock_;
   uint64_t miniBlocksPerBlock_;
@@ -668,14 +716,14 @@ class DeltaBpDecoder {
   // If the page doesn't contain any block, `firstBlockInitialized_` will
   // always be false. Otherwise, it will be true when first block initialized.
   bool firstBlockInitialized_;
-  int64_t minDelta_;
+  int64_t minDelta_{0};
   uint64_t miniBlockIdx_;
   // Bit width of each miniblock in the current block. Sized to
   // miniBlocksPerBlock_ (Parquet default 4, real-world writers use <= 8), so
   // the inline storage avoids a per-page heap allocation in the common case
   // while still supporting arbitrarily large values allowed by the spec.
   folly::small_vector<uint8_t, 8> deltaBitWidths_;
-  uint64_t deltaBitWidth_;
+  uint64_t deltaBitWidth_{0};
 
   int64_t lastValue_;
 };

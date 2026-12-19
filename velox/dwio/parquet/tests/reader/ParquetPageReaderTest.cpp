@@ -350,6 +350,105 @@ TEST_F(ParquetPageReaderTest, fixedLenByteArrayStringDict) {
   }
 }
 
+TEST_F(ParquetPageReaderTest, plainByteArrayLength) {
+  // Keep the complete prefix and value in backing memory so the truncated
+  // page spans can exercise bounds checks independently of allocator padding.
+  const std::string bytes("\x02\0\0\0xy", 6);
+  auto* start = bytes.data();
+  StringDecoder missingLength(start, start + 3);
+  VELOX_ASSERT_THROW(missingLength.skip(1), "Missing BYTE_ARRAY value length");
+  StringDecoder missingValue(start, start + 5);
+  VELOX_ASSERT_THROW(
+      missingValue.skip(1),
+      "BYTE_ARRAY value extends past the end of the page");
+
+  const std::string negative("\xFF\xFF\xFF\xFF", 4);
+  StringDecoder negativeLength(
+      negative.data(), negative.data() + negative.size());
+  VELOX_ASSERT_THROW(
+      negativeLength.skip(1), "BYTE_ARRAY value length is negative");
+
+  const auto values = std::string(4, '\0') + bytes;
+  const char* cursor = values.data();
+  const auto* end = cursor + values.size();
+  EXPECT_EQ(readPlainByteArray(cursor, end), "");
+  EXPECT_EQ(readPlainByteArray(cursor, end), "xy");
+  EXPECT_EQ(cursor, end);
+}
+
+TEST_F(ParquetPageReaderTest, deltaByteArrayLengths) {
+  const auto type = std::make_shared<const ParquetTypeWithId>(
+      DECIMAL(10, 0),
+      std::vector<std::unique_ptr<dwio::common::TypeWithId>>{},
+      /*id=*/0,
+      /*maxId=*/0,
+      /*column=*/0,
+      "decimal",
+      thrift::Type::BYTE_ARRAY,
+      std::nullopt,
+      std::nullopt,
+      /*maxRepeat=*/0,
+      /*maxDefine=*/0,
+      /*isOptional=*/false,
+      /*isRepeated=*/false,
+      /*precision=*/10,
+      /*scale=*/0,
+      /*typeLength=*/0);
+  const auto skipValue = [&](thrift::Encoding encoding, std::string_view data) {
+    const auto size = static_cast<int32_t>(data.size());
+    auto header = createDataPageV2Header(
+        size,
+        size,
+        /*numValues=*/2,
+        /*definitionLevelsByteLength=*/0,
+        /*repetitionLevelsByteLength=*/0);
+    header.data_page_header_v2()->encoding() = encoding;
+    auto chunk = serializePageHeader(header);
+    chunk.append(data);
+    auto input =
+        std::make_unique<SeekableArrayInputStream>(chunk.data(), chunk.size());
+    PageReader reader(
+        std::move(input),
+        *leafPool_,
+        type,
+        CompressionKind::CompressionKind_NONE,
+        chunk.size(),
+        pageReaderStats_,
+        nullptr);
+    reader.skip(1);
+  };
+
+  constexpr auto kDeltaLength = thrift::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+  // Two lengths of 1, encoded with a no-bit miniblock, followed by the bytes.
+  const std::string lengths("\x80\x01\x04\x02\x02\0\0\0\0\0", 10);
+  auto tooManyLengths = lengths;
+  tooManyLengths[3] = 3;
+  VELOX_ASSERT_THROW(
+      skipValue(kDeltaLength, tooManyLengths),
+      "Delta bit-packed value count exceeds the page value count");
+  const auto truncatedWidths = std::string_view(lengths).substr(0, 9);
+  VELOX_ASSERT_THROW(
+      skipValue(kDeltaLength, truncatedWidths),
+      "Delta bit-packed miniblock widths extend past the end of the page");
+  VELOX_ASSERT_THROW(
+      skipValue(kDeltaLength, lengths),
+      "Delta byte array lengths exceed the end of the page");
+
+  // The first miniblock advertises one bit per delta but has no packed bytes.
+  auto truncatedBlock = lengths;
+  truncatedBlock[6] = 1;
+  VELOX_ASSERT_THROW(
+      skipValue(kDeltaLength, truncatedBlock),
+      "Delta bit-packed miniblock extends past the end of the page");
+
+  // There is one prefix length and there are two suffix lengths.
+  const std::string prefix("\x80\x01\x04\x01\0", 5);
+  const auto mismatched = prefix + lengths + "xy";
+  VELOX_ASSERT_THROW(
+      skipValue(thrift::Encoding::DELTA_BYTE_ARRAY, mismatched),
+      "Delta byte array prefix and suffix counts must match");
+}
+
 // A dictionary page whose num_values disagrees with its size must be rejected
 // before the values are read. Extra values would read past a decompressed page,
 // and on an uncompressed page any mismatch leaves the stream off the next page

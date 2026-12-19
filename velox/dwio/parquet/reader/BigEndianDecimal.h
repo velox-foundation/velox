@@ -38,12 +38,12 @@ inline constexpr bool kIsDecimalValueType =
 /// The Parquet spec allows a FIXED_LEN_BYTE_ARRAY wider than the precision
 /// needs, e.g. DECIMAL(10, 2) in 16 bytes. Such values are read if the extra
 /// leading bytes are sign extension, and throw otherwise. 'bytes' must not be
-/// empty; the reader requires a positive FIXED_LEN_BYTE_ARRAY length.
+/// empty, including for variable-length byte arrays.
 template <typename T>
 FOLLY_ALWAYS_INLINE T decimalFromBigEndian(std::string_view bytes) {
   static_assert(
       kIsDecimalValueType<T>, "Decimal values are int64_t or int128_t");
-  VELOX_DCHECK_GT(bytes.size(), 0);
+  VELOX_CHECK_GT(bytes.size(), 0, "Parquet decimal byte array is empty");
 
   const auto* rawBytes = reinterpret_cast<const uint8_t*>(bytes.data());
   auto numBytes = bytes.size();

@@ -119,6 +119,19 @@ annotation, definition level, repetition level, and compression when useful.
   reading file decimals with larger requested precision. Data is
   `a = 100.01..100.20` and `b = 100000000000000.00001..00020`.
 
+### `decimal_byte_array.parquet`
+
+- Metadata: 4 rows, 1 row group, 8 uncompressed `BYTE_ARRAY` decimal columns.
+- `long_value` (DECIMAL(20,0)) and `short_value` (DECIMAL(10,0)) contain
+  `[1, 1, 2, 3]` and `[-1, -1, 2, 3]`. Each column switches from
+  RLE_DICTIONARY to PLAIN after the first two rows.
+- The optional `plain`, `delta`, and `delta_length` column pairs use PLAIN,
+  DELTA_BYTE_ARRAY, and DELTA_LENGTH_BYTE_ARRAY respectively. Each pair has
+  short DECIMAL(10,0) values `[-129, null, -128, 2]` and long DECIMAL(20,0)
+  values `[-18446744073709551617, null, -129, 2]`.
+- Purpose: Tests Hive connector projection and filter pushdown for variable-length
+  decimals, including dictionary fallback, nulls, sign extension, and long values.
+
 ### `decimal_dict.parquet`
 
 - Metadata: `created_by=parquet-mr version 1.12.2`, 6 rows, 1 row group,

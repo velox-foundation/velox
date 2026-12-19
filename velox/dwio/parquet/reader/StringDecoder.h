@@ -27,6 +27,29 @@
 
 namespace facebook::velox::parquet {
 
+/// Reads a PLAIN BYTE_ARRAY value and advances the cursor after checking
+/// that its little-endian length and payload fit within the page.
+FOLLY_ALWAYS_INLINE std::string_view readPlainByteArray(
+    const char*& cursor,
+    const char* end) {
+  constexpr int32_t kLengthSize = sizeof(int32_t);
+  const auto remaining = end - cursor;
+  VELOX_CHECK_GE(remaining, kLengthSize, "Missing BYTE_ARRAY value length");
+  const auto length =
+      folly::Endian::little(folly::loadUnaligned<int32_t>(cursor));
+  // Casting the signed length to uint64_t places negative lengths beyond
+  // any valid pointer difference.
+  if (FOLLY_UNLIKELY(
+          static_cast<uint64_t>(length) >
+          static_cast<uint64_t>(remaining - kLengthSize))) {
+    VELOX_CHECK_GE(length, 0, "BYTE_ARRAY value length is negative");
+    VELOX_FAIL("BYTE_ARRAY value extends past the end of the page");
+  }
+  const auto* value = cursor + kLengthSize;
+  cursor = value + length;
+  return {value, static_cast<size_t>(length)};
+}
+
 class StringDecoder {
  public:
   StringDecoder(const char* start, const char* end, int fixedLength = -1)
@@ -56,7 +79,7 @@ class StringDecoder {
       advanceFixedLength(static_cast<int64_t>(numValues) * fixedLength_);
     } else {
       for (auto i = 0; i < numValues; ++i) {
-        bufferStart_ += lengthAt(bufferStart_) + sizeof(int32_t);
+        readPlainByteArray(bufferStart_, bufferEnd_);
       }
     }
   }
@@ -88,13 +111,14 @@ class StringDecoder {
         }
 
         // We are at a non-null value on a row to visit.
+        const auto value = fixedLength_ > 0
+            ? readFixedString()
+            : readPlainByteArray(bufferStart_, bufferEnd_);
         using T = typename Visitor::DataType;
         if constexpr (kIsDecimalValueType<T>) {
-          toSkip = visitor.process(
-              decimalFromBigEndian<T>(readFixedString()), atEnd);
+          toSkip = visitor.process(decimalFromBigEndian<T>(value), atEnd);
         } else {
-          toSkip = visitor.process(
-              fixedLength_ > 0 ? readFixedString() : readString(), atEnd);
+          toSkip = visitor.process(value, atEnd);
         }
       }
       ++current;
@@ -114,16 +138,6 @@ class StringDecoder {
   }
 
  private:
-  int32_t lengthAt(const char* buffer) {
-    return folly::loadUnaligned<int32_t>(buffer);
-  }
-
-  std::string_view readString() {
-    auto length = lengthAt(bufferStart_);
-    bufferStart_ += length + sizeof(int32_t);
-    return std::string_view(bufferStart_ - length, length);
-  }
-
   // Advances past 'numBytes' bytes of FIXED_LEN_BYTE_ARRAY values and returns
   // their start. Throws if a corrupt page ends before them.
   const char* advanceFixedLength(int64_t numBytes) {

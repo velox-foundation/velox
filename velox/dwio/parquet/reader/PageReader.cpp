@@ -466,6 +466,10 @@ void PageReader::prepareDataPageV2(const PageHeader& pageHeader, int64_t row) {
       defineLength,
       uncompressedPageSize);
   auto levelsSize = static_cast<uint32_t>(levelsSizeRaw);
+  // The V2 compression flag defaults to true when the header omits it.
+  const bool isCompressed =
+      codec_ != common::CompressionKind::CompressionKind_NONE &&
+      pageHeader.data_page_header_v2()->is_compressed().value_or(true);
   const auto bytes = static_cast<int32_t>(compressedPageSize);
   pageData_ = readBytes(bytes, pageBuffer_);
 
@@ -489,26 +493,18 @@ void PageReader::prepareDataPageV2(const PageHeader& pageHeader, int64_t row) {
         levelBitWidth(maxDefine_));
   }
   pageData_ += levelsSize;
-  // parquet.thrift uses "7: optional bool is_compressed = true;" but
-  // FBThrift doesn't support "optional" and default value. The problem is
-  // the previous code was checking if the flag is_set. If not, it would skip
-  // even though the parquet default is "true". Was this a bug or would the
-  // flag always be present with the default (true) value?
-  // We are changing the behavior and an absent is_compressed now assumes
-  // compression is used matching the parquet definition.
-  if (pageHeader.data_page_header_v2()->is_compressed().value_or(true) &&
-      (compressedPageSize - levelsSize > 0)) {
-    pageData_ = decompressData(
-        pageData_,
-        compressedPageSize - levelsSize,
-        uncompressedPageSize - levelsSize);
+  auto payloadSize = compressedPageSize - levelsSize;
+  if (isCompressed && payloadSize > 0) {
+    const auto decompressedSize = uncompressedPageSize - levelsSize;
+    pageData_ = decompressData(pageData_, payloadSize, decompressedSize);
+    payloadSize = decompressedSize;
   }
   if (row == kRepDefOnly) {
     skipBytes(bytes, inputStream_.get(), bufferStart_, bufferEnd_);
     return;
   }
 
-  encodedDataSize_ = static_cast<int32_t>(uncompressedPageSize - levelsSize);
+  encodedDataSize_ = static_cast<int32_t>(payloadSize);
   encoding_ = *pageHeader.data_page_header_v2()->encoding();
   if (numRowsInPage_ == kRowsUnknown) {
     readPageDefLevels();
@@ -557,6 +553,29 @@ void decimalsFromBigEndianInPlace(
       convert(i);
     }
   }
+}
+
+// Decodes length-prefixed, big-endian decimals into the dictionary values
+// consumed by numeric visitors.
+template <typename T>
+BufferPtr decodeByteArrayDecimalDictionary(
+    std::string_view data,
+    int32_t numValues,
+    memory::MemoryPool& pool) {
+  constexpr auto kLengthSize = sizeof(int32_t);
+  VELOX_CHECK_LE(
+      numValues,
+      data.size() / (kLengthSize + 1),
+      "Decimal dictionary page is too small for its value count");
+  BufferPtr dictionary = AlignedBuffer::allocate<T>(numValues, &pool);
+  auto* values = dictionary->asMutable<T>();
+  auto* cursor = data.data();
+  const auto* end = cursor + data.size();
+  for (auto i = 0; i < numValues; ++i) {
+    values[i] = decimalFromBigEndian<T>(readPlainByteArray(cursor, end));
+  }
+  VELOX_CHECK_EQ(end - cursor, 0, "Unexpected bytes after decimal dictionary");
+  return dictionary;
 }
 
 } // namespace
@@ -662,20 +681,36 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
       break;
     }
     case thrift::Type::BYTE_ARRAY: {
+      const auto numBytes = static_cast<int32_t>(uncompressedPageSize);
+      if (type_->type()->isDecimal()) {
+        auto bytes = AlignedBuffer::allocate<char>(numBytes, &pool_);
+        auto* data = bytes->asMutable<char>();
+        readDictionaryBytes(data, numBytes);
+        const std::string_view page(data, numBytes);
+        dictionary_.values = type_->type()->isShortDecimal()
+            ? decodeByteArrayDecimalDictionary<int64_t>(
+                  page, dictionary_.numValues, pool_)
+            : decodeByteArrayDecimalDictionary<int128_t>(
+                  page, dictionary_.numValues, pool_);
+        break;
+      }
+      VELOX_CHECK_LE(
+          dictionary_.numValues,
+          numBytes / sizeof(int32_t),
+          "BYTE_ARRAY dictionary page is too small for its value count");
       dictionary_.values =
           AlignedBuffer::allocate<StringView>(dictionary_.numValues, &pool_);
-      auto numBytes = static_cast<int32_t>(uncompressedPageSize);
       auto values = dictionary_.values->asMutable<StringView>();
       dictionary_.strings = AlignedBuffer::allocate<char>(numBytes, &pool_);
       auto strings = dictionary_.strings->asMutable<char>();
       readDictionaryBytes(strings, numBytes);
-      auto header = strings;
+      const char* cursor = strings;
+      const auto* end = strings + numBytes;
       for (auto i = 0; i < dictionary_.numValues; ++i) {
-        auto length = folly::loadUnaligned<int32_t>(header);
-        values[i] = StringView(header + sizeof(int32_t), length);
-        header += length + sizeof(int32_t);
+        values[i] = StringView(readPlainByteArray(cursor, end));
       }
-      VELOX_CHECK_EQ(header, strings + numBytes);
+      VELOX_CHECK_EQ(
+          end - cursor, 0, "Unexpected bytes after BYTE_ARRAY dictionary");
       break;
     }
     case thrift::Type::FIXED_LEN_BYTE_ARRAY: {
@@ -865,19 +900,8 @@ int32_t PageReader::getLengthsAndNulls(
   return bits.valuesRead;
 }
 
-template <typename T>
-inline std::enable_if_t<std::is_trivially_copyable_v<T>, T> SafeLoadAs(
-    const uint8_t* unaligned) {
-  std::remove_const_t<T> ret;
-  std::memcpy(&ret, unaligned, sizeof(T));
-  return ret;
-}
-
 void PageReader::makeDecoder() {
   auto parquetType = type_->parquetType_.value();
-  auto pageDataSize = folly::Endian::little(
-      SafeLoadAs<uint32_t>(reinterpret_cast<const uint8_t*>(pageData_)));
-  const uint8_t parquetMagicNumberSize = 4;
   switch (encoding_) {
     case Encoding::RLE_DICTIONARY:
     case Encoding::PLAIN_DICTIONARY:
@@ -940,38 +964,35 @@ void PageReader::makeDecoder() {
       break;
     case Encoding::RLE:
       switch (parquetType) {
-        case thrift::Type::BOOLEAN:
+        case thrift::Type::BOOLEAN: {
+          constexpr int32_t kLengthSize = sizeof(uint32_t);
           VELOX_CHECK_GE(
               encodedDataSize_,
-              parquetMagicNumberSize,
+              kLengthSize,
               "Received invalid length : {} (corrupt data page?)",
               encodedDataSize_);
+          const auto pageDataSize =
+              folly::Endian::little(folly::loadUnaligned<uint32_t>(pageData_));
           VELOX_CHECK_LE(
               pageDataSize,
-              static_cast<uint32_t>(encodedDataSize_ - parquetMagicNumberSize),
+              static_cast<uint32_t>(encodedDataSize_ - kLengthSize),
               "Received invalid number of bytes: {} (corrupt data page?)",
               pageDataSize);
           rleBooleanDecoder_ = std::make_unique<RleBpDataDecoder>(
-              pageData_ + parquetMagicNumberSize,
-              pageData_ + encodedDataSize_,
-              1);
+              pageData_ + kLengthSize, pageData_ + encodedDataSize_, 1);
           break;
+        }
         default:
           VELOX_UNSUPPORTED("RLE decoder only supports BOOLEAN");
       }
       break;
     case Encoding::DELTA_BYTE_ARRAY: {
-      // Decimals are supported as FIXED_LEN_BYTE_ARRAY only. Other types are
-      // read as strings from BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY.
-      // TODO: Support BYTE_ARRAY decimals, which also need PLAIN and
-      // dictionary page support.
       const bool isSupported =
           parquetType == thrift::Type::FIXED_LEN_BYTE_ARRAY ||
-          (parquetType == thrift::Type::BYTE_ARRAY &&
-           !type_->type()->isDecimal());
+          parquetType == thrift::Type::BYTE_ARRAY;
       if (!isSupported) {
         VELOX_UNSUPPORTED(
-            "DELTA_BYTE_ARRAY encoding is supported only for FIXED_LEN_BYTE_ARRAY columns and non-decimal BYTE_ARRAY columns. Parquet type: {}, Velox type: {}",
+            "DELTA_BYTE_ARRAY encoding requires BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY. Parquet type: {}, Velox type: {}",
             parquetType,
             type_->type());
       }
@@ -980,6 +1001,8 @@ void PageReader::makeDecoder() {
       }
       deltaByteArrDecoder_->reset(
           pageData_,
+          pageData_ + encodedDataSize_,
+          numRepDefsInPage_,
           parquetType == thrift::Type::FIXED_LEN_BYTE_ARRAY
               ? std::optional<int32_t>(type_->typeLength_)
               : std::nullopt);
@@ -1027,7 +1050,8 @@ void PageReader::makeDecoder() {
           deltaLengthByteArrDecoder_ =
               std::make_unique<DeltaLengthByteArrayDecoder>();
         }
-        deltaLengthByteArrDecoder_->reset(pageData_);
+        deltaLengthByteArrDecoder_->reset(
+            pageData_, pageData_ + encodedDataSize_, numRepDefsInPage_);
         break;
       }
       [[fallthrough]];

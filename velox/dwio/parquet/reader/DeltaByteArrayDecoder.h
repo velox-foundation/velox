@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include <optional>
 
 #include "velox/common/base/BitUtil.h"
@@ -24,6 +26,54 @@
 #include "velox/dwio/parquet/reader/DeltaBpDecoder.h"
 
 namespace facebook::velox::parquet {
+namespace detail {
+
+// Traverses logical rows while consuming only non-null encoded values.
+template <bool hasNulls, typename Decoder, typename Visitor>
+void readDeltaByteArrayWithVisitor(
+    Decoder& decoder,
+    const uint64_t* nulls,
+    Visitor& visitor) {
+  int32_t current = visitor.start();
+  decoder.template skip<hasNulls>(current, 0, nulls);
+  int32_t toSkip;
+  bool atEnd = false;
+  const bool allowNulls = hasNulls && visitor.allowNulls();
+  for (;;) {
+    if (hasNulls && allowNulls && bits::isBitNull(nulls, current)) {
+      toSkip = visitor.processNull(atEnd);
+    } else {
+      if (hasNulls && !allowNulls) {
+        toSkip = visitor.checkAndSkipNulls(nulls, current, atEnd);
+        if (!Visitor::dense) {
+          decoder.template skip<false>(toSkip, current, nullptr);
+        }
+        if (atEnd) {
+          return;
+        }
+      }
+
+      // We are at a non-null value on a row to visit.
+      using T = typename Visitor::DataType;
+      if constexpr (kIsDecimalValueType<T>) {
+        toSkip = visitor.process(
+            decimalFromBigEndian<T>(decoder.readString()), atEnd);
+      } else {
+        toSkip = visitor.process(decoder.readString(), atEnd);
+      }
+    }
+    ++current;
+    if (toSkip) {
+      decoder.template skip<hasNulls>(toSkip, current, nulls);
+      current += toSkip;
+    }
+    if (atEnd) {
+      return;
+    }
+  }
+}
+
+} // namespace detail
 
 // DeltaLengthByteArrayDecoder is adapted from Apache Arrow:
 // https://github.com/apache/arrow/blob/apache-arrow-15.0.0/cpp/src/parquet/encoding.cc#L2758-L2889
@@ -31,21 +81,37 @@ class DeltaLengthByteArrayDecoder {
  public:
   DeltaLengthByteArrayDecoder() = default;
 
-  explicit DeltaLengthByteArrayDecoder(const char* start) {
-    reset(start);
-  }
-
-  void reset(const char* start) {
-    lengthDecoder_.emplace(start);
-    decodeLengths();
-    bufferStart_ = lengthDecoder_->bufferStart();
+  /// Decodes the length stream before the payloads in the current page.
+  void reset(const char* start, const char* end, int32_t maxValues) {
+    DeltaBpDecoder lengthDecoder(start, end, maxValues);
+    const auto numLengths =
+        static_cast<int32_t>(lengthDecoder.validValuesCount());
+    bufferedLengths_.resize(numLengths);
+    lengthDecoder.readValues(bufferedLengths_.data(), numLengths);
+    lengthIndex_ = 0;
+    bufferStart_ = lengthDecoder.bufferStart();
+    bufferEnd_ = end;
   }
 
   FOLLY_ALWAYS_INLINE std::string_view readString() {
-    const int64_t length = bufferedLength_[lengthIdx_++];
-    VELOX_CHECK_GE(length, 0, "negative string delta length");
+    VELOX_CHECK_LT(
+        lengthIndex_,
+        bufferedLengths_.size(),
+        "Missing delta byte array value length");
+    const auto length = bufferedLengths_[lengthIndex_];
+    VELOX_CHECK_GE(length, 0, "Delta byte array value length is negative");
+    VELOX_CHECK_LE(
+        length,
+        bufferEnd_ - bufferStart_,
+        "Delta byte array lengths exceed the end of the page");
+    ++lengthIndex_;
+    const auto* value = bufferStart_;
     bufferStart_ += length;
-    return std::string_view(bufferStart_ - length, length);
+    return {value, static_cast<size_t>(length)};
+  }
+
+  size_t numValues() const {
+    return bufferedLengths_.size();
   }
 
   void skip(uint64_t numValues) {
@@ -65,55 +131,17 @@ class DeltaLengthByteArrayDecoder {
 
   template <bool hasNulls, typename Visitor>
   void readWithVisitor(const uint64_t* nulls, Visitor visitor) {
-    int32_t current = visitor.start();
-    skip<hasNulls>(current, 0, nulls);
-    int32_t toSkip;
-    bool atEnd = false;
-    const bool allowNulls = hasNulls && visitor.allowNulls();
-    for (;;) {
-      if (hasNulls && allowNulls && bits::isBitNull(nulls, current)) {
-        toSkip = visitor.processNull(atEnd);
-      } else {
-        if (hasNulls && !allowNulls) {
-          toSkip = visitor.checkAndSkipNulls(nulls, current, atEnd);
-          if (!Visitor::dense) {
-            skip<false>(toSkip, current, nullptr);
-          }
-          if (atEnd) {
-            return;
-          }
-        }
-
-        // We are at a non-null value on a row to visit.
-        toSkip = visitor.process(readString(), atEnd);
-      }
-      ++current;
-      if (toSkip) {
-        skip<hasNulls>(toSkip, current, nulls);
-        current += toSkip;
-      }
-      if (atEnd) {
-        return;
-      }
-    }
+    detail::readDeltaByteArrayWithVisitor<hasNulls>(*this, nulls, visitor);
   }
 
  private:
-  void decodeLengths() {
-    int64_t numLength = lengthDecoder_->validValuesCount();
-    bufferedLength_.resize(numLength);
-    lengthDecoder_->readValues<uint32_t>(
-        bufferedLength_.data(), static_cast<int32_t>(numLength));
-
-    lengthIdx_ = 0;
-    numValidValues_ = static_cast<int32_t>(numLength);
-  }
-
+  // Bounds the unread payload bytes in the enclosing page.
   const char* bufferStart_;
-  std::optional<DeltaBpDecoder> lengthDecoder_;
-  int32_t numValidValues_{0};
-  uint32_t lengthIdx_{0};
-  std::vector<uint32_t> bufferedLength_;
+  const char* bufferEnd_;
+  // Tracks the next value across read and skip calls.
+  size_t lengthIndex_{0};
+  // Holds the lengths decoded from the bit-packed stream.
+  std::vector<int32_t> bufferedLengths_;
 };
 
 // DeltaByteArrayDecoder is adapted from Apache Arrow:
@@ -123,35 +151,34 @@ class DeltaByteArrayDecoder {
   /// Default-constructed instance is uninitialized; call reset() first.
   DeltaByteArrayDecoder() = default;
 
-  DeltaByteArrayDecoder(const char* start, std::optional<int32_t> fixedLength) {
-    reset(start, fixedLength);
-  }
-
   /// Starts decoding the page at 'start'. 'fixedLength' is the type length of
   /// a FIXED_LEN_BYTE_ARRAY column, which every value must match, or
   /// std::nullopt for a BYTE_ARRAY column.
-  void reset(const char* start, std::optional<int32_t> fixedLength) {
+  void reset(
+      const char* start,
+      const char* end,
+      int32_t maxValues,
+      std::optional<int32_t> fixedLength) {
     fixedLength_ = fixedLength;
-    prefixLenDecoder_.emplace(start);
-    int64_t numPrefix = prefixLenDecoder_->validValuesCount();
-    bufferedPrefixLength_.resize(numPrefix);
-    prefixLenDecoder_->readValues<uint32_t>(
-        bufferedPrefixLength_.data(), static_cast<int32_t>(numPrefix));
-    prefixLenOffset_ = 0;
-    numValidValues_ = static_cast<int32_t>(numPrefix);
+    DeltaBpDecoder prefixDecoder(start, end, maxValues);
+    const auto numPrefixes =
+        static_cast<int32_t>(prefixDecoder.validValuesCount());
+    bufferedPrefixLengths_.resize(numPrefixes);
+    prefixDecoder.readValues(bufferedPrefixLengths_.data(), numPrefixes);
+    prefixLengthIndex_ = 0;
     lastValueLen_ = 0;
 
-    if (!suffixDecoder_.has_value()) {
-      suffixDecoder_.emplace(prefixLenDecoder_->bufferStart());
-    } else {
-      suffixDecoder_->reset(prefixLenDecoder_->bufferStart());
-    }
+    suffixDecoder_.reset(prefixDecoder.bufferStart(), end, maxValues);
+    VELOX_CHECK_EQ(
+        bufferedPrefixLengths_.size(),
+        suffixDecoder_.numValues(),
+        "Delta byte array prefix and suffix counts must match");
   }
 
   FOLLY_ALWAYS_INLINE std::string_view readString() {
-    auto suffix = suffixDecoder_->readString();
-    const int64_t prefixLength = bufferedPrefixLength_[prefixLenOffset_++];
-
+    const auto suffix = suffixDecoder_.readString();
+    // Reset verified that the prefix and suffix counts match.
+    const auto prefixLength = bufferedPrefixLengths_[prefixLengthIndex_++];
     VELOX_CHECK_GE(
         prefixLength, 0, "negative prefix length in DELTA_BYTE_ARRAY");
     VELOX_CHECK_LE(
@@ -159,23 +186,27 @@ class DeltaByteArrayDecoder {
         lastValueLen_,
         "prefix length too large in DELTA_BYTE_ARRAY");
 
-    const size_t need = prefixLength + suffix.size();
-    if (need > lastValueBuf_.size()) {
-      lastValueBuf_.resize(need);
+    const size_t length = prefixLength + suffix.size();
+    if (fixedLength_.has_value()) {
+      VELOX_CHECK_EQ(
+          length,
+          *fixedLength_,
+          "DELTA_BYTE_ARRAY value length must equal the FIXED_LEN_BYTE_ARRAY type length");
+    } else {
+      VELOX_CHECK_LE(
+          length,
+          std::numeric_limits<int32_t>::max(),
+          "DELTA_BYTE_ARRAY value is too long");
+    }
+
+    if (length > lastValueBuf_.size()) {
+      lastValueBuf_.resize(length);
     }
     if (!suffix.empty()) {
       memcpy(lastValueBuf_.data() + prefixLength, suffix.data(), suffix.size());
     }
-    lastValueLen_ = static_cast<int32_t>(need);
-    if (fixedLength_.has_value()) {
-      VELOX_CHECK_EQ(
-          lastValueLen_,
-          *fixedLength_,
-          "DELTA_BYTE_ARRAY value length must equal the FIXED_LEN_BYTE_ARRAY type length");
-    }
-
-    numValidValues_--;
-    return {lastValueBuf_.data(), static_cast<size_t>(lastValueLen_)};
+    lastValueLen_ = static_cast<int32_t>(length);
+    return {lastValueBuf_.data(), length};
   }
 
   void skip(uint64_t numValues) {
@@ -188,6 +219,7 @@ class DeltaByteArrayDecoder {
     if (hasNulls) {
       numValues = bits::countNonNulls(nulls, current, current + numValues);
     }
+    // Reconstruct skipped values because the next prefix may refer to them.
     for (int32_t i = 0; i < numValues; ++i) {
       readString();
     }
@@ -195,56 +227,23 @@ class DeltaByteArrayDecoder {
 
   template <bool hasNulls, typename Visitor>
   void readWithVisitor(const uint64_t* nulls, Visitor visitor) {
-    int32_t current = visitor.start();
-    skip<hasNulls>(current, 0, nulls);
-    int32_t toSkip;
-    bool atEnd = false;
-    const bool allowNulls = hasNulls && visitor.allowNulls();
-    for (;;) {
-      if (hasNulls && allowNulls && bits::isBitNull(nulls, current)) {
-        toSkip = visitor.processNull(atEnd);
-      } else {
-        if (hasNulls && !allowNulls) {
-          toSkip = visitor.checkAndSkipNulls(nulls, current, atEnd);
-          if (!Visitor::dense) {
-            skip<false>(toSkip, current, nullptr);
-          }
-          if (atEnd) {
-            return;
-          }
-        }
-
-        // We are at a non-null value on a row to visit.
-        using T = typename Visitor::DataType;
-        if constexpr (kIsDecimalValueType<T>) {
-          toSkip =
-              visitor.process(decimalFromBigEndian<T>(readString()), atEnd);
-        } else {
-          toSkip = visitor.process(readString(), atEnd);
-        }
-      }
-      ++current;
-      if (toSkip) {
-        skip<hasNulls>(toSkip, current, nulls);
-        current += toSkip;
-      }
-      if (atEnd) {
-        return;
-      }
-    }
+    detail::readDeltaByteArrayWithVisitor<hasNulls>(*this, nulls, visitor);
   }
 
  private:
-  std::optional<DeltaBpDecoder> prefixLenDecoder_;
-  std::optional<DeltaLengthByteArrayDecoder> suffixDecoder_;
+  // Supplies the suffix payload appended to each prefix.
+  DeltaLengthByteArrayDecoder suffixDecoder_;
+  // Requires every reconstructed value to use the column's fixed width.
   std::optional<int32_t> fixedLength_;
 
   // The string_view returned by readString() aliases this buffer.
   std::vector<char> lastValueBuf_;
+  // Bounds the prefix shared with the previous reconstructed value.
   int32_t lastValueLen_{0};
-  int32_t numValidValues_{0};
-  uint32_t prefixLenOffset_{0};
-  std::vector<uint32_t> bufferedPrefixLength_;
+  // Tracks the next prefix across read and skip calls.
+  size_t prefixLengthIndex_{0};
+  // Holds prefix lengths decoded from the first bit-packed stream.
+  std::vector<int32_t> bufferedPrefixLengths_;
 };
 
 } // namespace facebook::velox::parquet
