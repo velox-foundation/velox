@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/common/base/SimdUtil.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
@@ -51,6 +52,25 @@ TEST_F(ToJsonTest, basicStruct) {
        makeNullableFlatVector<double>({1.1, 2.2, std::nullopt, std::nullopt})});
   auto expected = makeFlatVector<std::string>(
       {R"({"a":1,"b":1.1})", R"({"b":2.2})", R"({"a":3})", R"({})"});
+  testToJson(input, expected);
+}
+
+TEST_F(ToJsonTest, fieldNames) {
+  disableJsonIgnoreNullFields();
+  // Spark escapes field names the same way as string values.
+  auto nested = makeRowVector({"\x1f"}, {makeFlatVector<int64_t>({7, 8, 9})});
+  auto input = makeRowVector(
+      {"a\"b", "c\\d", "e\nf"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3}),
+          makeNullableFlatVector<int64_t>({std::nullopt, 5, 6}),
+          nested,
+      });
+  auto expected = makeFlatVector<std::string>({
+      R"({"a\"b":1,"c\\d":null,"e\nf":{"\u001F":7}})",
+      R"({"a\"b":2,"c\\d":5,"e\nf":{"\u001F":8}})",
+      R"({"a\"b":3,"c\\d":6,"e\nf":{"\u001F":9}})",
+  });
   testToJson(input, expected);
 }
 
@@ -132,6 +152,75 @@ TEST_F(ToJsonTest, basicString) {
        R"({"a":null})",
        R"({"a":"a\"é你😄"})"});
   testToJson(input, expected);
+}
+
+TEST_F(ToJsonTest, controlCharacters) {
+  // Spark writes a byte below 0x20 that has no short escape as a unicode
+  // escape with uppercase hexadecimal digits.
+  {
+    auto input = makeNamedRowVector(
+        "a",
+        makeFlatVector<std::string>({
+            "\x0b\x0e\x0f\x1a\x1b\x1c\x1d\x1e\x1f",
+            "\b\t\n\f\r\x10",
+            std::string("x\0\x1by", 4),
+        }));
+    auto expected = makeFlatVector<std::string>({
+        R"({"a":"\u000B\u000E\u000F\u001A\u001B\u001C\u001D\u001E\u001F"})",
+        R"({"a":"\b\t\n\f\r\u0010"})",
+        R"({"a":"x\u0000\u001By"})",
+    });
+    testToJson(input, expected);
+  }
+  {
+    auto input = makeMapVector<std::string, int64_t>(
+        {{{"\x0b", 1}, {"a\"b\\c", 2}}, {{"x\x1fy", 3}}, {{"\x1a", 4}}});
+    auto expected = makeFlatVector<std::string>({
+        R"({"\u000B":1,"a\"b\\c":2})",
+        R"({"x\u001Fy":3})",
+        R"({"\u001A":4})",
+    });
+    testToJson(input, expected);
+  }
+}
+
+TEST_F(ToJsonTest, longStrings) {
+  // Puts the bytes to escape at both sides of SIMD batch boundaries and in the
+  // scalar tail.
+  constexpr size_t kBatchSize = xsimd::batch<uint8_t>::size;
+  const std::string padding(2 * kBatchSize + 2, ' ');
+  std::vector<std::string> data;
+  std::vector<std::string> expected;
+  for (const auto position :
+       {size_t{0}, kBatchSize - 1, kBatchSize, 2 * kBatchSize + 1}) {
+    for (const auto& [character, escaped] :
+         std::vector<std::pair<char, std::string>>{
+             {'"', R"(\")"}, {'\\', R"(\\)"}, {'\x1f', R"(\u001F)"}}) {
+      auto value = padding;
+      value[position] = character;
+      data.push_back(value);
+      expected.push_back(
+          R"({"a":")" + padding.substr(0, position) + escaped +
+          padding.substr(position + 1) + R"("})");
+    }
+  }
+  // Every byte needs escaping.
+  data.push_back(std::string(kBatchSize + 1, '\\'));
+  std::string backslashes;
+  for (size_t i = 0; i <= kBatchSize; ++i) {
+    backslashes += R"(\\)";
+  }
+  expected.push_back(R"({"a":")" + backslashes + R"("})");
+  // Non-ASCII bytes are copied unchanged.
+  std::string text;
+  for (size_t i = 0; i < kBatchSize; ++i) {
+    text += "é你😄";
+  }
+  data.push_back(text);
+  expected.push_back(R"({"a":")" + text + R"("})");
+  testToJson(
+      makeNamedRowVector("a", makeFlatVector<std::string>(data)),
+      makeFlatVector<std::string>(expected));
 }
 
 TEST_F(ToJsonTest, basicBinary) {

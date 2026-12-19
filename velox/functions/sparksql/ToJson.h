@@ -16,11 +16,13 @@
 #pragma once
 
 #include <vector>
+#include "velox/common/base/SimdUtil.h"
 #include "velox/common/encode/Base64.h"
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/expression/VectorReaders.h"
 #include "velox/functions/lib/DateTimeFormatter.h"
 #include "velox/functions/lib/TimeUtils.h"
+#include "velox/functions/prestosql/json/JsonStringUtil.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/type/DecimalUtil.h"
 
@@ -187,6 +189,49 @@ inline void toJson<TypeKind::DOUBLE>(
   append(value, result, isMapKey);
 }
 
+// Returns the position of the first quote, backslash or byte below 0x20 at or
+// after 'begin' in 'value', or the size of 'value' if there is none.
+inline size_t findEscape(std::string_view value, size_t begin) {
+  constexpr size_t kBatchSize = xsimd::batch<uint8_t>::size;
+  const auto* data = reinterpret_cast<const uint8_t*>(value.data());
+  const auto space = xsimd::broadcast<uint8_t>(0x20);
+  const auto quote = xsimd::broadcast<uint8_t>('"');
+  const auto backslash = xsimd::broadcast<uint8_t>('\\');
+  auto i = begin;
+  for (; i + kBatchSize <= value.size(); i += kBatchSize) {
+    const auto batch = xsimd::batch<uint8_t>::load_unaligned(data + i);
+    const auto mask = static_cast<uint32_t>(
+        simd::toBitMask(batch < space || batch == quote || batch == backslash));
+    if (mask != 0) {
+      return i + __builtin_ctz(mask);
+    }
+  }
+  for (; i < value.size(); ++i) {
+    if (data[i] < 0x20 || data[i] == '"' || data[i] == '\\') {
+      return i;
+    }
+  }
+  return value.size();
+}
+
+// Appends 'value' escaped as Spark's JSON generator escapes valid UTF-8
+// strings and field names. Only quote, backslash and bytes below 0x20 are
+// escaped. Every other byte is copied unchanged, so invalid UTF-8 is not
+// repaired.
+inline void appendEscaped(std::string_view value, std::string& result) {
+  size_t begin{0};
+  for (auto i = findEscape(value, begin); i < value.size();
+       i = findEscape(value, begin)) {
+    result.append(value.data() + begin, i - begin);
+    char escape[6];
+    char* end{escape};
+    encodeAscii(static_cast<int8_t>(value[i]), end);
+    result.append(escape, end);
+    begin = i + 1;
+  }
+  result.append(value.data() + begin, value.size() - begin);
+}
+
 template <>
 inline void toJson<TypeKind::VARCHAR>(
     const exec::GenericView& input,
@@ -195,14 +240,12 @@ inline void toJson<TypeKind::VARCHAR>(
     bool isMapKey) {
   auto value = input.castTo<Varchar>();
   if (!isMapKey) {
-    folly::json::escapeString(std::string_view(value), result, {});
+    result.push_back('"');
+    appendEscaped(std::string_view(value), result);
+    result.push_back('"');
   } else {
     // toJson<TypeKind::MAP> wraps the key with double quotes.
-    // To avoid duplicate quotes, we strip the surrounding quotes after
-    // escaping.
-    std::string quotedString;
-    folly::json::escapeString(std::string_view(value), quotedString, {});
-    result.append(quotedString.substr(1, quotedString.size() - 2));
+    appendEscaped(std::string_view(value), result);
   }
 }
 
@@ -276,7 +319,7 @@ inline void toJson<TypeKind::ROW>(
       }
       if (!isMapKey) {
         result.append("\"");
-        result.append(rowType->nameOf(i));
+        appendEscaped(rowType->nameOf(i), result);
         result.append("\":");
       }
       VELOX_DYNAMIC_TYPE_DISPATCH_ALL(
@@ -298,7 +341,7 @@ inline void toJson<TypeKind::ROW>(
         result.append(",");
       }
       result.append("\"");
-      result.append(rowType->nameOf(i));
+      appendEscaped(rowType->nameOf(i), result);
       result.append("\":null");
       commaBefore = true;
     }
