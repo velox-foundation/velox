@@ -1405,6 +1405,49 @@ TEST_F(HiveDataSinkTest, insertExistingPartitionsBehavior) {
   EXPECT_THAT(updateModes(unset), testing::ElementsAre("OVERWRITE"));
 }
 
+// A Hive partition name keeps a timestamp to milliseconds, so a write rejects a
+// finer partition key before it opens any writer.
+TEST_F(HiveDataSinkTest, subMillisecondTimestampPartitionKey) {
+  const auto rowType = ROW({{"c0", BIGINT()}, {"ts", TIMESTAMP()}});
+
+  // A null key is not checked, whatever value its row holds.
+  {
+    const auto outputDirectory = TempDirectoryPath::create();
+    auto dataSink = createDataSink(
+        rowType,
+        outputDirectory->getPath(),
+        dwio::common::FileFormat::DWRF,
+        {"ts"});
+    auto keys = makeFlatVector<Timestamp>(
+        {Timestamp::fromMillis(1),
+         Timestamp::fromMillis(2),
+         Timestamp::fromMicros(1'001)});
+    keys->setNull(2, true);
+    dataSink->appendData(makeRowVector(
+        rowType->names(), {makeFlatVector<int64_t>({1, 2, 3}), keys}));
+    ASSERT_TRUE(dataSink->finish());
+    EXPECT_THAT(dataSink->close(), testing::SizeIs(3));
+  }
+
+  {
+    const auto outputDirectory = TempDirectoryPath::create();
+    auto dataSink = createDataSink(
+        rowType,
+        outputDirectory->getPath(),
+        dwio::common::FileFormat::DWRF,
+        {"ts"});
+    VELOX_ASSERT_USER_THROW(
+        dataSink->appendData(makeRowVector(
+            rowType->names(),
+            {makeFlatVector<int64_t>({1, 2}),
+             makeFlatVector<Timestamp>(
+                 {Timestamp::fromMillis(1), Timestamp::fromMicros(1'001)})})),
+        "Partition key must not have sub-millisecond precision: "
+        "ts=1970-01-01T00:00:00.001001000");
+    EXPECT_THAT(listFiles(outputDirectory->getPath()), testing::IsEmpty());
+  }
+}
+
 #ifdef VELOX_ENABLE_PARQUET
 // The Parquet session property 'writer_row_group_rows' caps the rows of each
 // row group.

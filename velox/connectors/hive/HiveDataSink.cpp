@@ -25,6 +25,7 @@
 #include "velox/connectors/hive/SortingWriter.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/exec/sort/ExternalSorter.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::connector::hive {
 namespace {
@@ -148,6 +149,25 @@ uint64_t getFinishTimeSliceLimitMsFromHiveConfig(
 FOLLY_ALWAYS_INLINE int32_t
 getBucketCount(const HiveBucketProperty* bucketProperty) {
   return bucketProperty == nullptr ? 0 : bucketProperty->bucketCount();
+}
+
+// Rejects TIMESTAMP partition keys finer than a millisecond. A Hive partition
+// name keeps milliseconds and data files omit partition columns, so such keys
+// would share a partition directory and read back truncated.
+void checkTimestampPartitionKey(const BaseVector& key, std::string_view name) {
+  const DecodedVector decoded(key);
+  for (vector_size_t row = 0; row < key.size(); ++row) {
+    if (decoded.isNullAt(row)) {
+      continue;
+    }
+    const auto timestamp = decoded.valueAt<Timestamp>(row);
+    VELOX_USER_CHECK_EQ(
+        timestamp.getNanos() % Timestamp::kNanosecondsInMillisecond,
+        0,
+        "Partition key must not have sub-millisecond precision: {}={}",
+        name,
+        timestamp.toString());
+  }
 }
 
 } // namespace
@@ -310,6 +330,13 @@ void HiveDataSink::computePartitionAndBucketIds(const RowVectorPtr& input) {
                 input->type()->asRow().nameOf(partitionIdx));
           }
         }
+      }
+    }
+    for (const auto& partitionIdx : partitionChannels_) {
+      const auto& key = input->childAt(partitionIdx);
+      if (key->typeKind() == TypeKind::TIMESTAMP) {
+        checkTimestampPartitionKey(
+            *key, input->type()->asRow().nameOf(partitionIdx));
       }
     }
     partitionIdGenerator_->run(input, partitionIds_);
