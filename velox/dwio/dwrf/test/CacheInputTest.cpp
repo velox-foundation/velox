@@ -475,6 +475,9 @@ class CacheTest : public ::testing::Test {
 };
 
 TEST_F(CacheTest, window) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int32_t kMB = 1 << 20;
   initializeCache(64 * kMB);
   auto tracker = std::make_shared<ScanTracker>(
@@ -541,6 +544,9 @@ TEST_F(CacheTest, window) {
 }
 
 TEST_F(CacheTest, bufferedInput) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   // Size 160 MB. Frequent evictions and not everything fits in prefetch window.
   initializeCache(160 << 20);
   readLoop(
@@ -581,6 +587,9 @@ TEST_F(CacheTest, bufferedInput) {
 // reading pattern so that half the working set drops out and another half is
 // added. Checks that the working set stabilizes again.
 TEST_F(CacheTest, ssd) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int64_t kSsdBytes = 256 << 20;
   // 64 RAM, 256MB SSD
   initializeCache(64 << 20, kSsdBytes);
@@ -660,6 +669,9 @@ TEST_F(CacheTest, ssd) {
 }
 
 TEST_F(CacheTest, singleFileThreads) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   initializeCache(1 << 30);
 
   const int numThreads = 4;
@@ -685,6 +697,9 @@ TEST_F(CacheTest, singleFileThreads) {
 }
 
 TEST_F(CacheTest, ssdThreads) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   initializeCache(64 << 20, 1024 << 20);
   deterministic_ = true;
   constexpr int32_t kNumThreads = 8;
@@ -794,6 +809,9 @@ class FileWithReadAhead {
 };
 
 TEST_F(CacheTest, readAhead) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int32_t kNumThreads = 3;
   constexpr int32_t kFilesPerThread = 100;
   constexpr int32_t kMinRead = 700000;
@@ -891,6 +909,9 @@ TEST_F(CacheTest, readAhead) {
 }
 
 TEST_F(CacheTest, cacheable) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   const int64_t cacheSize = 1LL << 30;
   struct {
     bool cacheable;
@@ -970,6 +991,9 @@ TEST_F(CacheTest, cacheable) {
 }
 
 TEST_F(CacheTest, loadQuotumTooLarge) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   initializeCache(64 << 20, 256 << 20);
   StringIdLease fileId{fileIds(), "foo"};
   auto readFile =
@@ -995,6 +1019,9 @@ TEST_F(CacheTest, loadQuotumTooLarge) {
 }
 
 TEST_F(CacheTest, ssdReadVerification) {
+  if (!memory::MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int64_t kMemoryBytes = 32 << 20;
   constexpr int64_t kSsdBytes = 256 << 20;
   // 32 RAM, 256MB SSD, with checksumWrite/checksumReadVerification enabled.

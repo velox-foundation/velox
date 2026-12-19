@@ -70,6 +70,9 @@ class MemoryPoolTest : public testing::TestWithParam<TestParam> {
         {false, true, true},
         {false, false, true},
     };
+    if (!MmapAllocator::isPageSizeSupported()) {
+      std::erase_if(params, [](const auto& param) { return param.useMmap; });
+    }
     return params;
   }
 
@@ -340,6 +343,9 @@ void testMmapMemoryAllocation(
     MachinePageCount allocPages,
     size_t allocCount,
     bool threadSafe) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   MemoryManager::Options options;
   options.allocatorCapacity = capacity;
   options.useMmapAllocator = true;

@@ -2107,7 +2107,11 @@ TEST_P(MemoryAllocatorTest, unmap) {
 VELOX_INSTANTIATE_TEST_SUITE_P(
     MemoryAllocatorTestSuite,
     MemoryAllocatorTest,
-    testing::ValuesIn({0, 1, 2}));
+    MmapAllocator::isPageSizeSupported() ? testing::ValuesIn({0, 1, 2})
+                                         : testing::ValuesIn({1, 2}),
+    [](const testing::TestParamInfo<int>& info) {
+      return std::to_string(info.param);
+    });
 
 class MmapConfigTest : public testing::Test {
  public:
@@ -2140,6 +2144,9 @@ class MmapConfigTest : public testing::Test {
 };
 
 TEST_F(MmapConfigTest, sizeClasses) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   setupAllocator();
   Allocation result;
   ASSERT_TRUE(
