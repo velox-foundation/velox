@@ -148,6 +148,11 @@ void registerCudfFunctions(
     CudfCanEvaluate canEvaluate = nullptr,
     CudfFailsOnInvalidRow failsOnInvalidRow = nullptr);
 
+/// Shares the cuDF ROUND evaluator across dialect-specific signatures.
+void registerRoundFunction(
+    const std::string& name,
+    const std::vector<exec::FunctionSignaturePtr>& signatures);
+
 /// Creates a function for the expression and session config. Returns nullptr
 /// if no registered function matches the signature and eligibility predicate.
 /// The config is valid only for this call; see CudfFunctionFactory.
