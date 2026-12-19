@@ -87,6 +87,11 @@ class CaseExprBase : public SpecialForm {
   const bool hasElseClause_;
 
  private:
+  // True if a null subject cannot match any WHEN value.
+  virtual bool nullSubjectCannotMatch() const {
+    return false;
+  }
+
   size_t firstCaseInput() const {
     return hasSubject_ ? 1 : 0;
   }

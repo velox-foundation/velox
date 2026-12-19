@@ -398,10 +398,6 @@ class Expr {
       const std::vector<FieldReference*>& fields1,
       const std::vector<FieldReference*>& fields2);
 
-  static bool isSubsetOfFields(
-      const std::vector<FieldReference*>& subset,
-      const std::vector<FieldReference*>& superset);
-
   static bool allSupportFlatNoNullsFastPath(
       const std::vector<std::shared_ptr<Expr>>& exprs);
 
