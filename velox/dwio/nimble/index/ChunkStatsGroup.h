@@ -87,6 +87,17 @@ class ChunkStatsGroup : public std::enable_shared_from_this<ChunkStatsGroup> {
   const uint32_t streamCount_;
 };
 
+/// Order of a stream's chunk bounds within a stripe. Only chunks that store
+/// bounds count.
+enum class BoundaryOrder : uint8_t {
+  /// The bounds may be in any order.
+  kUnordered,
+  /// Each chunk's min and max are at least those of the chunk before it.
+  kAscending,
+  /// Each chunk's min and max are at most those of the chunk before it.
+  kDescending,
+};
+
 /// Provides chunk-level seeking for a specific stream within a stripe.
 /// Implementations supply version-specific access to chunk statistics.
 class StreamIndex {
@@ -125,6 +136,14 @@ class StreamIndex {
   /// ChunkLocation::chunkIndex, or std::nullopt when bounds are absent.
   virtual std::optional<ChunkStatValue> chunkMaxValue(
       uint32_t chunkIndex) const;
+
+  /// Returns true when the chunk at the absolute position stores bounds.
+  /// Unlike chunkBounds(), does not read them.
+  virtual bool hasChunkBounds(uint32_t chunkIndex) const;
+
+  /// Returns the order of this stream's chunk bounds that the writer recorded,
+  /// or std::nullopt when the file does not record it.
+  virtual std::optional<BoundaryOrder> boundaryOrder() const;
 
   /// Returns the stream ID this index is for.
   uint32_t streamId() const {

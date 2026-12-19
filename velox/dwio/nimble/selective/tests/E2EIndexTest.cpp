@@ -483,6 +483,7 @@ class E2EIndexTestBase : public ::testing::Test {
     std::vector<RowVectorPtr> rows;
     RuntimeStats stats;
     int64_t numStripeLoads{0};
+    int64_t numChunkStatsBoundReads{0};
   };
 
   void writeChunkStatsData(
@@ -507,6 +508,7 @@ class E2EIndexTestBase : public ::testing::Test {
             .chunkStatsVersion = chunkStatsVersion,
             .chunkStatsMinAvgChunks = 0,
             .maxChunkStringStatSize = maxChunkStringStatSize,
+            .recordChunkBoundaryOrder = recordChunkBoundaryOrder_,
             .clusterIndexConfig = indexColumns.empty()
                 ? nullptr
                 : ClusterIndexConfigBuilder{}
@@ -575,6 +577,10 @@ class E2EIndexTestBase : public ::testing::Test {
     const auto runtimeStats = statWriter.runtimeStats();
     const auto it = runtimeStats.find(std::string(RowReader::kNumStripeLoads));
     readResult.numStripeLoads = it != runtimeStats.end() ? it->second.sum : 0;
+    const auto boundReads =
+        runtimeStats.find(std::string(RowReader::kNumChunkStatsBoundReads));
+    readResult.numChunkStatsBoundReads =
+        boundReads != runtimeStats.end() ? boundReads->second.sum : 0;
     return readResult;
   }
 
@@ -676,6 +682,8 @@ class E2EIndexTestBase : public ::testing::Test {
   std::shared_ptr<memory::MemoryPool> leafPool_;
   std::unique_ptr<velox::test::VectorMaker> vectorMaker_;
   std::string sinkData_;
+  // Makes writeChunkStatsData() record the order of chunk bounds.
+  bool recordChunkBoundaryOrder_{false};
   uint32_t readerIdCounter_{0};
 
   // Cache infrastructure (only initialized when enableCache is true).
@@ -859,6 +867,178 @@ TEST_F(E2EIndexTestBase, v2ChunkStatsPruneSupportedTypesAndNulls) {
   verifyRead("integer", std::make_unique<IsNull>(), {batches[2]}, 8);
   verifyRead(
       "integer", std::make_unique<IsNotNull>(), {batches[0], batches[1]}, 4);
+}
+
+TEST_F(E2EIndexTestBase, v2ChunkStatsBisectSortedBounds) {
+  recordChunkBoundaryOrder_ = true;
+  constexpr int64_t kNumChunks{64};
+  const auto rowType = ROW("value", BIGINT());
+
+  // Writes one 4-row chunk per batch. Chunk values rise with the chunk index,
+  // or fall when 'ascending' is false: chunk 'i' holds 10 * i through
+  // 10 * i + 3 when rising.
+  const auto makeBatches = [&](bool ascending) {
+    std::vector<RowVectorPtr> batches;
+    batches.reserve(kNumChunks);
+    for (int64_t chunk = 0; chunk < kNumChunks; ++chunk) {
+      const int64_t base = (ascending ? chunk : kNumChunks - 1 - chunk) * 10;
+      batches.push_back(vectorMaker_->rowVector(
+          {"value"}, {vectorMaker_->flatVector<int64_t>(4, [base](auto row) {
+            return base + row;
+          })}));
+    }
+    return batches;
+  };
+
+  for (const bool ascending : {true, false}) {
+    SCOPED_TRACE(fmt::format("ascending: {}", ascending));
+    const auto batches = makeBatches(ascending);
+    writeChunkStatsData(batches);
+    const auto chunkHolding = [&](int64_t base) {
+      return batches[ascending ? base / 10 : kNumChunks - 1 - base / 10];
+    };
+
+    {
+      std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+      filters["value"] = std::make_unique<BigintRange>(50, 53, false);
+      const auto result = readChunkStatsData(rowType, filters);
+      verifyResultsEqual(result.rows, {chunkHolding(50)});
+      EXPECT_EQ(result.stats.chunkSkippedRows, (kNumChunks - 1) * 4);
+      EXPECT_LT(result.numChunkStatsBoundReads, kNumChunks / 2);
+    }
+
+    {
+      std::vector<std::unique_ptr<BigintRange>> ranges;
+      ranges.push_back(std::make_unique<BigintRange>(20, 23, false));
+      ranges.push_back(std::make_unique<BigintRange>(130, 133, false));
+      std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+      filters["value"] =
+          std::make_unique<BigintMultiRange>(std::move(ranges), false);
+      const auto result = readChunkStatsData(rowType, filters);
+      if (ascending) {
+        verifyResultsEqual(result.rows, {chunkHolding(20), chunkHolding(130)});
+      } else {
+        verifyResultsEqual(result.rows, {chunkHolding(130), chunkHolding(20)});
+      }
+      EXPECT_EQ(result.stats.chunkSkippedRows, (kNumChunks - 2) * 4);
+      EXPECT_LT(result.numChunkStatsBoundReads, kNumChunks / 2);
+    }
+  }
+}
+
+TEST_F(E2EIndexTestBase, v2ChunkStatsTestEachChunkWhenBisectionDoesNotApply) {
+  recordChunkBoundaryOrder_ = true;
+  constexpr int64_t kNumChunks{64};
+  const auto rowType = ROW("value", BIGINT());
+  const auto makeBatch = [&](int64_t base) {
+    return vectorMaker_->rowVector(
+        {"value"}, {vectorMaker_->flatVector<int64_t>(4, [base](auto row) {
+          return base + row;
+        })});
+  };
+
+  {
+    // Chunk 'i' holds the values of rising chunk (37 * i) % 64. 37 and 64 are
+    // coprime, so every rising chunk appears once, out of order.
+    std::vector<RowVectorPtr> batches;
+    std::optional<size_t> matchingChunk;
+    for (int64_t chunk = 0; chunk < kNumChunks; ++chunk) {
+      const int64_t base = (chunk * 37 % kNumChunks) * 10;
+      if (base == 50) {
+        matchingChunk = batches.size();
+      }
+      batches.push_back(makeBatch(base));
+    }
+    writeChunkStatsData(batches);
+
+    std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+    filters["value"] = std::make_unique<BigintRange>(50, 53, false);
+    const auto result = readChunkStatsData(rowType, filters);
+    verifyResultsEqual(result.rows, {batches[matchingChunk.value()]});
+    EXPECT_EQ(result.stats.chunkSkippedRows, (kNumChunks - 1) * 4);
+    EXPECT_EQ(result.numChunkStatsBoundReads, kNumChunks);
+  }
+
+  {
+    // Bounds rise, but the filter accepts nulls.
+    std::vector<RowVectorPtr> batches;
+    for (int64_t chunk = 0; chunk < kNumChunks; ++chunk) {
+      batches.push_back(makeBatch(chunk * 10));
+    }
+    writeChunkStatsData(batches);
+
+    std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+    filters["value"] =
+        std::make_unique<BigintRange>(50, 53, /*nullAllowed=*/true);
+    const auto result = readChunkStatsData(rowType, filters);
+    verifyResultsEqual(result.rows, {batches[5]});
+    EXPECT_EQ(result.stats.chunkSkippedRows, (kNumChunks - 1) * 4);
+    EXPECT_EQ(result.numChunkStatsBoundReads, kNumChunks);
+  }
+
+  {
+    // Bounds rise, but the writer did not record their order.
+    recordChunkBoundaryOrder_ = false;
+    std::vector<RowVectorPtr> batches;
+    for (int64_t chunk = 0; chunk < kNumChunks; ++chunk) {
+      batches.push_back(makeBatch(chunk * 10));
+    }
+    writeChunkStatsData(batches);
+
+    std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+    filters["value"] = std::make_unique<BigintRange>(50, 53, false);
+    const auto result = readChunkStatsData(rowType, filters);
+    verifyResultsEqual(result.rows, {batches[5]});
+    EXPECT_EQ(result.stats.chunkSkippedRows, (kNumChunks - 1) * 4);
+    EXPECT_EQ(result.numChunkStatsBoundReads, kNumChunks);
+  }
+}
+
+TEST_F(E2EIndexTestBase, v2ChunkStatsBisectionReadsChunksWithoutBounds) {
+  recordChunkBoundaryOrder_ = true;
+  constexpr int kNumChunks{64};
+  constexpr int kOversizedChunk{20};
+  constexpr int kAllNullChunk{40};
+  const auto rowType = ROW("value", VARCHAR());
+
+  // Chunk 'i' holds "c<i>a" through "c<i>d", so the bounds rise. The strings of
+  // chunk 20 are longer than the 64-byte bound limit, so it stores no bounds.
+  // Chunk 40 is all null.
+  std::vector<RowVectorPtr> batches;
+  batches.reserve(kNumChunks);
+  for (int chunk = 0; chunk < kNumChunks; ++chunk) {
+    if (chunk == kAllNullChunk) {
+      batches.push_back(vectorMaker_->rowVector(
+          {"value"},
+          {vectorMaker_->flatVectorNullable<StringView>(
+              {std::nullopt, std::nullopt, std::nullopt, std::nullopt})}));
+      continue;
+    }
+    std::vector<std::string> values;
+    for (char suffix = 'a'; suffix <= 'd'; ++suffix) {
+      values.push_back(
+          fmt::format("c{:02}", chunk) +
+          std::string(chunk == kOversizedChunk ? 70 : 1, suffix));
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        {"value"},
+        {vectorMaker_->flatVector<StringView>(
+            4, [&values](auto row) { return StringView(values[row]); })}));
+  }
+  writeChunkStatsData(batches);
+
+  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+  filters["value"] = std::make_unique<BytesValues>(
+      std::vector<std::string>{"c05b"}, /*nullAllowed=*/false);
+  const auto result = readChunkStatsData(rowType, filters);
+
+  verifyResultsEqual(
+      result.rows,
+      {vectorMaker_->rowVector(
+          {"value"}, {vectorMaker_->flatVector<StringView>({"c05b"})})});
+  // Reads chunk 5, which matches, and chunk 20, which has no bounds.
+  EXPECT_EQ(result.stats.chunkSkippedRows, (kNumChunks - 2) * 4);
+  EXPECT_LT(result.numChunkStatsBoundReads, kNumChunks / 2);
 }
 
 TEST_F(E2EIndexTestBase, v1ChunkStatsDoNotPrune) {

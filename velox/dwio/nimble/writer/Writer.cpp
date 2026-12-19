@@ -2190,6 +2190,8 @@ Writer::Writer(
            .chunkStatsVersion = context_->options().chunkStatsVersion,
            .chunkStatsMinAvgChunks = context_->options().chunkStatsMinAvgChunks,
            .maxChunkStringStatSize = context_->options().maxChunkStringStatSize,
+           .recordChunkBoundaryOrder =
+               context_->options().recordChunkBoundaryOrder,
            .stripeGroupEncodingLayout =
                context_->options().experimentalStripeGroupEncodingLayout,
            .stripeGroupEncodingLayoutReadFactors =
