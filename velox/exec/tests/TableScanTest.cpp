@@ -4640,6 +4640,62 @@ TEST_F(TableScanTest, aggregationPushdownSchemaEvolution) {
   test(REAL(), DOUBLE(), {"min", "max", "sum"});
 }
 
+TEST_F(TableScanTest, aggregationPushdownRleV1) {
+  // ORC 0.11 encodes integers with RLEv1. Spark wrote rlev1.orc as one zlib
+  // file with orc.write.format=0.11 from: SELECT id % 10 AS c0, id AS c1,
+  // id AS c2, IF(id % 7 = 0, NULL, id) AS c3, IF(id % 2 = 0, id, -id) AS c4,
+  // IF(id % 7 = 0, NULL, IF(id % 2 = 0, id, -id)) AS c5 FROM range(10000).
+  constexpr int32_t kSize = 10'000;
+  auto alternate = [](auto row) { return row % 2 == 0 ? row : -row; };
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row % 10; }),
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(
+          kSize, [](auto row) { return row; }, nullEvery(7)),
+      makeFlatVector<int64_t>(kSize, alternate),
+      makeFlatVector<int64_t>(kSize, alternate, nullEvery(7)),
+  });
+  createDuckDbTable({data});
+  const auto filePath = facebook::velox::test::getDataFilePath(
+      "velox/exec/tests", "data/rlev1.orc");
+
+  // The writer stores c2 and c3 as repeat runs, and c4 and c5 as literal runs
+  // because their deltas change at every row. RleDecoderV1 passes values to
+  // the hook on separate paths for columns with and without nulls. Each value
+  // of c1 is unique, so each group has one row, and a value passed to the hook
+  // for the wrong row or for a null changes the result. The filter on c0
+  // leaves sparse rows to load.
+  for (const auto* column : {"c2", "c3", "c4", "c5"}) {
+    for (const auto* function : {"sum", "max"}) {
+      for (const bool filter : {false, true}) {
+        const auto aggregate = fmt::format("{}({})", function, column);
+        SCOPED_TRACE(fmt::format("{}, filter: {}", aggregate, filter));
+        auto plan = PlanBuilder()
+                        .tableScan(
+                            data->rowType(),
+                            filter ? std::vector<std::string>{"c0 < 5"}
+                                   : std::vector<std::string>{})
+                        .singleAggregation({"c1"}, {aggregate})
+                        .planNode();
+        auto task = assertQuery(
+            plan,
+            {exec::test::HiveConnectorSplitBuilder(filePath)
+                 .fileFormat(dwio::common::FileFormat::ORC)
+                 .build()},
+            fmt::format(
+                "SELECT c1, {} FROM tmp {} GROUP BY 1",
+                aggregate,
+                filter ? "WHERE c0 < 5" : ""));
+        EXPECT_EQ(
+            PlanNodeStats::extract(task->taskStats(), plan->id())
+                .customSum("loadedToValueHook"),
+            filter ? kSize / 2 : kSize);
+      }
+    }
+  }
+}
+
 TEST_F(TableScanTest, structLazy) {
   vector_size_t size = 1'000;
   auto rowVector = makeRowVector(
