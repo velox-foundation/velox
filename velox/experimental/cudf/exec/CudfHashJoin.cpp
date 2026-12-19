@@ -278,6 +278,11 @@ CudfHashJoinProbe::CudfHashJoinProbe(
   }
   outputLayout_ = CudfJoinOutputLayout(
       probeType_, buildType_, outputType, joinNode_->joinType());
+  // Right and full joins fill probe columns with nulls for unmatched build
+  // rows, so these columns are not forwarded unchanged.
+  if (!joinNode_->isRightJoin() && !joinNode_->isFullJoin()) {
+    identityProjections_ = outputLayout_.probeProjections();
+  }
 
   if (CudfConfig::getInstance().debugEnabled) {
     for (std::size_t i = 0; i < outputLayout_.probeColumnIndices().size();
