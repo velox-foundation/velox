@@ -1201,7 +1201,7 @@ uint32_t DateTimeFormatter::maxResultSize(const tz::TimeZone* timezone) const {
         break;
       case DateTimeFormatSpecifier::WEEK_YEAR:
       case DateTimeFormatSpecifier::YEAR:
-        // Timestamp is in [-292275054-01-01, 292278993-12-31] range.
+        // Allow up to nine digits and a leading sign.
         size += token.pattern.minRepresentDigits == 2
             ? 2
             : std::max((int)token.pattern.minRepresentDigits, 10);
@@ -1355,29 +1355,21 @@ int32_t DateTimeFormatter::format(
 
         case DateTimeFormatSpecifier::WEEK_YEAR:
         case DateTimeFormatSpecifier::YEAR: {
+          const auto minDigits = token.pattern.minRepresentDigits;
           auto year = static_cast<int64_t>(calDate.year());
           if (token.pattern.specifier == DateTimeFormatSpecifier::WEEK_YEAR) {
             const auto isoWeek = date::iso_week::year_weeknum_weekday{calDate};
             year = isoWeek.year().ok() ? static_cast<int64_t>(isoWeek.year())
                                        : year;
+          } else if (
+              year >= 10'000 && type_ == DateTimeFormatterType::SPARK &&
+              minDigits >= 4 && countDigits(year) > minDigits) {
+            *result++ = '+';
           }
-          if (token.pattern.minRepresentDigits == 2) {
-            year = std::abs(year);
-            auto twoDigitYear = year % 100;
-            result += padContent(
-                twoDigitYear,
-                '0',
-                token.pattern.minRepresentDigits,
-                maxResultEnd,
-                result);
-          } else {
-            result += padContent(
-                year,
-                '0',
-                token.pattern.minRepresentDigits,
-                maxResultEnd,
-                result);
+          if (minDigits == 2) {
+            year = std::abs(year) % 100;
           }
+          result += padContent(year, '0', minDigits, maxResultEnd, result);
         } break;
 
         case DateTimeFormatSpecifier::DAY_OF_YEAR: {
@@ -1830,8 +1822,11 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildMysqlDateTimeFormatter(
   return builder.setType(DateTimeFormatterType::MYSQL).build();
 }
 
-Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
-    const std::string_view& format) {
+namespace {
+
+Expected<std::shared_ptr<DateTimeFormatter>> buildJodaPatternFormatter(
+    std::string_view format,
+    DateTimeFormatterType type) {
   if (format.empty()) {
     if (threadSkipErrorDetails()) {
       return folly::makeUnexpected(Status::UserError());
@@ -1961,7 +1956,22 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
       }
     }
   }
-  return builder.setType(DateTimeFormatterType::JODA).build();
+  return builder.setType(type).build();
+}
+
+} // namespace
+
+Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
+    const std::string_view& format) {
+  return buildJodaPatternFormatter(format, DateTimeFormatterType::JODA);
+}
+
+Expected<std::shared_ptr<DateTimeFormatter>> buildSparkDateTimeFormatter(
+    std::string_view format,
+    bool legacy) {
+  return legacy
+      ? buildSimpleDateTimeFormatter(format, /*lenient=*/false)
+      : buildJodaPatternFormatter(format, DateTimeFormatterType::SPARK);
 }
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildSimpleDateTimeFormatter(

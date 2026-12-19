@@ -1325,6 +1325,8 @@ TEST_F(DateTimeFunctionsTest, fromUnixtime) {
   EXPECT_EQ(fromUnixTime(100, "yyyy-MM-dd HH:mm:ss"), "1970-01-01 00:01:40");
   EXPECT_EQ(fromUnixTime(-59, "yyyy-MM-dd HH:mm:ss"), "1969-12-31 23:59:01");
   EXPECT_EQ(fromUnixTime(3600, "yyyy"), "1970");
+  const auto extendedYearSeconds = getUnixTime("12345-07-15 18:00:00");
+  EXPECT_EQ(fromUnixTime(extendedYearSeconds, "yyyy-MM"), "+12345-07");
   EXPECT_EQ(
       fromUnixTime(getUnixTime("2020-06-30 11:29:59"), "yyyy-MM-dd HH:mm:ss"),
       "2020-06-30 11:29:59");
@@ -1367,12 +1369,11 @@ TEST_F(DateTimeFunctionsTest, fromUnixtime) {
   VELOX_ASSERT_THROW(
       fromUnixTime(0, "yyyy-MM-dd HH:II"), "Specifier I is not supported");
 
-  // Returns null for invalid datetime format when legacy date formatter is
-  // used.
   enableLegacyFormatter();
-  // Empty format.
+  EXPECT_EQ(fromUnixTime(extendedYearSeconds, "yyyy-MM"), "12345-07");
+
+  // Invalid patterns return null in legacy mode.
   EXPECT_EQ(fromUnixTime(0, ""), std::nullopt);
-  // Unsupported specifier.
   EXPECT_EQ(fromUnixTime(0, "l"), std::nullopt);
 }
 
@@ -2534,8 +2535,31 @@ TEST_F(DateTimeFunctionsTest, dateFormat) {
       "2022-01-01 00:00:00",
       dateFormat(parseTimestamp("2022-01-01"), "yyyy-MM-dd HH:mm:ss"));
 
+  const auto timestamp = parseTimestamp("12345-07-15 18:00:00");
+  EXPECT_EQ("+12345-07", dateFormat(timestamp, "yyyy-MM"));
+  EXPECT_EQ("+12345-07-15-18", dateFormat(timestamp, "yyyy-MM-dd-HH"));
+  EXPECT_EQ(
+      "12345 45 12345 yyyy +12345 12345 012345",
+      dateFormat(timestamp, "y yy yyy 'yyyy' yyyy yyyyy yyyyyy"));
+  EXPECT_EQ(
+      "+123456 +123456",
+      dateFormat(parseTimestamp("123456-01-01"), "yyyy yyyyy"));
+  EXPECT_EQ("-12345", dateFormat(parseTimestamp("-12345-01-01"), "yyyy"));
+
   enableLegacyFormatter();
   EXPECT_EQ("4", dateFormat(parseTimestamp("1970-01-01"), "u"));
+  EXPECT_EQ("12345-07", dateFormat(timestamp, "yyyy-MM"));
+}
+
+TEST_F(DateTimeFunctionsTest, dateFormatYearBoundary) {
+  setQueryTimeZone("+01:00");
+  const auto input = makeRowVector({makeFlatVector<Timestamp>({
+      parseTimestamp("9999-12-31 22:59:59"),
+      parseTimestamp("9999-12-31 23:00:00"),
+  })});
+  velox::test::assertEqualVectors(
+      makeFlatVector<std::string>({"9999-12-31-23", "+10000-01-01-00"}),
+      evaluate("date_format(c0, 'yyyy-MM-dd-HH')", input));
 }
 } // namespace
 } // namespace facebook::velox::functions::sparksql::test

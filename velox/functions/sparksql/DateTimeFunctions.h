@@ -29,19 +29,6 @@
 namespace facebook::velox::functions::sparksql {
 
 namespace detail {
-Expected<std::shared_ptr<DateTimeFormatter>> getDateTimeFormatter(
-    const std::string_view& format,
-    DateTimeFormatterType type) {
-  switch (type) {
-    case DateTimeFormatterType::STRICT_SIMPLE:
-      return buildSimpleDateTimeFormatter(format, /*lenient=*/false);
-    case DateTimeFormatterType::LENIENT_SIMPLE:
-      return buildSimpleDateTimeFormatter(format, /*lenient=*/true);
-    default:
-      return buildJodaDateTimeFormatter(
-          std::string_view(format.data(), format.size()));
-  }
-}
 
 // Creates datetime formatter based on the provided format string. When legacy
 // formatter is used, returns nullptr for invalid format; otherwise, throws a
@@ -54,12 +41,7 @@ Expected<std::shared_ptr<DateTimeFormatter>> getDateTimeFormatter(
 inline std::shared_ptr<DateTimeFormatter> initializeFormatter(
     const std::string_view format,
     bool legacyFormatter) {
-  auto formatter = detail::getDateTimeFormatter(
-      std::string_view(format),
-      legacyFormatter ? DateTimeFormatterType::STRICT_SIMPLE
-                      : DateTimeFormatterType::JODA);
-  // When legacy formatter is used, returns nullptr for invalid format;
-  // otherwise, throws a user error.
+  auto formatter = buildSparkDateTimeFormatter(format, legacyFormatter);
   if (formatter.hasError()) {
     if (legacyFormatter) {
       return nullptr;
@@ -156,11 +138,8 @@ struct UnixTimestampParseFunction {
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
       const arg_type<Varchar>* /*input*/) {
-    auto formatter = detail::getDateTimeFormatter(
-        kDefaultFormat_,
-        SparkQueryConfig{config}.legacyDateFormatter()
-            ? DateTimeFormatterType::STRICT_SIMPLE
-            : DateTimeFormatterType::JODA);
+    auto formatter = buildSparkDateTimeFormatter(
+        kDefaultFormat_, SparkQueryConfig{config}.legacyDateFormatter());
     VELOX_CHECK(!formatter.hasError(), "Default format should always be valid");
     format_ = formatter.value();
     setTimezone(config);

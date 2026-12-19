@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <type_traits>
 #include <vector>
 #include "velox/common/encode/Base64.h"
 #include "velox/expression/ComplexViewTypes.h"
@@ -32,6 +33,9 @@ struct JsonOptions {
 
   // Whether to ignore null fields during json generating.
   const bool ignoreNullFields{true};
+
+  // Applies to DATE and TIMESTAMP, but not Spark's TIMESTAMP_NTZ.
+  const bool legacyDateFormatter{false};
 };
 
 template <typename T>
@@ -54,6 +58,42 @@ void appendDecimal(T value, const Type& type, std::string& result) {
   std::vector<char> buffer(maxSize);
   size_t len = DecimalUtil::castToString(value, scale, maxSize, buffer.data());
   result.append(buffer.data(), len);
+}
+
+// Cache the fixed JSON patterns separately for each logical type and policy.
+template <typename T>
+void appendDateTime(
+    const Timestamp& value,
+    std::string& result,
+    const JsonOptions& options) {
+  constexpr bool kTimestampUtc = std::is_same_v<T, TimestampUtc>;
+  constexpr std::string_view kPattern = std::is_same_v<T, Date> ? "yyyy-MM-dd"
+      : kTimestampUtc ? "yyyy-MM-dd'T'HH:mm:ss.SSS"
+                      : "yyyy-MM-dd'T'HH:mm:ss.SSSZZ";
+  static const auto kFormatter =
+      buildSparkDateTimeFormatter(kPattern, /*legacy=*/false).value();
+  const auto* formatter = kFormatter.get();
+  if (!kTimestampUtc && options.legacyDateFormatter) {
+    static const auto kLegacyFormatter =
+        buildSparkDateTimeFormatter(kPattern, /*legacy=*/true).value();
+    formatter = kLegacyFormatter.get();
+  }
+
+  const auto* timeZone =
+      std::is_same_v<T, Timestamp> ? options.timeZone : nullptr;
+  const auto maxSize = formatter->maxResultSize(timeZone);
+  result.push_back('"');
+  const auto start = result.size();
+  result.resize(start + maxSize);
+  const auto size = formatter->format(
+      value,
+      timeZone,
+      maxSize,
+      result.data() + start,
+      /*allowOverflow=*/false,
+      /*zeroOffsetText=*/"Z");
+  result.resize(start + size);
+  result.push_back('"');
 }
 
 // Forward declarations for explicit specializations.
@@ -132,11 +172,11 @@ template <>
 inline void toJson<TypeKind::INTEGER>(
     const exec::GenericView& input,
     std::string& result,
-    const JsonOptions& /*options*/,
+    const JsonOptions& options,
     bool isMapKey) {
   auto value = input.castTo<int32_t>();
   if (!isMapKey && input.type()->isDate()) {
-    result.append("\"").append(DATE()->toString(value)).append("\"");
+    appendDateTime<Date>(Timestamp::fromDate(value), result, options);
   } else {
     folly::toAppend<std::string, int32_t>(value, &result);
   }
@@ -237,23 +277,10 @@ inline void toJson<TypeKind::TIMESTAMP>(
   auto value = input.castTo<Timestamp>();
   if (isMapKey) {
     folly::toAppend<std::string, int64_t>(value.toMicros(), &result);
+  } else if (input.type()->equivalent(*TIMESTAMP_UTC())) {
+    appendDateTime<TimestampUtc>(value, result, options);
   } else {
-    // Spark converts Timestamp in ISO8601 format by default.
-    static const auto kTimestampFormatter =
-        functions::buildJodaDateTimeFormatter("yyyy-MM-dd'T'HH:mm:ss.SSSZZ")
-            .value();
-    static const auto kTimestampUtcFormatter =
-        functions::buildJodaDateTimeFormatter("yyyy-MM-dd'T'HH:mm:ss.SSS")
-            .value();
-    const bool isTimestampUtc = input.type()->equivalent(*TIMESTAMP_UTC());
-    const auto& formatter =
-        isTimestampUtc ? kTimestampUtcFormatter : kTimestampFormatter;
-    const auto* timeZone = isTimestampUtc ? nullptr : options.timeZone;
-    const auto maxSize = formatter->maxResultSize(timeZone);
-    std::vector<char> buffer(maxSize);
-    auto size =
-        formatter->format(value, timeZone, maxSize, buffer.data(), false, "Z");
-    result.append("\"").append(buffer.data(), size).append("\"");
+    appendDateTime<Timestamp>(value, result, options);
   }
 }
 
@@ -393,8 +420,10 @@ struct ToJsonFunction {
         "to_json function does not support type {}.",
         inputTypes[0]->toString());
     sessionTimezone_ = getTimeZoneFromConfig(config);
+    const SparkQueryConfig sparkConfig{config};
     ignoreNullFields_ =
-        !preserveNullFields && SparkQueryConfig{config}.jsonIgnoreNullFields();
+        !preserveNullFields && sparkConfig.jsonIgnoreNullFields();
+    legacyDateFormatter_ = sparkConfig.legacyDateFormatter();
   }
 
   FOLLY_ALWAYS_INLINE bool call(
@@ -452,7 +481,10 @@ struct ToJsonFunction {
         input,
         res,
         detail::JsonOptions{
-            .timeZone = timeZone, .ignoreNullFields = ignoreNullFields_});
+            .timeZone = timeZone,
+            .ignoreNullFields = ignoreNullFields_,
+            .legacyDateFormatter = legacyDateFormatter_,
+        });
     result.resize(res.size());
     std::memcpy(result.data(), res.c_str(), res.size());
     return true;
@@ -460,6 +492,9 @@ struct ToJsonFunction {
 
   const tz::TimeZone* sessionTimezone_;
   bool ignoreNullFields_;
+
+  // Use the session's formatter policy for nested JSON values.
+  bool legacyDateFormatter_;
 };
 
 } // namespace facebook::velox::functions::sparksql

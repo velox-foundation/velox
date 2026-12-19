@@ -52,9 +52,13 @@ These functions support TIMESTAMP and DATE input types.
     The format follows Spark's
     `Datetime patterns
     <https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html>`_.
+    By default, a positive year gets a leading ``+`` when it has more digits
+    than an unquoted year field of at least four ``y`` characters.
+    Setting ``spark.legacy_date_formatter`` to true omits this prefix. ::
 
         SELECT date_format('2020-01-29', 'yyyy'); -- '2020'
         SELECT date_format('2024-05-30 08:00:00', 'yyyy-MM-dd'); -- '2024-05-30'
+        SELECT date_format(TIMESTAMP '12345-07-15 18:00:00', 'yyyy-MM'); -- '+12345-07'
 
 .. spark:function:: date_from_unix_date(integer) -> date
 
@@ -159,7 +163,8 @@ These functions support TIMESTAMP and DATE input types.
 
     Adjusts ``unixTime`` (elapsed seconds since UNIX epoch) to configured session timezone, then
     converts it to a formatted time string according to ``format``. Only supports BIGINT type for
-    ``unixTime``.
+    ``unixTime``. Uses the same rules as :spark:func:`date_format` for the
+    leading ``+`` on extended years.
     `Valid patterns for date format
     <https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html>`_. This function will convert input to
     milliseconds, and integer overflow is allowed in the conversion, which aligns with Spark. See the below third

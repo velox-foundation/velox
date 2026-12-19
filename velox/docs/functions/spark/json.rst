@@ -139,6 +139,10 @@ JSON Functions
     time, using the format ``yyyy-MM-dd'T'HH:mm:ss.SSS`` without a timezone
     offset. Session and function timezone settings do not affect these values.
 
+    By default, DATE and TIMESTAMP values with years greater than 9999 have
+    a leading ``+``. Setting ``spark.legacy_date_formatter`` to true omits
+    this prefix. TIMESTAMP_UTC always uses the non-legacy format.
+
     The current implementation has following limitations.
 
     * Does not support user provided options. ::
