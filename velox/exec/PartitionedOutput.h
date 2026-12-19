@@ -168,8 +168,8 @@ class Destination {
 /// dropping columns from its input.
 class PartitionedOutput : public Operator {
  public:
-  /// Minimum flush size for non-final flush. 60KB + overhead fits a
-  /// network MTU of 64K.
+  /// Minimum size for opportunistic flushes when another destination blocks.
+  /// The payload plus overhead fits a 64 KiB network MTU.
   static constexpr uint64_t kMinDestinationSize = 60 * 1024;
 
   PartitionedOutput(
@@ -237,7 +237,9 @@ class PartitionedOutput : public Operator {
   const std::vector<column_index_t> outputChannels_;
   const std::weak_ptr<exec::DefaultOutputBufferManager> bufferManager_;
   const std::function<void()> bufferReleaseFn_;
-  const int64_t maxBufferedBytes_;
+  // Per-destination target before jitter. A driver holds one open page per
+  // destination, so the minimum target dominates for wide shuffles.
+  const uint64_t pageTargetBytes_;
   const bool eagerFlush_;
   VectorSerde* const serde_;
   const std::unique_ptr<VectorSerde::Options> serdeOptions_;
