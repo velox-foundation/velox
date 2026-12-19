@@ -266,4 +266,24 @@ class LevenshteinArgValuesGenerator : public ArgValuesGenerator {
       ExpressionFuzzerState& state) override;
 };
 
+/// Bounds the number of distinct LIKE pattern and escape pairs per call.
+class LikeArgValuesGenerator : public ArgValuesGenerator {
+ public:
+  explicit LikeArgValuesGenerator(uint64_t maxCompiledRegexes)
+      : maxCompiledRegexes_(maxCompiledRegexes) {}
+
+  std::vector<core::TypedExprPtr> generate(
+      const CallableSignature& signature,
+      const VectorFuzzer::Options& options,
+      FuzzerGenerator& rng,
+      ExpressionFuzzerState& state) override;
+
+  void constrainLambdaArguments(
+      std::vector<core::TypedExprPtr>& inputs,
+      FuzzerGenerator& rng) const override;
+
+ private:
+  const uint64_t maxCompiledRegexes_;
+};
+
 } // namespace facebook::velox::fuzzer

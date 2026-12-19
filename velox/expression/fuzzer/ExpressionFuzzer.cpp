@@ -677,6 +677,10 @@ core::TypedExprPtr ExpressionFuzzer::generateArgFunction(const TypePtr& arg) {
     bool tryCast = rand32(0, 1);
     body = std::make_shared<core::CastTypedExpr>(returnType, inputs, tryCast);
   } else {
+    if (auto it = argValuesGenerators_.find(name);
+        it != argValuesGenerators_.end()) {
+      it->second->constrainLambdaArguments(inputs, rng_);
+    }
     body = std::make_shared<core::CallTypedExpr>(returnType, inputs, name);
   }
   return std::make_shared<core::LambdaTypedExpr>(
