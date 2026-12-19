@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -307,9 +308,12 @@ TEST_F(CudfGroupIdTest, multipleBatches) {
           .project({"k1", "k2", "sum_a"})
           .planNode();
 
-  assertQuery(
-      plan,
-      "SELECT k1, k2, sum(a) FROM tmp GROUP BY GROUPING SETS ((k1), (k2))");
+  // Each Values batch reaches the GPU on its own, so that every batch reads
+  // the shared constants.
+  AssertQueryBuilder(plan, duckDbQueryRunner_)
+      .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
+      .assertResults(
+          "SELECT k1, k2, sum(a) FROM tmp GROUP BY GROUPING SETS ((k1), (k2))");
 }
 
 // Test: String type in grouping keys
