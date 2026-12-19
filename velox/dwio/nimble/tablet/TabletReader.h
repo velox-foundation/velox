@@ -29,6 +29,7 @@
 #include "velox/common/io/Options.h"
 #include "velox/dwio/common/MetricsLog.h"
 #include "velox/dwio/common/Options.h"
+#include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/views/EncodingView.h"
@@ -198,6 +199,18 @@ class TabletReader {
     /// Whether to load the dense indexes during initialization. Default false.
     bool loadDenseIndexes{false};
 
+    /// If true, checks the metadata it reads before using it, and reports a
+    /// violation as CORRUPTED_FILE. It checks that the footer fits in the file,
+    /// before allocating a buffer for it. It checks that a compressed
+    /// section's Zstd frame records the uncompressed size that the section
+    /// starts with before decompressing it. It verifies the footer, the
+    /// stripes section and the file properties as FlatBuffers before walking
+    /// them. Set it to open a file whose bytes have not been checked yet, such
+    /// as the tail of a suspended file before resume checks its checksum.
+    /// Other sections are not verified as FlatBuffers, so parse them only once
+    /// the bytes are checked. Default false.
+    bool verifyMetadata{false};
+
     /// If true, pins parsed metadata objects (StripeGroup, ChunkStatsGroup)
     /// in the metadata cache with strong references so they are never evicted.
     /// This avoids re-reading and re-parsing metadata on every stripe access
@@ -278,6 +291,25 @@ class TabletReader {
       velox::ReadFile* readFile,
       uint64_t chunkSize = 256 * 1024 * 1024);
 
+  /// Feeds bytes [0, length) of 'readFile' to 'checksum', reading up to
+  /// 'chunkSize' bytes at a time.
+  static void updateChecksum(
+      MemoryPool& pool,
+      velox::ReadFile* readFile,
+      uint64_t length,
+      Checksum& checksum,
+      uint64_t chunkSize);
+
+  /// Feeds bytes [offset, offset + length) of 'readFile' to 'checksum',
+  /// reading up to 'chunkSize' bytes at a time.
+  static void updateChecksum(
+      MemoryPool& pool,
+      velox::ReadFile* readFile,
+      uint64_t offset,
+      uint64_t length,
+      Checksum& checksum,
+      uint64_t chunkSize);
+
   static std::shared_ptr<TabletReader> create(
       std::shared_ptr<velox::ReadFile> readFile,
       MemoryPool* pool,
@@ -307,6 +339,9 @@ class TabletReader {
   std::optional<MetadataSection> stripesMetadata() const;
 
   std::vector<MetadataSection> stripeGroupsMetadata() const;
+
+  /// Returns the index of the stripe group that holds stripe 'stripeIndex'.
+  uint32_t stripeGroupIndex(uint32_t stripeIndex) const;
 
   const std::unordered_map<std::string, MetadataSection>& optionalSections()
       const {
@@ -576,6 +611,10 @@ class TabletReader {
       uint64_t& footerIoSize,
       uint64_t& footerOffset);
 
+  // With verifyMetadata, checks that the footer size in the postscript fits
+  // in the file, before the reader computes where the footer starts.
+  void verifyFooterSize() const;
+
   // Stripes.
   //
   // Loads stripes_ from the speculative read buffer, falling back to
@@ -630,8 +669,6 @@ class TabletReader {
 
   // Stripe groups.
   //
-  uint32_t stripeGroupIndex(uint32_t stripeIndex) const;
-
   std::shared_ptr<StripeGroup> stripeGroup(uint32_t stripeGroupIndex) const;
 
   // Returns the metadata of each stripe of stripe group 'stripeGroupIndex',
@@ -732,6 +769,8 @@ class TabletReader {
   const std::string clusterIndexName_;
   const bool loadChunkStats_;
   const bool loadDenseIndexes_;
+  // Copied from Options::verifyMetadata.
+  const bool verifyMetadata_;
   // Copied from Options::stripeGroupEncodingViewDeduplicationEnabled.
   const bool stripeGroupEncodingViewDeduplicationEnabled_;
   // IO options copied from Options.ioOptions (required, with non-null
