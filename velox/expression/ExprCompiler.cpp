@@ -417,6 +417,8 @@ ExprPtr compileRewrittenExpression(
   auto compiledInputs = compileInputs(expr, scope, ctx);
 
   ExprPtr result;
+  // False when 'expr' compiles to one of its inputs, which keeps its own tag.
+  bool ownsResult = true;
   switch (expr->kind()) {
     case core::ExprKind::kConcat: {
       result = getSpecialForm(
@@ -430,6 +432,7 @@ ExprPtr compileRewrittenExpression(
     case core::ExprKind::kCast: {
       result = compileCast(
           expr, compiledInputs, trackCpuUsage, ctx.queryCtx->queryConfig());
+      ownsResult = result != compiledInputs[0];
       break;
     }
     case core::ExprKind::kNullIf: {
@@ -491,6 +494,9 @@ ExprPtr compileRewrittenExpression(
     }
   }
 
+  if (ownsResult && !expr->tag().empty()) {
+    result->setTag(expr->tag());
+  }
   result->computeMetadata();
   scope->visited[expr.get()] = result;
   return result;

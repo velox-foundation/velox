@@ -64,7 +64,7 @@ class InputTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(
+  std::shared_ptr<ITypedExpr> withInputsImpl(
       std::vector<TypedExprPtr> /*inputs*/) const override {
     return std::make_shared<InputTypedExpr>(*this);
   }
@@ -166,7 +166,7 @@ class ConstantTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(
+  std::shared_ptr<ITypedExpr> withInputsImpl(
       std::vector<TypedExprPtr> /*inputs*/) const override {
     return std::make_shared<ConstantTypedExpr>(*this);
   }
@@ -277,7 +277,8 @@ class CallTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
+  std::shared_ptr<ITypedExpr> withInputsImpl(
+      std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<CallTypedExpr>(type(), std::move(inputs), name_);
   }
 
@@ -353,7 +354,8 @@ class FieldAccessTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override;
+  std::shared_ptr<ITypedExpr> withInputsImpl(
+      std::vector<TypedExprPtr> inputs) const override;
 
   const std::string name_;
   const bool isInputColumn_;
@@ -436,7 +438,8 @@ class DereferenceTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
+  std::shared_ptr<ITypedExpr> withInputsImpl(
+      std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<DereferenceTypedExpr>(
         type(), std::move(inputs[0]), index_);
   }
@@ -495,7 +498,8 @@ class ConcatTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
+  std::shared_ptr<ITypedExpr> withInputsImpl(
+      std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<ConcatTypedExpr>(
         type()->asRow().names(), std::move(inputs));
   }
@@ -567,7 +571,7 @@ class LambdaTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(
+  std::shared_ptr<ITypedExpr> withInputsImpl(
       std::vector<TypedExprPtr> /*inputs*/) const override {
     // The body is not an input, so a lambda has no inputs to replace.
     return std::make_shared<LambdaTypedExpr>(*this);
@@ -643,7 +647,8 @@ class CastTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
+  std::shared_ptr<ITypedExpr> withInputsImpl(
+      std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<CastTypedExpr>(
         type(), std::move(inputs), isTryCast_);
   }
@@ -703,7 +708,8 @@ class NullIfTypedExpr : public ITypedExpr {
 
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
-  TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
+  std::shared_ptr<ITypedExpr> withInputsImpl(
+      std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<NullIfTypedExpr>(
         std::move(inputs[0]), std::move(inputs[1]), commonType_);
   }

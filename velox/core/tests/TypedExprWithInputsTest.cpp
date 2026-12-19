@@ -86,5 +86,22 @@ TEST_F(TypedExprWithInputsTest, wrongNumberOfInputs) {
   VELOX_ASSERT_THROW(a_->withInputs({b_}), "(1 vs. 0)");
 }
 
+// withTag() returns a tagged copy. The tag survives withInputs() and does not
+// take part in hash() or operator==.
+TEST_F(TypedExprWithInputsTest, tag) {
+  const auto call = std::make_shared<CallTypedExpr>(BIGINT(), "plus", a_, a_);
+  const auto tagged = call->withTag("t1");
+  EXPECT_EQ(call->tag(), "");
+  EXPECT_EQ(tagged->tag(), "t1");
+  EXPECT_TRUE(*tagged == *call);
+  EXPECT_EQ(tagged->hash(), call->hash());
+
+  EXPECT_EQ(tagged->withTag("t2")->tag(), "t2");
+  EXPECT_EQ(tagged->withInputs({b_, b_})->tag(), "t1");
+  EXPECT_EQ(call->withInputs({b_, b_})->tag(), "");
+  // Expressions without inputs are rebuilt as copies.
+  EXPECT_EQ(a_->withTag("t3")->withInputs({})->tag(), "t3");
+}
+
 } // namespace
 } // namespace facebook::velox::core::test

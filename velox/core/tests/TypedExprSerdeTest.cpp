@@ -226,4 +226,37 @@ TEST_F(TypedExprSerDeTest, nullIf) {
   }
 }
 
+TEST_F(TypedExprSerDeTest, tag) {
+  // plus(first, second) + shared + shared, where 'first' and 'second' are
+  // equal casts with different tags and 'shared' is one tagged node.
+  const TypedExprPtr a = makeFieldExpr(VARCHAR(), "a");
+  const auto first =
+      std::make_shared<CastTypedExpr>(BIGINT(), a, false)->withTag("first");
+  const auto second =
+      std::make_shared<CastTypedExpr>(BIGINT(), a, false)->withTag("second");
+  const auto shared = std::make_shared<CallTypedExpr>(BIGINT(), "negate", first)
+                          ->withTag("shared");
+  const auto expression =
+      std::make_shared<CallTypedExpr>(
+          BIGINT(),
+          "plus",
+          std::make_shared<CallTypedExpr>(BIGINT(), "plus", first, second),
+          shared,
+          shared)
+          ->withTag("root");
+  testSerde(expression);
+
+  const auto copy = roundTrip(*expression);
+  EXPECT_EQ(copy->tag(), "root");
+  EXPECT_EQ(copy->inputs()[0]->tag(), "");
+  EXPECT_EQ(copy->inputs()[0]->inputs()[0]->tag(), "first");
+  EXPECT_EQ(copy->inputs()[0]->inputs()[1]->tag(), "second");
+  EXPECT_EQ(copy->inputs()[1], copy->inputs()[2]);
+  EXPECT_EQ(copy->inputs()[1]->tag(), "shared");
+
+  // An expression without a tag is written without one.
+  const auto serialized = a->serialize();
+  EXPECT_EQ(serialized.get_ptr("tag"), nullptr);
+}
+
 } // namespace facebook::velox::core::test

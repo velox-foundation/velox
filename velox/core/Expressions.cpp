@@ -111,6 +111,9 @@ folly::dynamic ITypedExpr::serializeBase(
   folly::dynamic obj = folly::dynamic::object;
   obj["name"] = name;
   obj["type"] = type_->serialize();
+  if (!tag_.empty()) {
+    obj["tag"] = tag_;
+  }
 
   if (!inputs_.empty()) {
     folly::dynamic serializedInputs = folly::dynamic::array;
@@ -154,6 +157,9 @@ TypedExprPtr ITypedExpr::deserialize(
   const auto it = exprCreators().find(name);
   VELOX_CHECK(it != exprCreators().end(), "Unknown expression: {}", name);
   auto expr = it->second(obj, ctx);
+  if (const auto* tag = obj.get_ptr("tag")) {
+    expr = expr->withTag(tag->asString());
+  }
 
   if (const auto* id = obj.get_ptr("id")) {
     VELOX_CHECK(
@@ -582,7 +588,7 @@ TypedExprPtr CallTypedExpr::create(
       std::move(type), std::move(inputs), obj["functionName"].asString());
 }
 
-TypedExprPtr FieldAccessTypedExpr::withInputsImpl(
+std::shared_ptr<ITypedExpr> FieldAccessTypedExpr::withInputsImpl(
     std::vector<TypedExprPtr> inputs) const {
   // A column reference has no inputs.
   if (inputs.empty()) {

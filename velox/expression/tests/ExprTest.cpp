@@ -33,6 +33,7 @@
 #include "velox/expression/ConjunctExpr.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
+#include "velox/expression/ExpressionExceptionProperties.h"
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/SwitchExpr.h"
 #include "velox/functions/Udf.h"
@@ -3047,6 +3048,89 @@ TEST_P(ParameterizedExprTest, sharedExceptionContext) {
     exec::ExprSet exprSet({makeDeepDag(leaf, 30)}, execCtx_.get());
     // always_throws fails with an empty message.
     VELOX_ASSERT_USER_THROW(evaluate(&exprSet, data), "");
+  }
+}
+
+// The error reports the tag of the expression that throws.
+TEST_P(ParameterizedExprTest, exceptionTag) {
+  const auto data = makeRowVector({
+      makeFlatVector<int64_t>({1, 2, 3}),
+      makeFlatVector<int64_t>({0, 0, 0}),
+      makeFlatVector<std::string>({"1", "x", "3"}),
+  });
+  const auto rowType = asRowType(data->type());
+
+  const auto assertErrorTag = [&](exec::ExprSet& exprSet,
+                                  const std::string& expectedTag) {
+    ASSERT_VELOX_EXCEPTION(
+        evaluate(&exprSet, data), [&](const VeloxException& e) {
+          const auto* properties =
+              dynamic_cast<const ExpressionExceptionProperties*>(
+                  e.properties().get());
+          ASSERT_NE(properties, nullptr);
+          ASSERT_EQ(properties->tag, expectedTag);
+        });
+  };
+
+  // With constant folding the optimizer rewrites the expression before
+  // compilation. Without it the compiler sees the expression as is.
+  const auto assertExprErrorTag = [&](const core::TypedExprPtr& expr,
+                                      const std::string& expectedTag) {
+    for (const bool enableConstantFolding : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, enableConstantFolding: {}",
+              expr->toString(),
+              enableConstantFolding));
+      exec::ExprSet exprSet({expr}, execCtx_.get(), enableConstantFolding);
+      assertErrorTag(exprSet, expectedTag);
+    }
+  };
+
+  // Fails on every row: c1 is 0.
+  const auto mod = parseExpression("c0 % c1", rowType);
+  const auto c0 = parseExpression("c0", rowType);
+  const auto cast = std::make_shared<core::CastTypedExpr>(
+      BIGINT(), parseExpression("c2", rowType), false);
+
+  // No tag.
+  assertExprErrorTag(mod, "");
+
+  // Top-level and nested expressions. The tag is the one of the expression
+  // that throws, not of its parent.
+  assertExprErrorTag(mod->withTag("mod"), "mod");
+  assertExprErrorTag(plus(mod->withTag("mod"), c0)->withTag("plus"), "mod");
+  assertExprErrorTag(plus(mod, c0)->withTag("plus"), "");
+
+  // With constant folding, (1 - 1) folds to 0 and the optimizer rebuilds the
+  // tagged mod over it through withInputs(), which keeps the tag.
+  assertExprErrorTag(
+      parseExpression("c0 % (1 - 1)", rowType)->withTag("mod"), "mod");
+
+  // A cast is not a call.
+  assertExprErrorTag(cast->withTag("cast"), "cast");
+
+  // A cast to the type of its input compiles to the input, which keeps its
+  // own tag.
+  assertExprErrorTag(
+      std::make_shared<core::CastTypedExpr>(
+          BIGINT(), mod->withTag("mod"), false)
+          ->withTag("cast"),
+      "mod");
+  assertExprErrorTag(
+      std::make_shared<core::CastTypedExpr>(BIGINT(), mod, false)
+          ->withTag("cast"),
+      "");
+
+  // Expressions that differ only in their tags are compiled once. The one
+  // compiled first keeps its tag.
+  {
+    exec::ExprSet exprSet(
+        {plus(mod->withTag("first"), mod->withTag("second"))}, execCtx_.get());
+    const auto& inputs = exprSet.exprs()[0]->inputs();
+    ASSERT_EQ(inputs[0], inputs[1]);
+    ASSERT_EQ(inputs[0]->tag(), "first");
+    assertErrorTag(exprSet, "first");
   }
 }
 

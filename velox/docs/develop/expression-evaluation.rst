@@ -484,3 +484,24 @@ The hash is computed recursively:
   all input expressions
 
 This enables use cases like expression-based sampling and deduplication.
+
+Expression Tags
+```````````````
+
+Each expression node can carry an optional opaque tag, a string set with
+``withTag()`` and read with ``tag()``. The caller that builds the plan chooses
+the tag, for example to point back to the place in the query text an
+expression came from. Velox never interprets it.
+
+The tag does not take part in ``hash()`` or ``operator==``. Expressions that
+differ only in their tags are still compiled into one Expr instance, which
+keeps the tag of the first one. ``withInputs()`` and serialization keep the
+tag.
+
+When evaluation of a tagged expression fails, the error reports the tag in
+``ExpressionExceptionProperties::tag``, next to ``functionName`` and
+``expression``. The error reports the tag of the innermost expression that
+throws, never that of an enclosing expression. If the expression that throws
+has no tag, the error has no tag either, even when an enclosing expression has
+one. This is best effort: an expression that Velox creates itself, for example
+during constant folding, has no tag.

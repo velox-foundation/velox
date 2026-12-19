@@ -351,6 +351,16 @@ class Expr {
     isMultiplyReferenced_ = true;
   }
 
+  /// The tag of the typed expression this was compiled from. Empty when none.
+  /// See core::ITypedExpr::tag().
+  const std::string& tag() const {
+    return tag_;
+  }
+
+  void setTag(std::string tag) {
+    tag_ = std::move(tag);
+  }
+
   std::vector<common::Subfield> extractSubfields() const;
 
   // Appends the subfields this expression reads to 'subfields'. 'visited'
@@ -741,6 +751,8 @@ class Expr {
   bool hasConditionals_ = false;
 
   bool isMultiplyReferenced_ = false;
+
+  std::string tag_;
 
   std::vector<VectorPtr> inputValues_;
 
