@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfRowGroupPruning.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReaderByteFetch.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
 
 #include "velox/common/io/IoStatistics.h"
@@ -85,6 +86,12 @@ class CudfSplitReader : public NvtxHelper {
 
   virtual ~CudfSplitReader();
 
+  /// Enables caching for this split. Call before reading the footer.
+  void setFooterCache(std::shared_ptr<ParquetFooterCache> cache) {
+    VELOX_CHECK_NULL(cachedMetadata_.get());
+    footerCache_ = std::move(cache);
+  }
+
   /// Reads and returns the Parquet file metadatas, cached until prepareSplit()
   /// hands them to the cuDF reader. Returns no metadata when the split is
   /// empty.
@@ -123,8 +130,7 @@ class CudfSplitReader : public NvtxHelper {
   /// @param runtimeStats Reference to the DataSource's runtime statistics
   void prepareSplit(dwio::common::RuntimeStats& runtimeStats);
 
-  /// Returns whether the split is empty because its missing data file is
-  /// ignored.
+  /// True for an ignored missing file or a split covering no rows.
   bool emptySplit() const {
     return emptySplit_;
   }
@@ -189,8 +195,7 @@ class CudfSplitReader : public NvtxHelper {
   // Returns whether the session ignores missing files.
   bool ignoreMissingFiles() const;
 
-  // Marks the split empty after an ignored missing data file, dropping its
-  // data source and footer metadata.
+  // Marks the split empty, dropping its data source and footer metadata.
   void markSplitEmpty();
 
   // Create the parquet reader and select the row group passes to read,
@@ -287,6 +292,14 @@ class CudfSplitReader : public NvtxHelper {
     ByteRangeFetch fetch;
   };
 
+  // Returns no key if this split cannot safely reuse a parsed footer.
+  std::optional<ParquetFooterCache::Key> footerCacheKey() const;
+
+  // The parsed footer is either pinned in the cache or owned by this split.
+  const ParquetFooterCache::Metadata& loadedMetadata() const {
+    return cachedMetadata_.get() ? cachedMetadata_->metadata : fileMetaDatas_;
+  }
+
   // Setup the cuDF reader options
   void setupReaderOptions();
 
@@ -333,6 +346,9 @@ class CudfSplitReader : public NvtxHelper {
   const cudf::ast::expression* subfieldFilterAst_;
   cudf::ast::expression const* pushdownFilterExpr_;
   bool hasSplitSpecificPushdownFilter_{false};
+  // The handle releases its pin before the cache is destroyed.
+  std::shared_ptr<ParquetFooterCache> footerCache_;
+  ParquetFooterCache::Handle cachedMetadata_;
   // The prepared filters of the host row-group test, set by
   // setHostRowGroupPruning(). Not owned; read while the split is prepared,
   // then dropped.
@@ -342,7 +358,7 @@ class CudfSplitReader : public NvtxHelper {
   std::optional<HostRowGroupPruning> hostPruning_;
   // Row groups cuDF's statistics pass tested for the current split.
   int64_t statsTestedStrides_{0};
-  // Set when an ignored missing data file leaves nothing to read.
+  // Set for an ignored missing data file or a range with no rows.
   bool emptySplit_{false};
 
   struct TotalScanTimeCallbackData {

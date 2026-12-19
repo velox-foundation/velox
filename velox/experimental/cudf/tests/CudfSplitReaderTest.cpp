@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfRowGroupPruning.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
@@ -146,6 +147,94 @@ TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {
   EXPECT_EQ(reader.splitFilter(), &splitFilter);
   EXPECT_TRUE(reader.hasSplitFilter());
   EXPECT_EQ(runtimeStats.processedSplits, 1);
+}
+
+TEST_F(CudfSplitReaderTest, reusesParsedFooterAcrossProjections) {
+  auto file = common::testutil::TempFilePath::create();
+  auto input = makeRowVector(
+      {"a", "b"},
+      {makeFlatVector<int64_t>({1, 2, 3}), makeFlatVector<double>({4, 5, 6})});
+  writeToFile(file->getPath(), input);
+
+  auto properties = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto ctx = makeConnectorQueryCtx(properties.get());
+  FileHandleFactory handles(
+      std::make_unique<FileHandleCache>(1000),
+      std::make_unique<FileHandleGenerator>());
+  // Make room for exactly one version of this file.
+  ParquetFooterCache::Key key{
+      {file->getPath()}, file->fileSize(), file->fileModifiedTime()};
+  auto source = cudf::io::datasource::create(file->getPath());
+  bool parsed;
+  ParquetFooterCache sample(1 << 20);
+  const auto bytes =
+      sample.generate(key, source.get(), &parsed)->estimatedBytes;
+  auto cache = std::make_shared<ParquetFooterCache>(bytes);
+  const auto table = makeTableHandle("parquet_table", asRowType(input->type()));
+  const auto makeReader = [&](const RowTypePtr& output) {
+    auto split = CudfHiveConnectorSplitBuilder(file->getPath())
+                     .connectorId(table->connectorId())
+                     .fileProperties(
+                         FileProperties{
+                             .fileSize = file->fileSize(),
+                             .modificationTime = file->fileModifiedTime()})
+                     .build();
+    auto reader = std::make_unique<CudfSplitReader>(
+        std::move(split),
+        table,
+        output,
+        output->names(),
+        &handles,
+        ioExecutor_.get(),
+        ctx.get(),
+        std::make_shared<CudfHiveConfig>(properties),
+        std::make_shared<io::IoStatistics>(),
+        std::make_shared<IoStats>(),
+        nullptr);
+    reader->setFooterCache(cache);
+    return reader;
+  };
+
+  // Warm the cache without constructing a hybrid scan reader.
+  auto count = makeReader(ROW({}, {}));
+  dwio::common::RuntimeStats stats;
+  count->prepareSplit(stats);
+  EXPECT_EQ(stats.processedStrides, 1);
+  auto entry = cache->generate(key, source.get(), &parsed);
+  ASSERT_FALSE(parsed);
+  const auto& footer = entry->metadata;
+  ASSERT_EQ(footer.size(), 1);
+  EXPECT_EQ(footer.front().num_rows, 3);
+  ASSERT_EQ(footer.front().row_groups.size(), 1);
+  EXPECT_EQ(footer.front().row_groups.front().columns.size(), 2);
+
+  // Each projection starts from the same parsed object. Setting up the
+  // first reader must leave the cached schema usable by the second.
+  const auto checkProjection = [&](const RowTypePtr& output,
+                                   cudf::type_id expectedType) {
+    auto reader = makeReader(output);
+    EXPECT_EQ(&reader->fileMetaDatas(), &footer);
+    reader->prepareSplit(stats);
+    auto chunk = reader->next(3);
+    ASSERT_TRUE(chunk.has_value());
+    EXPECT_EQ(chunk->numRows, 3);
+    ASSERT_EQ(chunk->table->num_columns(), 1);
+    EXPECT_EQ(chunk->table->get_column(0).type().id(), expectedType);
+  };
+  checkProjection(ROW({"b"}, {DOUBLE()}), cudf::type_id::FLOAT64);
+  checkProjection(ROW({"a"}, {BIGINT()}), cudf::type_id::INT64);
+
+  // The prepared count is still waiting to be consumed. It must not pin
+  // the first version or need its footer after eviction.
+  entry = {};
+  ++key.modificationTime;
+  EXPECT_TRUE(cache->generate(key, source.get(), &parsed).cached());
+  EXPECT_TRUE(parsed);
+  const auto chunk = count->next(3);
+  ASSERT_TRUE(chunk.has_value());
+  EXPECT_EQ(chunk->numRows, 3);
+  EXPECT_FALSE(count->next(3).has_value());
 }
 
 TEST_F(CudfSplitReaderTest, timestampConfigRejectsDays) {

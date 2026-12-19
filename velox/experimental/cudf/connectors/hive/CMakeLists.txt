@@ -24,6 +24,7 @@ add_library(
   CudfRowGroupPruning.cpp
   CudfSplitReader.cpp
   CudfSplitReaderByteFetch.cpp
+  ParquetFooterCache.cpp
 )
 
 target_link_libraries(
