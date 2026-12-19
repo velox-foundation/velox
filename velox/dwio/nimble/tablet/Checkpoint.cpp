@@ -94,6 +94,30 @@ std::vector<Checkpoint::DictionarySpill> toDictionarySpills(
 
 } // namespace
 
+std::string Checkpoint::serialize(
+    uint32_t nextStreamOffset,
+    std::string_view checksumState) {
+  NIMBLE_CHECK_GT(
+      nextStreamOffset, 0, "Checkpoint next stream offset must be positive.");
+  NIMBLE_CHECK(
+      !checksumState.empty(), "Checkpoint checksum state must not be empty.");
+  flatbuffers::FlatBufferBuilder builder;
+  const auto serializedChecksumState = builder.CreateVector(
+      reinterpret_cast<const uint8_t*>(checksumState.data()),
+      checksumState.size());
+  builder.Finish(
+      serialization::CreateCheckpoint(
+          builder,
+          kCheckpointVersion,
+          /*index_spills=*/0,
+          nextStreamOffset,
+          /*dictionary_spills=*/0,
+          serializedChecksumState));
+  return std::string{
+      reinterpret_cast<const char*>(builder.GetBufferPointer()),
+      builder.GetSize()};
+}
+
 Checkpoint Checkpoint::deserialize(std::string_view data) {
   // Unlike the other optional sections, this one is read on a resume path
   // where a torn tail is an expected outcome rather than corruption, so the
@@ -138,6 +162,12 @@ Checkpoint Checkpoint::deserialize(std::string_view data) {
 
   checkpoint.dictionarySpills_ =
       toDictionarySpills(serialized->dictionary_spills());
+  if (const auto* checksumState = serialized->checksum_state();
+      checksumState != nullptr) {
+    checkpoint.checksumState_.assign(
+        reinterpret_cast<const char*>(checksumState->data()),
+        checksumState->size());
+  }
   return checkpoint;
 }
 

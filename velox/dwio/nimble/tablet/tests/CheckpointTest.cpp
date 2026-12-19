@@ -61,8 +61,8 @@ struct StateSpec {
   std::vector<DictionarySpillSpec> dictionarySpills;
 };
 
-// Serializes a Checkpoint table. There is no production serializer yet, so
-// the tests drive the generated builder directly.
+// Builds spill and malformed-input checkpoints that the production serializer
+// does not emit, driving the generated builder directly.
 std::string serializeCheckpoint(
     uint32_t version,
     const std::vector<SpillSpec>& spills = {},
@@ -122,6 +122,30 @@ TEST(CheckpointTest, basic) {
   EXPECT_TRUE(checkpoint.indexSpills().empty());
   EXPECT_EQ(checkpoint.nextStreamOffset(), 1);
   EXPECT_TRUE(checkpoint.dictionarySpills().empty());
+  EXPECT_TRUE(checkpoint.checksumState().empty());
+}
+
+TEST(CheckpointTest, serializeRoundTrip) {
+  const std::string checksumState{"saved\0state", 11};
+  const auto checkpoint =
+      Checkpoint::deserialize(Checkpoint::serialize(97, checksumState));
+  EXPECT_EQ(checkpoint.version(), kCheckpointVersion);
+  EXPECT_EQ(checkpoint.nextStreamOffset(), 97);
+  EXPECT_TRUE(checkpoint.indexSpills().empty());
+  EXPECT_TRUE(checkpoint.dictionarySpills().empty());
+  EXPECT_EQ(checkpoint.checksumState(), checksumState);
+}
+
+TEST(CheckpointTest, serializeRejectsZeroNextStreamOffset) {
+  NIMBLE_ASSERT_THROW(
+      Checkpoint::serialize(0, "state"),
+      "Checkpoint next stream offset must be positive");
+}
+
+TEST(CheckpointTest, serializeRejectsEmptyChecksumState) {
+  NIMBLE_ASSERT_THROW(
+      Checkpoint::serialize(1, ""),
+      "Checkpoint checksum state must not be empty");
 }
 
 TEST(CheckpointTest, roundTripWriterState) {

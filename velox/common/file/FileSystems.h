@@ -67,6 +67,14 @@ struct FileOptions {
   /// NOTE: this only applies for write open file.
   bool shouldThrowOnFileAlreadyExists{true};
 
+  /// Whether to open an existing file and append at its end instead of
+  /// creating the file. The file must exist, and size() starts at its current
+  /// length. Takes precedence over shouldThrowOnFileAlreadyExists. Unset means
+  /// false. File systems that cannot append must reject it.
+  ///
+  /// NOTE: this only applies for write open file.
+  std::optional<bool> append{std::nullopt};
+
   /// Whether to buffer the data in file system client or not. For local
   /// filesystem on Unix-like operating system, this corresponds to the direct
   /// IO mode if set.

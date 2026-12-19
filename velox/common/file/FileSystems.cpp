@@ -131,7 +131,8 @@ class LocalFileSystem : public FileSystem {
         extractPath(path),
         options.shouldCreateParentDirectories,
         options.shouldThrowOnFileAlreadyExists,
-        options.bufferIo);
+        options.bufferIo,
+        options.append.value_or(false));
   }
 
   void remove(std::string_view path) override {

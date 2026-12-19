@@ -58,6 +58,7 @@
 #include "velox/dwio/nimble/index/IndexSerialization.h"
 #include "velox/dwio/nimble/index/SortedIndexWriter.h"
 #include "velox/dwio/nimble/index/VectorIndexWriter.h" // @manual=//velox/dwio/nimble/index:index
+#include "velox/dwio/nimble/tablet/Checkpoint.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/FileProperties.h"
 #include "velox/dwio/nimble/tablet/IndexGenerated.h"
@@ -2735,27 +2736,51 @@ std::unique_ptr<velox::dwio::common::FileMetadata> Writer::close() {
       flushInputBuffers(/*finalize=*/true);
     }
     writeStripe();
+
+    // Capture before rootWriter_->close(), which allocates placeholder
+    // streams for empty flat maps that resume must skip.
+    const auto nextStreamOffset = context_->schemaBuilder().nodeCount();
     rootWriter_->close();
 
+    // Save the checksum state before the first tail section, so that a later
+    // writer can continue the checksum by hashing only the tail. Flush the open
+    // stripe group first, so that the state covers every stripe and stripe
+    // group, and the tail holds only the sections written below.
+    std::string checksumState;
+    if (suspending_) {
+      tabletWriter_->flushStripeGroup();
+      checksumState = tabletWriter_->checksumState();
+    }
     writeMetadata();
     if (context_->options().enableStatsCollection) {
       writeColumnStats();
     }
     writeSchema();
+    if (suspending_) {
+      tabletWriter_->writeOptionalSection(
+          std::string{kCheckpointSection},
+          Checkpoint::serialize(nextStreamOffset, checksumState));
+    }
 
     tabletWriter_->close();
-    file_->close();
+    if (suspending_) {
+      file_->closeAppendable();
+    } else {
+      file_->close();
+    }
     context_->setBytesWritten(file_->size());
     updateIoStatistics();
 
-    // TODO: compute and populate input size.
-    FileCloseMetrics metrics{
-        .rowCount = context_->rowsInFile(),
-        .stripeCount = context_->getStripeIndex(),
-        .fileSize = context_->bytesWritten(),
-        .encodingCpuNs = context_->encodingTiming().cpuNanos,
-        .encodingWallNs = context_->encodingTiming().wallNanos};
-    context_->logger()->logFileClose(metrics);
+    if (!suspending_) {
+      // TODO: compute and populate input size.
+      FileCloseMetrics metrics{
+          .rowCount = context_->rowsInFile(),
+          .stripeCount = context_->getStripeIndex(),
+          .fileSize = context_->bytesWritten(),
+          .encodingCpuNs = context_->encodingTiming().cpuNanos,
+          .encodingWallNs = context_->encodingTiming().wallNanos};
+      context_->logger()->logFileClose(metrics);
+    }
     file_ = nullptr;
 
     setState(State::kClosed);
@@ -2786,13 +2811,46 @@ void Writer::abort() {
   setState(State::kAborted);
 }
 
-// Placeholders for the suspend and resume API, whose implementation lands
-// with the write path. Both throw, which is why clang-tidy reads suspend()
-// as never returning.
+namespace {
 
-// @lint-ignore CLANGTIDY clang-diagnostic-missing-noreturn
+// Rejects writer features whose state cannot yet cross a suspend boundary.
+void checkSuspendSupported(const WriterOptions& options) {
+  if (!options.experimentalSharedDictionaryEncoding.empty()) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Suspending or resuming with shared dictionaries is not supported yet.");
+  }
+  if (options.clusterIndexConfig != nullptr) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Suspending or resuming with cluster indexes is not supported yet.");
+  }
+  if (!options.denseIndexConfigs.empty()) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Suspending or resuming with dense indexes is not supported yet.");
+  }
+  if (!options.vectorIndexConfigs.empty()) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Suspending or resuming with vector indexes is not supported yet.");
+  }
+  if (options.enableChunkStats) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Suspending or resuming with chunk statistics is not supported yet.");
+  }
+  if (options.enableStatsCollection) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Suspending or resuming with column statistics is not supported yet.");
+  }
+}
+
+} // namespace
+
 void Writer::suspend() {
-  NIMBLE_NOT_IMPLEMENTED("Nimble writer suspend is not implemented yet.");
+  checkRunning();
+  if (lastException_) {
+    std::rethrow_exception(lastException_);
+  }
+  checkSuspendSupported(context_->options());
+  suspending_ = true;
+  close();
 }
 
 std::unique_ptr<Writer> Writer::resume(
