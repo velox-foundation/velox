@@ -452,6 +452,25 @@ TEST_F(SimdUtilTest, misc) {
   EXPECT_FALSE(simd::isDense(&ints[0], 4));
 }
 
+#if XSIMD_WITH_AVX2
+TEST_F(SimdUtilTest, leadingMaskOtherArchitecture) {
+  // With FMA the default architecture is fma3<avx2>, so xsimd::avx2 is another
+  // architecture.
+  using Arch = xsimd::avx2;
+  constexpr int32_t kLanes = xsimd::batch<int32_t, Arch>::size;
+  const auto lanes = simd::iota<int32_t>(Arch{});
+  for (auto i = 0; i < kLanes; ++i) {
+    EXPECT_EQ(i, lanes.get(i));
+  }
+  for (auto i = 0; i <= kLanes; ++i) {
+    EXPECT_EQ(
+        bits::lowMask(i),
+        simd::toBitMask(simd::leadingMask<int32_t>(i, Arch{}), Arch{}))
+        << i;
+  }
+}
+#endif
+
 TEST_F(SimdUtilTest, memory) {
   for (auto size = 0; size < 150; ++size) {
     testMemsetAndMemcpy(size);
