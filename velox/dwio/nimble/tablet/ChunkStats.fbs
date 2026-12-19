@@ -46,6 +46,18 @@ table StripeChunkStats {
   stream_chunk_null_counts:[uint32];
 }
 
+/// Order of the chunk bounds of one stream in one stripe, like Parquet's
+/// BoundaryOrder. Only chunks that store bounds count. For example, the stream
+/// of the column a file is sorted by has Ascending bounds.
+enum ChunkBoundaryOrder : ubyte {
+  /// The bounds may be in any order.
+  Unordered = 0,
+  /// Each chunk's min and max are at least those of the chunk before it.
+  Ascending = 1,
+  /// Each chunk's min and max are at most those of the chunk before it.
+  Descending = 2,
+}
+
 /// V2 chunk-level position index using Nimble-encoded arrays. Data is laid out
 /// in stream-major order: all chunks for stream 0 across all stripes, then
 /// stream 1, etc. Each encoded stream contains one concatenated array.
@@ -77,6 +89,12 @@ table StripeChunkStatsV2 {
   /// the corresponding entries in chunk_min_values and chunk_max_values are
   /// valid. Required when min/max arrays are present.
   chunk_min_max_present:EncodedStream;
+  /// Order of each stream's chunk bounds in each stripe, in the same
+  /// stream-major layout as stream_chunk_counts. Lets readers binary-search
+  /// sorted bounds instead of reading every chunk's bounds. Written when the
+  /// group has bounds. Appended field: absent in files written before it was
+  /// added, in which case readers do not know the order.
+  stream_chunk_boundary_orders:[ChunkBoundaryOrder];
 }
 
 /// Root table for the "columnar.chunk.stats" or "columnar.chunk.stats.v2"
