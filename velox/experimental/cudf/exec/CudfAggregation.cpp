@@ -23,7 +23,6 @@
 #include "velox/core/Expressions.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/AggregateFunctionRegistry.h"
-#include "velox/expression/SignatureBinder.h"
 
 #include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -387,25 +386,14 @@ void setupGroupingKeyChannelProjections(
 bool matchTypedCallAgainstSignatures(
     const core::CallTypedExpr& call,
     const std::vector<exec::FunctionSignaturePtr>& sigs) {
-  const auto n = call.inputs().size();
   std::vector<TypePtr> argTypes;
-  argTypes.reserve(n);
+  argTypes.reserve(call.inputs().size());
   for (const auto& input : call.inputs()) {
     argTypes.push_back(input->type());
   }
-  for (const auto& sig : sigs) {
-    std::vector<Coercion> coercions(n);
-    exec::SignatureBinder binder(*sig, argTypes, TypeCoercer::defaults());
-    if (!binder.tryBindWithCoercions(coercions)) {
-      continue;
-    }
-
-    // For simplicity we skip checking for constant agruments, this may be added
-    // in the future
-
-    return true;
-  }
-  return false;
+  // For simplicity we skip checking for constant agruments, this may be added
+  // in the future
+  return matchTypesAgainstSignatures(argTypes, sigs);
 }
 
 bool canAggregationBeEvaluatedByRegistry(
@@ -425,6 +413,17 @@ bool canAggregationBeEvaluatedByRegistry(
   auto stepIt = funcIt->second.find(companionStep);
   if (stepIt == funcIt->second.end()) {
     return false;
+  }
+
+  // A function may register a raw input type check. A companion function can
+  // carry its intermediate type as its raw input type, which the check cannot
+  // judge, so its companion functions stay on the CPU.
+  const auto& checks = rawInputTypeChecks(registry);
+  if (auto checkIt = checks.find(originalName); checkIt != checks.end()) {
+    if (isCompanionAggregateName(call.name()) ||
+        !checkIt->second(rawInputTypes)) {
+      return false;
+    }
   }
 
   if (isCountFunctionName(call.name())) {
