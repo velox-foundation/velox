@@ -47,6 +47,34 @@ before configuring.
 
 Velox-cuDF provides several configuration properties to control GPU execution behavior, memory management, and debugging. These configurations are available when compiled with cuDF support and can be set via Velox's configuration system. For a complete list of cuDF-specific configuration properties and their descriptions, see the [Cudf-specific Configuration section](https://velox-lib.io/docs/configs.html#cudf-specific-configuration-experimental) in the Velox configuration documentation.
 
+## Limitations and compatibility
+
+### Spark numeric casts and decimal comparisons
+
+`spark_legacy_cast` supports conversions between Boolean, integer, REAL, and
+DOUBLE types, numeric-to-DECIMAL casts, and decimal rescaling. String, date/time,
+complex-type, DECIMAL-to-non-DECIMAL, and `spark_ansi_cast` conversions are not
+supported by this path. Unsupported casts use the CPU only when fallback is
+enabled; otherwise GPU validation rejects them.
+
+Floating-point-to-decimal casts follow Spark 3.5 on Java 17. They use HALF_UP
+rounding and return NULL for nonfinite inputs or precision overflow. The GPU
+uses a fast path when rounding is unambiguous. Otherwise it reconstructs the
+Java 8/11/17 decimal representation. Newer Java rendering rules are unsupported.
+
+[CPU rounding can differ from Spark](https://github.com/velox-foundation/velox/issues/21156).
+For example, casting DOUBLE `1.2344499999999998` to `DECIMAL(15,4)` produces
+`1.2345` on the CPU and `1.2344` on the GPU. This can affect column results
+when execution falls back to the CPU. GPU validation rejects foldable REAL
+and DOUBLE casts to DECIMAL in projections, filters, joins, and scan filters
+before CPU constant folding can hide the cast. Constant-encoded columns and
+folded floating-point casts to integers remain eligible.
+
+The six `decimal_*` comparison functions support NULLs and operands with
+different scales. Decimal comparisons, including the generic comparison
+functions, use DECIMAL128 when scale alignment requires more than 18 digits.
+Validation rejects comparisons whose aligned precision exceeds 38 digits.
+
 ### Testing Velox with cuDF
 
 Tests with Velox-cuDF can only be run on GPU-enabled hardware. The Velox-cuDF tests in [experimental/cudf/tests](https://github.com/facebookincubator/velox/blob/main/velox/experimental/cudf/tests) include several types of tests:
