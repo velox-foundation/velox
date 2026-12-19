@@ -27,6 +27,7 @@
 #include "velox/common/vectorindex/CodecOptions.h"
 #include "velox/common/vectorindex/Embeddings.h"
 #include "velox/common/vectorindex/LocalVectorIndex.h"
+#include "velox/common/vectorindex/LocalVectorIndexAccelerator.h"
 #include "velox/common/vectorindex/LocalVectorIndexOptions.h"
 #include "velox/common/vectorindex/VectorIndexKind.h"
 #include "velox/common/vectorindex/VectorIndexMetric.h"
@@ -61,12 +62,14 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   static std::shared_ptr<LocalVectorIndexFormat> format();
 
   /// Builds a local index of 'kind' over 'embeddings', with 'ids' giving each
-  /// embedding's id, on the calling thread. Throws a user error for an id of
-  /// kPaddingId. The same input gives the same bytes. The embeddings must be
-  /// normalized for 'metric' (see
-  /// EmbeddingNormalizer). Passes the index's bytes to 'write' in order, a
-  /// chunk at a time, so the caller can place them without an intermediate
-  /// copy.
+  /// embedding's id, on the calling thread, or on 'accelerator' if it is not
+  /// null and takes the build. Throws a user error for an id of kPaddingId.
+  /// The same input gives the same bytes, unless 'accelerator' builds the
+  /// index. A kCagra graph is stored as an IndexHNSWCagra: an accelerator
+  /// builds it with CAGRA's NN-descent, and the CPU by HNSW insertion. The
+  /// embeddings must be normalized for 'metric' (see EmbeddingNormalizer).
+  /// Passes the index's bytes to 'write' in order, a chunk at a time, so the
+  /// caller can place them without an intermediate copy.
   ///
   /// 'ivf.nlist' defaults to 4 * sqrt(number of embeddings), between 8 and
   /// 16384. The build reduces it, even when set, to give each list at least 39
@@ -80,7 +83,8 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
       const LocalVectorIndexOptions& options,
       const Embeddings& embeddings,
       std::span<const int64_t> ids,
-      folly::FunctionRef<void(std::string_view)> write);
+      folly::FunctionRef<void(std::string_view)> write,
+      const LocalVectorIndexAccelerator* accelerator = nullptr);
 
   /// Names of the runtime stats trainCentroids() records on the operator that
   /// calls it, when it runs k-means.
@@ -88,7 +92,7 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
     /// The number of embeddings it trains on.
     static constexpr std::string_view kEmbeddings{"trainEmbeddings"};
 
-    /// The number of threads it trains on.
+    /// The configured number of CPU training threads.
     static constexpr std::string_view kThreads{"trainThreads"};
 
     /// The number of levels it trains in: 1, or 2 for more clusters than the
@@ -99,15 +103,17 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
     static constexpr std::string_view kWallNanos{"trainWallNanos"};
   };
 
-  /// Clusters 'embeddings' with k-means on 'numThreads' threads and returns the
-  /// centroids, one after another, normalized for 'metric'. The embeddings
-  /// must be normalized for 'metric' (see EmbeddingNormalizer). Returns
-  /// min('numClusters', number of embeddings) centroids; with no more
-  /// embeddings than clusters, the centroids are the embeddings. The same
-  /// embeddings in the same order give the same centroids on the same number
-  /// of threads. For kCosine the k-means is spherical: an embedding goes to the
-  /// centroid with the largest inner product, and each centroid is the
-  /// normalized mean of its embeddings.
+  /// Clusters 'embeddings' with k-means and returns the centroids, one after
+  /// another, normalized for 'metric'. The embeddings must be normalized for
+  /// 'metric' (see EmbeddingNormalizer). Returns min('numClusters', number of
+  /// embeddings) centroids; with no more embeddings than clusters, the
+  /// centroids are the embeddings. For kCosine, training uses spherical
+  /// k-means with inner product and unit-normalized centroids.
+  ///
+  /// Uses 'numThreads' CPU threads. The accelerator can assign embeddings to
+  /// centroids on the device. CPU training is reproducible for the same
+  /// ordered embeddings and thread count. Assignment scores can round
+  /// differently across devices and affect the resulting centroids.
   ///
   /// More than 'options.maxFlatClusters' clusters train in two levels: about
   /// sqrt('numClusters') coarse clusters, then within each a share of
@@ -118,20 +124,24 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
       int64_t numClusters,
       const Embeddings& embeddings,
       const CodecOptions& options,
-      int32_t numThreads);
+      int32_t numThreads,
+      const LocalVectorIndexAccelerator* accelerator = nullptr);
 
   /// Reads a local index that build() wrote for 'metric'. The index refers to
   /// its embeddings, codes and graph in 'bytes' rather than copying them, so
   /// 'bytes' must outlive it. 'searchOptions', search settings only (see
   /// LocalVectorIndexOptions::parseSearch), override the ones recorded in the
   /// index: 'ivf.nprobe' for IVF types, capped at the number of lists, and
-  /// 'hnsw.efSearch' for kHnswSq. Throws a user error if 'bytes' is not such
-  /// a local index, if an embedding has kPaddingId, or for a setting that does
-  /// not apply to its kind. A local index has at least one embedding.
+  /// 'hnsw.efSearch' for kHnswSq and kCagra. Throws a user error if 'bytes' is
+  /// not such a local index, if an embedding has kPaddingId, or for a setting
+  /// that does not apply to its kind. A local index has at least one embedding.
+  /// With 'accelerator', the index also gets the device copy it loads, if any,
+  /// for search() to use.
   FaissLocalVectorIndex(
       std::string_view bytes,
       VectorIndexMetric metric,
-      const LocalVectorIndexOptions& searchOptions);
+      const LocalVectorIndexOptions& searchOptions,
+      const LocalVectorIndexAccelerator* accelerator = nullptr);
 
   ~FaissLocalVectorIndex() override;
 
@@ -141,6 +151,11 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   static int64_t size(std::string_view bytes);
 
   VectorIndexKind kind() const;
+
+  /// Returns true if search() runs on an accelerator's device copy.
+  bool accelerated() const {
+    return accelerated_ != nullptr;
+  }
 
   int32_t dimension() const override;
 
@@ -155,6 +170,8 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
  private:
   std::unique_ptr<faiss::Index> index_;
   VectorIndexKind kind_;
+  // Refers to 'index_', so it is declared after it to be destroyed first.
+  std::unique_ptr<LocalVectorIndexAccelerator::Index> accelerated_;
 };
 
 } // namespace facebook::velox::common::vectorindex

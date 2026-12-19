@@ -109,11 +109,13 @@ if(${VELOX_ENABLE_GEO})
 endif()
 
 if(VELOX_ENABLE_FAISS)
+  set(VELOX_VECTOR_SEARCH_TEST_DIR ${PROJECT_SOURCE_DIR}/velox/exec/tests)
   add_executable(
     velox_aggregates_VectorIndexTest
     VectorIndexBuildTest.cpp
     VectorIndexPackTest.cpp
     VectorIndexTrainTest.cpp
+    ${VELOX_VECTOR_SEARCH_TEST_DIR}/VectorSearchCpuAccelerator.cpp
     Main.cpp
   )
   add_test(
@@ -128,4 +130,26 @@ if(VELOX_ENABLE_FAISS)
     FAISS::faiss
     GTest::gmock
   )
+
+  if(VELOX_ENABLE_FAISS_GPU)
+    add_executable(
+      velox_aggregates_VectorIndexTrainGpuTest
+      VectorIndexTrainTest.cpp
+      ${VELOX_VECTOR_SEARCH_TEST_DIR}/VectorSearchGpuEnvironment.cpp
+      Main.cpp
+    )
+    add_test(
+      NAME velox_aggregates_VectorIndexTrainGpuTest
+      COMMAND velox_aggregates_VectorIndexTrainGpuTest
+      WORKING_DIRECTORY .
+    )
+    target_link_libraries(
+      velox_aggregates_VectorIndexTrainGpuTest
+      ${VELOX_AGGREGATES_TEST_DEPS}
+      velox_vector_index
+      velox_vector_index_gpu
+      FAISS::faiss
+      GTest::gmock
+    )
+  endif()
 endif()
