@@ -1082,7 +1082,19 @@ struct MillisToTimestampFunction {
 
   template <typename T>
   FOLLY_ALWAYS_INLINE void call(out_type<Timestamp>& result, const T& millis) {
-    result = Timestamp::fromMillisNoError(millis);
+    // Spark raises DATETIME_OVERFLOW regardless of ANSI mode.
+    int64_t micros;
+    if (__builtin_mul_overflow(
+            static_cast<int64_t>(millis),
+            Timestamp::kMicrosecondsInMillisecond,
+            &micros)) [[unlikely]] {
+      SPARK_USER_FAIL(
+          kDatetimeOverflow,
+          "Datetime operation overflow: create a TIMESTAMP from {}L "
+          "milliseconds since the epoch",
+          static_cast<int64_t>(millis));
+    }
+    result = Timestamp::fromMillis(static_cast<int64_t>(millis));
   }
 };
 
@@ -1093,6 +1105,18 @@ struct SecondsToTimestampFunction {
   template <typename T>
   FOLLY_ALWAYS_INLINE bool call(out_type<Timestamp>& result, T seconds) {
     if constexpr (std::is_integral_v<T>) {
+      // Spark raises DATETIME_OVERFLOW regardless of ANSI mode.
+      int64_t micros;
+      if (__builtin_mul_overflow(
+              static_cast<int64_t>(seconds),
+              Timestamp::kMicrosecondsInSecond,
+              &micros)) [[unlikely]] {
+        SPARK_USER_FAIL(
+            kDatetimeOverflow,
+            "Datetime operation overflow: create a TIMESTAMP from {}L "
+            "seconds since the epoch",
+            static_cast<int64_t>(seconds));
+      }
       result = Timestamp(static_cast<int64_t>(seconds), 0);
       return true;
     } else {
