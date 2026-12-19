@@ -31,6 +31,8 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <cuda/numeric>
+
 namespace facebook::velox::cudf_velox {
 
 namespace {
@@ -55,6 +57,19 @@ RowVectorPtr mergeRowVectors(
     copyCount += result->size();
   }
   return copy;
+}
+
+// A scalar constant stores one value, but toCudfTable flattens it to every
+// row. Complex constants already use the size of their underlying vector.
+uint64_t estimateFlatBytes(const RowVector& input) {
+  auto bytes = input.estimateFlatSize();
+  for (const auto& child : input.children()) {
+    if (child->size() > 1 && child->isConstantEncoding() &&
+        child->wrappedVector() == child.get()) {
+      bytes += (child->size() - 1) * child->retainedSize();
+    }
+  }
+  return bytes;
 }
 
 cudf::size_type preferredGpuBatchSizeRows(
@@ -87,7 +102,11 @@ CudfFromVelox::CudfFromVelox(
           std::nullopt,
           std::nullopt),
       timestampTimeZone_(driverCtx->queryConfig().get<std::string>(
-          facebook::velox::core::QueryConfig::kSessionTimezone)) {
+          facebook::velox::core::QueryConfig::kSessionTimezone)),
+      targetBytes_(
+          driverCtx->queryConfig().get<int64_t>(kGpuBatchSizeBytes, 0)) {
+  VELOX_USER_CHECK_GE(
+      targetBytes_, 0, "{} must be non-negative", kGpuBatchSizeBytes);
   auto parentId = planNodeId.substr(0, planNodeId.find("-from-velox"));
   stats_.withWLock([&](auto& stats) {
     stats.setStatSplitter(
@@ -120,6 +139,9 @@ void CudfFromVelox::doAddInput(RowVectorPtr input) {
     // Accumulate inputs
     inputs_.push_back(input);
     currentOutputSize_ += input->size();
+    if (targetBytes_ > 0) {
+      bufferedBytes_ += estimateFlatBytes(*input);
+    }
   }
 }
 
@@ -129,24 +151,24 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
 
   finished_ = noMoreInput_ && inputs_.empty();
 
-  if (finished_ or
-      (currentOutputSize_ < targetOutputSize and not noMoreInput_) or
-      inputs_.empty()) {
+  const bool bytesReady =
+      targetBytes_ > 0 && bufferedBytes_ >= static_cast<uint64_t>(targetBytes_);
+  if (inputs_.empty() ||
+      (!noMoreInput_ && currentOutputSize_ < targetOutputSize && !bytesReady)) {
     return nullptr;
   }
 
-  // Select inputs that don't exceed the max vector size limit
+  // Leave the first input that would overflow vector_size_t for the next
+  // transfer. Only subtract the rows actually transferred.
   std::vector<RowVectorPtr> selectedInputs;
   vector_size_t totalSize = 0;
-  auto const maxVectorSize = std::numeric_limits<vector_size_t>::max();
-
   for (const auto& input : inputs_) {
-    if (totalSize + input->size() <= maxVectorSize) {
-      selectedInputs.push_back(input);
-      totalSize += input->size();
-    } else {
+    const auto sum = cuda::add_overflow(totalSize, input->size());
+    if (sum.overflow) {
       break;
     }
+    totalSize = sum.value;
+    selectedInputs.push_back(input);
   }
 
   // Combine selected RowVectors into a single RowVector
@@ -155,6 +177,13 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
   // Remove processed inputs
   inputs_.erase(inputs_.begin(), inputs_.begin() + selectedInputs.size());
   currentOutputSize_ -= totalSize;
+  if (targetBytes_ > 0) {
+    // Usually empty. The vector size limit can leave whole inputs buffered.
+    bufferedBytes_ = 0;
+    for (const auto& remaining : inputs_) {
+      bufferedBytes_ += estimateFlatBytes(*remaining);
+    }
+  }
 
   // Early return if no input
   if (input->size() == 0) {

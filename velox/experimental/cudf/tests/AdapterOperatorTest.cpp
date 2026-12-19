@@ -30,6 +30,8 @@
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
 
+#include <limits>
+
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
 using namespace facebook::velox::exec::test;
@@ -396,6 +398,88 @@ TEST_F(AdapterOperatorTest, keptOperatorGetsAppendedOperators) {
   EXPECT_EQ(projStats.operatorStats.count("FilterProject"), 1);
   EXPECT_EQ(projStats.operatorStats.count("CudfFromVelox"), 1);
   EXPECT_EQ(projStats.operatorStats.count("CudfToVelox"), 1);
+}
+
+TEST_F(AdapterOperatorTest, fromVeloxBatchByteTarget) {
+  using cudf_velox::CudfFromVelox;
+  const auto data = makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2}));
+  const auto bytes = data->estimateFlatSize();
+  ASSERT_GT(bytes, 0);
+  const auto plan = PlanBuilder()
+                        .values({data, data, data, data, data})
+                        .project({"c0 + 1 as x"})
+                        .planNode();
+  const auto expected = makeNamedRowVector(
+      "x", makeFlatVector<int64_t>({2, 3, 2, 3, 2, 3, 2, 3, 2, 3}));
+  const auto run = [&](int64_t byteTarget, int32_t rowTarget) {
+    std::shared_ptr<exec::Task> task;
+    auto results =
+        AssertQueryBuilder(plan)
+            .config(
+                CudfFromVelox::kGpuBatchSizeBytes, std::to_string(byteTarget))
+            .config(CudfFromVelox::kGpuBatchSizeRows, std::to_string(rowTarget))
+            .copyResults(pool(), task);
+    facebook::velox::test::assertEqualVectors(expected, results);
+    return task->taskStats().operatorStats().at("CudfFromVelox").outputVectors;
+  };
+
+  EXPECT_EQ(run(0, 100), 1);
+  // Two pairs of inputs hit the byte target exactly. The last input is
+  // flushed at end of stream.
+  EXPECT_EQ(run(2 * bytes, 100), 3);
+  EXPECT_EQ(run(1, 100), 5);
+  EXPECT_EQ(run(10 * bytes, 4), 3);
+  VELOX_ASSERT_USER_THROW(
+      run(-1, 100), "gpu_batch_size_bytes must be non-negative");
+}
+
+TEST_F(AdapterOperatorTest, fromVeloxConstantStringByteTarget) {
+  // Each batch holds one copy of the string on the host, but expands to
+  // 128 KiB of characters when exported to Arrow.
+  constexpr vector_size_t kRows = 128;
+  const std::string value(1'024, 'x');
+  const auto data =
+      makeNamedRowVector("c0", makeConstant(StringView(value), kRows));
+  const auto plan = PlanBuilder()
+                        .values({data, data, data})
+                        .project({"length(c0) as len"})
+                        .planNode();
+  const auto expected =
+      makeNamedRowVector("len", makeConstant<int64_t>(value.size(), 3 * kRows));
+  const auto run = [&](int64_t byteTarget) {
+    std::shared_ptr<Task> task;
+    auto results = AssertQueryBuilder(plan)
+                       .config(
+                           cudf_velox::CudfFromVelox::kGpuBatchSizeBytes,
+                           std::to_string(byteTarget))
+                       .copyResults(pool(), task);
+    facebook::velox::test::assertEqualVectors(expected, results);
+    return task->taskStats().operatorStats().at("CudfFromVelox").outputVectors;
+  };
+
+  EXPECT_EQ(run(0), 1);
+  EXPECT_EQ(run(64 << 10), 3);
+}
+
+TEST_F(AdapterOperatorTest, fromVeloxRowCountOverflow) {
+  // Zero-column inputs exercise the row limit without allocating the data.
+  constexpr auto kMaxRows = std::numeric_limits<vector_size_t>::max();
+  const auto type = ROW({}, {});
+  const auto plan =
+      PlanBuilder()
+          .values({makeRowVector(type, kMaxRows - 1), makeRowVector(type, 2)})
+          .partialAggregation({}, {"count(1)"})
+          .finalAggregation()
+          .planNode();
+  auto task =
+      AssertQueryBuilder(plan)
+          .config(
+              cudf_velox::CudfFromVelox::kGpuBatchSizeRows,
+              std::to_string(kMaxRows))
+          .assertResults(makeRowVector(
+              {makeFlatVector<int64_t>({static_cast<int64_t>(kMaxRows) + 1})}));
+  EXPECT_EQ(
+      task->taskStats().operatorStats().at("CudfFromVelox").outputVectors, 2);
 }
 
 TEST_F(AdapterOperatorTest, fromVeloxRejectsDeviceInput) {
