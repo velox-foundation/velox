@@ -1016,14 +1016,16 @@ inline __int128_t builtin_bswap128(__int128_t value) {
 }
 
 /// Store `bits' into the memory region pointed by `byte', at `index' (bit
-/// index).  If `kSize' is 8, we store the whole byte directly; otherwise it
-/// must be 4 and we store either the whole byte or the upper 4 bits only,
-/// depending on the `index'.
+/// index).  If `kSize' is 16 or 8, we store the whole 2 bytes or byte
+/// directly; otherwise it must be 4 and we store either the whole byte or the
+/// upper 4 bits only, depending on the `index'.
 template <int kSize>
-void storeBitsToByte(uint8_t bits, uint8_t* bytes, unsigned index) {
+void storeBitsToByte(uint16_t bits, uint8_t* bytes, unsigned index) {
   VELOX_DCHECK_EQ(index % kSize, 0);
   VELOX_DCHECK_EQ(bits >> kSize, 0);
-  if constexpr (kSize == 8) {
+  if constexpr (kSize == 16) {
+    std::memcpy(bytes + index / 8, &bits, sizeof(bits));
+  } else if constexpr (kSize == 8) {
     bytes[index / 8] = bits;
   } else {
     VELOX_DCHECK_EQ(kSize, 4);

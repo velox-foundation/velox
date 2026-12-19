@@ -1089,7 +1089,7 @@ xsimd::batch<int16_t, A> gather(
 namespace detail {
 
 template <typename A>
-uint8_t gather8BitsImpl(
+uint16_t gather8BitsImpl(
     const void* bits,
     xsimd::batch<int32_t, A> vindex,
     int32_t numIndices,
@@ -1097,16 +1097,16 @@ uint8_t gather8BitsImpl(
   alignas(A::alignment()) int32_t indices[vindex.size];
   vindex.store_aligned(indices);
   auto base = reinterpret_cast<const char*>(bits);
-  uint8_t ans = 0;
+  uint16_t ans = 0;
   for (int i = 0, n = std::min<int>(vindex.size, numIndices); i < n; ++i) {
-    bits::setBit(&ans, i, bits::isBitSet(base, indices[i]));
+    ans |= static_cast<uint16_t>(bits::isBitSet(base, indices[i])) << i;
   }
   return ans;
 }
 
 #if XSIMD_WITH_AVX2
 template <typename A>
-uint8_t gather8BitsImpl(
+uint16_t gather8BitsImpl(
     const void* bits,
     xsimd::batch<int32_t, A> vindex,
     int32_t numIndices,
@@ -1133,7 +1133,7 @@ uint8_t gather8BitsImpl(
 } // namespace detail
 
 template <typename A>
-uint8_t gather8Bits(
+uint16_t gather8Bits(
     const void* bits,
     xsimd::batch<int32_t, A> vindex,
     int32_t numIndices,

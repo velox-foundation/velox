@@ -335,6 +335,39 @@ TEST_F(SimdUtilTest, gatherBits) {
   }
 }
 
+// gatherBits writes only the bytes that hold the requested bits, for full
+// steps of 8 or 16 bits and for tails of up to 8 or more than 8 bits.
+TEST_F(SimdUtilTest, gatherBitsResultSize) {
+  constexpr uint8_t kSentinel = 0xa5;
+  const std::vector<uint64_t> bits = {0x123456789abcdefLU, 0xfedcba987654321LU};
+  for (const int32_t numIndices : {5, 8, 9, 16, 17, 24, 25, 33}) {
+    SCOPED_TRACE(numIndices);
+    std::vector<int32_t> indices(numIndices);
+    for (auto i = 0; i < numIndices; ++i) {
+      indices[i] = (i * 37) % 128;
+    }
+    std::vector<uint64_t> result(bits::nwords(numIndices) + 1);
+    auto* resultBytes = reinterpret_cast<uint8_t*>(result.data());
+    std::fill(
+        resultBytes, resultBytes + result.size() * sizeof(uint64_t), kSentinel);
+    simd::gatherBits(
+        bits.data(),
+        folly::Range<const int32_t*>(indices.data(), indices.size()),
+        result.data());
+    for (auto i = 0; i < numIndices; ++i) {
+      EXPECT_EQ(
+          bits::isBitSet(result.data(), i),
+          bits::isBitSet(bits.data(), indices[i]))
+          << i;
+    }
+    for (auto i = bits::nbytes(numIndices);
+         i < result.size() * sizeof(uint64_t);
+         ++i) {
+      EXPECT_EQ(resultBytes[i], kSentinel) << i;
+    }
+  }
+}
+
 TEST_F(SimdUtilTest, transpose) {
   constexpr int32_t kMaxSize = 100;
   std::vector<int32_t> data32(kMaxSize);
