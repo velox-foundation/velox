@@ -18,6 +18,7 @@
 #include <folly/String.h>
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -70,6 +71,10 @@ namespace facebook::velox::exec::test {
 ///         --only "min,max"
 class AggregationFuzzerRunner {
  public:
+  /// Exit status when every explicitly requested function is registered but
+  /// excluded by skipFunctions. CI must report this as skipped, not fuzzed.
+  static constexpr int kSkippedExitCode = 77;
+
   static int run(
       size_t seed,
       std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner,
@@ -99,6 +104,23 @@ class AggregationFuzzerRunner {
     auto filteredSignatures = velox::fuzzer::filterSignatures(
         signatures, options.onlyFunctions, options.skipFunctions);
     if (filteredSignatures.empty()) {
+      const auto requestedFunctions =
+          velox::fuzzer::parseFunctionNames(options.onlyFunctions);
+      if (!requestedFunctions.empty() &&
+          std::all_of(
+              requestedFunctions.begin(),
+              requestedFunctions.end(),
+              [&](const auto& name) {
+                const auto it = signatures.find(name);
+                return it != signatures.end() && !it->second.empty();
+              })) {
+        LOG(WARNING)
+            << "Skipping aggregation fuzzer: all explicitly requested functions "
+               "are excluded by the skip list. No queries were executed. "
+               "Requested functions: "
+            << options.onlyFunctions;
+        return kSkippedExitCode;
+      }
       LOG(ERROR)
           << "No aggregate functions left after filtering using 'only' and 'skip' lists.";
       return 1;

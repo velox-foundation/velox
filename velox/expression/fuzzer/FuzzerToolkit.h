@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <string_view>
+
 #include "velox/core/ITypedExpr.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/vector/ComplexVector.h"
@@ -68,6 +70,10 @@ void compareExceptions(
     std::exception_ptr exceptionPtr,
     std::exception_ptr otherExceptionPr);
 
+/// Parses, trims and lowercases a comma-separated list of function names.
+std::unordered_set<std::string> parseFunctionNames(
+    std::string_view functionNames);
+
 /// Parse the comma separated list of function names, and use it to filter the
 /// input signatures. Return a signature map that (1) only include functions
 /// appearing in onlyFunctions if onlyFunctions is non-empty, and (2) not
@@ -86,16 +92,7 @@ SignatureMapType filterSignatures(
 
   SignatureMapType output;
   if (!onlyFunctions.empty()) {
-    // Parse, lower case and trim it.
-    std::vector<std::string_view> nameList;
-    folly::split(',', onlyFunctions, nameList);
-    std::unordered_set<std::string> nameSet;
-    for (const auto& it : nameList) {
-      auto str = std::string(folly::trimWhitespace(it));
-      folly::toLowerAscii(str);
-      nameSet.insert(str);
-    }
-
+    const auto nameSet = parseFunctionNames(onlyFunctions);
     for (const auto& it : input) {
       if (nameSet.count(it.first) > 0) {
         output.insert(it);
