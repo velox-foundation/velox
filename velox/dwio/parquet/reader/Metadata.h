@@ -25,7 +25,13 @@ namespace facebook::velox::parquet {
 /// ColumnChunkMetaDataPtr is a proxy around pointer to thrift::ColumnChunk.
 class ColumnChunkMetaDataPtr {
  public:
-  explicit ColumnChunkMetaDataPtr(const void* metadata);
+  /// Creates a proxy for 'metadata'. 'hasTypeDefinedColumnOrder' is the
+  /// enclosing file's order for this column. It is left unset when the caller
+  /// reached the chunk without the file, in which case string bounds are
+  /// omitted.
+  explicit ColumnChunkMetaDataPtr(
+      const void* metadata,
+      std::optional<bool> hasTypeDefinedColumnOrder = std::nullopt);
 
   ~ColumnChunkMetaDataPtr();
 
@@ -50,7 +56,12 @@ class ColumnChunkMetaDataPtr {
   bool hasIndexPage() const;
 
   /// Return the ColumnChunk statistics. Timestamp columns require
-  /// convertedType and logicalType to produce min/max statistics.
+  /// convertedType and logicalType to produce min/max statistics. Byte columns
+  /// expose string bounds only when the column is declared to be ordered by its
+  /// type and the column annotations imply unsigned byte order. The column
+  /// order is resolved against the file the chunk was reached through, so
+  /// string bounds are returned only when the chunk came from
+  /// RowGroupMetaDataPtr.
   std::unique_ptr<dwio::common::ColumnStatistics> getColumnStatistics(
       const TypePtr type,
       int64_t numRows,
@@ -111,13 +122,21 @@ class ColumnChunkMetaDataPtr {
   size_t estimateColumnMetadataSize() const;
 
  private:
+  // Points to a thrift::ColumnChunk.
   const void* ptr_;
+  // The enclosing file's order for this column, or unset when the chunk was
+  // reached without the file.
+  std::optional<bool> hasTypeDefinedColumnOrder_;
 };
 
 /// RowGroupMetaDataPtr is a proxy around pointer to thrift::RowGroup.
 class RowGroupMetaDataPtr {
  public:
-  explicit RowGroupMetaDataPtr(const void* metadata);
+  /// Creates a proxy for 'metadata'. 'fileMetaData' is the enclosing file's
+  /// thrift::FileMetaData and carries the column orders its chunks inherit.
+  explicit RowGroupMetaDataPtr(
+      const void* metadata,
+      const void* fileMetaData = nullptr);
 
   ~RowGroupMetaDataPtr();
 
@@ -161,7 +180,11 @@ class RowGroupMetaDataPtr {
   int64_t totalCompressedSize() const;
 
  private:
+  // Points to a thrift::RowGroup.
   const void* ptr_;
+  // Points to the enclosing thrift::FileMetaData, or null when the row group
+  // was reached without it.
+  const void* fileMetaData_;
 };
 
 /// FileMetaData is a proxy around pointer to thrift::FileMetaData.
