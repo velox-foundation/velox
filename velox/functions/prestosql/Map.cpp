@@ -13,15 +13,20 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/expression/DecodedArgs.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/lib/CheckDuplicateKeys.h"
+#include "velox/functions/lib/LambdaFunctionUtil.h"
 
 namespace facebook::velox::functions {
 namespace {
 static const char* kNullKeyErrorMessage = "map key cannot be null";
 static const char* kIndeterminateKeyErrorMessage =
     "map key cannot be indeterminate";
+// Names the count in the overflow error when a batch has more map entries than
+// a vector can hold.
+static const char* kEntryCount = "map entry count";
 
 template <bool AllowDuplicateKeys>
 class MapFunction : public exec::VectorFunction {
@@ -164,7 +169,14 @@ class MapFunction : public exec::VectorFunction {
 
       context.deselectErrors(*remainingRows);
 
-      vector_size_t totalElements = remainingRows->countSelected() * numKeys;
+      vector_size_t totalElements;
+      try {
+        totalElements = checkedMultiply<vector_size_t>(
+            remainingRows->countSelected(), numKeys, kEntryCount);
+      } catch (const VeloxUserError&) {
+        context.setErrors(*remainingRows, std::current_exception());
+        return;
+      }
 
       BufferPtr offsets = allocateOffsets(rows.end(), context.pool());
       auto rawOffsets = offsets->asMutable<vector_size_t>();
@@ -243,10 +255,14 @@ class MapFunction : public exec::VectorFunction {
 
       context.deselectErrors(*remainingRows);
 
-      vector_size_t totalElements = 0;
-      remainingRows->applyToSelected([&](auto row) {
-        totalElements += keysArray->sizeAt(keyIndices[row]);
-      });
+      vector_size_t totalElements;
+      try {
+        totalElements = countElements<ArrayVector>(
+            *remainingRows, *decodedKeys, kEntryCount);
+      } catch (const VeloxUserError&) {
+        context.setErrors(*remainingRows, std::current_exception());
+        return;
+      }
 
       BufferPtr offsets = allocateOffsets(rows.end(), context.pool());
       auto rawOffsets = offsets->asMutable<vector_size_t>();

@@ -25,10 +25,12 @@ namespace facebook::velox::functions {
 
 // Returns the total number of nested elements for the specified top-levels rows
 // in array or map vector. T is either ArrayVector or MapVector.
+// 'countName' names the count in the overflow error, e.g. "map entry count".
 template <typename T>
 vector_size_t countElements(
     const SelectivityVector& rows,
-    DecodedVector& decodedVector) {
+    const DecodedVector& decodedVector,
+    const char* countName = "integer") {
   auto indices = decodedVector.indices();
   auto rawSizes = decodedVector.base()->as<T>()->rawSizes();
 
@@ -41,7 +43,8 @@ vector_size_t countElements(
     // that can explode the cardinality of the underlying elements. This check
     // helps ensure we fail instead of silently wrapping around and causing
     // memory corruption or segfaults.
-    count = checkedPlus<vector_size_t>(count, rawSizes[indices[row]]);
+    count =
+        checkedPlus<vector_size_t>(count, rawSizes[indices[row]], countName);
   });
   return count;
 }

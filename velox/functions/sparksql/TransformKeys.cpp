@@ -120,6 +120,9 @@ class TransformKeysFunction : public exec::VectorFunction {
         flatMap->mapValues(),
         /*throwOnDuplicateKey=*/false,
         normalizedKeys);
+    // flattenMap copied the keys of the rows into one vector, so their count
+    // cannot overflow.
+    VELOX_CHECK_NOT_NULL(mapVector);
     context.deselectErrors(*remainingRows);
     mapVector->setNulls(addNullsForUnselectedRows(flatMap, *remainingRows));
     context.moveOrCopyResult(mapVector, rows, result);

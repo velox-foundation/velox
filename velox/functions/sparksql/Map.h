@@ -33,7 +33,9 @@ void registerMapFunction(const std::string& name);
 /// resolving repeated keys with LastWin. The result has the given size and no
 /// nulls. If 'normalizedKeyElements' is not null, 'decodedKeyElements' decodes
 /// these keys, normalized with normalizeMapKeys, and a map with a repeated key
-/// holds them while the other maps hold 'keyElements'.
+/// holds them while the other maps hold 'keyElements'. If the total number of
+/// keys overflows vector_size_t, sets the error on all 'rows' and returns
+/// nullptr.
 std::shared_ptr<MapVector> buildDeduplicatedMap(
     const SelectivityVector& rows,
     exec::EvalCtx& context,

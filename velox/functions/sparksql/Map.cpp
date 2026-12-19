@@ -16,6 +16,7 @@
 #include "velox/functions/sparksql/Map.h"
 
 #include <velox/common/base/Exceptions.h>
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/sparksql/JavaFloatingPoint.h"
@@ -205,9 +206,17 @@ std::shared_ptr<MapVector> buildDeduplicatedMap(
   // Deduplication can only shrink a row, so the total number of keys is an
   // upper bound on the number of entries in the result.
   vector_size_t maxNumEntries{0};
-  rows.applyToSelected([&](vector_size_t row) {
-    maxNumEntries += keysArray->sizeAt(decodedKeys.index(row));
-  });
+  try {
+    rows.applyToSelected([&](vector_size_t row) {
+      maxNumEntries = checkedPlus<vector_size_t>(
+          maxNumEntries,
+          keysArray->sizeAt(decodedKeys.index(row)),
+          "map entry count");
+    });
+  } catch (const VeloxUserError&) {
+    context.setErrors(rows, std::current_exception());
+    return nullptr;
+  }
 
   auto* pool = context.pool();
   BufferPtr offsets = allocateOffsets(size, pool);
@@ -303,16 +312,16 @@ namespace {
 // Returns the key and value arguments as two array vectors holding one array
 // per selected row, with one element per key-value pair. When every key
 // argument is constant, the keys are a single array wrapped in a constant
-// vector.
+// vector. 'numElements' is the number of selected rows times 'mapSize'.
 std::pair<VectorPtr, VectorPtr> toArrays(
     const SelectivityVector& rows,
     const std::vector<VectorPtr>& args,
     vector_size_t mapSize,
+    vector_size_t numElements,
     bool constantKeys,
     memory::MemoryPool* pool) {
   const auto& keyType = args[0]->type();
   const auto& valueType = args[1]->type();
-  const vector_size_t numElements{rows.countSelected() * mapSize};
 
   BufferPtr offsets = allocateOffsets(rows.end(), pool);
   auto* rawOffsets = offsets->asMutable<vector_size_t>();
@@ -443,8 +452,17 @@ class MapFunction : public exec::VectorFunction {
           context,
           result);
     } else {
+      vector_size_t numElements;
+      try {
+        numElements = checkedMultiply<vector_size_t>(
+            rows.countSelected(), mapSize, "map entry count");
+      } catch (const VeloxUserError&) {
+        context.setErrors(rows, std::current_exception());
+        return;
+      }
       auto* pool = context.pool();
-      auto [keys, values] = toArrays(rows, args, mapSize, constantKeys, pool);
+      auto [keys, values] =
+          toArrays(rows, args, mapSize, numElements, constantKeys, pool);
       std::vector<VectorPtr> arrays{std::move(keys), std::move(values)};
       MapFromArraysFunction(throwExceptionOnDuplicateMapKeys, normalizeKeys_)
           .apply(rows, arrays, outputType, context, result);

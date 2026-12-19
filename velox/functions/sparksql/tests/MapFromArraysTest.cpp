@@ -63,6 +63,29 @@ TEST_F(MapFromArraysTest, basic) {
   testMapFromArrays(keys, values, expected);
 }
 
+TEST_F(MapFromArraysTest, tooManyEntries) {
+  // Every row reads the same 220,000 keys and values, for 2.2B entries in
+  // total. The keys and values are wrapped in different dictionaries, so the
+  // evaluator passes them as they are.
+  constexpr vector_size_t kNumRows = 10'000;
+  auto keys = makeArrayVector<int64_t>(
+      1, [](auto /*row*/) { return 220'000; }, [](auto i) { return i; });
+  auto values = makeArrayVector<int64_t>(
+      1, [](auto /*row*/) { return 220'000; }, [](auto i) { return i; });
+  auto data = makeRowVector({
+      wrapInDictionary(makeIndices(kNumRows, [](auto) { return 0; }), keys),
+      wrapInDictionary(makeIndices(kNumRows, [](auto) { return 0; }), values),
+  });
+  VELOX_ASSERT_USER_THROW(
+      evaluate("map_from_arrays(c0, c1)", data),
+      "map entry count overflow: 2147420000 + 220000");
+
+  // Under TRY, every row is null instead.
+  auto result = evaluate("try(map_from_arrays(c0, c1))", data);
+  ::facebook::velox::test::assertEqualVectors(
+      BaseVector::createNullConstant(result->type(), kNumRows, pool()), result);
+}
+
 TEST_F(MapFromArraysTest, emptyArrays) {
   auto keys = makeArrayVectorFromJson<int64_t>({"[]"});
   auto values = makeArrayVectorFromJson<int64_t>({"[]"});
