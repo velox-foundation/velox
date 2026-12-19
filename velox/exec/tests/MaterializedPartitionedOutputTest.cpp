@@ -27,8 +27,10 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/HashPartitionFunction.h"
 #include "velox/exec/MaterializedOutputBufferManager.h"
+#include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/OutputTransportRegistry.h"
 #include "velox/exec/Task.h"
+#include "velox/exec/tests/utils/ArbitratorTestUtil.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
@@ -139,7 +141,8 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
       int32_t numPartitions,
       int32_t numDrivers = 1,
       bool failFinish = false,
-      bool expectFailure = false) {
+      bool expectFailure = false,
+      std::shared_ptr<core::QueryCtx> queryCtx = nullptr) {
     auto sink = std::make_shared<RecordingSinkState>(numPartitions, failFinish);
     auto manager = std::make_shared<MaterializedOutputBufferManager>(
         [sink](
@@ -154,7 +157,9 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
     auto registry = OutputTransportRegistry::create(nullptr);
     registry->insert(std::string(kTransport), manager->transportEntry());
 
-    auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
+    if (queryCtx == nullptr) {
+      queryCtx = core::QueryCtx::create(driverExecutor_.get());
+    }
     queryCtx->setRegistry(OutputTransportRegistry::kRegistryKey, registry);
     auto task = makeTask(
         fmt::format("materialized-output-test-{}", nextTaskId_++),
@@ -364,6 +369,46 @@ TEST_F(MaterializedPartitionedOutputTest, largeDataEndToEnd) {
   assertEqualResults(
       {data, data, data, data},
       deserialize(result.sink, asRowType(data->type())));
+}
+
+// The buffered row groups grow the query pool through the arbitrator from a
+// driver thread, which must be suspended while it waits.
+TEST_F(MaterializedPartitionedOutputTest, rowGroupsGrowPoolUnderArbitration) {
+  constexpr int32_t kNumRows = 20'000;
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, [](auto row) { return row; }),
+      makeFlatVector<std::string>(
+          kNumRows, [](auto row) { return std::string(200, 'a' + row % 26); }),
+  });
+  auto memoryManager = createMemoryManager(
+      /*arbitratorCapacity=*/512L << 20, /*memoryPoolInitCapacity=*/0);
+  auto queryCtx = core::QueryCtx::Builder()
+                      .executor(driverExecutor_.get())
+                      .pool(memoryManager->addRootPool(
+                          "", 256L << 20, exec::MemoryReclaimer::create()))
+                      .build();
+  auto plan = PlanBuilder()
+                  .values({data}, /*parallelizable=*/true)
+                  .partitionedOutput(
+                      {"c0"},
+                      4,
+                      /*outputLayout=*/{},
+                      core::ShuffleOptions{
+                          .transportKind = std::string(kTransport),
+                          .serdeKind = "CompactRow"})
+                  .planNode();
+
+  auto result = runPlan(
+      std::move(plan),
+      /*numPartitions=*/4,
+      /*numDrivers=*/2,
+      /*failFinish=*/false,
+      /*expectFailure=*/false,
+      queryCtx);
+  EXPECT_TRUE(result.sink->finished);
+  EXPECT_GT(memoryManager->arbitrator()->stats().numRequests, 0);
+  assertEqualResults(
+      {data, data}, deserialize(result.sink, asRowType(data->type())));
 }
 
 TEST_F(MaterializedPartitionedOutputTest, preservesManySmallInputBatches) {
