@@ -16,8 +16,11 @@
 #pragma once
 
 #include <folly/container/F14Map.h>
+#include "velox/common/base/Status.h"
+#include "velox/common/base/VeloxException.h"
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/functions/Udf.h"
+#include "velox/functions/lib/GenericViewEquals.h"
 
 namespace facebook::velox::functions {
 
@@ -25,7 +28,7 @@ template <typename TExec>
 struct MultimapFromEntriesFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
 
-  FOLLY_ALWAYS_INLINE void call(
+  Status call(
       out_type<Map<Generic<T1>, Array<Generic<T2>>>>& out,
       const arg_type<Array<Row<Generic<T1>, Generic<T2>>>>& inputArray) {
     // Reuse map and vector between rows to avoid re-allocating memory. The
@@ -37,16 +40,27 @@ struct MultimapFromEntriesFunction {
     uniqueKeys_.reserve(inputArray.size());
 
     for (const auto& entry : inputArray) {
-      VELOX_USER_CHECK(entry.has_value(), "map entry cannot be null");
+      VELOX_USER_RETURN(!entry.has_value(), "map entry cannot be null");
       const auto& key = entry.value().template at<0>();
       const auto& value = entry.value().template at<1>();
 
-      VELOX_USER_CHECK(key.has_value(), "map key cannot be null");
+      VELOX_USER_RETURN(!key.has_value(), "map key cannot be null");
 
-      auto result = keyValuesMap_.insert({key.value(), {}});
+      const auto& mapKey = key.value();
+      if (mapKey.base()->containsNullAt(mapKey.decodedIndex())) [[unlikely]] {
+        if (threadSkipErrorDetails()) {
+          return Status::UserError();
+        }
+        // VELOX_USER_RETURN would interpret braces in the rendered key as
+        // format fields when constructing the status.
+        return Status::UserError(
+            "map key cannot be indeterminate: {}", mapKey.toString());
+      }
+
+      auto result = keyValuesMap_.insert({mapKey, {}});
       result.first->second.push_back(value);
       if (result.second) {
-        uniqueKeys_.push_back(key.value());
+        uniqueKeys_.push_back(mapKey);
       }
     }
 
@@ -60,12 +74,15 @@ struct MultimapFromEntriesFunction {
         valueWriter.push_back(value);
       }
     }
+    return Status::OK();
   }
 
  private:
   folly::F14FastMap<
       exec::GenericView,
-      std::vector<std::optional<exec::GenericView>>>
+      std::vector<std::optional<exec::GenericView>>,
+      std::hash<exec::GenericView>,
+      lib::GenericViewEqualsNullAsValue>
       keyValuesMap_;
 
   // List of unique keys in the same order as they appear in inputArray.
