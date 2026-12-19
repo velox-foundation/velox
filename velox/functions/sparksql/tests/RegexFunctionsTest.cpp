@@ -333,12 +333,12 @@ TEST_F(RegexFunctionsTest, regexpReplaceWithEmptyString) {
 }
 
 // Verifies the handling of backslash escapes in regexp_replace's replacement
-// argument. Three families are covered in a single table:
+// argument. Two families are covered in a single table:
 //   1. Two-byte literal '\\X' (e.g. '\\n', '\\b', '\\f', '\\r', '\\t') is
 //      preserved verbatim, so a matched control byte is rewritten to a
 //      literal backslash plus letter. Inputs include a multibyte UTF-8
 //      character to confirm surrounding bytes do not affect the result.
-//   2. Replacement of the form '\\X' where X is neither a digit nor '\\'
+//   2. Replacement of the form '\\X' where X is not '\\'
 //      drops the leading backslash and produces literal X, matching
 //      java.util.regex semantics (e.g. '\\{' -> '{', '\\$' -> '$').
 //
@@ -347,6 +347,7 @@ TEST_F(RegexFunctionsTest, regexpReplaceWithEmptyString) {
 // escapes ('\\f', '\\r', '\\t') match the corresponding control bytes
 // directly.
 TEST_F(RegexFunctionsTest, regexpReplaceBackslashEscapes) {
+  EXPECT_EQ(testRegexpReplace("abc", "([a-z]+)", R"(\1:$1)"), "1:abc");
   auto result = testingRegexpReplaceRows(
       {"A\nB",
        "A\nB\nC",
@@ -379,6 +380,50 @@ TEST_F(RegexFunctionsTest, regexpReplaceBackslashEscapes) {
        "a#b"},
       1);
   assertEqualVectors(result, expected);
+}
+
+TEST_F(RegexFunctionsTest, regexpReplaceEscapedDollarLiterals) {
+  const std::string pattern = "(?<word>[a-z]+)";
+  const std::vector<std::string> replacements = {
+      R"(\$1)",
+      R"(\$12)",
+      R"(\${word})",
+      R"(\${missing})",
+      R"(\\$1)",
+      R"(\\${word})",
+      R"(\\\$1)",
+      R"(\\\${missing})",
+      R"(\$1:$1:\${word}:${word})"};
+  const std::vector<std::string> expected = {
+      "$1",
+      "$12",
+      "${word}",
+      "${missing}",
+      R"(\abc)",
+      R"(\abc)",
+      R"(\$1)",
+      R"(\${missing})",
+      "$1:abc:${word}:abc"};
+  for (size_t i = 0; i < replacements.size(); ++i) {
+    SCOPED_TRACE(replacements[i]);
+    EXPECT_EQ(testRegexpReplace("abc", pattern, replacements[i]), expected[i]);
+    EXPECT_EQ(
+        testRegexpReplace("xabc", pattern, replacements[i], 2),
+        "x" + expected[i]);
+  }
+  const std::vector<std::string> inputs(replacements.size(), "abc");
+  assertEqualVectors(
+      convertOutput(expected, 1),
+      testingRegexpReplaceRows(
+          inputs,
+          std::vector<std::string>(replacements.size(), pattern),
+          replacements));
+  assertEqualVectors(
+      convertOutput(expected, 1),
+      testingRegexpReplaceConstantPattern(inputs, pattern, replacements));
+  VELOX_ASSERT_THROW(
+      testRegexpReplace("abc", pattern, R"(\\${missing})"),
+      "Invalid replacement sequence: unknown group { missing }.");
 }
 
 TEST_F(RegexFunctionsTest, regexpReplacePosition) {
@@ -646,6 +691,9 @@ TEST_F(RegexFunctionsTest, regexpReplaceCacheMissLimit) {
 }
 
 TEST_F(RegexFunctionsTest, regexpReplacePreprocess) {
+  EXPECT_EQ(testRegexpReplace("<word>", R"(\(?<word>)", "x"), "x");
+  EXPECT_EQ(testRegexpReplace("P<", "[](?<word>]", "x"), "Px");
+  EXPECT_EQ(testRegexpReplace("P<", "[^](?<word>]", "x"), "x<");
   EXPECT_EQ(
       testRegexpReplace("bdztlszhxz_44", "(.*)(_)([0-9]+$)", "$1$2"),
       "bdztlszhxz_");
@@ -731,6 +779,18 @@ TEST_F(RegexFunctionsTest, regexpInstrDynamicPattern) {
   auto result =
       evaluate("regexp_instr(c0, c1)", makeRowVector({strings, patterns}));
   auto expected = makeFlatVector<int32_t>({7, 4, 0, 5});
+  velox::test::assertEqualVectors(expected, result);
+
+  strings =
+      makeFlatVector({"P<"_sv, "\\a"_sv, "(?<word>"_sv, "P<"_sv, "P<"_sv});
+  patterns = makeFlatVector(
+      {"[(?<word>]"_sv,
+       R"(\Q\\E(?<g>a))"_sv,
+       R"(\Q(?<word>\E)"_sv,
+       "[](?<word>]"_sv,
+       "[^](?<word>]"_sv});
+  result = evaluate("regexp_instr(c0, c1)", makeRowVector({strings, patterns}));
+  expected = makeFlatVector<int32_t>({2, 1, 1, 2, 1});
   velox::test::assertEqualVectors(expected, result);
 }
 
