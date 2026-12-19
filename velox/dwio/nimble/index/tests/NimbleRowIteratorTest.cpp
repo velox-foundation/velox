@@ -586,6 +586,12 @@ TEST_P(NimbleRowIteratorTest, entryIteratorStartsAtTheSelectedRows) {
   // A key without rows leaves the iterator invalid.
   iterator->seek(makePointLookup(rowType, {"key"}, 1'000));
   EXPECT_FALSE(iterator->valid());
+
+  iterator->seek(makePointLookup(rowType, {"key"}, 6));
+  ASSERT_TRUE(iterator->valid());
+  EXPECT_EQ(iterator->key(), "k000060a");
+  iterator->seekRows({6, 7});
+  EXPECT_EQ(keysOf(*iterator), expected);
 }
 
 // A get iterator keeps the output of its last get across reset(), so that a
