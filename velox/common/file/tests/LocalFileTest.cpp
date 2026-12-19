@@ -239,6 +239,63 @@ TEST_P(LocalFileTest, writeAndRead) {
   }
 }
 
+TEST_P(LocalFileTest, closeAppendableThenReopenAppends) {
+  const auto directory = TempDirectoryPath::create(useFaultyFs_);
+  const auto path = fmt::format("{}/appendable", directory->getPath());
+  auto fs = filesystems::getFileSystem(path, nullptr);
+  {
+    auto file = fs->openFileForWrite(path);
+    file->append("abc");
+    file->closeAppendable();
+    EXPECT_EQ(file->size(), 3);
+    file->closeAppendable();
+  }
+  {
+    filesystems::FileOptions options;
+    options.shouldThrowOnFileAlreadyExists = false;
+    auto file = fs->openFileForWrite(path, options);
+    EXPECT_EQ(file->size(), 3);
+    file->append("de");
+    file->close();
+  }
+  auto readFile = fs->openFileForRead(path);
+  char buffer[5];
+  EXPECT_EQ(readFile->pread(0, sizeof(buffer), buffer), "abcde");
+}
+
+TEST_P(LocalFileTest, appendOpensExistingFileAtEnd) {
+  const auto directory = TempDirectoryPath::create(useFaultyFs_);
+  const auto path = fmt::format("{}/append", directory->getPath());
+  auto fs = filesystems::getFileSystem(path, nullptr);
+  {
+    auto file = fs->openFileForWrite(path);
+    file->append("abc");
+    file->close();
+  }
+  filesystems::FileOptions options;
+  options.append = true;
+  {
+    auto file = fs->openFileForWrite(path, options);
+    EXPECT_EQ(file->size(), 3);
+    file->append("de");
+    file->close();
+  }
+  auto readFile = fs->openFileForRead(path);
+  char buffer[5];
+  EXPECT_EQ(readFile->pread(0, sizeof(buffer), buffer), "abcde");
+}
+
+TEST_P(LocalFileTest, appendRejectsMissingFile) {
+  const auto directory = TempDirectoryPath::create(useFaultyFs_);
+  const auto path = fmt::format("{}/missing", directory->getPath());
+  auto fs = filesystems::getFileSystem(path, nullptr);
+  filesystems::FileOptions options;
+  options.append = true;
+  VELOX_ASSERT_THROW(
+      fs->openFileForWrite(path, options), "No such file or directory");
+  EXPECT_FALSE(fs->exists(path));
+}
+
 TEST_P(LocalFileTest, viaRegistry) {
   auto tempFile = TempFilePath::create(useFaultyFs_);
   const auto& filename = tempFile->getPath();

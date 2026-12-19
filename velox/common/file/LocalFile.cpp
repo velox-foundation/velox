@@ -355,7 +355,8 @@ LocalWriteFile::LocalWriteFile(
     std::string_view path,
     bool shouldCreateParentDirectories,
     bool shouldThrowOnFileAlreadyExists,
-    bool bufferIo)
+    bool bufferIo,
+    bool append)
     : path_(path) {
   const auto dir = fs::path(path_).parent_path();
   if (shouldCreateParentDirectories && !fs::exists(dir)) {
@@ -364,9 +365,13 @@ LocalWriteFile::LocalWriteFile(
         "Failed to generate file directory");
   }
 
-  // File open flags: write-only, create the file if it doesn't exist.
-  int32_t flags = O_WRONLY | O_CREAT;
-  if (shouldThrowOnFileAlreadyExists) {
+  // File open flags: write-only, create the file if it doesn't exist unless
+  // appending.
+  int32_t flags = O_WRONLY;
+  if (!append) {
+    flags |= O_CREAT;
+  }
+  if (!append && shouldThrowOnFileAlreadyExists) {
     flags |= O_EXCL;
   }
 #ifdef linux
@@ -536,6 +541,23 @@ void LocalWriteFile::close() {
         folly::errnoStr(errno));
     closed_ = true;
   }
+}
+
+void LocalWriteFile::closeAppendable() {
+  if (closed_) {
+    return;
+  }
+
+  // Close before reporting an fsync failure: the file must accept no more
+  // appends even when closeAppendable() throws.
+  const auto fsyncResult = ::fsync(fd_);
+  const auto fsyncErrno = errno;
+  close();
+  VELOX_CHECK_EQ(
+      fsyncResult,
+      0,
+      "fsync failed in LocalWriteFile::closeAppendable: {}.",
+      folly::errnoStr(fsyncErrno));
 }
 
 } // namespace facebook::velox

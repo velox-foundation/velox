@@ -113,12 +113,14 @@ class LocalWriteFile final : public WriteFile {
   };
 
   // An error is thrown is a file already exists at |path|,
-  // unless flag shouldThrowOnFileAlreadyExists is false
+  // unless flag shouldThrowOnFileAlreadyExists is false. If 'append' is true,
+  // opens the existing file at its end and throws if it does not exist.
   explicit LocalWriteFile(
       std::string_view path,
       bool shouldCreateParentDirectories = false,
       bool shouldThrowOnFileAlreadyExists = true,
-      bool bufferIo = true);
+      bool bufferIo = true,
+      bool append = false);
 
   ~LocalWriteFile();
 
@@ -139,6 +141,10 @@ class LocalWriteFile final : public WriteFile {
   std::unordered_map<std::string, std::string> getAttributes() const final;
 
   void close() final;
+
+  /// Fsyncs the file contents, not the parent directory entry, then closes the
+  /// file. Closes it even when fsync fails.
+  void closeAppendable() final;
 
   uint64_t size() const final {
     return size_;
