@@ -290,8 +290,9 @@ class MemoryPool : public std::enable_shared_from_this<MemoryPool> {
     VELOX_NYI("freeAligned not implemented for {}", toString());
   }
 
-  /// Transfer the ownership of memory at 'buffer' for 'size' bytes to the
-  /// memory pool 'dest'. Returns true if the transfer succeeds.
+  /// Transfers the ownership of 'buffer', allocated by allocate(),
+  /// allocateZeroFilled() or reallocate() with 'size' bytes, to the memory
+  /// pool 'dest'. Returns true if the transfer succeeds.
   virtual bool
   transferTo(MemoryPool* /*dest*/, void* /*buffer*/, uint64_t /*size*/) {
     return false;
@@ -853,6 +854,16 @@ class MemoryPoolImpl : public MemoryPool {
   sizeAlign(int64_t size, uint32_t alignment) {
     const auto mask = static_cast<int64_t>(alignment) - 1;
     return checkedPlus(size, mask) & ~mask;
+  }
+
+  // Returns the bytes the allocator uses for a byte allocation of
+  // 'alignedSize': allocate(), allocateZeroFilled(), reallocate(),
+  // allocateAligned() and transferTo(). The pool reserves these so that it
+  // reaches its capacity before the allocator does.
+  int64_t chargedSize(int64_t alignedSize) const {
+    return static_cast<uint64_t>(alignedSize) < allocator_->exactChargeLimit()
+        ? alignedSize
+        : static_cast<int64_t>(allocator_->chargedBytes(alignedSize));
   }
 
   // Returns a rounded up delta based on adding 'delta' to 'size'. Adding the

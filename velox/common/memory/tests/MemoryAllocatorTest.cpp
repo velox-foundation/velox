@@ -423,6 +423,29 @@ TEST_P(MemoryAllocatorTest, mmapAllocatorInit) {
   }
 }
 
+TEST_P(MemoryAllocatorTest, exactChargeLimit) {
+  if (!useMmap_) {
+    EXPECT_EQ(
+        instance_->exactChargeLimit(), std::numeric_limits<uint64_t>::max());
+    return;
+  }
+  MemoryAllocator::Options options;
+  options.capacity = kCapacityBytes;
+  {
+    options.maxMallocBytes = 2'999;
+    const auto mmapAllocator = std::make_shared<MmapAllocator>(options);
+    EXPECT_EQ(mmapAllocator->exactChargeLimit(), 3'000);
+    EXPECT_EQ(mmapAllocator->chargedBytes(2'999), 2'999);
+    EXPECT_EQ(mmapAllocator->chargedBytes(3'000), AllocationTraits::kPageSize);
+  }
+  {
+    options.maxMallocBytes = 0;
+    const auto mmapAllocator = std::make_shared<MmapAllocator>(options);
+    EXPECT_EQ(mmapAllocator->exactChargeLimit(), 0);
+    EXPECT_EQ(mmapAllocator->chargedBytes(1), AllocationTraits::kPageSize);
+  }
+}
+
 TEST_P(MemoryAllocatorTest, onMapWithArena) {
   if (!useMmap_) {
     return;

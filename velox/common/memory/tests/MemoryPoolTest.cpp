@@ -395,6 +395,101 @@ TEST_P(MemoryPoolTest, bigMmapMemoryAllocation) {
   testMmapMemoryAllocation(8 * GB, 256 + 56, 20, isLeafThreadSafe_);
 }
 
+// A pool counts the bytes the allocator charges, including MmapAllocator's
+// rounding up to a size class or to whole pages.
+TEST_P(MemoryPoolTest, usedBytesMatchAllocatorUsage) {
+  auto* allocator = getMemoryManager()->allocator();
+  auto root = getMemoryManager()->addRootPool("usedBytesMatchAllocatorUsage");
+  auto pool = root->addLeafChild("leaf", isLeafThreadSafe_);
+  const auto allocatorBytesBefore = allocator->totalUsedBytes();
+  const auto allocatorBytes = [&]() {
+    return static_cast<int64_t>(
+        allocator->totalUsedBytes() - allocatorBytesBefore);
+  };
+
+  // 1,000 bytes go to malloc. 19 pages take a 32-page size class. One byte
+  // more than the largest size class takes a contiguous allocation of whole
+  // pages.
+  const int64_t mallocBytes = 1'000;
+  const int64_t sizeClassBytes = 19 * AllocationTraits::kPageSize;
+  const int64_t contiguousBytes =
+      AllocationTraits::pageBytes(allocator->largestSizeClass()) + 1;
+  for (const auto bytes : {mallocBytes, sizeClassBytes, contiguousBytes}) {
+    SCOPED_TRACE(fmt::format("bytes: {}", bytes));
+    {
+      void* buffer = pool->allocate(bytes);
+      ASSERT_EQ(pool->usedBytes(), allocatorBytes());
+      pool->free(buffer, bytes);
+      ASSERT_EQ(pool->usedBytes(), 0);
+    }
+    {
+      void* buffer = pool->allocateZeroFilled(1, bytes);
+      ASSERT_EQ(pool->usedBytes(), allocatorBytes());
+      pool->free(buffer, bytes);
+      ASSERT_EQ(pool->usedBytes(), 0);
+    }
+    {
+      void* buffer = pool->allocate(bytes);
+      buffer = pool->reallocate(buffer, bytes, 2 * bytes);
+      ASSERT_EQ(pool->usedBytes(), allocatorBytes());
+      pool->free(buffer, 2 * bytes);
+      ASSERT_EQ(pool->usedBytes(), 0);
+    }
+    {
+      void* buffer = pool->allocateAligned(bytes, 128);
+      ASSERT_EQ(pool->usedBytes(), allocatorBytes());
+      pool->freeAligned(buffer, bytes, 128);
+      ASSERT_EQ(pool->usedBytes(), 0);
+    }
+    {
+      auto otherPool = root->addLeafChild("other", isLeafThreadSafe_);
+      void* buffer = pool->allocate(bytes);
+      ASSERT_TRUE(pool->transferTo(otherPool.get(), buffer, bytes));
+      ASSERT_EQ(pool->usedBytes(), 0);
+      ASSERT_EQ(otherPool->usedBytes(), allocatorBytes());
+      otherPool->free(buffer, bytes);
+      ASSERT_EQ(otherPool->usedBytes(), 0);
+    }
+  }
+  ASSERT_EQ(allocatorBytes(), 0);
+
+  if (useMmap_) {
+    void* buffer = pool->allocate(sizeClassBytes);
+    ASSERT_EQ(pool->usedBytes(), 32 * AllocationTraits::kPageSize);
+    pool->free(buffer, sizeClassBytes);
+  }
+}
+
+// With size-class rounding, MmapAllocator charges up to twice the requested
+// bytes. A pool must reach its capacity, which the arbitrator can resolve,
+// before the allocator runs out.
+TEST_P(MemoryPoolTest, sizeClassRoundingCountsAgainstPoolCapacity) {
+  if (!useMmap_) {
+    return;
+  }
+  MemoryManager::Options options;
+  options.allocatorCapacity = 128 * MB;
+  options.arbitratorCapacity = 128 * MB;
+  setupMemory(options);
+  auto root = getMemoryManager()->addRootPool(
+      "sizeClassRoundingCountsAgainstPoolCapacity", 112 * MB);
+  auto pool = root->addLeafChild("leaf", isLeafThreadSafe_);
+
+  // 19 pages take a 32-page size class.
+  const int64_t bytes = 19 * AllocationTraits::kPageSize;
+  std::vector<void*> buffers;
+  VELOX_ASSERT_THROW(
+      [&]() {
+        for (;;) {
+          buffers.push_back(pool->allocate(bytes));
+        }
+      }(),
+      "Exceeded memory pool capacity");
+  for (auto* buffer : buffers) {
+    pool->free(buffer, bytes);
+  }
+}
+
 // Mainly tests how it updates the memory usage in memory pool.
 TEST_P(MemoryPoolTest, allocTest) {
   auto manager = getMemoryManager();
@@ -1148,7 +1243,10 @@ TEST_P(MemoryPoolTest, customizedGetPreferredSize) {
     ASSERT_EQ(buffer->as<char>()[0], 'i');
     ASSERT_EQ(buffer->size(), size);
     ASSERT_EQ(buffer->capacity(), size);
-    ASSERT_EQ(leafPool->usedBytes(), bits::roundUp(bufferAlignedSize, 64));
+    ASSERT_EQ(
+        leafPool->usedBytes(),
+        static_cast<int64_t>(manager.allocator()->chargedBytes(
+            bits::roundUp(bufferAlignedSize, 64))));
   }
 
   {
@@ -1176,7 +1274,10 @@ TEST_P(MemoryPoolTest, customizedGetPreferredSize) {
     ASSERT_EQ(
         buffer->capacity(),
         bits::roundUp(bufferAlignedSize * 2, 64) - AlignedBuffer::kPaddedSize);
-    ASSERT_EQ(leafPool->usedBytes(), bits::roundUp(bufferAlignedSize * 2, 64));
+    ASSERT_EQ(
+        leafPool->usedBytes(),
+        static_cast<int64_t>(manager.allocator()->chargedBytes(
+            bits::roundUp(bufferAlignedSize * 2, 64))));
   }
 
   // Invalid preferred size callback.
@@ -4363,15 +4464,6 @@ TEST_P(MemoryPoolTest, transferTo) {
   setupMemory(options);
   auto manager = getMemoryManager();
 
-  auto largestSizeClass = manager->allocator()->largestSizeClass();
-  std::vector<MachinePageCount> pageCounts{
-      largestSizeClass,
-      largestSizeClass + 1,
-      largestSizeClass / 10,
-      1,
-      largestSizeClass * 2,
-      largestSizeClass * 3 + 1};
-
   auto assertEqualBytes = [](const memory::MemoryPool* pool,
                              int64_t usedBytes,
                              int64_t peakBytes,
@@ -4474,93 +4566,13 @@ TEST_P(MemoryPoolTest, transferTo) {
         assertZeroByte(to->root());
       };
 
-  auto testTransferAllocateContiguous =
-      [&assertZeroByte, &assertEqualBytes, &getMemoryBytes, &createPools](
-          uint64_t pageCount, bool betweenDifferentRoots) {
-        auto [root1, root2, from, to] = createPools(betweenDifferentRoots);
-        assertZeroByte(from.get());
-        assertZeroByte(to.get());
-        assertZeroByte(from->root());
-        assertZeroByte(to->root());
-
-        int64_t usedBytes, rootUsedBytes;
-        int64_t peakBytes, rootPeakBytes;
-        int64_t reservedBytes, rootReservedBytes;
-        ContiguousAllocation out;
-        from->allocateContiguous(pageCount, out);
-        std::tie(usedBytes, peakBytes, reservedBytes) =
-            getMemoryBytes(from.get());
-        std::tie(rootUsedBytes, rootPeakBytes, rootReservedBytes) =
-            getMemoryBytes(from->root());
-        from->transferTo(to.get(), out.data(), out.size());
-        assertEqualBytes(to.get(), usedBytes, peakBytes, reservedBytes);
-        if (from->root() == to->root()) {
-          rootPeakBytes *= 2;
-        }
-        assertEqualBytes(
-            to->root(), rootUsedBytes, rootPeakBytes, rootReservedBytes);
-        to->freeContiguous(out);
-        assertZeroByte(from.get());
-        assertZeroByte(to.get());
-        assertZeroByte(from->root());
-        assertZeroByte(to->root());
-      };
-
-  auto testTransferAllocateNonContiguous =
-      [&assertZeroByte, &assertEqualBytes, &getMemoryBytes, &createPools](
-          uint64_t pageCount, bool betweenDifferentRoots) {
-        auto [root1, root2, from, to] = createPools(betweenDifferentRoots);
-        assertZeroByte(from.get());
-        assertZeroByte(to.get());
-        assertZeroByte(from->root());
-        assertZeroByte(to->root());
-
-        int64_t usedBytes, rootUsedBytes;
-        int64_t peakBytes, rootPeakBytes;
-        int64_t reservedBytes, rootReservedBytes;
-        Allocation out;
-        from->allocateNonContiguous(pageCount, out);
-        std::tie(usedBytes, peakBytes, reservedBytes) =
-            getMemoryBytes(from.get());
-        std::tie(rootUsedBytes, rootPeakBytes, rootReservedBytes) =
-            getMemoryBytes(from->root());
-        for (auto i = 0; i < out.numRuns(); ++i) {
-          const auto& run = out.runAt(i);
-          from->transferTo(to.get(), run.data(), run.numBytes());
-        }
-        assertEqualBytes(to.get(), usedBytes, peakBytes, reservedBytes);
-        if (from->root() == to->root()) {
-          EXPECT_EQ(to->root()->usedBytes(), rootUsedBytes);
-          // We reserve and release memory run-by-run, so the peak bytes would
-          // be no greater than twice of the original peak bytes.
-          EXPECT_LE(to->root()->peakBytes(), rootPeakBytes * 2);
-          EXPECT_EQ(to->root()->reservedBytes(), rootReservedBytes);
-        } else {
-          assertEqualBytes(
-              to->root(), rootUsedBytes, rootPeakBytes, rootReservedBytes);
-        }
-        to->freeNonContiguous(out);
-        assertZeroByte(from.get());
-        assertZeroByte(to.get());
-        assertZeroByte(from->root());
-        assertZeroByte(to->root());
-      };
-
   // Test transfer between siblings of the same root pool.
   testTransferAllocate(false);
   testTransferAllocateZeroFilled(false);
-  for (auto pageCount : pageCounts) {
-    testTransferAllocateContiguous(pageCount, false);
-    testTransferAllocateNonContiguous(pageCount, false);
-  }
 
   // Test transfer between different root pools.
   testTransferAllocate(true);
   testTransferAllocateZeroFilled(true);
-  for (auto pageCount : pageCounts) {
-    testTransferAllocateContiguous(pageCount, true);
-    testTransferAllocateNonContiguous(pageCount, true);
-  }
 }
 
 VELOX_INSTANTIATE_TEST_SUITE_P(
