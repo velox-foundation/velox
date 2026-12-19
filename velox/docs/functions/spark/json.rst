@@ -88,8 +88,18 @@ JSON Functions
     Valid ``path`` syntax:
         * Must start with '$'.
         * Using "[index]", "['field']" or ".field" to navigate to the desired JSON object.
-        * Whitespace is allowed **after the dot** and **before the field name**, e.g., "$.  field".
-        * Trailing whitespace after '$' is allowed, e.g., "$   ".
+          An index matches only an array element, and a field only an object field.
+        * The field name in ".field" runs to the next '.' or '[' or the end of the path and
+          keeps trailing whitespace, e.g., the name in "$.a " and "$.a ['b']" is "a ". The one
+          in "['field']" runs to the next single quote, e.g., "$['a.b]']" navigates to the
+          field "a.b]".
+        * The field name in "['field']" must not be empty or contain a single quote, and
+          the index in "[index]" must be one or more digits, e.g., "$['']", "$['a'b']",
+          "$[]" and "$[a]" are invalid. The index may have leading zeros, e.g., "$[01]".
+        * Whitespace is skipped before a field name, an index, "['" and the end of the path,
+          e.g., "$.  field", "$[' field']", "$[ 0]", "$ ['field']" and "$   ". Other text
+          that is not part of a step makes the path invalid, e.g., "$ [0]" and "$['a']b".
+        * The wildcards ".*", "['*']" and "[*]" are not supported, e.g., "$.*" returns NULL.
 
     When ``path`` resolves to an object or array, characters in the Unicode
     supplementary planes (code points >= U+10000, e.g. emoji) are escaped as
@@ -100,6 +110,22 @@ JSON Functions
         SELECT get_json_object('{"a":{"n":"🧧会员"}}', '$.a'); -- '{"n":"\uD83E\uDDE7会员"}'
         SELECT get_json_object('{"a":["🥇"]}', '$.a'); -- '["\uD83E\uDD47"]'
         SELECT get_json_object('{"a":"🥇"}', '$.a'); -- '🥇'
+
+    The current implementation has the following limitations.
+
+    * Uses only the first matching field at each object step. Spark can try a later
+      field with the same name if the first is null or the rest of the path does not
+      match.
+
+    * Does not match a JSON field name with a control character (U+0000 to U+001F)
+      or an escape other than ``\'`` unless the name in ``path`` has ``"`` or ``\``.
+      For example, ``$.ab`` returns NULL for ``{"a\u0062":1}``. Spark returns ``1``.
+
+    * Returns NULL for an array index greater than ``9223372036854775807``. Spark fails
+      the query instead.
+
+    * Returns NULL when the last step of ``path`` is an index that selects a JSON null.
+      For example, ``$[0]`` returns NULL for ``[null]``. Spark returns the string ``null``.
 
 .. spark:function:: json_array_length(jsonString) -> integer
 

@@ -22,6 +22,8 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <variant>
+#include <vector>
 
 #include "velox/core/QueryConfig.h"
 #include "velox/expression/StringWriter.h"
@@ -33,143 +35,27 @@
 namespace facebook::velox::functions::sparksql {
 
 namespace detail {
-// Normalizes the JSON path to be Spark-compatible.
-//
-// Rules applied:
-// 1. Removes single quotes in bracket notation (e.g., "$['a']" -> "$[a]").
-// 2. Removes spaces after dots (e.g., "$. a" -> "$.a").
-// 3. Removes trailing spaces after root symbol (e.g., "$ " -> "$").
-// 4. Invalid cases return "-1":
-//    - Empty path or path not starting with '$'.
-//    - Space between ($ or ]) and dot (e.g., "$ .a").
-//    - Space between [ and field name (e.g., "$[' a']").
-//    - Consecutive dots (e.g., "$..a").
-//    - Dot at the end (e.g., "$.a. ").
-class JsonPathNormalizer {
- public:
-  // The state transitions: kAfterDollar --> kAfterDot <--> kToken
-  //                            |               /|\            |
-  //                            |                |             |
-  //                            |----> kInSquareBrackets <-----|
-  enum class State { kAfterDollar, kAfterDot, kToken, kInSquareBrackets };
+// Selects an object field by name or an array element by index.
+using JsonPathStep = std::variant<std::string, size_t>;
 
-  std::string normalize(StringView jsonPath) {
-    // First, remove single quotes for bracket notation
-    std::string path = removeSingleQuotes(jsonPath);
-    if (path.empty() || path[0] != '$') {
-      return "-1";
-    }
-    std::string normalized;
-    normalized.reserve(path.size() - 1);
+// Parses `path` as Spark's JsonPathParser does and writes its steps to
+// `steps`. The path is '$' followed by any number of these steps:
+// - ".name", where the name runs to the next '.' or '[' or the end of the
+//   path and keeps trailing whitespace.
+// - "['name']", where the name runs to the next single quote.
+// - "[index]", where the index is one or more digits.
+// Whitespace before a name, an index, "['" and the end of the path is skipped.
+// Returns false if `path` is invalid, has an empty name or has a wildcard.
+// Spark returns NULL for the wildcards ".*" and "['*']", and Velox does not
+// support "[*]".
+bool parseJsonPath(std::string_view path, std::vector<JsonPathStep>& steps);
 
-    // Initialize state.
-    state_ = State::kAfterDollar;
-    for (size_t i = 1; i < path.size(); ++i) {
-      const char c = path[i];
-      if (c == ' ') {
-        if (state_ == State::kToken || state_ == State::kInSquareBrackets) {
-          // Spaces within tokens and quare brackets are preserved.
-          normalized.push_back(c);
-        }
-        continue;
-      }
-      switch (state_) {
-        case State::kAfterDollar: {
-          if (!tryConvertToAfterDot(c, path[i - 1])) {
-            return "-1";
-          }
-          // i + 1 is safe because removeSingleQuotes ensures at least one
-          // char (']') after.
-          if (!tryConvertToInSquareBrackets(c, path[i + 1])) {
-            return "-1";
-          }
-          break;
-        }
-        case State::kAfterDot: {
-          if (c == '.') {
-            // Consecutive dots are invalid.
-            return "-1";
-          }
-          state_ = State::kToken;
-          break;
-        }
-        case State::kToken: {
-          if (c == '.') {
-            state_ = State::kAfterDot;
-          } else if (!tryConvertToInSquareBrackets(c, path[i + 1])) {
-            return "-1";
-          }
-          break;
-        }
-        case State::kInSquareBrackets: {
-          if (!tryConvertToAfterDot(c, path[i - 1])) {
-            return "-1";
-          }
-          break;
-        }
-      }
-      normalized.push_back(c);
-    }
-
-    if (state_ == State::kAfterDot) {
-      // Trailing dot is invalid.
-      return "-1";
-    }
-
-    return normalized;
-  }
-
- private:
-  // Spark's json path requires field name surrounded by single quotes if it is
-  // specified in "[]". But simdjson lib requires not. This method just removes
-  // such single quotes to adapt to simdjson lib, e.g., converts "['a']['b']" to
-  // "[a][b]".
-  std::string removeSingleQuotes(StringView jsonPath) {
-    std::string result(jsonPath.data(), jsonPath.size());
-    size_t pairEnd = 0;
-    while (true) {
-      auto pairBegin = result.find("['", pairEnd);
-      if (pairBegin == std::string::npos) {
-        break;
-      }
-      pairEnd = result.find(']', pairBegin);
-      // If expected pattern, like ['a'], is not found.
-      if (pairEnd == std::string::npos || result[pairEnd - 1] != '\'') {
-        return "-1";
-      }
-      result.erase(pairEnd - 1, 1);
-      result.erase(pairBegin + 1, 1);
-      pairEnd -= 2;
-    }
-    return result;
-  }
-
-  // Try to convert state to kAfterDot if currentChar is '.'.
-  bool tryConvertToAfterDot(char currentChar, char previousChar) {
-    if (currentChar == '.') {
-      if (previousChar == ' ' && state_ != State::kToken) {
-        // Spaces before '.' are invalid.
-        return false;
-      }
-      state_ = State::kAfterDot;
-    }
-    return true;
-  }
-
-  // Try to convert state to kInSquareBrackets if currentChar is '['.
-  bool tryConvertToInSquareBrackets(char currentChar, char nextChar) {
-    if (currentChar == '[') {
-      if (nextChar == ' ') {
-        // Spaces between '[' and field are invalid.
-        return false;
-      }
-      state_ = State::kInSquareBrackets;
-    }
-    return true;
-  }
-
-  State state_{State::kAfterDollar};
-};
+// Replaces `value` with the value that `steps` select in it. A name selects
+// only a field of an object, and an index only an element of an array. Returns
+// false if there is no such value.
+bool findJsonPathValue(
+    simdjson::ondemand::value& value,
+    const std::vector<JsonPathStep>& steps);
 
 // Appends the raw JSON object/array slice `raw` to `out`, rewriting characters
 // in the Unicode supplementary planes (code points >= U+10000, encoded as
@@ -235,8 +121,9 @@ struct GetJsonObjectFunction {
       const core::QueryConfig& /*config*/,
       const arg_type<Varchar>* /*json*/,
       const arg_type<Varchar>* jsonPath) {
-    if (jsonPath != nullptr && checkJsonPath(*jsonPath)) {
-      jsonPath_ = pathNormalizer_.normalize(*jsonPath);
+    if (jsonPath != nullptr) {
+      constantPathValid_ =
+          detail::parseJsonPath(std::string_view{*jsonPath}, pathSteps_);
     }
   }
 
@@ -244,8 +131,10 @@ struct GetJsonObjectFunction {
       out_type<Varchar>& result,
       const arg_type<Varchar>& json,
       const arg_type<Varchar>& jsonPath) {
-    // Spark requires the first char in jsonPath is '$'.
-    if (!checkJsonPath(jsonPath)) {
+    const bool validPath = constantPathValid_.has_value()
+        ? constantPathValid_.value()
+        : detail::parseJsonPath(std::string_view{jsonPath}, pathSteps_);
+    if (!validPath) {
       return false;
     }
     unconsumedSize_ = 0;
@@ -263,9 +152,6 @@ struct GetJsonObjectFunction {
     if (hasInvalidEscapedChar(input.data(), input.size())) {
       return false;
     }
-    const auto formattedJsonPath = jsonPath_.has_value()
-        ? jsonPath_.value()
-        : pathNormalizer_.normalize(jsonPath);
     simdjson::ondemand::document jsonDoc;
     if (simdjsonParseIncomplete(toPaddedStringView(input, paddedJson_))
             .get(jsonDoc)) {
@@ -274,26 +160,25 @@ struct GetJsonObjectFunction {
     try {
       simdjson::ondemand::value root;
       if (jsonDoc.get_value().get(root)) {
-        return formattedJsonPath.empty() && extractRootScalar(input, result);
+        return pathSteps_.empty() && extractRootScalar(input, result);
       }
       if (!detail::isValidJsonValue(root)) {
         return false;
       }
       jsonDoc.rewind();
       // jsonPath is "$".
-      if (formattedJsonPath.empty()) {
+      if (pathSteps_.empty()) {
         if (jsonDoc.get_value().get(root)) {
           return false;
         }
         return extractStringResult(std::move(root), result);
       }
-      // Can return error result or throw exception possibly.
-      auto rawResult = jsonDoc.at_path(formattedJsonPath);
-      if (rawResult.error()) {
+      if (jsonDoc.get_value().get(root) ||
+          !detail::findJsonPathValue(root, pathSteps_)) {
         return false;
       }
 
-      if (!extractStringResult(rawResult, result)) {
+      if (!extractStringResult(std::move(root), result)) {
         return false;
       }
     } catch (simdjson::simdjson_error&) {
@@ -309,11 +194,6 @@ struct GetJsonObjectFunction {
   }
 
  private:
-  FOLLY_ALWAYS_INLINE bool checkJsonPath(StringView jsonPath) {
-    // Spark requires the first char in jsonPath is '$'.
-    return std::string_view{jsonPath}.starts_with('$');
-  }
-
   // Writes the root of 'json', a scalar, to 'result' as Spark does for '$': the
   // text after the scalar is ignored.
   bool extractRootScalar(std::string_view json, out_type<Varchar>& result) {
@@ -491,10 +371,12 @@ struct GetJsonObjectFunction {
     return (uc - '0' < 10U) || ((uc | 0x20) - 'a' < 6U);
   }
 
-  // Used for constant json path.
-  std::optional<std::string> jsonPath_;
+  // Holds whether a constant path is valid, and is unset for a path that
+  // varies by row.
+  std::optional<bool> constantPathValid_;
 
-  detail::JsonPathNormalizer pathNormalizer_;
+  // Holds the steps of the constant path, or of the current row's path.
+  std::vector<detail::JsonPathStep> pathSteps_;
 
   // Holds a minified object or array result.
   std::string minified_;

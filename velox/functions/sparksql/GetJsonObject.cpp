@@ -16,7 +16,9 @@
 
 #include "velox/functions/sparksql/GetJsonObject.h"
 
+#include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -80,7 +82,113 @@ char* escapeSupplementaryCharacters(std::string_view raw, char* out) {
   return out;
 }
 
+// Returns `text` without its leading whitespace, which is what Java's regex \s
+// matches. Spark's path parser skips this whitespace before some tokens.
+std::string_view skipWhitespace(std::string_view text) {
+  return text.substr(
+      std::min(text.find_first_not_of(" \t\n\v\f\r"), text.size()));
+}
+
 } // namespace
+
+bool parseJsonPath(std::string_view path, std::vector<JsonPathStep>& steps) {
+  steps.clear();
+  if (!path.starts_with('$')) {
+    return false;
+  }
+  path.remove_prefix(1);
+  while (true) {
+    // Spark skips whitespace before ".*", "['*']", "['" and the end of the
+    // path, but not before '.' or '['.
+    const auto rest = skipWhitespace(path);
+    if (rest.empty()) {
+      return true;
+    }
+    if (rest.starts_with(".*") || rest.starts_with("['*']")) {
+      return false;
+    }
+    if (path.starts_with('.')) {
+      const auto name = skipWhitespace(path.substr(1));
+      const auto size = std::min(name.find_first_of(".["), name.size());
+      if (size == 0) {
+        return false;
+      }
+      steps.emplace_back(std::string(name.substr(0, size)));
+      path = name.substr(size);
+    } else if (rest.starts_with("['")) {
+      const auto name = skipWhitespace(rest.substr(2));
+      const auto size = name.find('\'');
+      if (size == 0 || size == std::string_view::npos ||
+          !name.substr(size).starts_with("']")) {
+        return false;
+      }
+      steps.emplace_back(std::string(name.substr(0, size)));
+      path = name.substr(size + 2);
+    } else if (path.starts_with('[')) {
+      const auto digits = skipWhitespace(path.substr(1));
+      const auto* const end = digits.data() + digits.size();
+      size_t index{0};
+      const auto [next, error] = std::from_chars(digits.data(), end, index);
+      if (error != std::errc() || next == end || *next != ']') {
+        return false;
+      }
+      steps.emplace_back(index);
+      path = digits.substr(next - digits.data() + 1);
+    } else {
+      return false;
+    }
+  }
+}
+
+namespace {
+
+// Replaces `value` with the value of the first field named `name` in `object`
+// and returns whether there is one. find_field compares `name` with the field
+// name as written in the JSON, so a name with '"' or '\' can match the wrong
+// field or miss the right one. Such a name is compared with the decoded field
+// name instead, as in Spark.
+bool findField(
+    simdjson::ondemand::object& object,
+    std::string_view name,
+    simdjson::ondemand::value& value) {
+  if (name.find_first_of("\"\\") == std::string_view::npos) {
+    return !object.find_field(name).get(value);
+  }
+  for (auto field : object) {
+    if (field.error()) {
+      return false;
+    }
+    // A field name with a lone surrogate escape fails to decode and matches
+    // no name in Spark.
+    std::string_view key;
+    if (!field.unescaped_key().get(key) && key == name) {
+      return !field.value().get(value);
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+bool findJsonPathValue(
+    simdjson::ondemand::value& value,
+    const std::vector<JsonPathStep>& steps) {
+  for (const auto& step : steps) {
+    if (const auto* name = std::get_if<std::string>(&step)) {
+      simdjson::ondemand::object object;
+      if (value.get_object().get(object) || !findField(object, *name, value)) {
+        return false;
+      }
+    } else {
+      simdjson::ondemand::array array;
+      if (value.get_array().get(array) ||
+          array.at(std::get<size_t>(step)).get(value)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 bool isValidJsonValue(simdjson::ondemand::value value) {
   simdjson::ondemand::json_type type;
