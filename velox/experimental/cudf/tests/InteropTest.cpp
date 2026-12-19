@@ -538,6 +538,55 @@ TEST_F(InteropTest, constant) {
   roundTrip(input);
 }
 
+TEST_F(InteropTest, wrappedArrayReusesFlatSibling) {
+  constexpr vector_size_t kSize = 4096;
+  auto arrays = makeArrayVector<int32_t>({{1, 2}, {}, {3}});
+  auto indices = makeIndices(kSize, [](auto row) { return row % 3; });
+  auto wrapped = BaseVector::wrapInDictionary(nullptr, indices, kSize, arrays);
+  auto flat = makeFlatVector<int64_t>(kSize, [](auto row) { return row; });
+
+  const auto convert = [&](const RowVectorPtr& input) {
+    auto root = memory::memoryManager()->addRootPool();
+    auto conversionPool = root->addLeafChild("conversion");
+    auto stream = cudf::get_default_stream();
+    auto mr = cudf::get_current_device_resource_ref();
+    auto table = with_arrow::toCudfTable(input, conversionPool.get(), stream, mr);
+    auto output = with_arrow::toVeloxColumn(
+        table->view(), pool_.get(), input->type(), stream, mr);
+    stream.sync();
+    test::assertEqualVectors(input, output);
+    return conversionPool->stats().cumulativeBytes;
+  };
+
+  const auto arrayOnly = convert(makeRowVector({wrapped}));
+  const auto mixed = convert(makeRowVector({wrapped, flat}));
+  // Exporting an existing flat integer column does not allocate its values
+  // in the host conversion pool.
+  EXPECT_GT(arrayOnly, 0);
+  EXPECT_EQ(mixed, arrayOnly);
+}
+
+TEST_F(InteropTest, wrappedArrayUnderNullRow) {
+  auto arrays = makeArrayVector<int32_t>({{1}, {4, 5}});
+  auto input = makeRowVector(
+      {BaseVector::wrapInConstant(2, 1, arrays),
+       makeFlatVector<int64_t>({10, 20})});
+  input->appendNulls(1);
+
+  auto expectedArrays = makeArrayVector<int32_t>({{4, 5}, {4, 5}, {}});
+  expectedArrays->setNull(2, true);
+  auto expected = makeRowVector(
+      {expectedArrays, makeNullableFlatVector<int64_t>({10, 20, std::nullopt})});
+
+  auto stream = cudf::get_default_stream();
+  auto mr = cudf::get_current_device_resource_ref();
+  auto table = with_arrow::toCudfTable(input, pool_.get(), stream, mr);
+  auto output = with_arrow::toVeloxColumn(
+      table->view(), pool_.get(), expected->type(), stream, mr);
+  stream.sync();
+  test::assertEqualVectors(expected, output);
+}
+
 TEST_F(InteropTest, unsupportedLogicalTypes) {
   EXPECT_FALSE(isTypeSupportedByCudf(INTERVAL_YEAR_MONTH()));
   EXPECT_FALSE(isTypeSupportedByCudf(TIME()));

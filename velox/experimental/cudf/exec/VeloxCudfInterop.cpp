@@ -22,6 +22,7 @@
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/SelectivityVector.h"
 #include "velox/vector/arrow/Bridge.h"
 
 #include <cudf/interop.hpp>
@@ -30,11 +31,14 @@
 #include <cudf/utilities/error.hpp>
 
 #include <cuda/stream>
+#include <cuda_runtime_api.h>
 
 #include <arrow/c/bridge.h>
 #include <arrow/io/interfaces.h>
 #include <arrow/table.h>
+#include <folly/ScopeGuard.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -135,6 +139,67 @@ bool isTypeSupportedByCudf(const TypePtr& type) {
 }
 
 namespace with_arrow {
+namespace {
+
+bool hasWrappedComplexEncoding(const BaseVector& vector) {
+  const auto* loaded = vector.loadedVector();
+  if (loaded->isScalar()) {
+    return false;
+  }
+  if (const auto* row = loaded->as<RowVector>()) {
+    return std::ranges::any_of(row->children(), [](const VectorPtr& child) {
+      return child && hasWrappedComplexEncoding(*child);
+    });
+  }
+  if (const auto* array = loaded->as<ArrayVector>()) {
+    return hasWrappedComplexEncoding(*array->elements());
+  }
+  if (const auto* map = loaded->as<MapVector>()) {
+    return hasWrappedComplexEncoding(*map->mapKeys()) ||
+        hasWrappedComplexEncoding(*map->mapValues());
+  }
+  return true;
+}
+
+RowVectorPtr flattenWrappedComplexChildren(
+    const RowVectorPtr& input,
+    memory::MemoryPool* pool) {
+  input->loadedVector();
+  std::vector<VectorPtr> children;
+  SelectivityVector rows;
+  for (column_index_t i = 0; i < input->childrenSize(); ++i) {
+    const auto& child = input->childAt(i);
+    if (!child || !hasWrappedComplexEncoding(*child)) {
+      continue;
+    }
+
+    if (children.empty()) {
+      children = input->children();
+      rows.resizeFill(input->size());
+      // Children need not have values where the enclosing row is null.
+      if (const auto* nulls = input->rawNulls()) {
+        rows.deselectNulls(nulls, 0, input->size());
+      }
+    }
+
+    auto flattened = BaseVector::create(child->type(), input->size(), pool);
+    flattened->copy(child->loadedVector(), rows, nullptr);
+    children[i] = std::move(flattened);
+  }
+
+  if (children.empty()) {
+    return input;
+  }
+  return std::make_shared<RowVector>(
+      pool,
+      input->type(),
+      input->nulls(),
+      input->size(),
+      std::move(children),
+      input->getNullCount());
+}
+
+} // namespace
 
 std::unique_ptr<cudf::table> toCudfTable(
     const facebook::velox::RowVectorPtr& veloxTable,
@@ -169,34 +234,32 @@ std::unique_ptr<cudf::table> toCudfTable(
       .timestampTimeZone = timestampTimeZone,
       .exportVarbinaryAsString = true,
       .useDecimalTypeWidth = true};
-  ArrowArray arrowArray;
-  exportToArrow(
-      std::dynamic_pointer_cast<facebook::velox::BaseVector>(veloxTable),
-      arrowArray,
-      pool,
-      arrowOptions);
-  ArrowSchema arrowSchema;
-  exportToArrow(
-      std::dynamic_pointer_cast<facebook::velox::BaseVector>(veloxTable),
-      arrowSchema,
-      arrowOptions);
+  // Arrow flattens wrapped scalars. Materialize only columns containing
+  // wrapped complex values and reuse the other children for export.
+  const auto input = flattenWrappedComplexChildren(veloxTable, pool);
+
+  ArrowArray arrowArray{};
+  ArrowSchema arrowSchema{};
+  SCOPE_EXIT {
+    if (arrowArray.release) {
+      arrowArray.release(&arrowArray);
+    }
+    if (arrowSchema.release) {
+      arrowSchema.release(&arrowSchema);
+    }
+  };
+  exportToArrow(input, arrowArray, pool, arrowOptions);
+  exportToArrow(input, arrowSchema, arrowOptions);
+
+  // CUDA 13 and later can defer reading the Arrow buffers until queued copies
+  // execute. Finish those copies before releasing the buffers, even if cuDF
+  // throws after enqueueing only part of the import.
+  SCOPE_FAIL {
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
+  };
   auto tbl =
       cudf::from_arrow(&arrowSchema, &arrowArray, stream, withTempMr(mr));
-
-  // Synchronize before releasing Arrow resources.  cudf::from_arrow uses
-  // cudaMemcpyBatchAsync (CUDA 13.0+) with cudaMemcpySrcAccessOrderStream,
-  // which defers reading the host source buffers until the stream reaches
-  // each copy.  The Arrow arrays must therefore stay alive until the stream
-  // has executed those copies.
   stream.sync();
-
-  // Release Arrow resources
-  if (arrowArray.release) {
-    arrowArray.release(&arrowArray);
-  }
-  if (arrowSchema.release) {
-    arrowSchema.release(&arrowSchema);
-  }
   return tbl;
 }
 
