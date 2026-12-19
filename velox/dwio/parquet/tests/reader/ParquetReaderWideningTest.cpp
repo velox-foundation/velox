@@ -78,8 +78,9 @@ class ParquetReaderWideningTest : public ParquetTestBase {
       const RowTypePtr& readSchema,
       std::unique_ptr<common::Filter> filter,
       const RowVectorPtr& expected,
-      bool allowInt32Narrowing = false) {
-    auto* sink = write(writeData);
+      bool allowInt32Narrowing = false,
+      const ParquetWriterOptions& writerOptions = {}) {
+    auto* sink = write(writeData, writerOptions);
     auto scanSpec = makeScanSpec(readSchema);
     auto* child = scanSpec->getOrCreateChild(common::Subfield("col"));
     child->setFilter(std::move(filter));
@@ -1652,6 +1653,286 @@ TEST_F(ParquetReaderWideningTest, decimalShortToShortWideningWithFilter) {
       Filter::greaterThanOrEqual(5'000),
       makeNamedRowVector(
           "col", makeFlatVector<int64_t>({5'000, 10'000}, DECIMAL(10, 2))));
+}
+
+// The filter constants are in the requested scale, so they must be compared
+// with rescaled values.
+TEST_F(ParquetReaderWideningTest, decimalScaleWideningWithFilter) {
+  for (const auto& fileType : {DECIMAL(7, 2), DECIMAL(15, 2)}) {
+    SCOPED_TRACE(fileType->toString());
+    auto writeData = makeNamedRowVector(
+        "col", makeFlatVector<int64_t>({-1'000, 0, 5'000, 10'000}, fileType));
+    const auto readType = fileType->isShortDecimal() &&
+            fileType->asShortDecimal().precision() == 7
+        ? DECIMAL(12, 4)
+        : DECIMAL(17, 4);
+    // DECIMAL(x, 2) 50.00 is 500'000 at scale 4.
+    assertWideningWithFilter(
+        writeData,
+        ROW("col", readType),
+        Filter::greaterThanOrEqual(500'000),
+        makeNamedRowVector(
+            "col", makeFlatVector<int64_t>({500'000, 1'000'000}, readType)));
+  }
+}
+
+// Filters that row group statistics cannot decide, so the decoder applies them
+// to the values of each encoding and physical type.
+TEST_F(ParquetReaderWideningTest, decimalScaleWideningWithFilterOnValues) {
+  for (const auto& fileType : {DECIMAL(7, 2), DECIMAL(15, 2)}) {
+    for (bool enableDictionary : {false, true}) {
+      for (bool storeDecimalAsInteger : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "{} dictionary: {} storeDecimalAsInteger: {}",
+                fileType->toString(),
+                enableDictionary,
+                storeDecimalAsInteger));
+        ParquetWriterOptions writerOptions;
+        writerOptions.enableDictionary = enableDictionary;
+        writerOptions.enableStoreDecimalAsInteger = storeDecimalAsInteger;
+        auto writeData = makeNamedRowVector(
+            "col",
+            makeNullableFlatVector<int64_t>(
+                {-1'000, std::nullopt, 0, 5'000, 10'000}, fileType));
+        // Values read as DECIMAL(17, 4): -100'000, null, 0, 500'000,
+        // 1'000'000.
+        const auto readType = DECIMAL(17, 4);
+        auto assertFilter = [&](std::unique_ptr<Filter> filter,
+                                std::vector<std::optional<int64_t>> expected) {
+          SCOPED_TRACE(filter->toString());
+          assertWideningWithFilter(
+              writeData,
+              ROW("col", readType),
+              std::move(filter),
+              makeNamedRowVector(
+                  "col", makeNullableFlatVector<int64_t>(expected, readType)),
+              /*allowInt32Narrowing=*/false,
+              writerOptions);
+        };
+        assertFilter(Filter::greaterThanOrEqual(6'000), {500'000, 1'000'000});
+        assertFilter(
+            Filter::greaterThanOrEqual(6'000, /*nullAllowed=*/true),
+            {std::nullopt, 500'000, 1'000'000});
+        assertFilter(Filter::greaterThan(500'000), {1'000'000});
+        assertFilter(Filter::between(-100'000, 6'000), {-100'000, 0});
+        assertFilter(Filter::lessThan(-99'999), {-100'000});
+        // No value at scale 2 reads as a value in [1, 99].
+        assertFilter(
+            Filter::between(1, 99, /*nullAllowed=*/true), {std::nullopt});
+        assertFilter(
+            Filter::in({-100'000, 500'001, 1'000'000}), {-100'000, 1'000'000});
+        assertFilter(
+            Filter::in({1, 500'001}, /*nullAllowed=*/true), {std::nullopt});
+        assertFilter(Filter::notIn({500'000, 1}), {-100'000, 0, 1'000'000});
+        assertFilter(
+            Filter::notIn({500'001, 1}, /*nullAllowed=*/true),
+            {-100'000, std::nullopt, 0, 500'000, 1'000'000});
+      }
+    }
+  }
+}
+
+TEST_F(ParquetReaderWideningTest, decimalLongScaleWideningWithFilterOnValues) {
+  auto writeData = makeNamedRowVector(
+      "col",
+      makeNullableFlatVector<int128_t>(
+          {-1'000, std::nullopt, 0, 5'000, 10'000}, DECIMAL(20, 2)));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(22, 4)),
+      Filter::greaterThanOrEqualHugeint(6'000),
+      makeNamedRowVector(
+          "col",
+          makeFlatVector<int128_t>({500'000, 1'000'000}, DECIMAL(22, 4))));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(22, 4)),
+      common::createHugeintValues({-100'000, 500'001}, /*nullAllowed=*/true),
+      makeNamedRowVector(
+          "col",
+          makeNullableFlatVector<int128_t>(
+              {-100'000, std::nullopt}, DECIMAL(22, 4))));
+}
+
+TEST_F(ParquetReaderWideningTest, decimalScaleWideningWithUnsupportedFilter) {
+  auto writeData = makeNamedRowVector(
+      "col",
+      makeFlatVector<int64_t>({-1'000, 0, 5'000, 10'000}, DECIMAL(7, 2)));
+  VELOX_ASSERT_UNSUPPORTED_THROW(
+      assertWideningWithFilter(
+          writeData,
+          ROW("col", DECIMAL(12, 4)),
+          std::make_unique<common::DoubleRange>(
+              0, false, false, 1, false, false, false),
+          makeNamedRowVector(
+              "col",
+              makeFlatVector<int64_t>(std::vector<int64_t>{}, DECIMAL(12, 4)))),
+      "on Parquet column 'col' of type DECIMAL(7, 2) read as DECIMAL(12, 4) is not supported");
+}
+
+// A bloom filter, e.g. a join's dynamic filter, fails instead of passing
+// values it does not contain on the stored values.
+TEST_F(ParquetReaderWideningTest, decimalScaleWideningWithBloomFilter) {
+  auto writeData = makeNamedRowVector(
+      "col",
+      makeFlatVector<int64_t>({-1'000, 0, 5'000, 10'000}, DECIMAL(7, 2)));
+  auto filter = std::make_unique<common::BigintValuesUsingBloomFilter>(
+      /*capacity=*/2, /*nullAllowed=*/false);
+  filter->insert(500'000);
+  filter->insert(1'000'000);
+  VELOX_ASSERT_UNSUPPORTED_THROW(
+      assertWideningWithFilter(
+          writeData,
+          ROW("col", DECIMAL(12, 4)),
+          std::move(filter),
+          makeNamedRowVector(
+              "col",
+              makeFlatVector<int64_t>({500'000, 1'000'000}, DECIMAL(12, 4)))),
+      "on Parquet column 'col' of type DECIMAL(7, 2) read as DECIMAL(12, 4) is not supported");
+}
+
+// A filter that replaces the filter of the scan spec between batches, e.g. a
+// join's dynamic filter, applies to the next batch.
+TEST_F(ParquetReaderWideningTest, decimalScaleWideningWithFilterReplaced) {
+  auto writeData = makeNamedRowVector(
+      "col",
+      makeFlatVector<int64_t>({-1'000, 0, 5'000, 10'000}, DECIMAL(7, 2)));
+  auto* sink = write(writeData);
+  const auto readSchema = ROW("col", DECIMAL(12, 4));
+  auto scanSpec = makeScanSpec(readSchema);
+  auto* child = scanSpec->getOrCreateChild(common::Subfield("col"));
+  child->setFilter(Filter::greaterThanOrEqual(0));
+  auto reader = createReaderInMemory(
+      *sink,
+      makeWideningReaderOptions(
+          readSchema, /*allowInt32Narrowing=*/false, scanSpec));
+  auto rowReader = reader->createRowReader(makeRowReaderOpts(readSchema));
+  const auto readValues = [&](uint64_t size) {
+    VectorPtr result = BaseVector::create(readSchema, 0, leafPool_.get());
+    VELOX_CHECK_GT(rowReader->next(size, result), 0);
+    std::vector<int64_t> values;
+    auto* col = result->as<RowVector>()
+                    ->childAt(0)
+                    ->loadedVector()
+                    ->asFlatVector<int64_t>();
+    for (auto i = 0; i < result->size(); ++i) {
+      values.push_back(col->valueAt(i));
+    }
+    return values;
+  };
+  EXPECT_EQ(readValues(2), std::vector<int64_t>({0}));
+  child->setFilter(Filter::greaterThanOrEqual(1'000'000));
+  scanSpec->resetCachedValues(true);
+  rowReader->resetFilterCaches();
+  EXPECT_EQ(readValues(2), std::vector<int64_t>({1'000'000}));
+}
+
+TEST_F(ParquetReaderWideningTest, intToDecimalWithScaleWideningWithFilter) {
+  auto writeData =
+      makeNamedRowVector("col", makeFlatVector<int32_t>({-100, 0, 50, 100}));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(12, 2)),
+      Filter::greaterThanOrEqual(5'000),
+      makeNamedRowVector(
+          "col", makeFlatVector<int64_t>({5'000, 10'000}, DECIMAL(12, 2))));
+}
+
+TEST_F(ParquetReaderWideningTest, bigintToDecimalWideningWithFilter) {
+  auto writeData =
+      makeNamedRowVector("col", makeFlatVector<int64_t>({-100, 0, 50, 100}));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(25, 5)),
+      Filter::greaterThanOrEqualHugeint(int128_t(50) * 100'000),
+      makeNamedRowVector(
+          "col",
+          makeFlatVector<int128_t>(
+              {int128_t(50) * 100'000, int128_t(100) * 100'000},
+              DECIMAL(25, 5))));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(38, 0)),
+      Filter::greaterThanOrEqualHugeint(int128_t(50)),
+      makeNamedRowVector(
+          "col", makeFlatVector<int128_t>({50, 100}, DECIMAL(38, 0))));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(21, 1)),
+      Filter::greaterThanOrEqualHugeint(int128_t(50) * 10),
+      makeNamedRowVector(
+          "col",
+          makeFlatVector<int128_t>(
+              {int128_t(50) * 10, int128_t(100) * 10}, DECIMAL(21, 1))));
+}
+
+TEST_F(ParquetReaderWideningTest, decimalShortToLongWideningWithFilter) {
+  auto writeData = makeNamedRowVector(
+      "col",
+      makeFlatVector<int64_t>({-1'000, 0, 5'000, 10'000}, DECIMAL(5, 2)));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(20, 2)),
+      Filter::greaterThanOrEqualHugeint(int128_t(5'000)),
+      makeNamedRowVector(
+          "col", makeFlatVector<int128_t>({5'000, 10'000}, DECIMAL(20, 2))));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(20, 4)),
+      Filter::greaterThanOrEqualHugeint(int128_t(500'000)),
+      makeNamedRowVector(
+          "col",
+          makeFlatVector<int128_t>({500'000, 1'000'000}, DECIMAL(20, 4))));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(10, 7)),
+      Filter::greaterThanOrEqual(500'000'000),
+      makeNamedRowVector(
+          "col",
+          makeFlatVector<int64_t>(
+              {500'000'000, 1'000'000'000}, DECIMAL(10, 7))));
+}
+
+// A short decimal read as a long decimal at the same scale: the decoder tests
+// int64 values, which an IN list or a MultiRange on int128 values does not.
+TEST_F(ParquetReaderWideningTest, decimalShortToLongWideningWithValuesFilter) {
+  auto writeData = makeNamedRowVector(
+      "col",
+      makeNullableFlatVector<int64_t>(
+          {-1'000, std::nullopt, 0, 5'000, 10'000}, DECIMAL(5, 2)));
+  const auto readType = DECIMAL(20, 2);
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", readType),
+      common::createHugeintValues({-1'000, 5'000, 7}, /*nullAllowed=*/false),
+      makeNamedRowVector(
+          "col", makeFlatVector<int128_t>({-1'000, 5'000}, readType)));
+  std::vector<std::unique_ptr<Filter>> ranges;
+  ranges.push_back(Filter::lessThanHugeint(0));
+  ranges.push_back(Filter::greaterThanOrEqualHugeint(int128_t(10'000)));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", readType),
+      std::make_unique<common::MultiRange>(
+          std::move(ranges), /*nullAllowed=*/true),
+      makeNamedRowVector(
+          "col",
+          makeNullableFlatVector<int128_t>(
+              {-1'000, std::nullopt, 10'000}, readType)));
+}
+
+TEST_F(ParquetReaderWideningTest, decimalLongToLongWideningWithFilter) {
+  auto writeData = makeNamedRowVector(
+      "col",
+      makeFlatVector<int128_t>({-1'000, 0, 5'000, 10'000}, DECIMAL(20, 2)));
+  assertWideningWithFilter(
+      writeData,
+      ROW("col", DECIMAL(22, 4)),
+      Filter::greaterThanOrEqualHugeint(int128_t(500'000)),
+      makeNamedRowVector(
+          "col",
+          makeFlatVector<int128_t>({500'000, 1'000'000}, DECIMAL(22, 4))));
 }
 
 // INT32 narrowing + filter.

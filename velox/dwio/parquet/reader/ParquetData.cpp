@@ -17,6 +17,7 @@
 #include "velox/dwio/parquet/reader/ParquetData.h"
 
 #include "velox/dwio/common/BufferedInput.h"
+#include "velox/dwio/common/StoredValueFilter.h"
 #include "velox/dwio/parquet/reader/ParquetStatsContext.h"
 
 namespace facebook::velox::parquet {
@@ -36,7 +37,8 @@ void ParquetData::filterRowGroups(
     const common::ScanSpec& scanSpec,
     uint64_t /*rowsPerRowGroup*/,
     const dwio::common::StatsContext& writerContext,
-    FilterRowGroupsResult& result) {
+    FilterRowGroupsResult& result,
+    const Type* readType) {
   auto parquetStatsContext =
       reinterpret_cast<const ParquetStatsContext*>(&writerContext);
   if (type_->parquetType_.has_value() &&
@@ -56,6 +58,36 @@ void ParquetData::filterRowGroups(
         scanSpec.metadataFilterNodeAt(i), std::vector<uint64_t>(nwords));
   }
   if (scanSpec.filter() || scanSpec.numMetadataFilters() > 0) {
+    // The statistics are on the stored values. A filter without an equivalent
+    // on them becomes nullptr, which the statistics do not test.
+    const auto translation = readType == nullptr
+        ? dwio::common::StoredValueTranslation::kNotNeeded
+        : dwio::common::storedValueTranslation(*type_->type(), *readType);
+    std::vector<std::unique_ptr<common::Filter>> storedValueFilters;
+    const auto statsFilter =
+        [&](const common::Filter* filter) -> const common::Filter* {
+      switch (translation) {
+        case dwio::common::StoredValueTranslation::kNotNeeded:
+          return filter;
+        case dwio::common::StoredValueTranslation::kNotPossible:
+          return nullptr;
+        case dwio::common::StoredValueTranslation::kNeeded:
+          if (filter == nullptr) {
+            return nullptr;
+          }
+          storedValueFilters.push_back(
+              dwio::common::toStoredValueFilter(
+                  *filter, *type_->type(), *readType));
+          return storedValueFilters.back().get();
+      }
+      VELOX_UNREACHABLE();
+    };
+    const auto* filter = statsFilter(scanSpec.filter());
+    std::vector<const common::Filter*> metadataFilters;
+    metadataFilters.reserve(scanSpec.numMetadataFilters());
+    for (int j = 0; j < scanSpec.numMetadataFilters(); ++j) {
+      metadataFilters.push_back(statsFilter(scanSpec.metadataFilterAt(j)));
+    }
     for (auto i = 0; i < fileMetaDataPtr_.numRowGroups(); ++i) {
       // Already excluded by another column or by the caller (e.g. row group
       // outside the split range, empty row group). Skip statistics build and
@@ -65,13 +97,12 @@ void ParquetData::filterRowGroups(
       if (bits::isBitSet(result.filterResult.data(), i)) {
         continue;
       }
-      if (scanSpec.filter() && !rowGroupMatches(i, scanSpec.filter())) {
+      if (!rowGroupMatches(i, filter)) {
         bits::setBit(result.filterResult.data(), i);
         continue;
       }
-      for (int j = 0; j < scanSpec.numMetadataFilters(); ++j) {
-        auto* metadataFilter = scanSpec.metadataFilterAt(j);
-        if (!rowGroupMatches(i, metadataFilter)) {
+      for (size_t j = 0; j < metadataFilters.size(); ++j) {
+        if (!rowGroupMatches(i, metadataFilters[j])) {
           bits::setBit(
               result.metadataFilterResults[metadataFiltersStartIndex + j]
                   .second.data(),

@@ -54,6 +54,7 @@ add_executable(
   RoaringBitmapViewTest.cpp
   ScanSpecTest.cpp
   SelectiveColumnReaderTest.cpp
+  StoredValueFilterTest.cpp
   StreamUtilTest.cpp
   BufferedInputTest.cpp
   CachedBufferedInputTest.cpp
