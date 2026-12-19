@@ -24,6 +24,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/functions/prestosql/window/WindowFunctionsRegistration.h"
 
 #include <limits>
@@ -45,6 +46,19 @@ class TopNRowNumberTest : public OperatorTestBase {
   }
 
  protected:
+  // Returns whether cuDF supports the ranking function and key types of
+  // 'plan', a core::TopNRowNumberNode, by the rules of CudfTopNRowNumberNode.
+  static bool rankingSupported(const core::PlanNodePtr& plan) {
+    const auto node =
+        std::dynamic_pointer_cast<const core::TopNRowNumberNode>(plan);
+    VELOX_CHECK_NOT_NULL(node);
+    return !cudf_velox::CudfTopNRowNumberNode::unsupportedReason(
+                node->rankFunction(),
+                node->partitionKeys(),
+                node->sortingKeys())
+                .has_value();
+  }
+
   static bool wasCudfTopNRowNumberUsed(
       const std::shared_ptr<exec::Task>& task) {
     auto stats = task->taskStats();
@@ -798,11 +812,20 @@ TEST_F(TopNRowNumberTest, unsupportedRankKeys) {
                             1,
                             true)
                         .planNode();
-        ASSERT_FALSE(
-            cudf_velox::CudfTopNRowNumber::canRunOnGPU(
-                *std::dynamic_pointer_cast<const core::TopNRowNumberNode>(
-                    plan)));
+        ASSERT_FALSE(rankingSupported(plan));
       }
+    }
+
+    for (const auto& type : std::vector<TypePtr>{
+             TIMESTAMP_WITH_TIME_ZONE(),
+             ROW("nested", TIMESTAMP_WITH_TIME_ZONE())}) {
+      auto data = BaseVector::create<RowVector>(
+          ROW({{"c0", type}, {"c1", BIGINT()}}), 0, pool());
+      auto plan = PlanBuilder()
+                      .values({data})
+                      .topNRank(function, {"c0"}, {"c1"}, 1, true)
+                      .planNode();
+      ASSERT_FALSE(rankingSupported(plan));
     }
   }
 

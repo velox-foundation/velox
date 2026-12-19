@@ -150,15 +150,13 @@ bool isCompanionAggregateName(std::string const& kind) {
 }
 
 bool isSupportedZeroColumnAggregation(
-    const core::AggregationNode& aggregationNode) {
+    const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
+    const std::vector<core::AggregationNode::Aggregate>& aggregates) {
   // Zero-column input: only global prefixed `count` aggregates (same as
   // createAggregator). No GROUP BY keys.
-  return aggregationNode.groupingKeys().empty() &&
-      !aggregationNode.aggregates().empty() &&
+  return groupingKeys.empty() && !aggregates.empty() &&
       std::all_of(
-             aggregationNode.aggregates().begin(),
-             aggregationNode.aggregates().end(),
-             [](const auto& aggregate) {
+             aggregates.begin(), aggregates.end(), [](const auto& aggregate) {
                return isCountFunctionName(aggregate.call->name());
              });
 }
@@ -218,7 +216,7 @@ std::unique_ptr<cudf::column> maskToValidityColumn(
 }
 
 std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
-    core::AggregationNode const& aggregationNode,
+    const CudfAggregationNode& aggregationNode,
     core::AggregationNode::Step step,
     TypePtr const& outputType,
     std::vector<VectorPtr> const& constants,
@@ -230,9 +228,11 @@ std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
   for (size_t i = 0; i < aggregationNode.aggregates().size(); ++i) {
     auto const& aggregate = aggregationNode.aggregates()[i];
     auto const companionStep = getCompanionStep(aggregate.call->name(), step);
-    const auto originalName = getOriginalName(aggregate.call->name());
+    // The state type comes from the function as named. A companion function
+    // such as avg_merge declares its own signature, whose input is the state.
     const auto resultType = exec::isPartialOutput(companionStep)
-        ? exec::resolveIntermediateType(originalName, aggregate.rawInputTypes)
+        ? exec::resolveIntermediateType(
+              aggregate.call->name(), aggregate.rawInputTypes)
         : outputType->childAt(numKeys + i);
     const auto isDecimalAggregate = aggregate.rawInputTypes.size() == 1 &&
         aggregate.rawInputTypes[0]->isDecimal();
@@ -260,7 +260,7 @@ std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
 }
 
 AggregationInputChannels buildAggregationInputChannels(
-    core::AggregationNode const& aggregationNode,
+    const CudfAggregationNode& aggregationNode,
     exec::OperatorCtx const& operatorCtx,
     RowTypePtr const& inputRowSchema,
     std::vector<column_index_t> const& groupingKeyInputChannels) {
@@ -326,7 +326,7 @@ AggregationInputChannels buildAggregationInputChannels(
   return result;
 }
 
-RowTypePtr getBufferedResultType(core::AggregationNode const& aggregationNode) {
+RowTypePtr getBufferedResultType(const CudfAggregationNode& aggregationNode) {
   const auto outputRowType = asRowType(aggregationNode.outputType());
   const auto numKeys = aggregationNode.groupingKeys().size();
 
@@ -338,9 +338,8 @@ RowTypePtr getBufferedResultType(core::AggregationNode const& aggregationNode) {
 
   for (auto i = 0; i < aggregationNode.aggregates().size(); ++i) {
     auto const& aggregate = aggregationNode.aggregates()[i];
-    const auto originalName = getOriginalName(aggregate.call->name());
-    types[numKeys + i] =
-        exec::resolveIntermediateType(originalName, aggregate.rawInputTypes);
+    types[numKeys + i] = exec::resolveIntermediateType(
+        aggregate.call->name(), aggregate.rawInputTypes);
   }
 
   return ROW(std::move(names), std::move(types));
@@ -354,7 +353,7 @@ bool hasFinalAggs(
 }
 
 void setupGroupingKeyChannelProjections(
-    const core::AggregationNode& aggregationNode,
+    const CudfAggregationNode& aggregationNode,
     std::vector<column_index_t>& groupingKeyInputChannels,
     std::vector<column_index_t>& groupingKeyOutputChannels) {
   VELOX_CHECK(groupingKeyInputChannels.empty());
@@ -442,26 +441,29 @@ bool canAggregationBeEvaluatedByRegistry(
 }
 
 bool canBeEvaluatedByCudf(
-    const core::AggregationNode& aggregationNode,
+    core::AggregationNode::Step step,
+    const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
+    const std::vector<core::AggregationNode::Aggregate>& aggregates,
+    const RowTypePtr& inputType,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool) {
-  if (!aggregationNode.sources().empty() &&
-      aggregationNode.sources()[0]->outputType()->size() == 0 &&
-      !isSupportedZeroColumnAggregation(aggregationNode)) {
+  if (inputType->size() == 0 &&
+      !isSupportedZeroColumnAggregation(groupingKeys, aggregates)) {
     return false;
   }
 
-  bool isGlobal = aggregationNode.groupingKeys().empty();
-  bool isDistinct = !isGlobal && aggregationNode.aggregates().empty();
+  bool isGlobal = groupingKeys.empty();
+  bool isDistinct = !isGlobal && aggregates.empty();
 
   if (isDistinct) {
     // Grouping keys are columns of the source, so there is no expression to
     // check.
     return true;
   } else if (isGlobal) {
-    return canReduceBeEvaluatedByCudf(aggregationNode, queryCtx, pool);
+    return canReduceBeEvaluatedByCudf(step, aggregates, queryCtx, pool);
   } else {
-    return canGroupbyBeEvaluatedByCudf(aggregationNode, queryCtx, pool);
+    return canGroupbyBeEvaluatedByCudf(
+        step, groupingKeys, aggregates, queryCtx, pool);
   }
 }
 

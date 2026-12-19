@@ -91,6 +91,17 @@ class CudfWindowTest : public testing::Test,
     EXPECT_TRUE(hasCudfWindow);
   }
 
+  // Returns why cuDF cannot run 'node', by the rules of CudfWindowNode.
+  static std::optional<std::string> unsupportedReason(
+      const core::WindowNode& node) {
+    return cudf_velox::CudfWindowNode::unsupportedReason(
+        asRowType(node.inputType()),
+        node.partitionKeys(),
+        node.sortingKeys(),
+        node.sortingOrders(),
+        node.windowFunctions());
+  }
+
   void assertCpuAndGpuResults(
       const core::PlanNodePtr& plan,
       const RowVectorPtr& expected) {
@@ -105,9 +116,9 @@ class CudfWindowTest : public testing::Test,
       const std::string& expectedReason) {
     auto windowNode = std::dynamic_pointer_cast<const core::WindowNode>(plan);
     ASSERT_NE(windowNode, nullptr);
-    std::string reason;
-    EXPECT_FALSE(cudf_velox::CudfWindow::canRunOnGPU(*windowNode, &reason));
-    EXPECT_NE(reason.find(expectedReason), std::string::npos) << reason;
+    const auto reason = unsupportedReason(*windowNode);
+    ASSERT_TRUE(reason.has_value());
+    EXPECT_NE(reason->find(expectedReason), std::string::npos) << *reason;
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(plan).copyResults(pool()),
         "Replacement with cuDF operator failed");
@@ -673,9 +684,8 @@ TEST_F(CudfWindowTest, rankWithNestedKeysGating) {
                     .planNode();
     auto windowNode = std::dynamic_pointer_cast<const core::WindowNode>(plan);
     ASSERT_NE(windowNode, nullptr);
-    std::string reason;
-    EXPECT_TRUE(cudf_velox::CudfWindow::canRunOnGPU(*windowNode, &reason))
-        << reason;
+    const auto reason = unsupportedReason(*windowNode);
+    EXPECT_FALSE(reason.has_value()) << reason.value_or("");
     assertCpuAndGpuResults(plan);
   }
 }
@@ -724,10 +734,7 @@ TEST_F(CudfWindowTest, mapSortKeysFallback) {
           auto windowNode =
               std::dynamic_pointer_cast<const core::WindowNode>(plan);
           ASSERT_NE(windowNode, nullptr);
-          std::string reason;
-          EXPECT_FALSE(
-              cudf_velox::CudfWindow::canRunOnGPU(*windowNode, &reason));
-          EXPECT_EQ(reason, expectedReason);
+          EXPECT_EQ(unsupportedReason(*windowNode), expectedReason);
         }
 
         auto plan = PlanBuilder()
@@ -2458,9 +2465,8 @@ TEST_F(CudfWindowTest, orderedGlobalFullPartitionAverageNumericInputs) {
         PlanBuilder().values(split(data, 3)).window(expressions).planNode();
     auto windowNode = std::dynamic_pointer_cast<const core::WindowNode>(plan);
     ASSERT_NE(windowNode, nullptr);
-    std::string reason;
-    EXPECT_TRUE(cudf_velox::CudfWindow::canRunOnGPU(*windowNode, &reason))
-        << reason;
+    const auto reason = unsupportedReason(*windowNode);
+    EXPECT_FALSE(reason.has_value()) << reason.value_or("");
     assertCpuAndGpuResults(plan);
   }
 }
@@ -2814,14 +2820,15 @@ TEST_F(CudfWindowTest, decimalAverageMismatchedResultTypeFallsBack) {
   };
 
   auto windowNode = makeWindowNode(DECIMAL(19, 6));
-  std::string reason;
-  EXPECT_FALSE(cudf_velox::CudfWindow::canRunOnGPU(*windowNode, &reason));
-  EXPECT_THAT(reason, testing::HasSubstr("DECIMAL(19, 6) vs DECIMAL(15, 2)"));
+  auto reason = unsupportedReason(*windowNode);
+  ASSERT_TRUE(reason.has_value());
+  EXPECT_THAT(*reason, testing::HasSubstr("DECIMAL(19, 6) vs DECIMAL(15, 2)"));
 
   windowNode = makeWindowNode(BIGINT());
-  EXPECT_FALSE(cudf_velox::CudfWindow::canRunOnGPU(*windowNode, &reason));
+  reason = unsupportedReason(*windowNode);
+  ASSERT_TRUE(reason.has_value());
   EXPECT_THAT(
-      reason,
+      *reason,
       testing::HasSubstr("requires a DECIMAL result type on cuDF: BIGINT"));
 }
 
