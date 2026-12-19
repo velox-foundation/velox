@@ -19,7 +19,9 @@
 # This is the only job that sets VELOX_ENABLE_NIMBLE=ON, so it is also the
 # only place Nimble is compiled at all. velox/dwio/nimble is listed below
 # because without it a pull request touching only Nimble reports a fully
-# green board without a single line of it having been built.
+# green board without a single line of it having been built. The Paimon
+# connector tests read Nimble files only in this job, so its changes run the
+# job too.
 
 name: Ubuntu Bundled Dependencies
 
@@ -35,6 +37,7 @@ on:
       - scripts/setup-helper-functions.sh
       - CMake/**
       - CMakeLists.txt
+      - velox/connectors/paimon/**
       - velox/dwio/nimble/**
       - .github/workflows/ubuntu-bundled-deps.yml
 
