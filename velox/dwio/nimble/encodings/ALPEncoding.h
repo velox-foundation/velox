@@ -657,11 +657,11 @@ class ALPEncoding final
   static constexpr std::array<double, 24> kPow10Double{
       1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
       1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23};
-
- private:
   // Largest exponent and factor values backed by kPow10Double.
   static constexpr int kMaxExponent{23};
   static constexpr int kMaxFactor{23};
+
+ private:
   // int64_t bounds represented in double. The positive bound is exclusive:
   // INT64_MAX itself rounds to 2^63 when converted to double.
   static constexpr double kInt64MinAsDouble{-0x1p63};
@@ -832,7 +832,8 @@ class ALPEncoding final
   // width of the integer range, and each exception its raw bits and its
   // position, priced as the size estimate prices positions over 'rowCount'
   // rows under 'options'. Encoding and size estimation draw the same sample,
-  // so they select the same pair.
+  // so they select the same pair. AlpParameterSearch::select() does the
+  // selection, through 'options.alpParameterCache' when set.
   static std::pair<uint8_t, uint8_t> findBestExponentFactor(
       std::span<const cppDataType> values,
       uint32_t rowCount,
