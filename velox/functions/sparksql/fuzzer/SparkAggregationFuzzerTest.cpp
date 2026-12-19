@@ -27,6 +27,7 @@
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/aggregates/Register.h"
+#include "velox/functions/sparksql/fuzzer/BloomFilterInputGenerator.h"
 #include "velox/functions/sparksql/fuzzer/SparkQueryRunner.h"
 #include "velox/serializers/CompactRowSerializer.h"
 #include "velox/serializers/PrestoSerializer.h"
@@ -34,6 +35,11 @@
 
 DECLARE_int32(batch_size);
 DECLARE_int32(num_batches);
+
+DEFINE_string(
+    plan_nodes_path,
+    "",
+    "Path for persisted aggregation plans to replay.");
 
 DEFINE_int64(
     seed,
@@ -94,7 +100,6 @@ int main(int argc, char** argv) {
   // Spark does not provide user-accessible aggregate functions with the
   // following names.
   std::unordered_set<std::string> skipFunctions = {
-      "bloom_filter_agg",
       // Velox registers a 2-arg collect_set(T, boolean) signature that Spark
       // doesn't support. The fuzzer may pick this signature and fail.
       "collect_set",
@@ -142,8 +147,7 @@ int main(int argc, char** argv) {
 
   using facebook::velox::functions::sparksql::SparkQueryConfig;
 
-  // Velox runs the queries with these configs. Spark query runner sets ANSI
-  // mode and the session timezone in Spark from them.
+  // Keep the Velox and Spark ANSI mode and session timezone aligned.
   const std::unordered_map<std::string, std::string> queryConfigs = {
       {facebook::velox::core::QueryConfig::kSessionTimezone,
        "America/Los_Angeles"},
@@ -164,11 +168,27 @@ int main(int argc, char** argv) {
   options.onlyFunctions = FLAGS_only;
   options.skipFunctions = skipFunctions;
   options.customVerificationFunctions = customVerificationFunctions;
+  // Bloom filters use different binary formats and hash schemes in Spark.
+  options.skipReferenceFunctions = {"bloom_filter_agg"};
+  options.customInputGenerators = {
+      {"bloom_filter_agg",
+       std::make_shared<facebook::velox::functions::sparksql::fuzzer::
+                            BloomFilterAggInputGenerator>()}};
+  options.queryConfigs = queryConfigs;
+  // Bound per-group Bloom filter memory for the one-argument signature.
+  options.queryConfigs.emplace(
+      SparkQueryConfig::qualify(SparkQueryConfig::kBloomFilterExpectedNumItems),
+      "128");
+  options.queryConfigs.emplace(
+      SparkQueryConfig::qualify(SparkQueryConfig::kBloomFilterNumBits), "1024");
   options.orderableGroupKeys = true;
   options.timestampPrecision =
       facebook::velox::VectorFuzzer::Options::TimestampPrecision::kMicroSeconds;
-  options.queryConfigs = queryConfigs;
   options.hiveConfigs = {
       {facebook::velox::connector::hive::HiveConfig::kReadTimestampUnit, "6"}};
+  if (!FLAGS_plan_nodes_path.empty()) {
+    return Runner::runRepro(
+        FLAGS_plan_nodes_path, std::move(sparkQueryRunner), options);
+  }
   return Runner::run(initialSeed, std::move(sparkQueryRunner), options);
 }

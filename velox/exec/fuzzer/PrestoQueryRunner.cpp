@@ -241,6 +241,28 @@ bool PrestoQueryRunner::isSupportedDwrfType(const TypePtr& type) {
   return true;
 }
 
+bool PrestoQueryRunner::isSupportedConstantType(const TypePtr& type) {
+  if (type->isArray() || type->isMap() || type->isRow()) {
+    for (auto i = 0; i < type->size(); ++i) {
+      if (!isSupportedConstantType(type->childAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (!type->isPrimitiveType()) {
+    return false;
+  }
+  return !type->isTimestamp() && !type->isTime() &&
+      !type->isIntervalYearMonth() && !type->isIntervalDayTime() &&
+      !isJsonType(type) && !isIPAddressType(type) && !isIPPrefixType(type) &&
+      !isUuidType(type) && !isTimestampWithTimeZoneType(type) &&
+      !isHyperLogLogType(type) && !isKHyperLogLogType(type) &&
+      !isTDigestType(type) && !isQDigestType(type) && !isSetDigestType(type) &&
+      !isBingTileType(type) && !isSfmSketchType(type) &&
+      !isTimeWithTimeZone(type);
+}
+
 std::pair<std::vector<RowVectorPtr>, std::vector<core::ExprPtr>>
 PrestoQueryRunner::inputProjections(
     const std::vector<RowVectorPtr>& input) const {
@@ -326,25 +348,7 @@ PrestoQueryRunner::aggregationFunctionDataSpecs() const {
 bool PrestoQueryRunner::isConstantExprSupported(
     const core::TypedExprPtr& expr) {
   if (std::dynamic_pointer_cast<const core::ConstantTypedExpr>(expr)) {
-    // TODO: support constant literals of these types. Complex-typed constant
-    // literals require support of converting them to SQL. Json, Ipaddress,
-    // Ipprefix, and Uuid can be enabled after we're able to generate valid
-    // input values, because when these types are used as the type of a constant
-    // literal in SQL, Presto implicitly invokes json_parse(),
-    // cast(x as Ipaddress), cast(x as Ipprefix) and cast(x as uuid) on it,
-    // which makes the behavior of Presto different from Velox. Timestamp
-    // constant literals require further investigation to ensure Presto uses the
-    // same timezone as Velox. Interval type cannot be used as the type of
-    // constant literals in Presto SQL.
-    auto& type = expr->type();
-    return type->isPrimitiveType() && !type->isTimestamp() && !type->isTime() &&
-        !isJsonType(type) && !type->isIntervalDayTime() &&
-        !isIPAddressType(type) && !isIPPrefixType(type) && !isUuidType(type) &&
-        !isTimestampWithTimeZoneType(type) && !isHyperLogLogType(type) &&
-        !isKHyperLogLogType(type) && !isTDigestType(type) &&
-        !isQDigestType(type) && !isSetDigestType(type) &&
-        !isBingTileType(type) && !isSfmSketchType(type) &&
-        !isTimeWithTimeZone(type);
+    return isSupportedConstantType(expr->type());
   }
   return true;
 }

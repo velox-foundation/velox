@@ -54,6 +54,9 @@ class PrestoQueryRunner : public velox::exec::test::ReferenceQueryRunner {
 
   static bool isSupportedDwrfType(const TypePtr& type);
 
+  /// Returns whether generated values of this type can be sent as SQL literals.
+  static bool isSupportedConstantType(const TypePtr& type);
+
   std::pair<std::vector<RowVectorPtr>, std::vector<core::ExprPtr>>
   inputProjections(const std::vector<RowVectorPtr>& input) const override;
 

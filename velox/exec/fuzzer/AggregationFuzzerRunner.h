@@ -78,10 +78,19 @@ class AggregationFuzzerRunner {
         seed, std::nullopt, std::move(referenceQueryRunner), options);
   }
 
+  /// Replays persisted plans with default fuzzer options.
   static int runRepro(
       const std::optional<std::string>& planPath,
       std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner) {
     return runFuzzer(0, planPath, std::move(referenceQueryRunner), {});
+  }
+
+  /// Replays persisted plans with the caller's fuzzer configuration.
+  static int runRepro(
+      const std::optional<std::string>& planPath,
+      std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner,
+      const AggregationFuzzerOptions& options) {
+    return runFuzzer(0, planPath, std::move(referenceQueryRunner), options);
   }
 
  protected:
@@ -124,14 +133,8 @@ class AggregationFuzzerRunner {
     facebook::velox::exec::test::aggregateFuzzer(
         filteredSignatures,
         seed,
-        options.functionsRequireSortedInput,
-        options.customVerificationFunctions,
-        options.customInputGenerators,
+        options,
         aggregationFunctionDataSpecs,
-        options.timestampPrecision,
-        options.queryConfigs,
-        options.hiveConfigs,
-        options.orderableGroupKeys,
         planPath,
         std::move(referenceQueryRunner));
     // Calling gtest here so that it can be recognized as tests in CI systems.
