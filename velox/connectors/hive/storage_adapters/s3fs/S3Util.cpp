@@ -170,17 +170,32 @@ std::optional<folly::Uri> S3ProxyConfigurationBuilder::build() {
   return proxyUri;
 }
 
+namespace {
+// AWS region names are '<geo>-<area>...-<number>', e.g. 'us-east-1'. Endpoint
+// hosts put service labels where a region would be, as in
+// 'bucket.s3.amazonaws.com', and signing with one is rejected by S3.
+bool isRegionName(std::string_view candidate) {
+  static const re2::RE2 kPattern("^[a-z]{2}-[a-z0-9-]+-[0-9]+$");
+  return re2::RE2::FullMatch(candidate, kPattern);
+}
+} // namespace
+
 std::optional<std::string> parseAWSStandardRegionName(
     std::string_view endpoint) {
   // The assumption is that the endpoint ends with
   // ".amazonaws.com" or ".amazonaws.com/". That means for AWS we don't
   // expect a port in the endpoint.
   const std::string_view kAmazonHostSuffix = ".amazonaws.com";
-  auto index = endpoint.size() - kAmazonHostSuffix.size();
   // Handle the case where the endpoint ends in a trailing slash.
   if (!endpoint.empty() && endpoint.back() == '/') {
-    index--;
+    endpoint.remove_suffix(1);
   }
+  // A shorter endpoint underflows the subtraction below to npos, which rfind
+  // also returns when the suffix is absent, so the match would pass.
+  if (endpoint.size() <= kAmazonHostSuffix.size()) {
+    return std::nullopt;
+  }
+  auto index = endpoint.size() - kAmazonHostSuffix.size();
   if (endpoint.rfind(kAmazonHostSuffix) != index) {
     return std::nullopt;
   }
@@ -188,15 +203,19 @@ std::optional<std::string> parseAWSStandardRegionName(
   std::string_view endpointPrefix = endpoint.substr(0, index);
   const re2::RE2 pattern("^(?:.+\\.)?s3[-.]([a-z0-9-]+)$");
   std::string region;
-  if (re2::RE2::FullMatch(endpointPrefix, pattern, &region)) {
-    // endpointPrefix is 'bucket.s3-[region]' or 'bucket.s3.[region]'
+  // endpointPrefix is 'bucket.s3-[region]' or 'bucket.s3.[region]'.
+  if (re2::RE2::FullMatch(endpointPrefix, pattern, &region) &&
+      isRegionName(region)) {
     return region;
   }
 
   index = endpointPrefix.rfind('.');
   if (index != std::string::npos) {
     // endpointPrefix was 'service.[region]'.
-    return std::string(endpointPrefix.substr(index + 1));
+    auto candidate = std::string(endpointPrefix.substr(index + 1));
+    if (isRegionName(candidate)) {
+      return candidate;
+    }
   }
 
   // Use default region set by the SDK.
@@ -216,6 +235,14 @@ bool useFipsEndpoint(const S3Config& s3Config) {
   VELOX_USER_CHECK(
       result.hasValue(), "Invalid AWS_USE_FIPS_ENDPOINT value: {}", value);
   return result.value();
+}
+
+std::optional<std::string> stsRegion(const S3Config& s3Config) {
+  auto region = s3Config.endpointRegion();
+  if (region == kS3AwsGlobalRegion) {
+    return std::nullopt;
+  }
+  return region;
 }
 
 } // namespace facebook::velox::filesystems
