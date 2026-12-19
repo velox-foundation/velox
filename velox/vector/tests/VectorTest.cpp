@@ -3501,6 +3501,425 @@ TEST_F(VectorTest, rowCopyRangesWithGap) {
   test::assertEqualVectors(expected, target);
 }
 
+TEST_F(VectorTest, rowCopyWithUnprojectedChild) {
+  // A null child is a column the reader did not project.
+  const auto type = ROW({"a", "b"}, BIGINT());
+  auto makeRow = [&](const std::vector<int64_t>& a, const VectorPtr& b) {
+    return std::make_shared<RowVector>(
+        pool(),
+        type,
+        nullptr,
+        a.size(),
+        std::vector<VectorPtr>{makeFlatVector<int64_t>(a), b});
+  };
+
+  // Copies rows 1 and 2 of 'source' to the same rows of a new target, with
+  // copy() and with copyRanges().
+  auto testCopy = [&](const std::function<VectorPtr()>& makeTarget,
+                      const VectorPtr& source,
+                      const VectorPtr& expected) {
+    auto check = [&](const VectorPtr& target) {
+      target->validate({});
+      test::assertEqualVectors(expected, target);
+      // A null row hides its child values, so check the projection directly.
+      auto* expectedRow = expected->as<RowVector>();
+      if (!expectedRow) {
+        return;
+      }
+      EXPECT_EQ(
+          expectedRow->childAt(1) == nullptr,
+          target->as<RowVector>()->childAt(1) == nullptr);
+    };
+    {
+      SCOPED_TRACE("copy");
+      SelectivityVector rows(3, false);
+      rows.setValidRange(1, 3, true);
+      rows.updateBounds();
+      auto target = makeTarget();
+      target->copy(source.get(), rows, nullptr);
+      check(target);
+    }
+    {
+      SCOPED_TRACE("copyRanges");
+      BaseVector::CopyRange range = {1, 1, 2};
+      auto target = makeTarget();
+      target->copyRanges(source.get(), folly::Range(&range, 1));
+      check(target);
+    }
+  };
+
+  {
+    // The copied rows of 'b' are null.
+    SCOPED_TRACE("Unprojected source");
+    testCopy(
+        [&] {
+          return makeRow({1, 2, 3, 4}, makeFlatVector<int64_t>({5, 6, 7, 8}));
+        },
+        makeRow({10, 20, 30}, nullptr),
+        makeRow(
+            {1, 20, 30, 4},
+            makeNullableFlatVector<int64_t>(
+                {5, std::nullopt, std::nullopt, 8})));
+  }
+
+  {
+    // The target shares 'b', which must not change.
+    SCOPED_TRACE("Unprojected dictionary source with a null row");
+    auto b = makeFlatVector<int64_t>({5, 6, 7, 8});
+    auto expected = makeRow(
+        {1, 30, 3, 4},
+        makeNullableFlatVector<int64_t>({5, std::nullopt, 7, 8}));
+    expected->setNull(2, true);
+    testCopy(
+        [&] { return makeRow({1, 2, 3, 4}, b); },
+        BaseVector::wrapInDictionary(
+            makeNulls({false, false, true}),
+            makeIndices({0, 2, 1}),
+            3,
+            makeRow({10, 20, 30}, nullptr)),
+        expected);
+    test::assertEqualVectors(makeFlatVector<int64_t>({5, 6, 7, 8}), b);
+  }
+
+  {
+    // The rows of 'b' that are not copied are null.
+    SCOPED_TRACE("Unprojected target");
+    testCopy(
+        [&] { return makeRow({1, 2, 3, 4}, nullptr); },
+        makeRow({10, 20, 30}, makeFlatVector<int64_t>({40, 50, 60})),
+        makeRow(
+            {1, 20, 30, 4},
+            makeNullableFlatVector<int64_t>(
+                {std::nullopt, 50, 60, std::nullopt})));
+  }
+
+  {
+    // Same as above, with a source that is not flat.
+    SCOPED_TRACE("Unprojected target and dictionary source");
+    testCopy(
+        [&] { return makeRow({1, 2, 3, 4}, nullptr); },
+        BaseVector::wrapInDictionary(
+            nullptr,
+            makeIndices({0, 2, 1}),
+            3,
+            makeRow({10, 20, 30}, makeFlatVector<int64_t>({40, 50, 60}))),
+        makeRow(
+            {1, 30, 20, 4},
+            makeNullableFlatVector<int64_t>(
+                {std::nullopt, 60, 50, std::nullopt})));
+  }
+
+  {
+    // 'b' stays null.
+    SCOPED_TRACE("Unprojected source and target");
+    testCopy(
+        [&] { return makeRow({1, 2, 3, 4}, nullptr); },
+        makeRow({10, 20, 30}, nullptr),
+        makeRow({1, 20, 30, 4}, nullptr));
+  }
+
+  {
+    // Row 1 is null, so the copy sets 'b' to null only at row 2.
+    SCOPED_TRACE("Unprojected source with a null row");
+    auto source = makeRow({10, 20, 30}, nullptr);
+    source->setNull(1, true);
+    auto expected = makeRow(
+        {1, 2, 30, 4},
+        makeNullableFlatVector<int64_t>({5, 6, std::nullopt, 8}));
+    expected->setNull(1, true);
+    testCopy(
+        [&] {
+          return makeRow({1, 2, 3, 4}, makeFlatVector<int64_t>({5, 6, 7, 8}));
+        },
+        source,
+        expected);
+  }
+
+  {
+    // Row 0 is null and 'b' is null at row 3, so the copy drops 'b'.
+    SCOPED_TRACE("Unprojected source and a null target row");
+    auto expected = makeRow({1, 20, 30, 4}, nullptr);
+    expected->setNull(0, true);
+    testCopy(
+        [&] {
+          auto target = makeRow(
+              {1, 2, 3, 4},
+              makeNullableFlatVector<int64_t>({5, 6, 7, std::nullopt}));
+          target->setNull(0, true);
+          return target;
+        },
+        makeRow({10, 20, 30}, nullptr),
+        expected);
+  }
+
+  {
+    // 'b' is null at the rows that the copy keeps, so the copy drops 'b'.
+    SCOPED_TRACE("Unprojected source and a null target child");
+    auto makeTarget = [&] {
+      return makeRow(
+          {1, 2, 3, 4},
+          makeNullableFlatVector<int64_t>({std::nullopt, 6, 7, std::nullopt}));
+    };
+    testCopy(
+        makeTarget,
+        makeRow({10, 20, 30}, nullptr),
+        makeRow({1, 20, 30, 4}, nullptr));
+
+    // Same with null source rows.
+    auto source = makeRow({10, 20, 30}, nullptr);
+    source->setNull(1, true);
+    source->setNull(2, true);
+    auto expected = makeRow({1, 2, 3, 4}, nullptr);
+    expected->setNull(1, true);
+    expected->setNull(2, true);
+    testCopy(makeTarget, source, expected);
+  }
+
+  {
+    // Rows 1 and 3 copy source rows 2 and 0 of a constant.
+    SCOPED_TRACE("Unprojected constant source");
+    auto target = makeRow({1, 2, 3, 4}, makeFlatVector<int64_t>({5, 6, 7, 8}));
+    SelectivityVector rows(4, false);
+    rows.setValid(1, true);
+    rows.setValid(3, true);
+    rows.updateBounds();
+    std::vector<vector_size_t> toSourceRow = {0, 2, 0, 0};
+    target->copy(
+        BaseVector::wrapInConstant(3, 1, makeRow({10, 20, 30}, nullptr)).get(),
+        rows,
+        toSourceRow.data());
+    target->validate({});
+    test::assertEqualVectors(
+        makeRow(
+            {1, 20, 3, 20},
+            makeNullableFlatVector<int64_t>(
+                {5, std::nullopt, 7, std::nullopt})),
+        target);
+  }
+
+  {
+    // Rows 1 and 2 copy row 1 of a constant.
+    SCOPED_TRACE("Unprojected constant source with ranges");
+    testCopy(
+        [&] {
+          return makeRow({1, 2, 3, 4}, makeFlatVector<int64_t>({5, 6, 7, 8}));
+        },
+        BaseVector::wrapInConstant(3, 1, makeRow({10, 20, 30}, nullptr)),
+        makeRow(
+            {1, 20, 20, 4},
+            makeNullableFlatVector<int64_t>(
+                {5, std::nullopt, std::nullopt, 8})));
+  }
+
+  {
+    // Row 1 copies a null source row. Row 3 copies source row 0, which is row
+    // 2 of the base.
+    SCOPED_TRACE("Unprojected dictionary source with mapped rows");
+    auto target = makeRow({1, 2, 3, 4}, makeFlatVector<int64_t>({5, 6, 7, 8}));
+    SelectivityVector rows(4, false);
+    rows.setValid(1, true);
+    rows.setValid(3, true);
+    rows.updateBounds();
+    std::vector<vector_size_t> toSourceRow = {0, 2, 0, 0};
+    auto source = BaseVector::wrapInDictionary(
+        makeNulls({false, false, true, false}),
+        makeIndices({2, 0, 1, 0}),
+        4,
+        makeRow({10, 20, 30}, nullptr));
+    target->copy(source.get(), rows, toSourceRow.data());
+    target->validate({});
+    auto expected = makeRow(
+        {1, 2, 3, 30},
+        makeNullableFlatVector<int64_t>({5, 6, 7, std::nullopt}));
+    expected->setNull(1, true);
+    test::assertEqualVectors(expected, target);
+  }
+
+  {
+    // Null rows get no values, so 'b' stays null.
+    SCOPED_TRACE("Unprojected target and null source rows");
+    auto source = makeRow({10, 20, 30}, makeFlatVector<int64_t>({40, 50, 60}));
+    source->setNull(1, true);
+    source->setNull(2, true);
+    auto expected = makeRow({1, 2, 3, 4}, nullptr);
+    expected->setNull(1, true);
+    expected->setNull(2, true);
+    testCopy([&] { return makeRow({1, 2, 3, 4}, nullptr); }, source, expected);
+  }
+
+  {
+    // A copy of all rows keeps 'b' null.
+    SCOPED_TRACE("Deep copy of an unprojected row");
+    auto source = makeRow({1, 2, 3}, nullptr);
+    auto copy = BaseVector::copy(*source);
+    copy->validate({});
+    test::assertEqualVectors(source, copy);
+    EXPECT_EQ(copy->as<RowVector>()->childAt(1).get(), nullptr);
+  }
+
+  {
+    // The outer row 1 is null, so no row has a value of the inner 'b'.
+    SCOPED_TRACE("Copy of a nested unprojected row");
+    for (auto depth : {2, 3}) {
+      SCOPED_TRACE(fmt::format("depth {}", depth));
+      VectorPtr source = makeRow({1, 2, 3}, nullptr);
+      for (auto i = 1; i < depth; ++i) {
+        source = makeRowVector({source});
+      }
+      source->setNull(1, true);
+      for (auto useCopyRanges : {false, true}) {
+        SCOPED_TRACE(useCopyRanges ? "copyRanges" : "copy");
+        auto target = BaseVector::create(source->type(), 3, pool());
+        if (useCopyRanges) {
+          BaseVector::CopyRange range = {0, 0, 3};
+          target->copyRanges(source.get(), folly::Range(&range, 1));
+        } else {
+          target->copy(source.get(), SelectivityVector(3), nullptr);
+        }
+        target->validate({});
+        test::assertEqualVectors(source, target);
+        auto* inner = target->as<RowVector>();
+        for (auto i = 1; i < depth; ++i) {
+          inner = inner->childAt(0)->as<RowVector>();
+        }
+        EXPECT_EQ(inner->childAt(1).get(), nullptr);
+      }
+    }
+  }
+
+  {
+    // Arrays copy their elements with copyRanges(), or with copy() when they
+    // copy a single array.
+    SCOPED_TRACE("Arrays of rows with an unprojected source");
+    auto makeTarget = [&] {
+      return makeArrayVector(
+          {0, 1, 2, 3},
+          makeRow({1, 2, 3, 4}, makeFlatVector<int64_t>({5, 6, 7, 8})));
+    };
+    auto source = makeArrayVector({0, 1, 2}, makeRow({10, 20, 30}, nullptr));
+    testCopy(
+        makeTarget,
+        source,
+        makeArrayVector(
+            {0, 1, 2, 3},
+            makeRow(
+                {1, 20, 30, 4},
+                makeNullableFlatVector<int64_t>(
+                    {5, std::nullopt, std::nullopt, 8}))));
+
+    VectorPtr target = makeTarget();
+    target->copy(source.get(), 1, 2, 1);
+    target->validate({});
+    test::assertEqualVectors(
+        makeArrayVector(
+            {0, 1, 2, 3},
+            makeRow(
+                {1, 30, 3, 4},
+                makeNullableFlatVector<int64_t>({5, std::nullopt, 7, 8}))),
+        target);
+  }
+
+  {
+    // The values of key 1 project 'b' and the values of key 2 do not.
+    SCOPED_TRACE("Flat map source with values that differ in projection");
+    VectorPtr target = makeMapVector(
+        {0, 1},
+        makeFlatVector<int32_t>({0, 9}),
+        makeRow({0, 99}, makeFlatVector<int64_t>({7, 99})));
+    auto source = std::make_shared<FlatMapVector>(
+        pool(),
+        MAP(INTEGER(), type),
+        nullptr,
+        1,
+        makeFlatVector<int32_t>({1, 2}),
+        std::vector<VectorPtr>{
+            makeRow({10}, makeFlatVector<int64_t>({50})),
+            makeRow({20}, nullptr)},
+        std::vector<BufferPtr>{});
+    BaseVector::CopyRange range = {0, 1, 1};
+    target->copyRanges(source.get(), folly::Range(&range, 1));
+    target->validate({});
+    test::assertEqualVectors(
+        makeMapVector(
+            {0, 1},
+            makeFlatVector<int32_t>({0, 1, 2}),
+            makeRow(
+                {0, 10, 20},
+                makeNullableFlatVector<int64_t>({7, 50, std::nullopt}))),
+        target);
+  }
+
+  {
+    // A copy of no rows changes nothing and does not load a lazy child.
+    SCOPED_TRACE("No rows");
+    for (auto useCopyRanges : {false, true}) {
+      SCOPED_TRACE(useCopyRanges ? "copyRanges" : "copy");
+      auto lazy = makeLazyFlatVector<int64_t>(4, [](auto row) { return row; });
+      auto target = makeRow({1, 2, 3, 4}, lazy);
+      auto source = makeRow({10, 20, 30}, nullptr);
+      if (useCopyRanges) {
+        BaseVector::CopyRange range = {1, 1, 0};
+        target->copyRanges(source.get(), folly::Range(&range, 1));
+      } else {
+        target->copy(source.get(), SelectivityVector(3, false), nullptr);
+      }
+      EXPECT_EQ(target->childAt(1).get(), lazy.get());
+      EXPECT_FALSE(lazy->isLoaded());
+    }
+  }
+
+  {
+    // The copy drops a lazy child that no row keeps, without loading it.
+    SCOPED_TRACE("Lazy child");
+    for (auto useCopyRanges : {false, true}) {
+      SCOPED_TRACE(useCopyRanges ? "copyRanges" : "copy");
+      auto lazy = makeLazyFlatVector<int64_t>(3, [](auto row) { return row; });
+      auto target = makeRow({1, 2, 3}, lazy);
+      EXPECT_TRUE(target->containsLazyNotLoaded());
+      auto source = makeRow({10, 20, 30}, nullptr);
+      if (useCopyRanges) {
+        BaseVector::CopyRange range = {0, 0, 3};
+        target->copyRanges(source.get(), folly::Range(&range, 1));
+      } else {
+        target->copy(source.get(), SelectivityVector(3), nullptr);
+      }
+      EXPECT_EQ(target->childAt(1).get(), nullptr);
+      EXPECT_FALSE(lazy->isLoaded());
+      EXPECT_FALSE(target->containsLazyNotLoaded());
+    }
+  }
+}
+
+TEST_F(VectorTest, ensureWritableRowWithUnprojectedChild) {
+  // A null child is a column the reader did not project. The copy of a shared
+  // row vector does not project it either.
+  auto inner = std::make_shared<RowVector>(
+      pool(),
+      ROW({"a", "b"}, BIGINT()),
+      nullptr,
+      3,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({1, 2, 3}), nullptr});
+  SelectivityVector rows(3, false);
+  rows.setValid(1, true);
+  rows.updateBounds();
+  for (auto nested : {false, true}) {
+    SCOPED_TRACE(nested ? "nested" : "top level");
+    VectorPtr result = nested ? makeRowVector({inner}) : inner;
+    auto shared = result;
+    BaseVector::ensureWritable(rows, result->type(), pool(), result);
+    ASSERT_NE(result.get(), shared.get());
+    result->validate({});
+    auto* row = result->as<RowVector>();
+    if (nested) {
+      row = row->childAt(0)->as<RowVector>();
+    }
+    EXPECT_EQ(row->childAt(1).get(), nullptr);
+    auto* a = row->childAt(0)->asFlatVector<int64_t>();
+    EXPECT_EQ(a->valueAt(0), 1);
+    EXPECT_EQ(a->valueAt(2), 3);
+  }
+}
+
 TEST_F(VectorTest, containsNullAtIntegers) {
   VectorPtr data = makeFlatVector<int32_t>({1, 2, 3});
   for (auto i = 0; i < data->size(); ++i) {

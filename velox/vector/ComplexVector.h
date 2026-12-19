@@ -157,6 +157,17 @@ class RowVector : public BaseVector {
 
   void setType(const TypePtr& type) override;
 
+  /// A null child is a field that was not projected. The copy functions below
+  /// copy child values only to the copied rows that get a non-null value.
+  /// - If 'source' did not project a child, these rows get nulls in the child.
+  ///   The copy drops the child if no other non-null row has a non-null child
+  ///   value. If another non-null row exists, this check loads a lazy child.
+  /// - If this vector did not project a child, the copy creates the child only
+  ///   if a copied row gets a non-null value. The other rows get nulls.
+  /// - A field that neither side projects stays null.
+  /// If both sides project a row child, that child also gets nulls at the rows
+  /// where this vector is null after the copy. This step runs only if a copied
+  /// row gets a non-null value.
   void copy(
       const BaseVector* source,
       vector_size_t targetIndex,

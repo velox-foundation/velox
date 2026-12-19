@@ -775,6 +775,31 @@ void BaseVector::ensureWritable(const SelectivityVector& rows) {
   this->resetDataDependentFlags(&rows);
 }
 
+namespace {
+
+// Resets each child of the row vector 'target' that 'source' does not project.
+// Recurses into the row children that both vectors project.
+void resetUnprojectedChildren(BaseVector& target, const BaseVector& source) {
+  auto* targetRow = target.as<RowVector>();
+  const auto* sourceRow = source.wrappedVector()->as<RowVector>();
+  if (!targetRow || !sourceRow) {
+    return;
+  }
+  const auto size =
+      std::min(targetRow->childrenSize(), sourceRow->childrenSize());
+  for (column_index_t i = 0; i < size; ++i) {
+    auto& child = targetRow->childAt(i);
+    const auto& sourceChild = sourceRow->childAt(i);
+    if (!sourceChild) {
+      child.reset();
+    } else if (child && child->type()->isRow()) {
+      resetUnprojectedChildren(*child, *sourceChild);
+    }
+  }
+}
+
+} // namespace
+
 // static
 void BaseVector::ensureWritable(
     const SelectivityVector& rows,
@@ -832,6 +857,10 @@ void BaseVector::ensureWritable(
   auto copyRows = rows.complement(result->size());
 
   if (copyRows.hasSelections()) {
+    // The new vector projects all children. Reset the children that 'result'
+    // does not project. Otherwise, the copy keeps them, because they have
+    // values at 'rows' in the new vector.
+    resetUnprojectedChildren(*copy, *result);
     copy->copy(result.get(), copyRows, nullptr);
   }
   result = std::move(copy);

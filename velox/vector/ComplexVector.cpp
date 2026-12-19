@@ -152,10 +152,95 @@ void RowVector::copy(
   copy(source, rows, toSourceRow);
 }
 
+namespace {
+
+// Returns the rows below 'size' that are not in 'rows' and that are not null
+// in 'parent'. A copy into 'rows' keeps the child values of these rows.
+SelectivityVector keptRows(
+    const RowVector& parent,
+    const SelectivityVector& rows,
+    vector_size_t size) {
+  SelectivityVector result(size);
+  result.deselect(rows);
+  if (parent.rawNulls()) {
+    result.deselectNulls(parent.rawNulls(), 0, size);
+  }
+  return result;
+}
+
+// Prepares 'child' of 'parent' for a copy into 'rows'. 'nonNullRows' are the
+// rows of 'rows' that get a non-null value. A null child is a field that was
+// not projected. Returns true if the caller must copy 'sourceChild' into
+// 'child' for 'nonNullRows'.
+bool prepareChildForCopy(
+    const RowVector& parent,
+    const TypePtr& type,
+    const VectorPtr& sourceChild,
+    const SelectivityVector& rows,
+    const SelectivityVector& nonNullRows,
+    VectorPtr& child) {
+  if (!sourceChild) {
+    if (!child) {
+      return false;
+    }
+    // The source did not project this field, so 'nonNullRows' get nulls. Drop
+    // the child if no kept row has a non-null child value. This loads a lazy
+    // child.
+    auto valueRows =
+        keptRows(parent, rows, std::min(parent.size(), child->size()));
+    if (valueRows.hasSelections()) {
+      DecodedVector decoded(*child->loadedVector(), valueRows);
+      if (const auto* nulls = decoded.nulls(&valueRows)) {
+        valueRows.deselectNulls(nulls, 0, valueRows.end());
+      }
+    }
+    if (!valueRows.hasSelections()) {
+      child.reset();
+      return false;
+    }
+    if (nonNullRows.hasSelections()) {
+      BaseVector::ensureWritable(rows, type, parent.pool(), child);
+      child->addNulls(nonNullRows);
+    }
+    return false;
+  }
+  if (!nonNullRows.hasSelections()) {
+    return false;
+  }
+  if (!child) {
+    // The target did not project this field. The other rows get nulls.
+    child = BaseVector::create(
+        type, std::max(parent.size(), rows.end()), parent.pool());
+    SelectivityVector nullRows(child->size());
+    nullRows.deselect(nonNullRows);
+    child->addNulls(nullRows);
+    return true;
+  }
+  BaseVector::ensureWritable(rows, type, parent.pool(), child);
+  if (type->isRow() &&
+      (parent.rawNulls() ||
+       nonNullRows.countSelected() != rows.countSelected())) {
+    // The copy into a row child uses the nulls of that child to drop its own
+    // children. Set nulls at the rows where 'parent' is null after this copy.
+    const auto size = std::min(parent.size(), child->size());
+    SelectivityVector nullRows(size);
+    nullRows.deselect(nonNullRows);
+    nullRows.deselect(keptRows(parent, rows, size));
+    child->addNulls(nullRows);
+  }
+  return true;
+}
+
+} // namespace
+
 void RowVector::copy(
     const BaseVector* source,
     const SelectivityVector& rows,
     const vector_size_t* toSourceRow) {
+  if (!rows.hasSelections()) {
+    return;
+  }
+
   if (source->typeKind() == TypeKind::UNKNOWN) {
     rows.applyToSelected([&](auto row) { setNull(row, true); });
     return;
@@ -183,13 +268,15 @@ void RowVector::copy(
 
     auto rowSource = source->loadedVector()->as<RowVector>();
     for (auto i = 0; i < childrenSize_; ++i) {
-      if (rowSource->childAt(i)) {
-        BaseVector::ensureWritable(
-            rows, type()->asRow().childAt(i), pool(), children_[i]);
+      if (prepareChildForCopy(
+              *this,
+              type()->asRow().childAt(i),
+              rowSource->childAt(i),
+              rows,
+              nonNullRows,
+              children_[i])) {
         children_[i]->copy(
             rowSource->childAt(i)->loadedVector(), nonNullRows, toSourceRow);
-      } else {
-        children_[i].reset();
       }
     }
   } else {
@@ -219,18 +306,21 @@ void RowVector::copy(
 
     auto baseSource = decodedSource.base()->as<RowVector>();
     for (auto i = 0; i < childrenSize_; ++i) {
-      if (baseSource->childAt(i)) {
-        BaseVector::ensureWritable(
-            rows, type()->asRow().childAt(i), pool(), children_[i]);
+      if (prepareChildForCopy(
+              *this,
+              type()->asRow().childAt(i),
+              baseSource->childAt(i),
+              rows,
+              nonNullRows,
+              children_[i])) {
         children_[i]->copy(
             baseSource->childAt(i)->loadedVector(),
             nonNullRows,
             rawMappedIndices ? rawMappedIndices : indices);
-      } else {
-        children_[i].reset();
       }
     }
   }
+  invalidateContainsLazyNotLoaded();
 
   if (nulls_) {
     nonNullRows.clearNulls(nulls_);
@@ -303,9 +393,8 @@ void RowVector::copyRanges(
         rows.setValidRange(targetIndex, targetIndex + count, true);
       });
   rows.updateBounds();
-  for (auto i = 0; i < children_.size(); ++i) {
-    BaseVector::ensureWritable(
-        rows, type()->asRow().childAt(i), pool(), children_[i]);
+  if (!rows.hasSelections()) {
+    return;
   }
 
   DecodedVector decoded(*source);
@@ -315,16 +404,29 @@ void RowVector::copyRanges(
     }
     auto* rowSource = source->loadedVector()->as<RowVector>();
     for (int i = 0; i < children_.size(); ++i) {
-      children_[i]->copyRanges(rowSource->childAt(i)->loadedVector(), ranges);
+      if (prepareChildForCopy(
+              *this,
+              type()->asRow().childAt(i),
+              rowSource->childAt(i),
+              rows,
+              rows,
+              children_[i])) {
+        children_[i]->copyRanges(rowSource->childAt(i)->loadedVector(), ranges);
+      }
     }
   } else {
     std::vector<BaseVector::CopyRange> baseRanges;
     baseRanges.reserve(ranges.size());
+    const bool mayHaveNulls = decoded.mayHaveNulls();
+    SelectivityVector nonNullRows(mayHaveNulls ? rows.end() : 0, false);
     applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
       bool isNull = decoded.isNullAt(sourceIndex);
       setNull(targetIndex, isNull);
       if (isNull) {
         return;
+      }
+      if (mayHaveNulls) {
+        nonNullRows.setValid(targetIndex, true);
       }
       auto baseIndex = decoded.index(sourceIndex);
       if (!baseRanges.empty() &&
@@ -339,13 +441,23 @@ void RowVector::copyRanges(
         });
       }
     });
+    nonNullRows.updateBounds();
 
     auto* rowSource = decoded.base()->as<RowVector>();
     for (int i = 0; i < children_.size(); ++i) {
-      children_[i]->copyRanges(
-          rowSource->childAt(i)->loadedVector(), baseRanges);
+      if (prepareChildForCopy(
+              *this,
+              type()->asRow().childAt(i),
+              rowSource->childAt(i),
+              rows,
+              mayHaveNulls ? nonNullRows : rows,
+              children_[i])) {
+        children_[i]->copyRanges(
+            rowSource->childAt(i)->loadedVector(), baseRanges);
+      }
     }
   }
+  invalidateContainsLazyNotLoaded();
 }
 
 uint64_t RowVector::hashValueAt(vector_size_t index) const {
