@@ -52,7 +52,10 @@ void appendDecimal(T value, const Type& type, std::string& result) {
   auto [precision, scale] = getDecimalPrecisionScale(type);
   const size_t maxSize = DecimalUtil::maxStringViewSize(precision, scale);
   std::vector<char> buffer(maxSize);
-  size_t len = DecimalUtil::castToString(value, scale, maxSize, buffer.data());
+  // Spark writes a decimal as java.math.BigDecimal.toString() does, which uses
+  // scientific notation when the adjusted exponent is less than -6.
+  size_t len = DecimalUtil::castToString(
+      value, scale, maxSize, buffer.data(), /*isScientific=*/true);
   result.append(buffer.data(), len);
 }
 

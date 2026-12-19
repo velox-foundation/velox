@@ -17,6 +17,7 @@
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/tests/JsonTestUtil.h"
+#include "velox/type/DecimalUtil.h"
 
 using namespace facebook::velox::test;
 
@@ -255,12 +256,75 @@ TEST_F(ToJsonTest, longDecimal) {
   auto input = makeNamedRowVector("a", data);
   auto expected = makeFlatVector<std::string>(
       {R"({"a":123456789.0123456789})",
-       R"({"a":0.0000000000})",
+       R"({"a":0E-10})",
        R"({"a":-98765432109.8765432100})",
        R"({"a":9999999999999999999999999999.9999999999})",
        R"({"a":-9999999999999999999999999999.9999999999})",
        R"({})"});
   testToJson(input, expected);
+}
+
+TEST_F(ToJsonTest, decimalScientificNotation) {
+  // Spark writes a decimal whose adjusted exponent is less than -6 in
+  // scientific notation.
+  {
+    auto input = makeNamedRowVector(
+        "a", makeFlatVector<int64_t>({0, 1, 1'500'000}, DECIMAL(10, 6)));
+    auto expected = makeFlatVector<std::string>(
+        {R"({"a":0.000000})", R"({"a":0.000001})", R"({"a":1.500000})"});
+    testToJson(input, expected);
+  }
+  {
+    auto input = makeNamedRowVector(
+        "a", makeFlatVector<int64_t>({0, 1, -1, 10}, DECIMAL(10, 7)));
+    auto expected = makeFlatVector<std::string>({
+        R"({"a":0E-7})",
+        R"({"a":1E-7})",
+        R"({"a":-1E-7})",
+        R"({"a":0.0000010})",
+    });
+    testToJson(input, expected);
+  }
+  {
+    auto input = makeNamedRowVector(
+        "a", makeFlatVector<int64_t>({1'000, -1'200, 10'000}, DECIMAL(12, 10)));
+    auto expected = makeFlatVector<std::string>(
+        {R"({"a":1.000E-7})", R"({"a":-1.200E-7})", R"({"a":0.0000010000})"});
+    testToJson(input, expected);
+  }
+  {
+    // The largest coefficient that Spark writes in scientific notation.
+    const auto largest = velox::DecimalUtil::kPowersOfTen[32] - 1;
+    auto input = makeNamedRowVector(
+        "a",
+        makeFlatVector<int128_t>(
+            {largest, -largest, largest + 1, 1, 0}, DECIMAL(38, 38)));
+    auto expected = makeFlatVector<std::string>({
+        R"({"a":9.9999999999999999999999999999999E-7})",
+        R"({"a":-9.9999999999999999999999999999999E-7})",
+        R"({"a":0.00000100000000000000000000000000000000})",
+        R"({"a":1E-38})",
+        R"({"a":0E-38})",
+    });
+    testToJson(input, expected);
+  }
+  {
+    auto input = makeArrayVector<int64_t>({{1, -1}, {0}, {10}}, DECIMAL(10, 7));
+    auto expected =
+        makeFlatVector<std::string>({"[1E-7,-1E-7]", "[0E-7]", "[0.0000010]"});
+    testToJson(input, expected);
+  }
+  {
+    auto input = makeMapVector<int64_t, int64_t>(
+        {{{1'000, 1}, {0, 2}}, {{-1'200, 3}}, {{10'000, 4}}},
+        MAP(DECIMAL(12, 10), BIGINT()));
+    auto expected = makeFlatVector<std::string>({
+        R"({"1.000E-7":1,"0E-10":2})",
+        R"({"-1.200E-7":3})",
+        R"({"0.0000010000":4})",
+    });
+    testToJson(input, expected);
+  }
 }
 
 TEST_F(ToJsonTest, basicTimestamp) {

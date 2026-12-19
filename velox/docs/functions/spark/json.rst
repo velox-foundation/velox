@@ -139,6 +139,14 @@ JSON Functions
     time, using the format ``yyyy-MM-dd'T'HH:mm:ss.SSS`` without a timezone
     offset. Session and function timezone settings do not affect these values.
 
+    DECIMAL values are written as Spark writes them. A nonzero value whose
+    absolute value is less than 1E-6, and a zero whose scale is above 6, use
+    scientific notation. ::
+
+        SELECT to_json(named_struct('a', CAST(0.0000001 AS DECIMAL(10, 7)))); -- {"a":1E-7}
+        SELECT to_json(named_struct('a', CAST(0 AS DECIMAL(12, 10)))); -- {"a":0E-10}
+        SELECT to_json(named_struct('a', CAST(0.000001 AS DECIMAL(10, 7)))); -- {"a":0.0000010}
+
     The current implementation has following limitations.
 
     * Does not support user provided options. ::
