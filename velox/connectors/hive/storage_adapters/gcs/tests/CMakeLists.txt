@@ -31,6 +31,10 @@ target_link_libraries(
   GTest::gtest_main
 )
 
+add_executable(velox_gcs_read_file_test GcsReadFileTest.cpp)
+add_test(velox_gcs_read_file_test velox_gcs_read_file_test)
+target_link_libraries(velox_gcs_read_file_test velox_gcs GTest::gtest GTest::gtest_main)
+
 add_executable(velox_gcs_insert_test GcsInsertTest.cpp)
 add_test(velox_gcs_insert_test velox_gcs_insert_test)
 target_link_libraries(
