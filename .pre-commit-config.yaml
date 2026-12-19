@@ -110,7 +110,7 @@ repos:
     hooks:
       - id: clang-format
         # types_or: [c++, c, cuda, metal, objective-c]
-        files: \.(cpp|cc|c|h|hpp|inc|cu|cuh|clcpp|mm|metal)$
+        files: \.(cpp|cc|c|h|hpp|inc|cu|cuh|clcpp|mm|metal|proto)$
 
   # Python
   - repo: https://github.com/astral-sh/ruff-pre-commit
