@@ -327,15 +327,16 @@ class RleDecoderV1 : public dwio::common::IntDecoder<isSigned> {
         }
         bulkScan<hasFilter, hasHook, true>(
             folly::Range<const int32_t*>(rows, outerVector->size()),
-            outerVector->data(),
+            outerVector->paddedData(),
             visitor);
       } else {
         innerVector = &visitor.innerNonNullRows();
         int32_t tailSkip = -1;
+        // 'nulls' are the reader's nulls, an AlignedBuffer.
         auto anyNulls = dwio::common::nonNullRowsFromSparse < hasFilter,
              !hasFilter &&
             !hasHook >
-                (nulls,
+                (Padded<const uint64_t>::assumePadded(nulls),
                  rowsAsRange,
                  *innerVector,
                  *outerVector,
@@ -350,7 +351,7 @@ class RleDecoderV1 : public dwio::common::IntDecoder<isSigned> {
           return;
         }
         bulkScan<hasFilter, hasHook, true>(
-            *innerVector, outerVector->data(), visitor);
+            *innerVector, outerVector->paddedData(), visitor);
         this->template skip<false>(tailSkip, 0, nullptr);
       }
     } else {
@@ -364,17 +365,17 @@ class RleDecoderV1 : public dwio::common::IntDecoder<isSigned> {
       int32_t rowIndex,
       int32_t currentRow,
       int32_t numRows,
-      const int32_t* scatterRows,
-      int32_t* filterHits,
-      typename Visitor::DataType* values,
+      Padded<const int32_t> scatterRows,
+      Padded<int32_t> filterHits,
+      Padded<typename Visitor::DataType> values,
       int32_t& numValues,
       Visitor& visitor) {
     if (Visitor::dense) {
-      super::bulkRead(numRows, values + numValues);
+      super::bulkRead(numRows, values.get() + numValues);
     } else {
       super::bulkReadRows(
           folly::Range<const int32_t*>(rows + rowIndex, numRows),
-          values + numValues,
+          values.get() + numValues,
           currentRow);
     }
     visitor.template processRun<hasFilter, hasHook, scatter>(
@@ -420,7 +421,7 @@ class RleDecoderV1 : public dwio::common::IntDecoder<isSigned> {
   template <bool hasFilter, bool hasHook, bool scatter, typename Visitor>
   void bulkScan(
       folly::Range<const int32_t*> nonNullRows,
-      const int32_t* scatterRows,
+      Padded<const int32_t> scatterRows,
       Visitor& visitor) {
     auto numAllRows = visitor.numRows();
     visitor.setRows(nonNullRows);
@@ -428,8 +429,9 @@ class RleDecoderV1 : public dwio::common::IntDecoder<isSigned> {
     auto numRows = visitor.numRows();
     auto rowIndex = 0;
     int32_t currentRow = 0;
-    auto values = visitor.rawValues(numRows);
-    auto filterHits = hasFilter ? visitor.outputRows(numRows) : nullptr;
+    const auto values = visitor.paddedRawValues(numRows);
+    const auto filterHits = hasFilter ? visitor.paddedOutputRows(numRows)
+                                      : Padded<int32_t>(nullptr);
     int32_t numValues = 0;
     for (;;) {
       if (remainingValues_ > 0) {
