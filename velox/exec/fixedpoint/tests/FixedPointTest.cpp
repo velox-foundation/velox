@@ -297,8 +297,15 @@ class MaterializedExchanges {
   folly::Synchronized<folly::F14FastMap<std::string, Owned>> exchanges_;
 };
 
+// How a test runs its fixed points: every test runs with each combination.
+struct FixedPointTestParam {
+  Shuffle shuffle;
+  // FixedPointOptions::writeBackWithoutCopy.
+  bool writeBackWithoutCopy;
+};
+
 class FixedPointTest : public exec::test::HiveConnectorTestBase,
-                       public testing::WithParamInterface<Shuffle> {
+                       public testing::WithParamInterface<FixedPointTestParam> {
  protected:
   void SetUp() override {
     HiveConnectorTestBase::SetUp();
@@ -340,11 +347,11 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
   }
 
   bool isStreamingShuffle() const {
-    return GetParam() == Shuffle::kStreaming;
+    return GetParam().shuffle == Shuffle::kStreaming;
   }
 
   bool isMaterializedShuffle() const {
-    return GetParam() == Shuffle::kMaterialized;
+    return GetParam().shuffle == Shuffle::kMaterialized;
   }
 
   // Returns the output transport options of a task that runs 'plan': an
@@ -430,6 +437,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       const LocalFixedPoint::LoopWorkers& loopWorkers,
       std::function<std::string(int32_t worker)> workerTaskId) {
     auto options = LocalFixedPoint::options(loopWorkers, workerTaskId);
+    options.writeBackWithoutCopy = GetParam().writeBackWithoutCopy;
     if (isStreamingShuffle()) {
       return options;
     }
@@ -1367,9 +1375,17 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
 INSTANTIATE_TEST_SUITE_P(
     FixedPointTest,
     FixedPointTest,
-    testing::Values(Shuffle::kStreaming, Shuffle::kMaterialized),
-    [](const testing::TestParamInfo<Shuffle>& info) {
-      return info.param == Shuffle::kStreaming ? "streaming" : "materialized";
+    testing::Values(
+        FixedPointTestParam{Shuffle::kStreaming, false},
+        FixedPointTestParam{Shuffle::kMaterialized, false},
+        FixedPointTestParam{Shuffle::kStreaming, true},
+        FixedPointTestParam{Shuffle::kMaterialized, true}),
+    [](const testing::TestParamInfo<FixedPointTestParam>& info) {
+      return fmt::format(
+          "{}{}",
+          info.param.shuffle == Shuffle::kStreaming ? "streaming"
+                                                    : "materialized",
+          info.param.writeBackWithoutCopy ? "_writeBackWithoutCopy" : "");
     });
 
 // Transitive reachability over an acyclic graph, modeled as a recursive CTE:
@@ -5390,11 +5406,12 @@ DEBUG_ONLY_TEST_P(FixedPointTest, stateOutlivesSubTask) {
 }
 
 // Drivers of the sub-tasks allocate from pools of the loop's task: the state's
-// pool and each step's scratch pool.  Under a query pool with a reclaimer, a
+// pools, each convergence step's pool and, unless the loop writes back without
+// a copy, each step's scratch pool.  Under a query pool with a reclaimer, a
 // driver that waits for memory arbitration on one of them is suspended, so a
-// reclaim of the query, which waits for the drivers of each task to pause, does
-// not wait for it.  Each sub-task's StateSource enters arbitration on every
-// pool of the loop's task that exists while it reads.
+// reclaim of the query, which waits for the drivers of each task to pause,
+// does not wait for it.  Each sub-task's StateSource enters arbitration on
+// every pool of the loop's task that exists while it reads.
 DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
   auto queryCtx =
       core::QueryCtx::Builder()
@@ -5404,8 +5421,9 @@ DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
                   "", memory::kMaxMemory, exec::MemoryReclaimer::create()))
           .build();
 
-  // The pools entered, by name without the step: "fixedpoint.body.0" is
-  // "fixedpoint.body".
+  // The pools entered, by name without the step or the leaf:
+  // "fixedpoint.body.0" is "fixedpoint.body", and "fixedpoint.state.0" is
+  // "fixedpoint.state".
   folly::Synchronized<std::set<std::string>> loopPools;
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::getOutput",
@@ -5419,15 +5437,24 @@ DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
         const auto& driverState =
             driverThreadContext()->driverCtx()->driver->state();
         constexpr std::string_view kPrefix{"fixedpoint."};
+        // Enters arbitration on 'pool', then on each pool under it.
+        std::function<bool(memory::MemoryPool*)> enter =
+            [&](memory::MemoryPool* pool) {
+              const auto& name = pool->name();
+              {
+                memory::MemoryPoolArbitrationSection arbitration(pool);
+                EXPECT_TRUE(driverState.suspended()) << name;
+              }
+              loopPools.wlock()->insert(
+                  name.substr(0, name.find('.', kPrefix.size())));
+              pool->visitChildren(enter);
+              return true;
+            };
         task->queryCtx()->pool()->visitChildren(
             [&](memory::MemoryPool* taskPool) {
               taskPool->visitChildren([&](memory::MemoryPool* pool) {
-                const auto& name = pool->name();
-                if (name.starts_with(kPrefix)) {
-                  memory::MemoryPoolArbitrationSection arbitration(pool);
-                  EXPECT_TRUE(driverState.suspended()) << name;
-                  loopPools.wlock()->insert(
-                      name.substr(0, name.find('.', kPrefix.size())));
+                if (pool->name().starts_with(kPrefix)) {
+                  enter(pool);
                 }
                 return true;
               });
@@ -5439,10 +5466,97 @@ DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
       .queryCtx(queryCtx)
       .fixedPointOptions(&localOptions())
       .assertResults(makeKeyValueRow(0, 3));
-  EXPECT_THAT(
-      *loopPools.rlock(),
-      testing::ElementsAre(
-          "fixedpoint.body", "fixedpoint.convergence", "fixedpoint.state"));
+  if (GetParam().writeBackWithoutCopy) {
+    EXPECT_THAT(
+        *loopPools.rlock(),
+        testing::ElementsAre("fixedpoint.convergence", "fixedpoint.state"));
+  } else {
+    EXPECT_THAT(
+        *loopPools.rlock(),
+        testing::ElementsAre(
+            "fixedpoint.body", "fixedpoint.convergence", "fixedpoint.state"));
+  }
+}
+
+// Writing back without a copy, an iteration holds its state twice: the old
+// state its body reads and the new state it writes back, which it captures in
+// the pool the state keeps it in rather than copying it there.  So the pools
+// the loop allocates from, all under its task's pool, peak at about twice the
+// state, not three times.
+TEST_P(FixedPointTest, writeBackWithoutCopy) {
+  // The loop does not shuffle, so one transport covers it.
+  if (!GetParam().writeBackWithoutCopy || isMaterializedShuffle()) {
+    return;
+  }
+  // About 30 MB of state, so that the steps of up to 8 MiB in which the pools
+  // reserve memory are small next to it.
+  constexpr int32_t kNumBatches{16};
+  constexpr vector_size_t kBatchRows{10'000};
+  const auto schema = ROW({
+      {"key", BIGINT()},
+      {"val", BIGINT()},
+      {"dsts", ARRAY(BIGINT())},
+      {"edge", ROW({{"weight", DOUBLE()}, {"name", VARCHAR()}})},
+  });
+  auto makeState = [&](int64_t val) {
+    std::vector<RowVectorPtr> batches;
+    for (int32_t batch = 0; batch < kNumBatches; ++batch) {
+      const int64_t firstKey{int64_t{batch} * kBatchRows};
+      batches.push_back(makeRowVector(
+          schema->names(),
+          {makeFlatVector<int64_t>(
+               kBatchRows, [&](auto row) { return firstKey + row; }),
+           makeFlatVector<int64_t>(
+               kBatchRows, [&](auto /*row*/) { return val; }),
+           makeArrayVector<int64_t>(
+               kBatchRows,
+               [](auto row) { return row % 33; },
+               [&](auto index) { return firstKey + index; }),
+           makeRowVector(
+               {"weight", "name"},
+               {makeFlatVector<double>(
+                    kBatchRows, [](auto row) { return row * 0.5; }),
+                makeFlatVector<std::string>(kBatchRows, [&](auto row) {
+                  return fmt::format("vertex {:020}", firstKey + row);
+                })})}));
+    }
+    return batches;
+  };
+  auto builder = planBuilder();
+  const auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              std::make_shared<VectorStateDeclaration>(
+                  "values",
+                  schema,
+                  builder.newPlan().values(makeState(0)).planNode()),
+              builder.newPlan()
+                  .stateSource("values", schema)
+                  .project({"key", "val + 1 AS val", "dsts", "edge"}),
+              ConvergenceConfig::withMaxIterations(3),
+              /*outputStateEntry=*/"values")
+          .planNode();
+  const auto expected = makeState(3);
+
+  for (auto mode :
+       {exec::Task::ExecutionMode::kSerial,
+        exec::Task::ExecutionMode::kParallel}) {
+    SCOPED_TRACE(exec::Task::toName(mode));
+    auto task = makeTask(plan, mode, "write-back");
+    runToEnd(*task);
+
+    const auto state = task->fixedPoint()->state()->getVector("values");
+    ASSERT_EQ(state.size(), expected.size());
+    uint64_t stateBytes{0};
+    for (size_t i = 0; i < state.size(); ++i) {
+      velox::test::assertEqualVectors(expected[i], state[i]);
+      stateBytes += state[i]->retainedSize();
+    }
+    EXPECT_LT(task->pool()->peakBytes(), stateBytes * 5 / 2)
+        << "state bytes: " << stateBytes;
+    // The state's pool counts both values while the new one is written.
+    EXPECT_GE(task->fixedPoint()->state()->pool()->peakBytes(), 2 * stateBytes);
+  }
 }
 
 // Aborting a task stops its loop, or abandons a loop that has not started, and

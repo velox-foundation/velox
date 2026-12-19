@@ -16,6 +16,7 @@ add_executable(
   velox_fixed_point_test
   FixedPointTest.cpp
   FixedPointVerdictsTest.cpp
+  PersistentStateTest.cpp
   ${CMAKE_SOURCE_DIR}/velox/exec/tests/Main.cpp
 )
 add_test(

@@ -247,6 +247,14 @@ struct FixedPointOptions {
   /// produce a single verdict row.  The default of 1 runs all of them
   /// single-driver.
   uint32_t iterationMaxDrivers{1};
+
+  /// Whether an iteration writes its output state entry back without a copy.
+  /// The loop then captures the rows of the body's root in the pool the state
+  /// keeps them in, at their exact size (see PersistentState::writePool), so
+  /// an iteration holds two values of the entry, the one the body reads and
+  /// the one it writes, instead of three.  The results are the same either
+  /// way.
+  bool writeBackWithoutCopy{false};
 };
 
 } // namespace facebook::velox::exec

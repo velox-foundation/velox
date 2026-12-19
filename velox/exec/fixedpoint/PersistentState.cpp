@@ -19,6 +19,22 @@
 
 namespace facebook::velox::exec {
 
+PersistentState::PersistentState(Pools pools)
+    : pools_{std::make_shared<const Pools>(std::move(pools))},
+      pool_{pools_, pools_->state.get()} {
+  VELOX_CHECK_NOT_NULL(pools_->state);
+  for (const auto* leaf :
+       {pools_->initial.get(),
+        pools_->written[0].get(),
+        pools_->written[1].get()}) {
+    VELOX_CHECK_NOT_NULL(leaf);
+    VELOX_CHECK(
+        leaf == pools_->state.get() || leaf->parent() == pools_->state.get(),
+        "A pool of the state must be the state's pool or a child of it: {}",
+        leaf->name());
+  }
+}
+
 // static
 std::shared_ptr<PersistentState> PersistentState::ofSubTask(const Task& task) {
   auto state = task.fixedPointState();
@@ -89,10 +105,25 @@ RowTypePtr PersistentState::vectorSchema(std::string_view name) const {
   });
 }
 
+memory::MemoryPool* PersistentState::nextPool(const VectorEntry& entry) const {
+  if (entry.append) {
+    return pools_->initial.get();
+  }
+  return entry.pool == pools_->written[0].get() ? pools_->written[1].get()
+                                                : pools_->written[0].get();
+}
+
+memory::MemoryPool* PersistentState::writePool(std::string_view name) const {
+  return vectors_.withRLock([&](const auto& map) {
+    const auto it = map.find(name);
+    return it == map.end() ? pools_->written[0].get() : nextPool(it->second);
+  });
+}
+
 void PersistentState::setVector(
     std::string_view name,
     const std::vector<RowVectorPtr>& batches) {
-  auto copies = copyBatches(batches, pool_.get());
+  auto copies = copyBatches(batches, pools_->initial.get());
   vectors_.withWLock([&](auto& map) {
     auto& entry = map[std::string{name}];
     // Seed the frontier too, so an append entry's first in-loop read returns
@@ -101,17 +132,22 @@ void PersistentState::setVector(
       entry.frontier = copies;
     }
     entry.batches = std::move(copies);
+    entry.pool = pools_->initial.get();
   });
 }
 
 void PersistentState::writeVector(
     std::string_view name,
     const std::vector<RowVectorPtr>& batches) {
-  auto copies = copyBatches(batches, pool_.get());
+  // Only the loop writes, so the entry's pool does not change before the
+  // write below.
+  auto* pool = writePool(name);
+  auto copies = copyBatches(batches, pool);
   vectors_.withWLock([&](auto& map) {
     auto& entry = map[std::string{name}];
     if (!entry.append) {
       entry.batches = std::move(copies);
+      entry.pool = pool;
       return;
     }
     // The new rows become the frontier (the delta the next in-loop read
