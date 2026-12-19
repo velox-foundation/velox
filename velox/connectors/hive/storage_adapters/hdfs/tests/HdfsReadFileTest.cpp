@@ -16,15 +16,21 @@
 
 #include "velox/connectors/hive/storage_adapters/hdfs/HdfsReadFile.h"
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <string>
+#include <thread>
 
 #include "gtest/gtest.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/external/hdfs/ArrowHdfsInternal.h"
 
-// Deterministic coverage for the transient-read-failure retry path in
-// HdfsReadFile::Impl::preadInternal, without a live HDFS cluster.
+// Deterministic coverage for HdfsReadFile handle ownership and read retries,
+// without a live HDFS cluster.
 //
 // LibHdfsShim dispatches every libhdfs3 call through a plain function pointer
 // (e.g. this->hdfsRead(...)), and HdfsReadFile takes the shim plus an opaque
@@ -42,10 +48,12 @@ namespace {
 
 using filesystems::arrow::io::internal::LibHdfsShim;
 
-// hdfsFS / hdfsFile are opaque pointers; the stubs never dereference them, so
-// any non-null value works.
+// hdfsFS is opaque to the stubs.
 hdfsFS kFakeFs = reinterpret_cast<hdfsFS>(0x1);
-hdfsFile kFakeHandle = reinterpret_cast<hdfsFile>(0x2);
+
+struct FakeFile {
+  std::atomic<tOffset> offset{0};
+};
 
 // Small backoff base so the retry tests don't actually sleep for long.
 constexpr int kTestRetryDelayMs = 1;
@@ -54,7 +62,13 @@ constexpr int kTestRetryDelayMs = 1;
 // behaviour is driven through translation-unit-local variables. The fixture
 // resets all of them before every test.
 tSize gFileSize;
-int gReadCalls; // number of times stubRead was entered
+std::atomic<int> gReadCalls; // number of times stubRead was entered
+std::atomic<int> gOpenCalls;
+std::atomic<int> gCloseCalls;
+std::atomic<int> gClosesAfterThreadDetach;
+thread_local bool gThreadAttached = true;
+std::function<void(hdfsFile)> gBeforeRead;
+bool gReadByOffset;
 int gFailCount; // first gFailCount reads fail (return gFailReturn)
 tSize gFailReturn; // -1 (libhdfs3 error) or 0 (no progress)
 tSize gMaxChunk; // >0 caps the bytes returned by a successful read (short read)
@@ -71,23 +85,34 @@ hdfsFileInfo* stubGetPathInfo(hdfsFS, const char*) {
 void stubFreeFileInfo(hdfsFileInfo*, int) {}
 
 hdfsFile stubOpenFile(hdfsFS, const char*, int, int, short, tSize) { // NOLINT
-  return kFakeHandle;
+  ++gOpenCalls;
+  return reinterpret_cast<hdfsFile>(new FakeFile());
 }
 
-int stubCloseFile(hdfsFS, hdfsFile) {
+int stubCloseFile(hdfsFS, hdfsFile file) {
+  ++gCloseCalls;
+  if (!gThreadAttached) {
+    ++gClosesAfterThreadDetach;
+  }
+  delete reinterpret_cast<FakeFile*>(file);
   return 0;
 }
 
-int stubSeek(hdfsFS, hdfsFile, tOffset) {
+int stubSeek(hdfsFS, hdfsFile file, tOffset offset) {
+  reinterpret_cast<FakeFile*>(file)->offset = offset;
   return 0;
 }
 
-tSize stubRead(hdfsFS, hdfsFile, void* buffer, tSize length) {
+tSize stubRead(hdfsFS, hdfsFile file, void* buffer, tSize length) {
+  if (gBeforeRead) {
+    gBeforeRead(file);
+  }
   if (gReadCalls++ < gFailCount) {
     return gFailReturn;
   }
   const tSize n = (gMaxChunk > 0 && gMaxChunk < length) ? gMaxChunk : length;
-  std::memset(buffer, 'x', n);
+  const auto offset = reinterpret_cast<FakeFile*>(file)->offset.load();
+  std::memset(buffer, gReadByOffset ? 'a' + offset % 26 : 'x', n);
   return n;
 }
 
@@ -95,11 +120,17 @@ char* stubGetLastExceptionRootCause() {
   return strdup("mock transient failure");
 }
 
-class HdfsReadFileRetryTest : public testing::Test {
+class HdfsReadFileTest : public testing::Test {
  protected:
   void SetUp() override {
     gFileSize = 1024;
     gReadCalls = 0;
+    gOpenCalls = 0;
+    gCloseCalls = 0;
+    gClosesAfterThreadDetach = 0;
+    gThreadAttached = true;
+    gBeforeRead = nullptr;
+    gReadByOffset = false;
     gFailCount = 0;
     gFailReturn = -1;
     gMaxChunk = 0;
@@ -117,11 +148,78 @@ class HdfsReadFileRetryTest : public testing::Test {
   LibHdfsShim shim_;
 };
 
+TEST_F(HdfsReadFileTest, handlesOutliveReadingThreads) {
+  auto readFile = std::make_unique<HdfsReadFile>(&shim_, kFakeFs, "/mock");
+  for (int i = 0; i < 4; ++i) {
+    std::thread reader([&] {
+      EXPECT_EQ(readFile->pread(0, gFileSize), std::string(gFileSize, 'x'));
+      // A Java-created thread loses its JNI environment before pthread TLS
+      // destructors run. Model that boundary before this thread exits.
+      gThreadAttached = false;
+    });
+    reader.join();
+    EXPECT_EQ(gCloseCalls, 0);
+    EXPECT_EQ(gClosesAfterThreadDetach, 0);
+  }
+  EXPECT_EQ(gOpenCalls, 1);
+  readFile.reset();
+  EXPECT_EQ(gCloseCalls, 1);
+  EXPECT_EQ(gClosesAfterThreadDetach, 0);
+}
+
+TEST_F(HdfsReadFileTest, reusesHandleAfterReadFailure) {
+  gFailCount = 1;
+  auto readFile = std::make_unique<HdfsReadFile>(&shim_, kFakeFs, "/mock");
+  VELOX_ASSERT_THROW(readFile->pread(0, gFileSize), "after 1 attempts");
+  EXPECT_EQ(gCloseCalls, 0);
+  EXPECT_EQ(readFile->pread(0, gFileSize), std::string(gFileSize, 'x'));
+  EXPECT_EQ(gOpenCalls, 1);
+  readFile.reset();
+  EXPECT_EQ(gCloseCalls, 1);
+}
+
+TEST_F(HdfsReadFileTest, concurrentReadsBorrowSeparateHandles) {
+  auto readFile = std::make_unique<HdfsReadFile>(&shim_, kFakeFs, "/mock");
+  gReadByOffset = true;
+  std::promise<void> firstRead;
+  std::promise<void> secondRead;
+  std::promise<void> releaseReads;
+  auto release = releaseReads.get_future().share();
+  std::atomic<int> readsStarted{0};
+  std::array<hdfsFile, 2> handles{};
+  gBeforeRead = [&](hdfsFile file) {
+    const auto index = readsStarted.fetch_add(1);
+    handles[index] = file;
+    (index == 0 ? firstRead : secondRead).set_value();
+    release.wait();
+  };
+
+  std::thread firstReader(
+      [&] { EXPECT_EQ(readFile->pread(0, 64), std::string(64, 'a')); });
+  const auto firstStatus =
+      firstRead.get_future().wait_for(std::chrono::seconds(5));
+  std::thread secondReader(
+      [&] { EXPECT_EQ(readFile->pread(1, 64), std::string(64, 'b')); });
+  const auto secondStatus =
+      secondRead.get_future().wait_for(std::chrono::seconds(5));
+  releaseReads.set_value();
+  firstReader.join();
+  secondReader.join();
+
+  EXPECT_EQ(firstStatus, std::future_status::ready);
+  EXPECT_EQ(secondStatus, std::future_status::ready);
+  EXPECT_NE(handles[0], handles[1]);
+  EXPECT_EQ(gOpenCalls, 2);
+  EXPECT_EQ(gCloseCalls, 0);
+  readFile.reset();
+  EXPECT_EQ(gCloseCalls, 2);
+}
+
 // With retries disabled (maxReadAttempts == 1, the default), the very first
 // transient failure throws immediately and Read() is attempted exactly once.
 // This pins "default == original fail-fast behavior" as a regression guard: the
 // default behavior is a no-op unless a caller explicitly opts in.
-TEST_F(HdfsReadFileRetryTest, failFastByDefault) {
+TEST_F(HdfsReadFileTest, failFastByDefault) {
   gFailCount = 1;
   gFailReturn = -1;
 
@@ -134,7 +232,7 @@ TEST_F(HdfsReadFileRetryTest, failFastByDefault) {
 // hive.hdfs.read-max-attempts) is rejected at construction with a user error,
 // rather than silently producing a confusing "after 0 attempts" message on the
 // first read failure.
-TEST_F(HdfsReadFileRetryTest, rejectsNonPositiveMaxAttempts) {
+TEST_F(HdfsReadFileTest, rejectsNonPositiveMaxAttempts) {
   VELOX_ASSERT_THROW(
       HdfsReadFile(&shim_, kFakeFs, "/mock", /*maxReadAttempts=*/0),
       "hive.hdfs.read-max-attempts must be at least 1");
@@ -143,7 +241,7 @@ TEST_F(HdfsReadFileRetryTest, rejectsNonPositiveMaxAttempts) {
 // Two transient errors, then success: the read recovers and returns the full
 // payload. Exactly three Read() calls (2 failed + 1 success) confirms the retry
 // loop re-issued the read rather than giving up or double-counting.
-TEST_F(HdfsReadFileRetryTest, recoversAfterTransientNegativeFailures) {
+TEST_F(HdfsReadFileTest, recoversAfterTransientNegativeFailures) {
   gFailCount = 2;
   gFailReturn = -1;
 
@@ -158,7 +256,7 @@ TEST_F(HdfsReadFileRetryTest, recoversAfterTransientNegativeFailures) {
 // A zero return means the read made no progress. It must be retried just like a
 // negative return; treating it as success would spin the while loop forever.
 // This pins the `bytesRead <= 0` predicate (not `< 0`).
-TEST_F(HdfsReadFileRetryTest, retriesOnZeroReturn) {
+TEST_F(HdfsReadFileTest, retriesOnZeroReturn) {
   gFailCount = 2;
   gFailReturn = 0;
 
@@ -173,7 +271,7 @@ TEST_F(HdfsReadFileRetryTest, retriesOnZeroReturn) {
 // A persistent failure throws after the retry budget is exhausted. With
 // maxReadAttempts == 4, Read() is attempted 4 times in total (1 initial + 3
 // retries) before the final throw, and the message reports it.
-TEST_F(HdfsReadFileRetryTest, throwsAfterExhaustion) {
+TEST_F(HdfsReadFileTest, throwsAfterExhaustion) {
   gFailCount = 1000; // always fails
   gFailReturn = -1;
 
@@ -186,7 +284,7 @@ TEST_F(HdfsReadFileRetryTest, throwsAfterExhaustion) {
 // A successful but short read is not a failure: preadInternal must keep the
 // bytes and loop until the request is filled, without consuming any retries.
 // maxReadAttempts == 1 proves short reads never touch the retry budget.
-TEST_F(HdfsReadFileRetryTest, shortReadsAccumulateWithoutRetry) {
+TEST_F(HdfsReadFileTest, shortReadsAccumulateWithoutRetry) {
   gFailCount = 0;
   gMaxChunk = 256; // 1024 / 256 = 4 short reads
 
