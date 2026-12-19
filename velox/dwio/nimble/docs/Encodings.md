@@ -29,12 +29,12 @@ The following table shows the list of already supported encodings.
 
 ### FixedBitWidth typed lanes
 
-`WriterOptions::fixedBitWidthTypedLanes` (off by default) makes FixedBitWidth
+`WriterOptions::fixedBitWidthTypedLanes` (unset by default) makes FixedBitWidth
 store eligible chunks as typed lanes instead of a bit-packed payload, so a typed
 compressor sees whole integers. A chunk is eligible when it is encoded with an
 integer type, its bit width rounded up to whole bytes is at least 16
 (`fixedBitWidthUseExactBits` does not apply to lanes), it has at least
-`fixedBitWidthTypedLanesMinValues` values (default 256) and its compression
+`fixedBitWidthTypedLanes->minValues` values (default 256) and its compression
 policy uses a compressor that reads the payload's data type: Managed
 Compression (`MetaInternal`) or OpenZL. Zstd and Lz4 compress bytes, so lanes
 would only widen their input, and chunks they compress stay bit-packed. A chunk

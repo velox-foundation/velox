@@ -15,9 +15,6 @@
  */
 #include "velox/dwio/nimble/tests/OptionsOffForms.h"
 
-#include <cstdint>
-#include <limits>
-
 namespace facebook::nimble::test::options_off {
 
 std::vector<OffForm> offForms() {
@@ -25,28 +22,16 @@ std::vector<OffForm> offForms() {
       {"untouched", [](WriterOptions& /*options*/) {}},
       {"explicitlyOff",
        [](WriterOptions& options) {
-         options.fixedBitWidthTypedLanes = false;
-         options.fixedBitWidthTypedLanesMinValues = 256;
-         options.fixedBitWidthTypedLanesOpenzlLevel = std::nullopt;
-       }},
-      {"floorOneWithoutLanes",
-       [](WriterOptions& options) {
-         options.fixedBitWidthTypedLanes = false;
-         options.fixedBitWidthTypedLanesMinValues = 1;
-       }},
-      {"floorMaxWithoutLanes",
-       [](WriterOptions& options) {
-         options.fixedBitWidthTypedLanes = false;
-         options.fixedBitWidthTypedLanesMinValues =
-             std::numeric_limits<uint64_t>::max();
+         options.fixedBitWidthTypedLanes = std::nullopt;
+         options.shadowEncodeSampleRate = 0;
        }},
   };
 }
 
-OffForm fixedBitWidthLevelWithoutLanes() {
-  return {"fixedBitWidthLevelWithoutLanes", [](WriterOptions& options) {
-            options.fixedBitWidthTypedLanes = false;
-            options.fixedBitWidthTypedLanesOpenzlLevel = 1;
+OffForm sampleRateWithoutLanes() {
+  return {"sampleRateWithoutLanes", [](WriterOptions& options) {
+            options.fixedBitWidthTypedLanes = std::nullopt;
+            options.shadowEncodeSampleRate = 1;
           }};
 }
 

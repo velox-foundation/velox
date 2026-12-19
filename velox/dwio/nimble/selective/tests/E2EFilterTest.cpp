@@ -323,8 +323,8 @@ class E2EFilterTest
     options.minStreamChunkRawSize = 0;
     if (typedLanesCompression_.has_value()) {
       options.compressionOptions = *typedLanesCompression_;
-      options.fixedBitWidthTypedLanes = true;
-      options.fixedBitWidthTypedLanesMinValues = 0;
+      options.fixedBitWidthTypedLanes =
+          FixedBitWidthTypedLanesOptions{.minValues = 0};
     }
 
     // Force a specific encoding via layout tree, or use biased factors.

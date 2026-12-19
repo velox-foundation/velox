@@ -23,33 +23,25 @@
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/compression/CompressionPolicy.h"
 #include "velox/dwio/nimble/compression/Compressor.h"
+#include "velox/dwio/nimble/compression/EncodingStats.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+
+#include <type_traits>
 
 namespace facebook::nimble {
 
-/// One call to Compression::compress() as the compressor sees it: the
-/// payload's data type and the configuration it compresses with. Debug builds
-/// expose it to tests through TestValue
-/// "facebook::nimble::Compression::compress".
-struct CompressCall {
-  DataType dataType{DataType::Undefined};
-  CompressionConfig config;
-};
-
 class Compression {
  public:
-  /// Compresses 'data' as 'compressionPolicy' configures. With
-  /// 'typedLanesLevel' set, a typed payload ('dataType' other than Undefined)
-  /// compressed with MetaInternal uses that level instead of the policy's;
-  /// nothing else changes. Only FixedBitWidth's typed lanes pass a level
-  /// (Encoding::Options::fixedBitWidthTypedLanesOpenzlLevel).
+  /// Compresses 'data' as 'compressionPolicy' configures. With 'levelOverride'
+  /// set, MetaInternal compresses with that level instead of the policy's;
+  /// nothing else changes.
   static CompressionResult compress(
       velox::memory::MemoryPool& pool,
       std::string_view data,
       DataType dataType,
       int bitWidth,
       const CompressionPolicy& compressionPolicy,
-      std::optional<int32_t> typedLanesLevel = std::nullopt);
+      std::optional<int32_t> levelOverride = std::nullopt);
 
   static velox::BufferPtr uncompress(
       velox::memory::MemoryPool& pool,
@@ -76,15 +68,15 @@ class CompressionEncoder {
  public:
   // This CTor handles the sub-pattern where the source data is already encoded
   // correctly, so no extra encoding is needed.
-  // Both CTors take an optional 'typedLanesLevel', passed to
-  // Compression::compress(); only FixedBitWidth's typed lanes set it.
+  // Both CTors take an optional 'levelOverride', passed to
+  // Compression::compress().
   CompressionEncoder(
       velox::memory::MemoryPool& pool,
       const CompressionPolicy& compressionPolicy,
       DataType dataType,
       std::string_view uncompressedBuffer,
       int bitWidth = 0,
-      std::optional<int32_t> typedLanesLevel = std::nullopt)
+      std::optional<int32_t> levelOverride = std::nullopt)
       : dataSize_{uncompressedBuffer.size()},
         compressionType_{CompressionType::Uncompressed} {
     if (dataSize_ == 0 ||
@@ -102,7 +94,7 @@ class CompressionEncoder {
         dataType,
         bitWidth,
         compressionPolicy,
-        typedLanesLevel);
+        levelOverride);
 
     if (compressionResult.compressionType == CompressionType::Uncompressed) {
       // Compression declined. Use the original buffer.
@@ -122,6 +114,8 @@ class CompressionEncoder {
   // Note that in this case, the target buffer for the newly encoded data is
   // different if compression is applied (it is written to a temp buffer), or if
   // compression is skipped (written directly to the stream buffer).
+  // 'statsContext', when given, counts the payload in the writer's encoding
+  // counters.
   CompressionEncoder(
       velox::memory::MemoryPool& pool,
       const CompressionPolicy& compressionPolicy,
@@ -130,16 +124,22 @@ class CompressionEncoder {
       size_t uncompressedSize,
       const std::function<std::span<char>()>& allocateUncompressedBuffer,
       std::function<void(char*&)> encoder,
-      std::optional<int32_t> typedLanesLevel = std::nullopt)
+      std::optional<int32_t> levelOverride = std::nullopt,
+      const PayloadStatsContext* statsContext = nullptr)
       : encoder_{std::move(encoder)},
         dataSize_{uncompressedSize},
         compressionType_{CompressionType::Uncompressed} {
-    if (uncompressedSize == 0 ||
-        uncompressedSize < compressionPolicy.config().minCompressionSize ||
-        compressionPolicy.config().compressionType ==
-            CompressionType::Uncompressed) {
+    const CompressionConfig config = compressionPolicy.config();
+    if (uncompressedSize == 0 || uncompressedSize < config.minCompressionSize ||
+        config.compressionType == CompressionType::Uncompressed) {
       // No compression. Do not encode the data yet. It will be encoded later
       // (in write()) directly into the output buffer.
+      countPayload(
+          statsContext,
+          levelOverride,
+          /*attemptedConfig=*/nullptr,
+          dataType,
+          uncompressedSize);
       return;
     }
 
@@ -154,13 +154,15 @@ class CompressionEncoder {
         dataType,
         bitWidth,
         compressionPolicy,
-        typedLanesLevel);
+        levelOverride);
 
     if (compressionResult.compressionType == CompressionType::Uncompressed) {
       // Compression declined. Since we already encoded the data, remember the
       // temp buffer for later.
       // Note: data size is still the same uncompressed size.
       data_ = uncompressed;
+      countPayload(
+          statsContext, levelOverride, &config, dataType, uncompressedSize);
       return;
     }
 
@@ -169,6 +171,8 @@ class CompressionEncoder {
     data_ = {compressed_->data(), compressed_->size()};
     dataSize_ = compressed_->size();
     compressionType_ = compressionResult.compressionType;
+    countPayload(
+        statsContext, levelOverride, &config, dataType, uncompressedSize);
   }
 
   size_t getSize() {
@@ -195,13 +199,47 @@ class CompressionEncoder {
     return compressionType_;
   }
 
+  // The payload as counted, when 'statsContext' counted it.
+  const std::optional<EncodingStats::Payload>& countedPayload() const {
+    return countedPayload_;
+  }
+
  private:
+  // Counts this payload in 'statsContext', if it has stats. 'attemptedConfig'
+  // is the configuration compression was attempted with; null when it wasn't.
+  void countPayload(
+      const PayloadStatsContext* statsContext,
+      std::optional<int32_t> levelOverride,
+      const CompressionConfig* attemptedConfig,
+      DataType dataType,
+      size_t uncompressedSize) {
+    if (statsContext == nullptr || statsContext->stats == nullptr) {
+      return;
+    }
+    const bool metaInternal = attemptedConfig != nullptr &&
+        attemptedConfig->compressionType == CompressionType::MetaInternal;
+    countedPayload_ = EncodingStats::Payload{
+        .encodingType = statsContext->encodingType,
+        .dataType = dataType,
+        .compressionType = compressionType_,
+        .level = metaInternal
+            ? levelOverride.value_or(
+                  attemptedConfig->parameters.metaInternal.compressionLevel)
+            : 0,
+        .fullWidth = std::is_arithmetic_v<T> &&
+            dataType != DataType::Undefined &&
+            decodedValueWidth(dataType) == sizeof(T),
+        .levelOverridden = metaInternal && levelOverride.has_value()};
+    statsContext->add(*countedPayload_, uncompressedSize, dataSize_);
+  }
+
   const std::function<void(char*&)> encoder_;
 
   size_t dataSize_;
   std::optional<std::span<const char>> data_;
   std::optional<Vector<char>> compressed_;
   CompressionType compressionType_;
+  std::optional<EncodingStats::Payload> countedPayload_;
 };
 
 } // namespace facebook::nimble

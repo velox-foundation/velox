@@ -348,16 +348,24 @@ class Config : public velox::config::ConfigBase {
   static Entry<bool> FIXED_BIT_WIDTH_TYPED_LANES;
 
   /// Minimum number of values in a chunk for typed lanes, at least 1. Maps to
-  /// WriterOptions::fixedBitWidthTypedLanesMinValues; default 256.
+  /// FixedBitWidthTypedLanesOptions::minValues; default 256. Ignored, whatever
+  /// its value, while FIXED_BIT_WIDTH_TYPED_LANES is off.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<uint64_t> FIXED_BIT_WIDTH_TYPED_LANES_MIN_VALUES;
 
   /// MetaInternal compression level for FixedBitWidth chunks that take typed
   /// lanes, in [1, 9]; 0 (default) keeps the table's level. Requires
   /// MetaInternal compression. Maps to
-  /// WriterOptions::fixedBitWidthTypedLanesOpenzlLevel.
+  /// FixedBitWidthTypedLanesOptions::openzlLevel. Ignored, whatever its value,
+  /// while FIXED_BIT_WIDTH_TYPED_LANES is off.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<uint32_t> FIXED_BIT_WIDTH_TYPED_LANES_OPENZL_LEVEL_OVERRIDE;
+
+  /// Samples about 1 in N chunks for a re-encode of their FixedBitWidth typed
+  /// lanes with typed lanes and the typed-lanes level off, in [0, 1000000]. 0
+  /// (default) disables it. Maps to WriterOptions::shadowEncodeSampleRate.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<uint32_t> SHADOW_ENCODE_SAMPLE_RATE;
 
   /// Omits in-map streams for FlatMap features whose in-map flag is constant,
   /// which is the common case for dense feature sets.

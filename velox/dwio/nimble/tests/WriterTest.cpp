@@ -891,8 +891,8 @@ TEST_F(WriterTest, buildEncodingOptionsPropagatesEncodingOptions) {
 
   {
     nimble::WriterOptions options;
-    options.fixedBitWidthTypedLanes = true;
-    options.fixedBitWidthTypedLanesMinValues = 4'096;
+    options.fixedBitWidthTypedLanes =
+        nimble::FixedBitWidthTypedLanesOptions{.minValues = 4'096};
 
     const auto encodingOptions = options.buildEncodingOptions();
 
