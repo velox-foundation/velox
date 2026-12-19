@@ -1237,6 +1237,19 @@ TEST_F(FromJsonTest, conversionErrorsPreserveSiblingFields) {
                  {std::nullopt, std::nullopt, std::nullopt}),
              makeFlatVector<int32_t>({2, 2, 2})}));
   }
+  {
+    auto input = makeFlatVector<std::string>(
+        {R"({"a":"2500000000-01-01","b":42})",
+         R"({"a":"1970-01-01","b":7})",
+         R"({"a":"-2147483648-01-01","b":9})"});
+    testFromJson(
+        input,
+        makeRowVector(
+            {"a", "b"},
+            {makeNullableFlatVector<int32_t>(
+                 {std::nullopt, 0, std::nullopt}, DATE()),
+             makeFlatVector<int32_t>({42, 7, 9})}));
+  }
 }
 
 TEST_F(FromJsonTest, malformedDecimalNumbers) {
