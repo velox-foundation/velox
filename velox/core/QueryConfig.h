@@ -517,6 +517,15 @@ class QueryConfig {
       false,
       "Flush PartitionedOutput rows eagerly without buffering.")
 
+  /// Lowers the minimum per-destination page target for wide shuffles.
+  VELOX_QUERY_CONFIG(
+      kPartitionedOutputSmallPages,
+      partitionedOutputSmallPages,
+      "partitioned_output_small_pages",
+      bool,
+      false,
+      "Allow PartitionedOutput page targets as small as 16 KiB instead of 60 KiB.")
+
   /// The maximum number of bytes to buffer in PartitionedOutput operator to
   /// avoid creating tiny SerializedPages.
   VELOX_QUERY_CONFIG(

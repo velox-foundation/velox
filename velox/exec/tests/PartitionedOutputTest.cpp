@@ -166,6 +166,68 @@ TEST_P(PartitionedOutputTest, flush) {
       static_cast<int64_t>(VectorSerde::kindByName(GetParam())));
 }
 
+TEST_P(PartitionedOutputTest, wideShuffle) {
+  // At 32 KiB of BIGINTs per destination on average, a 16 KiB target
+  // requires flushing before end of input, even at the largest jitter.
+  constexpr int32_t kDestinations = 128;
+  constexpr int32_t kBatchSize = 32'768;
+  constexpr int32_t kBatches = 16;
+  constexpr int32_t kTargetBytes = 16 << 10;
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>(kBatchSize, [](auto row) { return row; })});
+  const auto plan = PlanBuilder()
+                        .setShuffleOptions({.serdeKind = GetParam()})
+                        .values({input}, false, kBatches)
+                        .partitionedOutput({"c0"}, kDestinations)
+                        .planNode();
+  for (bool smallPages : {false, true}) {
+    SCOPED_TRACE(smallPages);
+    const auto taskId =
+        smallPages ? "local://wide-small" : "local://wide-default";
+    std::unordered_map<std::string, std::string> config{
+        {core::QueryConfig::kMaxPartitionedOutputBufferSize,
+         std::to_string(kDestinations * kTargetBytes)}};
+    if (smallPages) {
+      config[core::QueryConfig::kPartitionedOutputSmallPages] = "true";
+    }
+    auto task = Task::create(
+        taskId,
+        core::PlanFragment{plan},
+        0,
+        createQueryContext(std::move(config)),
+        Task::ExecutionMode::kParallel);
+    task->start(1);
+
+    std::vector<int32_t> counts(kBatchSize);
+    size_t largestPage{0};
+    for (int32_t destination = 0; destination < kDestinations; ++destination) {
+      const auto pages = getAllData(taskId, destination);
+      for (const auto& page : pages) {
+        largestPage = std::max(largestPage, page->computeChainDataLength());
+        const auto rows = IOBufToRowVector(
+            *page,
+            plan->outputType(),
+            *pool(),
+            getNamedVectorSerde(GetParam()));
+        const auto* keys = rows->childAt(0)->as<SimpleVector<int64_t>>();
+        for (vector_size_t row = 0; row < rows->size(); ++row) {
+          ++counts.at(keys->valueAt(row));
+        }
+      }
+    }
+    ASSERT_TRUE(TaskMonitor::waitForCompletion(*task, 10'000'000));
+    EXPECT_EQ(counts, std::vector<int32_t>(kBatchSize, kBatches));
+    if (smallPages) {
+      // Allow for 20% target jitter, the last row and page headers.
+      EXPECT_LE(largestPage, kTargetBytes * 12 / 10 + 1'024);
+    } else {
+      // With a 60 KiB floor even the smallest jitter exceeds the average
+      // payload, so at least one page holds 32 KiB of BIGINTs.
+      EXPECT_GE(largestPage, 32 << 10);
+    }
+  }
+}
+
 TEST_P(PartitionedOutputTest, keyChannelNotAtBeginningWithNulls) {
   // This test verifies that PartitionedOutput can handle the case where a key
   // channel is not at the beginning of the input type when nulls are present
