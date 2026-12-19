@@ -169,6 +169,15 @@ class IndexLookupJoin : public Operator {
   RowVectorPtr getOutputFromLookupResult(InputBatchState& batch);
   RowVectorPtr produceOutputForInnerJoin(const InputBatchState& batch);
   RowVectorPtr produceOutputForLeftJoin(const InputBatchState& batch);
+  // Emits each probe row of the current input batch once, at its first lookup
+  // hit that passed the join filter.
+  RowVectorPtr produceOutputForSemiJoin(const InputBatchState& batch);
+  // Emits the probe rows without a passing match.
+  RowVectorPtr produceOutputForAntiJoin(const InputBatchState& batch);
+
+  // Emits each probe row of the batch once, in order, with whether a lookup
+  // result row passed the filter for it.
+  RowVectorPtr produceOutputForSemiProjectJoin(const InputBatchState& batch);
   // Handles production of remaining output after lookup result processing is
   // complete. For left joins, this ensures unmatched rows from the probe side
   // are included in the output with null values for lookup columns. For inner

@@ -548,7 +548,54 @@ void IndexLookupJoin::initLookupOutput() {
   std::vector<std::string> lookupOutputNames;
   std::vector<TypePtr> lookupOutputTypes;
   const auto& lookupSourceOutputType = joinNode_->lookupSource()->outputType();
+  if (joinType_ == core::JoinType::kLeftSemiFilter ||
+      joinType_ == core::JoinType::kLeftSemiProject ||
+      joinType_ == core::JoinType::kAnti) {
+    // A semi or anti join outputs no lookup column: read the lookup columns
+    // its filter needs, or else the lookup keys, so that hits are produced.
+    std::vector<std::string> names;
+    std::function<void(const core::TypedExprPtr&)> collect =
+        [&](const core::TypedExprPtr& expr) {
+          if (const auto* field =
+                  dynamic_cast<const core::FieldAccessTypedExpr*>(expr.get())) {
+            if (field->isInputColumn()) {
+              names.push_back(field->name());
+              return;
+            }
+          }
+          for (const auto& input : expr->inputs()) {
+            collect(input);
+          }
+        };
+    const auto addLookupColumn = [&](const std::string& name) {
+      const auto channel = lookupSourceOutputType->getChildIdxIfExists(name);
+      if (!channel.has_value() ||
+          std::find(lookupOutputNames.begin(), lookupOutputNames.end(), name) !=
+              lookupOutputNames.end()) {
+        return;
+      }
+      lookupOutputNames.push_back(name);
+      lookupOutputTypes.push_back(
+          lookupSourceOutputType->childAt(channel.value()));
+    };
+    if (joinNode_->filter() != nullptr) {
+      collect(joinNode_->filter());
+      for (const auto& name : names) {
+        addLookupColumn(name);
+      }
+    }
+    if (lookupOutputNames.empty()) {
+      for (const auto& key : joinNode_->rightKeys()) {
+        addLookupColumn(key->name());
+      }
+    }
+  }
   for (auto i = 0; i < outputType_->size(); ++i) {
+    if (joinType_ == core::JoinType::kLeftSemiFilter ||
+        joinType_ == core::JoinType::kLeftSemiProject ||
+        joinType_ == core::JoinType::kAnti) {
+      break;
+    }
     const auto& name = outputType_->nameOf(i);
     const auto lookupChannelOpt =
         lookupSourceOutputType->getChildIdxIfExists(name);
@@ -1088,6 +1135,15 @@ RowVectorPtr IndexLookupJoin::getOutputFromLookupResult(
   if (joinType_ == core::JoinType::kInner) {
     return produceOutputForInnerJoin(batch);
   }
+  if (joinType_ == core::JoinType::kLeftSemiFilter) {
+    return produceOutputForSemiJoin(batch);
+  }
+  if (joinType_ == core::JoinType::kAnti) {
+    return produceOutputForAntiJoin(batch);
+  }
+  if (joinType_ == core::JoinType::kLeftSemiProject) {
+    return produceOutputForSemiProjectJoin(batch);
+  }
   return produceOutputForLeftJoin(batch);
 }
 
@@ -1191,7 +1247,9 @@ void IndexLookupJoin::finishLookupResult(InputBatchState& batch) {
 
 bool IndexLookupJoin::hasRemainingOutputForLeftJoin(
     const InputBatchState& batch) const {
-  if (joinType_ != core::JoinType::kLeft) {
+  if (joinType_ != core::JoinType::kLeft &&
+      joinType_ != core::JoinType::kLeftSemiProject &&
+      joinType_ != core::JoinType::kAnti) {
     return false;
   }
   if ((lastProcessedInputRow_.value_or(-1) + 1) >= batch.input->size()) {
@@ -1272,6 +1330,206 @@ RowVectorPtr IndexLookupJoin::produceOutputForInnerJoin(
   }
   nextOutputResultRow_ += numOutputRows;
   VELOX_CHECK_LE(nextOutputResultRow_, batch.lookupResult->size());
+  return output;
+}
+
+RowVectorPtr IndexLookupJoin::produceOutputForSemiJoin(
+    const InputBatchState& batch) {
+  VELOX_CHECK_EQ(joinType_, core::JoinType::kLeftSemiFilter);
+  VELOX_CHECK_NOT_NULL(batch.lookupResult);
+  VELOX_CHECK_NOT_NULL(rawLookupInputHitIndices_);
+  VELOX_CHECK_NOT_NULL(batch.input);
+  const auto numResultRows = batch.lookupResult->size();
+  VELOX_CHECK_LE(nextOutputResultRow_, numResultRows);
+
+  // Hits are ordered by probe row, and one probe row's hits can span several
+  // lookup results of the same input batch: 'lastProcessedInputRow_' holds the
+  // last probe row emitted for this batch.
+  const auto maxOutputRows = static_cast<vector_size_t>(
+      std::min<size_t>(numResultRows - nextOutputResultRow_, outputBatchSize_));
+  auto indices = allocateIndices(maxOutputRows, pool());
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  vector_size_t numOutputRows{0};
+  auto lastRow = lastProcessedInputRow_.value_or(-1);
+  while (nextOutputResultRow_ < numResultRows &&
+         numOutputRows < maxOutputRows) {
+    const auto row = rawLookupInputHitIndices_[nextOutputResultRow_++];
+    if (row == lastRow) {
+      continue;
+    }
+    VELOX_CHECK_GT(
+        row, lastRow, "Index lookup hits must be ordered by probe row");
+    rawIndices[numOutputRows++] = row;
+    lastRow = row;
+  }
+  if (lastRow >= 0) {
+    lastProcessedInputRow_ = lastRow;
+  }
+  if (numOutputRows == 0) {
+    return nullptr;
+  }
+  indices->setSize(numOutputRows * sizeof(vector_size_t));
+  auto output = prepareOutput(numOutputRows);
+  for (const auto& projection : probeOutputProjections_) {
+    output->childAt(projection.outputChannel) = BaseVector::wrapInDictionary(
+        nullptr,
+        indices,
+        numOutputRows,
+        batch.input->childAt(projection.inputChannel));
+  }
+  return output;
+}
+
+RowVectorPtr IndexLookupJoin::produceOutputForAntiJoin(
+    const InputBatchState& batch) {
+  VELOX_CHECK_EQ(joinType_, core::JoinType::kAnti);
+  VELOX_CHECK_NOT_NULL(batch.lookupResult);
+  VELOX_CHECK_NOT_NULL(rawLookupInputHitIndices_);
+  VELOX_CHECK_NOT_NULL(batch.input);
+  const auto numResultRows = batch.lookupResult->size();
+  VELOX_CHECK_LE(nextOutputResultRow_, numResultRows);
+
+  // Hits are ordered by probe row: the probe rows before a hit's row that
+  // were not hit have no passing match. Rows after the last hit may still be
+  // hit by a later lookup result of the same input batch, unless the result
+  // is not split, and are otherwise emitted once every result is consumed.
+  auto lastRow = lastProcessedInputRow_.value_or(-1);
+  if (lastRow + 1 >= batch.input->size()) {
+    while (nextOutputResultRow_ < numResultRows) {
+      VELOX_CHECK_EQ(
+          rawLookupInputHitIndices_[nextOutputResultRow_],
+          lastRow,
+          "Index lookup hits must be ordered by probe row");
+      ++nextOutputResultRow_;
+    }
+    return nullptr;
+  }
+  const auto maxOutputRows = static_cast<vector_size_t>(std::min<size_t>(
+      outputBatchSize_,
+      static_cast<size_t>(batch.input->size() - (lastRow + 1))));
+  auto indices =
+      allocateIndices(std::max<vector_size_t>(maxOutputRows, 1), pool());
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  vector_size_t numOutputRows{0};
+  while (nextOutputResultRow_ < numResultRows) {
+    const auto row = rawLookupInputHitIndices_[nextOutputResultRow_];
+    if (row == lastRow) {
+      ++nextOutputResultRow_;
+      continue;
+    }
+    VELOX_CHECK_GT(
+        row, lastRow, "Index lookup hits must be ordered by probe row");
+    if (row == lastRow + 1) {
+      lastRow = row;
+      ++nextOutputResultRow_;
+      continue;
+    }
+    if (numOutputRows == maxOutputRows) {
+      break;
+    }
+    rawIndices[numOutputRows++] = ++lastRow;
+  }
+  if (!splitOutput_ && nextOutputResultRow_ == numResultRows) {
+    while (numOutputRows < maxOutputRows && lastRow + 1 < batch.input->size()) {
+      rawIndices[numOutputRows++] = ++lastRow;
+    }
+  }
+  if (lastRow >= 0) {
+    lastProcessedInputRow_ = lastRow;
+  }
+  if (numOutputRows == 0) {
+    return nullptr;
+  }
+  indices->setSize(numOutputRows * sizeof(vector_size_t));
+  auto output = prepareOutput(numOutputRows);
+  for (const auto& projection : probeOutputProjections_) {
+    output->childAt(projection.outputChannel) = BaseVector::wrapInDictionary(
+        nullptr,
+        indices,
+        numOutputRows,
+        batch.input->childAt(projection.inputChannel));
+  }
+  return output;
+}
+
+RowVectorPtr IndexLookupJoin::produceOutputForSemiProjectJoin(
+    const InputBatchState& batch) {
+  VELOX_CHECK_EQ(joinType_, core::JoinType::kLeftSemiProject);
+  VELOX_CHECK_NOT_NULL(batch.lookupResult);
+  VELOX_CHECK_NOT_NULL(rawLookupInputHitIndices_);
+  VELOX_CHECK_NOT_NULL(batch.input);
+  const auto numResultRows = batch.lookupResult->size();
+  VELOX_CHECK_LE(nextOutputResultRow_, numResultRows);
+
+  // As the anti join walks the hits, ordered by probe row: the rows before a
+  // hit's row that were not hit have no passing match, the hit row has one.
+  // Rows after the last hit may still be hit by a later lookup result of the
+  // same input batch, unless the result is not split; they are otherwise
+  // emitted unmatched once every result is consumed.
+  auto lastRow = lastProcessedInputRow_.value_or(-1);
+  if (lastRow + 1 >= batch.input->size()) {
+    while (nextOutputResultRow_ < numResultRows) {
+      VELOX_CHECK_EQ(
+          rawLookupInputHitIndices_[nextOutputResultRow_],
+          lastRow,
+          "Index lookup hits must be ordered by probe row");
+      ++nextOutputResultRow_;
+    }
+    return nullptr;
+  }
+  const auto maxOutputRows = static_cast<vector_size_t>(std::min<size_t>(
+      outputBatchSize_,
+      static_cast<size_t>(batch.input->size() - (lastRow + 1))));
+  auto indices =
+      allocateIndices(std::max<vector_size_t>(maxOutputRows, 1), pool());
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  auto matches = BaseVector::create<FlatVector<bool>>(
+      BOOLEAN(), std::max<vector_size_t>(maxOutputRows, 1), pool());
+  vector_size_t numOutputRows{0};
+  while (nextOutputResultRow_ < numResultRows &&
+         numOutputRows < maxOutputRows) {
+    const auto row = rawLookupInputHitIndices_[nextOutputResultRow_];
+    if (row == lastRow) {
+      ++nextOutputResultRow_;
+      continue;
+    }
+    VELOX_CHECK_GT(
+        row, lastRow, "Index lookup hits must be ordered by probe row");
+    const auto matched = row == lastRow + 1;
+    if (matched) {
+      ++nextOutputResultRow_;
+    }
+    matches->set(numOutputRows, matched);
+    rawIndices[numOutputRows++] = ++lastRow;
+  }
+  if (!splitOutput_ && nextOutputResultRow_ == numResultRows) {
+    while (numOutputRows < maxOutputRows && lastRow + 1 < batch.input->size()) {
+      matches->set(numOutputRows, false);
+      rawIndices[numOutputRows++] = ++lastRow;
+    }
+  }
+  // The hits of the last emitted row may continue past this output.
+  while (nextOutputResultRow_ < numResultRows &&
+         rawLookupInputHitIndices_[nextOutputResultRow_] == lastRow) {
+    ++nextOutputResultRow_;
+  }
+  if (lastRow >= 0) {
+    lastProcessedInputRow_ = lastRow;
+  }
+  if (numOutputRows == 0) {
+    return nullptr;
+  }
+  indices->setSize(numOutputRows * sizeof(vector_size_t));
+  matches->resize(numOutputRows);
+  auto output = prepareOutput(numOutputRows);
+  for (const auto& projection : probeOutputProjections_) {
+    output->childAt(projection.outputChannel) = BaseVector::wrapInDictionary(
+        nullptr,
+        indices,
+        numOutputRows,
+        batch.input->childAt(projection.inputChannel));
+  }
+  output->childAt(matchOutputChannel_.value()) = std::move(matches);
   return output;
 }
 
@@ -1467,7 +1725,10 @@ void IndexLookupJoin::setMatchColumnSize(vector_size_t numOutputRows) {
 
 RowVectorPtr IndexLookupJoin::produceRemainingOutputForLeftJoin(
     const InputBatchState& batch) {
-  VELOX_CHECK_EQ(joinType_, core::JoinType::kLeft);
+  VELOX_CHECK(
+      joinType_ == core::JoinType::kLeft ||
+      joinType_ == core::JoinType::kLeftSemiProject ||
+      joinType_ == core::JoinType::kAnti);
   VELOX_CHECK(!batch.empty());
   VELOX_CHECK(hasRemainingOutputForLeftJoin(batch));
   VELOX_CHECK_NULL(rawLookupInputHitIndices_);
