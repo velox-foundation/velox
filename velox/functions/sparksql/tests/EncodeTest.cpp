@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <algorithm>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -33,10 +34,44 @@ namespace {
 
 class EncodeTest : public SparkFunctionBaseTest {
  protected:
+  static std::string repeat(std::string_view pattern, size_t count) {
+    std::string result;
+    for (size_t i = 0; i < count; ++i) {
+      result.append(pattern);
+    }
+    return result;
+  }
+
   std::optional<std::string> encode(
       const std::optional<std::string>& input,
       const std::optional<std::string>& charset) {
     return evaluateOnce<std::string>("encode(c0, c1)", input, charset);
+  }
+
+  // Checks output bytes with per-row and constant charset arguments.
+  void assertEncoding(
+      const std::string& input,
+      const std::string& charset,
+      const std::string& expected) {
+    EXPECT_EQ(encode(input, charset), expected);
+    EXPECT_EQ(
+        evaluateOnce<std::string>(
+            fmt::format("encode(c0, '{}')", charset),
+            std::optional<std::string>(input)),
+        expected);
+  }
+
+  // Checks unmappable-character errors with both charset argument forms.
+  void assertUnmappable(const std::string& input, const std::string& charset) {
+    const auto errorMessage = fmt::format(
+        "encode: input contains a character that cannot be encoded using '{}'",
+        charset);
+    VELOX_ASSERT_USER_THROW(encode(input, charset), errorMessage);
+    VELOX_ASSERT_USER_THROW(
+        evaluateOnce<std::string>(
+            fmt::format("encode(c0, '{}')", charset),
+            std::optional<std::string>(input)),
+        errorMessage);
   }
 
   // Encodes and returns the raw output bytes, asserting a value was produced.
@@ -55,10 +90,10 @@ class EncodeTest : public SparkFunctionBaseTest {
     return std::vector<uint8_t>(input.begin(), input.end());
   }
 
-  void enableLegacyCodingErrorAction() {
+  void setLegacyCodingErrorAction(bool enabled) {
     queryCtx_->testingOverrideConfigUnsafe({
         {SparkQueryConfig::qualify(SparkQueryConfig::kLegacyCodingErrorAction),
-         "true"},
+         enabled ? "true" : "false"},
     });
   }
 
@@ -99,7 +134,11 @@ class EncodeTest : public SparkFunctionBaseTest {
         inputs);
     if (copiedOutput.has_value()) {
       EXPECT_NE(result->valueAt(0).data(), data);
-      EXPECT_EQ(buffer->refCount(), refCount);
+      if (constantCharset) {
+        EXPECT_EQ(buffer->refCount(), refCount);
+      } else {
+        ASSERT_GT(buffer->refCount(), refCount);
+      }
     } else {
       EXPECT_EQ(result->valueAt(0).data(), data);
       ASSERT_GT(buffer->refCount(), refCount);
@@ -446,7 +485,7 @@ TEST_F(EncodeTest, zeroCopyWrappedInputLifetime) {
   }
 }
 
-TEST_F(EncodeTest, conversionOutputDoesNotRetainInput) {
+TEST_F(EncodeTest, outputBufferOwnership) {
   const std::string ascii(128, 'A');
   std::string utf16BE;
   std::string utf16LE;
@@ -456,15 +495,18 @@ TEST_F(EncodeTest, conversionOutputDoesNotRetainInput) {
     utf16LE.append("A\0", 2);
     utf32.append("\0\0\0A", 4);
   }
-  const std::vector<std::pair<std::string, std::string>> goldens{
-      {"UTF-8", ascii},
-      {"US-ASCII", ascii},
-      {"ISO-8859-1", ascii},
-      {"UTF-16", std::string("\xFE\xFF", 2) + utf16BE},
-      {"UTF-16BE", utf16BE},
-      {"UTF-16LE", utf16LE},
-      {"UTF-32", utf32},
-  };
+  const std::vector<
+      std::tuple<std::string, std::string, std::optional<std::string>>>
+      goldens{
+          {"UTF-8", ascii, std::nullopt},
+          {"UTF-8", ascii + "\xF4\x8F\xBF\xBF", std::nullopt},
+          {"US-ASCII", ascii, std::nullopt},
+          {"ISO-8859-1", ascii, std::nullopt},
+          {"UTF-16", ascii, std::string("\xFE\xFF", 2) + utf16BE},
+          {"UTF-16BE", ascii, utf16BE},
+          {"UTF-16LE", ascii, utf16LE},
+          {"UTF-32", ascii, utf32},
+      };
   for (const auto& [legacyCharsets, constantCharset] :
        {std::pair{false, false}, {false, true}, {true, true}}) {
     SCOPED_TRACE(legacyCharsets);
@@ -473,14 +515,18 @@ TEST_F(EncodeTest, conversionOutputDoesNotRetainInput) {
         {SparkQueryConfig::qualify(SparkQueryConfig::kLegacyJavaCharsets),
          legacyCharsets ? "true" : "false"},
     });
-    for (const auto& [charset, expected] : goldens) {
+    for (const auto& [charset, input, copiedOutput] : goldens) {
       SCOPED_TRACE(charset);
+      SCOPED_TRACE(testing::PrintToString(input));
       for (const auto& [dictionary, lazy] :
-           {std::pair{false, false}, {true, false}, {true, true}}) {
+           {std::pair{false, false},
+            {false, true},
+            {true, false},
+            {true, true}}) {
         SCOPED_TRACE(dictionary);
         SCOPED_TRACE(lazy);
         testOutputLifetime(
-            ascii, charset, dictionary, lazy, constantCharset, expected);
+            input, charset, dictionary, lazy, constantCharset, copiedOutput);
       }
     }
   }
@@ -501,7 +547,8 @@ TEST_F(EncodeTest, conversionOutputDoesNotRetainInput) {
         /*dictionary=*/false,
         /*lazy=*/false,
         /*constantCharset=*/true,
-        expected);
+        expected == ascii ? std::nullopt
+                          : std::optional<std::string>(expected));
   }
 }
 
@@ -528,6 +575,24 @@ TEST_F(EncodeTest, iso8859) {
   EXPECT_EQ(encode("abc", "iso-8859-1"), "abc");
   EXPECT_THAT(encodeBytes("\xC3\xA9", "ISO-8859-1"), ElementsAre(0xE9));
   EXPECT_THAT(encodeBytes("\xC3\xBF", "ISO-8859-1"), ElementsAre(0xFF));
+
+  for (const bool replaceUnmappable : {false, true}) {
+    SCOPED_TRACE(replaceUnmappable);
+    setLegacyCodingErrorAction(replaceUnmappable);
+    for (const size_t length : {0, 1, 11, 12, 13, 31, 32, 63, 64, 65, 256}) {
+      SCOPED_TRACE(length);
+      const std::string ascii(length, 'A');
+      for (const bool asciiLeading : {false, true}) {
+        SCOPED_TRACE(asciiLeading);
+        const auto input =
+            (asciiLeading ? ascii + "\xC3\xA9" : "\xC3\xA9" + ascii) +
+            std::string("\0B", 2) + "\xC3\xBF" + ascii;
+        const auto expected = (asciiLeading ? ascii + "\xE9" : "\xE9" + ascii) +
+            std::string("\0B", 2) + "\xFF" + ascii;
+        assertEncoding(input, "ISO-8859-1", expected);
+      }
+    }
+  }
 }
 
 TEST_F(EncodeTest, utf16AndUtf32) {
@@ -677,7 +742,7 @@ TEST_F(EncodeTest, codingErrorAction) {
             std::optional<std::string>("\xC4\x80")),
         std::nullopt);
   }
-  enableLegacyCodingErrorAction();
+  setLegacyCodingErrorAction(true);
   for (const auto* charset : {"US-ASCII", "ISO-8859-1"}) {
     SCOPED_TRACE(charset);
     EXPECT_EQ(encode("\xC4\x80", charset), "?");
@@ -755,8 +820,11 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
       {"\xFF", 1},
       {"\x80", 1},
       {"\xC0\x80", 2},
+      {"\xE0\x80\x80", 3},
+      {"\xF0\x80\x80\x80", 4},
       {"\xED\xA0\x80", 1},
       {"\xF4\x90\x80\x80", 4},
+      {"\xF5\x80\x80\x80", 4},
       {"\xE2\x82", 1},
       {"\xF0\x9F\x98", 1},
   };
@@ -765,45 +833,97 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
     enableLegacyCharsets(replaceUnmappable);
     for (const auto& golden : goldens) {
       SCOPED_TRACE(golden.charset);
-      const auto expression = fmt::format("encode(c0, '{}')", golden.charset);
-      const auto errorMessage = fmt::format(
-          "encode: input contains a character that cannot be encoded using '{}'",
-          golden.charset);
-      for (const size_t length : {11, 12, 13, 63, 64, 65}) {
+      for (const size_t length : {11, 12, 13, 31, 32, 63, 64, 65}) {
         SCOPED_TRACE(length);
+        const auto denseReplacement = repeat(golden.replacement, length);
+        const std::string denseMalformed(length, '\xFF');
+        if (golden.singleByte && !replaceUnmappable) {
+          assertUnmappable(denseMalformed, golden.charset);
+        } else {
+          const auto expected = golden.bom + denseReplacement;
+          assertEncoding(denseMalformed, golden.charset, expected);
+        }
         for (const auto& [bytes, numReplacements] : malformed) {
           SCOPED_TRACE(::testing::PrintToString(toBytes(bytes)));
           const auto numAscii = length - bytes.size();
           const std::string ascii(numAscii, 'A');
-          std::string encodedAscii;
-          for (size_t i = 0; i < numAscii; ++i) {
-            encodedAscii += golden.asciiPattern;
-          }
-          std::string replacement;
-          for (size_t i = 0; i < numReplacements; ++i) {
-            replacement += golden.replacement;
-          }
+          const auto encodedAscii = repeat(golden.asciiPattern, numAscii);
+          const auto replacement = repeat(golden.replacement, numReplacements);
           for (const bool asciiLeading : {false, true}) {
             SCOPED_TRACE(asciiLeading);
             const auto input = asciiLeading ? ascii + bytes : bytes + ascii;
             if (golden.singleByte && !replaceUnmappable) {
-              VELOX_ASSERT_USER_THROW(
-                  encode(input, golden.charset), errorMessage);
-              VELOX_ASSERT_USER_THROW(
-                  evaluateOnce<std::string>(
-                      expression, std::optional<std::string>(input)),
-                  errorMessage);
+              assertUnmappable(input, golden.charset);
               continue;
             }
             const auto expected = golden.bom +
                 (asciiLeading ? encodedAscii + replacement
                               : replacement + encodedAscii);
-            EXPECT_EQ(encode(input, golden.charset), expected);
-            EXPECT_EQ(
-                evaluateOnce<std::string>(
-                    expression, std::optional<std::string>(input)),
-                expected);
+            assertEncoding(input, golden.charset, expected);
           }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(EncodeTest, standardValidBoundaries) {
+  struct Golden {
+    const char* charset;
+    std::string asciiPattern;
+    std::string encoded;
+    std::string bom;
+    bool singleByte;
+  };
+  const std::vector<Golden> goldens{
+      {"UTF-8", "A", "\xF4\x8F\xBF\xBF", "", false},
+      {"UTF-16BE", std::string("\x00\x41", 2), "\xDB\xFF\xDF\xFF", "", false},
+      {"UTF-16LE", std::string("\x41\x00", 2), "\xFF\xDB\xFF\xDF", "", false},
+      {"UTF-16",
+       std::string("\x00\x41", 2),
+       "\xDB\xFF\xDF\xFF",
+       "\xFE\xFF",
+       false},
+      {"UTF-32",
+       std::string("\x00\x00\x00\x41", 4),
+       std::string("\x00\x10\xFF\xFF", 4),
+       "",
+       false},
+      {"US-ASCII", "A", "?", "", true},
+      {"ISO-8859-1", "A", "?", "", true},
+  };
+  // U+10FFFF, the largest Unicode scalar value.
+  const std::string scalar = "\xF4\x8F\xBF\xBF";
+  for (const bool replaceUnmappable : {false, true}) {
+    SCOPED_TRACE(replaceUnmappable);
+    setLegacyCodingErrorAction(replaceUnmappable);
+    for (const auto& golden : goldens) {
+      SCOPED_TRACE(golden.charset);
+      for (const size_t length : {0, 1, 11, 12, 13, 31, 32, 63, 64, 65, 256}) {
+        SCOPED_TRACE(length);
+        const std::string ascii(length, 'A');
+        const auto encodedAscii = repeat(golden.asciiPattern, length);
+        const auto expectedAscii =
+            (ascii.empty() ? std::string{} : golden.bom) + encodedAscii;
+        assertEncoding(ascii, golden.charset, expectedAscii);
+        if (length < scalar.size()) {
+          continue;
+        }
+        const auto padding =
+            repeat(golden.asciiPattern, length - scalar.size());
+        for (const bool asciiLeading : {false, true}) {
+          SCOPED_TRACE(asciiLeading);
+          const std::string inputPadding(length - scalar.size(), 'A');
+          const auto input =
+              asciiLeading ? inputPadding + scalar : scalar + inputPadding;
+          if (golden.singleByte && !replaceUnmappable) {
+            assertUnmappable(input, golden.charset);
+            continue;
+          }
+          const auto expected = golden.bom +
+              (asciiLeading ? padding + golden.encoded
+                            : golden.encoded + padding);
+          assertEncoding(input, golden.charset, expected);
         }
       }
     }
