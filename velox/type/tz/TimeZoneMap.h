@@ -29,6 +29,8 @@ class time_zone;
 
 namespace facebook::velox::tz {
 
+struct TimeZoneNames;
+
 /// This library provides time zone management primitives. It maintains an
 /// internal static database which is contructed lazily based on the first
 /// access, based on TimeZoneDatabase.cpp and the local tzdata installed in your
@@ -95,21 +97,13 @@ class TimeZone {
   TimeZone(
       std::string_view timeZoneName,
       int16_t timeZoneID,
-      const tzdb::time_zone* tz)
-      : tz_(tz),
-        offset_(0),
-        timeZoneName_(timeZoneName),
-        timeZoneID_(timeZoneID) {}
+      const tzdb::time_zone* tz);
 
   // Constructor for time zone offsets ("+00:00").
   TimeZone(
       std::string_view timeZoneName,
       int16_t timeZoneID,
-      std::chrono::minutes offset)
-      : tz_(nullptr),
-        offset_(offset),
-        timeZoneName_(timeZoneName),
-        timeZoneID_(timeZoneID) {}
+      std::chrono::minutes offset);
 
   // Do not copy it.
   TimeZone(const TimeZone&) = delete;
@@ -131,8 +125,10 @@ class TimeZone {
   /// `to_sys()` will throw `tzdb::ambiguous_local_time` and
   /// `tzdb::nonexistent_local_time` in these cases.
   ///
-  /// You can overwrite the behavior in ambiguous conversions by setting the
-  /// TChoose flag, but it will still throws in case of nonexistent conversions.
+  /// kEarliest and kLatest pick the earlier or later instant of an ambiguous
+  /// local time. They also move a nonexistent local time forward by the length
+  /// of the gap: 02:30 on a day the clocks jump from 02:00 to 03:00 converts as
+  /// 03:30.
   enum class TChoose {
     kFail = 0,
     kEarliest = 1,
@@ -149,16 +145,6 @@ class TimeZone {
   /// susceptible to the error above.
   seconds to_local(seconds timestamp) const;
   milliseconds to_local(milliseconds timestamp) const;
-
-  /// If a local time is nonexistent, i.e. refers to a time that exists in the
-  /// gap during a time zone conversion, this returns the time adjusted by
-  /// the difference between the two time zones, so that it lies in the later
-  /// time zone.
-  ///
-  /// If the local time exists then the same time is returned.
-  ///
-  /// An out-of-range timestamp is a user error (see validateRange()).
-  seconds correct_nonexistent_time(seconds timestamp) const;
 
   /// Same conversion as to_local(). An out-of-range timestamp is a user error
   /// (see validateRange()). Timestamp::toTimezone() is built on it.
@@ -178,6 +164,7 @@ class TimeZone {
     return timeZoneID_;
   }
 
+  /// Returns nullptr for fixed-offset zones, including UTC.
   const tzdb::time_zone* tz() const {
     return tz_;
   }
@@ -194,7 +181,8 @@ class TimeZone {
   /// Returns the short name (abbreviation) of the time zone for the given
   /// timestamp. Note that the timestamp is needed for time zones that support
   /// daylight savings time as the short name will change depending on the date
-  /// (e.g. PST/PDT).
+  /// (e.g. PST/PDT). An offset zone with no entry in the names table, such as
+  /// "+05:30", returns its own name.
   std::string getShortName(
       milliseconds timestamp,
       TChoose choose = TChoose::kFail) const;
@@ -202,7 +190,8 @@ class TimeZone {
   /// Returns the long name of the time zone for the given timestamp, e.g.
   /// Pacific Standard Time.  Note that the timestamp is needed for time zones
   /// that support daylight savings time as the long name will change depending
-  /// on the date (e.g. Pacific Standard Time vs Pacific Daylight Time).
+  /// on the date (e.g. Pacific Standard Time vs Pacific Daylight Time). An
+  /// offset zone with no entry in the names table returns its own name.
   std::string getLongName(
       milliseconds timestamp,
       TChoose choose = TChoose::kFail) const;
@@ -212,6 +201,9 @@ class TimeZone {
   const std::chrono::minutes offset_{0};
   const std::string timeZoneName_;
   const int16_t timeZoneID_;
+  // Entry in the names table, or nullptr if the zone has none, such as
+  // "+05:30".
+  const TimeZoneNames* const names_;
 };
 
 /// Builds a TimeZone database vector from the input list of (id, name) pairs.

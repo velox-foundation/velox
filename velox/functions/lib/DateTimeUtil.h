@@ -94,6 +94,19 @@ addToTimestamp(const Timestamp& timestamp, DateTimeUnit unit, int32_t value) {
   return Timestamp(result.seconds, result.nanos);
 }
 
+/// Returns the GMT time at the same moment as local 'time' in 'zone'. A
+/// nonexistent local time moves forward by the length of the gap, and an
+/// ambiguous one resolves to the earlier instant.
+VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE Timestamp
+toGMTWithGapCorrection(const Timestamp& time, const tz::TimeZone& zone) {
+  return Timestamp(
+      zone.to_sys(
+              std::chrono::seconds(time.getSeconds()),
+              tz::TimeZone::TChoose::kEarliest)
+          .count(),
+      time.getNanos());
+}
+
 VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE Timestamp addToTimestamp(
     DateTimeUnit unit,
     int32_t value,
@@ -114,13 +127,7 @@ VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE Timestamp addToTimestamp(
       result = Timestamp(
           resultTimestamp.getSeconds() + offset, resultTimestamp.getNanos());
     } else {
-      result = Timestamp(
-          timeZone
-              ->correct_nonexistent_time(
-                  std::chrono::seconds(resultTimestamp.getSeconds()))
-              .count(),
-          resultTimestamp.getNanos());
-      result.toGMT(*timeZone);
+      result = toGMTWithGapCorrection(resultTimestamp, *timeZone);
     }
   } else {
     result = addToTimestamp(timestamp, unit, value);

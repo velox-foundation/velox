@@ -65,7 +65,6 @@ velox_add_library(
   Size.cpp
   String.cpp
   SubfieldFilterParser.cpp
-  TimestampUtils.cpp
   Transform.cpp
   TransformKeys.cpp
   UnscaledValueFunction.cpp
@@ -135,7 +134,6 @@ velox_add_library(
   String.h
   StringToMap.h
   SubfieldFilterParser.h
-  TimestampUtils.h
   ToJson.h
   ToPrettyString.h
   TransformKeys.h
@@ -148,6 +146,7 @@ velox_add_library(
 
 velox_link_libraries(
   velox_functions_spark_impl
+  velox_date_time_util
   velox_functions_lib
   velox_functions_prestosql_impl
   velox_functions_spark_specialforms
