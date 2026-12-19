@@ -34,6 +34,19 @@ class SparseHlls {
   /// @return True if the data is in SparseV2 format, false otherwise
   static bool canDeserialize(const char* input);
 
+  /// Returns true if 'input' has a Presto SparseV2 header, 'size' bytes are
+  /// enough to hold the entries it declares, and every entry value could come
+  /// from a real hash:
+  /// 1 byte for version
+  /// 1 byte for index bit length, index bit length must be in [4,16]
+  /// 2 bytes for # entries, must be non-negative
+  /// 4 * #entries bytes for entries, each value must be at most 38
+  /// @param input Pointer to serialized data to check
+  /// @param size Size of the serialized data in bytes
+  /// @return True if the header, size and entry values are valid, false
+  /// otherwise
+  static bool canDeserialize(const char* input, int size);
+
   /// Creates an empty serialized SparseHll with the specified index bit length.
   /// @param indexBitLength Number of bits for indexing (must be in [4,16])
   /// @return Serialized empty SparseHll as a string
@@ -108,10 +121,10 @@ class SparseHll {
  private:
   void mergeWith(size_t otherSize, const uint32_t* otherEntries);
 
-  /// A list of observed buckets. Each entry is a 32 bit integer encoding 26-bit
-  /// bucket and 6-bit value (number of zeros in the input hash after the bucket
-  /// + 1).
   TAllocator* allocator_;
+  /// A list of observed buckets. Each entry is a 32 bit integer encoding 26-bit
+  /// bucket and 6-bit value (number of leading zeros in the input hash after
+  /// the bucket, at most 38).
   std::vector<uint32_t, TStlAllocator<uint32_t>> entries_;
   /// Number of entries that can be stored before reaching soft memory limit.
   uint32_t softNumEntriesLimit_{0};

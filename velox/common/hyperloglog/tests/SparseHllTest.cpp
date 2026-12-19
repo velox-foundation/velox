@@ -16,6 +16,9 @@
 #include "velox/common/hyperloglog/SparseHll.h"
 
 #include "velox/common/base/XxHashInline.h"
+#include "velox/common/hyperloglog/HllUtils.h"
+
+#include <cstring>
 
 #include <gtest/gtest-typed-test.h>
 #include <gtest/gtest.h>
@@ -153,6 +156,97 @@ TYPED_TEST(SparseHllTest, corruptEntryCount) {
   serialized[3] = static_cast<char>(0xFF);
 
   EXPECT_ANY_THROW(SparseHll(serialized.data(), this->allocator_));
+}
+
+TYPED_TEST(SparseHllTest, canDeserializeWithSize) {
+  // Serialized format: version (1 byte), index bit length (1 byte), number of
+  // entries (2 bytes) and 4 bytes per entry. An entry holds the bucket index in
+  // its high 26 bits and the value in its low 6 bits. Buckets are increasing,
+  // as SparseHll::verify() requires.
+  auto makeSerialized = [](int8_t indexBitLength,
+                           const std::vector<uint32_t>& values) {
+    std::string serialized(4 + 4 * values.size(), '\0');
+    serialized[0] = kPrestoSparseV2;
+    serialized[1] = indexBitLength;
+    const auto numEntries = static_cast<int16_t>(values.size());
+    std::memcpy(serialized.data() + 2, &numEntries, sizeof(numEntries));
+    for (uint32_t i = 0; i < values.size(); ++i) {
+      const uint32_t entry{i << 6 | values[i]};
+      std::memcpy(serialized.data() + 4 + 4 * i, &entry, sizeof(entry));
+    }
+    return serialized;
+  };
+
+  // Checks that SparseHll also accepts a digest that canDeserialize accepts.
+  auto expectValid = [&](const std::string& serialized) {
+    EXPECT_TRUE(
+        SparseHlls::canDeserialize(serialized.data(), serialized.size()));
+    SparseHll hll{serialized.data(), this->allocator_};
+    hll.verify();
+  };
+
+  auto empty = SparseHlls::serializeEmpty(11);
+  expectValid(empty);
+  EXPECT_EQ(empty, makeSerialized(11, {}));
+
+  auto withEntries = makeSerialized(11, {1, 2, 3});
+  expectValid(withEntries);
+  // Extra trailing bytes are tolerated, like DenseHlls::canDeserialize.
+  auto withTrailing = withEntries + 'x';
+  EXPECT_TRUE(
+      SparseHlls::canDeserialize(withTrailing.data(), withTrailing.size()));
+
+  // Rejects a truncated header.
+  EXPECT_FALSE(SparseHlls::canDeserialize(empty.data(), 0));
+  EXPECT_FALSE(SparseHlls::canDeserialize(empty.data(), 3));
+
+  // Rejects truncated entries.
+  EXPECT_FALSE(
+      SparseHlls::canDeserialize(withEntries.data(), withEntries.size() - 1));
+  EXPECT_FALSE(SparseHlls::canDeserialize(withEntries.data(), 4));
+
+  // Rejects a version other than SparseV2.
+  auto dense = empty;
+  dense[0] = kPrestoDenseV2;
+  EXPECT_FALSE(SparseHlls::canDeserialize(dense.data(), dense.size()));
+
+  // Accepts index bit lengths 4 and 16, and rejects 3 and 17.
+  expectValid(makeSerialized(4, {}));
+  expectValid(makeSerialized(16, {}));
+  auto tooFewBits = makeSerialized(3, {});
+  EXPECT_FALSE(
+      SparseHlls::canDeserialize(tooFewBits.data(), tooFewBits.size()));
+  auto tooManyBits = makeSerialized(17, {});
+  EXPECT_FALSE(
+      SparseHlls::canDeserialize(tooManyBits.data(), tooManyBits.size()));
+
+  // Rejects a negative number of entries.
+  auto negative = makeSerialized(11, {});
+  negative[2] = static_cast<char>(0xFF);
+  negative[3] = static_cast<char>(0xFF);
+  EXPECT_FALSE(SparseHlls::canDeserialize(negative.data(), negative.size()));
+
+  // Accepts an entry value of 38 and rejects 39. The value is the number of
+  // leading zeros after the 26 index bits of a 64-bit hash, so 38 is the
+  // largest a real hash gives. The value under test is in the last entry, so
+  // a check that reads only the first entry fails.
+  expectValid(makeSerialized(11, {1, 2, 38}));
+  auto tooLargeValue = makeSerialized(11, {1, 2, 39});
+  EXPECT_FALSE(
+      SparseHlls::canDeserialize(tooLargeValue.data(), tooLargeValue.size()));
+
+  // Accepts a real serialization at its exact size, and rejects it when
+  // truncated.
+  SparseHll hll{this->allocator_};
+  for (int64_t i = 0; i < 10; ++i) {
+    hll.insertHash(hashOne(i));
+  }
+  std::string serialized(hll.serializedSize(), '\0');
+  hll.serialize(11, serialized.data());
+  EXPECT_TRUE(SparseHlls::canDeserialize(serialized.data(), serialized.size()));
+  EXPECT_FALSE(
+      SparseHlls::canDeserialize(serialized.data(), serialized.size() - 1));
+  EXPECT_EQ(SparseHlls::deserializeIndexBitLength(serialized.data()), 11);
 }
 
 TYPED_TEST(SparseHllTest, serializeSingleHash) {
