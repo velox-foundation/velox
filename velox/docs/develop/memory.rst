@@ -876,32 +876,63 @@ Custom Memory Resources
 host DRAM (GPU device memory, CXL-attached memory, pinned host memory,
 NUMA-bound pools) side-by-side with the default CPU tier. A resource
 bundles a tag, an allocator, an arbitrator, and a factory that builds a
-per-query reclaimer. The constructor requires a non-empty tag and
-non-null allocator, arbitrator, and reclaimerFactory; the resource is
-immutable once constructed:
+per-query reclaimer. Only the tag is required. The *Options* constructor
+accepts a null part and gives it this meaning:
+
+* No allocator: the resource is accounting-only. Its memory is allocated
+  outside Velox and charged to its pools with *reportExternalAllocation()*.
+  Its pools have no allocator, and allocate and free calls on them are not
+  supported and throw.
+* No arbitrator: each root pool is granted *maxCapacity* when it is created
+  and can never grow.
+* No reclaimer factory: its pools have no reclaimer and nothing is
+  reclaimed from them.
+
+A missing arbitrator is replaced by a stand-in the resource owns, never by
+the *MemoryManager* default. *hasAllocator()*, *hasArbitrator()* and
+*hasReclaimerFactory()* report which parts were supplied. The five-argument
+constructor requires all parts. The resource is immutable once
+constructed:
 
 .. code-block:: c++
 
   class CustomMemoryResource {
    public:
+    using ReclaimerFactory =
+        std::function<std::unique_ptr<MemoryReclaimer>()>;
+
+    struct Options {
+      std::string tag;
+      int64_t maxCapacity{std::numeric_limits<int64_t>::max()};
+      std::shared_ptr<MemoryAllocator> allocator{nullptr};
+      std::shared_ptr<MemoryArbitrator> arbitrator{nullptr};
+      ReclaimerFactory reclaimerFactory{nullptr};
+    };
+
+    explicit CustomMemoryResource(Options options);
+
     CustomMemoryResource(
         std::string tag,
         std::shared_ptr<MemoryAllocator> allocator,
         std::shared_ptr<MemoryArbitrator> arbitrator,
-        std::function<std::unique_ptr<MemoryReclaimer>()> reclaimerFactory,
+        ReclaimerFactory reclaimerFactory,
         int64_t maxCapacity = std::numeric_limits<int64_t>::max());
 
     const std::string& tag() const;
     int64_t maxCapacity() const;
+    bool hasAllocator() const;
+    bool hasArbitrator() const;
+    bool hasReclaimerFactory() const;
     MemoryAllocator* allocator() const;
     MemoryArbitrator* arbitrator() const;
     std::unique_ptr<MemoryReclaimer> newReclaimer() const;
   };
 
-Each resource carries its own allocator and arbitrator; the default CPU
-allocator and arbitrator on *MemoryManager* are not shared with custom
-resources. Per-tier accounting and capacity decisions stay self-contained,
-which matters when tiers differ in size, latency, alignment, or allocation
+Each resource carries its own arbitrator and, unless it is
+accounting-only, its own allocator; the default CPU allocator and
+arbitrator on *MemoryManager* are not shared with custom resources.
+Per-tier accounting and capacity decisions stay self-contained, which
+matters when tiers differ in size, latency, alignment, or allocation
 failure modes.
 
 Registration
@@ -943,9 +974,11 @@ via *Builder::customPool*:
                       .build();
 
 *addCustomRootPool* invokes *resource->newReclaimer()* to build the
-pool's reclaimer, uses *resource->maxCapacity()* as the pool capacity, and
-backs the pool with *resource->allocator()* and *resource->arbitrator()*.
-The root pool is exposed on *QueryCtx* keyed by tag:
+pool's reclaimer (none if the resource has no reclaimer factory), uses
+*resource->maxCapacity()* as the pool capacity, and backs the pool with
+*resource->allocator()* and *resource->arbitrator()*. A pool of an
+accounting-only resource has no allocator. The root pool is exposed on
+*QueryCtx* keyed by tag:
 
 .. code-block:: c++
 
