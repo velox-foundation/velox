@@ -29,6 +29,7 @@ add_library(
   nimble_encodings
   ALPEncoding.cpp
   ALPRDEncoding.cpp
+  AlpParameterCache.cpp
   ConstantEncoding.cpp
   EncodingSliceFactory.cpp
   FsstEncoding.cpp

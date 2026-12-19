@@ -21,6 +21,7 @@
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/common/tests/NimbleCompare.h"
+#include "velox/dwio/nimble/encodings/AlpParameterCache.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
@@ -334,6 +335,41 @@ TYPED_TEST(ALPEncodingTest, estimatesPeriodicInput) {
   ASSERT_TRUE(layout.child(0));
   ASSERT_EQ(layout.child(0)->encodingType(), nimble::EncodingType::Dictionary);
   EXPECT_NEAR(*result.estimatedSize, encoded.size(), encoded.size() * 0.15);
+}
+
+TYPED_TEST(ALPEncodingTest, parameterCacheKeepsEncodedBytes) {
+  using D = typename TypeParam::data_type;
+  // Runs of two-decimal values, with values ALP cannot represent, so RLE,
+  // Dictionary and ALP all compete and search the same run values and
+  // alphabet more than once.
+  constexpr int kNumValues{600};
+  std::vector<D> values;
+  values.reserve(kNumValues);
+  for (int i = 0; i < kNumValues; ++i) {
+    values.push_back(
+        i % 50 == 0 ? static_cast<D>(1.0 / 3.0)
+                    : static_cast<D>(std::round((i / 3) % 40 * 7.31) / 100));
+  }
+  const auto encode = [&](nimble::AlpParameterCache* cache) {
+    const nimble::Encoding::Options options{
+        .useVarintRowCount = TypeParam::useVarint,
+        .alpParameterCache = cache,
+    };
+    const std::vector<std::pair<nimble::EncodingType, float>> readFactors{
+        {nimble::EncodingType::RLE, 1},
+        {nimble::EncodingType::Dictionary, 1},
+        {nimble::EncodingType::ALP, 1},
+        {nimble::EncodingType::FixedBitWidth, 1},
+        {nimble::EncodingType::Trivial, 1},
+    };
+    auto policy = std::make_unique<nimble::ManualEncodingSelectionPolicy<D>>(
+        readFactors, std::nullopt, std::nullopt, readFactors);
+    return std::string{nimble::EncodingFactory::encode<D>(
+        std::move(policy), values, *this->buffer_, options)};
+  };
+
+  nimble::AlpParameterCache cache;
+  EXPECT_EQ(encode(&cache), encode(/*cache=*/nullptr));
 }
 
 TYPED_TEST(ALPEncodingTest, nullableSelectionAndReplay) {
@@ -804,6 +840,68 @@ TYPED_TEST(ALPEncodingTest, roundTrip) {
 
   for (uint32_t i = 0; i < values.size(); ++i) {
     EXPECT_TRUE(nimble::NimbleCompare<D>::equals(result[i], values[i]));
+  }
+}
+
+TYPED_TEST(ALPEncodingTest, reusedCandidatesFollowTheData) {
+  using D = typename TypeParam::data_type;
+  const auto decimals = [&](int numDecimals, int offset) {
+    nimble::Vector<D> values{this->pool_.get()};
+    for (int i = 0; i < 500; ++i) {
+      values.push_back(
+          static_cast<D>(
+              (i * 37 + offset) % 997 / std::pow(10.0, numDecimals)));
+    }
+    return values;
+  };
+  std::vector<velox::BufferPtr> stringBuffers;
+  const auto stringBufferFactory = [&](uint32_t totalLength) {
+    auto& buffer = stringBuffers.emplace_back(
+        velox::AlignedBuffer::allocate<char>(totalLength, this->pool_.get()));
+    return buffer->template asMutable<void>();
+  };
+  const auto encode = [&](const nimble::Vector<D>& values,
+                          nimble::AlpParameterCache* cache) {
+    const nimble::Encoding::Options options{
+        .useVarintRowCount = TypeParam::useVarint,
+        .alpParameterCache = cache,
+    };
+    return nimble::test::Encoder<nimble::ALPEncoding<D>>::createEncoding(
+        *this->buffer_,
+        values,
+        stringBufferFactory,
+        nimble::CompressionType::Uncompressed,
+        options);
+  };
+  const auto expectRoundTrip = [&](nimble::Encoding& encoding,
+                                   const nimble::Vector<D>& values) {
+    nimble::Vector<D> result(this->pool_.get(), values.size());
+    encoding.materialize(values.size(), result.data());
+    for (uint32_t i = 0; i < values.size(); ++i) {
+      ASSERT_TRUE(nimble::NimbleCompare<D>::equals(result[i], values[i]));
+    }
+  };
+
+  nimble::AlpParameterCache cache{/*maxCandidateReuses=*/8};
+  // A full search of two-decimal values keeps its candidates in the cache.
+  encode(decimals(2, 0), &cache);
+
+  {
+    // Other two-decimal values reuse the candidates.
+    const auto values = decimals(2, 500);
+    const auto reused = encode(values, &cache);
+    expectRoundTrip(*reused, values);
+    EXPECT_EQ(reused->debugString(0), encode(values, nullptr)->debugString(0));
+  }
+  {
+    // Eight-decimal values make every reused candidate, found for two
+    // decimals, store most values as exceptions, so a full search selects the
+    // pair instead.
+    const auto values = decimals(8, 0);
+    const auto searched = encode(values, &cache);
+    expectRoundTrip(*searched, values);
+    EXPECT_EQ(
+        searched->debugString(0), encode(values, nullptr)->debugString(0));
   }
 }
 

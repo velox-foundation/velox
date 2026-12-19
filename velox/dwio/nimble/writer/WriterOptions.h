@@ -565,6 +565,12 @@ struct WriterOptions {
   // replay it on subsequent chunks/stripes, skipping the full encoding
   // selection cascade.
   bool enableEncodingSelectionCache{false};
+
+  /// Times an ALP (exponent, factor) search of a floating-point stream may
+  /// reuse the candidate pairs of the stream's last full search, across chunks
+  /// and stripes, before searching every pair again. 0 searches every pair
+  /// each time. Reuse can select a different pair than a full search.
+  uint32_t alpParameterCandidateReuses{0};
 };
 
 } // namespace facebook::nimble

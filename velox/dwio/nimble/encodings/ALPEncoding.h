@@ -31,6 +31,7 @@
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/AlpParameterCache.h"
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
@@ -62,6 +63,12 @@
 namespace facebook::nimble {
 
 namespace detail::alp {
+
+/// An ALP (exponent, factor) pair and its estimated encoded bits on a sample.
+struct SelectedParameters {
+  AlpParameterCache::Parameters parameters;
+  uint64_t numBits{std::numeric_limits<uint64_t>::max()};
+};
 
 template <typename FloatType>
 inline FloatType toLogical(
@@ -832,11 +839,37 @@ class ALPEncoding final
   // width of the integer range, and each exception its raw bits and its
   // position, priced as the size estimate prices positions over 'rowCount'
   // rows under 'options'. Encoding and size estimation draw the same sample,
-  // so they select the same pair.
+  // so they select the same pair. With 'options.alpParameterCache', a sample
+  // searched before returns the remembered pair, and other samples first
+  // compare the candidates the cache lets them reuse.
   static std::pair<uint8_t, uint8_t> findBestExponentFactor(
       std::span<const cppDataType> values,
       uint32_t rowCount,
       const Encoding::Options& options);
+
+  // Result of searching every pair.
+  struct ParameterSearch {
+    // Pairs compared on the whole sample: the best pair of each of the few
+    // scales with the fewest bits on the search subset.
+    std::vector<AlpParameterCache::Parameters> candidates;
+    // Pair among 'candidates' with the fewest bits on the whole sample.
+    detail::alp::SelectedParameters selected;
+  };
+
+  // Selects the pair for findBestExponentFactor() when 'samples' are not a
+  // remembered search of 'cache': among the candidates 'cache' lets it reuse,
+  // unless they cost clearly more bits than when found, else by
+  // searchExponentFactor(), whose candidates 'cache' then keeps.
+  static AlpParameterCache::Parameters selectExponentFactor(
+      std::span<const cppDataType> samples,
+      uint64_t exceptionBits,
+      AlpParameterCache& cache);
+
+  // Searches every pair for the smallest estimated encoded size of 'samples',
+  // pricing each exception at 'exceptionBits'.
+  static ParameterSearch searchExponentFactor(
+      std::span<const cppDataType> samples,
+      uint64_t exceptionBits);
 
   // Converts a floating-point value to the integer stored by ALP.
   static int64_t encodeValue(double value, int exponent, int factor) {

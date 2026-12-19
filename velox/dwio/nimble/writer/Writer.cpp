@@ -49,6 +49,7 @@
 #include "velox/dwio/nimble/common/SchemaTypes.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/encodings/AlpParameterCache.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryCatalog.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
@@ -779,6 +780,17 @@ class WriterStreamContext : public StreamContext {
     return sharedDictionaryWriter_.get();
   }
 
+  // Returns this stream's ALP parameter cache, created on first use with
+  // 'maxCandidateReuses'. Kept across stripes so that later encodes of the
+  // stream reuse the candidate pairs of its earlier full searches.
+  AlpParameterCache& alpParameterCache(uint32_t maxCandidateReuses) {
+    if (alpParameterCache_ == nullptr) {
+      alpParameterCache_ =
+          std::make_unique<AlpParameterCache>(maxCandidateReuses);
+    }
+    return *alpParameterCache_;
+  }
+
   void setSharedDictionaryWriter(
       std::unique_ptr<SharedDictionaryWriter> writer) const {
     NIMBLE_CHECK_NULL(
@@ -792,6 +804,7 @@ class WriterStreamContext : public StreamContext {
   std::optional<EncodingLayout> encoding_;
   std::optional<SharedDictionaryConfig> sharedDictionaryConfig_;
   mutable std::unique_ptr<SharedDictionaryWriter> sharedDictionaryWriter_;
+  std::unique_ptr<AlpParameterCache> alpParameterCache_;
 };
 
 // Context attached to one FlatMap TypeBuilder node. It carries the per-key
@@ -1121,6 +1134,26 @@ std::string_view encode(
 
   auto encodingOptions = makeEncodingOptions(
       context.options(), encodingScratchBufferPool, encodingBufferPool);
+  AlpParameterCache alpParameterCache;
+  AlpParameterCache* streamAlpParameterCache{nullptr};
+  if constexpr (isFloatingPointType<T>()) {
+    const auto candidateReuses = context.options().alpParameterCandidateReuses;
+    if (candidateReuses > 0) {
+      streamAlpParameterCache = &streamContext(streamData.descriptor())
+                                     .alpParameterCache(candidateReuses);
+    }
+    encodingOptions.alpParameterCache = streamAlpParameterCache != nullptr
+        ? streamAlpParameterCache
+        : &alpParameterCache;
+  }
+  // A stream's cache outlives this encode only to carry its candidate pairs to
+  // the next one. The searches it remembers hold value samples, so they are
+  // dropped when the encode ends instead of staying in memory between stripes.
+  SCOPE_EXIT {
+    if (streamAlpParameterCache != nullptr) {
+      streamAlpParameterCache->clearSearches();
+    }
+  };
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::Writer::encode", &encodingOptions);
 

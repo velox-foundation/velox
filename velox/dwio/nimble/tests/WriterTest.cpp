@@ -570,6 +570,51 @@ void expectRoundTrip(
   }
 }
 
+// With ALP candidate reuse, a float stream written over several stripes, whose
+// precision changes between them, reads back exactly.
+TEST_F(WriterTest, alpCandidateReuseAcrossStripesRoundTrips) {
+  velox::test::VectorMaker maker{leafPool_.get()};
+  std::vector<velox::RowVectorPtr> stripes;
+  for (const double scale : {100.0, 100.0, 1e8, 1e8, 100.0}) {
+    stripes.push_back(maker.rowVector(
+        {"c0"}, {maker.flatVector<double>(500, [scale](auto row) {
+          return static_cast<double>((row * 7'919) % 100'003) / scale;
+        })}));
+  }
+  nimble::WriterOptions options;
+  options.alpParameterCandidateReuses = 32;
+  options.flushPolicyFactory = [] {
+    return std::make_unique<nimble::LambdaFlushPolicy>(
+        /*flushLambda=*/[](auto&) { return true; },
+        /*chunkLambda=*/[](auto&) { return false; });
+  };
+  options.encodingSelectionPolicyCreator =
+      makeEncodingSelectionPolicyCreator(nimble::EncodingType::ALP);
+  std::string file;
+  {
+    nimble::Writer writer(
+        stripes[0]->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    for (const auto& stripe : stripes) {
+      writer.write(stripe);
+    }
+    writer.close();
+  }
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  for (const auto& expected : stripes) {
+    velox::VectorPtr result;
+    ASSERT_TRUE(reader.next(expected->size(), result));
+    ASSERT_EQ(result->size(), expected->size());
+    for (velox::vector_size_t row = 0; row < result->size(); ++row) {
+      EXPECT_TRUE(result->equalValueAt(expected.get(), row, row));
+    }
+  }
+}
+
 TEST_F(WriterTest, subIntSplitTargetsOnlyConfiguredStreams) {
   velox::test::VectorMaker maker{leafPool_.get()};
   auto values = maker.flatVector<int64_t>(
