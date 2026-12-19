@@ -19,14 +19,14 @@ namespace facebook::velox::functions {
 
 VELOX_DECLARE_VECTOR_FUNCTION(
     udf_array_contains,
-    arrayContainsSignatures(),
+    arrayContainsSignatures(/*orderable=*/false),
     makeArrayContains(/*throwOnNestedNull=*/true));
 
 // Internal function only used for testing. This function allows the array to
 // have null elements and considers null as a value, i.e., null == null.
 VELOX_DECLARE_VECTOR_FUNCTION(
     udf_$internal$contains,
-    arrayContainsSignatures(),
+    arrayContainsSignatures(/*orderable=*/false),
     makeArrayContains(/*throwOnNestedNull=*/false));
 
 } // namespace facebook::velox::functions

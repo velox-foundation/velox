@@ -264,10 +264,11 @@ class ArrayContainsFunction : public exec::VectorFunction {
     }
   }
 
-  static std::vector<std::shared_ptr<exec::FunctionSignature>> signatures() {
+  static std::vector<std::shared_ptr<exec::FunctionSignature>> signatures(
+      bool orderable) {
     // array(T), T -> boolean
     return {exec::FunctionSignatureBuilder()
-                .typeVariable("T")
+                .comparableTypeVariable("T", orderable)
                 .returnType("boolean")
                 .argumentType("array(T)")
                 .argumentType("T")
@@ -280,9 +281,9 @@ class ArrayContainsFunction : public exec::VectorFunction {
 
 } // namespace
 
-std::vector<std::shared_ptr<exec::FunctionSignature>>
-arrayContainsSignatures() {
-  return ArrayContainsFunction::signatures();
+std::vector<std::shared_ptr<exec::FunctionSignature>> arrayContainsSignatures(
+    bool orderable) {
+  return ArrayContainsFunction::signatures(orderable);
 }
 
 std::unique_ptr<exec::VectorFunction> makeArrayContains(
