@@ -21,6 +21,8 @@
 #include <gmock/gmock.h>
 
 #include "folly/OperationCancelled.h"
+#include "folly/ScopeGuard.h"
+#include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/synchronization/Baton.h"
 #include "folly/synchronization/EventCount.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -36,6 +38,8 @@
 #include "velox/exec/DefaultOutputBufferManager.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/ExchangeTransportRegistry.h"
+#include "velox/exec/OperatorTraceReader.h"
+#include "velox/exec/OperatorType.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Spill.h"
 #include "velox/exec/Spiller.h"
@@ -46,6 +50,7 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
+#include "velox/exec/trace/TraceUtil.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorAssertions.h"
 
@@ -3050,6 +3055,154 @@ DEBUG_ONLY_TEST_F(TaskTest, resumeAfterTaskFinish) {
   ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
   task.reset();
   TaskMonitor::waitForAllTasksDeleted();
+}
+
+DEBUG_ONLY_TEST_F(TaskTest, lateHashBuild) {
+  auto probe = makeNamedRowVector("t_key", makeFlatIdentityVector<int32_t>(3));
+  auto build = makeNamedRowVector("u_key", makeFlatIdentityVector<int32_t>(3));
+  PlanBuilder builder;
+  core::PlanNodeId joinId;
+  auto plan = builder.newPlan()
+                  .values(probe)
+                  .hashJoin(
+                      "t_key = u_key",
+                      builder.newPlan()
+                          .values({build}, /*parallelizable=*/true)
+                          .planNode(),
+                      {"t_key", "u_key"})
+                  .capturePlanNodeId(joinId)
+                  .partitionedOutput({}, 1)
+                  .planFragment();
+
+  // Keep the second build peer queued while the first is in noMoreInput.
+  folly::CPUThreadPoolExecutor executor(1);
+  auto task = Task::create(
+      "lateHashBuild",
+      std::move(plan),
+      0,
+      core::QueryCtx::create(&executor),
+      Task::ExecutionMode::kParallel,
+      exec::Consumer{});
+  std::weak_ptr<Task> weakTask = task;
+  std::weak_ptr<core::QueryCtx> weakQueryCtx = task->queryCtx();
+  std::weak_ptr<Driver> weakDriver;
+  folly::Baton<> buildBlocked;
+  folly::Baton<> stateMoved;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal::noMoreInput",
+      std::function<void(Operator*)>([&](Operator* op) {
+        if (op->operatorType() != OperatorType::kHashBuild ||
+            buildBlocked.ready()) {
+          return;
+        }
+        weakDriver = op->operatorCtx()->driver()->weak_from_this();
+        buildBlocked.post();
+        EXPECT_TRUE(stateMoved.try_wait_for(std::chrono::seconds(10)));
+        EXPECT_EQ(task->state(), TaskState::kFinished);
+      }));
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Task::terminate",
+      std::function<void(Task*)>([&](Task* terminatingTask) {
+        // Let the build peer arrive after the task moved out its barriers.
+        if (terminatingTask == task.get()) {
+          stateMoved.post();
+        }
+      }));
+
+  {
+    SCOPE_EXIT {
+      executor.join();
+    };
+    task->start(2);
+    EXPECT_TRUE(buildBlocked.try_wait_for(std::chrono::seconds(10)));
+    task->testingFinish();
+  }
+
+  EXPECT_EQ(task->state(), TaskState::kFinished);
+  EXPECT_FALSE(task->error());
+  EXPECT_FALSE(task->getCancellationToken().isCancellationRequested());
+  EXPECT_EQ(task->numFinishedDrivers(), task->numTotalDrivers());
+  task.reset();
+  EXPECT_TRUE(weakTask.expired());
+  EXPECT_TRUE(weakDriver.expired());
+  EXPECT_TRUE(weakQueryCtx.expired());
+
+  // Drain a stranded barrier on failure so the fixture can tear down.
+  if (auto retainedTask = weakTask.lock()) {
+    auto driver = weakDriver.lock();
+    ASSERT_NE(driver, nullptr);
+    std::vector<ContinuePromise> promises;
+    std::vector<std::shared_ptr<Driver>> peers;
+    ASSERT_TRUE(retainedTask->allPeersArrived(
+        joinId, driver.get(), nullptr, promises, peers));
+    for (auto& promise : promises) {
+      promise.setValue();
+    }
+  }
+}
+
+DEBUG_ONLY_TEST_F(TaskTest, lateProbeClose) {
+  auto probe = makeNamedRowVector("t_key", makeFlatIdentityVector<int32_t>(3));
+  auto build = makeNamedRowVector("u_key", makeFlatIdentityVector<int32_t>(3));
+  PlanBuilder builder;
+  core::PlanNodeId joinId;
+  auto plan = builder.newPlan()
+                  .values(probe)
+                  .hashJoin(
+                      "t_key = u_key",
+                      builder.newPlan().values(build).planNode(),
+                      {"t_key", "u_key"},
+                      core::JoinType::kRight)
+                  .capturePlanNodeId(joinId)
+                  .limit(0, 1, /*isPartial=*/true)
+                  .localPartition({})
+                  .limit(0, 1, /*isPartial=*/false)
+                  .planNode();
+
+  // Finish the output pipeline between the probe's running check and its
+  // non-blocking barrier arrival. The probe must still finish its trace.
+  auto traceDir = TempDirectoryPath::create();
+  std::string probeDir;
+  folly::Baton<> probeClosing;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal::noMoreInput",
+      std::function<void(Operator*)>([&](Operator* op) {
+        if (op->operatorType() == OperatorType::kCallbackSink) {
+          EXPECT_TRUE(probeClosing.try_wait_for(std::chrono::seconds(10)));
+        }
+      }));
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::HashProbe::close::beforeBarrier",
+      std::function<void(Driver*)>([&](Driver* driver) {
+        const auto& task = driver->task();
+        auto finished = task->taskCompletionFuture();
+        probeClosing.post();
+        EXPECT_TRUE(std::move(finished).wait(std::chrono::seconds(10)));
+        EXPECT_EQ(task->state(), TaskState::kFinished);
+        const auto taskDir = trace::getTaskTraceDirectory(
+            traceDir->getPath(), task->queryCtx()->queryId(), task->taskId());
+        probeDir = trace::getOpTraceDirectory(
+            taskDir,
+            joinId,
+            driver->driverCtx()->pipelineId,
+            driver->driverCtx()->driverId);
+      }));
+
+  AssertQueryBuilder(plan)
+      .queryCtx(core::QueryCtx::create(driverExecutor_.get()))
+      .maxDrivers(1)
+      .config(core::QueryConfig::kParallelOutputJoinBuildRowsEnabled, true)
+      .config(core::QueryConfig::kQueryTraceEnabled, true)
+      .config(core::QueryConfig::kQueryTraceDir, traceDir->getPath())
+      .config(core::QueryConfig::kQueryTraceMaxBytes, 1 << 20)
+      .config(core::QueryConfig::kQueryTraceTaskRegExp, ".*")
+      .config(core::QueryConfig::kQueryTraceNodeId, joinId)
+      .assertTypeAndNumRows(plan->outputType(), 1);
+
+  ASSERT_FALSE(probeDir.empty());
+  const auto summary =
+      trace::OperatorTraceSummaryReader(probeDir, pool()).read();
+  EXPECT_EQ(summary.opType, OperatorType::kHashProbe);
 }
 
 DEBUG_ONLY_TEST_F(TaskTest, serialLongRunningOperatorInTaskReclaimerAbort) {

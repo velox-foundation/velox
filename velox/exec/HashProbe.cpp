@@ -2442,6 +2442,9 @@ void HashProbe::close() {
       }
     } else {
       std::vector<std::shared_ptr<Driver>> peers;
+      TestValue::adjust(
+          "facebook::velox::exec::HashProbe::close::beforeBarrier",
+          operatorCtx_->driver());
       const bool allArrived = canSpill()
           ? task->allPeersArrivedAndFinishPeer(
                 planNodeId(), operatorCtx_->driver(), nullptr, promises_, peers)
