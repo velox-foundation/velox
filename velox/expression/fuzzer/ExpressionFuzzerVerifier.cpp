@@ -426,6 +426,21 @@ void ExpressionFuzzerVerifier::go() {
     auto [inputTestCases, inputRowMetadata] =
         generateInput(inputType, *vectorFuzzer_, inputGenerators);
     totalTestCases += inputTestCases.size();
+    // Check the actual vectors after encoding and before the two evaluators
+    // can agree on the same invalid input.
+    std::vector<const InputValidator*> validators;
+    for (size_t column = 0; column < inputGenerators.size(); ++column) {
+      if (auto* validator = dynamic_cast<const InputValidator*>(
+              inputGenerators[column].get())) {
+        validator->validatePlan(plans);
+        validators.push_back(validator);
+        for (const auto& input : inputTestCases) {
+          validator->validateInput(
+              inputType->nameOf(column), *input.inputVector->childAt(column));
+        }
+      }
+    }
+
     for (auto j = 0; j < inputTestCases.size(); ++j) {
       VLOG(1) << "Input test case " << j << ": ";
       exec::test::logVectors({inputTestCases[j].inputVector});
@@ -452,6 +467,10 @@ void ExpressionFuzzerVerifier::go() {
             inputRowMetadata);
       }
       throw;
+    }
+
+    for (const auto* validator : validators) {
+      validator->validateEvaluation();
     }
 
     // If both paths threw compatible exceptions, we add a try() function to
@@ -493,6 +512,9 @@ void ExpressionFuzzerVerifier::go() {
       LOG(INFO)
           << "Both paths failed with compatible exceptions. Retrying expression using try().";
       retryWithTry(plans, inputsToRetry, resultVectors, inputRowMetadata);
+      for (const auto* validator : validators) {
+        validator->validateEvaluation();
+      }
     }
 
     LOG(INFO) << "==============================> Done with iteration " << i;

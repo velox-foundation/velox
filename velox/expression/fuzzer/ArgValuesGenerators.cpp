@@ -16,13 +16,16 @@
 
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
 
+#include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 #include "velox/common/fuzzer/ConstrainedGenerators.h"
 #include "velox/common/fuzzer/Utils.h"
 #include "velox/core/Expressions.h"
 #include "velox/functions/prestosql/S2CellOperations.h"
 #include "velox/functions/prestosql/types/JsonType.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 namespace facebook::velox::fuzzer {
@@ -780,6 +783,204 @@ std::vector<core::TypedExprPtr> LevenshteinArgValuesGenerator::generate(
     inputExpressions.emplace_back(column(2));
   }
   return inputExpressions;
+}
+
+namespace {
+// SetConstrainedGenerator samples uniformly from its set. Apply the
+// configured null ratio independently of the number of patterns.
+class NullableSetGenerator : public SetConstrainedGenerator {
+ public:
+  NullableSetGenerator(
+      size_t seed,
+      const TypePtr& type,
+      const std::vector<variant>& values,
+      double nullRatio)
+      : SetConstrainedGenerator(seed, type, values) {
+    nullRatio_ = nullRatio;
+  }
+
+  variant generate() override {
+    if (coinToss(rng_, nullRatio_)) {
+      return variant::null(type_->kind());
+    }
+    return SetConstrainedGenerator::generate();
+  }
+};
+
+class RegexPatternGenerator final : public NullableSetGenerator,
+                                    public InputValidator {
+ public:
+  RegexPatternGenerator(
+      size_t seed,
+      const CallableSignature& signature,
+      const std::string& subject,
+      RegexArgValuesGenerator::LimitCounter limitCounter,
+      const std::string& name,
+      const std::vector<variant>& patterns,
+      double nullRatio)
+      : NullableSetGenerator(seed, VARCHAR(), patterns, nullRatio),
+        function_(signature.name),
+        arity_(signature.args.size()),
+        subject_(subject),
+        limitCounter_(limitCounter),
+        initialCount_(limitCounter ? limitCounter() : 0),
+        name_(name),
+        patterns_(patterns) {}
+
+  void validateInput(const std::string& name, const BaseVector& input)
+      const override {
+    VELOX_CHECK_EQ(
+        name, name_, "Regex pattern generator bound to the wrong field");
+    VELOX_CHECK_EQ(input.typeKind(), TypeKind::VARCHAR);
+    DecodedVector decoded(input);
+    for (vector_size_t row = 0; row < input.size(); ++row) {
+      if (decoded.isNullAt(row)) {
+        continue;
+      }
+      const auto key = decoded.valueAt<StringView>(row);
+      VELOX_CHECK(
+          std::any_of(
+              patterns_.begin(),
+              patterns_.end(),
+              [&](const variant& pattern) {
+                return key == StringView(pattern.value<std::string>());
+              }),
+          "Regex pattern outside the declared pool for {} at row {}",
+          name,
+          row);
+    }
+  }
+
+  void validatePlan(
+      const std::vector<core::TypedExprPtr>& plans) const override {
+    // A field can occur in several trees through expression reuse. Check every
+    // distinct consumer, even if the two pattern pools are identical.
+    auto pending = plans;
+    std::unordered_set<const core::ITypedExpr*> seen;
+    bool found = false;
+    while (!pending.empty()) {
+      auto expr = pending.back();
+      pending.pop_back();
+      if (!seen.insert(expr.get()).second) {
+        continue;
+      }
+      const auto& args = expr->inputs();
+      pending.insert(pending.end(), args.begin(), args.end());
+      if (auto lambda =
+              dynamic_cast<const core::LambdaTypedExpr*>(expr.get())) {
+        pending.push_back(lambda->body());
+      }
+      auto call = dynamic_cast<const core::CallTypedExpr*>(expr.get());
+      if (!call || args.size() < 2 ||
+          (call->name() != "regexp_instr" &&
+           call->name() != "regexp_replace")) {
+        continue;
+      }
+      auto subject =
+          dynamic_cast<const core::FieldAccessTypedExpr*>(args[0].get());
+      auto pattern =
+          dynamic_cast<const core::FieldAccessTypedExpr*>(args[1].get());
+      const bool usesSubject = subject && subject->name() == subject_;
+      const bool usesPattern = pattern && pattern->name() == name_;
+      if (usesSubject || usesPattern) {
+        VELOX_CHECK(
+            usesSubject && usesPattern && call->name() == function_ &&
+                args.size() == arity_,
+            "Wrong regex call binding for pattern field {}",
+            name_);
+        found = true;
+      }
+    }
+    VELOX_CHECK(found, "No regex call for pattern field {}", name_);
+  }
+
+  void validateEvaluation() const override {
+    // Evaluation runs synchronously. TRY may have consumed every error.
+    if (limitCounter_) {
+      VELOX_CHECK_EQ(
+          limitCounter_(),
+          initialCount_,
+          "Spark regex compilation limit exceeded during expression evaluation");
+    }
+  }
+
+ private:
+  const std::string function_;
+  const size_t arity_;
+  const std::string subject_;
+  const RegexArgValuesGenerator::LimitCounter limitCounter_;
+  const uint64_t initialCount_;
+  const std::string name_;
+  const std::vector<variant> patterns_;
+};
+} // namespace
+
+RegexArgValuesGenerator::PatternSelection
+RegexArgValuesGenerator::selectPatterns(FuzzerGenerator& rng) const {
+  std::vector<variant> patterns{
+      "[a-z]+", "[0-9]+", "abc", "a", "^abc", "c$", "(ab)+", "a|b"};
+  std::shuffle(patterns.begin(), patterns.end(), rng);
+  if (maxCompiledRegexes_ == 0 || coinToss(rng, 0.5)) {
+    return {true, {patterns.front()}};
+  }
+  // Both batches must draw from the same bounded set.
+  patterns.resize(std::min<uint64_t>(4, maxCompiledRegexes_));
+  return {false, std::move(patterns)};
+}
+
+std::vector<core::TypedExprPtr> RegexArgValuesGenerator::generate(
+    const CallableSignature& signature,
+    const VectorFuzzer::Options& options,
+    FuzzerGenerator& rng,
+    ExpressionFuzzerState& state) {
+  VELOX_CHECK_GE(signature.args.size(), 2);
+  VELOX_CHECK_LE(signature.args.size(), 4);
+
+  std::vector<core::TypedExprPtr> inputs;
+  const auto addColumn = [&](const std::vector<variant>& values) {
+    const auto& type = signature.args[inputs.size()];
+    state.inputRowNames_.push_back(
+        fmt::format("c{}", state.inputRowTypes_.size()));
+    state.inputRowTypes_.push_back(type);
+    const auto seed = rand<uint32_t>(rng);
+    if (inputs.size() == 1) {
+      state.customInputGenerators_.push_back(
+          std::make_shared<RegexPatternGenerator>(
+              seed,
+              signature,
+              state.inputRowNames_[state.inputRowNames_.size() - 2],
+              limitCounter_,
+              state.inputRowNames_.back(),
+              values,
+              options.nullRatio));
+    } else {
+      state.customInputGenerators_.push_back(
+          std::make_shared<NullableSetGenerator>(
+              seed, type, values, options.nullRatio));
+    }
+    inputs.push_back(
+        std::make_shared<core::FieldAccessTypedExpr>(
+            type, state.inputRowNames_.back()));
+  };
+
+  addColumn({"!abc123", "!!!", "éabc", "abc abc", "123", ""});
+  const auto [literal, patterns] = selectPatterns(rng);
+  VELOX_CHECK(!patterns.empty());
+  if (literal) {
+    inputs.push_back(
+        std::make_shared<core::ConstantTypedExpr>(
+            signature.args[1], patterns.front()));
+  } else {
+    VELOX_CHECK_LE(patterns.size(), maxCompiledRegexes_);
+    addColumn(patterns);
+  }
+  if (signature.args.size() >= 3) {
+    addColumn({"X", ""});
+  }
+  if (signature.args.size() == 4) {
+    addColumn({1, 2, 4, 10});
+  }
+  return inputs;
 }
 
 } // namespace facebook::velox::fuzzer

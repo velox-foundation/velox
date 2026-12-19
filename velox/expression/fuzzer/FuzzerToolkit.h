@@ -45,6 +45,19 @@ struct SignatureTemplate {
   std::unordered_set<std::string> typeVariables;
 };
 
+/// Optional checks for a custom input generator whose contract extends
+/// beyond a single generated value. Violations are fuzzer failures even if
+/// both evaluators agree on the same exception.
+class InputValidator {
+ public:
+  virtual ~InputValidator() = default;
+  virtual void validateInput(const std::string& name, const BaseVector& input)
+      const = 0;
+  virtual void validatePlan(
+      const std::vector<core::TypedExprPtr>& plans) const = 0;
+  virtual void validateEvaluation() const = 0;
+};
+
 struct InputTestCase {
   RowVectorPtr inputVector;
   SelectivityVector activeRows;

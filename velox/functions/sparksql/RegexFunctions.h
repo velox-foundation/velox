@@ -21,6 +21,10 @@
 
 namespace facebook::velox::functions::sparksql {
 
+/// Number of dynamic regexp_instr and regexp_replace lookups rejected by
+/// the cache limit on this thread, including errors suppressed by TRY.
+uint64_t regexCacheLimitExceededCount();
+
 // These functions delegate to the RE2-based implementations in
 // lib/Re2Functions.h, but check to ensure that syntax that has different
 // semantics between Spark (which uses java.util.regex) and RE2 throws an

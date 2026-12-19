@@ -22,11 +22,13 @@
 #include <unordered_set>
 #include <vector>
 
+#include "velox/core/QueryConfig.h"
 #include "velox/exec/fuzzer/ReferenceQueryRunner.h"
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
 #include "velox/expression/fuzzer/FuzzerRunner.h"
 #include "velox/expression/fuzzer/SparkSpecialFormSignatureGenerator.h"
 #include "velox/functions/prestosql/fuzzer/FloorCeilRoundArgTypesGenerator.h"
+#include "velox/functions/sparksql/RegexFunctions.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/fuzzer/AddSubtractArgTypesGenerator.h"
 #include "velox/functions/sparksql/fuzzer/DivideArgTypesGenerator.h"
@@ -49,6 +51,7 @@ DEFINE_int64(
 using facebook::velox::fuzzer::ArgValuesGenerator;
 using facebook::velox::fuzzer::FuzzerRunner;
 using facebook::velox::fuzzer::LevenshteinArgValuesGenerator;
+using facebook::velox::fuzzer::RegexArgValuesGenerator;
 
 int main(int argc, char** argv) {
   facebook::velox::functions::sparksql::registerFunctions("");
@@ -65,10 +68,6 @@ int main(int argc, char** argv) {
   // rlike, md5 and upper
   std::unordered_set<std::string> skipFunctions = {
       "regexp_extract",
-      // https://github.com/facebookincubator/velox/issues/8438
-      "regexp_replace",
-      // https://github.com/facebookincubator/velox/issues/17697
-      "regexp_instr",
       "rlike",
       "chr",
       "replace",
@@ -133,9 +132,14 @@ int main(int argc, char** argv) {
           {"try_make_timestamp_ntz",
            std::make_shared<MakeTimestampArgTypesGenerator>()}};
 
+  auto regexGenerator = std::make_shared<RegexArgValuesGenerator>(
+      facebook::velox::core::QueryConfig(queryConfigs).exprMaxCompiledRegexes(),
+      facebook::velox::functions::sparksql::regexCacheLimitExceededCount);
   std::unordered_map<std::string, std::shared_ptr<ArgValuesGenerator>>
       argValuesGenerators = {
-          {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()}};
+          {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()},
+          {"regexp_instr", regexGenerator},
+          {"regexp_replace", regexGenerator}};
 
   std::shared_ptr<ReferenceQueryRunner> referenceQueryRunner{nullptr};
   return FuzzerRunner::run(

@@ -46,6 +46,9 @@ Expected<RE2*> ReCache::tryFindOrCompile(const StringView& pattern) {
   }
 
   if (cache_.size() >= maxCompiledRegexes_) {
+    if (onLimitExceeded_) {
+      onLimitExceeded_();
+    }
     return folly::makeUnexpected(
         Status::UserError("Max number of regex reached"));
   }

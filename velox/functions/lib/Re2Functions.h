@@ -259,8 +259,11 @@ namespace detail {
 // more CPU time to compile a regex vs. evaluate it.
 class ReCache {
  public:
-  explicit ReCache(uint64_t maxCompiledRegexes)
-      : maxCompiledRegexes_(maxCompiledRegexes) {}
+  explicit ReCache(
+      uint64_t maxCompiledRegexes,
+      void (*onLimitExceeded)() noexcept = nullptr)
+      : maxCompiledRegexes_(maxCompiledRegexes),
+        onLimitExceeded_(onLimitExceeded) {}
 
   void setMaxCompiledRegexes(uint64_t maxCompiledRegexes) {
     maxCompiledRegexes_ = maxCompiledRegexes;
@@ -273,6 +276,7 @@ class ReCache {
  private:
   folly::F14FastMap<std::string, std::unique_ptr<RE2>> cache_;
   uint64_t maxCompiledRegexes_;
+  void (*onLimitExceeded_)() noexcept;
 };
 
 } // namespace detail
