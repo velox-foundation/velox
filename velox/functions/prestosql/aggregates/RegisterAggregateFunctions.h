@@ -23,12 +23,11 @@ namespace facebook::velox::aggregate::prestosql {
 /// @param prefix Prefix for the aggregate functions.
 /// @param withCompanionFunctions Also register companion functions, defaults
 /// to true.
-/// @param onlyPrestoSignatures Register only function signatures
-/// that are compatible with Presto.
+/// @param overwrite Replace existing registrations with the same name,
+/// defaults to true.
 void registerAllAggregateFunctions(
     const std::string& prefix = "",
     bool withCompanionFunctions = true,
-    bool onlyPrestoSignatures = false,
     bool overwrite = true);
 
 /// Register internal aggregation functions only for testing. Internal
