@@ -63,5 +63,8 @@ inline constexpr std::string_view kInvalidIndexOfZero =
     "SPARK:INVALID_INDEX_OF_ZERO";
 inline constexpr std::string_view kInvalidTimezone = "SPARK:INVALID_TIMEZONE";
 inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
+/// For decimal overflow, Spark suggests disabling ANSI mode to return NULL.
+inline constexpr std::string_view kNumericValueOutOfRangeWithSuggestion =
+    "SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code
