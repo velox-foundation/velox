@@ -3667,6 +3667,82 @@ TEST_F(ClusterIndexTest, preloadIndexDecodesEveryPartition) {
   EXPECT_EQ(keyStreamIoStats_->rawBytesRead(), bytesAfterPreload);
 }
 
+TEST_F(ClusterIndexTest, loadedChunkBounds) {
+  auto encoded0 = encodeKeyStream({{"ccc"}});
+  auto encoded1 = encodeKeyStream({{"fff"}});
+  auto encoded2 = encodeKeyStream({{"iii"}});
+  const auto size0 = static_cast<uint32_t>(encoded0.data.size());
+  const auto size1 = static_cast<uint32_t>(encoded1.data.size());
+  const auto size2 = static_cast<uint32_t>(encoded2.data.size());
+  const std::vector<Stripe> stripes = {
+      createStripeWithKeys(
+          {.streamOffset = 0,
+           .streamSize = size0,
+           .stream = {.numChunks = 1, .chunkRows = {1}, .chunkOffsets = {0}},
+           .chunkKeys = {"ccc"}}),
+      createStripeWithKeys(
+          {.streamOffset = size0,
+           .streamSize = size1,
+           .stream = {.numChunks = 1, .chunkRows = {1}, .chunkOffsets = {0}},
+           .chunkKeys = {"fff"}}),
+      createStripeWithKeys(
+          {.streamOffset = size0 + size1,
+           .streamSize = size2,
+           .stream = {.numChunks = 1, .chunkRows = {1}, .chunkOffsets = {0}},
+           .chunkKeys = {"iii"}})};
+  // Partition 0 holds stripes 0 and 1, and partition 1 holds stripe 2.
+  const auto indexBuffers = createTestClusterIndex(
+      {"key_col"}, "aaa", stripes, /*stripeGroups=*/{2, 1});
+  const auto keyStreamData = encoded0.data + encoded1.data + encoded2.data;
+
+  // Lazy index: partitions start unloaded, so loadedChunkBounds() returns
+  // std::nullopt without performing any I/O.
+  {
+    auto lazyIndex = createClusterIndex(
+        indexBuffers,
+        createKeyStreamFile(keyStreamData),
+        /*pinIndex=*/false,
+        /*preloadIndex=*/false);
+    const auto bytesBefore = keyStreamIoStats_->rawBytesRead();
+    EXPECT_EQ(lazyIndex->loadedChunkBounds(), std::nullopt);
+    EXPECT_EQ(keyStreamIoStats_->rawBytesRead(), bytesBefore);
+
+    // Loading only partition 0 still leaves partition 1 unloaded.
+    lazyIndex->lookup(*IndexLookup::LookupRequest::pointLookup({"ccc"}));
+    EXPECT_EQ(lazyIndex->loadedChunkBounds(), std::nullopt);
+
+    // Once partition 1 is also loaded, all chunk bounds are returned in order.
+    lazyIndex->lookup(*IndexLookup::LookupRequest::pointLookup({"iii"}));
+    const auto bounds = lazyIndex->loadedChunkBounds();
+    ASSERT_TRUE(bounds.has_value());
+    ASSERT_EQ(bounds->size(), 3);
+    EXPECT_EQ((*bounds)[0].lastKey, "ccc");
+    EXPECT_EQ((*bounds)[0].endRow, 1);
+    EXPECT_EQ((*bounds)[1].lastKey, "fff");
+    EXPECT_EQ((*bounds)[1].endRow, 2);
+    EXPECT_EQ((*bounds)[2].lastKey, "iii");
+    EXPECT_EQ((*bounds)[2].endRow, 3);
+  }
+
+  // Preloaded index: all partitions are loaded at construction.
+  {
+    auto preloadedIndex = createClusterIndex(
+        indexBuffers,
+        createKeyStreamFile(keyStreamData),
+        /*pinIndex=*/true,
+        /*preloadIndex=*/true);
+    const auto bounds = preloadedIndex->loadedChunkBounds();
+    ASSERT_TRUE(bounds.has_value());
+    ASSERT_EQ(bounds->size(), 3);
+    EXPECT_EQ((*bounds)[0].lastKey, "ccc");
+    EXPECT_EQ((*bounds)[0].endRow, 1);
+    EXPECT_EQ((*bounds)[1].lastKey, "fff");
+    EXPECT_EQ((*bounds)[1].endRow, 2);
+    EXPECT_EQ((*bounds)[2].lastKey, "iii");
+    EXPECT_EQ((*bounds)[2].endRow, 3);
+  }
+}
+
 TEST_F(ClusterIndexTest, preloadIndexRequiresPinIndex) {
   // IndexLookup::Options::validate() must reject preloadIndex=true when
   // pinIndex=false, because non-pinned chunks would be evicted on first
