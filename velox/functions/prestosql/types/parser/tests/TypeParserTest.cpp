@@ -226,6 +226,8 @@ TEST_F(TypeParserTest, rowType) {
       *parseType("row(\"12 tb\" bigint,b bigint,c bigint)"),
       *ROW({"12 tb", "b", "c"}, {BIGINT(), BIGINT(), BIGINT()}));
 
+  ASSERT_EQ(*parseType("row(\"a\"\"b\" bigint)"), *ROW({"a\"b"}, {BIGINT()}));
+
   ASSERT_EQ(
       *parseType(
           "row(\"a\" bigint, \"b\" array(varchar), "
