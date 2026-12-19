@@ -169,17 +169,32 @@ std::unique_ptr<cudf::table> toCudfTable(
       .timestampTimeZone = timestampTimeZone,
       .exportVarbinaryAsString = true,
       .useDecimalTypeWidth = true};
+  RowVectorPtr arrowInput = veloxTable;
+  // Materialize wrapped arrays before export, including constant-null arrays.
+  std::vector<VectorPtr> children;
+  for (column_index_t i = 0; i < veloxTable->childrenSize(); ++i) {
+    const auto& child = veloxTable->childAt(i);
+    if (child && child->typeKind() == TypeKind::ARRAY &&
+        (child->isConstantEncoding() ||
+         child->encoding() == VectorEncoding::Simple::DICTIONARY)) {
+      if (children.empty()) {
+        children = veloxTable->children();
+      }
+      children[i] = BaseVector::copy(*child, pool);
+    }
+  }
+  if (!children.empty()) {
+    arrowInput = std::make_shared<RowVector>(
+        pool,
+        veloxTable->type(),
+        veloxTable->nulls(),
+        veloxTable->size(),
+        std::move(children));
+  }
   ArrowArray arrowArray;
-  exportToArrow(
-      std::dynamic_pointer_cast<facebook::velox::BaseVector>(veloxTable),
-      arrowArray,
-      pool,
-      arrowOptions);
+  exportToArrow(arrowInput, arrowArray, pool, arrowOptions);
   ArrowSchema arrowSchema;
-  exportToArrow(
-      std::dynamic_pointer_cast<facebook::velox::BaseVector>(veloxTable),
-      arrowSchema,
-      arrowOptions);
+  exportToArrow(arrowInput, arrowSchema, arrowOptions);
   auto tbl =
       cudf::from_arrow(&arrowSchema, &arrowArray, stream, withTempMr(mr));
 
