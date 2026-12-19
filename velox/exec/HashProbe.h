@@ -15,8 +15,10 @@
  */
 #pragma once
 
+#include <optional>
 #include <string_view>
 
+#include "velox/common/base/BloomFilterBypassPolicy.h"
 #include "velox/exec/HashBuild.h"
 #include "velox/exec/HashTable.h"
 #include "velox/exec/Operator.h"
@@ -432,12 +434,8 @@ class HashProbe : public Operator {
   // Channel of probe keys in 'input_'.
   std::vector<column_index_t> keyChannels_;
 
-  // Build-side Bloom filter bypass configuration, state, and metrics.
-  const int32_t bypassBloomFilterMinRows_;
-  const int32_t bypassBloomFilterMinPct_;
-  bool bypassBloomFilter_;
-  uint64_t bloomFilterSampledRows_{0};
-  uint64_t bloomFilterSampleAcceptedRows_{0};
+  // Empty when build-side Bloom filtering is disabled or bypassed.
+  std::optional<BloomFilterBypassPolicy> bloomFilterPolicy_;
 
   // True if the join can become a no-op starting with the next batch of input.
   bool canReplaceWithDynamicFilter_{false};

@@ -57,6 +57,16 @@ const auto& columnMappingModeNames() {
 VELOX_DEFINE_ENUM_NAME(FileFormat, fileFormatNames);
 VELOX_DEFINE_ENUM_NAME(ColumnMappingMode, columnMappingModeNames);
 
+bool AdvisoryBloomFilterOptions::isEligible(
+    const velox::common::ScanSpec& field) const {
+  const auto* bloom =
+      dynamic_cast<const velox::common::BigintValuesUsingBloomFilter*>(
+          field.filter());
+  return bloom && bloom == filter.get() && !bloom->hasExactFilter() &&
+      minRows > 0 && passPercent > 0 && passPercent <= 100 &&
+      field.projectOut() && !field.hasTransform();
+}
+
 FileFormat toFileFormat(std::string_view s) {
   if (s == "alpha") {
     return FileFormat::NIMBLE;

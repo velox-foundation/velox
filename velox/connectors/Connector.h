@@ -385,6 +385,16 @@ class DataSource {
       column_index_t outputChannel,
       const std::shared_ptr<common::Filter>& filter) = 0;
 
+  /// Adds a dynamic filter that the connector may stop applying to rows.
+  /// A downstream operator must enforce the corresponding predicate.
+  virtual void addAdvisoryDynamicFilter(
+      column_index_t outputChannel,
+      const common::FilterPtr& filter,
+      uint64_t /* minRows */,
+      uint32_t /* passPercent */) {
+    addDynamicFilter(outputChannel, filter);
+  }
+
   /// Returns the number of input bytes processed so far.
   virtual uint64_t getCompletedBytes() = 0;
 

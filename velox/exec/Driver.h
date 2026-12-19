@@ -34,6 +34,7 @@
 #include "velox/exec/BlockingReason.h"
 #include "velox/exec/PartitionedOutputFactory.h"
 #include "velox/exec/trace/TraceCtx.h"
+#include "velox/type/Filter.h"
 
 namespace facebook::velox::exec {
 
@@ -355,9 +356,59 @@ class OpCallStatus {
 };
 
 struct PushdownFilters {
-  /// Keep a single instance across drivers so that we do not need to repeatedly
-  /// merge them in different drivers.
-  folly::F14FastMap<column_index_t, common::FilterPtr> filters;
+  struct Binding {
+    common::FilterPtr filter;
+    // Node version at the last change to this channel.
+    uint64_t version{0};
+    // Only the original, unmerged filter may be advisory.
+    bool advisory{false};
+  };
+
+  /// One cursor per data source. The caller holds the node lock and starts
+  /// with a fresh cursor whenever the data source is replaced.
+  class Cursor {
+   public:
+    template <typename Install>
+    void forEachChanged(
+        const PushdownFilters& filters,
+        bool allowAdvisory,
+        Install&& install) {
+      const bool modeChanged = allowAdvisory != allowAdvisory_;
+      if (version_ == filters.version && !modeChanged) {
+        return;
+      }
+      for (const auto channel : filters.dynamicFilteredColumns) {
+        const auto& binding = filters.binding(channel);
+        if (binding.version > version_ || (binding.advisory && modeChanged)) {
+          install(channel, binding.filter, allowAdvisory && binding.advisory);
+        }
+      }
+      version_ = filters.version;
+      allowAdvisory_ = allowAdvisory;
+    }
+
+   private:
+    uint64_t version_{0};
+    bool allowAdvisory_{false};
+  };
+
+  void mergeFilter(
+      column_index_t channel,
+      const common::FilterPtr& filter,
+      bool advisory = false) {
+    auto& binding = bindings_[channel];
+    const bool unmerged = !binding.filter;
+    common::Filter::merge(filter, binding.filter);
+    binding.advisory = advisory && unmerged;
+    binding.version = ++version;
+  }
+
+  const Binding& binding(column_index_t channel) const {
+    return bindings_.at(channel);
+  }
+
+  /// Incremented as bindings change, while holding this node's write lock.
+  uint64_t version{0};
 
   /// Indices added here will never be removed.
   folly::F14FastSet<column_index_t> dynamicFilteredColumns;
@@ -372,6 +423,10 @@ struct PushdownFilters {
   /// again. Two positions can name the same channel, e.g. for the join keys of
   /// t.a = u.x AND t.a = u.y, and each produces a filter of its own.
   folly::F14FastSet<column_index_t> producedFilters;
+
+ private:
+  // Shared across drivers. Only mergeFilter updates a channel's binding.
+  folly::F14FastMap<column_index_t, Binding> bindings_;
 };
 
 /// Pushdown filters on nodes in the pipeline.  Locks must be acquired in the
@@ -480,11 +535,16 @@ class Driver : public std::enable_shared_from_this<Driver> {
   /// produced a filter for a position in `channels', the other drivers reuse it
   /// instead of calling `makeFilter'.
   ///
+  /// `advisoryFilter', when supplied, identifies one filter from this producer
+  /// whose predicate is still enforced downstream. A consumer can treat it
+  /// as advisory while it is the channel's sole filter.
+  ///
   /// Return the number of filters produced.
   int pushdownFilters(
       Operator* filterSource,
       const std::vector<column_index_t>& channels,
-      const std::function<common::FilterPtr(column_index_t)>& makeFilter);
+      const std::function<common::FilterPtr(column_index_t)>& makeFilter,
+      const common::FilterPtr& advisoryFilter = nullptr);
 
   int operatorIndex(const Operator* op) const;
 
