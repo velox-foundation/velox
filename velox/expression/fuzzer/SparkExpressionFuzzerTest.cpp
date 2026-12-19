@@ -82,7 +82,6 @@ int main(int argc, char** argv) {
       // timestamp_millis(bigint) can generate timestamps out of the supported
       // range that make other functions throw VeloxRuntimeErrors.
       "timestamp_millis(bigint) -> timestamp",
-      "size",
   };
 
   // Required by spark_partition_id function.
