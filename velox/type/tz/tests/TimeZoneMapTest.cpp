@@ -252,9 +252,22 @@ TEST(TimeZoneMapTest, timePointBoundary) {
 
   // This time point triggers an assertion failure in external/date. Make sure
   // we catch and throw before getting to that point.
-  VELOX_ASSERT_THROW(
-      tz->to_sys(seconds{std::numeric_limits<int64_t>::max()}),
-      "Timepoint is outside of supported timestamp seconds since epoch range:");
+  auto assertRangeError = [](auto convert) {
+    try {
+      convert();
+      FAIL() << "Expected an out-of-range time point to fail";
+    } catch (const VeloxUserError& error) {
+      EXPECT_EQ(
+          "Timepoint is outside of supported timestamp seconds since epoch range: "
+          "[-9223372036854775, 9223372036854775], got 9223372036854775807",
+          error.message());
+      EXPECT_TRUE(error.failingExpression().empty());
+    }
+  };
+  const auto outOfRange = std::numeric_limits<int64_t>::max();
+  assertRangeError([&] { tz->to_sys(seconds{outOfRange}); });
+  assertRangeError([&] { tz->to_sys(milliseconds{outOfRange}); });
+  assertRangeError([&] { tz->toSysChecked(seconds{outOfRange}); });
 }
 
 TEST(TimeZoneMapTest, correctNonexistentTime) {
