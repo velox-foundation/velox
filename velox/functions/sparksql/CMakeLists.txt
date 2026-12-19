@@ -65,6 +65,7 @@ velox_add_library(
   Size.cpp
   String.cpp
   SubfieldFilterParser.cpp
+  TimestampAdd.cpp
   TimestampUtils.cpp
   Transform.cpp
   TransformKeys.cpp
@@ -135,6 +136,7 @@ velox_add_library(
   String.h
   StringToMap.h
   SubfieldFilterParser.h
+  TimestampAdd.h
   TimestampUtils.h
   ToJson.h
   ToPrettyString.h
