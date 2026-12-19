@@ -1955,6 +1955,141 @@ TEST_F(DateTimeFunctionsTest, timestampdiff) {
           parseTimestamp("2019-02-28 10:00:00.500"),
           parseTimestamp("2020-02-28 10:00:00.500")));
 
+  // Units count in the exact difference, microseconds included.
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "millisecond",
+          parseTimestamp("2024-01-01 00:00:00.000900"),
+          parseTimestamp("2024-01-01 00:00:00.001500")));
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "millisecond",
+          parseTimestamp("2024-01-01 00:00:00.001500"),
+          parseTimestamp("2024-01-01 00:00:00.000900")));
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "second",
+          parseTimestamp("2024-01-01 00:00:00.000900"),
+          parseTimestamp("2024-01-01 00:00:01.000500")));
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "day",
+          parseTimestamp("2024-01-01 00:00:00.000900"),
+          parseTimestamp("2024-01-02 00:00:00.000500")));
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "week",
+          parseTimestamp("2024-01-01 00:00:00.000900"),
+          parseTimestamp("2024-01-08 00:00:00.000500")));
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "month",
+          parseTimestamp("2024-01-01 00:00:00.000900"),
+          parseTimestamp("2024-02-01 00:00:00.000500")));
+
+  // An end on a later date at an earlier time of day, or on an earlier date at
+  // a later time of day, counts from one day closer to the start, which may be
+  // in another month. January 31 12:00 to March 1 06:00 counts as January 31 to
+  // February 29.
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "month",
+          parseTimestamp("2024-01-31 12:00:00"),
+          parseTimestamp("2024-03-01 06:00:00")));
+  EXPECT_EQ(
+      -1,
+      timestampDiff(
+          "month",
+          parseTimestamp("2024-03-01 06:00:00"),
+          parseTimestamp("2024-01-31 12:00:00")));
+  // March 1 06:00 to February 1 12:00 counts as March 1 to February 2, less
+  // than a month back.
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "month",
+          parseTimestamp("2024-03-01 06:00:00"),
+          parseTimestamp("2024-02-01 12:00:00")));
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "month",
+          parseTimestamp("2023-03-30 06:00:00"),
+          parseTimestamp("2023-02-28 12:00:00")));
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "quarter",
+          parseTimestamp("2024-01-31 12:00:00"),
+          parseTimestamp("2024-05-01 06:00:00")));
+  EXPECT_EQ(
+      0,
+      timestampDiff(
+          "year",
+          parseTimestamp("2024-02-29 12:00:00"),
+          parseTimestamp("2025-03-01 06:00:00")));
+
+  // Before 1970, the days since the epoch round down, not toward zero, so
+  // 1969-12-31 12:00 stays on December 31.
+  EXPECT_EQ(
+      1,
+      timestampDiff(
+          "month",
+          parseTimestamp("1969-12-31 12:00:00"),
+          parseTimestamp("1970-01-31 18:00:00")));
+
+  // About 570'000 years overflow BIGINT microseconds.
+  EXPECT_EQ(
+      18'000'000'000'000,
+      timestampDiff(
+          "second",
+          Timestamp(-9'000'000'000'000, 0),
+          Timestamp(9'000'000'000'000, 0)));
+  VELOX_ASSERT_USER_THROW(
+      timestampDiff(
+          "microsecond",
+          Timestamp(-9'000'000'000'000, 0),
+          Timestamp(9'000'000'000'000, 0)),
+      "long overflow");
+  // One more whole second than fits, less a sub-second part that brings the
+  // difference to exactly INT64_MAX microseconds.
+  EXPECT_EQ(
+      INT64_MAX,
+      timestampDiff(
+          "microsecond",
+          Timestamp(-1, 999'999'000),
+          Timestamp(9'223'372'036'854, 775'806'000)));
+  // One microsecond more does not fit in 64 bits: an error, not a wrapped
+  // value.
+  VELOX_ASSERT_USER_THROW(
+      timestampDiff(
+          "microsecond",
+          Timestamp(-1, 999'999'000),
+          Timestamp(9'223'372'036'854, 775'807'000)),
+      "long overflow");
+  // Swapped, the same two timestamps are INT64_MIN microseconds apart, which
+  // fits, since BIGINT holds one more negative value than positive. One
+  // microsecond more does not.
+  EXPECT_EQ(
+      INT64_MIN,
+      timestampDiff(
+          "microsecond",
+          Timestamp(9'223'372'036'854, 775'807'000),
+          Timestamp(-1, 999'999'000)));
+  VELOX_ASSERT_USER_THROW(
+      timestampDiff(
+          "microsecond",
+          Timestamp(9'223'372'036'854, 775'807'000),
+          Timestamp(-1, 999'998'000)),
+      "long overflow");
+
   // Test for daylight saving. Daylight saving in US starts at 2021-03-14
   // 02:00:00 PST.
   // When adjust_timestamp_to_timezone is off, Daylight saving occurs in UTC.
@@ -2007,34 +2142,69 @@ TEST_F(DateTimeFunctionsTest, timestampdiff) {
           parseTimestamp("2021-03-14 01:00:00.000"),
           parseTimestamp("2022-03-14 01:00:00.000")));
 
-  /// When adjust_timestamp_to_timezone is on, respect Daylight saving in the
-  /// session time zone.
+  // When adjust_timestamp_to_timezone is on, every unit compares the local
+  // date-times in the session time zone. 2021-03-14 01:00 PST to 2021-03-15
+  // 02:00 PDT is 25 hours, although 24 hours pass.
   setQueryTimeZone("America/Los_Angeles");
 
   EXPECT_EQ(
-      1000 * 60 * 60 * 24,
+      1'000'000LL * 60 * 60 * 25,
+      timestampDiff(
+          "microsecond",
+          parseTimestamp("2021-03-14 09:00:00.000"),
+          parseTimestamp("2021-03-15 09:00:00.000")));
+  EXPECT_EQ(
+      1'000 * 60 * 60 * 25,
       timestampDiff(
           "millisecond",
           parseTimestamp("2021-03-14 09:00:00.000"),
           parseTimestamp("2021-03-15 09:00:00.000")));
   EXPECT_EQ(
-      60 * 60 * 24,
+      60 * 60 * 25,
       timestampDiff(
           "second",
           parseTimestamp("2021-03-14 09:00:00.000"),
           parseTimestamp("2021-03-15 09:00:00.000")));
   EXPECT_EQ(
-      60 * 24,
+      60 * 25,
       timestampDiff(
           "minute",
           parseTimestamp("2021-03-14 09:00:00.000"),
           parseTimestamp("2021-03-15 09:00:00.000")));
   EXPECT_EQ(
-      24,
+      25,
       timestampDiff(
           "hour",
           parseTimestamp("2021-03-14 09:00:00.000"),
           parseTimestamp("2021-03-15 09:00:00.000")));
+  EXPECT_EQ(
+      -25,
+      timestampDiff(
+          "hour",
+          parseTimestamp("2021-03-15 09:00:00.000"),
+          parseTimestamp("2021-03-14 09:00:00.000")));
+  // 2024-11-03 00:30 PDT to 01:30 PST is 1 hour, although 2 hours pass.
+  EXPECT_EQ(
+      1,
+      timestampDiff(
+          "hour",
+          parseTimestamp("2024-11-03 07:30:00.000"),
+          parseTimestamp("2024-11-03 09:30:00.000")));
+  // 2024-03-10 01:59:59.999 PST to 03:00 PDT, 1 ms later.
+  EXPECT_EQ(
+      3'600'001,
+      timestampDiff(
+          "millisecond",
+          parseTimestamp("2024-03-10 09:59:59.999"),
+          parseTimestamp("2024-03-10 10:00:00.000")));
+  // Los Angeles used local mean time, 7:52:58 behind UTC, until 1883-11-18
+  // 12:07:02. 1883-11-18 06:00 LMT to 18:00 PST is 12 hours.
+  EXPECT_EQ(
+      60 * 12,
+      timestampDiff(
+          "minute",
+          parseTimestamp("1883-11-18 13:52:58.000"),
+          parseTimestamp("1883-11-19 02:00:00.000")));
   EXPECT_EQ(
       1,
       timestampDiff(
@@ -2059,6 +2229,49 @@ TEST_F(DateTimeFunctionsTest, timestampdiff) {
           "year",
           parseTimestamp("2021-03-14 09:00:00.000"),
           parseTimestamp("2022-03-14 09:00:00.000")));
+  // A whole unit passes in local date-times, but not in UTC. Each start is at
+  // 07:30 UTC, 23:30 PST the day before, and the end, 2024-03-11 06:45 UTC, is
+  // 2024-03-10 23:45 PDT.
+  {
+    const auto end = parseTimestamp("2024-03-11 06:45:00");
+    EXPECT_EQ(
+        1, timestampDiff("day", parseTimestamp("2024-03-10 07:30:00"), end));
+    EXPECT_EQ(
+        1, timestampDiff("week", parseTimestamp("2024-03-04 07:30:00"), end));
+    EXPECT_EQ(
+        1, timestampDiff("month", parseTimestamp("2024-02-11 07:30:00"), end));
+    EXPECT_EQ(
+        1,
+        timestampDiff("quarter", parseTimestamp("2023-12-11 07:30:00"), end));
+    EXPECT_EQ(
+        1, timestampDiff("year", parseTimestamp("2023-03-11 07:30:00"), end));
+  }
+
+  // The local date-times of the extreme timestamps are out of the BIGINT range
+  // of microseconds. Los Angeles is 7:52:58 behind UTC at the lower bound, and
+  // Asia/Shanghai is 8 hours ahead at the upper bound.
+  {
+    const auto start = Timestamp::minMicros();
+    const Timestamp end{
+        start.getSeconds() + Timestamp::kSecondsInDay, start.getNanos()};
+    EXPECT_EQ(1, timestampDiff("day", start, end));
+    EXPECT_EQ(24, timestampDiff("hour", start, end));
+    VELOX_ASSERT_USER_THROW(
+        timestampDiff("microsecond", start, Timestamp::maxMicros()),
+        "long overflow");
+  }
+  setQueryTimeZone("Asia/Shanghai");
+  {
+    const auto end = Timestamp::maxMicros();
+    const Timestamp start{
+        end.getSeconds() - Timestamp::kSecondsInDay, end.getNanos()};
+    EXPECT_EQ(1, timestampDiff("day", start, end));
+    EXPECT_EQ(24, timestampDiff("hour", start, end));
+    VELOX_ASSERT_USER_THROW(
+        timestampDiff("microsecond", Timestamp::minMicros(), end),
+        "long overflow");
+  }
+  setQueryTimeZone("America/Los_Angeles");
 
   // Test for not respecting the last day of a year-month.
   EXPECT_EQ(
@@ -2135,23 +2348,6 @@ TEST_F(DateTimeFunctionsTest, timestampdiff) {
           "year",
           parseTimestamp("2020-02-29 10:00:00.500"),
           parseTimestamp("2018-02-28 10:00:00.500")));
-
-  // One more whole second than fits, less a sub-second part that brings the
-  // difference to exactly INT64_MAX microseconds.
-  EXPECT_EQ(
-      INT64_MAX,
-      timestampDiff(
-          "microsecond",
-          Timestamp(-1, 999'999'000),
-          Timestamp(9'223'372'036'854, 775'806'000)));
-  // One microsecond more does not fit in 64 bits: an error, not a wrapped
-  // value.
-  VELOX_ASSERT_USER_THROW(
-      timestampDiff(
-          "microsecond",
-          Timestamp(-1, 999'999'000),
-          Timestamp(9'223'372'036'854, 775'807'000)),
-      "Timestamp difference overflows in microseconds");
 }
 
 TEST_F(DateTimeFunctionsTest, timestampadd) {

@@ -22,6 +22,7 @@
 #include "velox/functions/lib/TimeUtils.h"
 #include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
+#include "velox/functions/sparksql/TimestampDiff.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -1154,18 +1155,16 @@ struct TimestampDiffFunction {
     sessionTimeZone_ = getTimeZoneFromConfig(config);
   }
 
-  FOLLY_ALWAYS_INLINE void call(
+  FOLLY_ALWAYS_INLINE Status call(
       int64_t& result,
       const arg_type<Varchar>& /*unitString*/,
       const arg_type<Timestamp>& timestamp1,
       const arg_type<Timestamp>& timestamp2) {
-    const auto unit = unit_.value();
-    result = diffTimestamp(
-        unit,
-        timestamp1,
-        timestamp2,
-        sessionTimeZone_,
-        /*respectLastDay=*/false);
+    const auto diff =
+        timestampDiff(unit_.value(), timestamp1, timestamp2, sessionTimeZone_);
+    VELOX_USER_RETURN(!diff.has_value(), "long overflow");
+    result = diff.value();
+    return Status::OK();
   }
 
  private:

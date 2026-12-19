@@ -446,12 +446,27 @@ These functions support TIMESTAMP and DATE input types.
     Throws exception if ``unit`` is invalid or not constant.
     ``unit`` is case insensitive and must be one of the following:
     ``YEAR``, ``QUARTER``, ``MONTH``, ``WEEK``, ``DAY``, ``HOUR``, ``MINUTE``, ``SECOND``,
-    ``MILLISECOND``, ``MICROSECOND``. ::
+    ``MILLISECOND``, ``MICROSECOND``. Compares both timestamps as local date-times in
+    the session time zone at microsecond precision, so an hour skipped by a daylight
+    saving time change counts, and a repeated hour counts once. For ``YEAR``,
+    ``QUARTER`` and ``MONTH``, if ``timestamp2`` is on a later date than ``timestamp1``
+    at an earlier time of day, or on an earlier date at a later time of day, its date
+    first moves one day toward that of ``timestamp1``. Then counts the months between
+    the dates, one fewer if that date is in a later month on an earlier day of the
+    month, or one more if it is in an earlier month on a later day of the month, so a
+    partial month is truncated toward zero.
+    Throws an error if the result is out of the bigint range. ::
 
         SELECT timestampdiff(YEAR, '2020-02-29 10:00:00.500', '2030-02-28 10:00:00.500'); -- 9
         SELECT timestampdiff(DAY, '2019-01-30 10:00:00.500', '2020-02-29 10:00:00.500'); -- 395
         SELECT timestampdiff(SECOND, '2019-02-28 10:00:00.500', '2019-03-01 10:00:00.500'); -- 86400
+        SELECT timestampdiff(SECOND, '2024-01-01 00:00:00.000900', '2024-01-01 00:00:01.000500'); -- 0
         SELECT timestampdiff(MICROSECOND, '2019-02-28 10:00:00.000000', '2019-02-28 10:01:00.500999'); -- 60500999
+        SELECT timestampdiff(MONTH, '2024-01-31 12:00:00', '2024-03-01 06:00:00'); -- 0
+        SELECT timestampdiff(MONTH, '2024-03-01 06:00:00', '2024-01-31 12:00:00'); -- -1
+        SELECT timestampdiff(MONTH, '2024-03-01 06:00:00', '2024-02-01 12:00:00'); -- 0
+        -- In America/Los_Angeles, where only 23 hours pass.
+        SELECT timestampdiff(HOUR, '2021-03-14 01:00:00', '2021-03-15 01:00:00'); -- 24
 
 .. spark:function:: timestamp_micros(x) -> timestamp
 
