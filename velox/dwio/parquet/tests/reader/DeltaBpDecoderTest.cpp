@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -228,6 +229,25 @@ void testSkipOverWideMiniBlock(uint32_t bitWidth) {
 TEST(DeltaBpDecoderTest, skipWideMiniBlock) {
   for (uint32_t bitWidth = 57; bitWidth <= 64; ++bitWidth) {
     testSkipOverWideMiniBlock(bitWidth);
+  }
+}
+
+TEST(DeltaBpDecoderTest, headerOnlyLengthStream) {
+  constexpr int32_t kHeaderSize = 5;
+  // The first length is stored in the header. There is no delta block.
+  std::string page("\x80\x01\x04\0\x0e", kHeaderSize);
+  page.append(DeltaBpDecoder::kRequiredTrailingPadding, '\0');
+  for (int32_t numValues : {0, 1}) {
+    SCOPED_TRACE(numValues);
+    page[3] = numValues;
+    const auto* end = page.data() + kHeaderSize;
+    DeltaBpDecoder decoder(page.data(), end, numValues);
+    ASSERT_EQ(decoder.validValuesCount(), numValues);
+    int32_t length = 0;
+    decoder.readValues(&length, numValues);
+    EXPECT_EQ(length, numValues == 1 ? 7 : 0);
+    EXPECT_EQ(decoder.validValuesCount(), 0);
+    EXPECT_EQ(decoder.bufferStart(), end);
   }
 }
 

@@ -204,6 +204,8 @@ class ParquetTableScanTest : public ParquetTableScanTestBase {
         "velox/dwio/parquet/tests/reader", "../examples/" + fileName);
   }
 
+  void assertByteArrayDecimalScan(const std::string& encoding);
+
   void testTimestampRead(
       const ParquetWriterOptions& options,
       TimestampPrecision readTimestampPrecision) {
@@ -581,6 +583,76 @@ TEST_F(ParquetTableScanTest, countStar) {
                   .planNode();
 
   assertQuery(plan, {split}, "SELECT 20");
+}
+
+void ParquetTableScanTest::assertByteArrayDecimalScan(
+    const std::string& encoding) {
+  const auto filePath = getExampleFilePath("decimal_byte_array.parquet");
+  const bool dictionaryFallback = encoding == "dictionary_fallback";
+  const auto shortName =
+      dictionaryFallback ? "short_value" : encoding + "_short";
+  const auto longName = dictionaryFallback ? "long_value" : encoding + "_long";
+  const auto shortType = DECIMAL(10, 0);
+  const auto longType = DECIMAL(20, 0);
+  const auto rowType = ROW({{shortName, shortType}, {longName, longType}});
+  constexpr int128_t kNegativeLong = -(int128_t{1} << 64) - 1;
+
+  const auto shortValues = dictionaryFallback
+      ? std::vector<std::optional<int64_t>>{-1, -1, 2, 3}
+      : std::vector<std::optional<int64_t>>{-129, std::nullopt, -128, 2};
+  const auto longValues = dictionaryFallback
+      ? std::vector<std::optional<int128_t>>{1, 1, 2, 3}
+      : std::vector<std::optional<int128_t>>{
+            kNegativeLong, std::nullopt, -129, 2};
+  const auto expected = makeRowVector(
+      rowType->names(),
+      {makeNullableFlatVector<int64_t>(shortValues, shortType),
+       makeNullableFlatVector<int128_t>(longValues, longType)});
+
+  const auto assertScan = [&](const common::SubfieldFilters& filters,
+                              const VectorPtr& expectedRows) {
+    auto plan = PlanBuilder()
+                    .startTableScan()
+                    .outputType(rowType)
+                    .subfieldFiltersMap(filters)
+                    .endTableScan()
+                    .planNode();
+    AssertQueryBuilder(plan)
+        .connectorSessionProperty(
+            kHiveConnectorId,
+            connector::FileConfig::kUseColumnNamesSession,
+            "true")
+        .split(makeSplit(filePath))
+        .assertResults(std::static_pointer_cast<RowVector>(expectedRows));
+  };
+
+  assertScan({}, expected);
+  common::SubfieldFilters filters;
+  if (encoding == "delta") {
+    // The projected short value (-128) reuses a prefix byte from the skipped
+    // first row.
+    filters.emplace(
+        common::Subfield(longName), common::Filter::equalHugeint(-129));
+  } else {
+    filters.emplace(
+        common::Subfield(shortName),
+        common::Filter::equal(dictionaryFallback ? -1 : -128));
+  }
+  assertScan(
+      filters,
+      expected->slice(dictionaryFallback ? 0 : 2, dictionaryFallback ? 2 : 1));
+}
+
+TEST_F(ParquetTableScanTest, plainByteArrayDecimals) {
+  assertByteArrayDecimalScan("plain");
+}
+
+TEST_F(ParquetTableScanTest, encodedByteArrayDecimals) {
+  for (const std::string encoding :
+       {"delta", "delta_length", "dictionary_fallback"}) {
+    SCOPED_TRACE(encoding);
+    assertByteArrayDecimalScan(encoding);
+  }
 }
 
 TEST_F(ParquetTableScanTest, decimalSubfieldFilter) {
