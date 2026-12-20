@@ -59,8 +59,10 @@ void ParquetData::filterRowGroups(
   }
   if (scanSpec.filter() || scanSpec.numMetadataFilters() > 0) {
     // The statistics are on the stored values. A filter without an equivalent
-    // on them becomes nullptr, which the statistics do not test.
-    const auto translation = readType == nullptr
+    // on them becomes nullptr, which the statistics do not test. Decimal
+    // statistics test only nulls, not min and max (see testFilter() in
+    // ScanSpec.cpp), so filters on a decimal column need no translation.
+    const auto translation = readType == nullptr || type_->type()->isDecimal()
         ? dwio::common::StoredValueTranslation::kNotNeeded
         : dwio::common::storedValueTranslation(*type_->type(), *readType);
     std::vector<std::unique_ptr<common::Filter>> storedValueFilters;

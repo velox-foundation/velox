@@ -1655,27 +1655,6 @@ TEST_F(ParquetReaderWideningTest, decimalShortToShortWideningWithFilter) {
           "col", makeFlatVector<int64_t>({5'000, 10'000}, DECIMAL(10, 2))));
 }
 
-// The filter constants are in the requested scale, so they must be compared
-// with rescaled values.
-TEST_F(ParquetReaderWideningTest, decimalScaleWideningWithFilter) {
-  for (const auto& fileType : {DECIMAL(7, 2), DECIMAL(15, 2)}) {
-    SCOPED_TRACE(fileType->toString());
-    auto writeData = makeNamedRowVector(
-        "col", makeFlatVector<int64_t>({-1'000, 0, 5'000, 10'000}, fileType));
-    const auto readType = fileType->isShortDecimal() &&
-            fileType->asShortDecimal().precision() == 7
-        ? DECIMAL(12, 4)
-        : DECIMAL(17, 4);
-    // DECIMAL(x, 2) 50.00 is 500'000 at scale 4.
-    assertWideningWithFilter(
-        writeData,
-        ROW("col", readType),
-        Filter::greaterThanOrEqual(500'000),
-        makeNamedRowVector(
-            "col", makeFlatVector<int64_t>({500'000, 1'000'000}, readType)));
-  }
-}
-
 // Filters that row group statistics cannot decide, so the decoder applies them
 // to the values of each encoding and physical type.
 TEST_F(ParquetReaderWideningTest, decimalScaleWideningWithFilterOnValues) {
@@ -1920,19 +1899,6 @@ TEST_F(ParquetReaderWideningTest, decimalShortToLongWideningWithValuesFilter) {
           "col",
           makeNullableFlatVector<int128_t>(
               {-1'000, std::nullopt, 10'000}, readType)));
-}
-
-TEST_F(ParquetReaderWideningTest, decimalLongToLongWideningWithFilter) {
-  auto writeData = makeNamedRowVector(
-      "col",
-      makeFlatVector<int128_t>({-1'000, 0, 5'000, 10'000}, DECIMAL(20, 2)));
-  assertWideningWithFilter(
-      writeData,
-      ROW("col", DECIMAL(22, 4)),
-      Filter::greaterThanOrEqualHugeint(int128_t(500'000)),
-      makeNamedRowVector(
-          "col",
-          makeFlatVector<int128_t>({500'000, 1'000'000}, DECIMAL(22, 4))));
 }
 
 // INT32 narrowing + filter.

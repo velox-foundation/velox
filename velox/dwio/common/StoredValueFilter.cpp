@@ -358,9 +358,6 @@ std::unique_ptr<Filter> mapFilter(
                   filter)
                   .values()),
           nullAllowed);
-    case FilterKind::kBoolValue:
-      // Tests whether a value is not 0, which v * 10^k is if and only if v is.
-      return filter.clone();
     case FilterKind::kMultiRange:
       return mapMultiRange(
           mapper,
