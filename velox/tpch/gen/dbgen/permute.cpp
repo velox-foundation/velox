@@ -47,7 +47,7 @@ void permute(long* a, int c, seed_t* seed) {
   DSS_HUGE source;
   long temp;
 
-  if (a != reinterpret_cast<long*>(NULL)) {
+  if (a != nullptr) {
     for (i = 0; i < c; i++) {
       RANDOM(source, static_cast<long>(i), static_cast<long>(c - 1), seed);
       temp = *(a + source);
@@ -63,7 +63,7 @@ void permute_dist(distribution* d, seed_t* seed, DBGenContext* ctx) {
   int i;
 
   if (d != NULL) {
-    if (ctx->permute == reinterpret_cast<long*>(NULL)) {
+    if (ctx->permute == nullptr) {
       ctx->permute =
           reinterpret_cast<long*>(malloc(sizeof(long) * DIST_SIZE(d)));
       MALLOC_CHECK(ctx->permute);
