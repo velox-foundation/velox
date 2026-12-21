@@ -16,6 +16,9 @@
 
 #include "velox/dwio/nimble/index/IndexFilter.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/vector/FlatVector.h"
 
@@ -52,9 +55,26 @@ std::pair<VectorPtr, VectorPtr> createIntegerBoundVectors(
   using T = typename TypeTraits<Kind>::NativeType;
   auto lowerVector = BaseVector::create<FlatVector<T>>(columnType, 1, pool);
   auto upperVector = BaseVector::create<FlatVector<T>>(columnType, 1, pool);
-  lowerVector->set(0, static_cast<T>(lower));
-  upperVector->set(0, static_cast<T>(upper));
+  lowerVector->set(
+      0,
+      static_cast<T>(std::clamp<int64_t>(
+          lower,
+          std::numeric_limits<T>::min(),
+          std::numeric_limits<T>::max())));
+  upperVector->set(
+      0,
+      static_cast<T>(std::clamp<int64_t>(
+          upper,
+          std::numeric_limits<T>::min(),
+          std::numeric_limits<T>::max())));
   return {std::move(lowerVector), std::move(upperVector)};
+}
+
+template <TypeKind Kind>
+bool integerRangeOverlapsType(const BigintRange& range) {
+  using T = typename TypeTraits<Kind>::NativeType;
+  return range.lower() <= std::numeric_limits<T>::max() &&
+      range.upper() >= std::numeric_limits<T>::min();
 }
 
 // Information extracted from a filter for building index bounds.
@@ -73,7 +93,8 @@ struct FilterBoundInfo {
 // supported yet.
 FilterBoundInfo getFilterBoundInfo(
     const Filter& filter,
-    const SortOrder& sortOrder) {
+    const SortOrder& sortOrder,
+    const TypePtr& columnType) {
   FilterBoundInfo info;
   const bool isDesc = !sortOrder.ascending;
 
@@ -83,6 +104,12 @@ FilterBoundInfo getFilterBoundInfo(
         return info;
       }
       const auto& range = *filter.as<BigintRange>();
+      // Clamping a disjoint range would introduce a value the filter rejects.
+      // Keep such a filter in the ScanSpec instead of converting it.
+      if (!INTEGER_TYPE_DISPATCH(
+              integerRangeOverlapsType, columnType->kind(), range)) {
+        return info;
+      }
       info.convertible = true;
       info.pointLookup = range.isSingleValue();
       break;
@@ -414,12 +441,6 @@ std::optional<FilterToIndexBoundsResult> convertFilterToIndexBounds(
         "Filter on index column '{}' is unexpectedly disabled",
         columnName);
 
-    // Check if the filter is convertible.
-    const auto boundInfo = getFilterBoundInfo(*filter, sortOrder);
-    if (!boundInfo.convertible) {
-      break;
-    }
-
     // Get column type.
     const auto columnIdx = rowType->getChildIdxIfExists(columnName);
     NIMBLE_CHECK(
@@ -427,6 +448,12 @@ std::optional<FilterToIndexBoundsResult> convertFilterToIndexBounds(
         "Index column '{}' not found in row type",
         columnName);
     const auto& columnType = rowType->childAt(columnIdx.value());
+
+    // Check if the filter is convertible.
+    const auto boundInfo = getFilterBoundInfo(*filter, sortOrder, columnType);
+    if (!boundInfo.convertible) {
+      break;
+    }
 
     // Add bounds for this column.
     addColumnBound(

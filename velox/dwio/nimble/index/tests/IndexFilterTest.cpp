@@ -16,6 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
+#include <limits>
+
 #include "velox/common/memory/Memory.h"
 #include "velox/core/PlanNode.h"
 #include "velox/dwio/common/ScanSpec.h"
@@ -657,6 +661,135 @@ TEST_P(IndexFilterTestWithSortOrder, integerTypesFilter) {
   // Test SMALLINT + BIGINT combination.
   testMixedIntegerTypes.template operator()<int16_t, int64_t>(
       SMALLINT(), 100, BIGINT(), 1000000000, 2000000000);
+}
+
+TEST_P(IndexFilterTestWithSortOrder, oneSidedIntegerBounds) {
+  auto testIntegerType = [this]<typename T>(const TypePtr& type) {
+    const auto rowType = ROW({"a"}, {type});
+    for (const bool upperBounded : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "type: {}, filter: {}",
+              type->toString(),
+              upperBounded ? "a <= 5" : "a >= -5"));
+      std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+      // One-sided integer filters use an int64_t extremum for the open end.
+      filters["a"] = upperBounded ? Filter::lessThanOrEqual(int64_t{5})
+                                  : Filter::greaterThanOrEqual(int64_t{-5});
+      auto scanSpec = createScanSpec(rowType, filters);
+
+      auto result = convertFilterToIndexBounds(
+          {"a"}, sortOrders(1), rowType, *scanSpec, pool_.get());
+      ASSERT_TRUE(result.has_value());
+
+      // Narrowing the open end must preserve every value the filter accepts.
+      verifyRangeBounds<T>(
+          result->indexBounds,
+          "a",
+          upperBounded ? std::numeric_limits<T>::min() : -5,
+          upperBounded ? 5 : std::numeric_limits<T>::max());
+      EXPECT_EQ(scanSpec->childByName("a")->filter(), nullptr);
+    }
+  };
+
+  testIntegerType.template operator()<int8_t>(TINYINT());
+  testIntegerType.template operator()<int16_t>(SMALLINT());
+  testIntegerType.template operator()<int32_t>(INTEGER());
+}
+
+TEST_P(IndexFilterTestWithSortOrder, overlappingIntegerBounds) {
+  auto testIntegerType = [this]<typename T>(const TypePtr& type) {
+    const int64_t min = std::numeric_limits<T>::min();
+    const int64_t max = std::numeric_limits<T>::max();
+    const auto rowType = ROW({"a"}, {type});
+    const std::vector<std::pair<int64_t, int64_t>> ranges = {
+        {min - 10, -5},
+        {5, max + 10},
+        {min - 1, max + 1},
+        {min - 1, min},
+        {max, max + 1},
+        {min, min},
+        {max, max}};
+    for (const auto& [lower, upper] : ranges) {
+      SCOPED_TRACE(
+          fmt::format(
+              "type: {}, range: [{}, {}]", type->toString(), lower, upper));
+      std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+      filters["a"] = std::make_unique<BigintRange>(lower, upper, false);
+      auto scanSpec = createScanSpec(rowType, filters);
+
+      auto result = convertFilterToIndexBounds(
+          {"a"}, sortOrders(1), rowType, *scanSpec, pool_.get());
+      ASSERT_TRUE(result.has_value());
+      verifyRangeBounds<T>(
+          result->indexBounds, "a", std::max(lower, min), std::min(upper, max));
+      EXPECT_EQ(scanSpec->childByName("a")->filter(), nullptr);
+    }
+  };
+
+  testIntegerType.template operator()<int8_t>(TINYINT());
+  testIntegerType.template operator()<int16_t>(SMALLINT());
+  testIntegerType.template operator()<int32_t>(INTEGER());
+}
+
+TEST_P(IndexFilterTestWithSortOrder, outOfRangeIntegerBounds) {
+  auto testIntegerType = [this]<typename T>(const TypePtr& type) {
+    const int64_t min = std::numeric_limits<T>::min();
+    const int64_t max = std::numeric_limits<T>::max();
+    const auto rowType = ROW({"p", "a"}, {BIGINT(), type});
+    const std::vector<std::pair<int64_t, int64_t>> ranges = {
+        {std::numeric_limits<int64_t>::min(), min - 1},
+        {max + 1, std::numeric_limits<int64_t>::max()},
+        {min - 1, min - 1},
+        {max + 1, max + 1}};
+    for (const auto& [lower, upper] : ranges) {
+      for (const bool withPrefix : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "type: {}, range: [{}, {}], prefix: {}",
+                type->toString(),
+                lower,
+                upper,
+                withPrefix));
+        std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+        filters["a"] = std::make_unique<BigintRange>(lower, upper, false);
+        if (withPrefix) {
+          filters["p"] = Filter::equal(42);
+        }
+        auto scanSpec = createScanSpec(rowType, filters);
+        const std::vector<std::string> indexColumns = withPrefix
+            ? std::vector<std::string>{"p", "a"}
+            : std::vector<std::string>{"a"};
+
+        auto result = convertFilterToIndexBounds(
+            indexColumns,
+            sortOrders(indexColumns.size()),
+            rowType,
+            *scanSpec,
+            pool_.get());
+        if (withPrefix) {
+          ASSERT_TRUE(result.has_value());
+          EXPECT_EQ(
+              result->indexBounds.indexColumns, std::vector<std::string>{"p"});
+          verifyRangeBounds<int64_t>(result->indexBounds, "p", 42, 42);
+          ASSERT_EQ(result->removedFilters.size(), 1);
+          EXPECT_EQ(result->removedFilters[0].first, "p");
+          EXPECT_EQ(scanSpec->childByName("p")->filter(), nullptr);
+        } else {
+          EXPECT_FALSE(result.has_value());
+        }
+        // Keep the original filter: clamping an empty range could admit a row.
+        const auto* remaining = scanSpec->childByName("a")->filter();
+        ASSERT_NE(remaining, nullptr);
+        EXPECT_EQ(remaining->as<BigintRange>()->lower(), lower);
+        EXPECT_EQ(remaining->as<BigintRange>()->upper(), upper);
+      }
+    }
+  };
+
+  testIntegerType.template operator()<int8_t>(TINYINT());
+  testIntegerType.template operator()<int16_t>(SMALLINT());
+  testIntegerType.template operator()<int32_t>(INTEGER());
 }
 
 TEST_P(IndexFilterTestWithSortOrder, doubleFilter) {
