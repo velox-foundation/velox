@@ -2025,6 +2025,213 @@ TEST_F(TaskTest, serialExecutionExternalBlockable) {
   }
 }
 
+// Verifies that serial Task::next() does not deadlock when a blocked driver's
+// future becomes ready between DriverBlockingState::blocked() and building the
+// collectAny() wait list while another driver stays blocked waiting on it.
+DEBUG_ONLY_TEST_F(TaskTest, serialExecutionAsyncUnblockDeadlock) {
+  class AsyncBlockerNode : public core::PlanNode {
+   public:
+    AsyncBlockerNode(
+        const core::PlanNodeId& id,
+        core::PlanNodePtr source,
+        std::function<ContinueFuture()> createFuture)
+        : PlanNode(id),
+          sources_{std::move(source)},
+          createFuture_(std::move(createFuture)) {}
+
+    const RowTypePtr& outputType() const override {
+      return sources_[0]->outputType();
+    }
+
+    const std::vector<core::PlanNodePtr>& sources() const override {
+      return sources_;
+    }
+
+    std::string_view name() const override {
+      return "AsyncBlockerNode";
+    }
+
+    bool supportsBarrier() const override {
+      return true;
+    }
+
+    ContinueFuture createFuture() const {
+      return createFuture_();
+    }
+
+   private:
+    void addDetails(std::stringstream& /* stream */) const override {}
+
+    std::vector<core::PlanNodePtr> sources_;
+    std::function<ContinueFuture()> createFuture_;
+  };
+
+  class AsyncBlockerOperator : public exec::Operator {
+   public:
+    AsyncBlockerOperator(
+        int32_t operatorId,
+        exec::DriverCtx* driverCtx,
+        const std::shared_ptr<const AsyncBlockerNode>& node)
+        : Operator(
+              driverCtx,
+              node->outputType(),
+              operatorId,
+              node->id(),
+              "AsyncBlocker"),
+          node_(node) {}
+
+    bool needsInput() const override {
+      return !noMoreInput_ && input_ == nullptr && !isDraining();
+    }
+
+    void addInput(RowVectorPtr input) override {
+      input_ = std::move(input);
+      continueFuture_ = node_->createFuture();
+    }
+
+    RowVectorPtr getOutput() override {
+      if (continueFuture_.valid()) {
+        return nullptr;
+      }
+      auto output = std::move(input_);
+      input_ = nullptr;
+      if (output == nullptr && isDraining()) {
+        finishDrain();
+      }
+      return output;
+    }
+
+    exec::BlockingReason isBlocked(ContinueFuture* future) override {
+      if (continueFuture_.valid()) {
+        *future = std::move(continueFuture_);
+        return exec::BlockingReason::kWaitForIndexLookup;
+      }
+      return exec::BlockingReason::kNotBlocked;
+    }
+
+    bool startDrain() override {
+      return input_ != nullptr;
+    }
+
+    bool isFinished() override {
+      return noMoreInput_ && input_ == nullptr;
+    }
+
+   private:
+    std::shared_ptr<const AsyncBlockerNode> node_;
+    RowVectorPtr input_;
+    ContinueFuture continueFuture_{ContinueFuture::makeEmpty()};
+  };
+
+  class AsyncBlockerTranslator : public exec::Operator::PlanNodeTranslator {
+   public:
+    std::unique_ptr<exec::Operator> toOperator(
+        exec::DriverCtx* ctx,
+        int32_t id,
+        const core::PlanNodePtr& node) override {
+      if (auto castedNode =
+              std::dynamic_pointer_cast<const AsyncBlockerNode>(node)) {
+        return std::make_unique<AsyncBlockerOperator>(id, ctx, castedNode);
+      }
+      return nullptr;
+    }
+  };
+
+  exec::Operator::registerOperator(std::make_unique<AsyncBlockerTranslator>());
+
+  auto data = makeRowVector({makeFlatIdentityVector<int64_t>(1)});
+  auto filePath = writeToFile(data);
+
+  std::optional<ContinuePromise> pendingPromise;
+  PlanBuilder builder;
+  core::PlanNodeId scan0Id;
+  core::PlanNodeId idleScanId;
+  auto branch0 =
+      builder.newPlan()
+          .tableScan(data->rowType())
+          .capturePlanNodeId(scan0Id)
+          .addNode([&pendingPromise](
+                       const std::string& id, core::PlanNodePtr input) {
+            return std::make_shared<AsyncBlockerNode>(
+                id, std::move(input), [&pendingPromise]() {
+                  auto [promise, future] =
+                      makeVeloxContinuePromiseContract("AsyncBlockerOperator");
+                  pendingPromise = std::move(promise);
+                  return std::move(future);
+                });
+          })
+          .planNode();
+  auto idleBranch = builder.newPlan()
+                        .tableScan(data->rowType())
+                        .capturePlanNodeId(idleScanId)
+                        .planNode();
+
+  auto plan = builder.newPlan()
+                  .localPartition({}, {branch0, idleBranch})
+                  .project({"c0"})
+                  .planFragment();
+
+  auto queryCtx = core::QueryCtx::create();
+  queryCtx->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kMaxOutputBatchRows, "1"}});
+  auto task = Task::create(
+      "serialExecutionAsyncUnblockDeadlock",
+      plan,
+      0,
+      std::move(queryCtx),
+      Task::ExecutionMode::kSerial);
+
+  SCOPE_EXIT {
+    if (pendingPromise.has_value()) {
+      auto promise = std::move(*pendingPromise);
+      pendingPromise.reset();
+      promise.setValue();
+    }
+  };
+
+  int hookCalls{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Task::next::beforeWait",
+      std::function<void(Task*)>([&](Task* currentTask) {
+        if (currentTask == task.get() && pendingPromise.has_value()) {
+          ++hookCalls;
+          auto promise = std::move(*pendingPromise);
+          pendingPromise.reset();
+          promise.setValue();
+        }
+      }));
+
+  task->addSplit(
+      scan0Id, exec::Split(makeHiveConnectorSplit(filePath->getPath())));
+  auto barrierFuture = task->requestBarrier();
+
+  int totalRows{0};
+  for (;;) {
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    auto result = task->next(&future);
+    if (future.valid()) {
+      ASSERT_EQ(result, nullptr);
+      if (!std::move(future).wait(std::chrono::seconds(2))) {
+        task->requestAbort().wait();
+        FAIL() << "Deadlock in Task::next()";
+      }
+    } else if (result != nullptr) {
+      totalRows += result->size();
+    } else {
+      break;
+    }
+  }
+  ASSERT_EQ(hookCalls, 1);
+  ASSERT_EQ(totalRows, 1);
+  ASSERT_TRUE(barrierFuture.isReady());
+
+  task->noMoreSplits(scan0Id);
+  task->noMoreSplits(idleScanId);
+  while (auto result = task->next()) {
+  }
+  ASSERT_TRUE(task->isFinished());
+}
+
 TEST_F(TaskTest, supportSerialExecutionMode) {
   auto plan = PlanBuilder()
                   .tableScan(ROW({"c0"}, {BIGINT()}))
