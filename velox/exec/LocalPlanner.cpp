@@ -43,6 +43,7 @@
 #include "velox/exec/Observe.h"
 #include "velox/exec/OperatorTraceScan.h"
 #include "velox/exec/OrderBy.h"
+#include "velox/exec/ParDo.h"
 #include "velox/exec/ParallelProject.h"
 #include "velox/exec/PartitionedOutput.h"
 #ifdef VELOX_ENABLE_PYTHON_CALL
@@ -117,6 +118,28 @@ std::vector<core::PlanNodeId> collectJoinBridgeNodeIds(
     }
   }
   return planNodeIds;
+}
+
+// Checks that 'node' declares the columns 'function' emits for its inputs,
+// either one column per output or, for an element ROW, that ROW as one column.
+void checkParDoOutputType(
+    const core::ParDoNode& node,
+    const ParDoFunctionEntry& function) {
+  const auto outputTypes = function.outputTypes(node.inputs());
+  VELOX_USER_CHECK(
+      outputTypes.has_value(),
+      "ParDo function does not accept its inputs: {}",
+      node.functionName());
+  const auto emitted = ROW(std::vector<TypePtr>(*outputTypes));
+  const auto& declared = node.functionOutputType();
+  const bool asRowColumn = function.canEmitRowColumn && declared->size() == 1 &&
+      declared->childAt(0)->equivalent(*emitted);
+  VELOX_USER_CHECK(
+      declared->equivalent(*emitted) || asRowColumn,
+      "ParDoNode output types must match what the function emits: {} emits {}, node declares {}",
+      node.functionName(),
+      emitted->toString(),
+      declared->toString());
 }
 
 } // namespace
@@ -811,6 +834,16 @@ std::shared_ptr<Driver> DriverFactory::createDriver(
         auto unnest =
             std::dynamic_pointer_cast<const core::UnnestNode>(planNode)) {
       operators.push_back(std::make_unique<Unnest>(id, ctx.get(), unnest));
+    } else if (
+        auto parDo =
+            std::dynamic_pointer_cast<const core::ParDoNode>(planNode)) {
+      const auto function = getParDoFunction(parDo->functionName());
+      VELOX_USER_CHECK_NOT_NULL(
+          function,
+          "ParDo function is not registered: {}",
+          parDo->functionName());
+      checkParDoOutputType(*parDo, *function);
+      operators.push_back(function->makeOperator(id, ctx.get(), parDo));
     } else if (
         auto enforceSingleRow =
             std::dynamic_pointer_cast<const core::EnforceSingleRowNode>(

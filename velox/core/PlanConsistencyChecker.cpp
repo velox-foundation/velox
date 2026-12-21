@@ -311,6 +311,18 @@ class Checker : public PlanNodeVisitor {
     visitSources(&node, ctx);
   }
 
+  void visit(const ParDoNode& node, PlanNodeVisitorContext& ctx)
+      const override {
+    const auto& rowType = node.sources().at(0)->outputType();
+    for (const auto& input : node.inputs()) {
+      checkInputs(input, rowType);
+    }
+    for (const auto& variable : node.replicateVariables()) {
+      checkInputs(variable, rowType);
+    }
+    visitSources(&node, ctx);
+  }
+
   void visit(const ValuesNode& node, PlanNodeVisitorContext& ctx)
       const override {
     visitSources(&node, ctx);

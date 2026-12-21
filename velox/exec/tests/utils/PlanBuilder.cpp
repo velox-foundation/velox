@@ -22,6 +22,7 @@
 #include "velox/duckdb/conversion/DuckParser.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/HashPartitionFunction.h"
+#include "velox/exec/ParDo.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/exec/TableWriter.h"
 #include "velox/exec/WindowFunction.h"
@@ -2693,6 +2694,50 @@ PlanBuilder& PlanBuilder::unnest(
       markerName,
       planNode_);
   VELOX_CHECK(planNode_->supportsBarrier());
+  return *this;
+}
+
+PlanBuilder& PlanBuilder::parDo(
+    const std::string& functionName,
+    const std::vector<std::string>& inputs,
+    const std::vector<std::string>& replicateColumns,
+    const std::vector<std::string>& outputNames) {
+  VELOX_CHECK_NOT_NULL(planNode_, "ParDo cannot be the source node");
+  const auto function = exec::getParDoFunction(functionName);
+  VELOX_USER_CHECK_NOT_NULL(
+      function, "ParDo function is not registered: {}", functionName);
+
+  std::vector<core::TypedExprPtr> typedInputs;
+  typedInputs.reserve(inputs.size());
+  for (const auto& input : inputs) {
+    typedInputs.push_back(
+        parseExpr(input, planNode_->outputType(), options_, pool_));
+  }
+  const auto outputTypes = function->outputTypes(typedInputs);
+  VELOX_USER_CHECK(
+      outputTypes.has_value(),
+      "ParDo function does not accept these inputs: {}",
+      functionName);
+  VELOX_USER_CHECK_EQ(
+      outputNames.size(),
+      outputTypes->size(),
+      "Wrong number of ParDo output names: {}",
+      functionName);
+
+  std::vector<core::FieldAccessTypedExprPtr> replicateFields;
+  replicateFields.reserve(replicateColumns.size());
+  for (const auto& name : replicateColumns) {
+    replicateFields.push_back(field(name));
+  }
+
+  planNode_ = std::make_shared<core::ParDoNode>(
+      nextPlanNodeId(),
+      functionName,
+      std::move(typedInputs),
+      std::move(replicateFields),
+      ROW(std::vector<std::string>(outputNames),
+          std::vector<TypePtr>(*outputTypes)),
+      planNode_);
   return *this;
 }
 
