@@ -1267,21 +1267,26 @@ void zeroOutBuffer(BufferPtr buffer) {
 }
 } // namespace
 
-void ArrayVector::prepareForReuse() {
+void ArrayVectorBase::prepareForReuse() {
   BaseVector::prepareForReuse();
 
   if (!offsets_->isMutable()) {
     offsets_ = allocateOffsets(BaseVector::length_, pool_);
+    rawOffsets_ = offsets_->as<vector_size_t>();
   } else {
     zeroOutBuffer(offsets_);
   }
 
   if (!sizes_->isMutable()) {
     sizes_ = allocateSizes(BaseVector::length_, pool_);
+    rawSizes_ = sizes_->as<vector_size_t>();
   } else {
     zeroOutBuffer(sizes_);
   }
+}
 
+void ArrayVector::prepareForReuse() {
+  ArrayVectorBase::prepareForReuse();
   BaseVector::prepareForReuse(elements_, 0);
 }
 
@@ -1360,6 +1365,24 @@ std::optional<int32_t> MapVector::compare(
     if (flags.equalsOnly &&
         rawSizes_[index] != otherMap->rawSizes_[wrappedOtherIndex]) {
       return 1;
+    }
+
+    // Maps holding the same entries in the same order are equal, and
+    // comparing them in place avoids sorting both key sets, which dominates
+    // equality checks of large maps. Other cases fall through to the sorted
+    // comparison.
+    if (flags.equalsOnly) {
+      const IndexRange leftRange{rawOffsets_[index], rawSizes_[index]};
+      const IndexRange rightRange{
+          otherMap->rawOffsets_[wrappedOtherIndex],
+          otherMap->rawSizes_[wrappedOtherIndex]};
+      if (compareArrays(
+              *keys_, *otherMap->keys_, leftRange, rightRange, flags) == 0 &&
+          compareArrays(
+              *values_, *otherMap->values_, leftRange, rightRange, flags) ==
+              0) {
+        return 0;
+      }
     }
 
     auto leftIndices = sortedKeyIndices(index);
@@ -1589,20 +1612,7 @@ uint64_t MapVector::estimateFlatSize() const {
 }
 
 void MapVector::prepareForReuse() {
-  BaseVector::prepareForReuse();
-
-  if (!offsets_->isMutable()) {
-    offsets_ = allocateOffsets(BaseVector::length_, pool_);
-  } else {
-    zeroOutBuffer(offsets_);
-  }
-
-  if (!sizes_->isMutable()) {
-    sizes_ = allocateSizes(BaseVector::length_, pool_);
-  } else {
-    zeroOutBuffer(sizes_);
-  }
-
+  ArrayVectorBase::prepareForReuse();
   BaseVector::prepareForReuse(keys_, 0);
   BaseVector::prepareForReuse(values_, 0);
 }
@@ -1618,7 +1628,9 @@ VectorPtr MapVector::slice(vector_size_t offset, vector_size_t length) const {
       sizes_ ? Buffer::slice<vector_size_t>(sizes_, offset, length, pool_)
              : sizes_,
       keys_,
-      values_);
+      values_,
+      std::nullopt,
+      sortedKeys_);
 }
 
 void MapVector::validate(const VectorValidateOptions& options) const {

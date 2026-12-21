@@ -20,6 +20,7 @@
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 #include <folly/Random.h>
@@ -758,6 +759,11 @@ int64_t RPCState::numInFlight() const {
 
 // ===== BATCH mode API =====
 
+bool RPCState::hasFatalBatchFailure() const {
+  std::lock_guard<std::mutex> l(mutex_);
+  return fatalBatchFailure_;
+}
+
 void RPCState::addPendingBatch(
     std::shared_ptr<RPCState> selfPtr,
     folly::SemiFuture<std::vector<RPCResponse>> future,
@@ -811,9 +817,16 @@ void RPCState::addPendingBatch(
             RPC_STATE_VLOG(1) << "Batch completed with "
                               << completed.responses.size() << " responses";
             completed.charge = state->chargePayloadBytes(retainedBytes);
+            const auto numOverloadedAttempts = std::accumulate(
+                completed.responses.begin(),
+                completed.responses.end(),
+                int64_t{0},
+                [](int64_t total, const RPCResponse& response) {
+                  return total + response.numOverloadedAttempts;
+                });
 
             if (!state->signalBatchCompletion(
-                    *completionTimeNs, completedAtNs)) {
+                    *completionTimeNs, completedAtNs, numOverloadedAttempts)) {
               return CompletedBatch{};
             }
             return completed;
@@ -824,18 +837,39 @@ void RPCState::addPendingBatch(
             if (!state) {
               return folly::makeSemiFuture(CompletedBatch{});
             }
+            const auto* fatalError = ew.get_exception<RpcFatalBatchError>();
+            const bool fatal = fatalError != nullptr;
+            CompletedBatch completed;
+            if (fatal) {
+              completed.fatalError = ew;
+              // Releasing admission can wake this driver before its batch
+              // waiter. Publish the stop before either wake is possible.
+              std::lock_guard<std::mutex> l(state->mutex_);
+              if (state->closed_) {
+                return folly::makeSemiFuture(CompletedBatch{});
+              }
+              state->fatalBatchFailure_ = true;
+            }
             if (auto lease = weakAdmissionLease.lock()) {
               lease->completeAndRelease(
-                  /*hardOverload=*/false, /*capacityRejection=*/false);
+                  fatalError && fatalError->isBackendOutcome() &&
+                      velox::rpc::errorCategory(errorKindFor(ew)) ==
+                          velox::rpc::RPCErrorCategory::kOverload,
+                  /*capacityRejection=*/false);
             }
             // Wake first, log second: logging allocates, and under the
             // allocation failure this path exists to report, a throw before
             // the wake leaves every blocked driver parked forever.
             if (!state->signalBatchCompletion(
-                    *completionTimeNs, steadyNowNs())) {
+                    *completionTimeNs,
+                    steadyNowNs(),
+                    /*numOverloadedAttempts=*/0)) {
               return folly::makeSemiFuture(CompletedBatch{});
             }
             RPC_STATE_LOG(ERROR) << "Batch failed: " << ew.what();
+            if (fatal) {
+              return folly::makeSemiFuture(std::move(completed));
+            }
             return folly::makeSemiFuture<CompletedBatch>(std::move(ew));
           })
           .semi();
@@ -865,7 +899,8 @@ void RPCState::addPendingBatch(
 
 bool RPCState::signalBatchCompletion(
     std::atomic<int64_t>& completionTimeNs,
-    int64_t completedAtNs) {
+    int64_t completedAtNs,
+    int64_t numOverloadedAttempts) {
   std::vector<ContinuePromise> waiters;
   {
     std::lock_guard<std::mutex> l(mutex_);
@@ -874,6 +909,7 @@ bool RPCState::signalBatchCompletion(
     }
     completionTimeNs.store(completedAtNs, std::memory_order_relaxed);
     ++numCompletionsSignaled_;
+    numBatchOverloadedAttempts_ += numOverloadedAttempts;
     waiters = takeWaitersLocked();
   }
   fulfillWaiters(waiters);
@@ -899,6 +935,7 @@ RPCState::ReadyBatch RPCState::extractReadyBatchLocked(
     auto completed = std::move(it->future).get();
     result.charge = std::move(completed.charge);
     result.responses = std::move(completed.responses);
+    result.fatalError = std::move(completed.fatalError);
     result.sharedOverloadHandled = completed.sharedOverloadHandled;
     result.admissionEpoch = completed.admissionEpoch;
     RPC_STATE_VLOG(1) << "extractReadyBatchLocked: batchId=" << result.batchId
@@ -1296,6 +1333,7 @@ RPCState::OperatorSnapshot RPCState::operatorSnapshot() const {
       .numCapacityRetryFloorRetries = numCapacityRetryFloorRetries_,
       .numOverloadedAttempts = numOverloadedAttempts_,
       .numSuccessesAfterOverload = numSuccessesAfterOverload_,
+      .numBatchOverloadedAttempts = numBatchOverloadedAttempts_,
   };
 }
 

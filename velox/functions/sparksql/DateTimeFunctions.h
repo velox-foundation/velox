@@ -20,7 +20,7 @@
 
 #include "velox/functions/lib/DateTimeFormatter.h"
 #include "velox/functions/lib/TimeUtils.h"
-#include "velox/functions/sparksql/AnsiMode.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
@@ -172,7 +172,10 @@ struct UnixTimestampParseFunction {
       const arg_type<Varchar>& input) {
     auto dateTimeResult = format_->parse(std::string_view(input));
     if (dateTimeResult.hasError()) {
-      ansiUserFail(ansiEnabled_, "{}", dateTimeResult.error().message());
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -257,7 +260,10 @@ struct UnixTimestampParseWithFormatFunction
     auto dateTimeResult =
         this->format_->parse(std::string_view(input.data(), input.size()));
     if (dateTimeResult.hasError()) {
-      ansiUserFail(this->ansiEnabled_, "{}", dateTimeResult.error().message());
+      if (this->ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -436,6 +442,7 @@ struct GetTimestampFunction {
       const arg_type<Varchar>* /*input*/,
       const arg_type<Varchar>* format) {
     legacyFormatter_ = SparkQueryConfig{config}.legacyDateFormatter();
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
     auto sessionTimezoneName = config.sessionTimezone();
     if (!sessionTimezoneName.empty()) {
       sessionTimeZone_ = tz::locateZone(sessionTimezoneName);
@@ -469,8 +476,11 @@ struct GetTimestampFunction {
       }
     }
     auto dateTimeResult = formatter_->parse(std::string_view(input));
-    // Null as result for parsing error.
     if (dateTimeResult.hasError()) {
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -491,6 +501,7 @@ struct GetTimestampFunction {
   const tz::TimeZone* sessionTimeZone_{tz::locateZone(0)}; // default to GMT.
   bool legacyFormatter_{false};
   bool invalidFormat_{false};
+  bool ansiEnabled_{false};
 };
 
 template <typename T>
@@ -577,6 +588,8 @@ struct DateTruncFunction {
       const arg_type<Varchar>* /*format*/,
       const arg_type<Timestamp>* /*timestamp*/) {
     timeZone_ = getTimeZoneFromConfig(config);
+    isVariableTimeZone_ = timeZone_ != nullptr && timeZone_->id() != 0 &&
+        !timeZone_->offset().has_value();
   }
 
   FOLLY_ALWAYS_INLINE bool call(
@@ -592,7 +605,26 @@ struct DateTruncFunction {
     if (!unitOption.has_value()) {
       return false;
     }
-    result = truncateTimestamp(timestamp, unitOption.value(), timeZone_);
+    const auto unit = unitOption.value();
+    // For variable time zones, historical offsets may not be whole minutes
+    // (e.g. Asia/Shanghai before 1901), and offset transitions (e.g. DST or
+    // LMT) may lie between the instant and its floored local minute. Spark
+    // truncates in session time zone with fallback to ZonedDateTime.truncatedTo
+    // when candidate offset differs. UTC and fixed-offset zones (which are
+    // whole minutes in Velox) can safely truncate UTC directly.
+    if (unit == DateTimeUnit::kMinute && isVariableTimeZone_) {
+      const int64_t localSeconds = getSeconds(timestamp, timeZone_);
+      const int64_t truncatedLocal =
+          truncateEpochTime({localSeconds, 0}, unit).seconds;
+      const int64_t secondsDelta = localSeconds - truncatedLocal;
+      result = Timestamp(timestamp.getSeconds() - secondsDelta, 0);
+      if (getSeconds(result, timeZone_) != truncatedLocal) {
+        result = Timestamp(truncatedLocal, 0);
+        toGMTWithGapCorrection(result, *timeZone_);
+      }
+    } else {
+      result = truncateTimestamp(timestamp, unit, timeZone_);
+    }
     // Spark timestamps are int64 microseconds since the epoch, so truncating
     // the minimum timestamp to a coarser unit cannot be represented.
     if (result < Timestamp::minMicros() || result > Timestamp::maxMicros()) {
@@ -603,6 +635,8 @@ struct DateTruncFunction {
 
  private:
   const tz::TimeZone* timeZone_ = nullptr;
+  // True when session time zone is neither UTC nor fixed-offset.
+  bool isVariableTimeZone_{false};
 };
 
 /// Truncates a date to a specified time unit. Return NULL if the format is
@@ -870,15 +904,19 @@ struct NextDayFunction {
     // An invalid day of week returns NULL, or throws when ANSI mode is
     // enabled.
     if (invalidFormat_) {
-      ansiUserFail(
-          ansiEnabled_, "Illegal input for day of week: {}", dayOfWeek);
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kIllegalDayOfWeek, "Illegal input for day of week: {}", dayOfWeek);
+      }
       return false;
     }
     auto weekDay = weekDay_.has_value() ? weekDay_.value()
                                         : getDayOfWeekFromString(dayOfWeek);
     if (!weekDay.has_value()) {
-      ansiUserFail(
-          ansiEnabled_, "Illegal input for day of week: {}", dayOfWeek);
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kIllegalDayOfWeek, "Illegal input for day of week: {}", dayOfWeek);
+      }
       return false;
     }
     auto nextDay = getNextDate(startDate, weekDay.value());
@@ -960,13 +998,26 @@ struct MinuteFunction : public InitSessionTimezone<T> {
 };
 
 template <typename T, typename TTimestamp>
-struct SecondFunction {
+struct SecondFunction : public InitSessionTimezone<T> {
   VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& config,
+      const arg_type<TTimestamp>* timestamp) {
+    if constexpr (std::is_same_v<TTimestamp, TimestampUtc>) {
+      // TIMESTAMP UTC represents a timestamp in UTC, not subject to session
+      // timezone adjustment.
+      this->timeZone_ = nullptr;
+    } else {
+      InitSessionTimezone<T>::initialize(inputTypes, config, timestamp);
+    }
+  }
 
   FOLLY_ALWAYS_INLINE void call(
       int32_t& result,
       const arg_type<TTimestamp>& timestamp) {
-    result = getDateTime(timestamp, nullptr).tm_sec;
+    result = getDateTime(timestamp, this->timeZone_).tm_sec;
   }
 };
 
@@ -981,10 +1032,12 @@ struct MakeYMIntervalFunction {
   FOLLY_ALWAYS_INLINE void call(
       out_type<IntervalYearMonth>& result,
       const int32_t year) {
-    VELOX_USER_CHECK(
-        !__builtin_mul_overflow(year, kMonthInYear, &result),
-        "Integer overflow in make_ym_interval({})",
-        year);
+    if (__builtin_mul_overflow(year, kMonthInYear, &result)) {
+      SPARK_USER_FAIL(
+          kIntervalArithmeticOverflowWithoutSuggestion,
+          "Integer overflow in make_ym_interval({})",
+          year);
+    }
   }
 
   FOLLY_ALWAYS_INLINE void call(
@@ -992,12 +1045,13 @@ struct MakeYMIntervalFunction {
       const int32_t year,
       const int32_t month) {
     auto totalMonths = (int64_t)year * kMonthInYear + month;
-    VELOX_USER_CHECK_EQ(
-        totalMonths,
-        (int32_t)totalMonths,
-        "Integer overflow in make_ym_interval({}, {})",
-        year,
-        month);
+    if (totalMonths != (int32_t)totalMonths) {
+      SPARK_USER_FAIL(
+          kIntervalArithmeticOverflowWithoutSuggestion,
+          "Integer overflow in make_ym_interval({}, {})",
+          year,
+          month);
+    }
     result = totalMonths;
   }
 };

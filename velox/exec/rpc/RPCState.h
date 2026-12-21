@@ -24,6 +24,7 @@
 #include <optional>
 #include <vector>
 
+#include <folly/ExceptionWrapper.h>
 #include <folly/container/F14Map.h>
 #include <folly/futures/Future.h>
 
@@ -194,6 +195,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     bool sharedOverloadHandled{false};
     /// Identifies the limiter epoch under which this batch was admitted.
     std::optional<uint64_t> admissionEpoch;
+    /// Preserves a classified fatal BATCH flush failure until driver output.
+    folly::exception_wrapper fatalError{};
   };
 
   /// A batch of rows waiting for RPC response.
@@ -237,6 +240,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     /// Round-trip latency (nanos) from dispatch to completion, used as the
     /// gradient congestion signal on success.
     int64_t rttNs{0};
+    /// Carries the original fatal BATCH flush exception and its error kind.
+    folly::exception_wrapper fatalError{};
   };
 
   /// Snapshot of all operator-visible state, captured under a single lock
@@ -276,6 +281,9 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     int64_t numOverloadedAttempts{0};
     // Successes whose response reported overloaded attempts.
     int64_t numSuccessesAfterOverload{0};
+    // Transport-reported overloaded attempts summed over completed BATCH
+    // flushes.
+    int64_t numBatchOverloadedAttempts{0};
   };
 
   explicit RPCState(std::shared_ptr<memory::MemoryPool> pool)
@@ -477,6 +485,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
       int64_t admissionUnits,
       std::shared_ptr<RPCRateLimiter::AdmissionLease> admissionLease = nullptr);
 
+  /// Reports a fatal BATCH completion so dispatch stops before its claim.
+  /// Remains true for this state's lifetime. Thread-safe.
+  bool hasFatalBatchFailure() const;
+
   /// Atomically try to poll a ready batch, check finish, or wait. Thread-safe.
   /// Called from the driver thread in isBlocked().
   ///
@@ -619,11 +631,13 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
       RPCResponse response,
       int64_t rttNs);
 
-  // Records the batch completion time and notifies waiters. Returns false if
-  // the state closed before the completion could be recorded.
+  // Records the batch completion time and the overloaded attempts its
+  // responses reported, and notifies waiters. Returns false if the state
+  // closed before the completion could be recorded.
   bool signalBatchCompletion(
       std::atomic<int64_t>& completionTimeNs,
-      int64_t completedAtNs);
+      int64_t completedAtNs,
+      int64_t numOverloadedAttempts);
 
   // Extract the pending waiter promises and clear the queue, returning them
   // so the caller can fulfill them AFTER releasing mutex_. Must be called with
@@ -686,6 +700,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   // BATCH state
   int64_t nextBatchId_{0};
   std::deque<PendingBatch> pendingBatches_;
+  // Stops further dispatch before a fatal batch is claimed by the driver.
+  bool fatalBatchFailure_{false};
 
   // Common
   bool noMoreInput_{false};
@@ -720,6 +736,7 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   // Reported as the OperatorSnapshot fields of the same names.
   int64_t numOverloadedAttempts_{0};
   int64_t numSuccessesAfterOverload_{0};
+  int64_t numBatchOverloadedAttempts_{0};
 
   // Latency-gradient concurrency window, fed RTT via onUnitSample(). Both modes
   // use the same learner; setStreamingMode() only picks the (start, max) pair:

@@ -78,6 +78,12 @@ class PaimonSplitReader : public connector::FileSplitReader {
       const PaimonDataFile& dataFile);
 
  protected:
+  // Paimon TIMESTAMP values have no time zone, in partition values as in data
+  // files, so partition values are never shifted by the session time zone.
+  bool readTimestampPartitionValueAsLocalTime() const override {
+    return false;
+  }
+
   size_t currentDataFileIndex() const {
     return currentFileIndex_;
   }
@@ -113,8 +119,9 @@ class PaimonSplitReader : public connector::FileSplitReader {
   // vector or no deleted row at or after the next row.
   const uint64_t* deletedRows(uint64_t numRows);
 
-  // Cleans up the current file reader after it is exhausted and advances
-  // currentFileIndex_ so ensureFileSplitReader() opens the next file.
+  // Adds the stats of the current file reader to runtimeStats_, cleans it up
+  // after it is exhausted and advances currentFileIndex_ so
+  // ensureFileSplitReader() opens the next file.
   void finishFileSplitReader();
 
   const std::shared_ptr<const PaimonConnectorSplit> paimonSplit_;

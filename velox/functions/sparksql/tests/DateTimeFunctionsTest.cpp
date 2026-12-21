@@ -15,6 +15,7 @@
  */
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -462,14 +463,21 @@ TEST_F(DateTimeFunctionsTest, unixTimestampAnsiErrors) {
   EXPECT_EQ(0, toUnixTimestampFmt("1970-01-01", "yyyy-MM-dd"));
 
   // Parse failure throws under ANSI, both function names.
-  VELOX_ASSERT_USER_THROW(
-      unixTimestamp("malformed input"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
-      toUnixTimestamp("malformed input"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
-      unixTimestampFmt("malformed input", "yyyy-MM-dd"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      unixTimestamp("malformed input"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      toUnixTimestamp("malformed input"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      unixTimestampFmt("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
       toUnixTimestampFmt("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
       "Invalid date format");
 
   // Invalid format pattern throws, both function names.
@@ -983,10 +991,15 @@ TEST_F(DateTimeFunctionsTest, nextDayAnsi) {
   EXPECT_EQ(nextDayNonConstant("Mon"), parseDate("2015-07-27"));
 
   // An invalid day of week throws, with a constant or non-constant argument.
-  VELOX_ASSERT_USER_THROW(nextDay("xx"), "Illegal input for day of week: xx");
-  VELOX_ASSERT_USER_THROW(
-      nextDayNonConstant("xx"), "Illegal input for day of week: xx");
-  VELOX_ASSERT_USER_THROW(nextDay(""), "Illegal input for day of week: ");
+  constexpr auto kIllegalDayOfWeek = spark_error_code::kIllegalDayOfWeek;
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDay("xx"), kIllegalDayOfWeek, "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDayNonConstant("xx"),
+      kIllegalDayOfWeek,
+      "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDay(""), kIllegalDayOfWeek, "Illegal input for day of week: ");
 
   // A NULL start date returns NULL without an error.
   EXPECT_EQ(
@@ -1095,6 +1108,74 @@ TEST_F(DateTimeFunctionsTest, getTimestamp) {
       Timestamp::fromMillis(2));
 }
 
+TEST_F(DateTimeFunctionsTest, getTimestampAnsi) {
+  enableAnsiMode();
+
+  const auto getTimestamp = [&](const std::optional<StringView>& dateString,
+                                const std::optional<StringView>& format) {
+    return evaluateOnce<Timestamp>("get_timestamp(c0, c1)", dateString, format);
+  };
+  const auto getTimestampConstantFormat =
+      [&](const std::optional<StringView>& dateString,
+          const std::string& format) {
+        return evaluateOnce<Timestamp>(
+            fmt::format("get_timestamp(c0, '{}')", format), dateString);
+      };
+
+  // Valid inputs are not affected.
+  EXPECT_EQ(getTimestamp("1970-01-01", "yyyy-MM-dd"), Timestamp(0, 0));
+  EXPECT_EQ(
+      getTimestampConstantFormat("1970-01-01", "yyyy-MM-dd"), Timestamp(0, 0));
+  EXPECT_EQ(getTimestamp(std::nullopt, "yyyy-MM-dd"), std::nullopt);
+  EXPECT_EQ(getTimestamp("1970-01-01", std::nullopt), std::nullopt);
+
+  // A parsing error throws, with a constant or non-constant format.
+  VELOX_ASSERT_USER_THROW_CODE(
+      getTimestamp("1970-01-01 06:10:59.019", "HH:mm:ss.SSS"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      getTimestampConstantFormat("1970-01-01 06:10:59.019", "HH:mm:ss.SSS"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      getTimestamp("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  // A field value out of range.
+  VELOX_ASSERT_USER_THROW_CODE(
+      getTimestamp("2020-13-01", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+
+  // try() turns the error into NULL.
+  EXPECT_EQ(
+      evaluateOnce<Timestamp>(
+          "try(get_timestamp(c0, 'yyyy-MM-dd'))",
+          std::optional<StringView>("malformed input")),
+      std::nullopt);
+
+  VELOX_ASSERT_USER_THROW(
+      getTimestamp("2020/01/24", "AA/MM/dd"), "Specifier A is not supported");
+
+  // The legacy formatter returns NULL for an invalid pattern but still throws
+  // on malformed input in ANSI mode.
+  queryCtx_->testingOverrideConfigUnsafe({
+      {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"},
+      {SparkQueryConfig::qualify(SparkQueryConfig::kLegacyDateFormatter),
+       "true"},
+  });
+  EXPECT_EQ(getTimestamp("2020/01/24", "AA/MM/dd"), std::nullopt);
+  VELOX_ASSERT_USER_THROW_CODE(
+      getTimestamp("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      getTimestampConstantFormat("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+}
+
 TEST_F(DateTimeFunctionsTest, hour) {
   const auto hour = [&](const StringView timestampStr) {
     const auto timeStamp = std::make_optional(parseTimestamp(timestampStr));
@@ -1193,6 +1274,13 @@ TEST_F(DateTimeFunctionsTest, second) {
   EXPECT_EQ(59, second("2024-01-08 00:59:59.999"));
   EXPECT_EQ(15, second("2015-04-08 13:10:15"));
   EXPECT_EQ(0, second("1969-01-01 13:43:00.001"));
+
+  // America/Los_Angeles used the local mean time offset -07:52:58 until 1883.
+  setQueryTimeZone("America/Los_Angeles");
+
+  EXPECT_EQ(2, second("1800-01-01 07:53:00"));
+  EXPECT_EQ(59, second("2024-01-08 00:59:59.999"));
+  EXPECT_EQ(15, second("2015-04-08 13:10:15"));
 }
 
 TEST_F(DateTimeFunctionsTest, secondTimestampUtc) {
@@ -1211,6 +1299,12 @@ TEST_F(DateTimeFunctionsTest, secondTimestampUtc) {
   EXPECT_EQ(0, secondUtc("2024-01-08 00:23:00.001"));
   EXPECT_EQ(59, secondUtc("2024-01-08 00:59:59.999"));
   EXPECT_EQ(15, secondUtc("2015-04-08 13:10:15"));
+
+  // America/Los_Angeles used the local mean time offset -07:52:58 until 1883,
+  // which would shift seconds for a regular TIMESTAMP.
+  setQueryTimeZone("America/Los_Angeles");
+
+  EXPECT_EQ(0, secondUtc("1800-01-01 07:53:00"));
 }
 
 TEST_F(DateTimeFunctionsTest, fromUnixtime) {
@@ -1313,19 +1407,28 @@ TEST_F(DateTimeFunctionsTest, makeYMInterval) {
     EXPECT_EQ(INTERVAL_YEAR_MONTH()->valueToString(result.value()), "0-0");
   }
 
-  VELOX_ASSERT_THROW(
+  constexpr auto kOverflow =
+      spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion;
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(178956970, 8),
+      kOverflow,
       "Integer overflow in make_ym_interval(178956970, 8)");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(-178956970, -9),
+      kOverflow,
       "Integer overflow in make_ym_interval(-178956970, -9)");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(178956971, 0),
+      kOverflow,
       "Integer overflow in make_ym_interval(178956971, 0)");
-  VELOX_ASSERT_THROW(
-      fromYear(178956971), "Integer overflow in make_ym_interval(178956971)");
-  VELOX_ASSERT_THROW(
-      fromYear(-178956971), "Integer overflow in make_ym_interval(-178956971)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      fromYear(178956971),
+      kOverflow,
+      "Integer overflow in make_ym_interval(178956971)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      fromYear(-178956971),
+      kOverflow,
+      "Integer overflow in make_ym_interval(-178956971)");
 }
 
 TEST_F(DateTimeFunctionsTest, yearOfWeek) {
@@ -1660,6 +1763,58 @@ TEST_F(DateTimeFunctionsTest, dateTrunc) {
   EXPECT_EQ(
       Timestamp(978336000, 0),
       dateTrunc("year", Timestamp(998'474'645, 321'001'234)));
+
+  // 2024-11-03 01:00:30 PST is in the second 01:00 hour of the fall-back
+  // overlap. Truncation keeps the instant's offset and returns 01:00:00 PST,
+  // not the earlier 01:00:00 PDT, Timestamp(1'730'620'800, 0).
+  EXPECT_EQ(
+      Timestamp(1'730'624'400, 0),
+      dateTrunc("minute", Timestamp(1'730'624'430, 0)));
+
+  {
+    SCOPED_TRACE(
+        "Historical non-whole-minute timezone offsets and transitions");
+    setQueryTimeZone("Asia/Shanghai");
+    // 1900-01-01 00:00:00 UTC is 1900-01-01 08:05:43 in Asia/Shanghai.
+    // Truncating to minute in local time floors to 08:05:00, which is
+    // 1899-12-31 23:59:17 UTC (-43 seconds).
+    EXPECT_EQ(
+        Timestamp(-2'208'988'843, 0),
+        dateTrunc("minute", Timestamp(-2'208'988'800, 123'456'789)));
+
+    // Asia/Shanghai, Timestamp(-2'177'481'930, 0), which is local
+    // 1900-12-31 23:54:30 at +08:00, 13 s after the 1901 LMT transition.
+    // Spark returns -2177482303 (local 23:54:00 at +08:05:43).
+    EXPECT_EQ(
+        Timestamp(-2'177'482'303, 0),
+        dateTrunc("minute", Timestamp(-2'177'481'930, 0)));
+
+    // Timestamp(-9'223'372'036'843, 0) in Asia/Shanghai (+08:05:43) is
+    // -9'223'372'007'700 local seconds, an exact multiple of 60, so minute
+    // truncation returns the valid timestamp without overflow.
+    const Timestamp minValidMinute(-9'223'372'036'843, 0);
+    EXPECT_EQ(minValidMinute, dateTrunc("minute", minValidMinute));
+
+    // Negative sub-minute historical LMT offset (SPARK-33404):
+    // 1880-01-01 00:00:00 UTC in America/Los_Angeles (-07:52:58) is
+    // 1879-12-31 16:07:02 local; flooring to minute yields 16:07:00
+    // (-2 seconds).
+    setQueryTimeZone("America/Los_Angeles");
+    EXPECT_EQ(
+        Timestamp(-2'840'140'802, 0),
+        dateTrunc("minute", Timestamp(-2'840'140'800, 123'456'789)));
+
+    setQueryTimeZone("Asia/Kolkata");
+    // At 1906-01-01 00:00:00, Asia/Kolkata transitioned from LMT (+05:21:10) to
+    // IST (+05:30:00). Local times in [00:00:00, 00:08:50) are nonexistent.
+    // Timestamp(-2'019'705'670, 0) is local 1906-01-01 00:08:50 at +05:30.
+    // Floored local minute 00:08:00 falls in the gap, so the fallback path
+    // adjusts it via toGMTWithGapCorrection to 00:16:50 (+05:30), returning
+    // Timestamp(-2'019'705'190, 0).
+    EXPECT_EQ(
+        Timestamp(-2'019'705'190, 0),
+        dateTrunc("minute", Timestamp(-2'019'705'670, 0)));
+  }
 
   // Spark timestamps are int64 microseconds since the epoch, from
   // -290308-12-21 19:59:05.224192 to 294247-01-10 04:00:54.775807 UTC. Results

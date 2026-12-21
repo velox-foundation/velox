@@ -614,7 +614,7 @@ class RowFieldWriter : public FieldWriter {
             typeBuilder_->asRow().nullsDescriptor(),
             type->id())},
         statisticsCollector_{context.getStatsCollector(type->id())},
-        ignoreNulls_{type->id() == 0 && context.ignoreTopLevelNulls()} {
+        ignoreTopLevelNulls_{type->id() == 0 && context.ignoreTopLevelNulls()} {
     auto rowType =
         std::dynamic_pointer_cast<const velox::RowType>(type->type());
 
@@ -678,9 +678,12 @@ class RowFieldWriter : public FieldWriter {
           "Schema mismatch: expected {} fields, but got {} fields",
           fields_.size(),
           ctx.row->childrenSize());
-      nullsStream_.ensureAdditionalNullsCapacity(
-          vector->mayHaveNulls(), ctx.size);
-      if (ctx.row->mayHaveNulls() && !ignoreNulls_) {
+
+      // Ignored top-level nulls leave no null bits to fill.
+      const bool mayHaveNulls =
+          ctx.row->mayHaveNulls() && !ignoreTopLevelNulls_;
+      nullsStream_.ensureAdditionalNullsCapacity(mayHaveNulls, ctx.size);
+      if (mayHaveNulls) {
         ctx.childRangesPtr = &ctx.childRanges;
         auto nonNullCount = iterateNonNullIndices<true>(
             ranges,
@@ -704,8 +707,8 @@ class RowFieldWriter : public FieldWriter {
           ctx.row->childrenSize());
       ctx.childRangesPtr = &ctx.childRanges;
       nullsStream_.ensureAdditionalNullsCapacity(
-          decoded.mayHaveNulls(), ctx.size);
-      auto nonNullCount = ignoreNulls_
+          decoded.mayHaveNulls() && !ignoreTopLevelNulls_, ctx.size);
+      auto nonNullCount = ignoreTopLevelNulls_
           ? iterateNonNullIndices<false>(
                 ranges,
                 nullsStream_.mutableNonNulls(),
@@ -734,7 +737,9 @@ class RowFieldWriter : public FieldWriter {
   std::vector<std::unique_ptr<FieldWriter>> fields_;
   NullsStreamData& nullsStream_;
   StatisticsCollector* statisticsCollector_;
-  bool ignoreNulls_;
+
+  // Treats root ROWs as present while preserving child-field nulls.
+  bool ignoreTopLevelNulls_;
 };
 
 class MultiValueFieldWriter : public FieldWriter {
@@ -921,17 +926,17 @@ class MapFieldWriter : public MultiValueFieldWriter {
   StatisticsCollector* statisticsCollector_;
 };
 
-class SlidingWindowMapFieldWriter : public FieldWriter {
+class MapWithOffsetsFieldWriter : public FieldWriter {
  public:
-  SlidingWindowMapFieldWriter(
+  MapWithOffsetsFieldWriter(
       FieldWriterContext& context,
       const std::shared_ptr<const velox::dwio::common::TypeWithId>& type)
-      : FieldWriter{context, context.schemaBuilder().createSlidingWindowMapTypeBuilder()},
+      : FieldWriter{context, context.schemaBuilder().createMapWithOffsetsTypeBuilder()},
         offsetsStream_{context.createNullableContentStreamData<uint32_t>(
-            typeBuilder_->asSlidingWindowMap().offsetsDescriptor(),
+            typeBuilder_->asMapWithOffsets().offsetsDescriptor(),
             type->id())},
         lengthsStream_{context.createContentStreamData<uint32_t>(
-            typeBuilder_->asSlidingWindowMap().lengthsDescriptor(),
+            typeBuilder_->asMapWithOffsets().lengthsDescriptor(),
             type->id())},
         currentOffset_(0),
         cached_{false},
@@ -944,7 +949,7 @@ class SlidingWindowMapFieldWriter : public FieldWriter {
     NIMBLE_DCHECK_EQ(type->size(), 2, "Invalid map type.");
     keys_ = FieldWriter::create(context, type->childAt(0));
     values_ = FieldWriter::create(context, type->childAt(1));
-    typeBuilder_->asSlidingWindowMap().setChildren(
+    typeBuilder_->asMapWithOffsets().setChildren(
         keys_->typeBuilder(), values_->typeBuilder());
     cachedValue_ = velox::MapVector::create(
         type->type(), 1, context.bufferMemoryPool().get());
@@ -3837,7 +3842,7 @@ std::unique_ptr<FieldWriter> FieldWriter::create(
       } else if (context.hasFlatMapNodeId(type->id())) {
         field = createFlatMapFieldWriter(context, type);
       } else if (context.hasDeduplicatedMapNodeId(type->id())) {
-        field = std::make_unique<SlidingWindowMapFieldWriter>(context, type);
+        field = std::make_unique<MapWithOffsetsFieldWriter>(context, type);
       } else {
         field = std::make_unique<MapFieldWriter>(context, type);
       }

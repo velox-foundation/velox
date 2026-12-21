@@ -209,6 +209,10 @@ TEST_F(StringTest, conv) {
       conv("8000000000000000", 16, -2),
       "-1000000000000000000000000000000000000000000000000000000000000000");
   EXPECT_EQ(conv("-1", 10, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("-9223372036854775807", 10, 16), "8000000000000001");
+  EXPECT_EQ(conv("-9223372036854775808", 10, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("-9223372036854775809", 10, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("9223372036854775808", 10, 16), "8000000000000000");
   EXPECT_EQ(conv("FFFFFFFFFFFFFFFF", 16, -10), "-1");
   EXPECT_EQ(conv("-FFFFFFFFFFFFFFFF", 16, -10), "-1");
   EXPECT_EQ(conv("-FFFFFFFFFFFFFFFF", 16, 10), "18446744073709551615");
@@ -254,6 +258,19 @@ TEST_F(StringTest, conv) {
   EXPECT_EQ(conv(" ", 10, 16), std::nullopt);
   EXPECT_EQ(conv("", std::nullopt, 16), std::nullopt);
   EXPECT_EQ(conv("", 10, std::nullopt), std::nullopt);
+  EXPECT_EQ(conv("10", 10, std::numeric_limits<int32_t>::min()), std::nullopt);
+  EXPECT_EQ(
+      conv("10", 10, std::numeric_limits<int32_t>::min() + 1), std::nullopt);
+  EXPECT_EQ(conv("10", 10, -37), std::nullopt);
+  EXPECT_EQ(conv("10", 10, -36), "A");
+  EXPECT_EQ(conv("10", 10, -2), "1010");
+  EXPECT_EQ(conv("10", 10, -1), std::nullopt);
+  EXPECT_EQ(conv("10", 10, 0), std::nullopt);
+  EXPECT_EQ(conv("10", 10, 1), std::nullopt);
+  EXPECT_EQ(conv("10", 10, 2), "1010");
+  EXPECT_EQ(conv("10", 10, 36), "A");
+  EXPECT_EQ(conv("10", 10, 37), std::nullopt);
+  EXPECT_EQ(conv("10", 10, std::numeric_limits<int32_t>::max()), std::nullopt);
 }
 
 TEST_F(StringTest, convPowersOfBase) {
@@ -1444,6 +1461,14 @@ TEST_F(StringTest, substringIndex) {
   EXPECT_EQ(substringIndex("aaaaa", "aa", 0), "");
   EXPECT_EQ(substringIndex("aaaaa", "aa", 5), "aaaaa");
   EXPECT_EQ(substringIndex("aaaaa", "aa", -5), "aaaaa");
+
+  // The minimum count asks for 2^31 delimiters, more than these inputs have,
+  // so each call returns the input string.
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  EXPECT_EQ(substringIndex("www.apache.org", ".", kMin), "www.apache.org");
+  EXPECT_EQ(substringIndex("大千世界大千世界", "千", kMin), "大千世界大千世界");
+  EXPECT_EQ(substringIndex("||||||", "|||", kMin), "||||||");
+  EXPECT_EQ(substringIndex("", ".", kMin), "");
 }
 
 TEST_F(StringTest, translate) {
@@ -1466,6 +1491,10 @@ TEST_F(StringTest, translate) {
   testTranslate({"translate", "rnlt", "123"}, "1a2s3ae");
   testTranslate({"translate", "rnlt", ""}, "asae");
   testTranslate({"abcd", "aba", "123"}, "12cd");
+  const std::string nul(1, '\0');
+  testTranslate({"A", "A", nul}, nul);
+  const std::string nulZ("\0Z", 2);
+  testTranslate({"AB", "AB", nulZ}, nulZ);
   // Test null input.
   testTranslate({"abc", std::nullopt, "\u2029"}, std::nullopt);
   testTranslate({"abc", "\u2028", std::nullopt}, std::nullopt);

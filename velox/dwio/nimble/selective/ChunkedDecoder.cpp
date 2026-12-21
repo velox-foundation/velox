@@ -17,6 +17,7 @@
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
 #include "velox/common/testutil/TestValue.h"
+#include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/compression/Compression.h"
@@ -62,6 +63,11 @@ void ChunkedDecoder::rebindStream(
 }
 
 void ChunkedDecoder::unbindStream() {
+  // FlatMapKeyNodePool::put() and then rebindStream() both unbind the in-map
+  // decoder of a kept key, so most calls find it already unbound.
+  if (input_ == nullptr) {
+    return;
+  }
   dropChunk();
   input_.reset();
   streamIndex_.reset();
@@ -227,12 +233,14 @@ void ChunkedDecoder::nextBools(
       i += numValues;
     }
     if (incomingNulls != nullptr) {
+      // 'data' and 'incomingNulls' are the reader's AlignedBuffers.
+      auto* bytes = reinterpret_cast<char*>(data);
       velox::bits::scatterBits(
           totalNumValues,
           count,
-          reinterpret_cast<char*>(data),
-          incomingNulls,
-          reinterpret_cast<char*>(data));
+          velox::Padded<const char>::assumePadded(bytes),
+          velox::Padded<const uint64_t>::assumePadded(incomingNulls),
+          velox::Padded<char>::assumePadded(bytes));
     }
   } else {
     // This is a temporary solution for array and map types, which only needs to
@@ -266,12 +274,14 @@ void ChunkedDecoder::nextNulls(
     offset += chunkValues;
   }
   if (incomingNulls != nullptr) {
+    // 'nulls' and 'incomingNulls' are the reader's AlignedBuffers.
+    auto* bytes = reinterpret_cast<char*>(nulls);
     velox::bits::scatterBits(
         numValues,
         count,
-        reinterpret_cast<char*>(nulls),
-        incomingNulls,
-        reinterpret_cast<char*>(nulls));
+        velox::Padded<const char>::assumePadded(bytes),
+        velox::Padded<const uint64_t>::assumePadded(incomingNulls),
+        velox::Padded<char>::assumePadded(bytes));
   }
 }
 
@@ -279,15 +289,15 @@ void ChunkedDecoder::nextIndices(
     int32_t* data,
     int64_t count,
     const uint64_t* incomingNulls) {
-  velox::BufferPtr nullsBuffer;
+  uint64_t* rawNulls{nullptr};
   if (incomingNulls != nullptr) {
-    nullsBuffer = velox::allocateNulls(count, pool_, velox::bits::kNull);
+    // The encoding writes the nulls of the scattered values somewhere. They
+    // equal 'incomingNulls', so nothing reads them.
+    velox::dwio::common::ensureCapacity<bool>(indicesNulls_, count, pool_);
+    rawNulls = indicesNulls_->asMutable<uint64_t>();
   }
   decodeNullable(
-      incomingNulls ? nullsBuffer->asMutable<uint64_t>() : nullptr,
-      reinterpret_cast<uint32_t*>(data),
-      count,
-      incomingNulls);
+      rawNulls, reinterpret_cast<uint32_t*>(data), count, incomingNulls);
 }
 
 void ChunkedDecoder::skip(

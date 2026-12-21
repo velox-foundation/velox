@@ -67,7 +67,7 @@ class FlatMapKeyNodeTest : public ::testing::Test,
         std::make_unique<dwio::common::BufferedInput>(
             std::make_shared<InMemoryReadFile>(file_),
             FileIoContext{.pool = pool()}),
-        dwio::common::ReaderOptions(pool()));
+        dwio::common::ReaderOptions(pool(), nullptr));
     streams_ = std::make_unique<StripeStreams>(readerBase_);
     streams_->setStripe(0);
     scanSpec_ = std::make_shared<common::ScanSpec>("root");
@@ -146,6 +146,13 @@ TEST_F(FlatMapKeyNodeTest, putAndTake) {
 
   FlatMapKeyNodeBase takenAgain;
   EXPECT_FALSE(pool.take(/*inMapStream=*/7, takenAgain));
+
+  // A later take gets the readers that put() returned.
+  pool.put(/*inMapStream=*/7, taken);
+  EXPECT_EQ(taken.reader, nullptr);
+  ASSERT_TRUE(pool.take(/*inMapStream=*/7, takenAgain));
+  EXPECT_EQ(takenAgain.inMap.get(), inMap);
+  EXPECT_EQ(takenAgain.reader.get(), reader);
 }
 
 // The pool keeps one node per in-map stream. Keeping a second node of the same

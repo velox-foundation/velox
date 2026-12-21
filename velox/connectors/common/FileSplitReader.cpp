@@ -109,7 +109,7 @@ FileSplitReader::FileSplitReader(
       fileSplit_(fileSplit),
       connectorQueryCtx_(connectorQueryCtx),
       readerOutputType_(readerOutputType),
-      baseReaderOpts_(connectorQueryCtx->memoryPool()),
+      baseReaderOpts_(connectorQueryCtx->memoryPool(), scanSpec_),
       emptySplit_(false) {
   baseReaderOpts_.setDataIoStats(dataIoStats_);
   baseReaderOpts_.setMetadataIoStats(metadataIoStats_);
@@ -120,7 +120,6 @@ void FileSplitReader::initialize(
     const folly::F14FastSet<std::string>& remainingFilterColumns) {
   configureBaseReaderOptions();
   baseReaderOpts_.setRandomSkip(std::move(randomSkip));
-  baseReaderOpts_.setScanSpec(scanSpec_);
   baseRowReaderOpts_.setRemainingFilterColumns(remainingFilterColumns);
 }
 
@@ -408,8 +407,7 @@ bool FileSplitReader::filterOnStats(
           *baseReader_->rowType(),
           fileSplit_->partitionKeys,
           *partitionKeys_,
-          fileConfig_->readTimestampPartitionValueAsLocalTime(
-              connectorQueryCtx_->sessionProperties())) &&
+          readTimestampPartitionValueAsLocalTime()) &&
       common::testFilters(*scanSpec_, *baseReader_)) {
     ++runtimeStats.processedSplits;
     return true;
@@ -459,7 +457,6 @@ void FileSplitReader::configureBaseRowReaderOptions(
       fileConfig_,
       connectorQueryCtx_,
       fileSplit_,
-      scanSpec_,
       std::move(metadataFilter),
       std::move(rowType),
       ioExecutor_,
@@ -532,10 +529,14 @@ void FileSplitReader::setPartitionValue(
       type,
       value,
       connectorQueryCtx_->memoryPool(),
-      fileConfig_->readTimestampPartitionValueAsLocalTime(
-          connectorQueryCtx_->sessionProperties()),
+      readTimestampPartitionValueAsLocalTime(),
       it->second->isPartitionDateValueDaysSinceEpoch());
   spec->setConstantValue(constant);
+}
+
+bool FileSplitReader::readTimestampPartitionValueAsLocalTime() const {
+  return fileConfig_->readTimestampPartitionValueAsLocalTime(
+      connectorQueryCtx_->sessionProperties());
 }
 
 namespace {
@@ -696,6 +697,8 @@ void FileSplitReader::configureReaderOptions(
       fileConfig->nimbleDirectBufferedInputEnabled(sessionProperties));
   readerOptions.setNimbleLazyFileStats(
       fileConfig->nimbleLazyFileStats(sessionProperties));
+  readerOptions.setZeroCopyIOBufReads(
+      fileConfig->zeroCopyIOBufReads(sessionProperties));
   readerOptions.setCacheMetadata(
       fileConfig->cacheMetadata(sessionProperties) && fileSplit->cacheable);
   readerOptions.setPinMetadata(fileConfig->pinMetadata(sessionProperties));
@@ -756,7 +759,6 @@ void FileSplitReader::configureRowReaderOptions(
     const std::shared_ptr<const FileConfig>& fileConfig,
     const ConnectorQueryCtx* connectorQueryCtx,
     const std::shared_ptr<const FileConnectorSplit>& fileSplit,
-    const std::shared_ptr<common::ScanSpec>& scanSpec,
     std::shared_ptr<common::MetadataFilter> metadataFilter,
     const RowTypePtr& requestedType,
     folly::Executor* const ioExecutor,
@@ -769,7 +771,6 @@ void FileSplitReader::configureRowReaderOptions(
     rowReaderOptions.setSkipRows(folly::to<uint64_t>(skipRowsIt->second));
   }
   rowReaderOptions.setSerdeParameters(serdeParameters);
-  rowReaderOptions.setScanSpec(scanSpec);
   rowReaderOptions.setIOExecutor(ioExecutor);
   rowReaderOptions.setMetadataFilter(std::move(metadataFilter));
   rowReaderOptions.setRequestedType(requestedType);
@@ -808,6 +809,8 @@ void FileSplitReader::configureRowReaderOptions(
         fileConfig->nimbleDictionaryAwareReads(sessionProperties));
     rowReaderOptions.setNimbleScanFastPath(
         fileConfig->nimbleScanFastPath(sessionProperties));
+    rowReaderOptions.setNimbleIndexLookupEncodingView(
+        fileConfig->nimbleIndexLookupEncodingView(sessionProperties));
   }
 }
 

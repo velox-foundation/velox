@@ -77,6 +77,7 @@ struct DecodingStats;
 
 namespace facebook::nimble {
 
+class AlpParameterCache;
 class DecodedStringBuffers;
 class EncodingBufferPool;
 class SharedDictionaryAlphabet;
@@ -156,6 +157,11 @@ class Encoding {
     /// nested child streams.
     EncodingBufferPool* encodingBufferPool = nullptr;
 
+    /// Optional cache of the ALP parameter searches of the stream being
+    /// encoded. When set, a search of an input searched before returns the
+    /// remembered (exponent, factor) pair. Encoded bytes are unchanged.
+    AlpParameterCache* alpParameterCache = nullptr;
+
     /// FrequencyPartitionEncoding index type (cast to FreqPartIndexType).
     /// 0 = NoIndex (default, backward-compatible), 1 = PerTierBitmaps,
     /// 2 = TierTagArray, 3 = EliasFano.
@@ -189,6 +195,18 @@ class Encoding {
     /// full value width. Only the writer reads this option: a reader looks
     /// indices up in the stored alphabet whatever its order.
     bool sortDictionaryAlphabet{false};
+
+    /// When true, MainlyConstantEncoding::estimateSize prices both children of
+    /// numeric streams as the nested selection in encode() picks them: as the
+    /// candidate with the lowest size times read factor. The is-common bitmap
+    /// is priced among SparseBool, Constant and Trivial. The other values are
+    /// priced over their own range and unique count among FixedBitWidth,
+    /// Constant, Trivial and, for integers, Dictionary. When false, it prices
+    /// the bitmap as SparseBool and the other values as FixedBitWidth over the
+    /// range of the whole stream. String streams always keep the default
+    /// estimate. Only the writer reads this option.
+    // TODO: Enable by default.
+    bool mainlyConstantNestedEstimate{false};
 
     /// When true, FixedBitWidthEncoding stores eligible integer chunks as
     /// typed lanes: values in whole 16-, 32- or type-width lanes, handed to
@@ -681,7 +699,10 @@ void readDenseMaterializedIndices(
   outerNonNullRows.resize(numNonNulls);
   auto* rawOuterNonNullRows = outerNonNullRows.data();
   velox::simd::indicesOfSetBits(
-      rawNulls, readOffset, readOffset + numReadRows, rawOuterNonNullRows);
+      rawNulls,
+      readOffset,
+      readOffset + numReadRows,
+      outerNonNullRows.paddedData());
   for (auto& row : outerNonNullRows) {
     row = row - readOffset + valueOutputOffset;
   }
@@ -879,7 +900,7 @@ void readWithVisitorFast(
     }
     outerRows.resize(numRows);
     auto numNonNulls = velox::simd::indicesOfSetBits(
-        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.data());
+        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.paddedData());
     outerRows.resize(numNonNulls);
     if (outerRows.empty()) {
       if constexpr (kOutputNulls) {
