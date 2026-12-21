@@ -46,11 +46,12 @@ cpp_template = Template(
 // https://github.com/prestodb/presto/blob/master/presto-common/src/main/resources/com/facebook/presto/common/type/zone-index.properties.
 // @generated
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-namespace facebook::velox::util {
+namespace facebook::velox::tz {
 
 const std::vector<std::pair<int16_t, std::string>>& getTimeZoneEntries() {
   static auto* tzDB = new std::vector<std::pair<int16_t, std::string>>([] {
@@ -64,7 +65,7 @@ $entries
   return *tzDB;
 }
 
-} // namespace facebook::velox::util\
+} // namespace facebook::velox::tz\
 """
 )
 

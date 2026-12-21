@@ -24,6 +24,7 @@
 // https://github.com/prestodb/presto/blob/master/presto-common/src/main/resources/com/facebook/presto/common/type/zone-index.properties.
 // @generated
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
