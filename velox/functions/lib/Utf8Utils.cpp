@@ -60,6 +60,7 @@ FOLLY_ALWAYS_INLINE char hexDigit(uint8_t c) {
   VELOX_DCHECK_LT(c, 16);
   return c < 10 ? c + '0' : c - 10 + 'A';
 }
+} // namespace
 
 int hexDigitValue(char character) {
   if (character >= '0' && character <= '9') {
@@ -73,7 +74,6 @@ int hexDigitValue(char character) {
   }
   return -1;
 }
-} // namespace
 
 void writeUtf16Escape(char16_t value, char*& out) {
   *out++ = '\\';

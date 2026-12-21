@@ -21,10 +21,10 @@
 
 #include <fast_float/fast_float.h>
 #include <folly/Expected.h>
-#include <folly/Range.h>
 
 #include "velox/common/base/VeloxException.h"
 #include "velox/expression/PrestoCastHooks.h"
+#include "velox/functions/lib/string/StringCore.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
@@ -108,16 +108,6 @@ Expected<Timestamp> PrestoCastHooks::castBooleanToTimestamp(
 
 namespace {
 
-// Returns true if 'text' equals 'expected' ignoring ASCII letter case.
-bool equalsIgnoreAsciiCase(std::string_view text, std::string_view expected) {
-  return text.size() == expected.size() &&
-      std::equal(
-             text.begin(),
-             text.end(),
-             expected.begin(),
-             folly::AsciiCaseInsensitive{});
-}
-
 // Returns true if 'literal', the text fast_float consumed for an infinity or a
 // NaN with the sign removed, is an accepted spelling. The nan(n-char-sequence)
 // form that fast_float also parses is rejected in both modes.
@@ -126,12 +116,13 @@ bool isAcceptedInfNanLiteral(
     bool isNan,
     bool lenientInfNan) {
   if (isNan) {
-    return lenientInfNan ? equalsIgnoreAsciiCase(literal, "nan")
-                         : literal == "NaN";
+    return lenientInfNan
+        ? functions::stringCore::equalsIgnoreAsciiCase(literal, "nan")
+        : literal == "NaN";
   }
   if (lenientInfNan) {
-    return equalsIgnoreAsciiCase(literal, "inf") ||
-        equalsIgnoreAsciiCase(literal, "infinity");
+    return functions::stringCore::equalsIgnoreAsciiCase(literal, "inf") ||
+        functions::stringCore::equalsIgnoreAsciiCase(literal, "infinity");
   }
   return literal == "Infinity";
 }
