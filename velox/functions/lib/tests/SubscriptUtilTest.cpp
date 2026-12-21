@@ -15,7 +15,6 @@
  */
 
 #include "velox/functions/lib/SubscriptUtil.h"
-#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 
 using facebook::velox::test::assertEqualVectors;
