@@ -31,6 +31,7 @@ add_library(
   ALPRDEncoding.cpp
   AlpParameterCache.cpp
   ConstantEncoding.cpp
+  DictionaryEncoding.cpp
   EncodingSliceFactory.cpp
   FsstEncoding.cpp
   HuffmanEncoding.h
