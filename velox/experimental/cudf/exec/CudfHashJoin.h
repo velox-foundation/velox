@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfJoin.h"
 #include "velox/experimental/cudf/exec/CudfJoinBridge.h"
 #include "velox/experimental/cudf/exec/CudfJoinBuild.h"
@@ -58,14 +59,14 @@ class CudfHashJoinBuild : public CudfJoinBuild {
   CudfHashJoinBuild(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
-      std::shared_ptr<const core::HashJoinNode> joinNode);
+      std::shared_ptr<const CudfHashJoinNode> joinNode);
 
  protected:
   void recordInputStats(const CudfVector& input) override;
   void buildAndPublish(std::vector<CudfVectorPtr> inputs) override;
 
  private:
-  std::shared_ptr<const core::HashJoinNode> joinNode_;
+  std::shared_ptr<const CudfHashJoinNode> joinNode_;
 };
 
 /**
@@ -84,7 +85,7 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   CudfHashJoinProbe(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
-      std::shared_ptr<const core::HashJoinNode> joinNode);
+      std::shared_ptr<const CudfHashJoinNode> joinNode);
 
   void initialize() override;
 
@@ -93,25 +94,6 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   bool skipProbeOnEmptyBuild() const;
 
   exec::BlockingReason isBlocked(ContinueFuture* future) override;
-
-  /// Returns true if the join type is supported by cudf hash join.
-  /// Supported types:
-  /// - Inner, Left, Right, Full joins
-  /// - Left/Right Semi Filter joins
-  /// - Left Semi Project join (excluding null-aware join with filter)
-  /// - Anti join (non-null-aware, or null-aware without filter)
-  /// Note: Right Semi Project, and null-aware left semi-project join with
-  /// filter not yet supported.
-  static bool isSupportedJoinType(core::JoinType joinType) {
-    return joinType == core::JoinType::kInner ||
-        joinType == core::JoinType::kLeft ||
-        joinType == core::JoinType::kAnti ||
-        joinType == core::JoinType::kLeftSemiFilter ||
-        joinType == core::JoinType::kLeftSemiProject ||
-        joinType == core::JoinType::kRight ||
-        joinType == core::JoinType::kRightSemiFilter ||
-        joinType == core::JoinType::kFull;
-  }
 
   bool isFinished() override;
 
@@ -122,7 +104,7 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   void doClose() override;
 
  private:
-  std::shared_ptr<const core::HashJoinNode> joinNode_;
+  std::shared_ptr<const CudfHashJoinNode> joinNode_;
   /** @brief Hash tables and join objects received from build operator */
   std::optional<CudfHashJoinBuildData> hashObject_;
 

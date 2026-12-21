@@ -36,6 +36,10 @@ add_library(
   CudfMarkDistinct.cpp
   CudfNestedLoopJoin.cpp
   CudfOrderBy.cpp
+  CudfPlanNode.cpp
+  CudfPlanNodeDefinitions.cpp
+  CudfPlanNodeTranslator.cpp
+  CudfPlanRewriter.cpp
   CudfReduce.cpp
   CudfRowNumber.cpp
   CudfTopN.cpp
@@ -50,6 +54,7 @@ add_library(
   OperatorAdapters.cpp
   PrestoAggregateFunctions.cpp
   SparkAggregateFunctions.cpp
+  TableScanPlacement.cpp
   ToCudf.cpp
   Utilities.cpp
   VeloxCudfInterop.cpp

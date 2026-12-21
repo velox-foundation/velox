@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
+#include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
 #include "velox/experimental/cudf/exec/CudfRowNumber.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
@@ -323,7 +324,7 @@ TEST_F(CudfRowNumberTest, noRowLossWithBackpressuringDownstream) {
   CudfRowNumber rowNumber(
       0,
       &driverCtx,
-      std::dynamic_pointer_cast<const core::RowNumberNode>(plan));
+      cudf_velox::detail::lowerInPlace<cudf_velox::CudfRowNumberNode>(plan));
   BackpressureOperator consumer(1, &driverCtx, downstream);
   EXPECT_EQ(rowNumber.operatorType(), "CudfRowNumber");
 
@@ -437,7 +438,7 @@ TEST_F(CudfRowNumberTest, keyTypeChangeAcrossBatchesThrows) {
   CudfRowNumber rowNumber(
       0,
       &driverCtx,
-      std::dynamic_pointer_cast<const core::RowNumberNode>(plan));
+      cudf_velox::detail::lowerInPlace<cudf_velox::CudfRowNumberNode>(plan));
 
   auto& config = CudfConfig::getInstance();
   const auto originalUnit = config.timestampUnit;

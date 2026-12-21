@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfMarkDistinct.h"
+#include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
@@ -346,7 +347,7 @@ TEST_F(CudfMarkDistinctTest, keyTypeChangeAcrossBatchesThrows) {
   CudfMarkDistinct markDistinct(
       0,
       &driverCtx,
-      std::dynamic_pointer_cast<const core::MarkDistinctNode>(plan));
+      cudf_velox::detail::lowerInPlace<CudfMarkDistinctNode>(plan));
 
   auto& config = CudfConfig::getInstance();
   const auto originalUnit = config.timestampUnit;

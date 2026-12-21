@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
@@ -47,7 +48,7 @@ class CudfRowNumber : public CudfOperatorBase {
   CudfRowNumber(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
-      const std::shared_ptr<const core::RowNumberNode>& planNode);
+      const std::shared_ptr<const CudfRowNumberNode>& planNode);
 
   bool isFilter() const override {
     return true;
