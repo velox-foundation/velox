@@ -30,6 +30,9 @@ using namespace facebook::velox::memory;
 class ByteStreamTest : public testing::Test {
  protected:
   void SetUp() override {
+    if (!MmapAllocator::isPageSizeSupported()) {
+      return;
+    }
     constexpr uint64_t kMaxMappedMemory = 3ULL << 30;
     MemoryManager::Options options;
     options.useMmapAllocator = true;
@@ -92,6 +95,9 @@ TEST_F(ByteStreamTest, iobufConsume) {
 }
 
 TEST_F(ByteStreamTest, outputStream) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   auto out = std::make_unique<IOBufOutputStream>(*pool_, nullptr, 10000);
   std::stringstream referenceSStream;
   auto reference = std::make_unique<OStreamOutputStream>(&referenceSStream);
@@ -139,6 +145,9 @@ TEST_F(ByteStreamTest, outputStream) {
 }
 
 TEST_F(ByteStreamTest, bufferedOutputStream) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   auto arena = newArena();
   auto out = std::make_unique<IOBufOutputStream>(*pool_, nullptr, 10000);
   auto buffered =
@@ -179,6 +188,9 @@ TEST_F(ByteStreamTest, bufferedOutputStream) {
 }
 
 TEST_F(ByteStreamTest, newRangeAllocation) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   const int kPageSize = AllocationTraits::kPageSize;
   struct {
     std::vector<int32_t> newRangeSizes;
@@ -268,6 +280,9 @@ TEST_F(ByteStreamTest, newRangeAllocation) {
 }
 
 TEST_F(ByteStreamTest, randomRangeAllocationFromMultiStreamsTest) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   auto arena = newArena();
   const int numByteStreams = 10;
   std::vector<std::unique_ptr<ByteOutputStream>> byteStreams;
@@ -297,6 +312,9 @@ TEST_F(ByteStreamTest, randomRangeAllocationFromMultiStreamsTest) {
 }
 
 TEST_F(ByteStreamTest, bits) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   std::vector<uint64_t> bits;
   uint64_t seed = 0x12345689abcdefLLU;
   for (auto i = 0; i < 1000; ++i) {
@@ -362,6 +380,9 @@ TEST_F(ByteStreamTest, bits) {
 }
 
 TEST_F(ByteStreamTest, appendWindow) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   // A littel over 1MB. We must test appendss that involve multiple extend()
   // calls for one window.
   constexpr int32_t kNumWords = 140000;
@@ -413,6 +434,9 @@ TEST_F(ByteStreamTest, byteRange) {
 }
 
 TEST_F(ByteStreamTest, reuse) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   auto arena = newArena();
   ByteOutputStream stream(arena.get());
   char bytes[10000] = {};
@@ -425,6 +449,9 @@ TEST_F(ByteStreamTest, reuse) {
 }
 
 TEST_F(ByteStreamTest, unalignedWrite) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int kSize = 1 + sizeof(int128_t);
   auto arena = newArena();
   ByteOutputStream stream(arena.get());
@@ -437,6 +464,9 @@ TEST_F(ByteStreamTest, unalignedWrite) {
 }
 
 TEST_F(ByteStreamTest, hugeWrite) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   const int64_t kSize =
       std::numeric_limits<int32_t>::max() + static_cast<int64_t>(1);
   auto arena = newArena();
@@ -488,6 +518,9 @@ class InputByteStreamTest : public ByteStreamTest,
 };
 
 TEST_P(InputByteStreamTest, inputStream) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   uint8_t kFakeBuffer[8192];
   std::vector<ByteRange> byteRanges;
   size_t totalBytes{0};
@@ -513,6 +546,9 @@ TEST_P(InputByteStreamTest, inputStream) {
 }
 
 TEST_P(InputByteStreamTest, emptyInputStreamError) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   if (GetParam()) {
     VELOX_ASSERT_THROW(createStream({}), "Empty BufferInputStream");
   } else {
@@ -521,6 +557,9 @@ TEST_P(InputByteStreamTest, emptyInputStreamError) {
 }
 
 TEST_P(InputByteStreamTest, remainingSize) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   const int32_t kSize = 100;
   const int32_t kBufferSize = 4096;
   std::vector<void*> buffers;
@@ -548,6 +587,9 @@ TEST_P(InputByteStreamTest, remainingSize) {
 }
 
 TEST_P(InputByteStreamTest, toString) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   const int32_t kSize = 10;
   const int32_t kBufferSize = 4096;
   std::vector<void*> buffers;
@@ -583,6 +625,9 @@ TEST_P(InputByteStreamTest, toString) {
 }
 
 TEST_P(InputByteStreamTest, readBytesNegativeSize) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int32_t kBufferSize = 4096;
   uint8_t buffer[kBufferSize];
   auto byteStream =
@@ -608,6 +653,9 @@ TEST_P(InputByteStreamTest, skipNegativeSize) {
 }
 
 TEST_P(InputByteStreamTest, nextViewNegativeSize) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int32_t kBufferSize = 4096;
   uint8_t buffer[kBufferSize];
   auto byteStream =
@@ -620,6 +668,9 @@ TEST_P(InputByteStreamTest, nextViewNegativeSize) {
 }
 
 TEST_P(InputByteStreamTest, view) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   SCOPED_TRACE(fmt::format("BufferInputStream: {}", GetParam()));
   constexpr int32_t kBufferSize = 1024;
   uint8_t buffer[kBufferSize];
@@ -641,6 +692,9 @@ TEST_P(InputByteStreamTest, view) {
 }
 
 TEST_P(InputByteStreamTest, tellP) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int32_t kBufferSize = 4096;
   uint8_t buffer[kBufferSize];
   auto byteStream =
@@ -655,6 +709,9 @@ TEST_P(InputByteStreamTest, tellP) {
 }
 
 TEST_P(InputByteStreamTest, skip) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int32_t kBufferSize = 4096;
   uint8_t buffer[kBufferSize];
   auto byteStream =
@@ -680,6 +737,9 @@ TEST_P(InputByteStreamTest, skip) {
 }
 
 TEST_P(InputByteStreamTest, seekp) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   constexpr int32_t kBufferSize = 4096;
   uint8_t buffer[kBufferSize];
   auto byteStream =

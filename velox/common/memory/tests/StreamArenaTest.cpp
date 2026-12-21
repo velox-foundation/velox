@@ -26,6 +26,9 @@ using namespace facebook::velox::memory;
 class StreamArenaTest : public testing::Test {
  protected:
   void SetUp() override {
+    if (!MmapAllocator::isPageSizeSupported()) {
+      return;
+    }
     constexpr uint64_t kMaxMappedMemory = 64 << 20;
     MemoryManager::Options options;
     options.allocatorCapacity = kMaxMappedMemory;
@@ -49,6 +52,9 @@ class StreamArenaTest : public testing::Test {
 };
 
 TEST_F(StreamArenaTest, newRange) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   const int largestClassPageSize = 1 << 20;
   struct {
     std::vector<uint64_t> requestRangeSizes;
@@ -122,6 +128,9 @@ TEST_F(StreamArenaTest, newRange) {
 }
 
 TEST_F(StreamArenaTest, randomRange) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   const int numRanges = 30;
   auto arena = newArena();
   ByteRange range;
@@ -146,6 +155,9 @@ TEST_F(StreamArenaTest, randomRange) {
 }
 
 TEST_F(StreamArenaTest, error) {
+  if (!MmapAllocator::isPageSizeSupported()) {
+    return;
+  }
   auto arena = newArena();
   ByteRange range;
   VELOX_ASSERT_THROW(
