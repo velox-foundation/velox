@@ -470,7 +470,7 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
       session->closeRequest =
           session->endpoint->endpoint_
               ->tagSendBuilder(
-                  message->data(), message->size(), ucxx::Tag{getCloseTag()})
+                  message->data(), message->size(), ucxx::Tag{getControlTag()})
               .callbackData(message)
               .build();
     }));
@@ -531,7 +531,10 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
     const auto message =
         encodeCloseMessage(PartitionKey{std::string(taskId), 0});
     return peer.sendTag(
-        getCloseTag(), message.data(), message.size(), std::chrono::seconds(3));
+        getControlTag(),
+        message.data(),
+        message.size(),
+        std::chrono::seconds(3));
   }
 
   // Receives at 'peer' the producer message with 'tag'. Returns true if it
@@ -628,7 +631,7 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
       source->close();
     }
     const auto [status, bytes] = session.peer->receiveTag(
-        getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
+        getControlTag(), kMaxControlMessageSize, std::chrono::seconds(3));
     return status == UCS_OK &&
         decodeControlMessage(bytes.data(), bytes.size()) ==
         std::variant<PartitionKey, std::string>{
@@ -4583,7 +4586,7 @@ DEBUG_ONLY_TEST_F(
   EXPECT_TRUE(waitUntil(
       [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
   const auto [closeStatus, close] = peer->receiveTag(
-      getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
+      getControlTag(), kMaxControlMessageSize, std::chrono::seconds(3));
   ASSERT_EQ(closeStatus, UCS_OK);
   EXPECT_EQ(
       decodeControlMessage(close.data(), close.size()),
@@ -4692,10 +4695,10 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedCloseReceiveIsPostedAgain) {
   };
   std::atomic<bool> injected{false};
   SCOPED_TESTVALUE_SET(
-      "facebook::velox::ucx_exchange::Communicator::postCloseReceive",
+      "facebook::velox::ucx_exchange::Communicator::postControlReceive",
       std::function<void(Communicator*)>([&](Communicator* /*communicator*/) {
         if (!injected.exchange(true)) {
-          VELOX_FAIL("Injected failure to post the close receive");
+          VELOX_FAIL("Injected failure to post the control receive");
         }
       }));
 
@@ -5236,7 +5239,7 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
   // The 3 s receive is the bound: a close that waited for the handshake
   // timeout, 30 s by default, would miss it.
   const auto [status, bytes] = peer->receiveTag(
-      getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
+      getControlTag(), kMaxControlMessageSize, std::chrono::seconds(3));
   ASSERT_EQ(status, UCS_OK);
   ASSERT_EQ(bytes.size(), kMaxControlMessageSize);
   EXPECT_EQ(
@@ -5288,7 +5291,7 @@ TEST_F(UcxExchangeFocusedTest, closedSourceSendsOnlyTheClose) {
   }));
 
   const auto [status, bytes] = peer->receiveTag(
-      getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
+      getControlTag(), kMaxControlMessageSize, std::chrono::seconds(3));
   ASSERT_EQ(status, UCS_OK);
   EXPECT_EQ(
       decodeControlMessage(bytes.data(), bytes.size()),
@@ -5336,7 +5339,7 @@ DEBUG_ONLY_TEST_F(
 
   EXPECT_EQ(
       peer->receiveTag(
-              getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3))
+              getControlTag(), kMaxControlMessageSize, std::chrono::seconds(3))
           .first,
       UCS_OK);
   EXPECT_TRUE(waitUntil(
@@ -5431,7 +5434,7 @@ TEST_F(
     auto closeReceive = peer->tagRecvBuilder(
                                 message->data(),
                                 message->size(),
-                                ucxx::Tag{getCloseTag()},
+                                ucxx::Tag{getControlTag()},
                                 ucxx::TagMaskFull)
                             .callbackData(message)
                             .build();
@@ -5702,7 +5705,7 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainTimeoutAfterAckDoesNothing) {
   EXPECT_EQ(
       session->peer
           ->receiveTag(
-              getCloseTag(),
+              getControlTag(),
               kMaxControlMessageSize,
               std::chrono::milliseconds(300))
           .first,
@@ -5783,7 +5786,7 @@ TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
   auto closeReceive = peer->tagRecvBuilder(
                               message->data(),
                               message->size(),
-                              ucxx::Tag{getCloseTag()},
+                              ucxx::Tag{getControlTag()},
                               ucxx::TagMaskFull)
                           .callbackData(message)
                           .build();
@@ -5972,7 +5975,7 @@ TEST_F(UcxExchangeFocusedTest, serverCreatedAfterCloseAcknowledgesAtOnce) {
   const auto message = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
-          getCloseTag(),
+          getControlTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),
@@ -6020,7 +6023,7 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeArrivesStopsServer) {
   const auto message = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
-          getCloseTag(),
+          getControlTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),
@@ -6098,14 +6101,14 @@ TEST_F(
       [&]() { return destinationState(taskId) == DestinationState::kOpen; },
       std::chrono::milliseconds(3'000)));
 
-  const auto closeTag = getCloseTag();
+  const auto controlTag = getControlTag();
   auto unknown = encodeCloseMessage(key);
   const uint32_t unknownType = 7;
   std::memcpy(
       unknown.data() + offsetof(ControlMessageHeader, type), &unknownType, 4);
   ASSERT_EQ(
       peer->sendTag(
-          closeTag, unknown.data(), unknown.size(), std::chrono::seconds(3)),
+          controlTag, unknown.data(), unknown.size(), std::chrono::seconds(3)),
       UCS_OK);
   // The unknown message releases nothing.
   EXPECT_FALSE(waitUntil(
@@ -6115,7 +6118,7 @@ TEST_F(
   const auto close = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
-          closeTag, close.data(), close.size(), std::chrono::seconds(3)),
+          controlTag, close.data(), close.size(), std::chrono::seconds(3)),
       UCS_OK);
   EXPECT_TRUE(waitUntil(
       [&]() { return destinationState(taskId) == DestinationState::kReleased; },
@@ -6141,7 +6144,7 @@ TEST_F(
   const auto message = encodeCloseMessage(key);
   EXPECT_EQ(
       peer->sendTag(
-          getCloseTag(),
+          getControlTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),
@@ -6178,7 +6181,7 @@ TEST_F(
   const auto message = encodeCloseMessage(key);
   EXPECT_EQ(
       peer->sendTag(
-          getCloseTag(),
+          getControlTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),

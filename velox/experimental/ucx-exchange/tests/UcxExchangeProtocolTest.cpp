@@ -127,13 +127,13 @@ TEST(UcxExchangeProtocolTest, currentResponseRoundTrips) {
   }
 }
 
-// The close tag is the close operation with zero upper bits: the close
-// message's body names its task and destination.
-TEST(UcxExchangeProtocolTest, closeTagIsTheCloseOperationAlone) {
-  const auto tag = getCloseTag();
-  EXPECT_EQ(tag, CLOSE_TAG);
+// The control tag is the control operation with zero upper bits: the body of a
+// control message names its task and destination.
+TEST(UcxExchangeProtocolTest, controlTagIsTheOperationAlone) {
+  const auto tag = getControlTag();
+  EXPECT_EQ(tag, CONTROL_TAG);
   EXPECT_EQ(tag >> 32, 0);
-  EXPECT_EQ(tag & kOperationTagMask, CLOSE_TAG);
+  EXPECT_EQ(tag & kOperationTagMask, CONTROL_TAG);
   EXPECT_EQ(tag & kSequenceNumberMask, 0);
   EXPECT_NE(tag, getHandshakeResponseTag(0));
   EXPECT_NE(tag, getMetadataTag(0, 0));

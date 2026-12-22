@@ -224,7 +224,7 @@ TEST_F(CommunicatorStallTest, endpointCleanupRunsWhileAnElementRequeuesItself) {
          "requeued itself";
 }
 
-// The same applies to the close receive: a consumer's close message releases
+// The same applies to the control receive: a consumer's close message releases
 // its destination while another element spins.
 TEST_F(CommunicatorStallTest, closeMessageHandledWhileAnElementRequeuesItself) {
   auto communicator = Communicator::getInstance();
@@ -254,7 +254,7 @@ TEST_F(CommunicatorStallTest, closeMessageHandledWhileAnElementRequeuesItself) {
   const auto message = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
-          getCloseTag(),
+          getControlTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),

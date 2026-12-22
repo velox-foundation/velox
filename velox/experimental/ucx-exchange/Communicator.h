@@ -189,11 +189,11 @@ class Communicator {
     return workerId_;
   }
 
-  /// Returns true if the receive of close messages is posted and has not
+  /// Returns true if the receive of control messages is posted and has not
   /// completed. Used by tests only: the test environment calls it after run()
   /// returned to check that the receive was cancelled before the worker is
   /// destroyed.
-  bool hasPendingCloseReceive() const;
+  bool hasPendingControlReceive() const;
 
   /// Looks up the EndpointRef associated with a raw UCP endpoint handle.
   /// Used by the Acceptor's active-message callback to resolve the endpoint
@@ -283,22 +283,23 @@ class Communicator {
   // Runs the actions that postToLoop() added. Called by run() only.
   void runPostedActions();
 
-  // Posts 'closeReceive_', which matches the close message of every channel
-  // on this worker. A post that fails leaves 'closeReceive_' null, and
-  // handleCloseReceives() posts it again after a pause. Called by run() only.
-  void postCloseReceive();
+  // Posts 'controlReceive_', which matches the control messages of every
+  // channel on this worker. A post that fails leaves 'controlReceive_' null,
+  // and handleControlMessages() posts it again after a pause. Called by run()
+  // only.
+  void postControlReceive();
 
-  // Hands each close message that 'closeReceive_' received to the output queue
-  // of its task, and posts the receive again unless the Communicator is
-  // stopping, also when an earlier post failed. Called by run() only, outside
-  // every UCX callback.
-  void handleCloseReceives();
+  // Dispatches each control message that 'controlReceive_' received by its
+  // type: a close message goes to the output queue of its task. Posts the
+  // receive again unless the Communicator is stopping, also when an earlier
+  // post failed. Called by run() only, outside every UCX callback.
+  void handleControlMessages();
 
-  // Cancels 'closeReceive_' and progresses the worker until the receive
+  // Cancels 'controlReceive_' and progresses the worker until the receive
   // completes, for at most 3 seconds, so that UCX does not write into
-  // 'closeBuffer_' after the worker is gone. Called by run() on every exit,
+  // 'controlBuffer_' after the worker is gone. Called by run() on every exit,
   // so it does not throw.
-  void cancelCloseReceive() noexcept;
+  void cancelControlReceive() noexcept;
 
   // Protects postedActions_.
   std::mutex postedActionsMutex_;
@@ -308,18 +309,18 @@ class Communicator {
   // swaps it out on every pass of the loop.
   std::vector<std::function<void()>> postedActions_;
 
-  // The buffer 'closeReceive_' receives into, of kMaxControlMessageSize bytes.
-  // The request owns it too, as its callback data. Declared before
-  // 'closeReceive_', so that it is destroyed after it.
-  std::shared_ptr<std::vector<uint8_t>> closeBuffer_;
+  // The buffer 'controlReceive_' receives into, of kMaxControlMessageSize
+  // bytes. The request owns it too, as its callback data. Declared before
+  // 'controlReceive_', so that it is destroyed after it.
+  std::shared_ptr<std::vector<uint8_t>> controlBuffer_;
 
-  // The one receive of every close message on this worker. Used only on the
+  // The one receive of every control message on this worker. Used only on the
   // Communicator thread.
-  std::shared_ptr<ucxx::Request> closeReceive_;
+  std::shared_ptr<ucxx::Request> controlReceive_;
 
-  // When handleCloseReceives() may post 'closeReceive_' again after a post
+  // When handleControlMessages() may post 'controlReceive_' again after a post
   // failed. Used only on the Communicator thread.
-  std::chrono::steady_clock::time_point closeReceiveRetryTime_;
+  std::chrono::steady_clock::time_point controlReceiveRetryTime_;
 
   // Protects nextChannelId_ and channelIdsInUse_.
   std::mutex channelIdMutex_;

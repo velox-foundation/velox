@@ -235,9 +235,9 @@ TEST_F(UcxProtocolVersionTest, silentProducerTimesOut) {
           "protocol version",
           port,
           taskId));
-  // The close tag is the close operation alone.
+  // A close travels on the control tag, the control operation alone.
   const auto [status, bytes] =
-      peer->receiveTag(getCloseTag(), kMaxControlMessageSize, 3s);
+      peer->receiveTag(getControlTag(), kMaxControlMessageSize, 3s);
   ASSERT_EQ(status, UCS_OK);
   EXPECT_EQ(
       decodeControlMessage(bytes.data(), bytes.size()),

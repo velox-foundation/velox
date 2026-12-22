@@ -537,7 +537,7 @@ void UcxExchangeSource::sendClose() {
     auto request =
         endpointRef_->endpoint_
             ->tagSendBuilder(
-                message->data(), message->size(), ucxx::Tag{getCloseTag()})
+                message->data(), message->size(), ucxx::Tag{getControlTag()})
             .callbackFunction(
                 [key = partitionKey_.toString()](
                     ucs_status_t status, std::shared_ptr<void> /*arg*/) {

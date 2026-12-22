@@ -42,10 +42,11 @@ namespace facebook::velox::ucx_exchange {
 //   gives each source and the source sends in its handshake. UCX matches tagged
 //   receives per worker, so tags must be unique among all channels whose source
 //   is on the same consumer worker, and no live source on a worker shares its
-//   channel ID with another. In the close tag these bits are zero: the close
-//   message's body names its task and destination.
+//   channel ID with another. In the control tag these bits are zero: the body
+//   of a control message, such as the close message, names its task and
+//   destination.
 // - Bits 31..24 (1 byte): Operation type (metadata, data, handshake response,
-//   or close).
+//   or control).
 // - Bits 23..0  (3 bytes): Sequence number of the chunk exchanged between 2
 //   tasks. A channel of more than 2^24 chunks wraps it, and the producer side
 //   and the consumer side wrap it the same way.
@@ -54,7 +55,7 @@ namespace facebook::velox::ucx_exchange {
 constexpr uint64_t METADATA_TAG = 0x02000000;
 constexpr uint64_t DATA_TAG = 0x03000000;
 constexpr uint64_t HANDSHAKE_RESPONSE_TAG = 0x04000000;
-constexpr uint64_t CLOSE_TAG = 0x05000000;
+constexpr uint64_t CONTROL_TAG = 0x05000000;
 
 /// The bits of a tag that hold the operation.
 inline constexpr uint64_t kOperationTagMask{0x00000000FF000000};
@@ -96,10 +97,10 @@ inline uint64_t getHandshakeResponseTag(uint64_t channelId) {
 /// with the FNV-1a hash of the partition key in place of the channel ID.
 uint64_t getLegacyHandshakeResponseTag(const PartitionKey& key);
 
-// Gets the tag used for the close message, which a source sends to its server:
-// the close operation alone. Every close travels on this tag.
-inline constexpr uint64_t getCloseTag() {
-  return CLOSE_TAG;
+// Gets the tag of every control message, such as the close message that a
+// source sends to its server: the control operation alone.
+inline constexpr uint64_t getControlTag() {
+  return CONTROL_TAG;
 }
 
 /// @brief Request that is sent from the client (UcxExchangeSource) to the
@@ -180,7 +181,7 @@ HandshakeResponse decodeHandshakeResponse(
 
 /// The type of a control message, a message from a consumer to the producer
 /// worker after the handshake. All control messages travel on the tag of
-/// getCloseTag(), and the per-worker receive of the Communicator dispatches
+/// getControlTag(), and the per-worker receive of the Communicator dispatches
 /// them by type.
 enum class ControlMessageType : uint32_t {
   /// The consumer of a destination closed.

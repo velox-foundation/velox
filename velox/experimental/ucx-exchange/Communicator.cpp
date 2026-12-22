@@ -114,9 +114,9 @@ Communicator::~Communicator() {
 }
 
 namespace {
-// How long the loop waits before it posts the receive of close messages again
-// after a post failed.
-constexpr std::chrono::milliseconds kCloseReceiveRetryInterval{1'000};
+// How long the loop waits before it posts the receive of control messages
+// again after a post failed.
+constexpr std::chrono::milliseconds kControlReceiveRetryInterval{1'000};
 
 // Runs 'element's process(). An exception fails only that element, through
 // Communicator::failElement(): a server fails its producer task and a source
@@ -199,11 +199,11 @@ void Communicator::run() {
       ucxx::AmReceiverCallbackInfo(kAmCallbackOwner, kLegacyAmCallbackId),
       &Acceptor::cStyleLegacyAMCallback);
 
-  postCloseReceive();
+  postControlReceive();
   // Every exit, also by an exception, cancels the receive while the worker
   // still progresses.
   SCOPE_EXIT {
-    cancelCloseReceive();
+    cancelControlReceive();
   };
 
   promise_.setValue();
@@ -213,7 +213,7 @@ void Communicator::run() {
   while (running_) {
     try {
       runPostedActions();
-      handleCloseReceives();
+      handleControlMessages();
 
       // Process deferred endpoint cleanups from callbacks.
       // UCX callbacks cannot call closeBlocking() (which progresses the
@@ -233,7 +233,7 @@ void Communicator::run() {
       // Process at most the elements queued when this drain began. An element
       // that requeues itself while it waits, such as an intra-node server,
       // would otherwise keep the drain from ever ending and starve posted
-      // actions, deferred endpoint cleanups and the close receive.
+      // actions, deferred endpoint cleanups and the control receive.
       for (size_t numItems = workQueue_.size(); numItems > 0; --numItems) {
         auto comms = workQueue_.pop();
         if (!comms) {
@@ -272,7 +272,7 @@ void Communicator::run() {
     } catch (...) {
       // Failures of single channels are handled inside the steps. One that
       // reaches here concerns state that every exchange on this worker shares,
-      // such as the UCX worker, its endpoints or the close receive, so the
+      // such as the UCX worker, its endpoints or the control receive, so the
       // worker cannot go on exchanging data.
       endWorker(
           "UCX exchange Communicator loop failed",
@@ -283,49 +283,51 @@ void Communicator::run() {
   VLOG(3) << "Communicator stopping.";
 }
 
-void Communicator::postCloseReceive() {
+void Communicator::postControlReceive() {
   // A new, zero-filled buffer for each receive: a message shorter than the
   // buffer leaves the rest of it zero.
-  closeBuffer_ = std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
+  controlBuffer_ =
+      std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
   try {
     common::testutil::TestValue::adjust(
-        "facebook::velox::ucx_exchange::Communicator::postCloseReceive", this);
-    // The receive only records its status. handleCloseReceives() acts on it
+        "facebook::velox::ucx_exchange::Communicator::postControlReceive",
+        this);
+    // The receive only records its status. handleControlMessages() acts on it
     // in the loop, outside every UCX callback. The request owns the buffer,
     // and the worker holds the request until it completes, also after a
     // cancellation that does not complete in time.
-    closeReceive_ = worker_
-                        ->tagRecvBuilder(
-                            closeBuffer_->data(),
-                            closeBuffer_->size(),
-                            ucxx::Tag{CLOSE_TAG},
-                            ucxx::TagMask{kOperationTagMask})
-                        .callbackData(closeBuffer_)
-                        .build();
+    controlReceive_ = worker_
+                          ->tagRecvBuilder(
+                              controlBuffer_->data(),
+                              controlBuffer_->size(),
+                              ucxx::Tag{CONTROL_TAG},
+                              ucxx::TagMask{kOperationTagMask})
+                          .callbackData(controlBuffer_)
+                          .build();
   } catch (const std::exception& e) {
     // Until a later post succeeds, producers on this worker learn that a
     // consumer left only when its endpoint closes.
-    LOG(ERROR) << "Cannot post the receive of UCX exchange close messages, "
+    LOG(ERROR) << "Cannot post the receive of UCX exchange control messages, "
                   "retrying in "
-               << kCloseReceiveRetryInterval.count() << " ms: " << e.what();
-    closeReceive_ = nullptr;
-    closeReceiveRetryTime_ =
-        std::chrono::steady_clock::now() + kCloseReceiveRetryInterval;
+               << kControlReceiveRetryInterval.count() << " ms: " << e.what();
+    controlReceive_ = nullptr;
+    controlReceiveRetryTime_ =
+        std::chrono::steady_clock::now() + kControlReceiveRetryInterval;
   }
 }
 
-void Communicator::handleCloseReceives() {
-  if (closeReceive_ == nullptr && running_ &&
-      std::chrono::steady_clock::now() >= closeReceiveRetryTime_) {
-    postCloseReceive();
+void Communicator::handleControlMessages() {
+  if (controlReceive_ == nullptr && running_ &&
+      std::chrono::steady_clock::now() >= controlReceiveRetryTime_) {
+    postControlReceive();
   }
   // A posted receive can complete at once, with a message that arrived
   // before it, so keep going until one is pending.
-  while (closeReceive_ != nullptr && closeReceive_->isCompleted()) {
-    const auto status = closeReceive_->getStatus();
+  while (controlReceive_ != nullptr && controlReceive_->isCompleted()) {
+    const auto status = controlReceive_->getStatus();
     if (status == UCS_OK) {
       const auto decoded =
-          decodeControlMessage(closeBuffer_->data(), closeBuffer_->size());
+          decodeControlMessage(controlBuffer_->data(), controlBuffer_->size());
       if (const auto* reason = std::get_if<std::string>(&decoded)) {
         LOG(ERROR) << "Dropped a malformed UCX exchange control message: "
                    << *reason;
@@ -339,35 +341,36 @@ void Communicator::handleCloseReceives() {
       LOG(ERROR) << "Failed to receive a UCX exchange control message: "
                  << ucs_status_string(status);
     }
-    closeReceive_ = nullptr;
+    controlReceive_ = nullptr;
     if (!running_) {
       return;
     }
-    postCloseReceive();
+    postControlReceive();
   }
 }
 
-void Communicator::cancelCloseReceive() noexcept {
-  if (closeReceive_ == nullptr || closeReceive_->isCompleted()) {
+void Communicator::cancelControlReceive() noexcept {
+  if (controlReceive_ == nullptr || controlReceive_->isCompleted()) {
     return;
   }
   try {
-    closeReceive_->cancel();
+    controlReceive_->cancel();
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!closeReceive_->isCompleted() &&
+    while (!controlReceive_->isCompleted() &&
            std::chrono::steady_clock::now() < deadline) {
       worker_->progress();
     }
   } catch (const std::exception& e) {
-    LOG(ERROR) << "Cannot cancel the receive of UCX exchange close messages: "
+    LOG(ERROR) << "Cannot cancel the receive of UCX exchange control messages: "
                << e.what();
   }
-  if (!closeReceive_->isCompleted()) {
+  if (!controlReceive_->isCompleted()) {
     // The request, which owns the buffer, stays with the worker, which
     // cancels it again when it is destroyed.
-    LOG(ERROR) << "The receive of UCX exchange close messages did not complete "
-                  "after it was cancelled";
+    LOG(ERROR)
+        << "The receive of UCX exchange control messages did not complete "
+           "after it was cancelled";
   }
 }
 
@@ -523,8 +526,8 @@ std::shared_ptr<EndpointRef> Communicator::findEndpointRefByHandle(
   return acceptor_.findEndpointRef(handle);
 }
 
-bool Communicator::hasPendingCloseReceive() const {
-  return closeReceive_ != nullptr && !closeReceive_->isCompleted();
+bool Communicator::hasPendingControlReceive() const {
+  return controlReceive_ != nullptr && !controlReceive_->isCompleted();
 }
 
 uint32_t Communicator::allocateChannelId() {
