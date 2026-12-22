@@ -181,15 +181,20 @@ These functions support TIMESTAMP and DATE input types.
 
         SELECT from_utc_timestamp('2015-07-24 07:00:00', 'America/Los_Angeles'); -- '2015-07-24 00:00:00'
 
-.. spark:function:: get_timestamp(string, dateFormat) -> timestamp
+.. spark:function:: get_timestamp(string, dateFormat) -> timestamp (ANSI compliant)
 
     Returns timestamp by parsing ``string`` according to the specified ``dateFormat``.
     The format follows Spark's
     `Datetime patterns
-    <https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html>`_. ::
+    <https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html>`_.
+    An invalid ``dateFormat`` returns NULL with the legacy formatter and throws
+    an error with the default formatter, regardless of ANSI mode.
+    If ``string`` does not match a valid ``dateFormat``, the function throws
+    ``SPARK:CANNOT_PARSE_TIMESTAMP`` when ``spark.ansi_enabled`` is true and
+    returns NULL otherwise. ::
 
-        SELECT get_timestamp('1970-01-01', 'yyyy-MM-dd);  -- timestamp `1970-01-01`
-        SELECT get_timestamp('1970-01-01', 'yyyy-MM');  -- NULL (parsing error)
+        SELECT get_timestamp('1970-01-01', 'yyyy-MM-dd');  -- timestamp `1970-01-01`
+        SELECT get_timestamp('1970-01-01', 'yyyy-MM');  -- NULL (ANSI OFF) / ERROR (ANSI ON)
         SELECT get_timestamp('1970-01-01', null);  -- NULL
 
 .. spark:function:: hour(timestamp) -> integer
@@ -387,10 +392,17 @@ These functions support TIMESTAMP and DATE input types.
 
 .. spark:function:: second(timestamp) -> integer
 
-    Returns the seconds of ``timestamp``. The result is not affected by the session
-    timezone since all timezone offsets are whole-minute multiples. ::
+    Returns the seconds of ``timestamp``, subject to the session timezone. The
+    session timezone changes the seconds only when its offset is not a whole
+    number of minutes.
+
+    Under session timezone UTC: ::
 
         SELECT second('2009-07-30 12:58:59'); -- 59
+
+    Under session timezone ``America/Los_Angeles`` (UTC-7:52:58 in 1800): ::
+
+        SELECT second('1800-01-01 07:53:00 UTC'); -- 2
 
 .. spark:function:: second(timestamp_utc) -> integer
 

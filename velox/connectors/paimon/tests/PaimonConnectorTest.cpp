@@ -38,6 +38,7 @@
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
+#include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/dwio/orc/reader/OrcReader.h"
 #include "velox/exec/Cursor.h"
@@ -1047,6 +1048,122 @@ TEST_F(PaimonConnectorTest, leadingPhysicalPartitionColumn) {
             PaimonTableType::kAppendOnly,
             format,
             {{"p", "split-value"}}))
+        .assertResults(expected);
+  }
+}
+
+TEST_F(PaimonConnectorTest, timestampPartitionValueIsWallClock) {
+  // Paimon timestamps have no time zone, so a partition value must read as
+  // written whatever the local time zone, like the timestamps in data files.
+  // Timestamp::defaultTimezone() is always America/Los_Angeles, so this fails
+  // without the fix on any host.
+  const auto rowType = ROW({{"id", BIGINT()}, {"p", TIMESTAMP()}});
+  const auto table = makePaimonTableHandle(rowType, {}, nullptr, {"p"});
+  const ColumnHandleMap assignments{
+      {"id",
+       std::make_shared<PaimonColumnHandle>(
+           "id",
+           10,
+           connector::FileColumnHandle::ColumnType::kRegular,
+           BIGINT())},
+      {"p",
+       std::make_shared<PaimonColumnHandle>(
+           "p",
+           11,
+           connector::FileColumnHandle::ColumnType::kPartitionKey,
+           TIMESTAMP())}};
+  const auto plan = exec::test::PlanBuilder()
+                        .startTableScan()
+                        .connectorId(kPaimonConnectorId)
+                        .outputType(rowType)
+                        .tableHandle(table)
+                        .assignments(assignments)
+                        .endTableScan()
+                        .planNode();
+  const auto input = makeRowVector({"id"}, {makeFlatVector<int64_t>({1, 2})});
+  const auto expected = makeRowVector(
+      {"id", "p"},
+      {input->childAt(0),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1704070923, 456'000'000),
+            Timestamp(1704070923, 456'000'000)})});
+  const auto files = makeFilePaths(1);
+  writeToFile(files[0]->getPath(), {input});
+  exec::test::AssertQueryBuilder(plan)
+      .split(makePaimonSplit(
+          {files[0]->getPath()},
+          PaimonTableType::kAppendOnly,
+          dwio::common::FileFormat::DWRF,
+          {{"p", "2024-01-01 01:02:03.456"}}))
+      .assertResults(expected);
+
+  // A filter on the partition value keeps the file whose value matches.
+  common::SubfieldFilters filters;
+  filters.emplace(
+      common::Subfield("p"),
+      std::make_unique<common::TimestampRange>(
+          Timestamp(1704070923, 456'000'000),
+          Timestamp(1704070923, 456'000'000),
+          false));
+  const auto filteredPlan =
+      exec::test::PlanBuilder()
+          .startTableScan()
+          .connectorId(kPaimonConnectorId)
+          .outputType(rowType)
+          .tableHandle(makePaimonTableHandle(
+              rowType, std::move(filters), nullptr, {"p"}))
+          .assignments(assignments)
+          .endTableScan()
+          .planNode();
+  exec::test::AssertQueryBuilder(filteredPlan)
+      .split(makePaimonSplit(
+          {files[0]->getPath()},
+          PaimonTableType::kAppendOnly,
+          dwio::common::FileFormat::DWRF,
+          {{"p", "2024-01-01 01:02:03.456"}}))
+      .assertResults(expected);
+}
+
+TEST_F(PaimonConnectorTest, appendFileColumnsMissingFromTableSchema) {
+  // The table schema of a scan leaves out columns of types the engine cannot
+  // read, so append files must bind the columns after them by name.
+  const auto rowType = ROW({{"id", BIGINT()}, {"value", VARCHAR()}});
+  const auto table = makePaimonTableHandle(rowType, {}, nullptr);
+  const ColumnHandleMap assignments{
+      {"id",
+       std::make_shared<PaimonColumnHandle>(
+           "id",
+           10,
+           connector::FileColumnHandle::ColumnType::kRegular,
+           BIGINT())},
+      {"value",
+       std::make_shared<PaimonColumnHandle>(
+           "value",
+           12,
+           connector::FileColumnHandle::ColumnType::kRegular,
+           VARCHAR())}};
+  const auto plan = exec::test::PlanBuilder()
+                        .startTableScan()
+                        .connectorId(kPaimonConnectorId)
+                        .outputType(rowType)
+                        .tableHandle(table)
+                        .assignments(assignments)
+                        .endTableScan()
+                        .planNode();
+  const auto input = makeRowVector(
+      {"id", "hidden", "value"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<int64_t>({10, 20}),
+       makeFlatVector<std::string>({"a", "b"})});
+  const auto expected =
+      makeRowVector({"id", "value"}, {input->childAt(0), input->childAt(2)});
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(1);
+    writeFile(files[0]->getPath(), input, format);
+    exec::test::AssertQueryBuilder(plan)
+        .split(makePaimonSplit(
+            {files[0]->getPath()}, PaimonTableType::kAppendOnly, format))
         .assertResults(expected);
   }
 }
@@ -2805,6 +2922,132 @@ TEST_F(PaimonConnectorTest, randomSampleSkipsStripes) {
   }
 }
 
+// The data source reports the row reader stats of every file in a split, for
+// raw reads and for the reads after a merge.
+TEST_F(PaimonConnectorTest, rowReaderStatsAcrossFiles) {
+  auto queryCtx = core::QueryCtx::create();
+  const auto config = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto context = queryContextBuilder(queryCtx.get())
+                     .sessionProperties(config.get())
+                     .build();
+  const auto connector = ConnectorRegistry::tryGet(kPaimonConnectorId);
+  // Reads the split of 'source' to the end and returns the batches.
+  auto readAll = [](DataSource& source) {
+    std::vector<RowVectorPtr> results;
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    for (;;) {
+      const auto result = source.next(1'000, future);
+      VELOX_CHECK(result.has_value());
+      if (*result == nullptr) {
+        return results;
+      }
+      results.emplace_back(
+          std::static_pointer_cast<RowVector>(BaseVector::copy(**result)));
+    }
+  };
+  // Returns the sum of stat 'name', or 0 when 'stats' leaves it out.
+  auto sum = [](const std::unordered_map<std::string, RuntimeMetric>& stats,
+                std::string_view name) -> int64_t {
+    const auto it = stats.find(std::string(name));
+    return it == stats.end() ? 0 : it->second.sum;
+  };
+
+  {
+    SCOPED_TRACE("raw split");
+    constexpr int32_t kNumStripes{3};
+    constexpr int32_t kNumStripeRows{100};
+    // Each stripe is one stride, since the default stride has 10'000 rows.
+    std::vector<RowVectorPtr> stripes;
+    stripes.reserve(kNumStripes);
+    for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+      stripes.emplace_back(makeRowVector(
+          {makeFlatVector<int64_t>(kNumStripeRows, [stripe](auto row) {
+            return stripe * kNumStripeRows + row;
+          })}));
+    }
+    const auto files = makeFilePaths(2);
+    for (const auto& file : files) {
+      writeStripes(file->getPath(), stripes, dwio::common::FileFormat::DWRF);
+    }
+    const auto rowType = ROW("c0", BIGINT());
+    // Keeps only the second stripe of each file.
+    common::SubfieldFilters filters;
+    filters.emplace(
+        common::Subfield("c0"),
+        std::make_unique<common::BigintRange>(100, 199, false));
+    auto source = connector->createDataSource(
+        rowType,
+        makePaimonTableHandle(rowType, std::move(filters)),
+        makePaimonColumnHandles(rowType),
+        context.get());
+    source->addSplit(makePaimonSplit(
+        {files[0]->getPath(), files[1]->getPath()},
+        PaimonTableType::kAppendOnly,
+        dwio::common::FileFormat::DWRF));
+    ASSERT_TRUE(
+        exec::test::assertEqualResults(
+            {stripes[1], stripes[1]}, readAll(*source)));
+    const auto stats = source->getRuntimeStats();
+    EXPECT_EQ(sum(stats, dwio::common::kProcessedSplits), 2);
+    EXPECT_EQ(sum(stats, dwio::common::kSkippedStrides), 4);
+    EXPECT_EQ(sum(stats, dwio::common::kProcessedStrides), 2);
+    EXPECT_EQ(sum(stats, dwio::common::kNumStripes), 6);
+  }
+
+  {
+    SCOPED_TRACE("merge-on-read split");
+    const auto rowType = ROW({"id", "value"}, BIGINT());
+    const auto older = makeRowVector(
+        {"id", "value"},
+        {makeFlatVector<int64_t>({1, 2, 3}),
+         makeFlatVector<int64_t>({10, 20, 30})});
+    const auto newer = makeRowVector(
+        {"id", "value"},
+        {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({11, 21})});
+    const auto files = makeFilePaths(2);
+    auto source = connector->createDataSource(
+        rowType,
+        makePaimonTableHandle(
+            rowType,
+            /*subfieldFilters=*/{},
+            /*remainingFilter=*/nullptr,
+            /*partitionNames=*/{},
+            /*filterColumns=*/{},
+            /*options=*/{},
+            PaimonTableType::kPrimaryKey,
+            /*primaryKeys=*/{"id"}),
+        makePaimonColumnHandles(rowType),
+        context.get());
+    source->addSplit(makePaimonSplit(
+        {writePrimaryKeyFile(
+             files[0]->getPath(),
+             older,
+             {1, 2, 3},
+             dwio::common::FileFormat::DWRF),
+         writePrimaryKeyFile(
+             files[1]->getPath(),
+             newer,
+             {4, 5},
+             dwio::common::FileFormat::DWRF)},
+        PaimonTableType::kPrimaryKey,
+        /*rawConvertible=*/false));
+    ASSERT_TRUE(
+        exec::test::assertEqualResults(
+            {makeRowVector(
+                {"id", "value"},
+                {makeFlatVector<int64_t>({1, 2, 3}),
+                 makeFlatVector<int64_t>({11, 21, 30})})},
+            readAll(*source)));
+    // Only the reads after the key merge add to these stats, so each file
+    // counts once. The reads of the key merge add only to the IO stats.
+    const auto stats = source->getRuntimeStats();
+    EXPECT_EQ(sum(stats, dwio::common::kProcessedSplits), 2);
+    EXPECT_EQ(sum(stats, dwio::common::kProcessedStrides), 2);
+    EXPECT_EQ(sum(stats, dwio::common::kNumStripes), 2);
+  }
+}
+
 // A deletion file opens like a data file, with the connector config and the
 // query's token provider.
 TEST_F(PaimonConnectorTest, deletionVectorFileOptions) {
@@ -4333,6 +4576,94 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadAggregation) {
           makePrimaryKeyScanPlan(rowType, rowType, testData.options))
           .split(split)
           .assertResults({testData.expected});
+    }
+  }
+}
+
+// A merged batch reuses the vectors of the previous batch only once the caller
+// is done with it, so batches the caller holds keep their rows.
+TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadAggregationBatches) {
+  const auto rowType =
+      ROW({{"id", BIGINT()}, {"total", BIGINT()}, {"name", VARCHAR()}});
+  const auto older = makeRowVector(
+      {"id", "total", "name"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6}),
+       makeFlatVector<int64_t>({10, 20, 30, 40, 50, 60}),
+       makeFlatVector<std::string>(
+           {"a", "b", "a string longer than inline", "d", "e", "f"})});
+  const auto newer = makeRowVector(
+      {"id", "total", "name"},
+      {makeFlatVector<int64_t>({2, 3, 5}),
+       makeFlatVector<int64_t>({2, 3, 5}),
+       makeNullableFlatVector<std::string>(
+           {"B", std::nullopt, "another string longer than inline"})});
+  // 'name' takes the default 'last_non_null_value'.
+  const auto expected = makeRowVector(
+      {"id", "total", "name"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6}),
+       makeFlatVector<int64_t>({10, 22, 33, 40, 55, 60}),
+       makeFlatVector<std::string>(
+           {"a",
+            "B",
+            "a string longer than inline",
+            "d",
+            "another string longer than inline",
+            "f"})});
+  const auto table = makePaimonTableHandle(
+      rowType,
+      /*subfieldFilters=*/{},
+      /*remainingFilter=*/nullptr,
+      /*partitionNames=*/{},
+      /*filterColumns=*/{},
+      {{"merge-engine", "aggregation"},
+       {"fields.total.aggregate-function", "sum"}},
+      PaimonTableType::kPrimaryKey,
+      /*primaryKeys=*/{"id"});
+  const auto columns = makePaimonColumnHandles(rowType);
+  const auto connector = ConnectorRegistry::tryGet(kPaimonConnectorId);
+  auto queryCtx = core::QueryCtx::create();
+  const auto config = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(2);
+    const auto split = makePaimonSplit(
+        {writePrimaryKeyFile(
+             files[0]->getPath(), older, {1, 2, 3, 4, 5, 6}, format),
+         writePrimaryKeyFile(files[1]->getPath(), newer, {7, 8, 9}, format)},
+        PaimonTableType::kPrimaryKey,
+        /*rawConvertible=*/false);
+    for (const bool holdBatches : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "format {}, holdBatches {}",
+              dwio::common::FileFormatName::toName(format),
+              holdBatches));
+      auto context = queryContextBuilder(queryCtx.get())
+                         .sessionProperties(config.get())
+                         .build();
+      auto source =
+          connector->createDataSource(rowType, table, columns, context.get());
+      source->addSplit(split);
+      auto future = ContinueFuture::makeEmpty();
+      auto merged = BaseVector::create<RowVector>(rowType, 0, pool());
+      std::vector<RowVectorPtr> batches;
+      for (;;) {
+        auto batch = source->next(2, future);
+        ASSERT_TRUE(batch.has_value());
+        if (*batch == nullptr) {
+          break;
+        }
+        if (holdBatches) {
+          batches.push_back(*batch);
+        } else {
+          merged->append(batch->get());
+        }
+      }
+      EXPECT_EQ(batches.size(), holdBatches ? 3 : 0);
+      for (const auto& batch : batches) {
+        merged->append(batch.get());
+      }
+      test::assertEqualVectors(expected, merged);
     }
   }
 }

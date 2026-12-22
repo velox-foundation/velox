@@ -22,7 +22,7 @@
 
 DEFINE_string(
     nimble_selection_read_factors,
-    "Constant=1.0;Trivial=0.5;FixedBitWidth=0.8;MainlyConstant=1.0;SparseBool=1.0;Dictionary=1.0;RLE=1.0",
+    "Constant=1.0;Trivial=0.5;FixedBitWidth=0.8;MainlyConstant=1.0;SparseBool=1.0;Dictionary=1.0;RLE=1.0;Fsst=1.0",
     "Encoding selection read factors, in the format: "
     "<EncodingName>=<FactorFloatValue>;<EncodingName>=<FactorFloatValue>;...");
 
@@ -286,6 +286,16 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
 /* static */ Config::Entry<std::string> Config::CHUNK_STATS_VERSION(
     "nimble.chunk.stats.version",
     "v2");
+
+// Keep the default equal to ChunkStatsWriter::Options::
+// kDefaultMaxChunkStringStatSize so an unset key leaves the writer default.
+/* static */ Config::Entry<uint32_t> Config::CHUNK_STATS_MAX_STRING_SIZE(
+    "nimble.chunk.stats.max_string_size",
+    64);
+
+/* static */ Config::Entry<bool> Config::ENABLE_CHUNK_STATS_BOUNDARY_ORDER(
+    "nimble.chunk.stats.boundary_order.enabled",
+    false);
 
 /// Threshold to trigger chunking to relieve memory pressure.
 /* static */ Config::Entry<uint64_t>

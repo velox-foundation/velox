@@ -430,6 +430,11 @@ class Filter : public velox::ISerializable {
   between(std::string min, std::string max, bool nullAllowed = false);
   static std::unique_ptr<BytesRange>
   betweenExclusive(std::string min, std::string max, bool nullAllowed = false);
+  /// Accepts values in [min, max).
+  static std::unique_ptr<BytesRange> betweenUpperExclusive(
+      std::string min,
+      std::string max,
+      bool nullAllowed = false);
   static std::unique_ptr<NegatedBytesRange>
   notBetween(std::string min, std::string max, bool nullAllowed = false);
   static std::unique_ptr<NegatedBytesRange> notBetweenExclusive(
@@ -1291,11 +1296,12 @@ class BigintValuesUsingHashTable final : public Filter {
     auto data =
         simd::maskGather(allEmpty, ~outOfRange, hashTable_.data(), indices);
     // The lanes with kEmptyMarker missed, the lanes matching x hit and the
-    // other lanes must check next positions.
-
-    auto result = x == data;
+    // other lanes must check next positions. The values do not contain
+    // kEmptyMarker, so matching an empty slot is always a miss.
+    auto missedLanes = data == allEmpty;
+    auto result = (x == data) & ~missedLanes;
     auto resultBits = simd::toBitMask(result);
-    auto missed = simd::toBitMask(data == allEmpty);
+    auto missed = simd::toBitMask(missedLanes);
     static_assert(decltype(result)::size <= 16);
     uint16_t unresolved =
         simd::allSetBitMask<int64_t>() ^ (resultBits | missed);
@@ -1314,6 +1320,9 @@ class BigintValuesUsingHashTable final : public Filter {
       // not empty) until finding hit or empty.
       int64_t index = indicesArray[lane];
       int64_t value = valuesArray[lane];
+      if (value == kEmptyMarker) {
+        continue;
+      }
       auto allValue = xsimd::broadcast<int64_t>(value);
       for (;;) {
         auto line = xsimd::load_unaligned(hashTable_.data() + index);

@@ -77,6 +77,7 @@ struct DecodingStats;
 
 namespace facebook::nimble {
 
+class AlpParameterCache;
 class DecodedStringBuffers;
 class EncodingBufferPool;
 class SharedDictionaryAlphabet;
@@ -155,6 +156,11 @@ class Encoding {
     /// Optional pool for Nimble Buffer scratch arenas used while encoding
     /// nested child streams.
     EncodingBufferPool* encodingBufferPool = nullptr;
+
+    /// Optional cache of the ALP parameter searches of the stream being
+    /// encoded. When set, a search of an input searched before returns the
+    /// remembered (exponent, factor) pair. Encoded bytes are unchanged.
+    AlpParameterCache* alpParameterCache = nullptr;
 
     /// FrequencyPartitionEncoding index type (cast to FreqPartIndexType).
     /// 0 = NoIndex (default, backward-compatible), 1 = PerTierBitmaps,
@@ -693,7 +699,10 @@ void readDenseMaterializedIndices(
   outerNonNullRows.resize(numNonNulls);
   auto* rawOuterNonNullRows = outerNonNullRows.data();
   velox::simd::indicesOfSetBits(
-      rawNulls, readOffset, readOffset + numReadRows, rawOuterNonNullRows);
+      rawNulls,
+      readOffset,
+      readOffset + numReadRows,
+      outerNonNullRows.paddedData());
   for (auto& row : outerNonNullRows) {
     row = row - readOffset + valueOutputOffset;
   }
@@ -891,7 +900,7 @@ void readWithVisitorFast(
     }
     outerRows.resize(numRows);
     auto numNonNulls = velox::simd::indicesOfSetBits(
-        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.data());
+        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.paddedData());
     outerRows.resize(numNonNulls);
     if (outerRows.empty()) {
       if constexpr (kOutputNulls) {

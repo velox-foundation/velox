@@ -43,13 +43,14 @@ class MergeTableHandle final : public connector::FileTableHandle {
       RowTypePtr mergeType)
       : connector::FileTableHandle(
             tableHandle.connectorId(),
-            tableHandle.tableName(),
+            tableHandle.name(),
+            tableHandle.dbName(),
             /*subfieldFilters=*/{},
             /*remainingFilter=*/nullptr,
             std::move(mergeType),
             tableHandle.tableParameters(),
             /*sampleRate=*/1.0,
-            tableHandle.dbName()) {}
+            /*requiredSubfieldsComplete=*/false) {}
 
   std::vector<connector::FileColumnHandlePtr> filterColumnHandles()
       const override {
@@ -292,6 +293,10 @@ void PaimonSplitReader::finishFileSplitReader() {
   VELOX_CHECK_LT(currentFileIndex_, fileSplits_.size());
   VELOX_CHECK_NOT_NULL(baseReader_);
   VELOX_CHECK_NOT_NULL(baseRowReader_);
+  VELOX_CHECK_NOT_NULL(runtimeStats_);
+  // The data source collects row reader stats only when the split ends, by
+  // which time the reader of every file is gone.
+  baseRowReader_->updateRuntimeStats(*runtimeStats_);
   ++currentFileIndex_;
   baseReader_ = nullptr;
   baseRowReader_ = nullptr;
@@ -309,12 +314,10 @@ PaimonSplitReader::makeFileConnectorSplit(
   // that reads survive renamed and dropped columns. Paimon ORC files keep the
   // IDs in "paimon.id" attributes, and the ORC reader reads only "iceberg.id".
 
-  // Primary-key files put the key, sequence number and row kind columns
-  // before the table columns, so bind table columns to file columns by name.
-  std::optional<dwio::common::ColumnMappingMode> columnMappingMode;
-  if (paimonSplit.tableType() == PaimonTableType::kPrimaryKey) {
-    columnMappingMode = dwio::common::ColumnMappingMode::kName;
-  }
+  // Files bind table columns by name: primary-key files put the key, sequence
+  // number and row kind columns before the table columns, and the table schema
+  // of a scan leaves out columns the engine cannot read, which shifts the
+  // positions of later columns.
   return std::make_shared<connector::FileConnectorSplit>(
       paimonSplit.connectorId,
       dataFile.path,
@@ -325,7 +328,7 @@ PaimonSplitReader::makeFileConnectorSplit(
       /*cacheable=*/true,
       /*_properties=*/std::nullopt,
       paimonSplit.partitionKeys(),
-      columnMappingMode);
+      dwio::common::ColumnMappingMode::kName);
 }
 
 } // namespace facebook::velox::connector::paimon

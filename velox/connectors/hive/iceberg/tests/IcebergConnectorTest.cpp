@@ -98,7 +98,7 @@ TEST_F(IcebergConnectorTest, splitMappingOverridesSession) {
                    .columnMappingMode(dwio::common::ColumnMappingMode::kName)
                    .build();
 
-  dwio::common::ReaderOptions readerOptions(pool_.get());
+  dwio::common::ReaderOptions readerOptions(pool_.get(), nullptr);
   readerOptions.setDataIoStats(std::make_shared<io::IoStatistics>());
   readerOptions.setMetadataIoStats(std::make_shared<io::IoStatistics>());
   FileSplitReader::configureReaderOptions(
@@ -125,7 +125,7 @@ TEST_F(IcebergConnectorTest, columnHandleForwardsPostProcessor) {
       "c0",
       HiveColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      parquet::ParquetFieldId{1, {}},
+      dwio::common::FieldId{1, {}},
       /*requiredSubfields=*/{},
       /*initialDefaultValue=*/std::nullopt,
       /*icebergMetadata=*/{},
@@ -142,7 +142,7 @@ TEST_F(IcebergConnectorTest, columnHandleDefaultsToNoPostProcessor) {
       "c0",
       HiveColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      parquet::ParquetFieldId{1, {}});
+      dwio::common::FieldId{1, {}});
 
   EXPECT_FALSE(handle.postProcessor());
 }
@@ -154,7 +154,7 @@ TEST_F(IcebergConnectorTest, columnHandlePartitionMetadata) {
       "day",
       connector::FileColumnHandle::ColumnType::kPartitionKey,
       DATE(),
-      parquet::ParquetFieldId{7, {}});
+      dwio::common::FieldId{7, {}});
   const connector::FileColumnHandle& fileColumn = column;
   EXPECT_EQ(fileColumn.name(), "day");
   EXPECT_EQ(fileColumn.schemaType(), DATE());
