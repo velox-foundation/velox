@@ -166,8 +166,8 @@ is read from the file and passed directly to "sum" aggregate which adds it to
 the accumulator. No intermediate vector is produced in this case.
 
 The following aggregate functions support pushdown: :func:`sum`, :func:`min`,
-:func:`max`, :func:`bitwise_and_agg`, :func:`bitwise_or_agg`, :func:`bool_and`,
-:func:`bool_or`.
+:func:`max`, :func:`bitwise_and_agg`, :func:`bitwise_or_agg`,
+:func:`bitwise_xor_agg`, :func:`bool_and`, :func:`bool_or`.
 
 Adaptive Array-Based Aggregation
 --------------------------------
