@@ -332,19 +332,8 @@ void Communicator::handleCloseReceives() {
       } else {
         const auto& key = std::get<PartitionKey>(decoded);
         VLOG(2) << "Received the close message for " << key.toString();
-        // The consumer has left, so its query no longer needs this
-        // destination: a release that fails leaves the producer task running
-        // only until the query ends.
-        try {
-          UcxOutputQueueManager::getInstanceRef()->consumerGone(
-              key.taskId, static_cast<int>(key.destination));
-        } catch (...) {
-          LOG(ERROR)
-              << "Cannot release a UCX exchange destination closed by its "
-                 "consumer: "
-              << key.toString() << ": "
-              << exceptionMessage(std::current_exception());
-        }
+        UcxOutputQueueManager::getInstanceRef()->consumerGone(
+            key.taskId, static_cast<int>(key.destination));
       }
     } else if (status != UCS_ERR_CANCELED) {
       LOG(ERROR) << "Failed to receive a UCX exchange control message: "
@@ -509,8 +498,9 @@ void Communicator::runPostedActions() {
     actions.swap(postedActions_);
   }
   for (auto& action : actions) {
-    // An action fails or releases a task. If it throws, that task may never
-    // fail or finish, and its query hangs: end the worker instead.
+    // A posted failTask() that throws leaves its task neither failed nor
+    // finished, and its query hangs: end the worker instead. A posted
+    // consumerGone() does not throw.
     try {
       action();
     } catch (...) {

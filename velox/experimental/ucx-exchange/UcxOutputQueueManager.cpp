@@ -186,19 +186,26 @@ std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::bindReader(
 
 void UcxOutputQueueManager::consumerGone(
     std::string_view taskId,
-    int destination) {
-  auto outputQueue = outputQueues_.withLock([&](auto& outputQueues) {
-    auto& outputQueue = outputQueues[std::string{taskId}];
-    if (outputQueue == nullptr) {
-      VLOG(2) << "[QUEUE-MGR] task=" << taskId << " dest=" << destination
-              << " creating Pending output queue (close arrived before task "
-                 "init)";
-      outputQueue = std::make_shared<UcxOutputQueue>(std::string{taskId});
-    }
-    return outputQueue;
-  });
-  // Outside the manager's lock: the output queue calls its release callback.
-  outputQueue->consumerGone(destination);
+    int destination) noexcept {
+  try {
+    auto outputQueue = outputQueues_.withLock([&](auto& outputQueues) {
+      auto& outputQueue = outputQueues[std::string{taskId}];
+      if (outputQueue == nullptr) {
+        VLOG(2) << "[QUEUE-MGR] task=" << taskId << " dest=" << destination
+                << " creating Pending output queue (close arrived before task "
+                   "init)";
+        outputQueue = std::make_shared<UcxOutputQueue>(std::string{taskId});
+      }
+      return outputQueue;
+    });
+    // Outside the manager's lock: the output queue calls its release callback.
+    outputQueue->consumerGone(destination);
+  } catch (...) {
+    LOG(ERROR) << "Cannot release a UCX exchange destination whose consumer "
+                  "is gone: task "
+               << taskId << ", destination " << destination << ": "
+               << exceptionMessage(std::current_exception());
+  }
 }
 
 void UcxOutputQueueManager::releaseReader(

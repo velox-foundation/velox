@@ -2084,6 +2084,21 @@ TEST_F(UcxOutputQueueManagerTest, consumerGoneBeforePublicationStaysReleased) {
   queueManager_->removeTask(taskId);
 }
 
+// A release that fails is logged, and the destination stays Released: the
+// consumer is gone either way. The Acceptor posts consumerGone() to the
+// Communicator loop, which ends the worker on an action that throws.
+TEST_F(UcxOutputQueueManagerTest, consumerGoneLogsFailedRelease) {
+  const std::string taskId = "consumerGoneLogsFailedRelease";
+  auto task = initializeTask(taskId, /*numDestinations=*/1, /*numDrivers=*/1);
+  auto outputQueue = queueManager_->bindReader(
+      taskId, 0, [] { VELOX_FAIL("Injected release failure"); });
+
+  EXPECT_NO_THROW(queueManager_->consumerGone(taskId, 0));
+  EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kReleased);
+  queueManager_->releaseReader(outputQueue, 0);
+  queueManager_->removeTask(taskId);
+}
+
 // A consumer that goes away while its producer has not initialized its output
 // leaves its destination Released in the Pending output queue, which is kept
 // for the producer. The producer then finishes without waiting for that
