@@ -48,6 +48,7 @@ velox_link_libraries(
   velox_paimon_table_handle
   velox_paimon_split
   velox_paimon_table_options
+  velox_paimon_special_fields
   velox_file_connector
   velox_core
   velox_type

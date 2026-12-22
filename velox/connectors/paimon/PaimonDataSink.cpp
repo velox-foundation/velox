@@ -358,7 +358,7 @@ PaimonDataSink::PaimonDataSink(
           *insertTableHandle_,
           insertTableHandle_->writeOptions().partitionDefaultName)),
       fieldIdTree_(
-          PaimonSpecialFields::parquetFieldIds(
+          PaimonSpecialFields::fieldIdTree(
               *insertTableHandle_->rowType(),
               insertTableHandle_->fieldIds())),
       preorderFieldIds_(

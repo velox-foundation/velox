@@ -481,14 +481,65 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
   return mergeOptions;
 }
 
+// Checks that 'id' is a field ID that no other field of the table has, and adds
+// it to 'ids'.
+void checkFieldId(int32_t id, std::unordered_set<int32_t>& ids) {
+  VELOX_USER_CHECK_GE(id, 0, "Paimon field ID must be nonnegative");
+  VELOX_USER_CHECK(ids.insert(id).second, "Duplicate Paimon field ID {}", id);
+}
+
+// Checks that 'fieldId' holds the field IDs of the fields nested in a column of
+// 'type', and adds them to 'ids'.
+void checkNestedFieldIds(
+    const Type& type,
+    const PaimonFieldId& fieldId,
+    std::unordered_set<int32_t>& ids) {
+  VELOX_USER_CHECK_EQ(
+      fieldId.children.size(),
+      type.size(),
+      "Paimon field IDs must be aligned to nested fields: field {}",
+      fieldId.id);
+  for (uint32_t i = 0; i < type.size(); ++i) {
+    const auto& child = fieldId.children[i];
+    if (type.isRow()) {
+      checkFieldId(child.id, ids);
+    } else {
+      VELOX_USER_CHECK_EQ(
+          child.id,
+          -1,
+          "Paimon array elements and map keys and values must have no field "
+          "ID: field {}",
+          fieldId.id);
+    }
+    checkNestedFieldIds(*type.childAt(i), child, ids);
+  }
+}
+
 } // namespace
+
+// static
+PaimonFieldId PaimonTableHandle::fieldIdFromColumnId(
+    const std::string& name,
+    int32_t id,
+    const Type& type) {
+  VELOX_USER_CHECK(
+      !type.isRow(),
+      "Paimon table handle must have the field IDs of nested row fields: {}",
+      name);
+  PaimonFieldId fieldId{.id = id, .children = {}};
+  fieldId.children.reserve(type.size());
+  for (uint32_t i = 0; i < type.size(); ++i) {
+    fieldId.children.push_back(fieldIdFromColumnId(name, -1, *type.childAt(i)));
+  }
+  return fieldId;
+}
 
 PaimonTableHandle::PaimonTableHandle(
     std::string connectorId,
     std::string tableName,
     int64_t schemaId,
     RowTypePtr rowType,
-    std::vector<int32_t> fieldIds,
+    std::vector<PaimonFieldId> fieldIds,
     PaimonTableType tableType,
     std::vector<std::string> partitionKeys,
     std::unordered_map<std::string, std::string> options,
@@ -526,9 +577,9 @@ PaimonTableHandle::PaimonTableHandle(
       rowType_->size(),
       "Paimon field IDs must be aligned to table columns");
   std::unordered_set<int32_t> ids;
-  for (auto id : fieldIds_) {
-    VELOX_USER_CHECK_GE(id, 0, "Paimon field ID must be nonnegative");
-    VELOX_USER_CHECK(ids.insert(id).second, "Duplicate Paimon field ID {}", id);
+  for (column_index_t i = 0; i < rowType_->size(); ++i) {
+    checkFieldId(fieldIds_[i].id, ids);
+    checkNestedFieldIds(*rowType_->childAt(i), fieldIds_[i], ids);
   }
   VELOX_USER_CHECK(
       std::isfinite(sampleRate) && sampleRate > 0 && sampleRate <= 1,
@@ -566,7 +617,11 @@ folly::dynamic PaimonTableHandle::serialize() const {
   obj["version"] = kSerdeVersion;
   obj["schemaId"] = schemaId_;
   obj["rowType"] = rowType_->serialize();
-  obj["fieldIds"] = ISerializable::serialize(fieldIds_);
+  auto fieldIds = folly::dynamic::array();
+  for (const auto& fieldId : fieldIds_) {
+    fieldIds.push_back(fieldId.serialize());
+  }
+  obj["fieldIds"] = std::move(fieldIds);
   obj["tableType"] = paimonTableTypeString(tableType_);
   obj["partitionKeys"] = ISerializable::serialize(partitionKeys_);
   obj["options"] = folly::dynamic::object;
@@ -628,13 +683,35 @@ ConnectorTableHandlePtr PaimonTableHandle::create(
     primaryKeys =
         ISerializable::deserialize<std::vector<std::string>>(it->second);
   }
+  auto rowType =
+      ISerializable::deserialize<RowType>(obj.at("rowType"), context);
+  const auto& fieldIdObjects = obj.at("fieldIds");
+  VELOX_USER_CHECK(fieldIdObjects.isArray(), "Expected Paimon field ID array");
+  VELOX_USER_CHECK_EQ(
+      fieldIdObjects.size(),
+      rowType->size(),
+      "Paimon field IDs must be aligned to table columns");
+  std::vector<PaimonFieldId> fieldIds;
+  fieldIds.reserve(fieldIdObjects.size());
+  for (column_index_t i = 0; i < rowType->size(); ++i) {
+    const auto& fieldIdObject = fieldIdObjects[i];
+    if (!fieldIdObject.isInt()) {
+      fieldIds.emplace_back(PaimonFieldId::create(fieldIdObject));
+      continue;
+    }
+    // Handles serialized before nested field IDs held one ID per column.
+    const auto fieldId =
+        PaimonFieldId::create(folly::dynamic::object("id", fieldIdObject));
+    fieldIds.emplace_back(fieldIdFromColumnId(
+        rowType->nameOf(i), fieldId.id, *rowType->childAt(i)));
+  }
 
   return std::make_shared<PaimonTableHandle>(
       std::move(connectorId),
       std::move(tableName),
       ISerializable::deserialize<int64_t>(obj.at("schemaId")),
-      ISerializable::deserialize<RowType>(obj.at("rowType"), context),
-      ISerializable::deserialize<std::vector<int32_t>>(obj.at("fieldIds")),
+      std::move(rowType),
+      std::move(fieldIds),
       paimonTableTypeFromString(obj.at("tableType").asString()),
       ISerializable::deserialize<std::vector<std::string>>(
           obj.at("partitionKeys")),

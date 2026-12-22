@@ -93,7 +93,6 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   void flushCopies(RowVector& output);
 
   const std::shared_ptr<const PaimonConnectorSplit> paimonSplit_;
-  const std::shared_ptr<const PaimonTableHandle> paimonTableHandle_;
   // Columns the scan reads that the merge reads after the merge columns: all
   // but the partition columns, which take their values from the split, and the
   // merge columns. The merge function builds each of them from several rows of

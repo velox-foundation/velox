@@ -169,6 +169,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
       velox_hive_connector
       velox_exec_test_lib
       nimble_velox_selective
+      velox_dwio_orc_reader
       velox_type_fbhive
       velox_encode
       GTest::gtest

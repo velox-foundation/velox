@@ -15,7 +15,6 @@
  */
 #include "velox/connectors/paimon/PaimonMergeStream.h"
 
-#include <folly/String.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -26,15 +25,6 @@
 
 namespace facebook::velox::connector::paimon {
 namespace {
-
-// Returns 'name' in lowercase if 'lowerCase' is true.
-std::string systemColumnName(std::string_view name, bool lowerCase) {
-  std::string result{name};
-  if (lowerCase) {
-    folly::toLowerAscii(result);
-  }
-  return result;
-}
 
 // Returns true if a row of 'vector' is null.
 bool hasNulls(const BaseVector& vector) {
@@ -142,8 +132,7 @@ std::vector<CompareValues> makeCompareValues(const PaimonMergeLayout& layout) {
 // static
 PaimonMergeLayout PaimonMergeLayout::create(
     const PaimonTableHandle& tableHandle,
-    const RowTypePtr& valueColumns,
-    bool lowerCaseSystemColumns) {
+    const RowTypePtr& valueColumns) {
   const auto& rowType = tableHandle.rowType();
   const auto& keys = tableHandle.nonPartitionPrimaryKeys();
   const auto& partitionKeys = tableHandle.partitionKeys();
@@ -173,11 +162,10 @@ PaimonMergeLayout PaimonMergeLayout::create(
     layout.compareFlags.push_back(
         {.nullsFirst = true, .ascending = options.sequenceFieldsAscending});
   }
-  names.push_back(
-      systemColumnName(kSequenceNumberColumn, lowerCaseSystemColumns));
+  names.emplace_back(kSequenceNumberColumn);
   types.push_back(BIGINT());
   layout.compareFlags.push_back({.nullsFirst = true, .ascending = true});
-  names.push_back(systemColumnName(kValueKindColumn, lowerCaseSystemColumns));
+  names.emplace_back(kValueKindColumn);
   types.push_back(TINYINT());
   for (column_index_t i = 0; i < valueColumns->size(); ++i) {
     const auto& name = valueColumns->nameOf(i);

@@ -15,7 +15,6 @@
  */
 #include "velox/connectors/paimon/PaimonSplitReader.h"
 
-#include <array>
 #include <cstring>
 #include <limits>
 
@@ -59,7 +58,89 @@ class MergeTableHandle final : public connector::FileTableHandle {
   }
 };
 
+// Sets the options that bind the columns of a Paimon data file to the columns
+// of 'fileSchema' by their field IDs 'fieldIds', one per column. Paimon Java
+// stamps a field ID on every node of a data file, so a file without them
+// fails.
+void setFieldIdOptions(
+    const RowType& fileSchema,
+    const std::vector<PaimonFieldId>& fieldIds,
+    dwio::common::ReaderOptions& options) {
+  options.setFieldIds(PaimonSpecialFields::fieldIdTree(fileSchema, fieldIds));
+  options.setFieldIdAttributeKey(
+      std::string(PaimonSpecialFields::kFieldIdAttribute));
+  options.setRequireFieldIds(true);
+  // Field IDs bind the columns, so names need no lowercasing. Turn off what
+  // the file config may ask for: the Parquet reader would lowercase the table
+  // names that field IDs give the columns, and a column whose name has
+  // capitals, such as _SEQUENCE_NUMBER, would read as null.
+  options.setFileColumnNamesReadAsLowerCase(false);
+}
+
+// Returns the field IDs of the columns of 'layout' of a merge read of
+// 'tableHandle': a key, sequence field or value column takes those of its table
+// column, and _SEQUENCE_NUMBER and _VALUE_KIND take their own. Primary-key
+// files also copy the keys into _KEY_ columns, which have other field IDs and
+// which files written in thin mode lack, so merges read the keys from the table
+// columns.
+std::vector<PaimonFieldId> mergeColumnFieldIds(
+    const PaimonTableHandle& tableHandle,
+    const PaimonMergeLayout& layout) {
+  const auto& rowType = *tableHandle.rowType();
+  const auto& type = *layout.type;
+  std::vector<PaimonFieldId> fieldIds;
+  fieldIds.reserve(type.size());
+  for (column_index_t i = 0; i < type.size(); ++i) {
+    if (i == layout.sequenceNumberChannel()) {
+      fieldIds.push_back(
+          {.id = PaimonSpecialFields::kSequenceNumberFieldId, .children = {}});
+    } else if (i == layout.valueKindChannel()) {
+      fieldIds.push_back(
+          {.id = PaimonSpecialFields::kValueKindFieldId, .children = {}});
+    } else {
+      fieldIds.push_back(
+          tableHandle.fieldIds()[rowType.getChildIdx(type.nameOf(i))]);
+    }
+  }
+  return fieldIds;
+}
+
 } // namespace
+
+PaimonFileReader::PaimonFileReader(
+    const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
+    const connector::FileTableHandlePtr& tableHandle,
+    std::vector<PaimonFieldId> fieldIds,
+    const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
+        partitionKeys,
+    const ConnectorQueryCtx* connectorQueryCtx,
+    const std::shared_ptr<const connector::FileConfig>& fileConfig,
+    const RowTypePtr& readerOutputType,
+    const std::shared_ptr<io::IoStatistics>& dataIoStats,
+    const std::shared_ptr<io::IoStatistics>& metadataIoStats,
+    const std::shared_ptr<IoStats>& ioStats,
+    FileHandleFactory* fileHandleFactory,
+    folly::Executor* executor,
+    const std::shared_ptr<common::ScanSpec>& scanSpec)
+    : connector::FileSplitReader(
+          fileSplit,
+          tableHandle,
+          partitionKeys,
+          connectorQueryCtx,
+          fileConfig,
+          readerOutputType,
+          dataIoStats,
+          metadataIoStats,
+          ioStats,
+          fileHandleFactory,
+          executor,
+          scanSpec),
+      fieldIds_(std::move(fieldIds)) {}
+
+void PaimonFileReader::configureBaseReaderOptions() {
+  connector::FileSplitReader::configureBaseReaderOptions();
+  setFieldIdOptions(*tableHandle_->dataColumns(), fieldIds_, baseReaderOpts_);
+}
 
 PaimonSplitReader::PaimonSplitReader(
     std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
@@ -75,9 +156,10 @@ PaimonSplitReader::PaimonSplitReader(
     FileHandleFactory* fileHandleFactory,
     folly::Executor* executor,
     const std::shared_ptr<common::ScanSpec>& scanSpec)
-    : connector::FileSplitReader(
+    : PaimonFileReader(
           /*fileSplit=*/nullptr,
           tableHandle,
+          tableHandle->fieldIds(),
           partitionKeys,
           connectorQueryCtx,
           fileConfig,
@@ -88,6 +170,7 @@ PaimonSplitReader::PaimonSplitReader(
           fileHandleFactory,
           executor,
           scanSpec),
+      paimonTableHandle_(tableHandle),
       paimonSplit_(std::move(paimonSplit)) {
   VELOX_CHECK_NOT_NULL(paimonSplit_);
 
@@ -183,8 +266,7 @@ bool PaimonSplitReader::ensureFileSplitReader() {
       configureBaseReaderOptions();
     }
 
-    // TODO: Add historical-schema adaptation using per-file schema metadata.
-    connector::FileSplitReader::prepareSplit(metadataFilter_, *runtimeStats_);
+    PaimonFileReader::prepareSplit(metadataFilter_, *runtimeStats_);
     if (!emptySplit_) {
       maybeCreateDeletionVectorReader();
       return true;
@@ -220,13 +302,12 @@ PaimonSplitReader::openMergeStreams(
     uint64_t batchSize) {
   VELOX_CHECK_GT(batchSize, 0);
   const auto& dataFiles = paimonSplit_->dataFiles();
-  const bool lowerCaseFileColumnNames =
-      fileConfig_->isFileColumnNamesReadAsLowerCase(
-          connectorQueryCtx_->sessionProperties());
-  // Layouts by whether they name the system columns in lowercase, created on
-  // first use. The layouts differ only in those names. The merge compares and
-  // copies rows by column index, so streams of both layouts merge together.
-  std::array<std::shared_ptr<const PaimonMergeLayout>, 2> layouts;
+  // Field IDs let files of different formats share one merge layout.
+  const auto layout = std::make_shared<const PaimonMergeLayout>(
+      PaimonMergeLayout::create(tableHandle, valueColumns));
+  const auto mergeTableHandle =
+      std::make_shared<MergeTableHandle>(tableHandle, layout->type);
+  const auto fieldIds = mergeColumnFieldIds(tableHandle, *layout);
   // Merge reads have no filters, so they skip no file.
   dwio::common::RuntimeStats mergeRuntimeStats;
 
@@ -234,17 +315,6 @@ PaimonSplitReader::openMergeStreams(
   streams.reserve(dataFiles.size());
   for (size_t fileIndex = 0; fileIndex < dataFiles.size(); ++fileIndex) {
     const auto& dataFile = dataFiles[fileIndex];
-    // DWRF, ORC and Parquet readers read file column names as lowercase when
-    // the session asks for it, while Nimble readers keep the names as written.
-    // The files of a split can differ in format.
-    const bool lowerCaseSystemColumns = lowerCaseFileColumnNames &&
-        dataFile.fileFormat != dwio::common::FileFormat::NIMBLE;
-    auto& layout = layouts[lowerCaseSystemColumns];
-    if (layout == nullptr) {
-      layout =
-          std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
-              tableHandle, valueColumns, lowerCaseSystemColumns));
-    }
     // Each reader adapts its ScanSpec to its file, so the files read at once
     // cannot share one.
     //
@@ -261,19 +331,21 @@ PaimonSplitReader::openMergeStreams(
         /*specialColumns=*/{},
         /*disableStatsBasedFilterReorder=*/false,
         pool_);
-    auto reader = connector::FileSplitReader::create(
-        makeFileConnectorSplit(*paimonSplit_, dataFile),
-        std::make_shared<MergeTableHandle>(tableHandle, layout->type),
-        partitionKeys_,
-        connectorQueryCtx_,
-        fileConfig_,
-        layout->type,
-        dataIoStats_,
-        metadataIoStats_,
-        ioStats_,
-        fileHandleFactory_,
-        ioExecutor_,
-        scanSpec);
+    std::unique_ptr<connector::FileSplitReader> reader =
+        std::make_unique<PaimonFileReader>(
+            makeFileConnectorSplit(*paimonSplit_, dataFile),
+            mergeTableHandle,
+            fieldIds,
+            partitionKeys_,
+            connectorQueryCtx_,
+            fileConfig_,
+            layout->type,
+            dataIoStats_,
+            metadataIoStats_,
+            ioStats_,
+            fileHandleFactory_,
+            ioExecutor_,
+            scanSpec);
     reader->initialize(
         /*randomSkip=*/nullptr, /*remainingFilterColumns=*/{});
     reader->prepareSplit(/*metadataFilter=*/nullptr, mergeRuntimeStats);
@@ -317,15 +389,29 @@ std::shared_ptr<connector::FileConnectorSplit>
 PaimonSplitReader::makeFileConnectorSplit(
     const PaimonConnectorSplit& paimonSplit,
     const PaimonDataFile& dataFile) {
-  // TODO: Bind columns by field ID (ColumnMappingMode::kFieldId, or
-  // kParquetFieldId for Parquet) for every Paimon table, as Paimon does, so
-  // that reads survive renamed and dropped columns. Paimon ORC files keep the
-  // IDs in "paimon.id" attributes, and the ORC reader reads only "iceberg.id".
-
-  // Files bind table columns by name: primary-key files put the key, sequence
-  // number and row kind columns before the table columns, and the table schema
-  // of a scan leaves out columns the engine cannot read, which shifts the
-  // positions of later columns.
+  // Paimon binds the columns of a data file to the table columns by field ID,
+  // so that reads survive renamed, moved and dropped columns. The formats keep
+  // the IDs in different places, which the readers read in different modes:
+  // Parquet has a field_id in its schema, which only the Parquet reader reads,
+  // in kParquetFieldId mode. DWRF, ORC and Nimble have none, so their writers
+  // stamp the IDs as paimon.id attributes, which the DWRF and Nimble readers
+  // read in kFieldId mode. Both modes take the same field ID tree.
+  dwio::common::ColumnMappingMode columnMappingMode;
+  switch (dataFile.fileFormat) {
+    case dwio::common::FileFormat::PARQUET:
+      columnMappingMode = dwio::common::ColumnMappingMode::kParquetFieldId;
+      break;
+    case dwio::common::FileFormat::DWRF:
+    case dwio::common::FileFormat::ORC:
+    case dwio::common::FileFormat::NIMBLE:
+      columnMappingMode = dwio::common::ColumnMappingMode::kFieldId;
+      break;
+    default:
+      VELOX_USER_FAIL(
+          "Paimon reader does not support the data file format: {}, file {}",
+          dataFile.fileFormat,
+          dataFile.path);
+  }
   return std::make_shared<connector::FileConnectorSplit>(
       paimonSplit.connectorId,
       dataFile.path,
@@ -336,7 +422,7 @@ PaimonSplitReader::makeFileConnectorSplit(
       /*cacheable=*/true,
       /*_properties=*/std::nullopt,
       paimonSplit.partitionKeys(),
-      dwio::common::ColumnMappingMode::kName);
+      columnMappingMode);
 }
 
 } // namespace facebook::velox::connector::paimon

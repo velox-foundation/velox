@@ -21,7 +21,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <fstream>
-#include <numeric>
+#include <limits>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/FileHandle.h"
@@ -92,8 +92,10 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
       const std::vector<std::string>& primaryKeys,
       const std::vector<std::string>& partitionKeys = {},
       std::unordered_map<std::string, std::string> options = {}) {
-    std::vector<int32_t> fieldIds(rowType->size());
-    std::iota(fieldIds.begin(), fieldIds.end(), 0);
+    std::vector<PaimonFieldId> fieldIds;
+    for (column_index_t i = 0; i < rowType->size(); ++i) {
+      fieldIds.push_back({.id = static_cast<int32_t>(i), .children = {}});
+    }
     return std::make_shared<PaimonTableHandle>(
         kConnectorId,
         "paimon_table",
@@ -116,8 +118,8 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
   static std::shared_ptr<const PaimonMergeLayout> makeLayout(
       const PaimonTableHandle& tableHandle,
       const RowTypePtr& valueColumns) {
-    return std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
-        tableHandle, valueColumns, /*lowerCaseSystemColumns=*/false));
+    return std::make_shared<const PaimonMergeLayout>(
+        PaimonMergeLayout::create(tableHandle, valueColumns));
   }
 
   // Writes 'rows' to a DWRF file in the layout of Paimon primary-key files,
@@ -208,24 +210,28 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
 
   // Opens the merge stream of 'dataFile', the file at 'fileIndex' of a split,
   // which reads the columns of 'layout' 'batchSize' rows at a time, as
-  // PaimonSplitReader::openMergeStreams() does. 'dataFile' must outlive the
-  // stream.
+  // PaimonSplitReader::openMergeStreams() does, but binds the columns of the
+  // file by name: the files written here have no field IDs. 'dataFile' must
+  // outlive the stream.
   std::unique_ptr<PaimonMergeStream> openStream(
       size_t fileIndex,
       const PaimonDataFile& dataFile,
       const PaimonTableHandle& tableHandle,
       const std::shared_ptr<const PaimonMergeLayout>& layout,
       uint64_t batchSize) {
-    const PaimonConnectorSplit split(
-        kConnectorId,
-        /*snapshotId=*/1,
-        PaimonTableType::kPrimaryKey,
-        {dataFile},
-        /*partitionKeys=*/{},
-        /*tableBucketNumber=*/std::nullopt,
-        /*rawConvertible=*/false);
     auto reader = connector::FileSplitReader::create(
-        PaimonSplitReader::makeFileConnectorSplit(split, dataFile),
+        std::make_shared<connector::FileConnectorSplit>(
+            kConnectorId,
+            dataFile.path,
+            dataFile.fileFormat,
+            /*_start=*/0,
+            /*_length=*/std::numeric_limits<uint64_t>::max(),
+            /*splitWeight=*/0,
+            /*cacheable=*/true,
+            /*_properties=*/std::nullopt,
+            /*_partitionKeys=*/
+            std::unordered_map<std::string, std::optional<std::string>>{},
+            dwio::common::ColumnMappingMode::kName),
         std::make_shared<MergeTableHandle>(tableHandle, layout->type),
         &partitionKeys_,
         connectorQueryCtx_.get(),
@@ -306,9 +312,7 @@ TEST_F(PaimonMergeStreamTest, layout) {
       {{"sequence.field", "ts"}, {"sequence.field.sort-order", "descending"}});
   {
     const auto layout = PaimonMergeLayout::create(
-        *tableHandle,
-        ROW({{"total", BIGINT()}, {"name", VARCHAR()}}),
-        /*lowerCaseSystemColumns=*/false);
+        *tableHandle, ROW({{"total", BIGINT()}, {"name", VARCHAR()}}));
     EXPECT_EQ(
         *layout.type,
         *ROW(
@@ -329,26 +333,13 @@ TEST_F(PaimonMergeStreamTest, layout) {
       EXPECT_TRUE(flags.nullsFirst);
     }
   }
-  {
-    const auto layout = PaimonMergeLayout::create(
-        *tableHandle, ROW({}, {}), /*lowerCaseSystemColumns=*/true);
-    EXPECT_THAT(
-        layout.type->names(),
-        testing::ElementsAre("id", "ts", "_sequence_number", "_value_kind"));
-  }
 
   // A key or a sequence field is already a merge column.
   VELOX_ASSERT_THROW(
-      PaimonMergeLayout::create(
-          *tableHandle,
-          ROW({{"id", BIGINT()}}),
-          /*lowerCaseSystemColumns=*/false),
+      PaimonMergeLayout::create(*tableHandle, ROW({{"id", BIGINT()}})),
       "Duplicate Paimon merge column: id");
   VELOX_ASSERT_THROW(
-      PaimonMergeLayout::create(
-          *tableHandle,
-          ROW({{"ts", BIGINT()}}),
-          /*lowerCaseSystemColumns=*/false),
+      PaimonMergeLayout::create(*tableHandle, ROW({{"ts", BIGINT()}})),
       "Duplicate Paimon merge column: ts");
 }
 
@@ -544,9 +535,11 @@ TEST_F(PaimonMergeStreamTest, systemColumnCasing) {
   const auto rowType = ROW({{"id", BIGINT()}});
   const auto tableHandle = makeTableHandle(rowType, {"id"});
   const auto upperCaseLayout = makeLayout(*tableHandle, ROW({}, {}));
-  const auto lowerCaseLayout =
-      std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
-          *tableHandle, ROW({}, {}), /*lowerCaseSystemColumns=*/true));
+  auto lowerCaseLayout = std::make_shared<PaimonMergeLayout>(*upperCaseLayout);
+  lowerCaseLayout->type = ROW(
+      {{"id", BIGINT()},
+       {"_sequence_number", BIGINT()},
+       {"_value_kind", TINYINT()}});
   const auto rows = makeRowVector({"id"}, {makeFlatVector<int64_t>({1})});
   const auto olderFile = writeFile({"id"}, rows, {1});
   const auto newerFile = writeFile(

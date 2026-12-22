@@ -124,17 +124,12 @@ PaimonFieldMergeSplitReader::PaimonFieldMergeSplitReader(
           executor,
           scanSpec),
       paimonSplit_(std::move(paimonSplit)),
-      paimonTableHandle_(tableHandle),
       valueColumns_(makeValueColumns(
           *scanSpec,
           *paimonSplit_,
           *paimonTableHandle_,
           *readerOutputType)),
-      layout_(
-          PaimonMergeLayout::create(
-              *paimonTableHandle_,
-              valueColumns_,
-              /*lowerCaseSystemColumns=*/false)),
+      layout_(PaimonMergeLayout::create(*paimonTableHandle_, valueColumns_)),
       mergeFunction_(
           makeMergeFunction(layout_, paimonTableHandle_->mergeOptions())) {}
 

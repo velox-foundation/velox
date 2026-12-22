@@ -31,6 +31,7 @@ add_executable(velox_paimon_scan_benchmark PaimonScanBenchmark.cpp)
 target_link_libraries(
   velox_paimon_scan_benchmark
   velox_paimon_connector
+  velox_paimon_special_fields
   velox_hive_iceberg_splitreader
   velox_dwio_dwrf_reader
   velox_dwio_dwrf_writer

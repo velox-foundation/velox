@@ -35,12 +35,9 @@ namespace facebook::velox::connector::paimon {
 struct PaimonMergeLayout {
   /// Builds the layout of the merge columns of 'tableHandle' followed by
   /// 'valueColumns', which must not repeat a merge column.
-  /// 'lowerCaseSystemColumns' requests _SEQUENCE_NUMBER and _VALUE_KIND in
-  /// lowercase, for file readers that read file column names as lowercase.
   static PaimonMergeLayout create(
       const PaimonTableHandle& tableHandle,
-      const RowTypePtr& valueColumns,
-      bool lowerCaseSystemColumns);
+      const RowTypePtr& valueColumns);
 
   /// Index of the _SEQUENCE_NUMBER column, the last column that orders rows.
   column_index_t sequenceNumberChannel() const {
@@ -170,8 +167,7 @@ class PaimonMergeStream final : public MergeStream {
   const PaimonDataFile& dataFile_;
   // Reads the columns of 'layout_' from the file.
   const std::unique_ptr<connector::FileSplitReader> reader_;
-  // Layout of the rows 'reader_' returns, shared by the streams of a split
-  // with the same system column casing.
+  // Layout of the rows 'reader_' returns, shared by the streams of a split.
   const std::shared_ptr<const PaimonMergeLayout> layout_;
   // Maximum number of rows a read returns.
   const uint64_t batchSize_;

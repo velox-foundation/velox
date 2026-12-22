@@ -46,6 +46,17 @@ class PaimonTableHandleTest : public testing::Test {
     return ROW({{"id", BIGINT()}, {"p", VARCHAR()}, {"value", BIGINT()}});
   }
 
+  // Returns the field IDs of columns with IDs 'ids' and no nested fields.
+  static std::vector<PaimonFieldId> columnFieldIds(
+      const std::vector<int32_t>& ids) {
+    std::vector<PaimonFieldId> fieldIds;
+    fieldIds.reserve(ids.size());
+    for (const auto id : ids) {
+      fieldIds.push_back({.id = id, .children = {}});
+    }
+    return fieldIds;
+  }
+
   static std::shared_ptr<PaimonTableHandle> table(
       PaimonTableType type = PaimonTableType::kAppendOnly) {
     return std::make_shared<PaimonTableHandle>(
@@ -53,7 +64,7 @@ class PaimonTableHandleTest : public testing::Test {
         "orders",
         int64_t{1} << 40,
         rowType(),
-        std::vector<int32_t>{7, 8, 20},
+        columnFieldIds({7, 8, 20}),
         type,
         std::vector<std::string>{"p"});
   }
@@ -75,7 +86,7 @@ TEST_F(PaimonTableHandleTest, tableDefinition) {
   ASSERT_NE(paimon, nullptr);
   EXPECT_EQ(paimon->schemaId(), int64_t{1} << 40);
   EXPECT_EQ(*paimon->rowType(), *rowType());
-  EXPECT_EQ(paimon->fieldIds(), (std::vector<int32_t>{7, 8, 20}));
+  EXPECT_EQ(paimon->fieldIds(), columnFieldIds({7, 8, 20}));
   EXPECT_EQ(paimon->partitionKeys(), (std::vector<std::string>{"p"}));
   EXPECT_EQ(paimon->tableType(), PaimonTableType::kAppendOnly);
   EXPECT_EQ(
@@ -92,7 +103,7 @@ TEST_F(PaimonTableHandleTest, tableDefinition) {
       "t",
       0,
       ROW({{"p", BIGINT()}}),
-      {0},
+      columnFieldIds({0}),
       PaimonTableType::kAppendOnly,
       {"p"});
   EXPECT_EQ(onlyPartition.dataColumns()->size(), 1);
@@ -123,7 +134,7 @@ TEST_F(PaimonTableHandleTest, roundTrip) {
       "orders",
       int64_t{1} << 40,
       rowType(),
-      {7, 8, 20},
+      columnFieldIds({7, 8, 20}),
       PaimonTableType::kAppendOnly,
       {"p"},
       options,
@@ -169,14 +180,18 @@ TEST_F(PaimonTableHandleTest, roundTrip) {
 }
 
 TEST_F(PaimonTableHandleTest, defaultValues) {
-  const folly::dynamic requiredFields = folly::dynamic::object(
-      "name", "PaimonTableHandle")("version", 1)("connectorId", "test-paimon")(
-      "tableName", "orders")("schemaId", int64_t{1} << 40)(
-      "rowType", rowType()->serialize())(
-      "fieldIds", folly::dynamic::array(7, 8, 20))("tableType", "APPEND_ONLY")(
-      "partitionKeys", folly::dynamic::array("p"))(
-      "options", folly::dynamic::object)(
-      "subfieldFilters", folly::dynamic::array);
+  const folly::dynamic requiredFields =
+      folly::dynamic::object("name", "PaimonTableHandle")("version", 1)(
+          "connectorId", "test-paimon")("tableName", "orders")(
+          "schemaId", int64_t{1} << 40)("rowType", rowType()->serialize())(
+          "fieldIds",
+          folly::dynamic::array(
+              folly::dynamic::object("id", 7),
+              folly::dynamic::object("id", 8),
+              folly::dynamic::object("id", 20)))("tableType", "APPEND_ONLY")(
+          "partitionKeys", folly::dynamic::array("p"))(
+          "options", folly::dynamic::object)(
+          "subfieldFilters", folly::dynamic::array);
   for (bool explicitDefaults : {false, true}) {
     auto obj = requiredFields;
     if (explicitDefaults) {
@@ -237,7 +252,7 @@ TEST_F(PaimonTableHandleTest, commonFieldsMatchHive) {
         "orders",
         0,
         rowType(),
-        {7, 8, 20},
+        columnFieldIds({7, 8, 20}),
         PaimonTableType::kAppendOnly,
         {},
         {},
@@ -308,7 +323,7 @@ TEST_F(PaimonTableHandleTest, subfieldStringSerde) {
       "orders",
       0,
       ROW({{"r", nestedType}}),
-      {7},
+      {{.id = 7, .children = {{.id = 8, .children = {}}}}},
       PaimonTableType::kAppendOnly,
       {},
       {},
@@ -344,7 +359,7 @@ TEST_F(PaimonTableHandleTest, invalidDefinition) {
         "orders",
         schemaId,
         std::move(type),
-        std::move(ids),
+        columnFieldIds(ids),
         PaimonTableType::kAppendOnly,
         std::move(partitions),
         {},
@@ -382,6 +397,100 @@ TEST_F(PaimonTableHandleTest, invalidDefinition) {
   }
 }
 
+// The field IDs of a table hold those of the fields nested in its columns: the
+// fields of rows have their own, and the element of an array and the key and
+// value of a map have none.
+TEST_F(PaimonTableHandleTest, nestedFieldIds) {
+  const auto field = [](int32_t id, std::vector<PaimonFieldId> children) {
+    return PaimonFieldId{.id = id, .children = std::move(children)};
+  };
+  const auto nestedType = ROW(
+      {{"id", BIGINT()},
+       {"s", ROW({{"a", INTEGER()}, {"b", ARRAY(ROW("x", INTEGER()))}})},
+       {"m", MAP(VARCHAR(), ROW("y", INTEGER()))}});
+  const std::vector<PaimonFieldId> fieldIds{
+      field(1, {}),
+      field(2, {field(3, {}), field(4, {field(-1, {field(5, {})})})}),
+      field(6, {field(-1, {}), field(-1, {field(7, {})})}),
+  };
+  const auto make = [&](std::vector<PaimonFieldId> ids) {
+    return PaimonTableHandle(
+        "test-paimon",
+        "orders",
+        0,
+        nestedType,
+        std::move(ids),
+        PaimonTableType::kAppendOnly);
+  };
+  {
+    const auto handle = make(fieldIds);
+    EXPECT_EQ(handle.fieldIds(), fieldIds);
+    const auto copy =
+        ISerializable::deserialize<PaimonTableHandle>(handle.serialize());
+    EXPECT_EQ(copy->fieldIds(), fieldIds);
+  }
+  {
+    auto ids = fieldIds;
+    ids[1].children.pop_back();
+    VELOX_ASSERT_USER_THROW(
+        make(ids),
+        "Paimon field IDs must be aligned to nested fields: field 2");
+  }
+  {
+    auto ids = fieldIds;
+    ids[1].children[1].children[0].id = 9;
+    VELOX_ASSERT_USER_THROW(
+        make(ids),
+        "Paimon array elements and map keys and values must have no field ID: "
+        "field 4");
+  }
+  {
+    auto ids = fieldIds;
+    ids[2].children[1].children[0].id = -1;
+    VELOX_ASSERT_USER_THROW(make(ids), "Paimon field ID must be nonnegative");
+  }
+  {
+    auto ids = fieldIds;
+    ids[1].children[0].id = 1;
+    VELOX_ASSERT_USER_THROW(make(ids), "Duplicate Paimon field ID 1");
+  }
+}
+
+// Handles serialized with one field ID per column still deserialize when no
+// column has nested rows, whose field IDs they lack.
+TEST_F(PaimonTableHandleTest, oneFieldIdPerColumn) {
+  const PaimonTableHandle handle(
+      "test-paimon",
+      "orders",
+      0,
+      ROW(
+          {{"id", BIGINT()},
+           {"a", ARRAY(INTEGER())},
+           {"m", MAP(VARCHAR(), ARRAY(BIGINT()))}}),
+      {{.id = 1, .children = {}},
+       {.id = 2, .children = {{.id = -1, .children = {}}}},
+       {.id = 3,
+        .children =
+            {{.id = -1, .children = {}},
+             {.id = -1, .children = {{.id = -1, .children = {}}}}}}},
+      PaimonTableType::kAppendOnly);
+  auto obj = handle.serialize();
+  obj["fieldIds"] = folly::dynamic::array(1, 2, 3);
+  EXPECT_EQ(
+      ISerializable::deserialize<PaimonTableHandle>(obj)->fieldIds(),
+      handle.fieldIds());
+
+  obj = table()->serialize();
+  obj["rowType"] =
+      ROW({{"id", BIGINT()}, {"s", ROW("x", INTEGER())}, {"v", BIGINT()}})
+          ->serialize();
+  obj["partitionKeys"] = folly::dynamic::array();
+  obj["fieldIds"] = folly::dynamic::array(1, 2, 3);
+  VELOX_ASSERT_USER_THROW(
+      PaimonTableHandle::create(obj, nullptr),
+      "Paimon table handle must have the field IDs of nested row fields: s");
+}
+
 TEST_F(PaimonTableHandleTest, primaryKeys) {
   const auto make = [](PaimonTableType type,
                        std::vector<std::string> primaryKeys) {
@@ -390,7 +499,7 @@ TEST_F(PaimonTableHandleTest, primaryKeys) {
         "orders",
         0,
         rowType(),
-        {7, 8, 20},
+        columnFieldIds({7, 8, 20}),
         type,
         {"p"},
         /*options=*/{},
@@ -438,7 +547,7 @@ TEST_F(PaimonTableHandleTest, mergeOptions) {
         "orders",
         0,
         rowType(),
-        {7, 8, 20},
+        columnFieldIds({7, 8, 20}),
         type,
         {"p"},
         std::move(options));
@@ -556,7 +665,7 @@ TEST_F(PaimonTableHandleTest, needLookup) {
         "orders",
         0,
         rowType(),
-        {7, 8, 20},
+        columnFieldIds({7, 8, 20}),
         PaimonTableType::kPrimaryKey,
         {"p"},
         std::move(options));
@@ -612,7 +721,7 @@ TEST_F(PaimonTableHandleTest, fieldAggregations) {
         "orders",
         0,
         rowType(),
-        {7, 8, 20},
+        columnFieldIds({7, 8, 20}),
         PaimonTableType::kPrimaryKey,
         {"p"},
         std::move(options),
@@ -720,7 +829,7 @@ TEST_F(PaimonTableHandleTest, fieldAggregationOptions) {
         "orders",
         0,
         ROW({{"id", BIGINT()}, {"a", VARCHAR()}, {"b", VARCHAR()}}),
-        {1, 2, 3},
+        columnFieldIds({1, 2, 3}),
         PaimonTableType::kPrimaryKey,
         /*partitionKeys=*/{},
         std::move(options),
@@ -879,7 +988,7 @@ TEST_F(PaimonTableHandleTest, partialUpdateOptions) {
              {"c", BIGINT()},
              {"s", BIGINT()},
              {"t", BIGINT()}}),
-        {1, 2, 3, 4, 5, 6},
+        columnFieldIds({1, 2, 3, 4, 5, 6}),
         PaimonTableType::kPrimaryKey,
         /*partitionKeys=*/{},
         std::move(options),
@@ -981,7 +1090,7 @@ TEST_F(PaimonTableHandleTest, partialUpdateOptions) {
                   "orders",
                   0,
                   rowType(),
-                  {7, 8, 20},
+                  columnFieldIds({7, 8, 20}),
                   PaimonTableType::kPrimaryKey,
                   {"p"},
                   {{"fields.id.sequence-group", "value"}})
@@ -1062,10 +1171,10 @@ TEST_F(PaimonTableHandleTest, malformedWire) {
       PaimonTableHandle::create(obj, nullptr),
       "Unsupported Paimon table handle wire version");
   obj = good;
-  obj["fieldIds"][0] = int64_t{1} << 40;
+  obj["fieldIds"][0]["id"] = int64_t{1} << 40;
   EXPECT_THROW(PaimonTableHandle::create(obj, nullptr), VeloxUserError);
   obj = good;
-  obj["fieldIds"][1] = 7;
+  obj["fieldIds"][1]["id"] = 7;
   VELOX_ASSERT_USER_THROW(
       PaimonTableHandle::create(obj, nullptr), "Duplicate Paimon field ID");
   obj = good;
@@ -1102,7 +1211,7 @@ TEST_F(PaimonTableHandleTest, serializeNullSubfieldFilter) {
       "orders",
       0,
       ROW({{"r", ROW({{"a", BIGINT()}})}}),
-      {7},
+      {{.id = 7, .children = {{.id = 8, .children = {}}}}},
       PaimonTableType::kAppendOnly,
       {},
       {},
@@ -1119,7 +1228,7 @@ TEST_F(PaimonTableHandleTest, serializeNullFilterColumnHandle) {
       "orders",
       0,
       rowType(),
-      {7, 8, 20},
+      columnFieldIds({7, 8, 20}),
       PaimonTableType::kAppendOnly,
       {"p"},
       {},
@@ -1146,7 +1255,7 @@ TEST_F(PaimonTableHandleTest, localCallbackIsNotWireState) {
       "orders",
       0,
       rowType(),
-      {7, 8, 20},
+      columnFieldIds({7, 8, 20}),
       PaimonTableType::kAppendOnly,
       {"p"},
       {},

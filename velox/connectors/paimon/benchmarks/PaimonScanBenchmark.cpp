@@ -45,6 +45,7 @@
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
 #include "velox/connectors/paimon/PaimonConnector.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
+#include "velox/connectors/paimon/PaimonSpecialFields.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/dwio/common/FileSink.h"
@@ -118,6 +119,38 @@ const RowTypePtr& tableType() {
       {"d", INTEGER()},
   });
   return kType;
+}
+
+std::vector<PaimonFieldId> tableFieldIds() {
+  std::vector<PaimonFieldId> fieldIds;
+  fieldIds.reserve(tableType()->size());
+  for (column_index_t i = 0; i < tableType()->size(); ++i) {
+    fieldIds.push_back({.id = static_cast<int32_t>(i), .children = {}});
+  }
+  return fieldIds;
+}
+
+// Stamps the Paimon metadata columns and the table columns with their field
+// IDs.
+template <typename Attributes>
+void setFileFieldIdAttributes(const RowType& fileType, Attributes& attributes) {
+  const auto fieldIds = tableFieldIds();
+  std::vector<PaimonFieldId> fileFieldIds{
+      {.id = PaimonSpecialFields::keyFieldId(
+           fieldIds[tableType()->getChildIdx("id")].id),
+       .children = {}},
+      {.id = PaimonSpecialFields::kSequenceNumberFieldId, .children = {}},
+      {.id = PaimonSpecialFields::kValueKindFieldId, .children = {}},
+  };
+  fileFieldIds.insert(fileFieldIds.end(), fieldIds.begin(), fieldIds.end());
+  const auto ids =
+      PaimonSpecialFields::preorderFieldIds(fileType, fileFieldIds);
+  for (uint32_t node = 1; node < ids.size(); ++node) {
+    attributes[node] = {
+        {std::string(PaimonSpecialFields::kFieldIdAttribute),
+         std::to_string(ids[node])},
+    };
+  }
 }
 
 struct ScanCase {
@@ -357,8 +390,11 @@ class TableWriter {
 
   void writeRows(const std::string& path, const RowVectorPtr& rows) {
     if (fileFormat_ == dwio::common::FileFormat::DWRF) {
+      auto dwrfOptions = std::make_shared<dwrf::DwrfWriterOptions>();
+      setFileFieldIdAttributes(*rows->rowType(), dwrfOptions->schemaAttributes);
       dwio::common::WriterOptions options;
       options.schema = rows->type();
+      options.formatSpecificOptions = std::move(dwrfOptions);
       auto writerPool = rootPool_->addAggregateChild("paimon_scan_writer");
       options.memoryPool = writerPool.get();
       auto sink = std::make_unique<dwio::common::WriteFileSink>(
@@ -370,11 +406,13 @@ class TableWriter {
       return;
     }
 #ifdef VELOX_ENABLE_NIMBLE
+    nimble::WriterOptions options;
+    setFileFieldIdAttributes(*rows->rowType(), options.schemaAttributes);
     nimble::Writer writer(
         rows->rowType(),
         std::make_unique<LocalWriteFile>(path, false, false),
         *pool_,
-        nimble::WriterOptions{});
+        std::move(options));
     writer.write(rows);
     writer.close();
 #endif
@@ -434,17 +472,12 @@ class TableWriter {
 };
 
 std::shared_ptr<PaimonTableHandle> makeTableHandle(const ScanCase& scanCase) {
-  std::vector<int32_t> fieldIds;
-  fieldIds.reserve(tableType()->size());
-  for (column_index_t i = 0; i < tableType()->size(); ++i) {
-    fieldIds.emplace_back(static_cast<int32_t>(i));
-  }
   return std::make_shared<PaimonTableHandle>(
       kConnectorId,
       "paimon_table",
       /*schemaId=*/0,
       tableType(),
-      fieldIds,
+      tableFieldIds(),
       PaimonTableType::kPrimaryKey,
       /*partitionKeys=*/std::vector<std::string>{},
       scanCase.options,

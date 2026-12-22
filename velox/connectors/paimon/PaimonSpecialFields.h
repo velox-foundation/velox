@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -61,6 +62,23 @@ class PaimonSpecialFields {
   /// Nimble files.
   static constexpr std::string_view kFieldIdAttribute{"paimon.id"};
 
+  /// Field ID of the _SEQUENCE_NUMBER column of primary-key data files, as
+  /// Paimon Java's SpecialFields.SEQUENCE_NUMBER has it.
+  static constexpr int32_t kSequenceNumberFieldId{
+      std::numeric_limits<int32_t>::max() - 1};
+
+  /// Field ID of the _VALUE_KIND column of primary-key data files, as Paimon
+  /// Java's SpecialFields.VALUE_KIND has it.
+  static constexpr int32_t kValueKindFieldId{
+      std::numeric_limits<int32_t>::max() - 2};
+
+  /// Returns the field ID of the _KEY_<name> column of primary-key data files
+  /// that copies the key column with field ID 'fieldId', as Paimon Java's
+  /// SpecialFields.KEY_FIELD_ID_START + 'fieldId' gives it.
+  static constexpr int32_t keyFieldId(int32_t fieldId) {
+    return std::numeric_limits<int32_t>::max() / 2 + fieldId;
+  }
+
   /// Returns the field ID of each node of 'rowType' in pre-order, as
   /// dwio::common::TypeWithId numbers the nodes. Entry 0, the row itself, has
   /// no ID and is -1. Paimon Java's ORC writer stamps the IDs of the other
@@ -70,10 +88,12 @@ class PaimonSpecialFields {
       const RowType& rowType,
       const std::vector<PaimonFieldId>& fieldIds);
 
-  /// Returns the Parquet field IDs of the columns of 'rowType', as Paimon
-  /// Java's Parquet writer gives them. 'fieldIds' are the field IDs of the
-  /// columns of 'rowType'.
-  static std::vector<dwio::common::FieldId> parquetFieldIds(
+  /// Returns the field IDs of the columns of 'rowType' as a tree that mirrors
+  /// the type, with the IDs that Paimon Java derives for the elements of arrays
+  /// and the keys and values of maps. Readers of every format and Parquet
+  /// writers take this form; preorderFieldIds() returns the same IDs
+  /// flattened. 'fieldIds' are the field IDs of the columns of 'rowType'.
+  static std::vector<dwio::common::FieldId> fieldIdTree(
       const RowType& rowType,
       const std::vector<PaimonFieldId>& fieldIds);
 };

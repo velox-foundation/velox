@@ -88,8 +88,7 @@ void assertFieldIds(
       testing::ElementsAreArray(expectedIds));
 
   auto parquetIds = folly::dynamic::array();
-  for (const auto& id :
-       PaimonSpecialFields::parquetFieldIds(*rowType, fieldIds)) {
+  for (const auto& id : PaimonSpecialFields::fieldIdTree(*rowType, fieldIds)) {
     parquetIds.push_back(toDynamic(id));
   }
   EXPECT_EQ(parquetIds, fixture(name).at("parquet"));
@@ -198,7 +197,7 @@ TEST(PaimonSpecialFieldsTest, invalidFieldIds) {
     VELOX_ASSERT_THROW(
         PaimonSpecialFields::preorderFieldIds(*rowType, fieldIds), message);
     VELOX_ASSERT_THROW(
-        PaimonSpecialFields::parquetFieldIds(*rowType, fieldIds), message);
+        PaimonSpecialFields::fieldIdTree(*rowType, fieldIds), message);
   };
 
   assertInvalid(

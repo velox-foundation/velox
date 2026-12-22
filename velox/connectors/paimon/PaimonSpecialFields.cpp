@@ -203,14 +203,14 @@ std::vector<int32_t> PaimonSpecialFields::preorderFieldIds(
     const RowType& rowType,
     const std::vector<PaimonFieldId>& fieldIds) {
   std::vector<int32_t> result{-1};
-  for (const auto& column : parquetFieldIds(rowType, fieldIds)) {
+  for (const auto& column : fieldIdTree(rowType, fieldIds)) {
     appendPreorderFieldIds(column, result);
   }
   return result;
 }
 
 // static
-std::vector<dwio::common::FieldId> PaimonSpecialFields::parquetFieldIds(
+std::vector<dwio::common::FieldId> PaimonSpecialFields::fieldIdTree(
     const RowType& rowType,
     const std::vector<PaimonFieldId>& fieldIds) {
   std::vector<FieldId> result;
