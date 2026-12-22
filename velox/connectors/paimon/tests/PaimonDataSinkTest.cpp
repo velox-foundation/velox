@@ -26,6 +26,7 @@
 #include <fmt/format.h>
 #include <folly/String.h>
 #include <folly/Synchronized.h>
+#include <folly/init/Init.h>
 #include <folly/json.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -1234,3 +1235,11 @@ TEST_F(PaimonDataSinkTest, tableWriter) {
 
 } // namespace
 } // namespace facebook::velox::connector::paimon
+
+// Initializes folly, which gtest_main does not. The queries of these tests use
+// folly singletons, such as the Timekeeper that a failed query waits on.
+int main(int argc, char** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  folly::Init init{&argc, &argv, false};
+  return RUN_ALL_TESTS();
+}
