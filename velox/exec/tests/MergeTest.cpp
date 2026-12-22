@@ -860,6 +860,25 @@ DEBUG_ONLY_TEST_F(MergeTest, localMergeStart) {
   ASSERT_TRUE(getOutput);
 }
 
+/// Verifies that closing a local merge source unblocks its producer.
+/// Otherwise, when a limit above the merge has all its rows, the producer stays
+/// blocked until the task terminates it, and logs "Broken promise".
+TEST_F(MergeTest, localMergeSourceCloseUnblocksProducer) {
+  const auto source = MergeSource::createLocalMergeSource(/*queueSize=*/1);
+  source->start();
+  const auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  ASSERT_EQ(
+      source->enqueue(data, &future), BlockingReason::kWaitForConsumer);
+  ASSERT_FALSE(future.isReady());
+
+  source->close();
+  ASSERT_TRUE(future.isReady());
+  ASSERT_FALSE(future.hasException());
+  ASSERT_EQ(source->enqueue(data, &future), BlockingReason::kNotBlocked);
+}
+
 /// Verifies an edge case where output batch fills up when one of the sources
 /// has only one row left.
 TEST_F(MergeTest, offByOne) {

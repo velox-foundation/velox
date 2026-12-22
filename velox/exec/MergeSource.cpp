@@ -102,7 +102,10 @@ class LocalMergeSource : public MergeSource {
     });
   }
 
-  void close() override {}
+  void close() override {
+    ScopedPromiseNotification notification(1);
+    queue_.withWLock([&](auto& queue) { queue.close(notification); });
+  }
 
  private:
   class LocalMergeSourceQueue {
@@ -116,7 +119,7 @@ class LocalMergeSource : public MergeSource {
     }
 
     BlockingReason started(ContinueFuture* future) {
-      if (started_) {
+      if (started_ || closed_) {
         return BlockingReason::kNotBlocked;
       }
       producerPromises_.emplace_back("LocalMergeSourceQueue::started");
@@ -165,6 +168,9 @@ class LocalMergeSource : public MergeSource {
         RowVectorPtr input,
         ContinueFuture* future,
         ScopedPromiseNotification& notification) {
+      if (closed_) {
+        return BlockingReason::kNotBlocked;
+      }
       if (!input) {
         atEnd_ = true;
         notifyConsumers(notification);
@@ -188,6 +194,12 @@ class LocalMergeSource : public MergeSource {
       return BlockingReason::kNotBlocked;
     }
 
+    void close(ScopedPromiseNotification& notification) {
+      closed_ = true;
+      data_.clear();
+      notifyProducers(notification);
+    }
+
    private:
     void notifyConsumers(ScopedPromiseNotification& notification) {
       notification.add(std::move(consumerPromises_));
@@ -200,6 +212,7 @@ class LocalMergeSource : public MergeSource {
     }
 
     bool started_{false};
+    bool closed_{false};
     bool atEnd_{false};
     bool drained_{false};
     boost::circular_buffer<RowVectorPtr> data_;
