@@ -45,7 +45,6 @@ velox_add_test_headers(
   ArbitratorTestUtil.h
   AssertQueryBuilder.h
   BackpressureTestNode.h
-  BatchSourceNode.h
   DuckDbQueryRunner.h
   ExpressionBuilder.h
   FilterToExpression.h

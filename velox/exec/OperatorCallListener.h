@@ -16,11 +16,8 @@
 
 #pragma once
 
-#include <atomic>
 #include <cstdint>
-#include <memory>
 #include <string_view>
-#include <vector>
 
 namespace facebook::velox::exec {
 
@@ -168,86 +165,6 @@ class OperatorCallListener {
   /// exception unwinds the driver reports false unless close() itself throws.
   virtual void
   onExit(const OperatorCallInfo& info, uint64_t token, bool threw) noexcept = 0;
-};
-
-/// Counts enters, exits and throwing exits per (pipeline, operator, method).
-/// Takes no lock, reads no clock and allocates only in the constructor, so it
-/// measures the cost of listening itself and is a template for listeners that
-/// sample hardware counters.
-///
-/// The counters are sharded by driver id so that the drivers of a pipeline
-/// running in parallel update different cache lines. A shard is not exclusive
-/// to a driver: driver ids repeat across pipelines, split groups and tasks,
-/// and wrap around the number of shards. Sharing a shard is correct, since the
-/// counters are atomic, but can contend. Read the counts after
-/// Task::allDriversClosedFuture() of the listened tasks; a read concurrent
-/// with callbacks sees a partial sum.
-class CountingOperatorCallListener final : public OperatorCallListener {
- public:
-  /// Sizes of the counter arrays, which are fixed at construction.
-  struct Options {
-    /// Number of counter shards. Drivers whose ids are equal modulo this share
-    /// a shard.
-    int32_t numShards{16};
-    /// Calls with a pipeline id at or above this are counted only in totals().
-    int32_t maxPipelines{16};
-    /// Calls with an operator id at or above this are counted only in totals().
-    int32_t maxOperators{16};
-  };
-
-  /// Number of callbacks received.
-  struct Counts {
-    /// onEnter() calls.
-    uint64_t numEnters{0};
-    /// onExit() calls.
-    uint64_t numExits{0};
-    /// Exits with 'threw' set. Included in 'numExits'.
-    uint64_t numThrowingExits{0};
-
-    bool operator==(const Counts& other) const = default;
-  };
-
-  /// Uses the default Options.
-  CountingOperatorCallListener();
-
-  explicit CountingOperatorCallListener(const Options& options);
-
-  uint64_t onEnter(const OperatorCallInfo& info) noexcept override;
-
-  void onExit(const OperatorCallInfo& info, uint64_t token, bool threw) noexcept
-      override;
-
-  /// Returns the counts for one operator method summed over all drivers and
-  /// tasks, or zeros if the ids are outside of the tracked range.
-  Counts counts(int32_t pipelineId, int32_t operatorId, OperatorMethod method)
-      const;
-
-  /// Returns the counts summed over all calls, including the calls outside of
-  /// the tracked range.
-  Counts totals() const;
-
- private:
-  // Counters of one (pipeline, operator, method) in one shard.
-  struct Cell {
-    std::atomic_uint64_t numEnters{0};
-    std::atomic_uint64_t numExits{0};
-    std::atomic_uint64_t numThrowingExits{0};
-  };
-
-  // Returns the index within a shard of the cell for the call, or
-  // 'numCellsPerShard_ - 1', the shared overflow cell, if the ids are outside
-  // of the tracked range.
-  size_t cellIndex(
-      int32_t pipelineId,
-      int32_t operatorId,
-      OperatorMethod method) const;
-
-  const Options options_;
-  // One cell per tracked (pipeline, operator, method) plus the overflow cell.
-  const size_t numCellsPerShard_;
-  // One separately allocated array per shard, to keep shards on different
-  // cache lines.
-  std::vector<std::unique_ptr<Cell[]>> shards_;
 };
 
 } // namespace facebook::velox::exec

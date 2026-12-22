@@ -244,7 +244,6 @@ add_executable(
   GroupedExecutionTest.cpp
   Main.cpp
   OperatorCallListenerTest.cpp
-  OperatorCallTimingTest.cpp
   OperatorUtilsTest.cpp
   OutputTransportTest.cpp
   PlanBuilderTest.cpp
