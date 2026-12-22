@@ -1142,9 +1142,10 @@ TEST_F(
   EXPECT_EQ(queueManager_->stats(taskId), std::nullopt);
 }
 
-// A Pending output queue that recorded a server's failure is kept past the
-// timeout, so that its producer task fails when it initializes, however late.
-TEST_F(UcxOutputQueueManagerTest, sweepKeepsPendingOutputQueueWithFailure) {
+// The sweep drops a stale Pending output queue that recorded a server's
+// failure, as it drops any other: the task may have been deleted before it was
+// created, and then never initializes.
+TEST_F(UcxOutputQueueManagerTest, sweepDropsStalePendingQueueWithFailure) {
   const std::string taskId = "stalePendingQueueWithFailure";
   queueManager_ =
       std::make_shared<UcxOutputQueueManager>(std::chrono::milliseconds{1});
@@ -1162,24 +1163,7 @@ TEST_F(UcxOutputQueueManagerTest, sweepKeepsPendingOutputQueueWithFailure) {
       /*numDestinations=*/1,
       /*numDrivers=*/1,
       /*cleanup=*/false);
-  EXPECT_TRUE(queueManager_->stats(taskId).has_value());
-
-  auto task = makeProducerTask(taskId, pool_.get());
-  queueManager_->initializeTask(
-      task,
-      core::PartitionedOutputNode::Kind::kPartitioned,
-      1,
-      1,
-      /*transportOptions=*/"");
-  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
-  EXPECT_THAT(
-      task->errorMessage(),
-      testing::AllOf(
-          testing::HasSubstr(
-              "Failed to send to consumer over UCX, task " + taskId),
-          testing::HasSubstr("Exchange server failed: Injected failure")));
-  queueManager_->removeTask(taskId);
-  IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
+  EXPECT_EQ(queueManager_->stats(taskId), std::nullopt);
 }
 
 // The producer task of a stale Pending output queue claims it: its Released

@@ -34,7 +34,9 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
 
   /// How long a Pending output queue that no server waits on lives, after it
   /// was created, its last server left or a destination was Released, before
-  /// the sweep of initializeTask() drops it.
+  /// the sweep of initializeTask() drops it. A task that initializes later gets
+  /// a new output queue, without the Released destinations and the server
+  /// failure that the dropped one recorded.
   static constexpr std::chrono::milliseconds kPendingTimeout{60'000};
 
   // Public to match DefaultOutputBufferManager and support direct unit tests.

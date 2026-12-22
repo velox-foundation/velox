@@ -310,10 +310,9 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// True if the output queue is Pending, has no bound server, and has been
   /// idle for more than 'timeout' before 'now': since it was created, its last
   /// bound server left, or a destination was Released, whichever came last.
-  /// Measured with steady_clock. A failed
-  /// initialization is not stale while its Task lives, so that the output
-  /// queue, once removed, lives as long as the Task. A recorded send failure
-  /// is never stale, so that the task fails when it initializes.
+  /// Measured with steady_clock. A failed initialization is not stale while its
+  /// Task lives, so that the output queue, once removed, lives as long as the
+  /// Task.
   bool isStalePending(
       std::chrono::steady_clock::time_point now,
       std::chrono::milliseconds timeout);
@@ -620,7 +619,8 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   // destination's chunks, so remove() reports this error instead of counting
   // the output left. While set, the output queue never finishes, so that the
   // task's posted failure is not dropped. Recorded in a Pending output queue
-  // too, which initialize() hands to its caller to fail the task with.
+  // too, which initialize() hands to its caller to fail the task with, if the
+  // task initializes before the sweep drops the output queue.
   std::optional<std::string> sendFailure_;
 
   // The release callbacks of the bound readers, by destination.

@@ -352,11 +352,6 @@ bool UcxOutputQueue::isStalePending(
       now - idleSince_ <= timeout) {
     return false;
   }
-  // A recorded server failure fails the task once it initializes, however
-  // late.
-  if (sendFailure_.has_value()) {
-    return false;
-  }
   // A failed initialization keeps the output queue while its Task lives, so
   // that the removal of the Task finds it.
   return !failedInitialization_ || removedTask_.expired();
