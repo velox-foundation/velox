@@ -114,7 +114,10 @@ MetadataMsg decodeChunk(MessageReader& reader) {
       kTruncated);
 
   VELOX_CHECK(reader.read(chunk.dataSizeBytes), "{}: data size", kTruncated);
+  VELOX_CHECK_GE(
+      chunk.dataSizeBytes, 0, "Chunk data size must not be negative");
   VELOX_CHECK(reader.read(chunk.numRows), "{}: row count", kTruncated);
+  VELOX_CHECK_GE(chunk.numRows, 0, "Chunk row count must not be negative");
 
   return chunk;
 }

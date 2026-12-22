@@ -345,6 +345,28 @@ TEST(UcxExchangeProtocolTest, decodeRejectsUnknownKind) {
       "Unknown message kind");
 }
 
+// Both fields are signed on the wire: a negative data size would reach the
+// receive buffer's allocation as about 2^64 bytes, and a negative row count
+// would become the size of a CudfVector without columns.
+TEST(UcxExchangeProtocolTest, decodeRejectsNegativeSizes) {
+  {
+    auto chunk = makeChunk();
+    chunk.dataSizeBytes = -1;
+    const auto bytes = toBytes(chunk.serialize());
+    VELOX_ASSERT_THROW(
+        decodeProducerMessage(bytes.data(), bytes.size()),
+        "Chunk data size must not be negative");
+  }
+  {
+    auto chunk = makeChunk();
+    chunk.numRows = -1;
+    const auto bytes = toBytes(chunk.serialize());
+    VELOX_ASSERT_THROW(
+        decodeProducerMessage(bytes.data(), bytes.size()),
+        "Chunk row count must not be negative");
+  }
+}
+
 TEST(UcxExchangeProtocolTest, decodeRejectsTruncatedEnd) {
   auto bytes = toBytes(
       serializeEndMessage(ChannelOutcome::producerError("Injected failure")));
