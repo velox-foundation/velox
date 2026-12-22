@@ -20,6 +20,7 @@
 
 #include "velox/functions/lib/DateTimeFormatter.h"
 #include "velox/functions/lib/TimeUtils.h"
+#include "velox/functions/sparksql/DateTimePattern.h"
 #include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
@@ -49,11 +50,17 @@ Expected<std::shared_ptr<DateTimeFormatter>> getDateTimeFormatter(
 //
 // @param format The format string to be used for initializing the formatter.
 // @param legacyFormatter Whether legacy formatter is used.
+// @param isParsing Whether the formatter is used to parse strings. Some pattern
+// letters are rejected only for parsing.
 // @return A shared pointer to a DateTimeFormatter. If the formatter
 // initialization fails and the legacy formatter is used, nullptr is returned.
 inline std::shared_ptr<DateTimeFormatter> initializeFormatter(
     const std::string_view format,
-    bool legacyFormatter) {
+    bool legacyFormatter,
+    bool isParsing) {
+  if (!legacyFormatter) {
+    validateDateTimePattern(format, isParsing);
+  }
   auto formatter = detail::getDateTimeFormatter(
       std::string_view(format),
       legacyFormatter ? DateTimeFormatterType::STRICT_SIMPLE
@@ -219,7 +226,9 @@ struct UnixTimestampParseWithFormatFunction
     legacyFormatter_ = SparkQueryConfig{config}.legacyDateFormatter();
     if (format != nullptr) {
       auto formatter = detail::initializeFormatter(
-          std::string_view(format->data(), format->size()), legacyFormatter_);
+          std::string_view(format->data(), format->size()),
+          legacyFormatter_,
+          /*isParsing=*/true);
       if (formatter) {
         this->format_ = formatter;
       } else {
@@ -250,7 +259,9 @@ struct UnixTimestampParseWithFormatFunction
 
     if (!isConstFormat_) {
       auto formatter = detail::initializeFormatter(
-          std::string_view(format.data(), format.size()), legacyFormatter_);
+          std::string_view(format.data(), format.size()),
+          legacyFormatter_,
+          /*isParsing=*/true);
       if (formatter) {
         this->format_ = formatter;
       } else {
@@ -324,7 +335,7 @@ struct FromUnixtimeFunction {
     sessionTimeZone_ = getTimeZoneFromConfig(config);
     if (format != nullptr) {
       auto formatter = detail::initializeFormatter(
-          std::string_view(*format), legacyFormatter_);
+          std::string_view(*format), legacyFormatter_, /*isParsing=*/false);
       if (formatter) {
         formatter_ = formatter;
         maxResultSize_ = formatter_->maxResultSize(sessionTimeZone_);
@@ -344,7 +355,7 @@ struct FromUnixtimeFunction {
     }
     if (!isConstantTimeFormat_) {
       auto formatter = detail::initializeFormatter(
-          std::string_view(format), legacyFormatter_);
+          std::string_view(format), legacyFormatter_, /*isParsing=*/false);
       if (formatter) {
         formatter_ = formatter;
         maxResultSize_ = formatter_->maxResultSize(sessionTimeZone_);
@@ -449,7 +460,7 @@ struct GetTimestampFunction {
     }
     if (format != nullptr) {
       auto formatter = detail::initializeFormatter(
-          std::string_view(*format), legacyFormatter_);
+          std::string_view(*format), legacyFormatter_, /*isParsing=*/true);
       if (formatter) {
         formatter_ = formatter;
       } else {
@@ -468,7 +479,7 @@ struct GetTimestampFunction {
     }
     if (!isConstantTimeFormat_) {
       auto formatter = detail::initializeFormatter(
-          std::string_view(format), legacyFormatter_);
+          std::string_view(format), legacyFormatter_, /*isParsing=*/true);
       if (formatter) {
         formatter_ = formatter;
       } else {
@@ -1327,7 +1338,9 @@ struct DateFormatFunction {
     sessionTimeZone_ = getTimeZoneFromConfig(config);
     if (formatString != nullptr) {
       auto formatter = detail::initializeFormatter(
-          std::string_view(*formatString), legacyFormatter_);
+          std::string_view(*formatString),
+          legacyFormatter_,
+          /*isParsing=*/false);
       if (formatter) {
         formatter_ = formatter;
         maxResultSize_ = formatter_->maxResultSize(sessionTimeZone_);
@@ -1347,7 +1360,9 @@ struct DateFormatFunction {
     }
     if (!isConstFormat_) {
       auto formatter = detail::initializeFormatter(
-          std::string_view(formatString), legacyFormatter_);
+          std::string_view(formatString),
+          legacyFormatter_,
+          /*isParsing=*/false);
       if (!formatter) {
         return false;
       }

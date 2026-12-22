@@ -690,3 +690,34 @@ returned for invalid format; otherwise, exception is thrown. ::
         SELECT from_unixtime(100, '!@#$%^&*'); -- throws exception) (for Joda date formatter)
         SELECT get_timestamp('1970-01-01', '!@#$%^&*'); -- NULL (parsing error) (for Simple date formatter)
         SELECT get_timestamp('1970-01-01', '!@#$%^&*'); -- throws exception) (for Joda date formatter)
+
+When the `Joda` date formatter is used, :spark:func:`date_format`, :spark:func:`from_unixtime`,
+:spark:func:`get_timestamp`, :spark:func:`unix_timestamp` and :spark:func:`to_unix_timestamp`
+reject the same patterns as Spark and throw an error, regardless of ANSI mode. Text inside single
+quotes is not checked. Outside quotes, these are rejected:
+
+* The week-based letters ``Y``, ``W``, ``w``, ``u``, ``e`` and ``c``.
+* The letters ``A``, ``B``, ``n``, ``N`` and ``p``.
+* The letters ``E``, ``F``, ``q`` and ``Q`` when parsing, that is, in :spark:func:`get_timestamp`,
+  :spark:func:`unix_timestamp` and :spark:func:`to_unix_timestamp`.
+* Five or more consecutive ``G``, ``M``, ``L``, ``E``, ``Q`` or ``q``, or seven or more ``y``.
+* The letters ``b``, ``C``, ``f``, ``i``, ``I``, ``j``, ``J``, ``l``, ``o``, ``P``, ``r``, ``R``,
+  ``t``, ``T`` and ``U``, which Spark does not recognize. The error code is
+  ``SPARK:INVALID_DATETIME_PATTERN.WITH_SUGGESTION``.
+* More consecutive letters than Spark accepts: three or more ``d``, ``h``, ``H``, ``k``, ``K``,
+  ``m`` or ``s``, four or more ``D``, two or more ``a``, five or more ``z``, six or more ``Z``,
+  or ten or more ``S``. The error code is
+  ``SPARK:INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION``.
+* The reserved characters ``#``, ``{`` and ``}``, and a ``]`` that does not close an optional
+  section. The error code is
+  ``SPARK:INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION``.
+* A ``[``, since optional sections are not supported. Spark accepts them.
+
+A NULL input returns NULL without checking the pattern. ::
+
+        SELECT get_timestamp('2020', 'YYYY'); -- throws exception (for Joda date formatter)
+        SELECT get_timestamp('2020 Wed', 'yyyy EEE'); -- throws exception (for Joda date formatter)
+        SELECT date_format('2020-01-01', 'yyyy#'); -- throws exception (for Joda date formatter)
+        SELECT date_format('2020-01-01', 'yyyy-MM-ddd'); -- throws exception (for Joda date formatter)
+        SELECT date_format('2020-01-01', 'EEE'); -- 'Wed'
+        SELECT get_timestamp('Y2020', "'Y'yyyy"); -- timestamp `2020-01-01`

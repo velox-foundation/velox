@@ -328,7 +328,7 @@ TEST_F(DateTimeFunctionsTest, unixTimestampCustomFormat) {
   };
 
   EXPECT_EQ(0, unixTimestamp("1970-01-01", "yyyy-MM-dd"));
-  EXPECT_EQ(-31536000, unixTimestamp("1969", "YYYY"));
+  EXPECT_EQ(-31536000, unixTimestamp("1969", "yyyy"));
   EXPECT_EQ(86400, unixTimestamp("1970-01-02", "yyyy-MM-dd"));
   EXPECT_EQ(86410, unixTimestamp("1970-01-02 00:00:10", "yyyy-MM-dd HH:mm:ss"));
 
@@ -341,6 +341,15 @@ TEST_F(DateTimeFunctionsTest, unixTimestampCustomFormat) {
   VELOX_ASSERT_USER_THROW(
       unixTimestamp("2022-12-12 asd 07:45:31", "yyyy-MM-dd 'asd HH:mm:ss"),
       "No closing single quote for literal");
+  VELOX_ASSERT_USER_THROW(
+      unixTimestamp("1969", "YYYY"),
+      "Week-based datetime pattern letter is not supported: Y");
+  VELOX_ASSERT_USER_THROW(
+      unixTimestamp("2020 Mon", "yyyy EEE"),
+      "Datetime pattern letter is not supported for parsing: E");
+  VELOX_ASSERT_USER_THROW(
+      unixTimestamp("2020{", "yyyy{"),
+      "Datetime pattern contains reserved character: {");
 
   setQueryTimeZone("America/Chicago");
   // Verify the gap time 2024-03-10 02:01:58 is correctly handled.
@@ -421,7 +430,7 @@ TEST_F(DateTimeFunctionsTest, unixTimestampDateInput) {
 // unix_timestamp and to_unix_timestamp are aliases.
 TEST_F(DateTimeFunctionsTest, toUnixTimestamp) {
   std::optional<StringView> dateStr = "1970-01-01 08:32:11"_sv;
-  std::optional<StringView> formatStr = "YYYY-MM-dd HH:mm:ss"_sv;
+  std::optional<StringView> formatStr = "yyyy-MM-dd HH:mm:ss"_sv;
 
   EXPECT_EQ(
       evaluateOnce<int64_t>("unix_timestamp(c0)", dateStr),
@@ -1088,10 +1097,29 @@ TEST_F(DateTimeFunctionsTest, getTimestamp) {
 
   // Invalid date format.
   VELOX_ASSERT_THROW(
-      getTimestamp("2020/01/24", "AA/MM/dd"), "Specifier A is not supported");
+      getTimestamp("2020/01/24", "AA/MM/dd"),
+      "Datetime pattern letter is not supported: A");
   VELOX_ASSERT_THROW(
       getTimestamp("2023-07-13 21:34", "yyyy-MM-dd HH:II"),
-      "Specifier I is not supported");
+      "Unrecognized datetime pattern letter: I");
+  VELOX_ASSERT_USER_THROW(
+      getTimestamp("2020#", "yyyy#"),
+      "Datetime pattern contains reserved character: #");
+  EXPECT_EQ(getTimestamp(std::nullopt, "yyyy#"), std::nullopt);
+  VELOX_ASSERT_USER_THROW(
+      getTimestamp("2020-01-002", "yyyy-MM-ddd"),
+      "Too many letters in datetime pattern: ddd");
+  VELOX_ASSERT_USER_THROW(
+      getTimestamp("2020", "YYYY"),
+      "Week-based datetime pattern letter is not supported: Y");
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<Timestamp>(
+          "get_timestamp(c0, c1)",
+          std::optional<StringView>("2020 Mon"),
+          std::optional<StringView>("yyyy EEE")),
+      "Datetime pattern letter is not supported for parsing: E");
+  // A NULL input returns NULL without checking the format.
+  EXPECT_EQ(getTimestamp(std::nullopt, "YYYY"), std::nullopt);
 
   enableLegacyFormatter();
   // Returns null for invalid datetime format when legacy date formatter is
@@ -1156,7 +1184,8 @@ TEST_F(DateTimeFunctionsTest, getTimestampAnsi) {
       std::nullopt);
 
   VELOX_ASSERT_USER_THROW(
-      getTimestamp("2020/01/24", "AA/MM/dd"), "Specifier A is not supported");
+      getTimestamp("2020/01/24", "AA/MM/dd"),
+      "Datetime pattern letter is not supported: A");
 
   // The legacy formatter returns NULL for an invalid pattern but still throws
   // on malformed input in ANSI mode.
@@ -1361,11 +1390,24 @@ TEST_F(DateTimeFunctionsTest, fromUnixtime) {
 
   // Invalid format.
   VELOX_ASSERT_THROW(
-      fromUnixTime(0, "yyyy-AA"), "Specifier A is not supported.");
+      fromUnixTime(0, "yyyy-AA"),
+      "Datetime pattern letter is not supported: A");
   VELOX_ASSERT_THROW(
       fromUnixTime(0, "FF/MM/dd"), "Specifier F is not supported");
   VELOX_ASSERT_THROW(
-      fromUnixTime(0, "yyyy-MM-dd HH:II"), "Specifier I is not supported");
+      fromUnixTime(0, "yyyy-MM-dd HH:II"),
+      "Unrecognized datetime pattern letter: I");
+  VELOX_ASSERT_USER_THROW(
+      fromUnixTime(0, "yyyy]"),
+      "Datetime pattern contains ']' without previous '['");
+  VELOX_ASSERT_USER_THROW(
+      fromUnixTime(0, "yyyy[-MM]"),
+      "Optional sections in datetime patterns are not supported");
+  VELOX_ASSERT_USER_THROW(
+      fromUnixTime(0, "YYYY"),
+      "Week-based datetime pattern letter is not supported: Y");
+  // E is allowed for formatting.
+  EXPECT_EQ(fromUnixTime(0, "yyyy EEE"), "1970 Thu");
 
   // Returns null for invalid datetime format when legacy date formatter is
   // used.
@@ -2522,11 +2564,29 @@ TEST_F(DateTimeFunctionsTest, dateFormat) {
   EXPECT_THROW(dateFormat(parseTimestamp("1970-01-01"), "u"), VeloxUserError);
   EXPECT_THROW(
       dateFormat(parseTimestamp("1970-01-01"), "'abcd"), VeloxUserError);
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("2020-01-01"), "Y"),
+      "Week-based datetime pattern letter is not supported: Y");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("2020-01-01"), "MMMMM"),
+      "Too many letters in datetime pattern: MMMMM");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("1900-01-01"), "C"),
+      "Unrecognized datetime pattern letter: C");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("2020-01-01"), "yyyy}"),
+      "Datetime pattern contains reserved character: }");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("2020-01-02"), "ddd"),
+      "Too many letters in datetime pattern: ddd");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("2020-01-02 13:04:05"), "aa"),
+      "Too many letters in datetime pattern: aa");
 
   // Check Simple tests.
   EXPECT_EQ("AD", dateFormat(parseTimestamp("1970-01-01"), "G"));
-  EXPECT_EQ("19", dateFormat(parseTimestamp("1900-01-01"), "C"));
-  EXPECT_EQ("2020", dateFormat(parseTimestamp("2020-01-01"), "Y"));
+  EXPECT_EQ("2020#", dateFormat(parseTimestamp("2020-01-01"), "yyyy'#'"));
+  EXPECT_EQ("Wed", dateFormat(parseTimestamp("2020-01-01"), "EEE"));
   EXPECT_EQ("1", dateFormat(parseTimestamp("2022-01-01"), "D"));
   EXPECT_EQ("1", dateFormat(parseTimestamp("2022-01-01"), "d"));
   EXPECT_EQ("AM", dateFormat(parseTimestamp("2022-01-01 00:00:00"), "a"));

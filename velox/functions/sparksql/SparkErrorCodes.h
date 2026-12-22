@@ -53,10 +53,23 @@ inline constexpr std::string_view kDatetimeFieldOutOfBoundsWithoutSuggestion =
 inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 inline constexpr std::string_view kIllegalDayOfWeek =
     "SPARK:ILLEGAL_DAY_OF_WEEK";
+/// DATETIME_PATTERN_RECOGNITION is a sub-condition of
+/// INCONSISTENT_BEHAVIOR_CROSS_VERSION. Spark raises it from
+/// QueryExecutionErrors.failToRecognizePatternAfterUpgradeError when it rejects
+/// a datetime pattern that the legacy formatter of Spark 2.4 accepts, e.g.
+/// 'yyyy#' or 'ddd'.
+inline constexpr std::string_view
+    kInconsistentBehaviorCrossVersionDatetimePatternRecognition =
+        "SPARK:INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION";
 /// WITHOUT_SUGGESTION is a sub-condition of INTERVAL_ARITHMETIC_OVERFLOW. Spark
 /// uses it when no try_* function can be suggested, e.g. negating an interval.
 inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
     "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
+/// WITH_SUGGESTION is a sub-condition of INVALID_DATETIME_PATTERN. Spark raises
+/// it from QueryExecutionErrors.failToRecognizePatternError when both Spark and
+/// the legacy formatter of Spark 2.4 reject a datetime pattern, e.g. 'yyyy C'.
+inline constexpr std::string_view kInvalidDatetimePatternWithSuggestion =
+    "SPARK:INVALID_DATETIME_PATTERN.WITH_SUGGESTION";
 inline constexpr std::string_view kInvalidFractionOfSecond =
     "SPARK:INVALID_FRACTION_OF_SECOND";
 inline constexpr std::string_view kInvalidIndexOfZero =
