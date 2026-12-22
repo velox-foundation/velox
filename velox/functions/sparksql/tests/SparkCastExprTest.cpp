@@ -23,6 +23,7 @@
 #include "velox/functions/prestosql/tests/CastBaseTest.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/registration/Register.h"
+#include "velox/functions/sparksql/tests/TimestampParsingTestCases.h"
 #include "velox/functions/sparksql/types/CalendarInterval.h"
 #include "velox/functions/sparksql/types/CalendarIntervalRegistration.h"
 #include "velox/parse/TypeResolver.h"
@@ -1976,8 +1977,8 @@ TEST_F(SparkCastExprTest, stringToTimestamp) {
            "2015-03-18TZ",
            "2015-03-18T+08:00",
            // A space separator followed by a non-digit is invalid, matching
-           // Spark's grammar. Outer whitespace is trimmed by CastExpr, so
-           // these inputs reach the parser with the space separator intact.
+           // Spark's grammar. parseSparkTimestamp trims outer whitespace
+           // and preserves the space between the date and the suffix.
            "2015-03-18 Z",
            "2015-03-18 +08:00",
            "2015-03-18 UTC",
@@ -2003,6 +2004,162 @@ TEST_F(SparkCastExprTest, stringToTimestamp) {
            Timestamp(0, 0),
            Timestamp(59, 0),
            Timestamp(-8 * 3'600, 0)}));
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampParsingCompatibility) {
+  setTimezone("UTC");
+  const auto valid = makeFlatVector<std::string>({
+      "1970-01-01T01",
+      "1970-01-01 10:20",
+      "1970-01-01T00:00:01.",
+      "1970-01-01T00:00:01   +01:00",
+      "1970-01-01T00:00:00 UTC",
+      "1970-01-01T00:00:00Z",
+      "1970-01-01T00:00:00 GMT",
+      "1970-01-01T00:00:00 UT",
+      "1970-01-01T00:00:00 UTC+01:00",
+      "1970-01-01T00:00:00 GMT+01:00",
+      "1970-01-01T00:00:00 UT+01:00",
+      "1970-01-01T00:00:00 Etc/GMT+1",
+      "1970-01-01T00:00:00 Etc/UTC",
+      "1970-01-01T00:00:00 America/Los_Angeles",
+      "1970-01-01T00:00:00 US/Pacific",
+  });
+  const auto expected = makeFlatVector<Timestamp>({
+      Timestamp(3'600, 0),
+      Timestamp(37'200, 0),
+      Timestamp(1, 0),
+      Timestamp(-3'599, 0),
+      Timestamp(0, 0),
+      Timestamp(0, 0),
+      Timestamp(0, 0),
+      Timestamp(0, 0),
+      Timestamp(-3'600, 0),
+      Timestamp(-3'600, 0),
+      Timestamp(-3'600, 0),
+      Timestamp(3'600, 0),
+      Timestamp(0, 0),
+      Timestamp(28'800, 0),
+      Timestamp(28'800, 0),
+  });
+  testAllModes(valid, expected);
+
+  const std::vector<std::pair<std::string, std::string>> invalid = {
+      {"1970-01-01T01Z", "Unable to parse timestamp value:"},
+      {"1970-01-01T01+01:00", "Unable to parse timestamp value:"},
+      {"1970-01-01T10:20Z", "Unable to parse timestamp value:"},
+      {"1970-01-01T10:20 UTC", "Unable to parse timestamp value:"},
+      {"T01Z", "Unable to parse timestamp value:"},
+      {"10:20Z", "Unable to parse timestamp value:"},
+      {"10:20:300", "Unable to parse timestamp value:"},
+      {"2016-12-31T23:59:60Z", "Unable to parse timestamp value:"},
+      {"1970-01-01T00:00:000Z", "Unable to parse timestamp value:"},
+      {"1970-01-01T00:00:00 utc", "Unknown timezone value: \"utc\""},
+      {"1970-01-01T00:00:00 Utc", "Unknown timezone value: \"Utc\""},
+      {"1970-01-01T00:00:00z", "Unknown timezone value: \"z\""},
+      {"1970-01-01T00:00:00 gmt", "Unknown timezone value: \"gmt\""},
+      {"1970-01-01T00:00:00 ut", "Unknown timezone value: \"ut\""},
+      {"1970-01-01T00:00:00 utc+01:00",
+       "Unknown timezone value: \"utc+01:00\""},
+      {"1970-01-01T00:00:00 gmt+01:00",
+       "Unknown timezone value: \"gmt+01:00\""},
+      {"1970-01-01T00:00:00 GmT+01:00",
+       "Unknown timezone value: \"GmT+01:00\""},
+      {"1970-01-01T00:00:00 ut+01:00", "Unknown timezone value: \"ut+01:00\""},
+      {"1970-01-01T00:00:00 etc/gmt+1",
+       "Unknown timezone value: \"etc/gmt+1\""},
+      {"1970-01-01T00:00:00 Etc/gmt+1",
+       "Unknown timezone value: \"Etc/gmt+1\""},
+      {"1970-01-01T00:00:00 etc/utc", "Unknown timezone value: \"etc/utc\""},
+      {"1970-01-01T00:00:00 Etc/Utc", "Unknown timezone value: \"Etc/Utc\""},
+      {"1970-01-01T00:00:00 america/los_angeles",
+       "Unknown timezone value: \"america/los_angeles\""},
+      {"1970-01-01T00:00:00 us/pacific",
+       "Unknown timezone value: \"us/pacific\""},
+  };
+  for (const auto& [value, expectedError] : invalid) {
+    SCOPED_TRACE(value);
+    testInvalid(
+        makeFlatVector<std::string>({value}), TIMESTAMP(), expectedError);
+  }
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampOffsets) {
+  using namespace functions::sparksql::test;
+  setTimezone("America/Los_Angeles");
+  std::vector<std::string> values;
+  std::vector<Timestamp> expected;
+  for (const auto& testCase : kTimestampOffsetTestCases) {
+    values.push_back("1970-01-01T00:00:00 " + testCase.timeZone);
+    expected.emplace_back(testCase.expectedSeconds, 0);
+  }
+  const auto valid = makeFlatVector<std::string>(values);
+  testAllModes(valid, makeFlatVector<Timestamp>(expected));
+  // CAST to TIMESTAMP_UTC ignores valid explicit zones.
+  testAllModes(
+      valid,
+      makeFlatVector<Timestamp>(
+          std::vector<Timestamp>(values.size(), Timestamp(0, 0)),
+          TIMESTAMP_UTC()));
+
+  for (const auto& zone : kInvalidTimestampOffsetZones) {
+    SCOPED_TRACE(zone);
+    const auto input =
+        makeFlatVector<std::string>({"1970-01-01T00:00:00 " + zone});
+    testInvalid(input, TIMESTAMP(), "Unknown timezone value");
+    testInvalid(input, TIMESTAMP_UTC(), "Unknown timezone value");
+  }
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampTimeZoneResolution) {
+  using namespace functions::sparksql::test;
+  for (const auto& testCase : kTimestampTimeZoneTestCases) {
+    SCOPED_TRACE(testCase.input);
+    SCOPED_TRACE(testCase.timeZone);
+    for (const auto explicitTimeZone : {false, true}) {
+      SCOPED_TRACE(explicitTimeZone);
+      setTimezone(explicitTimeZone ? "America/New_York" : testCase.timeZone);
+      const auto input = makeFlatVector<std::string>(
+          {testCase.input + (explicitTimeZone ? " " + testCase.timeZone : "")});
+      testAllModes(
+          input, makeFlatVector<Timestamp>({testCase.expectedTimestamp}));
+      // CAST to TIMESTAMP_UTC ignores valid timezone suffixes and retains
+      // the local fields, including times inside gaps and overlaps.
+      testAllModes(
+          input,
+          makeFlatVector<Timestamp>(
+              {testCase.expectedTimestampUtc}, TIMESTAMP_UTC()));
+    }
+  }
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampTimeOnly) {
+  using namespace functions::sparksql::test;
+  setTimezone("America/Los_Angeles");
+  for (const auto& testCase : kTimeOnlyTimestampTestCases) {
+    SCOPED_TRACE(testCase.input);
+    const auto input = makeFlatVector<std::string>({testCase.input});
+    for (const auto ansiEnabled : {false, true}) {
+      setAnsiSupport(ansiEnabled);
+      for (const auto* cast : {"cast", "try_cast"}) {
+        assertTimeOnlyTimestamp(
+            testCase, [&] { return evaluateCast(cast, TIMESTAMP(), input); });
+      }
+    }
+    testInvalid(input, TIMESTAMP_UTC(), "Unable to parse timestamp value");
+  }
+}
+
+TEST_F(SparkCastExprTest, stringToTimestampTimeOnlyWhitespace) {
+  using namespace functions::sparksql::test;
+  setTimezone("America/Los_Angeles");
+  for (const auto& value : kInvalidTimeOnlyTimestampInputs) {
+    SCOPED_TRACE(value);
+    testInvalid(
+        makeFlatVector<std::string>({value}),
+        TIMESTAMP(),
+        "Unable to parse timestamp value");
+  }
 }
 
 TEST_F(SparkCastExprTest, stringToTimestampUtc) {
