@@ -106,8 +106,16 @@ class TestNimbleIterator final {
     iterator_->seekToFirst();
   }
 
+  void seekToLast() {
+    iterator_->seekToLast();
+  }
+
   void next() {
     iterator_->nextRow();
+  }
+
+  void prev() {
+    iterator_->prevRow();
   }
 
   bool hasNext() const {

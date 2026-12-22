@@ -176,9 +176,13 @@ void expectNoEntry(NimbleIterator& iterator) {
   NIMBLE_ASSERT_USER_THROW(
       iterator.nextRow(), "Iterator is not positioned on a row");
   NIMBLE_ASSERT_USER_THROW(
+      iterator.prevRow(), "Iterator is not positioned on a row");
+  NIMBLE_ASSERT_USER_THROW(
       iterator.key(), "Iterator is not positioned on a row");
   NIMBLE_ASSERT_USER_THROW(
       iterator.value(), "Iterator is not positioned on a row");
+  NIMBLE_ASSERT_USER_THROW(
+      iterator.entryOwner(), "Iterator is not positioned on a row");
 }
 
 } // namespace
@@ -513,8 +517,11 @@ TEST_P(NimbleRowIteratorTest, entryIteratorMovesOverTheEntriesOfEveryRow) {
 
   std::vector<Subfield> projectedSubfields;
   projectedSubfields.emplace_back("value");
-  for (const bool prefetch : {false, true}) {
-    SCOPED_TRACE(prefetch);
+  for (const auto& [prefetch, forGet] :
+       {std::pair{false, false},
+        std::pair{true, false},
+        std::pair{false, true}}) {
+    SCOPED_TRACE(fmt::format("prefetch {}, forGet {}", prefetch, forGet));
     auto executor = std::make_unique<folly::CPUThreadPoolExecutor>(2);
     auto iterator = createEntryIterator(
         projectedSubfields,
@@ -523,6 +530,8 @@ TEST_P(NimbleRowIteratorTest, entryIteratorMovesOverTheEntriesOfEveryRow) {
             .prefetchExecutor = prefetch ? folly::getKeepAliveToken(*executor)
                                          : folly::Executor::KeepAlive<>{},
             .maxPrefetchStripes = 4,
+            .numPrefetchBatches = 1,
+            .forGet = forGet,
         });
     iterator->seekToFirst();
 
@@ -542,8 +551,93 @@ TEST_P(NimbleRowIteratorTest, entryIteratorMovesOverTheEntriesOfEveryRow) {
     }
     EXPECT_EQ(entries, expectedEntries);
     EXPECT_FALSE(iterator->valid());
-    iterator->reset();
+    EXPECT_EQ(iterator->stats().numReadStripes, kNumStripes);
+
+    entries.clear();
+    for (iterator->seekToLast(); iterator->valid(); iterator->prevRow()) {
+      EXPECT_EQ(iterator->hasNext(), !entries.empty());
+      entries.emplace_back(iterator->key(), iterator->value());
+    }
+    std::reverse(expectedEntries.begin(), expectedEntries.end());
+    EXPECT_EQ(entries, expectedEntries);
+
+    // A get iterator reads the last stripe from the one that it holds.
+    EXPECT_EQ(
+        iterator->stats().numReadStripes,
+        forGet ? 2 * kNumStripes - 1 : 2 * kNumStripes);
   }
+}
+
+TEST_P(NimbleRowIteratorTest, restartsPrefetchAfterATurn) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/6);
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  auto bounds = makePointLookup(rowType, {"key"}, 8);
+  bounds.upperKey.reset();
+  auto executor = std::make_unique<folly::CPUThreadPoolExecutor>(1);
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  auto iterator = createEntryIterator(
+      projectedSubfields,
+      decodeTwoEntriesPerRow,
+      NimbleIterator::Options{
+          .prefetchExecutor = folly::getKeepAliveToken(*executor),
+          .maxPrefetchStripes = 2,
+          .numPrefetchBatches = 1,
+      });
+  const auto waitForPrefetch = [&] {
+    auto ready = std::make_shared<std::promise<void>>();
+    auto future = ready->get_future();
+    executor->add([ready] { ready->set_value(); });
+
+    // Fails the test instead of hanging it if the prefetch never frees the
+    // executor.
+    return future.wait_for(std::chrono::seconds{5});
+  };
+
+  iterator->seek(bounds);
+  iterator->nextRow();
+  ASSERT_EQ(iterator->key(), "k000080b");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  const auto forwardReads = iterator->stats().numReadStripes;
+
+  // A turn within the decoded rows of a stripe loads nothing. Leaving them
+  // restarts the prefetch in the new direction.
+  iterator->prevRow();
+  EXPECT_EQ(iterator->key(), "k000080a");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  EXPECT_EQ(iterator->stats().numReadStripes, forwardReads);
+  iterator->prevRow();
+  EXPECT_EQ(iterator->key(), "k000070b");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  EXPECT_EQ(iterator->stats().numReadStripes, forwardReads + 2);
+
+  iterator->prevRow();
+  ASSERT_EQ(iterator->key(), "k000070a");
+  const auto reverseReads = iterator->stats().numReadStripes;
+  iterator->nextRow();
+  EXPECT_EQ(iterator->key(), "k000070b");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  EXPECT_EQ(iterator->stats().numReadStripes, reverseReads);
+  iterator->nextRow();
+  EXPECT_EQ(iterator->key(), "k000080a");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  EXPECT_EQ(iterator->stats().numReadStripes, reverseReads + 2);
+
+  iterator->reset();
+  const auto readsBeforeSeek = iterator->stats().numReadStripes;
+  iterator->seekForPrev(makeRangeLookup(rowType, {"key"}, 3, 8));
+  EXPECT_EQ(iterator->key(), "k000070b");
+  ASSERT_EQ(waitForPrefetch(), std::future_status::ready);
+  EXPECT_EQ(iterator->stats().numReadStripes, readsBeforeSeek + 2);
+  size_t numEntries = 0;
+  std::string lastKey;
+  while (iterator->valid()) {
+    lastKey = iterator->key();
+    ++numEntries;
+    iterator->prevRow();
+  }
+  EXPECT_EQ(numEntries, 10);
+  EXPECT_EQ(lastKey, "k000030a");
 }
 
 TEST_P(NimbleRowIteratorTest, entryIteratorStartsAtTheSelectedRows) {
@@ -586,6 +680,37 @@ TEST_P(NimbleRowIteratorTest, entryIteratorStartsAtTheSelectedRows) {
   // A key without rows leaves the iterator invalid.
   iterator->seek(makePointLookup(rowType, {"key"}, 1'000));
   EXPECT_FALSE(iterator->valid());
+
+  iterator->seek(makePointLookup(rowType, {"key"}, 6));
+  ASSERT_TRUE(iterator->valid());
+  iterator->prevRow();
+  EXPECT_EQ(iterator->key(), "k000050b");
+  iterator->nextRow();
+  EXPECT_EQ(iterator->key(), "k000060a");
+}
+
+// The entries that a scan decodes together share an owner, and a copy of it
+// keeps their views valid after the iterator moves to another stripe and is
+// destroyed.
+TEST_P(NimbleRowIteratorTest, entryOwnerOutlivesTheIterator) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/2, /*numBatches=*/2);
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  auto iterator = createEntryIterator(
+      projectedSubfields, decodeTwoEntriesPerRow, NimbleIterator::Options{});
+
+  iterator->seekToFirst();
+  const auto owner = iterator->entryOwner();
+  const auto key = iterator->key();
+  const auto value = iterator->value();
+  iterator->nextRow();
+  EXPECT_EQ(iterator->entryOwner(), owner);
+  iterator->seekToLast();
+  EXPECT_NE(iterator->entryOwner(), owner);
+  iterator.reset();
+
+  EXPECT_EQ(key, "k000000a");
+  EXPECT_EQ(value, "v0a");
 }
 
 // A get iterator keeps the output of its last get across reset(), so that a
@@ -943,6 +1068,12 @@ TEST_P(NimbleRowIteratorTest, readingRequiresAnEntry) {
   }
 
   {
+    SCOPED_TRACE("A reverse seek to a key without rows leaves it invalid.");
+    iterator->seekForPrev(makePointLookup(rowType, {"key"}, 1'000));
+    expectNoEntry(*iterator);
+  }
+
+  {
     SCOPED_TRACE("The iterator moved past the last entry.");
     iterator->seekToFirst();
     while (iterator->valid()) {
@@ -1021,23 +1152,26 @@ TEST_P(NimbleRowIteratorTest, entryIteratorFailsAtAStripeThatFailsToDecode) {
   constexpr int32_t kRowsPerStripe{4};
   constexpr int32_t kNumStripes{3};
   writeResumeKeyTestData(kRowsPerStripe, kNumStripes);
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
 
   std::vector<Subfield> projectedSubfields;
   projectedSubfields.emplace_back("value");
   for (const bool prefetch : {false, true}) {
     SCOPED_TRACE(prefetch);
     auto executor = std::make_unique<folly::CPUThreadPoolExecutor>(2);
+    int32_t failingValue{40};
     auto iterator = createEntryIterator(
         projectedSubfields,
-        [](const velox::RowVectorPtr& rows,
-           nimble::index::KeyCursor& keyCursor,
-           folly::IOBufQueue& keyStorage,
-           folly::IOBufQueue& valueStorage,
-           std::vector<std::string_view>& keys,
-           std::vector<std::string_view>& values) {
+        [&failingValue](
+            const velox::RowVectorPtr& rows,
+            nimble::index::KeyCursor& keyCursor,
+            folly::IOBufQueue& keyStorage,
+            folly::IOBufQueue& valueStorage,
+            std::vector<std::string_view>& keys,
+            std::vector<std::string_view>& values) {
           NIMBLE_CHECK_NE(
               rows->childAt(0)->asFlatVector<int32_t>()->valueAt(0),
-              40,
+              failingValue,
               "Decoder failed");
           decodeTwoEntriesPerRow(
               rows, keyCursor, keyStorage, valueStorage, keys, values);
@@ -1063,7 +1197,54 @@ TEST_P(NimbleRowIteratorTest, entryIteratorFailsAtAStripeThatFailsToDecode) {
         NIMBLE_ASSERT_THROW(iterator->value(), "Decoder failed");
       }
     }
+
+    // A reverse seek decodes its first entry at once, so a decode failure
+    // fails the seek and leaves the iterator invalid.
+    NIMBLE_ASSERT_THROW(
+        iterator->seekForPrev(makeRangeLookup(rowType, {"key"}, 0, 6)),
+        "Decoder failed");
+    EXPECT_FALSE(iterator->valid());
+    failingValue = 80;
+    NIMBLE_ASSERT_THROW(iterator->seekToLast(), "Decoder failed");
+    EXPECT_FALSE(iterator->valid());
   }
+}
+
+DEBUG_ONLY_TEST_P(NimbleRowIteratorTest, retriesSynchronousReverseStripeLoad) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/2, /*numBatches=*/2);
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  auto iterator = createEntryIterator(
+      projectedSubfields, decodeTwoEntriesPerRow, NimbleIterator::Options{});
+
+  iterator->seekForPrev(makeRangeLookup(rowType, {"key"}, 0, 3));
+  iterator->prevRow();
+  ASSERT_EQ(iterator->key(), "k000020a");
+
+  const bool wasEnabled = velox::common::testutil::TestValue::enabled();
+  velox::common::testutil::TestValue::enable();
+  auto restoreTestValue = folly::makeGuard([&] {
+    if (!wasEnabled) {
+      velox::common::testutil::TestValue::disable();
+    }
+  });
+  {
+    SCOPED_TESTVALUE_SET(
+        "facebook::nimble::DirectDataInput::allocateBuffer",
+        std::function<void(uint64_t*)>([](uint64_t*) {
+          NIMBLE_FAIL("injected reverse stripe load failure");
+        }));
+    // Moves to the stripe before, which loads when it is read.
+    iterator->prevRow();
+    NIMBLE_ASSERT_THROW(
+        iterator->prevRow(), "injected reverse stripe load failure");
+  }
+
+  // The failed call left the iterator on the last entry of the stripe, so its
+  // retry moves to the entry before it.
+  iterator->prevRow();
+  EXPECT_EQ(iterator->key(), "k000010a");
 }
 
 TEST_P(NimbleRowIteratorTest, rowIteratorMaterializesOnlySelectedRows) {
@@ -1893,7 +2074,7 @@ TEST_P(NimbleRowIteratorTest, rowIteratorSeekCoLoadsKeyStreams) {
 
 // A scan over a file that stores its key chunks in stripes reads the key stream
 // of each stripe with the stripe, so the keys of its rows decode without
-// reading the index, whether stripes load ahead or not.
+// reading the index, in either direction and whether stripes load ahead or not.
 TEST_P(NimbleRowIteratorTest, rowIteratorScanReadsStripeKeyStreams) {
   const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
   writeStripeKeyStreamData(
@@ -1929,18 +2110,26 @@ TEST_P(NimbleRowIteratorTest, rowIteratorScanReadsStripeKeyStreams) {
       iterator.value();
       const auto indexBytesBefore = indexBytesRead();
 
-      iterator.seekToFirst();
-      std::vector<std::string> keys;
-      std::vector<int32_t> values;
-      while (iterator.valid()) {
-        keys.emplace_back(iterator.key());
-        const auto row = velox::row::CompactRow::deserialize(
-            {iterator.value()}, ROW("value", INTEGER()), leafPool_.get());
-        values.push_back(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0));
-        iterator.next();
+      for (const bool reverse : {false, true}) {
+        SCOPED_TRACE(fmt::format("reverse {}", reverse));
+        std::vector<std::string> keys;
+        std::vector<int32_t> values;
+        for (reverse ? iterator.seekToLast() : iterator.seekToFirst();
+             iterator.valid();
+             reverse ? iterator.prev() : iterator.next()) {
+          keys.emplace_back(iterator.key());
+          const auto row = velox::row::CompactRow::deserialize(
+              {iterator.value()}, ROW("value", INTEGER()), leafPool_.get());
+          values.push_back(
+              row->childAt(0)->asFlatVector<int32_t>()->valueAt(0));
+        }
+        if (reverse) {
+          std::reverse(keys.begin(), keys.end());
+          std::reverse(values.begin(), values.end());
+        }
+        EXPECT_EQ(keys, expectedKeys);
+        EXPECT_EQ(values, evenKeyValues(0, 3 * kEvenKeyBatchRows * 2));
       }
-      EXPECT_EQ(keys, expectedKeys);
-      EXPECT_EQ(values, evenKeyValues(0, 3 * kEvenKeyBatchRows * 2));
       if (!coLoadKeyStreams) {
         EXPECT_GT(indexBytesRead() - indexBytesBefore, 0);
       } else {
@@ -2133,6 +2322,16 @@ TEST_P(NimbleRowIteratorTest, progressiveSeekAndSetForGet) {
   expectVal(1'990);
   iterator.next();
   EXPECT_FALSE(iterator.valid());
+
+  // A turn in a progressive seek reads the rows before the current slice of
+  // the first stripe again.
+  iterator.seek(bounds);
+  iterator.next();
+  iterator.next();
+  expectVal(120);
+  iterator.prev();
+  ASSERT_TRUE(iterator.valid());
+  expectVal(110);
 
   // Calling seekToFirst() after a progressive seek that retained a stripe must
   // release the retained stripe and return row 0 cleanly.

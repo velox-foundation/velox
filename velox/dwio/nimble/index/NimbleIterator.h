@@ -48,6 +48,26 @@ class KeyCursor;
 /// Iterates index-selected Nimble rows as output entries. Each iterator
 /// exclusively owns its non-thread-safe projector and must be used by one
 /// thread at a time.
+///
+/// seek() and seekToFirst() start a forward scan, which nextRow() moves
+/// through. seekForPrev() and seekToLast() start a reverse scan, which
+/// prevRow() moves through.
+///
+/// A reverse seek loads and decodes its first entry at once. A seek() that
+/// co-loads key streams (see createRowIterator()) loads its first stripe at
+/// once, unless a get iterator already holds that stripe. Other calls load a
+/// stripe when they first read one of its entries.
+///
+/// A failure in the loads and decodes of a seek fails the seek and leaves the
+/// iterator invalid. Without prefetch, another call that fails to load a stripe
+/// has not moved the iterator, so the same call can be retried. With prefetch,
+/// a failed stripe needs reset() or a new seek.
+///
+/// A turn, a move against the direction of the scan, drops the key bounds of
+/// the last seek and continues to the end or the start of the file. The bounds
+/// limit a scan only in the direction of its seek, so a caller that limits its
+/// scan checks its own bounds on each move, as a RocksDB table iterator with
+/// iterate bounds does.
 class NimbleIterator {
  public:
   /// Decodes the rows of a stripe into output entries, a key and a value each,
@@ -83,8 +103,9 @@ class NimbleIterator {
 
     /// Maximum stripe slots reserved by queued or running I/O prefetch batches.
     /// Batches target this limit divided by numPrefetchBatches, rounded down,
-    /// with a minimum of one stripe. Reservations are held until the batch's
-    /// last stripe is dequeued. Zero disables prefetch.
+    /// with a minimum of one stripe. The first batch of a reverse scan loads
+    /// one stripe. Reservations are held until the batch's last stripe is
+    /// dequeued. Zero disables prefetch.
     uint32_t maxPrefetchStripes{1};
 
     /// Number of batches that the stripe limit is split into, each loaded in
@@ -113,8 +134,10 @@ class NimbleIterator {
     /// lookup until it decodes another stripe or resets, so that later lookups
     /// in the stripe, in any order, decode their rows without loading the
     /// stripe again. A get iterator does not prefetch, which would load the
-    /// stripes of a lookup ahead instead. A scan iterator decodes each stripe
-    /// once and keeps nothing.
+    /// stripes of a lookup ahead instead. A scan iterator decodes the selected
+    /// rows of a stripe each time it reads them, then releases the stripe. A
+    /// progressive seek keeps its first stripe between its slices (see
+    /// progressiveDecode).
     bool forGet{false};
 
     /// Enables progressive first-stripe slicing (1 -> 1 -> 14 -> 48 ->
@@ -149,13 +172,15 @@ class NimbleIterator {
   /// With Options::forGet, the iterator keeps the stripe of its last
   /// lookup for the next lookups.
   /// When 'projector' co-loads key streams (see
-  /// NimbleIndexProjector::create()), a seek reads the key streams that resolve
+  /// NimbleIndexProjector::create()), seek() reads the key streams that resolve
   /// its bounds in the same load as the first stripe it selects, and each later
-  /// stripe load also reads the stripe's key stream. The keys of the rows then
-  /// decode from those bytes instead of from reads of the index. A seek of a
-  /// get iterator into the stripe that the iterator keeps loads no stripe and
-  /// resolves its bounds through the index, and the keys of the stripe's rows
-  /// decode from the key chunk that the iterator keeps with the stripe.
+  /// stripe load also reads the stripe's key stream. seekForPrev() finds its
+  /// bounds through the index, because its reverse scan reads the stripe where
+  /// the range starts last. The keys of the rows then decode from the loaded
+  /// bytes instead of from reads of the index. A seek of a get iterator into
+  /// the stripe that the iterator keeps loads no stripe and resolves its bounds
+  /// through the index, and the keys of the stripe's rows decode from the key
+  /// chunk that the iterator keeps with the stripe.
   /// Otherwise a seek reads the key chunks before the stripe. After a
   /// prefetched decode failure, reset or seek before reading entries again.
   /// valid() only reports whether the iterator is positioned on an entry.
@@ -218,9 +243,24 @@ class NimbleIterator {
   /// prefetch needs to stop.
   virtual void seek(const velox::serializer::EncodedKeyBounds& bounds) = 0;
 
+  /// Positions the iterator on the final entry of the last row matching the
+  /// encoded bounds, and starts reverse prefetch when configured. Unlike
+  /// RocksDB's SeekForPrev(target), takes the key bounds of seek(), and the
+  /// reverse scan ends at the first row that they match. Loads and decodes that
+  /// entry at once (see the class comment). Blocks until the prefetch of the
+  /// previous scan stops.
+  virtual void seekForPrev(
+      const velox::serializer::EncodedKeyBounds& bounds) = 0;
+
   /// Positions the iterator at the first indexed row. Blocks until the
   /// prefetch of the previous scan stops.
   virtual void seekToFirst() = 0;
+
+  /// Positions the iterator on the final entry of the last row in the file,
+  /// and starts reverse prefetch when configured. Loads and decodes that entry
+  /// at once (see the class comment). Blocks until the prefetch of the previous
+  /// scan stops.
+  virtual void seekToLast() = 0;
 
   /// Cancels pending prefetch, invalidates the current scan and releases the
   /// stripe that the iterator keeps for later lookups. Blocks until the
@@ -243,33 +283,64 @@ class NimbleIterator {
   /// enabling requires non-get mode (`forGet == false`).
   virtual void setProgressiveDecode(bool /*progressiveDecode*/) {}
 
-  /// Returns whether the iterator is positioned on a selected row.
+  /// Returns whether the iterator is positioned on an entry.
   bool valid() const {
     return hasCurrentRow();
   }
 
   /// Advances the iterator past its current entry. Invalidates the key and
   /// value views of the current entry. Fails with a user error if the iterator
-  /// is not positioned on an entry.
+  /// is not positioned on an entry. In a reverse scan, drops the key bounds of
+  /// the last seek and reads on to the end of the file. The prefetch restarts
+  /// forward when the iterator moves past the entries decoded with the current
+  /// one. That move blocks until the prefetch of the old scan stops (see
+  /// seek()).
   virtual void nextRow() = 0;
+
+  /// Moves to the previous entry in the scan. Invalidates the key and value
+  /// views of the current entry. In a forward scan, drops the key bounds of
+  /// the last seek and reads on to the start of the file. The prefetch
+  /// restarts in reverse when the iterator moves past the entries decoded with
+  /// the current one. That move blocks until the prefetch of the old scan stops
+  /// (see seek()). At the first entry of the scan, resets the iterator, which
+  /// leaves it invalid. The reset blocks the same way. Requires a valid current
+  /// entry.
+  virtual void prevRow() = 0;
 
   /// Returns whether an entry follows the current one, which is whether
   /// nextRow() leaves the iterator on an entry. Loads the stripe of the current
   /// entry when the previous entries did not, and never the stripe after it.
-  /// Fails with a user error if the iterator is not positioned on an entry.
+  /// In a reverse scan, nextRow() turns the scan forward to the end of the
+  /// file, so an entry follows unless the current entry is the last of the
+  /// file. Fails with a user error if the iterator is not positioned on an
+  /// entry.
   virtual bool hasNext() const = 0;
 
   /// Returns the key of the current entry, and loads its stripe when the
-  /// previous entries did not. The view stays valid until the iterator reads an
-  /// entry of another stripe, seeks or resets. Fails with a user error if the
-  /// iterator is not positioned on an entry.
+  /// previous entries did not. The view stays valid until the iterator moves,
+  /// seeks or resets. A copy of entryOwner() keeps it valid longer. Fails with
+  /// a user error if the iterator is not positioned on an entry.
   virtual std::string_view key() const = 0;
 
   /// Returns the value of the current entry, and loads its stripe when the
-  /// previous entries did not. The view stays valid until the iterator reads an
-  /// entry of another stripe, seeks or resets. Fails with a user error if the
-  /// iterator is not positioned on an entry.
+  /// previous entries did not. The view stays valid until the iterator moves,
+  /// seeks or resets. A copy of entryOwner() keeps it valid longer. Fails with
+  /// a user error if the iterator is not positioned on an entry.
   virtual std::string_view value() = 0;
+
+  /// Returns the owner of the storage that key() and value() view, and loads
+  /// the stripe when the previous entries did not. The entries decoded with the
+  /// current one share the owner. Each decode gives a new owner. The iterator
+  /// decodes a stripe each time the scan reaches it, so a stripe that the scan
+  /// reaches again after a turn gets a new owner. A turn keeps the decoded
+  /// entries and their owner. When the scan then leaves them, the next read
+  /// decodes the rows of the same stripe that come next, if any, with a new
+  /// owner. A progressive seek decodes its first stripe in slices, and each
+  /// slice has its own owner. A copy of the owner keeps the views valid after
+  /// the iterator moves, resets or is destroyed. The memory pools and the block
+  /// cache that the iterator reads with must outlive the copy. Fails with a
+  /// user error if the iterator is not positioned on an entry.
+  virtual const std::shared_ptr<const void>& entryOwner() const = 0;
 
   /// Returns cumulative statistics for this iterator.
   /// Call only between iterator operations.
@@ -302,16 +373,19 @@ class NimbleIterator {
     return row_;
   }
 
-  // Initializes row navigation from the cursor's resolved file-row bounds.
+  // Initializes row navigation with the rows that the subclass navigates next.
+  // The NimbleRowIterator class comment gives the rule for each direction and
+  // for turns.
   void setRowRange(std::optional<RowRange> rowRange);
 
   // Advances row navigation without changing stripe-loading progress.
   void advanceRows(uint32_t numRows);
 
  private:
-  // File-level bounds selected for this iterator's current scan.
+  // File-level rows that the iterator navigates (see setRowRange()).
   std::optional<RowRange> rowRange_;
-  // Current file-level row, advanced by the iterator.
+  // Current file-level row. A forward scan advances it, and a reverse scan
+  // keeps it at the start of 'rowRange_'.
   uint32_t row_{0};
 };
 

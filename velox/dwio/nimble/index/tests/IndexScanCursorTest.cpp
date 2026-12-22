@@ -1126,6 +1126,60 @@ DEBUG_ONLY_TEST_P(
   cursor->reset();
 }
 
+// A reverse seek loads its first stripe at once, so the first batch of a
+// reverse scan loads only that stripe. The seek then waits for one stripe, and
+// a failed later load does not fail it. The slot that the stripe frees does not
+// split the later batches, which load as many stripes as the batches of a
+// forward scan.
+DEBUG_ONLY_TEST_P(IndexScanCursorTest, reversePrefetchBatches) {
+  writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/12);
+  const bool wasEnabled = velox::common::testutil::TestValue::enabled();
+  velox::common::testutil::TestValue::enable();
+  auto restoreTestValue = folly::makeGuard([&] {
+    if (!wasEnabled) {
+      velox::common::testutil::TestValue::disable();
+    }
+  });
+  auto executor = std::make_unique<folly::CPUThreadPoolExecutor>(1);
+  auto cursor = makeCursor(
+      NimbleIterator::Options{
+          .prefetchExecutor = folly::getKeepAliveToken(*executor),
+          .maxPrefetchStripes = 4,
+          .numPrefetchBatches = 1,
+      });
+  uint32_t numLoads{0};
+  bool failSecondLoad{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::ScanPrefetcher::run::beforeLoad",
+      std::function<void(std::atomic_bool*)>([&](std::atomic_bool*) {
+        if (++numLoads == 2 && failSecondLoad) {
+          NIMBLE_FAIL("injected reverse prefetch failure");
+        }
+      }));
+  auto cleanup = folly::makeGuard([&] { cursor->reset(); });
+
+  cursor->seekRows({0, 48}, /*reverse=*/true);
+  for (uint32_t stripe = 12; stripe-- > 0;) {
+    // The producer loads all that it can before the consumer takes a stripe,
+    // as when loads are faster than the consumer.
+    std::promise<void> producerPaused;
+    auto paused = producerPaused.get_future();
+    executor->add([&] { producerPaused.set_value(); });
+    paused.wait();
+    EXPECT_EQ(nextStripe(*cursor, stripe * 4).selection.stripeIndex, stripe);
+  }
+
+  // Stripe 11 alone, then batches of 4, 4 and 3 stripes.
+  EXPECT_EQ(numLoads, 4);
+
+  numLoads = 0;
+  failSecondLoad = true;
+  cursor->seekRows({0, 48}, /*reverse=*/true);
+  ASSERT_NO_THROW(EXPECT_EQ(nextStripe(*cursor, 44).selection.stripeIndex, 11));
+  NIMBLE_ASSERT_THROW(
+      nextStripe(*cursor, 40), "injected reverse prefetch failure");
+}
+
 TEST_P(IndexScanCursorTest, failsAtAStripeThatFailsToMaterialize) {
   writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/3);
   for (const bool prefetch : {false, true}) {
