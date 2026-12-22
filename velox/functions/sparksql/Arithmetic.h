@@ -774,13 +774,53 @@ struct RIntFunction {
   }
 };
 
+namespace detail {
+
+/// Returns the error condition Spark raises for the overflow of an integral
+/// operation on 'T': INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION for interval
+/// inputs (IntervalMathUtils), BINARY_ARITHMETIC_OVERFLOW for TINYINT and
+/// SMALLINT (ByteExactNumeric and ShortExactNumeric), and ARITHMETIC_OVERFLOW
+/// for INTEGER and BIGINT (MathUtils).
+template <typename T>
+std::string_view integralOverflowErrorCode(bool isInterval) {
+  if (isInterval) {
+    return spark_error_code::kIntervalArithmeticOverflowWithSuggestion;
+  }
+  if constexpr (sizeof(T) < sizeof(int32_t)) {
+    return spark_error_code::kBinaryArithmeticOverflow;
+  } else {
+    return spark_error_code::kArithmeticOverflow;
+  }
+}
+
+/// Returns true if the inputs are intervals. INTERVAL DAY TO SECOND and
+/// INTERVAL YEAR TO MONTH have the same native types as BIGINT and INTEGER, so
+/// only the logical type tells them apart. Both inputs have the same type.
+inline bool isIntervalType(const std::vector<TypePtr>& inputTypes) {
+  VELOX_DCHECK(!inputTypes.empty());
+  return inputTypes.front()->isIntervalDayTime() ||
+      inputTypes.front()->isIntervalYearMonth();
+}
+
+} // namespace detail
+
 template <typename TExec>
 struct CheckedAddFunction {
+  template <typename T>
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& /*config*/,
+      const T* /*a*/,
+      const T* /*b*/) {
+    isInterval_ = detail::isIntervalType(inputTypes);
+  }
+
   template <typename T>
   FOLLY_ALWAYS_INLINE Status call(T& result, const T& a, const T& b) {
     if constexpr (std::is_integral_v<T>) {
       T res;
-      VELOX_USER_RETURN(
+      SPARK_USER_RETURN_WITH_CODE(
+          detail::integralOverflowErrorCode<T>(isInterval_),
           __builtin_add_overflow(a, b, &res),
           "Arithmetic overflow: {} + {}",
           a,
@@ -791,14 +831,28 @@ struct CheckedAddFunction {
     }
     return Status::OK();
   }
+
+ private:
+  // True if the inputs are intervals. Set in initialize().
+  bool isInterval_ = false;
 };
 
 template <typename TExec>
 struct CheckedSubtractFunction {
   template <typename T>
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& /*config*/,
+      const T* /*a*/,
+      const T* /*b*/) {
+    isInterval_ = detail::isIntervalType(inputTypes);
+  }
+
+  template <typename T>
   FOLLY_ALWAYS_INLINE Status call(T& result, const T& a, const T& b) {
     if constexpr (std::is_integral_v<T>) {
-      VELOX_USER_RETURN(
+      SPARK_USER_RETURN_WITH_CODE(
+          detail::integralOverflowErrorCode<T>(isInterval_),
           __builtin_sub_overflow(a, b, &result),
           "Arithmetic overflow: {} - {}",
           a,
@@ -808,6 +862,10 @@ struct CheckedSubtractFunction {
     }
     return Status::OK();
   }
+
+ private:
+  // True if the inputs are intervals. Set in initialize().
+  bool isInterval_ = false;
 };
 
 template <typename TExec>
@@ -815,7 +873,8 @@ struct CheckedMultiplyFunction {
   template <typename T>
   FOLLY_ALWAYS_INLINE Status call(T& result, const T& a, const T& b) {
     if constexpr (std::is_integral_v<T>) {
-      VELOX_USER_RETURN(
+      SPARK_USER_RETURN_WITH_CODE(
+          detail::integralOverflowErrorCode<T>(false),
           __builtin_mul_overflow(a, b, &result),
           "Arithmetic overflow: {} * {}",
           a,
@@ -919,8 +978,9 @@ template <typename TExec>
 struct CheckedIntegralDivideFunction {
   template <typename T>
   FOLLY_ALWAYS_INLINE Status call(int64_t& result, const T& a, const T& b) {
-    VELOX_USER_RETURN_EQ(b, 0, "Division by zero");
-    VELOX_USER_RETURN(
+    SPARK_USER_RETURN_EQ(kDivideByZero, b, 0, "Division by zero");
+    SPARK_USER_RETURN(
+        kArithmeticOverflow,
         a == std::numeric_limits<int64_t>::min() && b == -1,
         "Overflow in integral divide");
     result = a / b;

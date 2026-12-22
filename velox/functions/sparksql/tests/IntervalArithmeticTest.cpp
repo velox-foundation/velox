@@ -112,17 +112,21 @@ class IntervalArithmeticTest : public SparkFunctionBaseTest {
       EXPECT_EQ(add<T>(type, 1, 2), 3);
       EXPECT_EQ(add<T>(type, -2, 1), -1);
       EXPECT_EQ(checkedAdd<T>(type, 1, 2), 3);
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           add<T>(type, std::numeric_limits<T>::max(), 1),
+          spark_error_code::kIntervalArithmeticOverflowWithSuggestion,
           "Arithmetic overflow");
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           add<T>(type, std::numeric_limits<T>::min(), -1),
+          spark_error_code::kIntervalArithmeticOverflowWithSuggestion,
           "Arithmetic overflow");
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           checkedAdd<T>(type, std::numeric_limits<T>::max(), 1),
+          spark_error_code::kIntervalArithmeticOverflowWithSuggestion,
           "Arithmetic overflow");
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           checkedAdd<T>(type, std::numeric_limits<T>::min(), -1),
+          spark_error_code::kIntervalArithmeticOverflowWithSuggestion,
           "Arithmetic overflow");
       EXPECT_EQ(
           tryCheckedAdd<T>(type, std::numeric_limits<T>::max(), 1),
@@ -139,17 +143,21 @@ class IntervalArithmeticTest : public SparkFunctionBaseTest {
       EXPECT_EQ(subtract<T>(type, 3, 1), 2);
       EXPECT_EQ(subtract<T>(type, 1, 2), -1);
       EXPECT_EQ(checkedSubtract<T>(type, 3, 1), 2);
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           subtract<T>(type, std::numeric_limits<T>::min(), 1),
+          spark_error_code::kIntervalArithmeticOverflowWithSuggestion,
           "Arithmetic overflow");
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           subtract<T>(type, std::numeric_limits<T>::max(), -1),
+          spark_error_code::kIntervalArithmeticOverflowWithSuggestion,
           "Arithmetic overflow");
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           checkedSubtract<T>(type, std::numeric_limits<T>::min(), 1),
+          spark_error_code::kIntervalArithmeticOverflowWithSuggestion,
           "Arithmetic overflow");
-      VELOX_ASSERT_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           checkedSubtract<T>(type, std::numeric_limits<T>::max(), -1),
+          spark_error_code::kIntervalArithmeticOverflowWithSuggestion,
           "Arithmetic overflow");
       EXPECT_EQ(
           tryCheckedSubtract<T>(type, std::numeric_limits<T>::min(), 1),

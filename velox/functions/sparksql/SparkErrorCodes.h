@@ -38,6 +38,8 @@ namespace facebook::velox::functions::sparksql::spark_error_code {
 
 inline constexpr std::string_view kArithmeticOverflow =
     "SPARK:ARITHMETIC_OVERFLOW";
+inline constexpr std::string_view kBinaryArithmeticOverflow =
+    "SPARK:BINARY_ARITHMETIC_OVERFLOW";
 inline constexpr std::string_view kCannotParseTimestamp =
     "SPARK:CANNOT_PARSE_TIMESTAMP";
 /// FUNCTION is a sub-condition of COLLECTION_SIZE_LIMIT_EXCEEDED. Spark raises
@@ -57,6 +59,10 @@ inline constexpr std::string_view kIllegalDayOfWeek =
 /// uses it when no try_* function can be suggested, e.g. negating an interval.
 inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
     "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
+/// WITH_SUGGESTION is the sub-condition of INTERVAL_ARITHMETIC_OVERFLOW that
+/// suggests a try_* function, e.g. try_add for adding intervals.
+inline constexpr std::string_view kIntervalArithmeticOverflowWithSuggestion =
+    "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION";
 inline constexpr std::string_view kInvalidFractionOfSecond =
     "SPARK:INVALID_FRACTION_OF_SECOND";
 inline constexpr std::string_view kInvalidIndexOfZero =

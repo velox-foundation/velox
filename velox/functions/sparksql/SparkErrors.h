@@ -91,6 +91,17 @@ struct SparkUserError {
 #define SPARK_USER_RETURN_LE(errorCode, e1, e2, ...) \
   _SPARK_USER_RETURN_OP(errorCode, e1, e2, <=, ##__VA_ARGS__)
 
+/// Same as SPARK_USER_RETURN(...), but 'errorCode' is a std::string_view
+/// computed at runtime, e.g. from the input type. It is evaluated only on
+/// error.
+#define SPARK_USER_RETURN_WITH_CODE(errorCode, expr, ...)             \
+  _VELOX_RETURN_IMPL(                                                 \
+      expr,                                                           \
+      #expr,                                                          \
+      ::facebook::velox::functions::sparksql::detail::SparkUserError{ \
+          errorCode},                                                 \
+      ##__VA_ARGS__)
+
 /// Same as VELOX_USER_FAIL(...), but sets the error code 'errorCode', the name
 /// of a constant in SparkErrorCodes.h.
 #define SPARK_USER_FAIL(errorCode, ...)                                   \

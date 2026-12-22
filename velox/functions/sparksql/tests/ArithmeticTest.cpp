@@ -375,8 +375,10 @@ class ArithmeticTest : public SparkFunctionBaseTest {
   void assertErrorForCheckedAdd(
       const std::optional<T> a,
       const std::optional<T> b,
-      const std::string& errorMessage) {
-    assertErrorForCheckedArithmetic("checked_add", a, b, errorMessage);
+      const std::string& errorMessage,
+      std::string_view errorCode) {
+    assertErrorForCheckedArithmetic(
+        "checked_add", a, b, errorMessage, errorCode);
   }
 
   template <typename T>
@@ -393,24 +395,30 @@ class ArithmeticTest : public SparkFunctionBaseTest {
   void assertErrorForCheckedMultiply(
       const std::optional<T> a,
       const std::optional<T> b,
-      const std::string& errorMessage) {
-    assertErrorForCheckedArithmetic("checked_multiply", a, b, errorMessage);
+      const std::string& errorMessage,
+      std::string_view errorCode) {
+    assertErrorForCheckedArithmetic(
+        "checked_multiply", a, b, errorMessage, errorCode);
   }
 
   template <typename T>
   void assertErrorForCheckedSubtract(
       const std::optional<T> a,
       const std::optional<T> b,
-      const std::string& errorMessage) {
-    assertErrorForCheckedArithmetic("checked_subtract", a, b, errorMessage);
+      const std::string& errorMessage,
+      std::string_view errorCode) {
+    assertErrorForCheckedArithmetic(
+        "checked_subtract", a, b, errorMessage, errorCode);
   }
 
   template <typename T>
   void assertErrorForCheckedDiv(
       const std::optional<T> a,
       const std::optional<T> b,
-      const std::string& errorMessage) {
-    assertErrorForCheckedArithmetic("checked_div", a, b, errorMessage);
+      const std::string& errorMessage,
+      std::string_view errorCode) {
+    assertErrorForCheckedArithmetic(
+        "checked_div", a, b, errorMessage, errorCode);
   }
 
   static constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
@@ -1055,40 +1063,88 @@ TEST_F(ArithmeticTest, widthBucket) {
   EXPECT_EQ(widthBucket(-kInf, 0, 4, 3), 0);
 }
 
+// Spark raises BINARY_ARITHMETIC_OVERFLOW for TINYINT and SMALLINT overflow,
+// and ARITHMETIC_OVERFLOW for INTEGER and BIGINT overflow.
 TEST_F(ArithmeticTest, checkedAdd) {
-  assertErrorForCheckedAdd<int8_t>(INT8_MAX, 1, "Arithmetic overflow: 127 + 1");
+  assertErrorForCheckedAdd<int8_t>(
+      INT8_MAX,
+      1,
+      "Arithmetic overflow: 127 + 1",
+      spark_error_code::kBinaryArithmeticOverflow);
   assertErrorForCheckedAdd<int16_t>(
-      INT16_MAX, 1, "Arithmetic overflow: 32767 + 1");
+      INT16_MIN,
+      -1,
+      "Arithmetic overflow: -32768 + -1",
+      spark_error_code::kBinaryArithmeticOverflow);
   assertErrorForCheckedAdd<int32_t>(
-      INT32_MAX, 1, "Arithmetic overflow: 2147483647 + 1");
+      INT32_MAX,
+      1,
+      "Arithmetic overflow: 2147483647 + 1",
+      spark_error_code::kArithmeticOverflow);
   assertErrorForCheckedAdd<int64_t>(
-      INT64_MAX, 1, "Arithmetic overflow: 9223372036854775807 + 1");
+      INT64_MAX,
+      1,
+      "Arithmetic overflow: 9223372036854775807 + 1",
+      spark_error_code::kArithmeticOverflow);
+  EXPECT_EQ(checkedAdd<int8_t>(INT8_MAX, 0), INT8_MAX);
+  EXPECT_EQ(checkedAdd<int64_t>(INT64_MIN, INT64_MAX), -1);
   EXPECT_EQ(checkedAdd<float>(kInf, 1), kInf);
   EXPECT_EQ(checkedAdd<double>(kInfDouble, 1), kInfDouble);
 }
 
 TEST_F(ArithmeticTest, checkedSubtract) {
   assertErrorForCheckedSubtract<int8_t>(
-      INT8_MIN, 1, "Arithmetic overflow: -128 - 1");
+      INT8_MIN,
+      1,
+      "Arithmetic overflow: -128 - 1",
+      spark_error_code::kBinaryArithmeticOverflow);
   assertErrorForCheckedSubtract<int16_t>(
-      INT16_MIN, 1, "Arithmetic overflow: -32768 - 1");
+      INT16_MAX,
+      -1,
+      "Arithmetic overflow: 32767 - -1",
+      spark_error_code::kBinaryArithmeticOverflow);
   assertErrorForCheckedSubtract<int32_t>(
-      INT32_MIN, 1, "Arithmetic overflow: -2147483648 - 1");
+      INT32_MIN,
+      1,
+      "Arithmetic overflow: -2147483648 - 1",
+      spark_error_code::kArithmeticOverflow);
   assertErrorForCheckedSubtract<int64_t>(
-      INT64_MIN, 1, "Arithmetic overflow: -9223372036854775808 - 1");
+      INT64_MIN,
+      1,
+      "Arithmetic overflow: -9223372036854775808 - 1",
+      spark_error_code::kArithmeticOverflow);
+  EXPECT_EQ(checkedSubtract<int64_t>(INT64_MIN, -1), INT64_MIN + 1);
   EXPECT_EQ(checkedSubtract<float>(kInf, 1), kInf);
   EXPECT_EQ(checkedSubtract<double>(kInfDouble, 1), kInfDouble);
 }
 
 TEST_F(ArithmeticTest, checkedMultiply) {
   assertErrorForCheckedMultiply<int8_t>(
-      INT8_MAX, 2, "Arithmetic overflow: 127 * 2");
+      INT8_MAX,
+      2,
+      "Arithmetic overflow: 127 * 2",
+      spark_error_code::kBinaryArithmeticOverflow);
   assertErrorForCheckedMultiply<int16_t>(
-      INT16_MAX, 2, "Arithmetic overflow: 32767 * 2");
+      INT16_MAX,
+      2,
+      "Arithmetic overflow: 32767 * 2",
+      spark_error_code::kBinaryArithmeticOverflow);
   assertErrorForCheckedMultiply<int32_t>(
-      INT32_MAX, 2, "Arithmetic overflow: 2147483647 * 2");
+      INT32_MAX,
+      2,
+      "Arithmetic overflow: 2147483647 * 2",
+      spark_error_code::kArithmeticOverflow);
   assertErrorForCheckedMultiply<int64_t>(
-      INT64_MAX, 2, "Arithmetic overflow: 9223372036854775807 * 2");
+      INT64_MIN,
+      -1,
+      "Arithmetic overflow: -9223372036854775808 * -1",
+      spark_error_code::kArithmeticOverflow);
+  assertErrorForCheckedMultiply<int64_t>(
+      INT64_MIN,
+      2,
+      "Arithmetic overflow: -9223372036854775808 * 2",
+      spark_error_code::kArithmeticOverflow);
+  EXPECT_EQ(checkedMultiply<int64_t>(INT64_MIN, 1), INT64_MIN);
   EXPECT_EQ(checkedMultiply<float>(kInf, 1), kInf);
   EXPECT_EQ(checkedMultiply<double>(kInfDouble, 1), kInfDouble);
 }
@@ -1188,11 +1244,19 @@ TEST_F(ArithmeticTest, checkedDiv) {
 
   EXPECT_EQ(checkedDiv<int64_t>(2, 3), 0);
   EXPECT_EQ(checkedDiv<int64_t>(3, 2), 1);
-  // Division by zero is always null.
-  assertErrorForCheckedDiv<int64_t>(1, 0, "Division by zero");
+  // Division by zero fails, and TRY returns null.
+  assertErrorForCheckedDiv<int64_t>(
+      1, 0, "Division by zero", spark_error_code::kDivideByZero);
+  VELOX_ASSERT_USER_THROW_CODE(
+      checkedDiv<int32_t>(1, 0),
+      spark_error_code::kDivideByZero,
+      "Division by zero");
   // Division overflow.
   assertErrorForCheckedDiv<int64_t>(
-      INT64_MIN, -1, "Overflow in integral divide");
+      INT64_MIN,
+      -1,
+      "Overflow in integral divide",
+      spark_error_code::kArithmeticOverflow);
 }
 
 TEST_F(ArithmeticTest, abs) {

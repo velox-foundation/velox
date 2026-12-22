@@ -72,6 +72,8 @@ inputs differ depends on the C library and the JDK version. Differences were see
     Returns the result of adding x to y. The types of x and y must be the same.
     For interval inputs (``interval day to second`` and
     ``interval year to month``), overflow always throws an exception.
+    The exception has the error code
+    ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION``.
     Corresponds to Spark's operator ``+``.
 
 .. spark:function:: add(x, y) -> decimal
@@ -111,7 +113,10 @@ inputs differ depends on the C library and the JDK version. Differences were see
 
     Returns the result of adding x to y. The types of x and y must be the same.
     For integral and interval types, overflow results in an error. Corresponds
-    to Spark's operator ``+`` with ``failOnError`` as true.
+    to Spark's operator ``+`` with ``failOnError`` as true. The error has the
+    error code ``SPARK:BINARY_ARITHMETIC_OVERFLOW`` for TINYINT and SMALLINT,
+    ``SPARK:ARITHMETIC_OVERFLOW`` for INTEGER and BIGINT, and
+    ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION`` for intervals.
 
 .. spark:function:: checked_div(x, y) -> bigint
    :noindex:
@@ -119,6 +124,8 @@ inputs differ depends on the C library and the JDK version. Differences were see
     Returns the result of integer division of ``x`` by ``y``, truncating toward zero.
     Supported types are integral types, ``x`` and ``y`` must have the same type.
     Division by zero or overflow results in an error. This function operates in ANSI mode (error on invalid input).
+    Division by zero has the error code ``SPARK:DIVIDE_BY_ZERO`` and overflow has the
+    error code ``SPARK:ARITHMETIC_OVERFLOW``.
     Corresponds to Spark's operator ``div`` with ``spark.sql.ansi.enabled`` set to true.
 
 .. spark:function:: checked_divide(x, y) -> [same as x]
@@ -132,13 +139,18 @@ inputs differ depends on the C library and the JDK version. Differences were see
 
     Returns the result of multiplying x by y. The types of x and y must be the same.
     For integral types, overflow results in an error. Corresponds to Spark's operator ``*`` with ``failOnError`` as true.
+    The error has the error code ``SPARK:BINARY_ARITHMETIC_OVERFLOW`` for TINYINT
+    and SMALLINT, and ``SPARK:ARITHMETIC_OVERFLOW`` for INTEGER and BIGINT.
 
 .. spark:function:: checked_subtract(x, y) -> [same as x]
    :noindex:
 
     Returns the result of subtracting y from x. The types of x and y must be the same.
     For integral and interval types, overflow results in an error. Corresponds
-    to Spark's operator ``-`` with ``failOnError`` as true.
+    to Spark's operator ``-`` with ``failOnError`` as true. The error has the
+    error code ``SPARK:BINARY_ARITHMETIC_OVERFLOW`` for TINYINT and SMALLINT,
+    ``SPARK:ARITHMETIC_OVERFLOW`` for INTEGER and BIGINT, and
+    ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION`` for intervals.
 
 .. spark:function:: cos(x) -> double
 
@@ -556,6 +568,8 @@ inputs differ depends on the C library and the JDK version. Differences were see
     Returns the result of subtracting y from x. The types of x and y must be the same.
     For interval inputs (``interval day to second`` and
     ``interval year to month``), overflow always throws an exception.
+    The exception has the error code
+    ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION``.
     Corresponds to Spark's operator ``-``.
 
 .. spark:function:: subtract(x, y) -> decimal
