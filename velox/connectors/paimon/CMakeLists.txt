@@ -31,6 +31,10 @@ velox_add_library(velox_paimon_column_handle PaimonColumnHandle.cpp HEADERS Paim
 
 velox_link_libraries(velox_paimon_column_handle velox_file_connector velox_type)
 
+velox_add_library(velox_paimon_table_options PaimonTableOptions.cpp HEADERS PaimonTableOptions.h)
+
+velox_link_libraries(velox_paimon_table_options velox_exception Folly::folly fmt::fmt)
+
 velox_add_library(
   velox_paimon_table_handle
   PaimonMergeEngine.cpp
@@ -43,9 +47,101 @@ velox_add_library(
 velox_link_libraries(
   velox_paimon_table_handle
   velox_paimon_split
+  velox_paimon_table_options
   velox_file_connector
   velox_core
   velox_type
+)
+
+velox_add_library(
+  velox_paimon_binary_row
+  PaimonBinaryRow.cpp
+  HEADERS
+  PaimonBinaryRow.h
+  PaimonConstants.h
+)
+
+velox_link_libraries(
+  velox_paimon_binary_row
+  velox_paimon_split
+  velox_common_compression
+  velox_type
+  velox_common_base
+  velox_vector
+  velox_exception
+)
+
+velox_add_library(velox_paimon_commit_message PaimonCommitMessage.cpp HEADERS PaimonCommitMessage.h)
+
+velox_link_libraries(
+  velox_paimon_commit_message
+  velox_paimon_binary_row
+  velox_paimon_split
+  velox_exception
+)
+
+velox_add_library(
+  velox_paimon_bucket_function
+  PaimonBucketFunction.cpp
+  HEADERS
+  PaimonBucketFunction.h
+)
+
+velox_link_libraries(
+  velox_paimon_bucket_function
+  velox_paimon_binary_row
+  velox_hive_hash
+  velox_core
+  velox_vector
+  velox_exception
+)
+
+velox_add_library(
+  velox_paimon_partition_computer
+  PaimonPartitionComputer.cpp
+  PaimonPartitionPath.cpp
+  HEADERS
+  PaimonPartitionComputer.h
+  PaimonPartitionPath.h
+)
+
+velox_link_libraries(
+  velox_paimon_partition_computer
+  velox_paimon_binary_row
+  velox_functions_string
+  velox_vector
+  velox_type
+  velox_exception
+  fmt::fmt
+)
+
+velox_add_library(velox_paimon_special_fields PaimonSpecialFields.cpp HEADERS PaimonSpecialFields.h)
+
+velox_link_libraries(
+  velox_paimon_special_fields
+  velox_dwio_common
+  velox_type
+  velox_exception
+  Folly::folly
+)
+
+velox_add_library(
+  velox_paimon_insert_table_handle
+  PaimonInsertTableHandle.cpp
+  HEADERS
+  PaimonInsertTableHandle.h
+)
+
+velox_link_libraries(
+  velox_paimon_insert_table_handle
+  velox_paimon_binary_row
+  velox_paimon_bucket_function
+  velox_paimon_special_fields
+  velox_paimon_table_options
+  velox_common_compression
+  velox_connector
+  velox_dwio_common
+  velox_exception
 )
 
 velox_add_library(
@@ -83,8 +179,12 @@ velox_add_library(
 
 velox_link_libraries(
   velox_paimon_merge_function
+  velox_paimon_binary_row
   velox_paimon_split
   velox_paimon_table_handle
+  velox_hive_hash
+  velox_murmur3_hash32_base
+  velox_functions_utf8_utils
   velox_memory
   velox_vector
   Boost::headers
@@ -112,6 +212,8 @@ velox_add_library(
 
 velox_link_libraries(
   velox_paimon_connector
+  velox_paimon_bucket_function
+  velox_paimon_insert_table_handle
   velox_paimon_merge_function
   velox_paimon_split
   velox_paimon_table_handle
@@ -122,4 +224,8 @@ velox_link_libraries(
 
 if(${VELOX_BUILD_TESTING})
   add_subdirectory(tests)
+endif()
+
+if(${VELOX_ENABLE_BENCHMARKS})
+  add_subdirectory(benchmarks)
 endif()
