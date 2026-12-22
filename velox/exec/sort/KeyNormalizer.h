@@ -16,10 +16,12 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
+#include <type_traits>
 
-#include "velox/common/base/SimdUtil.h"
+#include "velox/common/base/Exceptions.h"
 #include "velox/exec/sort/NormalizedKeyLayout.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
@@ -53,22 +55,36 @@ class KeyNormalizer {
   template <typename T>
   FOLLY_ALWAYS_INLINE void
   encodeKey(uint32_t index, std::optional<T> value, char* entry) const {
-    encode(
-        value,
-        entry + layout_.keyOffsets[index],
-        layout_.encodeSizes[index],
-        layout_.normalizedKeyHasNullByte[index],
-        layout_.compareFlags[index]);
+    auto* dest = entry + layout_.keyOffsets[index];
+    auto size = layout_.encodeSizes[index];
+    const bool hasNullByte = layout_.normalizedKeyHasNullByte[index];
+    const auto& flags = layout_.compareFlags[index];
+    if constexpr (std::is_same_v<T, StringView>) {
+      // Only a fully normalized string has a length byte after its padding.
+      // For nulls, encode() zeroes the entire payload including this byte.
+      if (value && index < layout_.firstTieBreakKey) {
+        const auto length = value->size();
+        VELOX_DCHECK_LE(length, UINT8_MAX);
+        VELOX_DCHECK_GT(size, length + hasNullByte);
+        --size;
+        const auto encodedLength = static_cast<uint8_t>(length);
+        dest[size] =
+            static_cast<char>(flags.ascending ? encodedLength : ~encodedLength);
+      }
+    }
+    encode(value, dest, size, hasNullByte, flags);
   }
 
   /// Zeroes the padding after the normalized keys of 'entry', then swaps the
   /// bytes of each 8-byte word so that entries compare word by word as
   /// unsigned integers. Call after encoding all normalized keys of 'entry'.
   FOLLY_ALWAYS_INLINE void finishEntry(char* entry) const {
-    simd::memset(
-        entry + layout_.normalizedBufferSize - layout_.numPaddingBytes,
-        0,
-        layout_.numPaddingBytes);
+    if (layout_.numPaddingBytes != 0) {
+      std::memset(
+          entry + layout_.normalizedBufferSize - layout_.numPaddingBytes,
+          0,
+          layout_.numPaddingBytes);
+    }
     auto* word = reinterpret_cast<uint64_t*>(entry);
     for (int32_t bytes = layout_.normalizedBufferSize; bytes != 0;
          bytes -= NormalizedKeyLayout::kAlignment) {
@@ -100,7 +116,7 @@ class KeyNormalizer {
       encodeNoNulls(value.value(), dest + 1, encodeSize - 1, flags.ascending);
     } else {
       dest[0] = flags.nullsFirst ? 0 : 1;
-      simd::memset(dest + 1, 0, encodeSize - 1);
+      std::memset(dest + 1, 0, encodeSize - 1);
     }
   }
 
@@ -164,11 +180,9 @@ FOLLY_ALWAYS_INLINE void KeyNormalizer::encodeNoNulls(
     char* dest,
     uint32_t /*encodeSize*/,
     bool ascending) {
-  auto& v = *reinterpret_cast<uint32_t*>(dest);
-  v = __builtin_bswap32(value);
-  if (!ascending) {
-    v = ~v;
-  }
+  // A preceding string or null byte can leave the destination unaligned.
+  const uint32_t encoded = __builtin_bswap32(ascending ? value : ~value);
+  std::memcpy(dest, &encoded, sizeof(encoded));
 }
 
 /// Compare two positive signed integers: storage layout is as same as
@@ -193,11 +207,8 @@ FOLLY_ALWAYS_INLINE void KeyNormalizer::encodeNoNulls(
     char* dest,
     uint32_t /*encodeSize*/,
     bool ascending) {
-  auto& v = *reinterpret_cast<uint64_t*>(dest);
-  v = __builtin_bswap64(value);
-  if (!ascending) {
-    v = ~v;
-  }
+  const uint64_t encoded = __builtin_bswap64(ascending ? value : ~value);
+  std::memcpy(dest, &encoded, sizeof(encoded));
 }
 
 template <>
@@ -216,11 +227,8 @@ FOLLY_ALWAYS_INLINE void KeyNormalizer::encodeNoNulls(
     char* dest,
     uint32_t /*encodeSize*/,
     bool ascending) {
-  auto& v = *reinterpret_cast<uint16_t*>(dest);
-  v = __builtin_bswap16(value);
-  if (!ascending) {
-    v = ~v;
-  }
+  const uint16_t encoded = __builtin_bswap16(ascending ? value : ~value);
+  std::memcpy(dest, &encoded, sizeof(encoded));
 }
 
 template <>

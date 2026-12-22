@@ -92,7 +92,8 @@ class RowSorterTest : public test::OperatorTestBase {
   // be in any order, so only the keys are compared.
   void assertNormalizedKeysSort(
       const std::vector<CompareFlags>& compareFlags,
-      const RowVectorPtr& input) {
+      const RowVectorPtr& input,
+      common::PrefixSortConfig config = {1024, 0, 12}) {
     const auto numKeys = compareFlags.size();
     const auto& inputType = input->type()->asRow();
     const auto keyType =
@@ -116,16 +117,14 @@ class RowSorterTest : public test::OperatorTestBase {
         });
     const auto expected = extract(keyType);
 
-    // Sort with normalized keys, allocating from a pool of its own. 12-byte
-    // string prefixes make longer strings tie on the prefix and compare in the
-    // container.
+    // Sort with normalized keys, allocating from a pool of its own.
     store(input, numKeys);
     const auto sortPool = rootPool_->addLeafChild("normalizedKeys");
     const RowSorter sorter(
         data_.get(),
         {
             .compareFlags = compareFlags,
-            .prefixSortConfig = common::PrefixSortConfig{1024, 0, 12},
+            .prefixSortConfig = config,
         },
         sortPool.get());
     const auto maxBytes = sorter.maxRequiredBytes();
@@ -267,6 +266,34 @@ TEST_F(RowSorterTest, normalizedKeysWithNulls) {
 
     assertNormalizedKeysSort({kAsc}, data);
     assertNormalizedKeysSort({kDesc}, data);
+  }
+}
+
+TEST_F(RowSorterTest, trailingZerosInStringKeys) {
+  using namespace std::string_view_literals;
+  constexpr CompareFlags kDescNullsLast{
+      .nullsFirst = false, .ascending = false};
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    SCOPED_TRACE(type->toString());
+    // If trailing zeros are mistaken for padding, the integer key reverses
+    // the order of the strings.
+    const auto withNulls = makeRowVector({
+        makeNullableFlatVector<std::string_view>(
+            {std::nullopt, "a\0\0"sv, "a\0"sv, "a"sv}, type),
+        makeFlatVector<int32_t>({1, 2, 3, 4}),
+    });
+    assertNormalizedKeysSort({kAsc}, withNulls);
+    assertNormalizedKeysSort({kDescNullsLast, kDesc}, withNulls);
+
+    const auto noNulls = makeRowVector({
+        makeFlatVector<std::string_view>({"\0"sv, ""sv}, type),
+        makeFlatVector<int32_t>({1, 2}),
+    });
+    assertNormalizedKeysSort({kAsc, kAsc}, noNulls);
+
+    // Only the null marker and three content bytes fit. Compare the original
+    // strings before using the integer key to break ties.
+    assertNormalizedKeysSort({kAsc, kAsc}, withNulls, {4, 0, 12});
   }
 }
 

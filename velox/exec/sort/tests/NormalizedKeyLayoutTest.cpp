@@ -155,7 +155,9 @@ TEST_F(NormalizedKeyLayoutTest, makeSortLayoutForString) {
       sortLayoutTwoCompleteKeys.firstTieBreakKey ==
       sortLayoutTwoCompleteKeys.numNormalizedKeys);
   ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes.size(), 2);
-  ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes[0], 10);
+  // A null byte, nine bytes of content and a length byte.
+  ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes[0], 11);
+  ASSERT_EQ(sortLayoutTwoCompleteKeys.keyOffsets[1], 11);
   ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes[1], 9);
 
   // The last key type is VARBINARY, indicating that only partial data is
@@ -171,6 +173,35 @@ TEST_F(NormalizedKeyLayoutTest, makeSortLayoutForString) {
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes.size(), 2);
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes[0], 9);
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes[1], 9);
+}
+
+TEST_F(NormalizedKeyLayoutTest, stringLengthByte) {
+  const auto layout = [](uint32_t maxBytes, uint32_t maxLength) {
+    return NormalizedKeyLayout::generate(
+        {VARBINARY(), INTEGER()},
+        {false, false},
+        {kAsc, kAsc},
+        maxBytes,
+        256,
+        {maxLength, std::nullopt});
+  };
+
+  // The content fits exactly, but its length does not. Break ties on the
+  // original string before comparing the next key.
+  const auto noRoom = layout(8, 8);
+  ASSERT_EQ(noRoom.numNormalizedKeys, 1);
+  EXPECT_EQ(noRoom.encodeSizes[0], 8);
+  EXPECT_EQ(noRoom.firstTieBreakKey, 0);
+
+  const auto fits = layout(260, 255);
+  ASSERT_EQ(fits.numNormalizedKeys, 2);
+  EXPECT_EQ(fits.encodeSizes[0], 256);
+  EXPECT_EQ(fits.firstTieBreakKey, 2);
+
+  const auto tooLong = layout(261, 256);
+  ASSERT_EQ(tooLong.numNormalizedKeys, 1);
+  EXPECT_EQ(tooLong.encodeSizes[0], 256);
+  EXPECT_EQ(tooLong.firstTieBreakKey, 0);
 }
 
 } // namespace

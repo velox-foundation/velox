@@ -55,26 +55,33 @@ NormalizedKeyLayout NormalizedKeyLayout::generate(
 
   bool lastPrefixKeyPartial{false};
   for (auto i = 0; i < numKeys; ++i) {
-    const std::optional<uint32_t> encodedSize = KeyNormalizer::encodedSize(
+    const auto maxLength = maxStringLengths[i];
+    auto encodedSize = KeyNormalizer::encodedSize(
         types[i]->kind(),
-        maxStringLengths[i].has_value()
-            ? std::min(maxStringLengths[i].value(), maxStringPrefixLength)
-            : maxStringPrefixLength,
+        maxLength ? std::min(*maxLength, maxStringPrefixLength)
+                  : maxStringPrefixLength,
         columnHasNulls[i]);
-    if (!encodedSize.has_value() ||
-        normalizedKeySize + encodedSize.value() > maxNormalizedKeySize) {
+    const auto remaining = maxNormalizedKeySize - normalizedKeySize;
+    if (!encodedSize || *encodedSize > remaining) {
       break;
+    }
+    if (types[i]->isVarchar() || types[i]->isVarbinary()) {
+      // Zero padding makes "a" and "a\0" compare equal. Append the length
+      // when the whole string and its length fit. Otherwise break ties on
+      // the original string before considering any later keys.
+      if (maxLength && *maxLength <= maxStringPrefixLength &&
+          *maxLength <= UINT8_MAX && *encodedSize < remaining) {
+        ++*encodedSize;
+      } else {
+        lastPrefixKeyPartial = true;
+      }
     }
     keyOffsets.push_back(normalizedKeySize);
     encodeSizes.push_back(encodedSize.value());
     normalizedKeyHasNullByte.push_back(columnHasNulls[i]);
     normalizedKeySize += encodedSize.value();
     ++numNormalizedKeys;
-    if ((types[i]->kind() == TypeKind::VARCHAR ||
-         types[i]->kind() == TypeKind::VARBINARY) &&
-        (!maxStringLengths[i].has_value() ||
-         maxStringPrefixLength < maxStringLengths[i].value())) {
-      lastPrefixKeyPartial = true;
+    if (lastPrefixKeyPartial) {
       break;
     }
   }

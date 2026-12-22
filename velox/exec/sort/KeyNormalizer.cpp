@@ -15,7 +15,9 @@
  */
 #include "velox/exec/sort/KeyNormalizer.h"
 
+#include <cstring>
 #include <string>
+#include <type_traits>
 
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/exec/RowContainer.h"
@@ -36,9 +38,9 @@ FOLLY_ALWAYS_INLINE void normalizeRowKey(
   std::optional<T> value;
   if (!layout.normalizedKeyHasNullByte[index] ||
       !RowContainer::isNullAt(row, rowColumn)) {
-    value = *(reinterpret_cast<T*>(row + rowColumn.offset()));
-  } else {
-    value = std::nullopt;
+    // Columns in a row need not be naturally aligned.
+    static_assert(std::is_trivially_copyable_v<T>);
+    std::memcpy(&value.emplace(), row + rowColumn.offset(), sizeof(T));
   }
   normalizer.encodeKey(index, value, entry);
 }
@@ -62,8 +64,8 @@ FOLLY_ALWAYS_INLINE void normalizeRowKey<StringView>(
   }
 
   // A string inline or in one piece.
-  const auto value =
-      *reinterpret_cast<const StringView*>(row + rowColumn.offset());
+  StringView value;
+  std::memcpy(&value, row + rowColumn.offset(), sizeof(value));
   if (value.isInline() ||
       HashStringAllocator::headerOf(value.data())->size() >= value.size()) {
     normalizer.encodeKey<StringView>(index, value, entry);

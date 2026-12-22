@@ -532,6 +532,26 @@ TEST_F(KeyNormalizerTest, normalizeRowsStringInPieces) {
           entries.data() + layout.entrySize, layout.normalizedBufferSize));
 }
 
+TEST_F(KeyNormalizerTest, encodeKeyStringLengthByte) {
+  const auto encode = [](std::optional<StringView> value,
+                         bool ascending,
+                         uint32_t maxLength = 3) {
+    const auto layout = NormalizedKeyLayout::generate(
+        {VARCHAR()}, {true}, {{.ascending = ascending}}, 128, 3, {maxLength});
+    std::string key(layout.encodeSizes[0], '\x7f');
+    KeyNormalizer(layout).encodeKey<StringView>(0, value, key.data());
+    return key;
+  };
+
+  const StringView value("a\0", 2);
+  EXPECT_EQ(static_cast<uint8_t>(encode(value, true).back()), 0x02);
+  EXPECT_EQ(static_cast<uint8_t>(encode(value, false).back()), 0xfd);
+  EXPECT_EQ(encode(std::nullopt, true), std::string(5, '\0'));
+
+  // With a four-byte maximum the three-byte prefix has no length byte.
+  EXPECT_EQ(encode(value, true, 4), std::string("\x01\x61\0\0", 4));
+}
+
 TEST_F(KeyNormalizerTest, encodeWithColumnNoNulls) {
   {
     uint64_t ascExpected = 0x8877665544332211;
