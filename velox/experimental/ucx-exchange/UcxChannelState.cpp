@@ -202,8 +202,10 @@ DestinationDecision decideDestination(
       switch (current) {
         case DestinationState::kUnpublished:
           // A server that failed before the destination is published, as
-          // while the output queue is Pending. A later reader gets the error,
-          // and the task fails, once it initializes if it has not yet.
+          // while the output queue is Pending. A later reader gets the error.
+          // The task fails at once if it has initialized, and otherwise when
+          // it initializes, unless the sweep drops its Pending output queue
+          // first.
           return {
               DestinationState::kReleased,
               candidate,
