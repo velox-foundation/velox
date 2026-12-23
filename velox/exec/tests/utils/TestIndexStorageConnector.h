@@ -61,11 +61,13 @@ class TestIndexTableHandle : public connector::ConnectorTableHandle {
       std::string connectorId,
       std::shared_ptr<TestIndexTable> indexTable,
       bool asyncLookup,
-      bool needsIndexSplit = false)
+      bool needsIndexSplit = false,
+      std::string tableName = kClassName)
       : ConnectorTableHandle(std::move(connectorId)),
         indexTable_(std::move(indexTable)),
         asyncLookup_(asyncLookup),
-        needsIndexSplit_(needsIndexSplit) {}
+        needsIndexSplit_(needsIndexSplit),
+        tableName_(std::move(tableName)) {}
 
   ~TestIndexTableHandle() override = default;
 
@@ -78,8 +80,7 @@ class TestIndexTableHandle : public connector::ConnectorTableHandle {
   }
 
   const std::string& name() const override {
-    static const std::string kTableHandleName{"TestIndexTableHandle"};
-    return kTableHandleName;
+    return tableName_;
   }
 
   bool supportsIndexLookup() const override {
@@ -88,7 +89,8 @@ class TestIndexTableHandle : public connector::ConnectorTableHandle {
 
   folly::dynamic serialize() const override {
     folly::dynamic obj = folly::dynamic::object;
-    obj["name"] = name();
+    obj["name"] = kClassName;
+    obj["tableName"] = tableName_;
     obj["connectorId"] = connectorId();
     obj["asyncLookup"] = asyncLookup_;
     obj["needsIndexSplit"] = needsIndexSplit_;
@@ -109,12 +111,13 @@ class TestIndexTableHandle : public connector::ConnectorTableHandle {
         obj["connectorId"].getString(),
         std::shared_ptr<TestIndexTable>(indexTablePtr, [](TestIndexTable*) {}),
         obj["asyncLookup"].asBool(),
-        obj["needsIndexSplit"].asBool());
+        obj["needsIndexSplit"].asBool(),
+        obj["tableName"].getString());
   }
 
   static void registerSerDe() {
     auto& registry = DeserializationWithContextRegistryForSharedPtr();
-    registry.Register("TestIndexTableHandle", create);
+    registry.Register(kClassName, create);
   }
 
   const std::shared_ptr<TestIndexTable>& indexTable() const {
@@ -133,9 +136,12 @@ class TestIndexTableHandle : public connector::ConnectorTableHandle {
   }
 
  private:
+  inline static const std::string kClassName{"TestIndexTableHandle"};
+
   const std::shared_ptr<TestIndexTable> indexTable_;
   const bool asyncLookup_;
   const bool needsIndexSplit_;
+  const std::string tableName_;
 };
 
 using TestIndexTableHandlePtr = std::shared_ptr<const TestIndexTableHandle>;
