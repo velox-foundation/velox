@@ -169,19 +169,23 @@ class IndexLookupJoin : public Operator {
   RowVectorPtr getOutputFromLookupResult(InputBatchState& batch);
   RowVectorPtr produceOutputForInnerJoin(const InputBatchState& batch);
   RowVectorPtr produceOutputForLeftJoin(const InputBatchState& batch);
-  // Handles production of remaining output after lookup result processing is
-  // complete. For left joins, this ensures unmatched rows from the probe side
-  // are included in the output with null values for lookup columns. For inner
-  // joins, this simply finishes the input batch.
+  // Emits each probe row of the current input batch once, at its first lookup
+  // hit that passed the join filter.
+  RowVectorPtr produceOutputForLeftSemiJoin(const InputBatchState& batch);
+  // Emits the probe rows without a passing match.
+  RowVectorPtr produceOutputForAntiJoin(const InputBatchState& batch);
+
+  // Emits each probe row of the batch once, in order, with whether a lookup
+  // result row passed the filter for it.
+  RowVectorPtr produceOutputForSemiProjectJoin(const InputBatchState& batch);
+  // Emits any unmatched probe rows for left, left semi project and anti joins
+  // after the last lookup result. Finishes the input batch otherwise.
   RowVectorPtr produceRemainingOutput(InputBatchState& batch);
-  // Produces output for the remaining input rows that has no matches from the
-  // lookup at the end of current input batch processing.
+  // Emits unmatched probe rows with null lookup values and a false marker
+  // when those columns are present.
   RowVectorPtr produceRemainingOutputForLeftJoin(const InputBatchState& batch);
 
-  // Returns true if we have remaining output rows from the current
-  // 'lookupResult_' after finishing processing all the output results from the
-  // current 'lookupResultIter_'. For left join, we need to produce for the all
-  // the input rows that have no matches in 'lookupResult_'.
+  // Returns whether the join must emit trailing unmatched probe rows.
   bool hasRemainingOutputForLeftJoin(const InputBatchState& batch) const;
 
   // Checks if we have finished processing the current 'lookupResult_'. If so,

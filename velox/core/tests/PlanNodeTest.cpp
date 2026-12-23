@@ -451,6 +451,21 @@ TEST_F(PlanNodeTest, indexLookupJoin) {
     VELOX_ASSERT_THROW(
         std::make_shared<IndexLookupJoinNode>(
             "indexJoinNode",
+            core::JoinType::kLeftSemiProject,
+            leftKeys,
+            rightKeys,
+            std::vector<IndexLookupConditionPtr>{},
+            /*filter=*/nullptr,
+            /*hasMarker=*/true,
+            probeNode,
+            buildNode,
+            ROW({}, {})),
+        "Index lookup join output must include the match column");
+  }
+  {
+    VELOX_ASSERT_THROW(
+        std::make_shared<IndexLookupJoinNode>(
+            "indexJoinNode",
             core::JoinType::kInner,
             leftKeys,
             rightKeys,
@@ -460,7 +475,7 @@ TEST_F(PlanNodeTest, indexLookupJoin) {
             probeNode,
             buildNode,
             outputType),
-        "Index join match column can only present for LEFT but not INNER");
+        "Index lookup join match column is only supported for left and left semi project joins: INNER");
   }
   {
     VELOX_ASSERT_THROW(
