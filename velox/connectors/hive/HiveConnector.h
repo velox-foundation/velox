@@ -15,9 +15,9 @@
  */
 #pragma once
 
+#include "velox/common/config/OverridingConfigProvider.h"
 #include "velox/connectors/common/FileConnector.h"
 #include "velox/connectors/hive/HiveConfig.h"
-#include "velox/connectors/hive/HiveConfigProvider.h"
 #include "velox/core/PlanNode.h"
 
 namespace facebook::velox::dwio::common {
@@ -73,7 +73,7 @@ class HiveConnector : public connector::FileConnector {
 
  protected:
   const std::shared_ptr<HiveConfig> hiveConfig_;
-  HiveConfigProvider configProvider_;
+  config::OverridingConfigProvider configProvider_;
 };
 
 class HiveConnectorFactory : public ConnectorFactory {
