@@ -26,6 +26,7 @@ PrestoQueryConfig::registeredProperties() {
       properties)
 
     VELOX_REGISTER_PRESTO_CONFIG(kArrayAggIgnoreNulls);
+    VELOX_REGISTER_PRESTO_CONFIG(kIgnoreTimeZoneLabel);
 
 #undef VELOX_REGISTER_PRESTO_CONFIG
 
