@@ -150,4 +150,9 @@ class PaimonTableOptions {
   static std::vector<std::string> splitList(std::string_view value);
 };
 
+/// Returns whether 'character' is a decimal digit, '0' to '9'.
+inline bool isDigit(char character) {
+  return character >= '0' && character <= '9';
+}
+
 } // namespace facebook::velox::connector::paimon

@@ -135,6 +135,75 @@ std::optional<std::string> compressionExtension(
   return compression;
 }
 
+using ColumnStatsMode = PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
+
+// Returns the stats mode that 'value' of the option 'key' names, as Paimon
+// Java's SimpleColStatsCollector.from() parses it: 'none', 'counts', 'full' or
+// 'truncate(<length>)' in any capitalization, with a length of decimal digits
+// greater than 0.
+ColumnStatsMode parseStatsMode(
+    const std::string& key,
+    const std::string& value) {
+  std::string mode{value};
+  folly::toLowerAscii(mode);
+  if (mode == "none") {
+    return {.kind = ColumnStatsMode::Kind::kNone};
+  }
+  if (mode == "counts") {
+    return {.kind = ColumnStatsMode::Kind::kCounts};
+  }
+  if (mode == "full") {
+    return {.kind = ColumnStatsMode::Kind::kFull};
+  }
+  constexpr std::string_view kTruncate{"truncate("};
+  if (mode.starts_with(kTruncate) && mode.ends_with(')')) {
+    const auto digits = std::string_view(mode).substr(
+        kTruncate.size(), mode.size() - kTruncate.size() - 1);
+    if (!digits.empty() && std::all_of(digits.begin(), digits.end(), isDigit)) {
+      const auto length = PaimonTableOptions::parseInteger(key, digits);
+      VELOX_USER_CHECK_GT(
+          length,
+          0,
+          "Paimon table option must have a truncate length greater than 0: {}",
+          key);
+      return {
+          .kind = ColumnStatsMode::Kind::kTruncate, .truncateLength = length};
+    }
+  }
+  VELOX_USER_FAIL(
+      "Paimon table option must be none, counts, full or truncate(<length>): {}",
+      key);
+}
+
+// Returns the stats mode of each column of 'rowType' with the table options
+// 'options'. See WriteOptions::statsModes.
+std::vector<ColumnStatsMode> statsModes(
+    const RowType& rowType,
+    const Options& options) {
+  int32_t numFirstColumns{-1};
+  if (const auto* value =
+          findOption(options, "metadata.stats-keep-first-n-columns")) {
+    numFirstColumns = PaimonTableOptions::parseInteger(
+        "metadata.stats-keep-first-n-columns", *value);
+  }
+  const auto defaultMode = parseStatsMode(
+      "metadata.stats-mode",
+      stringOption(options, "metadata.stats-mode", "truncate(16)"));
+  std::vector<ColumnStatsMode> modes;
+  modes.reserve(rowType.size());
+  for (int32_t i = 0; i < static_cast<int32_t>(rowType.size()); ++i) {
+    const auto key = fmt::format("fields.{}.stats-mode", rowType.nameOf(i));
+    if (const auto* value = findOption(options, key)) {
+      modes.emplace_back(parseStatsMode(key, *value));
+    } else if (numFirstColumns >= 0 && i >= numFirstColumns) {
+      modes.push_back({.kind = ColumnStatsMode::Kind::kNone});
+    } else {
+      modes.emplace_back(defaultMode);
+    }
+  }
+  return modes;
+}
+
 void checkPartitionKeys(
     const RowType& rowType,
     const std::vector<std::string>& partitionKeys) {
@@ -236,6 +305,7 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
       booleanOption(options, "partition.legacy-name", true);
   writeOptions.statsDenseStore =
       booleanOption(options, "metadata.stats-dense-store", true);
+  writeOptions.statsModes = statsModes(*rowType, options);
   writeOptions.dataEvolution =
       booleanOption(options, "data-evolution.enabled", false);
   return writeOptions;

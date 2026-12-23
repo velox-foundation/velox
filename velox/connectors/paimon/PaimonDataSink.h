@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "velox/connectors/hive/FileDataSink.h"
+#include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConfig.h"
 #include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/connectors/paimon/PaimonPartitionComputer.h"
@@ -40,8 +41,13 @@ namespace facebook::velox::connector::paimon {
 /// file only once the engine commits its message, so the write needs no task
 /// commit. A file rolls over to the next at the 'target-file-size' table
 /// option. Each file holds all columns of the table, partition columns
-/// included, with their Paimon field IDs, and its metadata holds no column
-/// statistics.
+/// included, with their Paimon field IDs.
+///
+/// The metadata of a file holds the statistics of the values of its columns
+/// that the 'metadata.stats-mode' table options ask for, as Paimon Java's
+/// writers collect them: of a Parquet file as Paimon Java takes them from the
+/// footer of the file, and of a Nimble file as it collects them from the rows
+/// of a file of a format without statistics in the footer, such as Avro.
 ///
 /// close() returns each commit message as the version of Paimon Java's
 /// CommitMessageSerializer, a big-endian int, followed by the message that it
@@ -101,6 +107,19 @@ class PaimonDataSink : public hive::FileDataSink {
   bool canRotate() const override;
 
  private:
+  // What the metadata of a data file holds about the rows of the file.
+  struct FileMeta {
+    // Statistics of the values of the columns.
+    PaimonCommitMessage::Stats valueStats{};
+    // Columns that 'valueStats' are of with the 'metadata.stats-dense-store'
+    // option, unless they are all the columns of the table.
+    std::optional<std::vector<std::string>> valueStatsColumns{};
+  };
+
+  // Wraps the writer of the format of a data file: writes the rows with it, and
+  // collects what the metadata of the file holds about them.
+  class FileMetaWriter;
+
   // What a writer of a bucket of a partition puts in the names and the
   // metadata of its data files.
   struct BucketWriter {
@@ -117,6 +136,10 @@ class PaimonDataSink : public hive::FileDataSink {
     // Sequence number of the first row the writer writes, after those of the
     // existing files of the bucket.
     int64_t firstSequenceNumber{0};
+
+    // What the metadata of each data file that the writer closed holds about
+    // its rows, in the order of its files.
+    std::vector<FileMeta> fileMetas;
   };
 
   // Fails as Paimon Java does if the existing files of the bucket of writer

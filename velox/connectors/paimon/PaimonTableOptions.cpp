@@ -16,7 +16,6 @@
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 
 #include <algorithm>
-#include <cctype>
 #include <limits>
 #include <optional>
 
@@ -28,10 +27,6 @@
 
 namespace facebook::velox::connector::paimon {
 namespace {
-
-bool isDigit(char c) {
-  return std::isdigit(static_cast<unsigned char>(c)) != 0;
-}
 
 // Removes leading and trailing characters up to ' ', as Java's String.trim()
 // does.

@@ -38,6 +38,18 @@ TEST(PaimonTableOptionsTest, parseBoolean) {
   }
 }
 
+TEST(PaimonTableOptionsTest, isDigit) {
+  for (char character = '0'; character <= '9'; ++character) {
+    EXPECT_TRUE(isDigit(character)) << character;
+  }
+  // The characters around the digits, and the first byte of the UTF-8 of the
+  // Arabic-Indic digit zero.
+  for (const char character :
+       {'/', ':', 'a', ' ', '-', '+', '.', '\0', '\xd9'}) {
+    EXPECT_FALSE(isDigit(character)) << static_cast<int>(character);
+  }
+}
+
 TEST(PaimonTableOptionsTest, parseInteger) {
   EXPECT_EQ(PaimonTableOptions::parseInteger("k", "42"), 42);
   EXPECT_EQ(PaimonTableOptions::parseInteger("k", "+7"), 7);

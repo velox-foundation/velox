@@ -236,6 +236,7 @@ velox_link_libraries(
   velox_dwio_common
   velox_casts
   velox_time
+  velox_functions_utf8_utils
   Boost::headers
 )
 

@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <sstream>
 
 #include <fmt/format.h>
@@ -365,6 +366,173 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         });
   }
 
+  // Returns the columns of the tables of the statistics cases of the
+  // fixtures: one of each type that the sink writes, with decimals and
+  // timestamps of both of their BinaryRow forms, and a column of only nulls.
+  static RowTypePtr statsTableType() {
+    return ROW({
+        {"b", BOOLEAN()},
+        {"ti", TINYINT()},
+        {"si", SMALLINT()},
+        {"i", INTEGER()},
+        {"l", BIGINT()},
+        {"f", REAL()},
+        {"d", DOUBLE()},
+        {"s", VARCHAR()},
+        {"dec", DECIMAL(10, 2)},
+        {"ldec", DECIMAL(38, 10)},
+        {"dt", DATE()},
+        {"ts", TIMESTAMP()},
+        {"ts6", TIMESTAMP()},
+        {"ts9", TIMESTAMP()},
+        {"bin", VARBINARY()},
+        {"arr", ARRAY(INTEGER())},
+        {"m", MAP(VARCHAR(), INTEGER())},
+        {"r", ROW({{"x", INTEGER()}, {"y", VARCHAR()}})},
+        {"n", INTEGER()},
+    });
+  }
+
+  // Returns the rows of the two data files of each statistics case of the
+  // fixtures, of statsTableType(): values that sort differently by type, such
+  // as negative numbers, NaN, -0.0 and strings of more than 16 characters of
+  // 1, 2 and 4 bytes, and nulls.
+  std::vector<RowVectorPtr> makeStatsRows() {
+    const auto repeat = [](std::string_view value, int32_t count) {
+      std::string repeated;
+      for (int32_t i = 0; i < count; ++i) {
+        repeated.append(value);
+      }
+      return repeated;
+    };
+    const auto names = statsTableType()->names();
+    return {
+        makeRowVector(
+            names,
+            {
+                makeNullableFlatVector<bool>({true, false, std::nullopt}),
+                makeNullableFlatVector<int8_t>({-5, 7, std::nullopt}),
+                makeNullableFlatVector<int16_t>({300, -300, std::nullopt}),
+                makeNullableFlatVector<int32_t>({-7, 42, std::nullopt}),
+                makeNullableFlatVector<int64_t>(
+                    {10'000'000'000, -1, std::nullopt}),
+                makeNullableFlatVector<float>(
+                    {1.5f,
+                     std::numeric_limits<float>::quiet_NaN(),
+                     std::nullopt}),
+                makeNullableFlatVector<double>({-0.0, 0.0, std::nullopt}),
+                makeNullableFlatVector<std::string>(
+                    {"apple", std::string(20, 'z'), std::nullopt}),
+                makeNullableFlatVector<int64_t>(
+                    {1'234, -50, std::nullopt}, DECIMAL(10, 2)),
+                makeNullableFlatVector<int128_t>(
+                    {HugeInt::parse("123456789012345678900123456789"),
+                     -10'000'000'000,
+                     std::nullopt},
+                    DECIMAL(38, 10)),
+                makeNullableFlatVector<int32_t>(
+                    {19'723, -1, std::nullopt}, DATE()),
+                makeNullableFlatVector<Timestamp>(
+                    {Timestamp(1'704'067'200, 123'000'000),
+                     Timestamp(-1, 999'000'000),
+                     std::nullopt}),
+                makeNullableFlatVector<Timestamp>(
+                    {Timestamp(1'704'067'200, 123'456'789),
+                     Timestamp(-1, 999'999'000),
+                     std::nullopt}),
+                makeNullableFlatVector<Timestamp>(
+                    {Timestamp(1'704'067'200, 123'456'789),
+                     Timestamp(-1, 999'999'999),
+                     std::nullopt}),
+                makeNullableFlatVector<std::string>(
+                    {std::string("\x01\x02"),
+                     std::string("\xff"),
+                     std::nullopt},
+                    VARBINARY()),
+                makeArrayVectorFromJson<int32_t>({"[1, 2]", "[]", "null"}),
+                makeNullableMapVector<StringView, int32_t>(
+                    {{{{"a", 1}}}, {{}}, std::nullopt}),
+                makeRowVector(
+                    {"x", "y"},
+                    {
+                        makeNullableFlatVector<int32_t>({1, std::nullopt, 0}),
+                        makeFlatVector<std::string>({"x", "y", ""}),
+                    },
+                    [](auto row) { return row == 2; }),
+                makeNullableFlatVector<int32_t>(
+                    {std::nullopt, std::nullopt, std::nullopt}),
+            }),
+        makeRowVector(
+            names,
+            {
+                makeFlatVector<bool>({true, true}),
+                makeFlatVector<int8_t>({0, 127}),
+                makeFlatVector<int16_t>({0, -32'768}),
+                makeFlatVector<int32_t>(
+                    {0, std::numeric_limits<int32_t>::min()}),
+                makeFlatVector<int64_t>(
+                    {0, std::numeric_limits<int64_t>::max()}),
+                makeFlatVector<float>(
+                    {-std::numeric_limits<float>::infinity(), -0.0f}),
+                makeFlatVector<double>(
+                    {1e300, std::numeric_limits<double>::quiet_NaN()}),
+                makeFlatVector<std::string>(
+                    {repeat("\xc3\xa9", 17), repeat("\xf0\x9f\x98\x80", 17)}),
+                makeFlatVector<int64_t>({1, 9'999'999'999}, DECIMAL(10, 2)),
+                makeFlatVector<int128_t>({0, -1}, DECIMAL(38, 10)),
+                makeFlatVector<int32_t>({0, 2'932'896}, DATE()),
+                makeFlatVector<Timestamp>(
+                    {Timestamp(0, 0), Timestamp(7'258'118'400, 999'000'000)}),
+                makeFlatVector<Timestamp>(
+                    {Timestamp(0, 0), Timestamp(7'258'118'400, 999'999'000)}),
+                makeFlatVector<Timestamp>(
+                    {Timestamp(0, 0), Timestamp(7'258'118'400, 999'999'999)}),
+                makeFlatVector<std::string>(
+                    {std::string(), std::string(2, '\0')}, VARBINARY()),
+                makeArrayVectorFromJson<int32_t>({"[3]", "[null]"}),
+                makeNullableMapVector<StringView, int32_t>(
+                    {{{{"b", 2}}}, {{{"c", std::nullopt}}}}),
+                makeRowVector(
+                    {"x", "y"},
+                    {
+                        makeFlatVector<int32_t>({3, 4}),
+                        makeNullableFlatVector<std::string>(
+                            {"z", std::nullopt}),
+                    }),
+                makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt}),
+            }),
+    };
+  }
+
+  // Compares the value statistics of 'file' with those of a fixture: the hex
+  // of the serialized minimum and maximum BinaryRows, the null counts and the
+  // columns.
+  static void assertValueStats(
+      const PaimonCommitMessage::DataFile& file,
+      const folly::dynamic& expected) {
+    EXPECT_EQ(
+        folly::hexlify(file.valueStats.minValues),
+        expected.at("minValues").asString());
+    EXPECT_EQ(
+        folly::hexlify(file.valueStats.maxValues),
+        expected.at("maxValues").asString());
+    std::vector<std::optional<int64_t>> nullCounts;
+    for (const auto& nullCount : expected.at("nullCounts")) {
+      nullCounts.emplace_back(
+          nullCount.isNull() ? std::nullopt
+                             : std::optional<int64_t>(nullCount.asInt()));
+    }
+    EXPECT_EQ(file.valueStats.nullCounts, nullCounts);
+    std::optional<std::vector<std::string>> columns;
+    if (!expected.at("valueStatsCols").isNull()) {
+      columns.emplace();
+      for (const auto& column : expected.at("valueStatsCols")) {
+        columns->emplace_back(column.asString());
+      }
+    }
+    EXPECT_EQ(file.valueStatsCols, columns);
+  }
+
   // Writes 'batches' with a sink of the connector and returns the commit
   // messages with the paths of the data files.
   Written write(
@@ -630,6 +798,9 @@ TEST_F(PaimonDataSinkTest, dataFiles) {
     tableDirectory_ = common::testutil::TempDirectoryPath::create();
     auto options = testData.options;
     options["target-file-size"] = "1 b";
+    // The fixtures hold the value statistics of data files without column
+    // statistics.
+    options["metadata.stats-mode"] = "none";
     const auto restore =
         std::make_shared<RecordingWriteRestore>(PaimonWriteRestore::Bucket{});
     const auto rowType =
@@ -676,23 +847,7 @@ TEST_F(PaimonDataSinkTest, dataFiles) {
               expected.at("bucketPath").asString(),
               file.fileName));
       EXPECT_EQ(file.rowCount, 1);
-      EXPECT_EQ(
-          folly::hexlify(file.valueStats.minValues),
-          expected.at("minValues").asString());
-      EXPECT_EQ(
-          folly::hexlify(file.valueStats.maxValues),
-          expected.at("maxValues").asString());
-      std::vector<std::optional<int64_t>> nullCounts;
-      for (const auto& nullCount : expected.at("nullCounts")) {
-        EXPECT_TRUE(nullCount.isNull());
-        nullCounts.emplace_back(std::nullopt);
-      }
-      EXPECT_EQ(file.valueStats.nullCounts, nullCounts);
-      if (expected.at("valueStatsCols").isNull()) {
-        EXPECT_EQ(file.valueStatsCols, std::nullopt);
-      } else {
-        EXPECT_EQ(file.valueStatsCols, std::vector<std::string>{});
-      }
+      assertValueStats(file, expected);
       assertAppendFile(written, file, creationTimeMs);
     }
     // All files of a writer have one UUID.
@@ -706,6 +861,164 @@ TEST_F(PaimonDataSinkTest, dataFiles) {
                 ? std::vector<std::pair<int64_t, int64_t>>{{0, 0}}
                 : std::vector<std::pair<int64_t, int64_t>>{{0, 0}, {1, 1}}));
     assertReadBack(written, batches);
+  }
+}
+
+TEST_F(PaimonDataSinkTest, valueStats) {
+  struct TestParam {
+    // Name of the fixture. Paimon Java takes the statistics of Parquet files
+    // from their footers, and collects those of Avro files from their rows,
+    // as the sink does for Nimble files.
+    std::string name;
+    std::unordered_map<std::string, std::string> options;
+
+    std::string debugString() const {
+      return fmt::format("name {}", name);
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {"stats_parquet", {}},
+      {"stats_parquet_full",
+       {{"metadata.stats-mode", "full"},
+        {"metadata.stats-dense-store", "false"}}},
+      {"stats_parquet_fields",
+       {{"metadata.stats-mode", "NONE"},
+        {"fields.l.stats-mode", "full"},
+        {"fields.f.stats-mode", "full"},
+        {"fields.s.stats-mode", "truncate(4)"},
+        {"fields.ts9.stats-mode", "full"},
+        {"fields.bin.stats-mode", "counts"},
+        {"fields.arr.stats-mode", "Counts"}}},
+      {"stats_parquet_first_columns",
+       {{"metadata.stats-keep-first-n-columns", "3"},
+        {"fields.ti.stats-mode", "full"},
+        {"fields.d.stats-mode", "counts"}}},
+#ifdef VELOX_ENABLE_NIMBLE
+      {"stats_avro", {{"file.format", "nimble"}}},
+      {"stats_avro_full",
+       {{"file.format", "nimble"},
+        {"metadata.stats-mode", "full"},
+        {"metadata.stats-dense-store", "false"}}},
+      {"stats_avro_fields",
+       {{"file.format", "nimble"},
+        {"metadata.stats-mode", "NONE"},
+        {"fields.l.stats-mode", "full"},
+        {"fields.f.stats-mode", "full"},
+        {"fields.s.stats-mode", "truncate(4)"},
+        {"fields.bin.stats-mode", "counts"},
+        {"fields.arr.stats-mode", "Counts"}}},
+#endif
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto options = testData.options;
+    // Rolls over to the next data file after each batch.
+    options["target-file-size"] = "1 b";
+    const bool nimble = options.contains("file.format");
+    auto rowType = statsTableType();
+    std::unordered_map<std::string, int32_t> timestampPrecisions{
+        {"ts", 3}, {"ts6", 6}, {"ts9", 9}};
+    // Nimble files hold no decimal of a precision over 18, and the Avro files
+    // whose statistics they take no TIMESTAMP(9).
+    if (nimble) {
+      rowType = dropColumn(dropColumn(rowType, "ldec"), "ts9");
+      timestampPrecisions.erase("ts9");
+    }
+    std::vector<RowVectorPtr> batches;
+    for (const auto& rows : makeStatsRows()) {
+      std::vector<VectorPtr> columns;
+      for (const auto& name : rowType->names()) {
+        columns.emplace_back(rows->childAt(name));
+      }
+      batches.emplace_back(makeRowVector(rowType->names(), columns));
+    }
+    // Nimble writers write no bytes before they close, so they never roll
+    // files over at 'target-file-size', and each file takes a write of its
+    // own.
+    std::vector<std::vector<RowVectorPtr>> writes{batches};
+    if (nimble) {
+      writes = {{batches[0]}, {batches[1]}};
+    }
+    std::vector<PaimonCommitMessage::DataFile> files;
+    for (const auto& writeBatches : writes) {
+      tableDirectory_ = common::testutil::TempDirectoryPath::create();
+      const auto written = write(
+          makeHandle({
+              .rowType = rowType,
+              .timestampPrecisions = timestampPrecisions,
+              .options = options,
+          }),
+          writeBatches);
+      ASSERT_EQ(written.messages.size(), 1);
+      for (const auto& file : written.messages[0].dataIncrement.newFiles) {
+        files.emplace_back(file);
+      }
+      assertReadBack(written, writeBatches);
+    }
+
+    const auto& expected = fixture(testData.name).at("files");
+    ASSERT_EQ(files.size(), expected.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+      SCOPED_TRACE(fmt::format("file {}", i));
+      EXPECT_EQ(files[i].rowCount, batches[i]->size());
+      assertValueStats(files[i], expected[i]);
+    }
+  }
+}
+
+TEST_F(PaimonDataSinkTest, truncatedStringStats) {
+  // Truncated maximums that are upper bounds where those of Paimon Java are
+  // not: after U+D7FF Paimon Java takes U+D800, which its UTF-8 encoder writes
+  // as '?', and it decodes invalid UTF-8 with replacement characters.
+  struct TestParam {
+    std::string value;
+    std::optional<std::string> min;
+    std::optional<std::string> max;
+
+    std::string debugString() const {
+      return fmt::format("value {}", folly::hexlify(value));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {"a\xed\x9f\xbf"
+       "b",
+       "a\xed\x9f\xbf",
+       "a\xee\x80\x80"},
+      // No character before the truncation has a next code point.
+      {"\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf"
+       "c",
+       std::nullopt,
+       std::nullopt},
+      {"\xff\xfe\xfd", std::nullopt, std::nullopt},
+      // A string of no more characters than the truncation keeps is its own
+      // bound, as in Paimon Java.
+      {"\xff\xfe", "\xff\xfe", "\xff\xfe"},
+  };
+  const auto rowType = ROW("s", VARCHAR());
+  const auto statsRow = [](const std::optional<std::string>& value) {
+    auto writer = PaimonBinaryWriter::row(1);
+    if (value.has_value()) {
+      writer.writeBinary(0, *value);
+    } else {
+      writer.setNullAt(0);
+    }
+    return PaimonBinaryRow::serialize(1, writer.complete());
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto written = write(
+        makeHandle({
+            .rowType = rowType,
+            .options = {{"metadata.stats-mode", "truncate(2)"}},
+        }),
+        {makeRowVector({makeFlatVector<std::string>({testData.value})})});
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& files = written.messages[0].dataIncrement.newFiles;
+    ASSERT_EQ(files.size(), 1);
+    EXPECT_EQ(files[0].valueStats.minValues, statsRow(testData.min));
+    EXPECT_EQ(files[0].valueStats.maxValues, statsRow(testData.max));
+    EXPECT_THAT(files[0].valueStats.nullCounts, testing::ElementsAre(0));
   }
 }
 

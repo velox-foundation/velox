@@ -133,6 +133,38 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     /// than holding nulls for them.
     bool statsDenseStore{true};
 
+    /// How the metadata of a data file holds the statistics of the values of
+    /// a column, as a value of the 'metadata.stats-mode' option names it.
+    struct ColumnStatsMode {
+      enum class Kind {
+        /// 'none': no statistics.
+        kNone,
+        /// 'counts': the number of nulls.
+        kCounts,
+        /// 'truncate(<length>)': the number of nulls, and the minimum and
+        /// maximum, of strings at most 'truncateLength' characters long.
+        kTruncate,
+        /// 'full': the number of nulls, and the minimum and maximum.
+        kFull,
+      };
+
+      Kind kind{Kind::kTruncate};
+
+      /// Maximum number of characters of a minimum or maximum string. Only
+      /// kTruncate uses it.
+      int32_t truncateLength{16};
+
+      bool operator==(const ColumnStatsMode& other) const = default;
+    };
+
+    /// Stats mode of each column of the table, in order, as Paimon Java's
+    /// StatsCollectorFactories picks them: the 'fields.<column>.stats-mode'
+    /// option of the column if set, or else 'none' for each column after the
+    /// first 'metadata.stats-keep-first-n-columns' columns unless that option
+    /// is -1, or else the 'metadata.stats-mode' option, which defaults to
+    /// 'truncate(16)'.
+    std::vector<ColumnStatsMode> statsModes;
+
     /// The 'data-evolution.enabled' option: whether the sequence numbers of
     /// the rows of each data file start from 0. With data evolution, a later
     /// commit can write new columns of existing rows to files of their own,

@@ -139,6 +139,9 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_EQ(options.partitionDefaultName, "__DEFAULT_PARTITION__");
   EXPECT_TRUE(options.partitionLegacyName);
   EXPECT_TRUE(options.statsDenseStore);
+  EXPECT_EQ(
+      options.statsModes,
+      std::vector<PaimonInsertTableHandle::WriteOptions::ColumnStatsMode>(4));
   EXPECT_FALSE(options.dataEvolution);
   EXPECT_FALSE(options.restoreBuckets);
 
@@ -173,6 +176,50 @@ TEST_F(PaimonInsertTableHandleTest, options) {
   EXPECT_FALSE(options.partitionLegacyName);
   EXPECT_FALSE(options.statsDenseStore);
   EXPECT_TRUE(options.dataEvolution);
+}
+
+TEST_F(PaimonInsertTableHandleTest, statsModes) {
+  using ColumnStatsMode =
+      PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
+  using Kind = ColumnStatsMode::Kind;
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::vector<ColumnStatsMode> statsModes;
+
+    std::string debugString() const {
+      return fmt::format("options {}", fmt::join(options, ", "));
+    }
+  };
+  const ColumnStatsMode none{.kind = Kind::kNone};
+  const ColumnStatsMode counts{.kind = Kind::kCounts};
+  const ColumnStatsMode truncate{.kind = Kind::kTruncate, .truncateLength = 16};
+  const ColumnStatsMode full{.kind = Kind::kFull};
+  const std::vector<TestParam> testSettings = {
+      {{}, {truncate, truncate, truncate, truncate}},
+      {{{"metadata.stats-mode", "FULL"}}, {full, full, full, full}},
+      {{{"metadata.stats-mode", "Truncate(0032)"}},
+       std::vector<ColumnStatsMode>(
+           4, {.kind = Kind::kTruncate, .truncateLength = 32})},
+      // The option of a column comes first.
+      {{{"metadata.stats-mode", "none"},
+        {"fields.dt.stats-mode", "Counts"},
+        {"fields.tags.stats-mode", "truncate(4)"}},
+       {none, counts, none, {.kind = Kind::kTruncate, .truncateLength = 4}}},
+      // The columns after the first 2 take 'none' unless they have an option,
+      // and a column with an option is one of the first 2.
+      {{{"metadata.stats-keep-first-n-columns", "2"},
+        {"fields.id.stats-mode", "full"},
+        {"fields.tags.stats-mode", "counts"}},
+       {full, truncate, none, counts}},
+      {{{"metadata.stats-keep-first-n-columns", "0"}},
+       {none, none, none, none}},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    EXPECT_EQ(
+        makeHandle({.options = testData.options})->writeOptions().statsModes,
+        testData.statsModes);
+  }
 }
 
 TEST_F(PaimonInsertTableHandleTest, compression) {
@@ -358,6 +405,20 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
        "Paimon table option must be a memory size: target-file-size"},
       {{{"partition.legacy-name", "yes"}},
        "Paimon table option must be true or false: partition.legacy-name"},
+      {{{"metadata.stats-mode", "min-max"}},
+       "Paimon table option must be none, counts, full or truncate(<length>): "
+       "metadata.stats-mode"},
+      {{{"fields.dt.stats-mode", "truncate(-1)"}},
+       "Paimon table option must be none, counts, full or truncate(<length>): "
+       "fields.dt.stats-mode"},
+      {{{"metadata.stats-mode", "truncate(0)"}},
+       "(0 vs. 0) Paimon table option must have a truncate length greater "
+       "than 0: metadata.stats-mode"},
+      {{{"metadata.stats-mode", "truncate(2147483648)"}},
+       "Paimon table option must be an integer: metadata.stats-mode"},
+      {{{"metadata.stats-keep-first-n-columns", "two"}},
+       "Paimon table option must be an integer: "
+       "metadata.stats-keep-first-n-columns"},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
