@@ -2197,6 +2197,26 @@ TEST_F(DateTimeFunctionsTest, timeIntervalYearMonthVectorOptimizations) {
     testTimePlusMinusIntervalYearMonth(
         dictionaryTimeVector, intervalVector, expectedResult);
   }
+
+  // TEST 5: Constant time in a CASE branch keeps rows set by other branches
+  {
+    auto data = makeRowVector({
+        makeFlatVector<bool>({true, false, true, false}),
+        makeFlatVector<int32_t>({1, 2, 3, 4}, INTERVAL_YEAR_MONTH()),
+    });
+    auto expected = makeFlatVector<int64_t>(
+        {timeMs(1), timeMs(2), timeMs(1), timeMs(2)}, TIME());
+
+    for (const auto* expression :
+         {"plus(time '02:00:00', c1)",
+          "plus(c1, time '02:00:00')",
+          "minus(time '02:00:00', c1)"}) {
+      SCOPED_TRACE(expression);
+      auto result = evaluate(
+          fmt::format("if(c0, time '01:00:00', {})", expression), data);
+      assertEqualVectors(expected, result);
+    }
+  }
 }
 
 TEST_F(DateTimeFunctionsTest, minusTimestampWithTimezone) {
