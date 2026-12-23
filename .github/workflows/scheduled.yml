@@ -459,11 +459,27 @@ jobs:
           path: velox/_build/debug/velox/exec/fuzzer/velox_spatial_join_fuzzer
           retention-days: ${{ env.RETENTION }}
 
+      # The fuzzer jobs run the binaries in other images, which can lack the
+      # libatomic that this image links them with. Each job puts the downloaded
+      # libvelox artifact on LD_LIBRARY_PATH, so libatomic ships in it.
+      - name: Copy libatomic next to libvelox
+        run: |
+          libatomic="$(
+            ldd _build/debug/lib/libvelox.so \
+              _build/debug/velox/functions/prestosql/fuzzer/velox_writer_fuzzer_test |
+              awk '/libatomic\.so/ && !found { print $3; found = 1 }'
+          )"
+          if [[ -n "$libatomic" ]]; then
+            cp "$libatomic" _build/debug/lib/libatomic.so.1
+          fi
+
       - name: Upload shared library
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: libvelox
-          path: velox/_build/debug/lib/libvelox.so
+          path: |
+            velox/_build/debug/lib/libvelox.so
+            velox/_build/debug/lib/libatomic.so.1
           retention-days: ${{ env.RETENTION }}
 
   compile-baseline-local-runner:
