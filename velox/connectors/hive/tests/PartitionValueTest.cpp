@@ -104,6 +104,19 @@ TEST(PartitionValueTest, outOfRangeNarrowInteger) {
       toVariant("300", TINYINT()), "Overflow during conversion");
 }
 
+// Integer values may start or end with spaces, \t, \n, \v, \f and \r. Other
+// control characters and Unicode white spaces make the value invalid.
+TEST(PartitionValueTest, integerWithWhiteSpaces) {
+  EXPECT_EQ(toVariant(" \t-5\n", BIGINT()), Variant(int64_t{-5}));
+  VELOX_ASSERT_USER_THROW(
+      toVariant("\u000f-5", BIGINT()), "Invalid leading character");
+  VELOX_ASSERT_USER_THROW(
+      toVariant("-5\u001f", INTEGER()),
+      "Non-whitespace character found after end of conversion");
+  VELOX_ASSERT_USER_THROW(
+      toVariant("\u2002-5", SMALLINT()), "Invalid leading character");
+}
+
 TEST(PartitionValueTest, decimalTypes) {
   EXPECT_EQ(
       toVariant("12.34", DECIMAL(10, 2)).value<TypeKind::BIGINT>(), 1'234);
