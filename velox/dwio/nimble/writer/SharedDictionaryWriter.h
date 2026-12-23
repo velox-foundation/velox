@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -55,10 +56,16 @@ class SharedDictionaryWriter {
     /// - Stripe: auxiliary stream id in the current stripe that stores the
     ///   alphabet.
     /// - File: entry id in the file shared dictionary catalog.
-    /// - External: id passed through to the external resolver.
+    /// - External: id recorded in the catalog for the reader to resolve.
     /// The sentinel default catches accidental use before the writer assigns an
     /// id in the selected scope.
     uint32_t dictionaryId{};
+
+    /// Key handed to |resolver| when this dictionary reads a provided
+    /// alphabet. Distinct from dictionaryId because that one names the
+    /// dictionary inside the file and is writer-assigned for Stripe and File,
+    /// while this one names it in the caller's store.
+    uint32_t resolverKey{};
 
     /// Uses an externally resolved logical alphabet instead of growing one
     /// while encoding values. External-scope dictionaries always resolve their
@@ -96,6 +103,12 @@ class SharedDictionaryWriter {
     /// every copy it removed. Setting it narrows alphabet encoding to the
     /// encodings whose views decompress.
     std::optional<CompressionOptions> alphabetCompressionOptions;
+
+    /// Stripe scope only: every stripe keeps the dictionary without being
+    /// evaluated, so its streams chunk as usual. For example, the keys of a
+    /// key-shared flat map, whose streams would otherwise all be held back
+    /// until the stripe flushes.
+    bool forceDictionary{false};
   };
 
   virtual ~SharedDictionaryWriter() = default;
@@ -117,6 +130,11 @@ class SharedDictionaryWriter {
 
   /// Returns the logical value type encoded by this shared dictionary.
   virtual DataType dataType() const = 0;
+
+  /// Returns whether each stripe is evaluated once, before its value streams
+  /// are encoded, which holds those streams back from chunking until the
+  /// stripe flushes: Stripe scope without Options::forceDictionary.
+  virtual bool evaluatesStripe() const = 0;
 };
 
 /// Typed shared dictionary writer state used after scalar value encoding.
@@ -162,6 +180,11 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
     return TypeTraits<T>::dataType;
   }
 
+  bool evaluatesStripe() const final {
+    return options_.scope == SharedDictionaryScope::Stripe &&
+        !options_.forceDictionary;
+  }
+
   /// Returns whether the active scope committed to shared dictionary encoding.
   bool usesDictionary() const final {
     return useDictionary_.value_or(false);
@@ -183,6 +206,7 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
         !values.empty(),
         "Stripe shared dictionary {} cannot evaluate a stripe without values.",
         options_.dictionaryId);
+    std::lock_guard<std::mutex> lock{mutex_};
     ensureBuilder(stripeIndex);
     if (useDictionary_.has_value()) {
       return;
@@ -334,20 +358,25 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
 
       const std::span<const T> logicalValues{
           reinterpret_cast<const T*>(values.data()), values.size()};
-      writer_->ensureBuilder(stripeIndex_);
+      {
+        // Only the writer's builder and decision are shared; encoding the
+        // indices this lookup returns runs outside the lock.
+        std::lock_guard<std::mutex> lock{writer_->mutex_};
+        writer_->ensureBuilder(stripeIndex_);
 
-      if (writer_->options_.scope != SharedDictionaryScope::Stripe) {
-        return selectDictionary(logicalValues);
+        if (writer_->options_.scope != SharedDictionaryScope::Stripe) {
+          return selectDictionary(logicalValues);
+        }
+        // The writer evaluates the stripe before encoding any of its chunks.
+        NIMBLE_CHECK(
+            writer_->useDictionary_.has_value(),
+            "Stripe shared dictionary {} was not evaluated before encoding.",
+            writer_->options_.dictionaryId);
+        if (writer_->useDictionary_.value()) {
+          return selectDictionary(logicalValues);
+        }
       }
-      // The writer evaluates the stripe before encoding any of its chunks.
-      NIMBLE_CHECK(
-          writer_->useDictionary_.has_value(),
-          "Stripe shared dictionary {} was not evaluated before encoding.",
-          writer_->options_.dictionaryId);
-      if (!writer_->useDictionary_.value()) {
-        return selectNonSharedEncoding(values, statistics, notNulls, options);
-      }
-      return selectDictionary(logicalValues);
+      return selectNonSharedEncoding(values, statistics, notNulls, options);
     }
 
     EncodingSelectionResult selectNonSharedEncoding(
@@ -514,6 +543,10 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
       return;
     }
     builder_ = createBuilder();
+    if (options_.scope == SharedDictionaryScope::Stripe &&
+        options_.forceDictionary) {
+      selectDictionary();
+    }
   }
 
   // Once an owned alphabet is emitted, more values would produce streams that
@@ -578,6 +611,16 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
     NIMBLE_CHECK_NOT_NULL(builder_);
     builder_.reset();
     useDictionary_ = false;
+  }
+
+  // Names this dictionary in the caller's store. External dictionaries are
+  // caller-named end to end, so the id the reader resolves with is the key
+  // itself. A file dictionary with a provided alphabet gets a writer-assigned
+  // catalog id instead, so it carries the caller's key separately.
+  uint32_t resolverKey() const {
+    return options_.scope == SharedDictionaryScope::External
+        ? options_.dictionaryId
+        : options_.resolverKey;
   }
 
   Encoding::Options alphabetEncodingOptions() const {
@@ -660,20 +703,20 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
         options_.resolver,
         "{} shared dictionary {} requires a dictionary resolver.",
         scope,
-        options_.dictionaryId);
-    externalAlphabet_ = options_.resolver->resolve(
-        options_.dictionaryId, TypeTraits<T>::dataType);
+        resolverKey());
+    externalAlphabet_ =
+        options_.resolver->resolve(resolverKey(), TypeTraits<T>::dataType);
     NIMBLE_USER_CHECK_NOT_NULL(
         externalAlphabet_,
         "{} shared dictionary {} was not found.",
         scope,
-        options_.dictionaryId);
+        resolverKey());
     NIMBLE_USER_CHECK_EQ(
         externalAlphabet_->dataType(),
         TypeTraits<T>::dataType,
         "{} shared dictionary {} has the wrong type.",
         scope,
-        options_.dictionaryId);
+        resolverKey());
     NIMBLE_CHECK(
         materializedAlphabet_.empty(),
         "{} shared dictionary {} already materialized its external alphabet.",
@@ -716,6 +759,10 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
   // it at each stripe boundary, while file and external dictionaries decide
   // once.
   std::optional<bool> useDictionary_;
+  // Guards the builder and the decision. Value streams that share this writer
+  // select their chunks on different threads with parallel encoding, and each
+  // chunk's lookup can add to the one alphabet.
+  std::mutex mutex_;
   // True once any chunk uses the dictionary. For stripe scope, this survives
   // per-stripe resets so final file metadata emits a binding when at least one
   // stripe used the dictionary and omits it when every stripe stayed

@@ -216,9 +216,10 @@ std::vector<Stream> DefaultLayoutPlanner::getLayout(
     return true;
   };
   auto appendStream = [&](uint32_t offset) {
-    if (!tryAppendStream(offset)) {
-      return;
-    }
+    tryAppendStream(offset);
+    // A stripe dictionary stream follows the value stream it was created for.
+    // Value streams that share it, such as a flat map's keys, write it even
+    // when that first value stream has no data in the stripe.
     const auto dictionaryStreamOffset =
         schemaBuilder_->sharedDictionaryStreamOffset(offset);
     if (dictionaryStreamOffset.has_value()) {
