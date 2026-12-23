@@ -1310,9 +1310,6 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionaryStringColumn) {
         options.minStreamChunkRawSize = 1;
         test::configureSharedDictionarySelectionPolicy(options);
         SharedDictionaryConfig dictionary{.scope = scope};
-        if (scope != SharedDictionaryScope::Stripe) {
-          dictionary.dictionaryId = 17;
-        }
         options.experimentalSharedDictionaryEncoding =
             SharedDictionaryEncodingConfig::builder()
                 .addColumnDictionary("c0", std::move(dictionary))
@@ -5518,9 +5515,15 @@ TEST_P(SelectiveNimbleReaderTest, prunedSharedDictionaryRandomized) {
                 "c0",
                 SharedDictionaryConfig{
                     .scope = scope,
-                    .dictionaryId = kDictionaryId,
-                    .useExternalAlphabet =
-                        scope == SharedDictionaryScope::File})
+                    // The writer names File dictionaries, so a File
+                    // dictionary carries the caller's key separately.
+                    .dictionaryId = scope == SharedDictionaryScope::External
+                        ? kDictionaryId
+                        : 0,
+                    .useExternalAlphabet = scope == SharedDictionaryScope::File,
+                    .resolverKey = scope == SharedDictionaryScope::File
+                        ? kDictionaryId
+                        : 0})
             .build();
     const auto file =
         writeWithRandomStripes(rootPool(), input, std::move(options), seed);
