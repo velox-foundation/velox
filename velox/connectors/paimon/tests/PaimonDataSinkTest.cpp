@@ -35,6 +35,7 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/File.h"
+#include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
@@ -451,7 +452,9 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
                     VARBINARY()),
                 makeArrayVectorFromJson<int32_t>({"[1, 2]", "[]", "null"}),
                 makeNullableMapVector<StringView, int32_t>(
-                    {{{{"a", 1}}}, {{}}, std::nullopt}),
+                    {{{{"a", 1}}},
+                     common::testutil::optionalEmpty,
+                     std::nullopt}),
                 makeRowVector(
                     {"x", "y"},
                     {
