@@ -17,6 +17,8 @@
 
 #include <limits>
 #include <optional>
+#include <unordered_map>
+#include <vector>
 
 #include "velox/connectors/common/FileTableHandle.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
@@ -305,12 +307,25 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     std::vector<std::string> partialUpdateRemoveRecordOnSequenceGroup;
   };
 
+  /// A schema of the table, with the field IDs of its columns at every level.
+  /// A data file records the schema it was written with, and readers check the
+  /// types of its columns against the types of the current schema.
+  struct Schema {
+    /// Columns of the schema, partition columns included.
+    RowTypePtr rowType{};
+
+    /// Field IDs of the columns of 'rowType', one tree per column in order.
+    std::vector<PaimonFieldId> fieldIds{};
+  };
+
   /// rowType includes partition columns; fieldIds follow its column order, one
   /// tree per column with the IDs of the fields nested in it.
   /// dataColumns() is the complete rowType because Paimon data files store
   /// partition columns too. options are resolved by the caller. primaryKeys
   /// are the primary key columns of a primary-key table, which merge-on-read
-  /// needs.
+  /// needs. schemas are the table schemas by ID that data files were written
+  /// with: empty when every file has schema schemaId, or else schema schemaId,
+  /// whose columns are rowType and fieldIds, and every other schema of a file.
   PaimonTableHandle(
       std::string connectorId,
       std::string tableName,
@@ -325,7 +340,8 @@ class PaimonTableHandle final : public connector::FileTableHandle {
       std::vector<connector::FileColumnHandlePtr> filterColumnHandles = {},
       double sampleRate = 1.0,
       std::string dbName = "",
-      std::vector<std::string> primaryKeys = {});
+      std::vector<std::string> primaryKeys = {},
+      std::unordered_map<int64_t, Schema> schemas = {});
 
   /// Builds a field ID tree when the caller has only the column ID. Array
   /// elements and map keys and values do not need independent IDs. Throws if
@@ -383,6 +399,12 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     return mergeOptions_;
   }
 
+  /// Table schemas by ID that data files were written with. Empty when every
+  /// file has schema schemaId().
+  const std::unordered_map<int64_t, Schema>& schemas() const {
+    return schemas_;
+  }
+
   std::vector<connector::FileColumnHandlePtr> filterColumnHandles()
       const override {
     return filterColumnHandles_;
@@ -406,6 +428,7 @@ class PaimonTableHandle final : public connector::FileTableHandle {
   const std::vector<std::string> primaryKeys_;
   const std::vector<std::string> nonPartitionPrimaryKeys_;
   const MergeOptions mergeOptions_;
+  const std::unordered_map<int64_t, Schema> schemas_;
 };
 
 } // namespace facebook::velox::connector::paimon

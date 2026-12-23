@@ -64,6 +64,16 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gtest_main
   )
 
+  add_executable(velox_paimon_schema_evolution_test PaimonSchemaEvolutionTest.cpp)
+  add_test(velox_paimon_schema_evolution_test velox_paimon_schema_evolution_test)
+  target_link_libraries(
+    velox_paimon_schema_evolution_test
+    velox_paimon_connector
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(
     velox_paimon_merge_function_test
     AggregatorErrorsTest.cpp

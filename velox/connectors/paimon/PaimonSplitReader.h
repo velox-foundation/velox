@@ -69,7 +69,6 @@ class PaimonFileReader : public connector::FileSplitReader {
   // IDs.
   void configureBaseReaderOptions() override;
 
- private:
   // Clears the constants of the row fields that the previous file read as null.
   // FileSplitReader sets and resets only the constants of top-level columns,
   // and the ScanSpec outlives the file: PaimonSplitReader reads every file of
@@ -77,6 +76,7 @@ class PaimonFileReader : public connector::FileSplitReader {
   // stale constant would read as null a row that a later file has.
   void clearNullRowFields();
 
+ private:
   const std::vector<PaimonFieldId> fieldIds_;
 
   // Specs of the row fields that the current file reads as null.

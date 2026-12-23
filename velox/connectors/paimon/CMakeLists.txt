@@ -205,6 +205,7 @@ velox_add_library(
   PaimonFieldMergeSplitReader.cpp
   PaimonMergeSplitReader.cpp
   PaimonMergeStream.cpp
+  PaimonSchemaEvolution.cpp
   PaimonSplitReader.cpp
   HEADERS
   PaimonConfig.h
@@ -215,6 +216,7 @@ velox_add_library(
   PaimonFieldMergeSplitReader.h
   PaimonMergeSplitReader.h
   PaimonMergeStream.h
+  PaimonSchemaEvolution.h
   PaimonSplitReader.h
 )
 

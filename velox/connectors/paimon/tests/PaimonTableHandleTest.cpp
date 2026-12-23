@@ -491,6 +491,138 @@ TEST_F(PaimonTableHandleTest, oneFieldIdPerColumn) {
       "Paimon table handle must have the field IDs of nested row fields: s");
 }
 
+// A table handle holds the schemas that its data files were written with, the
+// current one included, which has the columns and field IDs of the table.
+TEST_F(PaimonTableHandleTest, schemas) {
+  const auto field = [](int32_t id, std::vector<PaimonFieldId> children) {
+    return PaimonFieldId{.id = id, .children = std::move(children)};
+  };
+  const auto currentType = ROW(
+      {{"id", BIGINT()},
+       {"tags", ARRAY(ROW("name", VARCHAR()))},
+       {"attrs", MAP(VARCHAR(), ROW("x", INTEGER()))}});
+  const std::vector<PaimonFieldId> currentIds{
+      field(1, {}),
+      field(3, {field(-1, {field(4, {})})}),
+      field(5, {field(-1, {}), field(-1, {field(6, {})})}),
+  };
+  const auto make =
+      [&](std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas) {
+        return PaimonTableHandle(
+            "test-paimon",
+            "orders",
+            /*schemaId=*/2,
+            currentType,
+            currentIds,
+            PaimonTableType::kAppendOnly,
+            /*partitionKeys=*/{},
+            /*options=*/{},
+            /*subfieldFilters=*/{},
+            /*remainingFilter=*/nullptr,
+            /*filterColumnHandles=*/{},
+            /*sampleRate=*/1.0,
+            /*dbName=*/"",
+            /*primaryKeys=*/{},
+            std::move(schemas));
+      };
+  const PaimonTableHandle::Schema current{
+      .rowType = currentType, .fieldIds = currentIds};
+  const PaimonTableHandle::Schema old{
+      .rowType = ROW({{"id", INTEGER()}, {"name", VARCHAR()}}),
+      .fieldIds = {field(1, {}), field(2, {})}};
+  const auto withFieldIds = [&](std::vector<PaimonFieldId> fieldIds) {
+    return PaimonTableHandle::Schema{
+        .rowType = currentType, .fieldIds = std::move(fieldIds)};
+  };
+
+  {
+    const auto handle = make({{0, old}, {2, current}});
+    EXPECT_EQ(handle.schemas().size(), 2);
+    EXPECT_EQ(*handle.schemas().at(0).rowType, *old.rowType);
+    EXPECT_EQ(handle.schemas().at(2).fieldIds, currentIds);
+    const auto obj = handle.serialize();
+    ASSERT_EQ(obj.at("schemas").size(), 2);
+    EXPECT_EQ(obj.at("schemas")[0].at("id"), 0);
+    EXPECT_EQ(obj.at("schemas")[1].at("id"), 2);
+    const auto copy = ISerializable::deserialize<PaimonTableHandle>(obj);
+    EXPECT_EQ(copy->schemas().at(2).fieldIds, currentIds);
+    EXPECT_EQ(*copy->schemas().at(0).rowType, *old.rowType);
+    EXPECT_EQ(copy->serialize(), obj);
+  }
+  {
+    // A table whose files all have the current schema leaves schemas off the
+    // wire.
+    const auto handle = make({});
+    EXPECT_TRUE(handle.schemas().empty());
+    EXPECT_FALSE(handle.serialize().count("schemas"));
+  }
+  {
+    auto obj = make({{0, old}, {2, current}}).serialize();
+    obj["schemas"].push_back(obj["schemas"][0]);
+    VELOX_ASSERT_USER_THROW(
+        ISerializable::deserialize<PaimonTableHandle>(obj),
+        "Duplicate Paimon schema: 0");
+    obj["schemas"][2]["id"] = 1;
+    obj["schemas"][2]["fieldIds"][0]["id"] = int64_t{1} << 31;
+    VELOX_ASSERT_USER_THROW(
+        ISerializable::deserialize<PaimonTableHandle>(obj),
+        "Paimon field ID must not be larger than the largest int");
+  }
+  {
+    VELOX_ASSERT_USER_THROW(
+        make({{0, old}}),
+        "Paimon table schemas must include the current schema: 2");
+  }
+  {
+    VELOX_ASSERT_USER_THROW(
+        make({{2, old}}),
+        "Paimon schema must have the columns of the table: 2");
+  }
+  {
+    VELOX_ASSERT_USER_THROW(
+        make({{2, withFieldIds({field(7, {}), currentIds[1], currentIds[2]})}}),
+        "Paimon schema must have the field IDs of the table: 2");
+  }
+  {
+    // The field IDs of nested fields must match too.
+    VELOX_ASSERT_USER_THROW(
+        make(
+            {{2,
+              withFieldIds(
+                  {currentIds[0],
+                   field(3, {field(-1, {field(7, {})})}),
+                   currentIds[2]})}}),
+        "Paimon schema must have the field IDs of the table: 2");
+  }
+  {
+    VELOX_ASSERT_USER_THROW(
+        make({{-1, old}, {2, current}}),
+        "Paimon schema ID must be nonnegative");
+  }
+  {
+    VELOX_ASSERT_USER_THROW(
+        make({{0, {.rowType = nullptr, .fieldIds = {}}}, {2, current}}),
+        "Paimon schema must have columns: 0");
+  }
+  {
+    VELOX_ASSERT_USER_THROW(
+        make(
+            {{0, {.rowType = old.rowType, .fieldIds = {field(1, {})}}},
+             {2, current}}),
+        "Paimon field IDs must be aligned to the columns of schema 0");
+  }
+  {
+    // The field IDs of other schemas follow the rules of those of the table.
+    VELOX_ASSERT_USER_THROW(
+        make(
+            {{0,
+              {.rowType = old.rowType,
+               .fieldIds = {field(1, {}), field(1, {})}}},
+             {2, current}}),
+        "Duplicate Paimon field ID 1");
+  }
+}
+
 TEST_F(PaimonTableHandleTest, primaryKeys) {
   const auto make = [](PaimonTableType type,
                        std::vector<std::string> primaryKeys) {

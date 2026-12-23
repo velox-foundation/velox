@@ -742,19 +742,31 @@ class PaimonConnectorTest : public exec::test::HiveConnectorTestBase {
   }
 
   // Columns of a schema of a table and their field IDs.
-  struct Schema {
-    RowTypePtr rowType{};
-    std::vector<PaimonFieldId> fieldIds{};
-  };
+  using Schema = PaimonTableHandle::Schema;
+
+  // Returns the data file at 'path' in 'format' that schema 'schemaId' wrote.
+  static PaimonDataFile makeDataFile(
+      const std::string& path,
+      dwio::common::FileFormat format,
+      int64_t schemaId) {
+    PaimonDataFile dataFile;
+    dataFile.path = path;
+    dataFile.fileFormat = format;
+    dataFile.schemaId = schemaId;
+    return dataFile;
+  }
 
   // Returns the handle of a table of the current schema 'schema', whose field
-  // IDs tests of schema changes take from the files of older schemas.
+  // IDs tests of schema changes take from the files of older schemas. The
+  // table takes 'schema' as schema 1, and 'schemas' as the schemas of its data
+  // files.
   static std::shared_ptr<PaimonTableHandle> makeTableHandle(
       const Schema& schema,
       PaimonTableType tableType,
       std::vector<std::string> primaryKeys,
       std::unordered_map<std::string, std::string> options,
-      common::SubfieldFilters subfieldFilters) {
+      common::SubfieldFilters subfieldFilters,
+      std::unordered_map<int64_t, Schema> schemas) {
     return std::make_shared<PaimonTableHandle>(
         kPaimonConnectorId,
         "paimon_table",
@@ -769,7 +781,8 @@ class PaimonConnectorTest : public exec::test::HiveConnectorTestBase {
         /*filterColumnHandles=*/std::vector<connector::FileColumnHandlePtr>{},
         /*sampleRate=*/1.0,
         /*dbName=*/"",
-        std::move(primaryKeys));
+        std::move(primaryKeys),
+        std::move(schemas));
   }
 
   // Builds a scan of 'tableHandle' that returns 'outputType', columns of the
@@ -1092,7 +1105,8 @@ TEST_F(PaimonConnectorTest, appendOnlySchemaEvolution) {
             PaimonTableType::kAppendOnly,
             /*primaryKeys=*/{},
             /*options=*/{},
-            std::move(filters)));
+            std::move(filters),
+            /*schemas=*/{}));
   };
   struct TestParam {
     std::string name;
@@ -1328,7 +1342,8 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
           PaimonTableType::kAppendOnly,
           /*primaryKeys=*/{},
           /*options=*/{},
-          /*subfieldFilters=*/{}));
+          /*subfieldFilters=*/{},
+          /*schemas=*/{}));
   // Returns a scan of 'id' with 'filter' on the subfield 'path'.
   const auto makeFilteredPlan = [&](const std::string& path,
                                     std::unique_ptr<common::Filter> filter) {
@@ -1341,7 +1356,8 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
             PaimonTableType::kAppendOnly,
             /*primaryKeys=*/{},
             /*options=*/{},
-            std::move(filters)));
+            std::move(filters),
+            /*schemas=*/{}));
   };
   // Returns a scan of 'id' and 'r' that reads only the subfield 'subfield' of
   // 'r'.
@@ -1364,7 +1380,8 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
             PaimonTableType::kAppendOnly,
             /*primaryKeys=*/{},
             /*options=*/{},
-            /*subfieldFilters=*/{}))
+            /*subfieldFilters=*/{},
+            /*schemas=*/{}))
         .assignments(assignments)
         .endTableScan()
         .planNode();
@@ -1491,7 +1508,8 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
               PaimonTableType::kPrimaryKey,
               /*primaryKeys=*/{"id"},
               /*options=*/{{"merge-engine", mergeEngine}},
-              /*subfieldFilters=*/{}));
+              /*subfieldFilters=*/{},
+              /*schemas=*/{}));
       exec::test::AssertQueryBuilder(plan)
           .split(makePaimonSplit(
               {primaryKeyFile},
@@ -3186,7 +3204,8 @@ TEST_F(PaimonConnectorTest, primaryKeySchemaEvolution) {
             PaimonTableType::kPrimaryKey,
             /*primaryKeys=*/{"id"},
             /*options=*/{},
-            /*subfieldFilters=*/{}));
+            /*subfieldFilters=*/{},
+            /*schemas=*/{}));
     for (bool thin : {false, true}) {
       for (auto format : fileFormats()) {
         const auto files = makeFilePaths(1);
@@ -4301,7 +4320,8 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadSchemaEvolution) {
               PaimonTableType::kPrimaryKey,
               /*primaryKeys=*/{"id"},
               testData.options,
-              /*subfieldFilters=*/{}));
+              /*subfieldFilters=*/{},
+              /*schemas=*/{}));
       for (bool lowerCase : {false, true}) {
         SCOPED_TRACE(
             fmt::format(
@@ -4424,15 +4444,20 @@ TEST_F(PaimonConnectorTest, schemaEvolutionWidening) {
     if (testData.filter != nullptr) {
       filters.emplace(common::Subfield("v"), testData.filter->clone());
     }
-    const auto rowType = ROW("v", testData.type);
+    // Schema 0 wrote the files, and the checks of their types pass.
+    const Schema oldSchema{
+        .rowType = ROW("v", testData.input->type()), .fieldIds = {field(1)}};
+    const Schema currentSchema{
+        .rowType = ROW("v", testData.type), .fieldIds = {field(1)}};
     const auto plan = makeScanPlan(
-        rowType,
+        currentSchema.rowType,
         makeTableHandle(
-            {.rowType = rowType, .fieldIds = {field(1)}},
+            currentSchema,
             PaimonTableType::kAppendOnly,
             /*primaryKeys=*/{},
             /*options=*/{},
-            std::move(filters)));
+            std::move(filters),
+            {{0, oldSchema}, {1, currentSchema}}));
     for (auto format : fileFormats()) {
       SCOPED_TRACE(
           fmt::format("{}, format {}", testData.debugString(), format));
@@ -4441,11 +4466,125 @@ TEST_F(PaimonConnectorTest, schemaEvolutionWidening) {
           files[0]->getPath(),
           makeRowVector({"v"}, {testData.input}),
           format,
-          {field(1)});
+          oldSchema.fieldIds);
       exec::test::AssertQueryBuilder(plan)
           .split(makePaimonSplit(
-              {files[0]->getPath()}, PaimonTableType::kAppendOnly, format))
+              {makeDataFile(files[0]->getPath(), format, /*schemaId=*/0)}))
           .assertResults(makeRowVector({"v"}, {testData.expected}));
+    }
+  }
+}
+
+// Readers check the types of the columns of a file of an older schema before
+// they read it, and fail on a type change that needs a cast.
+TEST_F(PaimonConnectorTest, schemaEvolutionErrors) {
+  // Schema 1 changed 'v' from VARCHAR to BIGINT, which Paimon Java casts.
+  const Schema oldSchema{
+      .rowType = ROW({{"id", BIGINT()}, {"v", VARCHAR()}}),
+      .fieldIds = {field(1), field(2)}};
+  const Schema currentSchema{
+      .rowType = ROW({"id", "v"}, BIGINT()), .fieldIds = {field(1), field(2)}};
+  const std::unordered_map<int64_t, Schema> schemas{
+      {0, oldSchema}, {1, currentSchema}};
+  const auto& rowType = currentSchema.rowType;
+  const auto input = makeRowVector(
+      {"id", "v"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<std::string>({"10", "20"})});
+  const auto appendOnlyTable = makeTableHandle(
+      currentSchema,
+      PaimonTableType::kAppendOnly,
+      /*primaryKeys=*/{},
+      /*options=*/{},
+      /*subfieldFilters=*/{},
+      schemas);
+  struct TestParam {
+    bool rawConvertible;
+    std::string mergeEngine;
+
+    std::string debugString() const {
+      return fmt::format(
+          "rawConvertible {}, merge engine {}", rawConvertible, mergeEngine);
+    }
+  };
+  // Merges of whole rows read the values after the keys, and partial updates
+  // read them with the keys.
+  const std::vector<TestParam> testSettings{
+      {true, "deduplicate"},
+      {false, "deduplicate"},
+      {false, "partial-update"},
+  };
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(fmt::format("format {}", format));
+    const auto files = makeFilePaths(2);
+    const auto& path = files[0]->getPath();
+    writeFile(path, input, format, oldSchema.fieldIds);
+    // A query that does not read 'v' reads the file, but the Parquet reader
+    // checks the types of all the table columns when it opens a file.
+    {
+      exec::test::AssertQueryBuilder query(
+          makeScanPlan(ROW("id", BIGINT()), appendOnlyTable));
+      query.split(
+          makePaimonSplit({makeDataFile(path, format, /*schemaId=*/0)}));
+      if (format == dwio::common::FileFormat::PARQUET) {
+        VELOX_ASSERT_THROW(
+            query.copyResults(pool()),
+            "Converted type VARCHAR is not allowed for requested type BIGINT "
+            "for file column 'v'");
+      } else {
+        query.assertResults(makeRowVector({makeFlatVector<int64_t>({1, 2})}));
+      }
+    }
+    VELOX_ASSERT_THROW_CODE(
+        exec::test::AssertQueryBuilder(makeScanPlan(rowType, appendOnlyTable))
+            .split(
+                makePaimonSplit({makeDataFile(path, format, /*schemaId=*/0)}))
+            .copyResults(pool()),
+        error_code::kNotImplemented,
+        fmt::format(
+            "Paimon reader does not support this column type change yet: "
+            "column v, VARCHAR to BIGINT, file {}",
+            path));
+    VELOX_ASSERT_USER_THROW(
+        exec::test::AssertQueryBuilder(makeScanPlan(rowType, appendOnlyTable))
+            .split(
+                makePaimonSplit({makeDataFile(path, format, /*schemaId=*/5)}))
+            .copyResults(pool()),
+        fmt::format(
+            "Paimon table handle lacks the schema of a data file: schema 5, "
+            "file {}",
+            path));
+
+    auto primaryKeyFile = writePrimaryKeyFile(
+        files[1]->getPath(),
+        input,
+        {1, 2},
+        format,
+        /*rowKinds=*/{},
+        /*key=*/"id",
+        oldSchema.fieldIds);
+    primaryKeyFile.schemaId = 0;
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(testData.debugString());
+      const auto primaryKeyTable = makeTableHandle(
+          currentSchema,
+          PaimonTableType::kPrimaryKey,
+          /*primaryKeys=*/{"id"},
+          /*options=*/{{"merge-engine", testData.mergeEngine}},
+          /*subfieldFilters=*/{},
+          schemas);
+      VELOX_ASSERT_THROW_CODE(
+          exec::test::AssertQueryBuilder(makeScanPlan(rowType, primaryKeyTable))
+              .split(makePaimonSplit(
+                  {primaryKeyFile},
+                  PaimonTableType::kPrimaryKey,
+                  testData.rawConvertible))
+              .copyResults(pool()),
+          error_code::kNotImplemented,
+          fmt::format(
+              "Paimon reader does not support this column type change yet: "
+              "column v, VARCHAR to BIGINT, file {}",
+              files[1]->getPath()));
     }
   }
 }

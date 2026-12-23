@@ -21,6 +21,7 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/connectors/common/FileConfig.h"
 #include "velox/connectors/common/FileDataSource.h"
+#include "velox/connectors/paimon/PaimonSchemaEvolution.h"
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/Statistics.h"
@@ -373,6 +374,11 @@ bool PaimonSplitReader::ensureFileSplitReader() {
       configureBaseReaderOptions();
     }
 
+    // A nested null constant from the previous file can hide a type change.
+    clearNullRowFields();
+    PaimonSchemaEvolution(
+        *paimonTableHandle_, paimonSplit_->dataFiles()[currentFileIndex_])
+        .checkColumns(*scanSpec_);
     PaimonFileReader::prepareSplit(metadataFilter_, *runtimeStats_);
     if (!emptySplit_) {
       maybeCreateDeletionVectorReader();
@@ -438,6 +444,7 @@ PaimonSplitReader::openMergeStreams(
         /*specialColumns=*/{},
         /*disableStatsBasedFilterReorder=*/false,
         pool_);
+    PaimonSchemaEvolution(tableHandle, dataFile).checkColumns(*scanSpec);
     std::unique_ptr<connector::FileSplitReader> reader =
         std::make_unique<PaimonFileReader>(
             makeFileConnectorSplit(*paimonSplit_, dataFile),

@@ -256,6 +256,26 @@ GoldenTable readGoldenTable(const std::string& name) {
   }
   const auto tableType = primaryKeys.empty() ? PaimonTableType::kAppendOnly
                                              : PaimonTableType::kPrimaryKey;
+  // Tables whose data files have older schemas list them with the current one.
+  std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas;
+  if (const auto* schemaObjects = table.get_ptr("schemas");
+      schemaObjects != nullptr) {
+    for (const auto& schemaObject : *schemaObjects) {
+      std::vector<std::string> schemaNames;
+      std::vector<TypePtr> schemaTypes;
+      std::vector<PaimonFieldId> schemaFieldIds;
+      for (const auto& column : schemaObject["columns"]) {
+        schemaNames.emplace_back(column["name"].asString());
+        schemaTypes.emplace_back(typeParser.parse(column["type"].asString()));
+        schemaFieldIds.emplace_back(PaimonFieldId::create(column["fieldId"]));
+      }
+      schemas.emplace(
+          schemaObject["id"].asInt(),
+          PaimonTableHandle::Schema{
+              .rowType = ROW(std::move(schemaNames), std::move(schemaTypes)),
+              .fieldIds = std::move(schemaFieldIds)});
+    }
+  }
   golden.tableHandle = std::make_shared<PaimonTableHandle>(
       kPaimonConnectorId,
       name,
@@ -270,7 +290,8 @@ GoldenTable readGoldenTable(const std::string& name) {
       std::vector<connector::FileColumnHandlePtr>{},
       /*sampleRate=*/1.0,
       /*dbName=*/"",
-      std::move(primaryKeys));
+      std::move(primaryKeys),
+      std::move(schemas));
 
   for (auto split : readJson(directory + "/splits.json")) {
     split["connectorId"] = kPaimonConnectorId;
@@ -411,6 +432,20 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       "deduplicate_evolved_nimble",
       "deduplicate_raw_evolved_nimble",
       "aggregation_evolved_nimble",
+      // A raw split of append files of two schemas, between which a nested
+      // row gained a field in the middle and had fields renamed and widened,
+      // the rows of an array and a map gained fields first, one replacing a
+      // dropped field of its name, and a row had its only field replaced, so
+      // that it reads as null from the older file.
+      "append_only_nested_evolved",
+      // A merge split of level-0 files of two schemas, between which a nested
+      // row gained a field in the middle and had one renamed, and a row had
+      // its only field replaced.
+      "deduplicate_nested_evolved",
+      // A merge split of an aggregation table whose nested row gained a field
+      // in the middle and whose array rows had a field renamed between its two
+      // files.
+      "aggregation_nested_evolved",
   };
   for (const auto& name : cases) {
     SCOPED_TRACE(name);
