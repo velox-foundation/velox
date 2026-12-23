@@ -16,6 +16,7 @@
 
 #include "velox/vector/BaseVector.h"
 #include <map>
+#include <numeric>
 #include <vector>
 #include "velox/type/StringView.h"
 #include "velox/type/Type.h"
@@ -1251,6 +1252,107 @@ bool detail::isLazyNotLoadedImpl(const BaseVector& vector) {
       return vector.asUnchecked<RowVector>()->containsLazyNotLoaded();
     default:
       return false;
+  }
+}
+
+const SelectivityVector& detail::selectSourceRows(
+    vector_size_t sourceSize,
+    const SelectivityVector& rows,
+    const vector_size_t* toSourceRow,
+    SelectivityVector& sourceRows) {
+  if (toSourceRow == nullptr) {
+    VELOX_CHECK_GE(sourceSize, rows.end());
+    return rows;
+  }
+  sourceRows.resizeFill(sourceSize, false);
+  rows.applyToSelected([&](vector_size_t row) {
+    const auto sourceRow = toSourceRow[row];
+    VELOX_DCHECK_GE(sourceRow, 0);
+    VELOX_DCHECK_GT(sourceSize, sourceRow);
+    sourceRows.setValid(sourceRow, true);
+  });
+  sourceRows.updateBounds();
+  return sourceRows;
+}
+
+void detail::selectSourceRows(
+    vector_size_t sourceSize,
+    const folly::Range<const BaseVector::CopyRange*>& ranges,
+    SelectivityVector& sourceRows) {
+  sourceRows.resizeFill(sourceSize, false);
+  for (const auto& range : ranges) {
+    if (range.count > 0) {
+      VELOX_DCHECK_GE(range.sourceIndex, 0);
+      VELOX_DCHECK_LE(range.sourceIndex + range.count, sourceSize);
+      sourceRows.setValidRange(
+          range.sourceIndex, range.sourceIndex + range.count, true);
+    }
+  }
+  sourceRows.updateBounds();
+}
+
+namespace {
+void loadAllLazyRows(const LazyVector& lazy) {
+  if (lazy.isLoaded()) {
+    return;
+  }
+  const auto size = lazy.size();
+  const auto& consecutive = DecodedVector::consecutiveIndices();
+  if (static_cast<size_t>(size) <= consecutive.size()) {
+    lazy.load(RowSet(consecutive.data(), size), nullptr);
+    return;
+  }
+  std::vector<vector_size_t> allRows(size);
+  std::iota(allRows.begin(), allRows.end(), 0);
+  lazy.load(allRows, nullptr);
+}
+} // namespace
+
+const BaseVector* detail::unwrapLoadedLazy(const BaseVector* source) {
+  while (source->isLazy()) {
+    const auto& lazy = *source->asUnchecked<LazyVector>();
+    loadAllLazyRows(lazy);
+    source = lazy.loadedVector();
+  }
+  return source;
+}
+
+void detail::decodeForCopy(
+    const BaseVector& source,
+    const SelectivityVector& rows,
+    DecodedVector& decoded) {
+  // If wrappers (including loaded LazyVectors) enclose an uninitialized
+  // ConstantVector over a LazyVector, load any underlying LazyVector layers and
+  // initialize the ConstantVector first (without touching outer dictionary
+  // indices) so DecodedVector::setBaseDataForConstant sees valid state.
+  auto initializeInnerConstant = [&]() {
+    const BaseVector* inner = &source;
+    for (;;) {
+      if (inner->encoding() == VectorEncoding::Simple::DICTIONARY) {
+        inner = inner->valueVector().get();
+      } else if (
+          inner->isLazy() && inner->asUnchecked<LazyVector>()->isLoaded()) {
+        inner = inner->loadedVector();
+      } else {
+        break;
+      }
+    }
+    if (inner->isConstantEncoding() && !inner->isInitialized()) {
+      if (inner->valueVector()) {
+        unwrapLoadedLazy(inner->valueVector().get());
+      }
+      if (inner->isScalar()) {
+        inner->loadedVector();
+      }
+    }
+  };
+
+  initializeInnerConstant();
+  decoded.decode(source, rows, false);
+  while (decoded.base()->isLazy()) {
+    loadAllLazyRows(*decoded.base()->asUnchecked<LazyVector>());
+    initializeInnerConstant();
+    decoded.decode(source, rows, false);
   }
 }
 

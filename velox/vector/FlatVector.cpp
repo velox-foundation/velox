@@ -252,27 +252,26 @@ void FlatVector<StringView>::copy(
 
   // Source can be of Unknown type, in that case it should have null values.
   if (source->typeKind() == TypeKind::UNKNOWN) {
-    if (source->isConstantEncoding()) {
-      VELOX_DCHECK(source->isNullAt(0));
-      rows.applyToSelected([&](vector_size_t row) { setNull(row, true); });
-    } else {
-      rows.applyToSelected([&](vector_size_t row) {
-        [[maybe_unused]] auto sourceRow = toSourceRow ? toSourceRow[row] : row;
-        VELOX_DCHECK(source->isNullAt(sourceRow));
-        setNull(row, true);
-      });
-    }
+    auto* rawNulls = BaseVector::mutableRawNulls();
+    rows.setNulls(rawNulls);
     return;
   }
 
-  auto leaf = source->wrappedVector()->asUnchecked<SimpleVector<StringView>>();
+  while (source->isLazy() ||
+         (source->isConstantEncoding() && !source->isInitialized())) {
+    source = detail::unwrapLoadedLazy(source);
+    if (source->isConstantEncoding() && !source->isInitialized()) {
+      if (source->valueVector()) {
+        detail::unwrapLoadedLazy(source->valueVector().get());
+      }
+      source = source->loadedVector();
+    }
+  }
 
-  if (pool_ == leaf->pool()) {
-    // We copy referencing the storage of 'source'.
-    copyValuesAndNulls(source, rows, toSourceRow);
-    acquireSharedStringBuffers(source);
-  } else {
-    DecodedVector decoded(*source);
+  auto copyCrossPool = [&](DecodedVector& decoded) {
+    if (!values_) {
+      mutableRawValues();
+    }
     uint64_t* rawNulls = const_cast<uint64_t*>(BaseVector::rawNulls_);
     if (decoded.mayHaveNulls()) {
       rawNulls = BaseVector::mutableRawNulls();
@@ -309,6 +308,41 @@ void FlatVector<StringView>::copy(
           }
         }
       });
+    }
+  };
+
+  if (source->isInitialized() && pool_ == source->wrappedVector()->pool()) {
+    // We copy referencing the storage of 'source'.
+    copyValuesAndNulls(source, rows, toSourceRow);
+    acquireSharedStringBuffers(source);
+  } else {
+    SelectivityVector sourceRows;
+    const auto& rowsToDecode =
+        detail::selectSourceRows(source->size(), rows, toSourceRow, sourceRows);
+    DecodedVector decoded;
+    detail::decodeForCopy(*source, rowsToDecode, decoded);
+    if (pool_ == decoded.base()->pool()) {
+      if (!values_) {
+        mutableRawValues();
+      }
+      uint64_t* rawNulls = const_cast<uint64_t*>(BaseVector::rawNulls_);
+      if (decoded.mayHaveNulls()) {
+        rawNulls = BaseVector::mutableRawNulls();
+      }
+      rows.applyToSelected([&](vector_size_t row) {
+        const auto sourceRow = toSourceRow ? toSourceRow[row] : row;
+        if (decoded.isNullAt(sourceRow)) {
+          bits::setNull(rawNulls, row);
+        } else {
+          rawValues_[row] = decoded.valueAt<StringView>(sourceRow);
+          if (rawNulls) {
+            bits::clearNull(rawNulls, row);
+          }
+        }
+      });
+      acquireSharedStringBuffers(decoded.base());
+    } else {
+      copyCrossPool(decoded);
     }
   }
 
