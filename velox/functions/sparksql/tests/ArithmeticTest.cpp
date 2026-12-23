@@ -497,6 +497,19 @@ TEST_F(ArithmeticTest, divide) {
   EXPECT_TRUE(std::isnan(divide(kInf, kInf).value_or(0)));
   EXPECT_TRUE(std::isnan(divide(-kInf, kInf).value_or(0)));
   EXPECT_TRUE(std::isnan(divide(kInf, -kInf).value_or(0)));
+
+  // Integers divide as DOUBLE.
+  const auto divideBigint = [&](std::optional<int64_t> numerator,
+                                std::optional<int64_t> denominator) {
+    return evaluateOnce<double>("divide(c0, c1)", numerator, denominator);
+  };
+  EXPECT_EQ(divideBigint(7, 2), 3.5);
+  EXPECT_EQ(divideBigint(-7, 2), -3.5);
+  EXPECT_EQ(
+      divideBigint(std::numeric_limits<int64_t>::max(), 1),
+      static_cast<double>(std::numeric_limits<int64_t>::max()));
+  EXPECT_EQ(divideBigint(1, 0), std::nullopt);
+  EXPECT_EQ(divideBigint(std::nullopt, 2), std::nullopt);
 }
 
 TEST_F(ArithmeticTest, div) {

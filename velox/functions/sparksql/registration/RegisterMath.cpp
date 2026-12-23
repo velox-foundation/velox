@@ -120,6 +120,8 @@ void registerMathFunctions(const std::string& prefix) {
   registerBinaryNumeric<MinusFunction>({prefix + "subtract"});
   registerBinaryNumeric<MultiplyFunction>({prefix + "multiply"});
   registerFunction<DivideFunction, double, double, double>({prefix + "divide"});
+  registerFunction<DivideFunction, double, int64_t, int64_t>(
+      {prefix + "divide"});
   registerBinaryNumeric<RemainderFunction>(
       prefixedNames(prefix, {"remainder", "mod"}));
   registerBinaryIntegralWithTReturn<IntegralDivideFunction, int64_t>(
