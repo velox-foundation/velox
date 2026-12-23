@@ -83,16 +83,6 @@ Generic Configuration
        supplied "America/Los_Angeles", then "1970-01-01" will be converted to -28800 instead of 0. Similarly, timestamp
        to date conversions will adhere to user 'session_timezone', e.g: Timestamp(0) to Date will be -1 (number of days
        since epoch) for "America/Los_Angeles".
-   * - ignore_time_zone_label
-     - bool
-     - false
-     - Selects whether to ignore a TIMESTAMP WITH TIME ZONE value's stored time zone label. If true, values render the
-       UTC instant in the session time zone, so values that compare equal produce equal results. If false, each value
-       renders using its stored time zone label. Covers field extraction, formatting, date arithmetic, and ``CAST`` to
-       ``VARCHAR``, ``DATE``, ``TIME`` and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
-       SECOND`` operates on milliseconds and never consults a time zone. For ``CAST`` to ``TIMESTAMP``,
-       ``adjust_timestamp_to_session_timezone=true`` returns the UTC instant. When that property is false, this
-       property selects the session or stored time zone.
    * - track_operator_cpu_usage
      - bool
      - true
@@ -1588,6 +1578,16 @@ Presto-specific Configuration
      - bool
      - false
      - If true, ``array_agg`` function ignores null inputs.
+   * - presto.ignore_time_zone_label
+     - bool
+     - false
+     - Selects whether to ignore a TIMESTAMP WITH TIME ZONE value's stored time zone label. If true, values render the
+       UTC instant in the session time zone, so values that compare equal produce equal results. If false, each value
+       renders using its stored time zone label. Covers field extraction, formatting, date arithmetic, and ``CAST`` to
+       ``VARCHAR``, ``DATE``, ``TIME`` and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
+       SECOND`` operates on milliseconds and never consults a time zone. For ``CAST`` to ``TIMESTAMP``,
+       ``adjust_timestamp_to_session_timezone=true`` returns the UTC instant. When that property is false, this
+       property selects the session or stored time zone.
 
 Spark-specific Configuration
 ----------------------------
