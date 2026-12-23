@@ -72,6 +72,12 @@
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="from_base32">
+<span class="sig-name descname"><span class="pre">from_base32</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">string</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">varbinary</span></span></span><a class="headerlink" href="#from_base32" title="Link to this definition">¶</a></dt>
+<dd><p>Decodes binary data from the base32 encoded <code class="docutils literal notranslate"><span class="pre">string</span></code>.</p>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="from_base64">
 <span class="sig-name descname"><span class="pre">from_base64</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">string</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">varbinary</span></span></span><a class="headerlink" href="#from_base64" title="Link to this definition">¶</a></dt>
 <dd><p>Decodes a Base64-encoded <code class="docutils literal notranslate"><span class="pre">string</span></code> back into its original binary form.
@@ -223,6 +229,12 @@ and <code class="docutils literal notranslate"><span class="pre">padbinary</span
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="to_base32">
+<span class="sig-name descname"><span class="pre">to_base32</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">binary</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">varchar</span></span></span><a class="headerlink" href="#to_base32" title="Link to this definition">¶</a></dt>
+<dd><p>Encodes <code class="docutils literal notranslate"><span class="pre">binary</span></code> into a base32 string representation.</p>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="to_base64">
 <span class="sig-name descname"><span class="pre">to_base64</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">binary</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">varchar</span></span></span><a class="headerlink" href="#to_base64" title="Link to this definition">¶</a></dt>
 <dd><p>Encodes <code class="docutils literal notranslate"><span class="pre">binary</span></code> into a base64 string representation.</p>
@@ -313,6 +325,7 @@ big-endian canonical representation.</p>
 <li><a class="reference internal" href="#fnv1_64"><code class="docutils literal notranslate"><span class="pre">fnv1_64()</span></code></a></li>
 <li><a class="reference internal" href="#fnv1a_32"><code class="docutils literal notranslate"><span class="pre">fnv1a_32()</span></code></a></li>
 <li><a class="reference internal" href="#fnv1a_64"><code class="docutils literal notranslate"><span class="pre">fnv1a_64()</span></code></a></li>
+<li><a class="reference internal" href="#from_base32"><code class="docutils literal notranslate"><span class="pre">from_base32()</span></code></a></li>
 <li><a class="reference internal" href="#from_base64"><code class="docutils literal notranslate"><span class="pre">from_base64()</span></code></a></li>
 <li><a class="reference internal" href="#from_base64url"><code class="docutils literal notranslate"><span class="pre">from_base64url()</span></code></a></li>
 <li><a class="reference internal" href="#from_big_endian_32"><code class="docutils literal notranslate"><span class="pre">from_big_endian_32()</span></code></a></li>
@@ -332,6 +345,7 @@ big-endian canonical representation.</p>
 <li><a class="reference internal" href="#sha512"><code class="docutils literal notranslate"><span class="pre">sha512()</span></code></a></li>
 <li><a class="reference internal" href="#spooky_hash_v2_32"><code class="docutils literal notranslate"><span class="pre">spooky_hash_v2_32()</span></code></a></li>
 <li><a class="reference internal" href="#spooky_hash_v2_64"><code class="docutils literal notranslate"><span class="pre">spooky_hash_v2_64()</span></code></a></li>
+<li><a class="reference internal" href="#to_base32"><code class="docutils literal notranslate"><span class="pre">to_base32()</span></code></a></li>
 <li><a class="reference internal" href="#to_base64"><code class="docutils literal notranslate"><span class="pre">to_base64()</span></code></a></li>
 <li><a class="reference internal" href="#to_base64url"><code class="docutils literal notranslate"><span class="pre">to_base64url()</span></code></a><ul>
 <li><a class="reference internal" href="#to_big_endian_32"><code class="docutils literal notranslate"><span class="pre">to_big_endian_32()</span></code></a></li>
