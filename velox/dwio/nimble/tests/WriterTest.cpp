@@ -47,6 +47,7 @@
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/common/tests/NimbleFileWriter.h"
 #include "velox/dwio/nimble/common/tests/TestUtils.h"
+#include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/PrefixEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
@@ -439,6 +440,117 @@ class WriterTest : public ::testing::Test {
         bigintBatches(chunkData),
         std::move(options),
         expectedStripeCount);
+  }
+
+  // Writer options for the FSST symbol table tests: one chunk per batch, a
+  // stripe after every 'chunksPerStripe' batches, and FSST for strings
+  // whenever it is smaller than Trivial.
+  static nimble::WriterOptions fsstChunkOptions(int chunksPerStripe) {
+    nimble::WriterOptions options;
+    options.enableChunking = true;
+    options.minStreamChunkRawSize = 0;
+    options.flushPolicyFactory =
+        chunkAndStripeFlushPolicyFactory(chunksPerStripe);
+    options.encodingSelectionPolicyCreator = [](nimble::DataType dataType) {
+      return nimble::ManualEncodingSelectionPolicyFactory{
+          {{nimble::EncodingType::Fsst, 1.0},
+           {nimble::EncodingType::Trivial, 1.0}},
+          nimble::CompressionOptions{}}
+          .createPolicy(dataType);
+    };
+    return options;
+  }
+
+  // Builds 'numChunks' chunks of 'numRows' paths. Every chunk draws different
+  // paths from the same distribution, so chunks differ but compress alike.
+  static std::vector<std::vector<std::string>> makePathChunks(
+      int numChunks,
+      int numRows) {
+    std::mt19937 random{0xC0FFEE};
+    std::vector<std::vector<std::string>> chunks(numChunks);
+    for (auto& chunk : chunks) {
+      chunk.reserve(numRows);
+      for (int row = 0; row < numRows; ++row) {
+        const auto id = 1'000 + random() % 9'000;
+        chunk.emplace_back(
+            fmt::format(
+                "fbcode/velox/dwio/nimble/encodings/dir{}/Module{}Test.cpp",
+                id % 17,
+                id));
+      }
+    }
+    return chunks;
+  }
+
+  // Writes 'strings', one batch per inner vector, as one VARCHAR column using
+  // 'options', checks that every value reads back, and returns the FSST
+  // symbol table stored in each chunk of the column, in file order across all
+  // stripes.
+  std::vector<std::string> writeAndCaptureChunkSymbolTables(
+      const std::vector<std::vector<std::string>>& strings,
+      nimble::WriterOptions options,
+      uint32_t expectedStripeCount) {
+    velox::test::VectorMaker vectorMaker{leafPool_.get()};
+    std::string file;
+    auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+    nimble::Writer writer(
+        velox::ROW({{"c0", velox::VARCHAR()}}),
+        std::move(writeFile),
+        *rootPool_,
+        std::move(options));
+    std::vector<std::string> expected;
+    for (const auto& batch : strings) {
+      writer.write(
+          vectorMaker.rowVector({vectorMaker.flatVector<std::string>(batch)}));
+      expected.insert(expected.end(), batch.begin(), batch.end());
+    }
+    writer.close();
+
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    {
+      nimble::BatchReader reader(readFile.get(), *leafPool_);
+      velox::VectorPtr result;
+      std::vector<std::string> actual;
+      while (reader.next(/*rowCount=*/1'024, result)) {
+        const auto* column = result->as<velox::RowVector>()
+                                 ->childAt(0)
+                                 ->as<velox::SimpleVector<velox::StringView>>();
+        for (velox::vector_size_t row = 0; row < result->size(); ++row) {
+          actual.push_back(column->valueAt(row).str());
+        }
+      }
+      EXPECT_EQ(actual, expected);
+    }
+
+    auto tablet = nimble::TabletReader::create(
+        readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+    auto section =
+        tablet->loadOptionalSection(std::string(nimble::kSchemaSection));
+    NIMBLE_CHECK(section.has_value(), "Schema not found.");
+    auto schema =
+        nimble::SchemaDeserializer::deserialize(section->content().data());
+    const auto offset =
+        schema->asRow().childAt(0)->asScalar().scalarDescriptor().offset();
+    EXPECT_EQ(tablet->stripeCount(), expectedStripeCount);
+    std::vector<std::string> symbolTables;
+    for (uint32_t stripe = 0; stripe < tablet->stripeCount(); ++stripe) {
+      auto streams = tablet->load(
+          tablet->stripeIdentifier(stripe), std::vector<uint32_t>{offset});
+      nimble::InMemoryChunkedStream chunkedStream{
+          *leafPool_, std::move(streams[0])};
+      while (chunkedStream.hasNext()) {
+        const auto chunk = chunkedStream.nextChunk();
+        EXPECT_EQ(
+            nimble::EncodingPrefix::encodingType(chunk),
+            nimble::EncodingType::Fsst);
+        symbolTables.emplace_back(
+            nimble::FsstEncoding::parseHeader(
+                chunk,
+                nimble::EncodingPrefix::prefixSize(chunk, /*useVarint=*/false))
+                .symbolTable);
+      }
+    }
+    return symbolTables;
   }
 
   void expectWriterCreationThrows(
@@ -6470,6 +6582,68 @@ TEST_F(WriterTest, cachedEncodingLayoutAcrossChunks) {
   for (const auto& layout : cached) {
     EXPECT_EQ(layout.encodingType(), cached.front().encodingType());
   }
+}
+
+TEST_F(WriterTest, fsstSymbolTableCacheAcrossChunksAndStripes) {
+  // One batch per chunk and three chunks per stripe, so the file holds chunks
+  // in two stripes.
+  constexpr int kChunkCount = 6;
+  constexpr int kChunksPerStripe = 3;
+  constexpr uint32_t kExpectedStripeCount = 2;
+  const auto chunks = makePathChunks(kChunkCount, /*numRows=*/1'000);
+
+  // Precondition: without the cache, every chunk trains its own table. Were
+  // two chunks' tables equal, the cached assertion below would be vacuous.
+  const auto trained = writeAndCaptureChunkSymbolTables(
+      chunks, fsstChunkOptions(kChunksPerStripe), kExpectedStripeCount);
+  ASSERT_EQ(trained.size(), static_cast<size_t>(kChunkCount));
+  ASSERT_NE(trained[0], trained[1]);
+
+  // With the cache, every chunk of both stripes stores the first chunk's
+  // table.
+  auto options = fsstChunkOptions(kChunksPerStripe);
+  options.enableFsstSymbolTableCache = true;
+  const auto cached = writeAndCaptureChunkSymbolTables(
+      chunks, std::move(options), kExpectedStripeCount);
+  ASSERT_EQ(cached.size(), static_cast<size_t>(kChunkCount));
+  for (const auto& symbolTable : cached) {
+    EXPECT_EQ(symbolTable, cached.front());
+  }
+}
+
+TEST_F(WriterTest, fsstSymbolTableCacheSkipsSharedDictionaryStreams) {
+  // One batch per stripe, so each stripe holds one chunk of the stream.
+  constexpr int kStripeCount = 3;
+  const auto stripes = makePathChunks(kStripeCount, /*numRows=*/1'000);
+
+  // Precondition: without a shared dictionary, every stripe stores the first
+  // stripe's table.
+  auto cacheOptions = fsstChunkOptions(/*chunksPerStripe=*/1);
+  cacheOptions.enableFsstSymbolTableCache = true;
+  const auto cached = writeAndCaptureChunkSymbolTables(
+      stripes, std::move(cacheOptions), kStripeCount);
+  ASSERT_EQ(cached.size(), static_cast<size_t>(kStripeCount));
+  for (const auto& symbolTable : cached) {
+    ASSERT_EQ(symbolTable, cached.front());
+  }
+
+  // Nearly every path is distinct, so each stripe rejects its shared
+  // dictionary and encodes its values with FSST directly. A stream that a
+  // shared dictionary encodes keeps no table, so each stripe trains its own.
+  auto options = fsstChunkOptions(/*chunksPerStripe=*/1);
+  options.enableFsstSymbolTableCache = true;
+  options.experimentalSharedDictionaryEncoding =
+      nimble::SharedDictionaryEncodingConfig::builder()
+          .addColumnDictionary(
+              "c0",
+              nimble::SharedDictionaryConfig{
+                  .scope = nimble::SharedDictionaryScope::Stripe})
+          .build();
+  const auto trained = writeAndCaptureChunkSymbolTables(
+      stripes, std::move(options), kStripeCount);
+  ASSERT_EQ(trained.size(), static_cast<size_t>(kStripeCount));
+  EXPECT_NE(trained[0], trained[1]);
+  EXPECT_NE(trained[1], trained[2]);
 }
 
 TEST_F(WriterTest, cachedEncodingLayoutMultiType) {

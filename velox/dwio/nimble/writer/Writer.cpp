@@ -49,6 +49,7 @@
 #include "velox/dwio/nimble/common/SchemaTypes.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryCatalog.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
@@ -786,12 +787,19 @@ class WriterStreamContext : public StreamContext {
     sharedDictionaryWriter_ = std::move(writer);
   }
 
+  // FSST symbol table kept across this stream's chunks when
+  // WriterOptions::enableFsstSymbolTableCache is set. Empty otherwise.
+  FsstSymbolTableCache& fsstSymbolTableCache() {
+    return fsstSymbolTableCache_;
+  }
+
  private:
   bool isNullStream_{false};
   std::vector<offset_size> flatMapValueStreamOffsets_;
   std::optional<EncodingLayout> encoding_;
   std::optional<SharedDictionaryConfig> sharedDictionaryConfig_;
   mutable std::unique_ptr<SharedDictionaryWriter> sharedDictionaryWriter_;
+  FsstSymbolTableCache fsstSymbolTableCache_;
 };
 
 // Context attached to one FlatMap TypeBuilder node. It carries the per-key
@@ -1180,7 +1188,8 @@ std::string_view encode(
     Buffer& buffer,
     velox::BufferPool* encodingScratchBufferPool,
     EncodingBufferPool* encodingBufferPool,
-    const StreamData& streamData) {
+    const StreamData& streamData,
+    FsstSymbolTableCache* fsstSymbolTableCache) {
   NIMBLE_DCHECK_EQ(
       streamData.data().size() % sizeof(T),
       0,
@@ -1210,6 +1219,7 @@ std::string_view encode(
 
   auto encodingOptions = makeEncodingOptions(
       context.options(), encodingScratchBufferPool, encodingBufferPool);
+  encodingOptions.fsstSymbolTableCache = fsstSymbolTableCache;
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::Writer::encode", &encodingOptions);
 
@@ -1236,7 +1246,8 @@ std::string_view encodeWithFallback(
     Buffer& buffer,
     velox::BufferPool* encodingScratchBufferPool,
     EncodingBufferPool* encodingBufferPool,
-    const StreamData& streamData) {
+    const StreamData& streamData,
+    FsstSymbolTableCache* fsstSymbolTableCache) {
   NIMBLE_CHECK_NOT_NULL(
       encodingLayout,
       "encodeWithFallback requires a saved encoding layout to replay.");
@@ -1247,7 +1258,8 @@ std::string_view encodeWithFallback(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        fsstSymbolTableCache);
   } catch (const std::exception&) {
     // A saved layout can fail to apply to this chunk's data in ways beyond a
     // clean IncompatibleEncoding, so retry on any error rather than keying
@@ -1258,7 +1270,8 @@ std::string_view encodeWithFallback(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        fsstSymbolTableCache);
   }
 }
 
@@ -1306,6 +1319,17 @@ std::string_view encodeStreamTyped(
       streamData.descriptor().context<WriterStreamContext>();
   const bool hasDictionary = hasDictionaryConfig(streamData);
 
+  // A string stream keeps one FSST symbol table across its chunks, in all
+  // stripes, when the writer option is on, unless a shared dictionary encodes
+  // the stream.
+  FsstSymbolTableCache* symbolTableCache{nullptr};
+  if constexpr (std::is_same_v<T, std::string_view>) {
+    if (!hasDictionary && context.options().enableFsstSymbolTableCache) {
+      symbolTableCache =
+          &streamContext(streamData.descriptor()).fsstSymbolTableCache();
+    }
+  }
+
   // Replay an externally provided (EncodingLayoutTree) or previously captured
   // layout, falling back to a fresh selection if it no longer fits the data.
   // TODO: Replace the exception-based best-effort replay in encodeWithFallback
@@ -1318,7 +1342,8 @@ std::string_view encodeStreamTyped(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        symbolTableCache);
   }
 
   // No layout to replay: run a fresh selection.
@@ -1328,7 +1353,8 @@ std::string_view encodeStreamTyped(
       buffer,
       encodingScratchBufferPool,
       encodingBufferPool,
-      streamData);
+      streamData,
+      symbolTableCache);
 
   // Cache the data layout from this first encode so later chunks/stripes replay
   // it, skipping the full selection cascade. EncodingLayoutCapture::capture()
