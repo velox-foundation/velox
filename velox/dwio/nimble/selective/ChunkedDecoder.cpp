@@ -16,6 +16,8 @@
 
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
+#include "velox/common/base/Counters.h"
+#include "velox/common/base/StatsReporter.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
@@ -169,6 +171,10 @@ bool ChunkedDecoder::ensureInput(int size) {
     }
     inputSize_ += len;
   }
+  if (unreportedInputCopyBytes_ > 0) {
+    RECORD_METRIC_VALUE(kMetricNimbleInputCopyBytes, unreportedInputCopyBytes_);
+    unreportedInputCopyBytes_ = 0;
+  }
   return true;
 }
 
@@ -182,6 +188,7 @@ bool ChunkedDecoder::ensureInputIncremental_hack(int size, const char*& pos) {
 }
 
 void ChunkedDecoder::countInputCopy(int64_t bytes) {
+  unreportedInputCopyBytes_ += bytes;
   if (decodingStats_ != nullptr) {
     decodingStats_->inputCopyBytes.increment(bytes);
   }

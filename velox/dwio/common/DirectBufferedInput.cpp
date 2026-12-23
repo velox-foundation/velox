@@ -23,6 +23,8 @@
 #include <folly/container/F14Map.h>
 #include <folly/io/Cursor.h>
 
+#include "velox/common/base/Counters.h"
+#include "velox/common/base/StatsReporter.h"
 #include "velox/common/memory/Allocation.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/DirectInputStream.h"
@@ -106,6 +108,7 @@ std::vector<ChargedIOBuf> readChargedIOBufs(
   folly::F14FastMap<const uint8_t*, std::shared_ptr<const ExternalMemoryCharge>>
       bufferCharges;
   std::vector<ChargedIOBuf> result(regions.size());
+  uint64_t keptBytes = 0;
   for (size_t i = 0; i < regions.size(); ++i) {
     VELOX_CHECK_EQ(
         iobufs[i].computeChainDataLength(),
@@ -116,6 +119,7 @@ std::vector<ChargedIOBuf> readChargedIOBufs(
     do {
       if (segment->length() > 0) {
         ioStats.zeroCopySegmentBytes().increment(segment->length());
+        keptBytes += segment->length();
       }
       if (segment->capacity() > 0) {
         auto& charge = bufferCharges[segment->buffer()];
@@ -130,6 +134,9 @@ std::vector<ChargedIOBuf> readChargedIOBufs(
       segment = segment->next();
     } while (segment != &iobufs[i]);
     result[i].data = std::move(iobufs[i]);
+  }
+  if (keptBytes > 0) {
+    RECORD_METRIC_VALUE(kMetricZeroCopySegmentBytes, keptBytes);
   }
   return result;
 }

@@ -999,6 +999,9 @@ class ChunkedDecoder {
   const char* inputData_{nullptr};
   // Number of bytes remaining in the input buffer starting from inputData_.
   int64_t inputSize_{0};
+  // Bytes copied by the current ensureInput() call, exported as one metric
+  // value when it returns, since each export allocates and looks up the key.
+  int64_t unreportedInputCopyBytes_{0};
   velox::BufferPtr inputBuffer_;
   velox::BufferPtr decompressed_;
   velox::BufferPtr nullableValues_;

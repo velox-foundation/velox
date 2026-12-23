@@ -19,6 +19,7 @@
 #include <functional>
 
 #include <fmt/core.h>
+#include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/ManualExecutor.h>
 #include <folly/io/IOBuf.h>
@@ -26,7 +27,9 @@
 #include <gtest/gtest.h>
 #include <thread>
 
+#include "velox/common/base/Counters.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/base/tests/StatsReporterUtils.h"
 #include "velox/common/caching/FileIds.h"
 #include "velox/common/file/tests/TestUtils.h"
 #include "velox/common/io/IoStatistics.h"
@@ -1846,6 +1849,40 @@ TEST_F(DirectBufferedInputTest, preloadWithoutZeroCopyHasNoReadFile) {
   EXPECT_EQ(input->preloadedReadFile(), nullptr);
   auto stream = input->enqueue({10, 100}, nullptr);
   EXPECT_EQ(getNext(*stream), content.substr(10, 100));
+}
+
+folly::Singleton<BaseStatsReporter> testReporter([]() {
+  return new facebook::velox::test::TestReporter();
+});
+
+// Zero-copy reads export the bytes they keep, slices only and not the gaps
+// between them that the buffers also hold.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsRecordMetric) {
+  constexpr uint64_t kRegionSize = 10'000;
+  constexpr uint64_t kGap = 40'000;
+  auto reporter =
+      std::dynamic_pointer_cast<facebook::velox::test::TestReporter>(
+          folly::Singleton<BaseStatsReporter>::try_get());
+  ASSERT_NE(reporter, nullptr);
+  reporter->clear();
+  BaseStatsReporter::registered = true;
+  SCOPE_EXIT {
+    BaseStatsReporter::registered = false;
+  };
+
+  const auto content = makeContent(1 << 20);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  auto first = input->enqueue({0, kRegionSize}, nullptr);
+  auto second = input->enqueue({kRegionSize + kGap, kRegionSize}, nullptr);
+  input->load(LogType::TEST);
+  EXPECT_EQ(getNext(*first), content.substr(0, kRegionSize));
+  EXPECT_EQ(getNext(*second), content.substr(kRegionSize + kGap, kRegionSize));
+
+  EXPECT_EQ(
+      reporter->counterMap[std::string(kMetricZeroCopySegmentBytes)],
+      2 * kRegionSize);
 }
 
 } // namespace
