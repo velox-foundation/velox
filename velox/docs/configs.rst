@@ -214,6 +214,22 @@ Generic Configuration
        row against the filter, so the filter should fit in the L3 cache
        with room to spare. Half the L3 size works well, for example
        16 MB on hosts with a 32 MB L3.
+   * - parquet_adaptive_bloom_filter_min_rows
+     - integer
+     - 0
+     - Experimental minimum number of rows tested per Parquet split before
+       deciding whether to bypass an eligible native join Bloom filter.
+       Zero disables adaptive bypass.
+   * - parquet_adaptive_bloom_filter_pass_percent
+     - integer
+     - 0
+     - Experimental pass percentage at or above which Parquet bypasses an
+       eligible native join Bloom filter for the rest of the split.
+       Set both sampling settings and
+       ``hash_probe_bloom_filter_pushdown_max_size`` to nonzero values.
+       Valid enabled percentages are 1 through 100. Preloaded splits always
+       use ordinary filtering. Row-group pruning and required predicates
+       continue to apply.
    * - bypass_hash_probe_bloom_filter_min_rows
      - integer
      - 0

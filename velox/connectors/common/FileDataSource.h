@@ -151,6 +151,12 @@ class FileDataSource : public DataSource {
       column_index_t outputChannel,
       const std::shared_ptr<common::Filter>& filter) override;
 
+  void addAdvisoryDynamicFilter(
+      column_index_t outputChannel,
+      const common::FilterPtr& filter,
+      uint64_t minRows,
+      uint32_t passPercent) override;
+
   uint64_t getCompletedBytes() override {
     return dataIoStats_->rawBytesRead();
   }
@@ -312,6 +318,10 @@ class FileDataSource : public DataSource {
   folly::F14FastSet<std::string> remainingFilterColumns_;
 
   std::shared_ptr<random::RandomSkipTracker> randomSkip_;
+
+  // Only regular splits opened after this binding may adapt.
+  std::optional<dwio::common::AdvisoryBloomFilterOptions> advisoryBloomFilter_;
+  bool advisoryBloomConflict_{false};
 
   /// Reusable memory for remaining filter evaluation.
   VectorPtr filterResult_;

@@ -17,6 +17,7 @@ add_executable(
   AdmissionControllerTest.cpp
   AsyncSourceTest.cpp
   BitUtilTest.cpp
+  BloomFilterBypassPolicyTest.cpp
   BloomFilterTest.cpp
   CoalesceIoTest.cpp
   ConcurrentCounterTest.cpp

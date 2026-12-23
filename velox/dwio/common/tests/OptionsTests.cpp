@@ -21,6 +21,37 @@
 using namespace ::testing;
 using namespace facebook::velox::dwio::common;
 
+TEST(OptionsTests, advisoryBloomRequiresOriginalProjectedFilter) {
+  using facebook::velox::common::BigintValuesUsingBloomFilter;
+  facebook::velox::common::ScanSpec key("key");
+  key.setProjectOut(true);
+  key.setChannel(0);
+  auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  key.setFilter(bloom);
+  AdvisoryBloomFilterOptions binding{0, bloom, 1, 100};
+  EXPECT_TRUE(binding.isEligible(key));
+
+  binding.minRows = 0;
+  EXPECT_FALSE(binding.isEligible(key));
+  binding.minRows = 1;
+  binding.passPercent = 0;
+  EXPECT_FALSE(binding.isEligible(key));
+  binding.passPercent = 101;
+  EXPECT_FALSE(binding.isEligible(key));
+  binding.passPercent = 1;
+  EXPECT_TRUE(binding.isEligible(key));
+
+  key.setProjectOut(false);
+  EXPECT_FALSE(binding.isEligible(key));
+  key.setProjectOut(true);
+  key.setFilter(std::make_shared<BigintValuesUsingBloomFilter>(1, false));
+  EXPECT_FALSE(binding.isEligible(key));
+  binding.filter =
+      std::make_shared<facebook::velox::common::BigintRange>(0, 1, false);
+  key.setFilter(binding.filter);
+  EXPECT_FALSE(binding.isEligible(key));
+}
+
 TEST(OptionsTests, defaultRowNumberColumnInfoTest) {
   // appendRowNumberColumn flag should be false by default
   RowReaderOptions rowReaderOptions;

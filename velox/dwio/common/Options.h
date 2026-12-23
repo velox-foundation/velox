@@ -270,6 +270,17 @@ class FormatSpecificOptions {
   }
 };
 
+/// Binding of an advisory dynamic filter present before the reader opens.
+struct AdvisoryBloomFilterOptions {
+  column_index_t channel;
+  velox::common::FilterPtr filter;
+  uint64_t minRows;
+  uint32_t passPercent;
+
+  /// Check the installed binding at delivery and again when the reader opens.
+  bool isEligible(const velox::common::ScanSpec& field) const;
+};
+
 /// Options for creating a RowReader.
 class RowReaderOptions {
  public:
@@ -390,6 +401,14 @@ class RowReaderOptions {
   void setRequestedType(RowTypePtr requestedType) {
     VELOX_CHECK_NULL(selector_);
     requestedType_ = std::move(requestedType);
+  }
+
+  void setAdvisoryBloomFilter(const AdvisoryBloomFilterOptions& filter) {
+    advisoryBloomFilter_ = filter;
+  }
+
+  const std::optional<AdvisoryBloomFilterOptions>& advisoryBloomFilter() const {
+    return advisoryBloomFilter_;
   }
 
   folly::Executor* ioExecutor() const {
@@ -671,6 +690,7 @@ class RowReaderOptions {
   ErrorTolerance errorTolerance_;
   std::shared_ptr<ColumnSelector> selector_;
   RowTypePtr requestedType_;
+  std::optional<AdvisoryBloomFilterOptions> advisoryBloomFilter_;
   std::shared_ptr<velox::common::MetadataFilter> metadataFilter_;
 
   // Node id for map column to a list of keys to be projected as a struct.
