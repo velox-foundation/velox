@@ -1629,7 +1629,7 @@ bool IndexLookupJoin::applyFilterOnLookupResult(InputBatchState& batch) {
   auto* rawLookupInputHitIndices = batch.ensureInputHitsWritable(pool());
   for (auto i = 0; i < numPassed; ++i) {
     rawLookupInputHitIndices[i] =
-        rawLookupInputHitIndices_[rawFilteredIndices[i]];
+        rawLookupInputHitIndices[rawFilteredIndices[i]];
 #ifdef NDEBUG
     if (i > 0) {
       VELOX_DCHECK_LE(
