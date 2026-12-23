@@ -77,6 +77,72 @@ void setFieldIdOptions(
   options.setFileColumnNamesReadAsLowerCase(false);
 }
 
+// Returns whether a row of type 'tableType' that a file stores as 'fileType'
+// reads as null when a scan reads all of its fields: whether the file lacks
+// them all, or has only fields that are rows that read as null.
+bool rowReadsAsNull(const RowType& fileType, const RowType& tableType) {
+  for (column_index_t i = 0; i < tableType.size(); ++i) {
+    const auto fileIndex = fileType.getChildIdxIfExists(tableType.nameOf(i));
+    if (!fileIndex.has_value()) {
+      continue;
+    }
+    const auto& fileChild = fileType.childAt(*fileIndex);
+    const auto& tableChild = tableType.childAt(i);
+    if (!fileChild->isRow() || !tableChild->isRow() ||
+        !rowReadsAsNull(fileChild->asRow(), tableChild->asRow())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Sets the fields of a row that Paimon Java reads as null to read as null, and
+// adds their specs to 'nullSpecs'. Paimon Java leaves out of the read of a file
+// the fields of a row that the file lacks, and reads a row with no field left
+// as null. A scan that reads no field of a row reads whether it is null, for
+// which Paimon Java reads all of its fields. 'spec' reads a row of type
+// 'tableType' from a file that stores it as 'fileType'. Returns whether the
+// row itself reads as null.
+bool setNullRowFields(
+    common::ScanSpec& spec,
+    const RowType& fileType,
+    const RowType& tableType,
+    memory::MemoryPool* pool,
+    std::vector<common::ScanSpec*>& nullSpecs) {
+  if (spec.children().empty()) {
+    return false;
+  }
+  bool readsAnyField{false};
+  bool readsField{false};
+  for (const auto& child : spec.children()) {
+    if (child->isConstant() ||
+        child->columnType() != common::ScanSpec::ColumnType::kRegular) {
+      continue;
+    }
+    readsAnyField = true;
+    const auto& name = child->fieldName();
+    const auto fileIndex = fileType.getChildIdxIfExists(name);
+    if (!fileIndex.has_value()) {
+      continue;
+    }
+    const auto& fileChild = fileType.childAt(*fileIndex);
+    const auto tableChild = tableType.findChild(name);
+    if (fileChild->isRow() && tableChild->isRow() &&
+        setNullRowFields(
+            *child, fileChild->asRow(), tableChild->asRow(), pool, nullSpecs)) {
+      child->setConstantValue(
+          BaseVector::createNullConstant(tableChild, 1, pool));
+      nullSpecs.push_back(child.get());
+      continue;
+    }
+    readsField = true;
+  }
+  if (!readsAnyField) {
+    return rowReadsAsNull(fileType, tableType);
+  }
+  return !readsField;
+}
+
 // Returns the field IDs of the columns of 'layout' of a merge read of
 // 'tableHandle': a key, sequence field or value column takes those of its table
 // column, and _SEQUENCE_NUMBER and _VALUE_KIND take their own. Primary-key
@@ -137,9 +203,50 @@ PaimonFileReader::PaimonFileReader(
           scanSpec),
       fieldIds_(std::move(fieldIds)) {}
 
+PaimonFileReader::~PaimonFileReader() {
+  baseRowReader_.reset();
+  clearNullRowFields();
+}
+
+void PaimonFileReader::prepareSplit(
+    std::shared_ptr<common::MetadataFilter> metadataFilter,
+    dwio::common::RuntimeStats& runtimeStats,
+    const folly::F14FastMap<std::string, std::string>& fileReadOps) {
+  clearNullRowFields();
+  createReader(fileReadOps);
+  if (emptySplit_) {
+    return;
+  }
+  auto rowType = getAdaptedRowType();
+  // Stats tests skip constant columns, so the rows that read as null must be
+  // set before them.
+  setNullRowFields(
+      *scanSpec_,
+      *baseReader_->rowType(),
+      *tableHandle_->dataColumns(),
+      connectorQueryCtx_->memoryPool(),
+      nullRowFieldSpecs_);
+  scanSpec_->resetCachedValues(false);
+  if (checkIfSplitIsEmpty(runtimeStats)) {
+    return;
+  }
+  createRowReader(std::move(metadataFilter), std::move(rowType), std::nullopt);
+}
+
 void PaimonFileReader::configureBaseReaderOptions() {
   connector::FileSplitReader::configureBaseReaderOptions();
   setFieldIdOptions(*tableHandle_->dataColumns(), fieldIds_, baseReaderOpts_);
+}
+
+void PaimonFileReader::clearNullRowFields() {
+  if (nullRowFieldSpecs_.empty()) {
+    return;
+  }
+  for (auto* spec : nullRowFieldSpecs_) {
+    spec->setConstantValue(nullptr);
+  }
+  nullRowFieldSpecs_.clear();
+  scanSpec_->resetCachedValues(false);
 }
 
 PaimonSplitReader::PaimonSplitReader(

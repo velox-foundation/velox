@@ -1183,22 +1183,31 @@ TEST_F(PaimonConnectorTest, appendOnlySchemaEvolution) {
 
 // Fields nested in rows, arrays and maps bind by field ID too: a renamed field
 // reads under its new name and a field added since as nulls, wherever it is
-// in its row.
+// in its row. A row whose fields that the table reads are all missing from a
+// file reads as null, as Paimon Java reads it, and filters see the null, so
+// merge reads and raw reads return the same rows.
 TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
   // The current schema renamed 'r.y' to 'r.y2' and added 'r.z' before 'r.x',
-  // renamed 'a.q' to 'a.q2' and added 'a.n', dropped 'm.u', and renamed 'm.v'
-  // to 'm.v2' and added 'm.w'.
+  // renamed 'a.q' to 'a.q2' and added 'a.n', dropped 'm.u', renamed 'm.v' to
+  // 'm.v2' and added 'm.w', and replaced the only fields of 's', 't.e' and
+  // 'b.e'.
   const Schema oldSchema{
       .rowType = ROW(
           {{"id", BIGINT()},
            {"r", ROW({{"x", BIGINT()}, {"y", VARCHAR()}})},
            {"a", ARRAY(ROW({{"p", BIGINT()}, {"q", VARCHAR()}}))},
-           {"m", MAP(VARCHAR(), ROW({{"u", BIGINT()}, {"v", VARCHAR()}}))}}),
+           {"m", MAP(VARCHAR(), ROW({{"u", BIGINT()}, {"v", VARCHAR()}}))},
+           {"s", ROW("k", BIGINT())},
+           {"t", ROW({{"e", ROW("f", BIGINT())}, {"g", BIGINT()}})},
+           {"b", ROW("e", ROW("f", BIGINT()))}}),
       .fieldIds = {
           field(1),
           field(2, {field(3), field(4)}),
           field(5, {field(-1, {field(6), field(7)})}),
           field(8, {field(-1), field(-1, {field(9), field(10)})}),
+          field(11, {field(12)}),
+          field(13, {field(14, {field(15)}), field(16)}),
+          field(25, {field(26, {field(27)})}),
       }};
   const Schema currentSchema{
       .rowType = ROW(
@@ -1206,16 +1215,22 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
            {"r", ROW({{"y2", VARCHAR()}, {"z", BIGINT()}, {"x", BIGINT()}})},
            {"a",
             ARRAY(ROW({{"q2", VARCHAR()}, {"p", BIGINT()}, {"n", BIGINT()}}))},
-           {"m", MAP(VARCHAR(), ROW({{"v2", VARCHAR()}, {"w", BIGINT()}}))}}),
+           {"m", MAP(VARCHAR(), ROW({{"v2", VARCHAR()}, {"w", BIGINT()}}))},
+           {"s", ROW("j", BIGINT())},
+           {"t", ROW({{"e", ROW("h", BIGINT())}, {"g", BIGINT()}})},
+           {"b", ROW("e", ROW("h", BIGINT()))}}),
       .fieldIds = {
           field(1),
           field(2, {field(4), field(20), field(3)}),
           field(5, {field(-1, {field(7), field(6), field(21)})}),
           field(8, {field(-1), field(-1, {field(10), field(22)})}),
+          field(11, {field(23)}),
+          field(13, {field(14, {field(24)}), field(16)}),
+          field(25, {field(26, {field(28)})}),
       }};
   const auto& rowType = currentSchema.rowType;
   const auto input = makeRowVector(
-      {"id", "r", "a", "m"},
+      {"id", "r", "a", "m", "s", "t", "b"},
       {makeFlatVector<int64_t>({1, 2}),
        makeRowVector(
            {"x", "y"},
@@ -1233,9 +1248,17 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
            makeRowVector(
                {"u", "v"},
                {makeFlatVector<int64_t>({1'000, 2'000}),
-                makeFlatVector<std::string>({"v1", "v2"})}))});
+                makeFlatVector<std::string>({"v1", "v2"})})),
+       makeRowVector({"k"}, {makeFlatVector<int64_t>({5, 6})}),
+       makeRowVector(
+           {"e", "g"},
+           {makeRowVector({"f"}, {makeFlatVector<int64_t>({7, 8})}),
+            makeFlatVector<int64_t>({70, 80})}),
+       makeRowVector(
+           {"e"},
+           {makeRowVector({"f"}, {makeFlatVector<int64_t>({17, 18})})})});
   const auto expected = makeRowVector(
-      {"id", "r", "a", "m"},
+      {"id", "r", "a", "m", "s", "t", "b"},
       {makeFlatVector<int64_t>({1, 2}),
        makeRowVector(
            {"y2", "z", "x"},
@@ -1255,10 +1278,16 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
            makeRowVector(
                {"v2", "w"},
                {makeFlatVector<std::string>({"v1", "v2"}),
-                makeNullConstant(TypeKind::BIGINT, 2)}))});
+                makeNullConstant(TypeKind::BIGINT, 2)})),
+       BaseVector::createNullConstant(ROW("j", BIGINT()), 2, pool()),
+       makeRowVector(
+           {"e", "g"},
+           {BaseVector::createNullConstant(ROW("h", BIGINT()), 2, pool()),
+            makeFlatVector<int64_t>({70, 80})}),
+       BaseVector::createNullConstant(rowType->findChild("b"), 2, pool())});
   // Rows of the current schema, which a file of that schema reads whole.
   const auto currentInput = makeRowVector(
-      {"id", "r", "a", "m"},
+      {"id", "r", "a", "m", "s", "t", "b"},
       {makeFlatVector<int64_t>({3, 4}),
        makeRowVector(
            {"y2", "z", "x"},
@@ -1278,7 +1307,15 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
            makeRowVector(
                {"v2", "w"},
                {makeFlatVector<std::string>({"v3", "v4"}),
-                makeFlatVector<int64_t>({3'000, 4'000})}))});
+                makeFlatVector<int64_t>({3'000, 4'000})})),
+       makeRowVector({"j"}, {makeFlatVector<int64_t>({9, 10})}),
+       makeRowVector(
+           {"e", "g"},
+           {makeRowVector({"h"}, {makeFlatVector<int64_t>({11, 12})}),
+            makeFlatVector<int64_t>({90, 100})}),
+       makeRowVector(
+           {"e"},
+           {makeRowVector({"h"}, {makeFlatVector<int64_t>({19, 20})})})});
   const auto ids = makeRowVector({"id"}, {makeFlatVector<int64_t>({1, 2})});
   const auto noIds =
       makeRowVector({"id"}, {makeFlatVector<int64_t>(std::vector<int64_t>{})});
@@ -1344,12 +1381,28 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
   };
   const std::vector<TestParam> testSettings{
       {"all columns", allColumnsPlan, expected},
+      {"filter on a null row",
+       makeFilteredPlan("s", std::make_unique<common::IsNull>()),
+       ids},
+      {"filter on a null row that no row passes",
+       makeFilteredPlan("s", std::make_unique<common::IsNotNull>()),
+       noIds},
+      // A filter on a row reads all of its fields, as Paimon Java reads a row
+      // that a filter takes whole. The file has fields of 'r', but none of
+      // 't.e', and of 'b' only 'b.e', which reads as null.
       {"filter on a row",
        makeFilteredPlan("r", std::make_unique<common::IsNotNull>()),
        ids},
       {"filter on a row that no row passes",
        makeFilteredPlan("r", std::make_unique<common::IsNull>()),
        noIds},
+      {"filter on a nested null row",
+       makeFilteredPlan("t.e", std::make_unique<common::IsNull>()),
+       ids},
+      {"filter on a row whose fields read as null",
+       makeFilteredPlan("b", std::make_unique<common::IsNull>()),
+       ids},
+      // The filter reads only 'r.z' of 'r', so 'r' reads as null.
       {"filter on an added nested field",
        makeFilteredPlan("r.z", std::make_unique<common::IsNull>()),
        ids},
@@ -1362,6 +1415,12 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
            std::make_unique<common::BytesValues>(
                std::vector<std::string>{"b"}, false)),
        makeRowVector({"id"}, {makeFlatVector<int64_t>({2})})},
+      {"requested nested field that the file lacks",
+       makeSubfieldPlan("r.z"),
+       makeRowVector(
+           {"id", "r"},
+           {makeFlatVector<int64_t>({1, 2}),
+            BaseVector::createNullConstant(rType, 2, pool())})},
       {"requested nested field that the file has",
        makeSubfieldPlan("r.x"),
        makeRowVector(
@@ -1395,6 +1454,7 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
           .assertResults({testData.expected});
     }
     {
+      // The rows that one file reads as null read from the next file again.
       SCOPED_TRACE(fmt::format("files of both schemas, format {}", format));
       exec::test::AssertQueryBuilder(allColumnsPlan)
           .split(makePaimonSplit(
@@ -1404,7 +1464,8 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
           .assertResults({expected, currentInput});
     }
     {
-      // One data source reads both splits.
+      // One data source reads both splits, so the rows that the first split
+      // reads as null read from the second split again.
       SCOPED_TRACE(fmt::format("splits of both schemas, format {}", format));
       exec::test::AssertQueryBuilder(allColumnsPlan)
           .maxDrivers(1)
