@@ -174,6 +174,17 @@ target_link_libraries(
   Folly::follybenchmark
 )
 
+add_executable(velox_hash_join_inner_benchmark HashJoinInnerBenchmark.cpp)
+
+target_link_libraries(
+  velox_hash_join_inner_benchmark
+  velox_exec
+  velox_exec_test_lib
+  velox_hash_join_benchmark_base
+  velox_vector_test_lib
+  Folly::follybenchmark
+)
+
 add_executable(velox_hash_join_prepare_join_table_benchmark HashJoinPrepareJoinTableBenchmark.cpp)
 
 target_link_libraries(
