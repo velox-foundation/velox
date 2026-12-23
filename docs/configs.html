@@ -308,6 +308,25 @@ anti joins. When set to 0, local Bloom filter probing is disabled.</p></td>
 or exceeds this value. When set to 0, the Bloom filter is bypassed
 without sampling.</p></td>
 </tr>
+<tr class="row-odd"><td><p>hash_probe_dictionary_build_max_rows</p></td>
+<td><p>integer</p></td>
+<td><p>0</p></td>
+<td><p>Maximum number of build-side rows for which hash probe outputs the
+build-side columns as dictionaries over vectors extracted once per hash
+table, instead of copying the values into every output row.  This pays
+off for a few large build-side rows matching many probe rows.  The build
+rows must also average at least
+<code class="docutils literal notranslate"><span class="pre">hash_probe_dictionary_build_min_row_bytes</span></code>.  Does not apply when
+spilling is enabled.  When set to 0, the build-side columns are always
+copied.</p></td>
+</tr>
+<tr class="row-even"><td><p>hash_probe_dictionary_build_min_row_bytes</p></td>
+<td><p>integer</p></td>
+<td><p>0</p></td>
+<td><p>Minimum average size in bytes of the build-side rows for hash probe to
+output the build-side columns as dictionaries.  See
+<code class="docutils literal notranslate"><span class="pre">hash_probe_dictionary_build_max_rows</span></code>.</p></td>
+</tr>
 <tr class="row-odd"><td><p>debug.validate_output_from_operators</p></td>
 <td><p>bool</p></td>
 <td><p>false</p></td>
