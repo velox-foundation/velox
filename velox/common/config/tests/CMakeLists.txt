@@ -19,3 +19,16 @@ target_link_libraries(
   PUBLIC Folly::folly
   PRIVATE velox_common_config GTest::gtest GTest::gtest_main
 )
+
+add_executable(velox_overriding_config_provider_test OverridingConfigProviderTest.cpp)
+add_test(velox_overriding_config_provider_test velox_overriding_config_provider_test)
+target_link_libraries(
+  velox_overriding_config_provider_test
+  PRIVATE
+    velox_overriding_config_provider
+    velox_exception
+    glog::glog
+    GTest::gmock
+    GTest::gtest
+    GTest::gtest_main
+)

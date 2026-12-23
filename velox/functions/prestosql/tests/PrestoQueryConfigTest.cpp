@@ -15,7 +15,10 @@
  */
 #include "velox/functions/prestosql/PrestoQueryConfig.h"
 
+#include <algorithm>
+
 #include <gtest/gtest.h>
+#include "velox/common/config/ConfigProperty.h"
 
 namespace facebook::velox::functions::prestosql::test {
 namespace {
@@ -37,6 +40,50 @@ TEST(PrestoQueryConfigTest, roundTrip) {
          "false"},
     });
     EXPECT_FALSE(PrestoQueryConfig{queryConfig}.arrayAggIgnoreNulls());
+  }
+
+  {
+    core::QueryConfig queryConfig({
+        {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+         "true"},
+    });
+    EXPECT_TRUE(PrestoQueryConfig{queryConfig}.ignoreTimeZoneLabel());
+  }
+
+  {
+    core::QueryConfig queryConfig({
+        {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+         "false"},
+    });
+    EXPECT_FALSE(PrestoQueryConfig{queryConfig}.ignoreTimeZoneLabel());
+  }
+}
+
+TEST(PrestoQueryConfigTest, registeredProperties) {
+  const auto& properties = PrestoQueryConfig::registeredProperties();
+  const auto it = std::ranges::find(
+      properties,
+      PrestoQueryConfig::kIgnoreTimeZoneLabel,
+      &config::ConfigProperty::name);
+  ASSERT_NE(it, properties.end());
+  EXPECT_EQ(it->type, config::ConfigPropertyType::kBoolean);
+  EXPECT_EQ(it->defaultValue, "false");
+}
+
+TEST(PrestoQueryConfigTest, defaultValues) {
+  const core::QueryConfig queryConfig{{}};
+  EXPECT_FALSE(PrestoQueryConfig{queryConfig}.arrayAggIgnoreNulls());
+  EXPECT_FALSE(PrestoQueryConfig{queryConfig}.ignoreTimeZoneLabel());
+}
+
+// Only the "presto."-qualified key is read.
+TEST(PrestoQueryConfigTest, unqualifiedTimeZoneLabelKeys) {
+  for (const auto* key :
+       {"ignore_time_zone_label",
+        "use_session_timezone_for_timestamp_with_timezone"}) {
+    SCOPED_TRACE(key);
+    core::QueryConfig queryConfig({{key, "true"}});
+    EXPECT_FALSE(PrestoQueryConfig{queryConfig}.ignoreTimeZoneLabel());
   }
 }
 

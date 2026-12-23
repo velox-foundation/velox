@@ -15,7 +15,7 @@
  */
 #pragma once
 
-#include "velox/connectors/common/FileConfigProvider.h"
+#include "velox/common/config/OverridingConfigProvider.h"
 #include "velox/connectors/common/FileConnector.h"
 #include "velox/connectors/paimon/PaimonConfig.h"
 
@@ -68,7 +68,7 @@ class PaimonConnector final : public connector::FileConnector {
 
  private:
   const std::shared_ptr<PaimonConfig> paimonConfig_;
-  connector::FileConfigProvider configProvider_;
+  config::OverridingConfigProvider configProvider_;
 };
 
 class PaimonConnectorFactory final : public ConnectorFactory {

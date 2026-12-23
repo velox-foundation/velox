@@ -27,6 +27,7 @@
 #include "velox/expression/FunctionCallToSpecialForm.h"
 #include "velox/external/tzdb/zoned_time.h"
 #include "velox/functions/FunctionRegistry.h"
+#include "velox/functions/prestosql/PrestoQueryConfig.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 #include "velox/functions/prestosql/types/TimeWithTimezoneType.h"
@@ -35,6 +36,8 @@
 
 using namespace facebook::velox;
 using namespace facebook::velox::test;
+
+using facebook::velox::functions::prestosql::PrestoQueryConfig;
 
 class DateTimeFunctionsTest : public functions::test::FunctionBaseTest {
  protected:
@@ -107,7 +110,8 @@ class DateTimeFunctionsTest : public functions::test::FunctionBaseTest {
   void useSessionZoneForRendering(const std::string& timeZone) {
     queryCtx_->testingOverrideConfigUnsafe({
         {core::QueryConfig::kSessionTimezone, timeZone},
-        {core::QueryConfig::kIgnoreTimeZoneLabel, "true"},
+        {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+         "true"},
     });
   }
 
@@ -123,7 +127,9 @@ class DateTimeFunctionsTest : public functions::test::FunctionBaseTest {
                 adjustTimestampToTimezone));
         queryCtx_->testingOverrideConfigUnsafe({
             {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
-            {core::QueryConfig::kIgnoreTimeZoneLabel, ignoreTimeZoneLabel},
+            {PrestoQueryConfig::qualify(
+                 PrestoQueryConfig::kIgnoreTimeZoneLabel),
+             ignoreTimeZoneLabel},
             {core::QueryConfig::kAdjustTimestampToTimezone,
              adjustTimestampToTimezone},
         });
@@ -1034,7 +1040,8 @@ TEST_F(DateTimeFunctionsTest, timestampWithTimezoneFieldsUseSessionZone) {
 
 TEST_F(DateTimeFunctionsTest, hourTimestampWithTimezoneGmtFallback) {
   queryCtx_->testingOverrideConfigUnsafe({
-      {core::QueryConfig::kIgnoreTimeZoneLabel, "true"},
+      {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+       "true"},
   });
 
   EXPECT_EQ(

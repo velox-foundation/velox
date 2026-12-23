@@ -34,3 +34,15 @@ velox_link_libraries(
   velox_config_property
   PUBLIC velox_enum_declare velox_enum_define velox_exception
 )
+
+velox_add_library(
+  velox_overriding_config_provider
+  OverridingConfigProvider.cpp
+  HEADERS
+  OverridingConfigProvider.h
+)
+velox_link_libraries(
+  velox_overriding_config_provider
+  PUBLIC velox_config_property
+  PRIVATE velox_exception glog::glog
+)

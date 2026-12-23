@@ -18,6 +18,7 @@
 #include "gtest/gtest.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/config/Config.h"
+#include "velox/common/config/OverridingConfigProvider.h"
 #include "velox/connectors/hive/HiveConfigProvider.h"
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/dwrf/common/Config.h"
@@ -407,7 +408,11 @@ TEST(HiveConfigTest, configProviderDefaultsAndOverrides) {
       std::unordered_map<std::string, std::string>{
           {HiveConfig::kCacheMetadata, "true"},
           {HiveConfig::kInsertExistingPartitionsBehavior, "OVERWRITE"}});
-  const HiveConfigProvider provider("hive-config", &config);
+  const config::OverridingConfigProvider provider(
+      std::make_shared<HiveConfigProvider>(),
+      config.rawConfigsBySessionKey(),
+      /*source=*/"catalog 'hive'",
+      /*fixedProperties=*/{});
   const auto properties = provider.properties();
   ASSERT_EQ(properties.size(), expected.size());
   for (size_t i = 0; i < expected.size(); ++i) {

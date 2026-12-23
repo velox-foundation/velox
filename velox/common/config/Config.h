@@ -143,6 +143,9 @@ class ConfigBase : public IConfig {
   std::unordered_map<std::string, std::string> rawConfigsWithPrefix(
       std::string_view prefix) const;
 
+  /// Returns all configs keyed by session key (see toSessionKey).
+  std::unordered_map<std::string, std::string> rawConfigsBySessionKey() const;
+
   /// Converts a session key to a config key by replacing '_' with '-'.
   static std::string toConfigKey(std::string_view sessionKey);
 

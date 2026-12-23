@@ -21,6 +21,7 @@
 #include "velox/common/base/Macros.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/lib/TimeUtils.h"
+#include "velox/functions/prestosql/PrestoQueryConfig.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
@@ -33,7 +34,8 @@ class TimestampWithTimeZoneRenderZone {
   /// each value in its stored zone otherwise.
   explicit TimestampWithTimeZoneRenderZone(const core::QueryConfig& config)
       : zoneName_(
-            config.ignoreTimeZoneLabel()
+            functions::prestosql::PrestoQueryConfig{config}
+                    .ignoreTimeZoneLabel()
                 ? std::optional<std::string>(
                       functions::getSessionTimeZoneName(config))
                 : std::nullopt) {}
