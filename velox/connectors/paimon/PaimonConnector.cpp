@@ -15,7 +15,10 @@
  */
 #include "velox/connectors/paimon/PaimonConnector.h"
 
+#include <fmt/format.h>
+
 #include "velox/common/Casts.h"
+#include "velox/connectors/common/FileConfigProvider.h"
 #include "velox/connectors/paimon/PaimonBucketFunction.h"
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
 #include "velox/connectors/paimon/PaimonDataSink.h"
@@ -35,9 +38,11 @@ PaimonConnector::PaimonConnector(
           ioExecutor),
       paimonConfig_(std::static_pointer_cast<PaimonConfig>(fileConfig_)),
       configProvider_(
-          PaimonConfig::registeredProperties(),
-          id,
-          connectorConfig().get()) {}
+          std::make_shared<connector::FileConfigProvider>(
+              PaimonConfig::registeredProperties()),
+          connectorConfig()->rawConfigsBySessionKey(),
+          /*source=*/fmt::format("catalog '{}'", id),
+          /*fixedProperties=*/{}) {}
 
 std::unique_ptr<DataSource> PaimonConnector::createDataSource(
     const RowTypePtr& outputType,

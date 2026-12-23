@@ -17,7 +17,6 @@
 #include "velox/core/QueryConfigProvider.h"
 #include <gtest/gtest.h>
 #include <algorithm>
-#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/QueryConfig.h"
 
 using namespace facebook::velox::config;
@@ -106,64 +105,6 @@ TEST_F(QueryConfigProviderTest, knownProperties) {
       getProperty(props, QueryConfig::kRpcRateLimiterHardLimit);
   EXPECT_EQ(rpcRateLimiterHardLimit.type, ConfigPropertyType::kInteger);
   EXPECT_EQ(rpcRateLimiterHardLimit.defaultValue, "-1");
-}
-
-TEST_F(QueryConfigProviderTest, overridesApplied) {
-  const QueryConfigProvider provider(
-      /*configOverrides=*/
-      {
-          {QueryConfig::kSpillEnabled, "true"},
-          {QueryConfig::kSessionTimezone, "UTC"},
-      },
-      /*fixedProperties=*/{});
-  const auto props = provider.properties();
-
-  // Overridden properties reflect config-file values.
-  EXPECT_EQ(
-      getProperty(props, QueryConfig::kSpillEnabled).defaultValue, "true");
-  EXPECT_EQ(
-      getProperty(props, QueryConfig::kSessionTimezone).defaultValue, "UTC");
-
-  // Non-overridden properties retain code defaults.
-  EXPECT_EQ(
-      getProperty(props, QueryConfig::kSessionStartTime).defaultValue, "0");
-}
-
-TEST_F(QueryConfigProviderTest, fixedProperties) {
-  // A fixed property takes its value from the config overrides, and it is the
-  // only fixed property.
-  {
-    const QueryConfigProvider provider(
-        /*configOverrides=*/{{QueryConfig::kIgnoreTimeZoneLabel, "true"}},
-        /*fixedProperties=*/{QueryConfig::kIgnoreTimeZoneLabel});
-    const auto props = provider.properties();
-
-    const auto& property =
-        getProperty(props, QueryConfig::kIgnoreTimeZoneLabel);
-    EXPECT_EQ(property.defaultValue, "true");
-    EXPECT_TRUE(property.fixed);
-    EXPECT_EQ(std::ranges::count_if(props, &ConfigProperty::fixed), 1);
-  }
-
-  // A fixed property without a config override keeps the code default.
-  {
-    const QueryConfigProvider provider(
-        /*configOverrides=*/{},
-        /*fixedProperties=*/{QueryConfig::kIgnoreTimeZoneLabel});
-    const auto props = provider.properties();
-
-    const auto& property =
-        getProperty(props, QueryConfig::kIgnoreTimeZoneLabel);
-    EXPECT_EQ(property.defaultValue, "false");
-    EXPECT_TRUE(property.fixed);
-  }
-}
-
-TEST_F(QueryConfigProviderTest, unknownFixedProperty) {
-  VELOX_ASSERT_RUNTIME_THROW(
-      QueryConfigProvider(
-          /*configOverrides=*/{}, /*fixedProperties=*/{"unknown"}),
-      "Unknown fixed query config property: unknown");
 }
 
 TEST_F(QueryConfigProviderTest, normalizePassthrough) {
