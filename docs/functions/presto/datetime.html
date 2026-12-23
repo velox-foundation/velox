@@ -184,7 +184,7 @@ deterministic functions return equal results:</p>
 <p>With session-zone semantics, both <code class="docutils literal notranslate"><span class="pre">hour</span></code> calls return the hour in
 <a class="reference internal" href="../../configs.html"><span class="doc">session_timezone</span></a>.</p>
 <p>Enable session-zone semantics with
-<a class="reference internal" href="../../configs.html"><span class="doc">ignore_time_zone_label</span></a> and
+<a class="reference internal" href="../../configs.html"><span class="doc">presto.ignore_time_zone_label</span></a> and
 register date-time functions with <code class="docutils literal notranslate"><span class="pre">ignoreTimeZoneLabel</span></code> set to true. The
 two settings apply the same semantic choice at different stages. The query
 configuration controls how deterministic functions render zoned timestamps.
@@ -211,7 +211,7 @@ argument:</p>
 <li><p>the convenience extraction functions other than <a class="reference internal" href="#millisecond" title="millisecond"><code class="xref py py-func docutils literal notranslate"><span class="pre">millisecond()</span></code></a></p></li>
 </ul>
 <p>They read the value’s instant in <code class="docutils literal notranslate"><span class="pre">zone</span></code>. The result depends only on the
-instant and <code class="docutils literal notranslate"><span class="pre">zone</span></code>, so it is the same with either <code class="docutils literal notranslate"><span class="pre">ignore_time_zone_label</span></code>
+instant and <code class="docutils literal notranslate"><span class="pre">zone</span></code>, so it is the same with either <code class="docutils literal notranslate"><span class="pre">presto.ignore_time_zone_label</span></code>
 setting and any session time zone:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">hour</span><span class="p">(</span><span class="n">TIMESTAMP</span> <span class="s1">'2027-03-14 02:30 UTC'</span><span class="p">,</span> <span class="s1">'UTC'</span><span class="p">);</span>           <span class="o">--</span> <span class="mi">2</span>
 <span class="n">SELECT</span> <span class="n">hour</span><span class="p">(</span><span class="n">TIMESTAMP</span> <span class="s1">'2027-03-14 02:30 UTC'</span><span class="p">,</span> <span class="s1">'Asia/Kolkata'</span><span class="p">);</span>  <span class="o">--</span> <span class="mi">8</span>
