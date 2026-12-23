@@ -26,6 +26,7 @@
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/memory/Allocation.h"
+#include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/DirectInputStream.h"
 
@@ -94,6 +95,7 @@ std::vector<ChargedIOBuf> readChargedIOBufs(
   std::vector<folly::IOBuf> iobufs(regions.size());
   readUs = 0;
   {
+    memory::MemoryPoolSuspendedSection suspendedSection(pool);
     MicrosecondWallTimer timer(&readUs);
     input.vread(
         regions,
@@ -542,18 +544,19 @@ void DirectBufferedInput::preload() {
         storageReadUs);
     data.iobufFile = std::make_shared<IOBufReadFile>(
         std::move(iobufs.front()), input_->getName());
-  } else {
+  } else if (fileSize_ <= kTinySize) {
+    data.tinyData.resize(fileSize_);
+    memory::MemoryPoolSuspendedSection suspendedSection(pool_);
     MicrosecondWallTimer timer(&storageReadUs);
-    if (fileSize_ <= kTinySize) {
-      data.tinyData.resize(fileSize_);
-      input_->read(data.tinyData.data(), fileSize_, 0, LogType::FILE);
-    } else {
-      const auto numPages = memory::AllocationTraits::numPages(fileSize_);
-      pool_->allocateNonContiguous(numPages, data.data);
-      std::vector<folly::Range<char*>> buffers;
-      appendRanges(data.data, fileSize_, buffers);
-      input_->read(buffers, 0, LogType::FILE);
-    }
+    input_->read(data.tinyData.data(), fileSize_, 0, LogType::FILE);
+  } else {
+    const auto numPages = memory::AllocationTraits::numPages(fileSize_);
+    pool_->allocateNonContiguous(numPages, data.data);
+    std::vector<folly::Range<char*>> buffers;
+    appendRanges(data.data, fileSize_, buffers);
+    memory::MemoryPoolSuspendedSection suspendedSection(pool_);
+    MicrosecondWallTimer timer(&storageReadUs);
+    input_->read(buffers, 0, LogType::FILE);
   }
   preloadData_.emplace(std::move(data));
   ioStatistics_->read().increment(fileSize_);
@@ -632,6 +635,7 @@ std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
 
   uint64_t usecs{0};
   {
+    memory::MemoryPoolSuspendedSection suspendedSection(pool_);
     MicrosecondWallTimer timer(&usecs);
     input_->read(buffers, requests_[0].region.offset, LogType::FILE);
   }

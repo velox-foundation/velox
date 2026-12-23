@@ -16,7 +16,9 @@
 
 #include "velox/dwio/common/DirectBufferedInput.h"
 
+#include <atomic>
 #include <functional>
+#include <optional>
 
 #include <fmt/core.h>
 #include <folly/ScopeGuard.h>
@@ -195,6 +197,28 @@ class SharedBufferIOBufReadFile : public InMemoryReadFile {
   std::function<void()> onRead_;
   mutable std::atomic_uint64_t numIOBufReads_{0};
   mutable std::atomic_uint64_t lastBufferBytes_{0};
+};
+
+// Records whether a MemoryPoolSuspendedSection of its pool is open, where an
+// operator reclaimer would suspend the calling driver.
+class SuspensionRecordingReclaimer : public MemoryReclaimer {
+ public:
+  SuspensionRecordingReclaimer() : MemoryReclaimer(/*priority=*/0) {}
+
+  void enterSuspendedSection() override {
+    ++numOpenSections_;
+  }
+
+  void leaveSuspendedSection() noexcept override {
+    --numOpenSections_;
+  }
+
+  bool suspended() const {
+    return numOpenSections_ > 0;
+  }
+
+ private:
+  std::atomic_int32_t numOpenSections_{0};
 };
 
 std::string makeContent(size_t size) {
@@ -1680,6 +1704,53 @@ TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsReserveBeforeRead) {
   first.reset();
   second.reset();
   EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// Each zero-copy IOBuf read suspends the calling driver while the file reads,
+// as copying reads do, so memory arbitration can pause its task meanwhile.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsSuspendDuringRead) {
+  constexpr uint64_t kRegionSize = 10'000;
+  const auto content = makeContent(1 << 20);
+  auto rootPool = memoryManager()->addRootPool(
+      "zeroCopyIOBufReadsSuspendDuringRead",
+      kMaxMemory,
+      MemoryReclaimer::create());
+  auto reclaimer = std::make_unique<SuspensionRecordingReclaimer>();
+  const auto* recorder = reclaimer.get();
+  auto pool = rootPool->addLeafChild(
+      "zeroCopyIOBufReadsSuspendDuringRead", true, std::move(reclaimer));
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  std::optional<bool> suspendedAtRead;
+  readFile->setOnRead([&]() { suspendedAtRead = recorder->suspended(); });
+
+  {
+    SCOPED_TRACE("preload");
+    suspendedAtRead.reset();
+    auto input = makeZeroCopyInput(readFile, pool.get(), 1 << 20);
+    input->preload();
+    EXPECT_EQ(suspendedAtRead, true);
+  }
+  {
+    SCOPED_TRACE("coalesced load");
+    suspendedAtRead.reset();
+    auto input = makeZeroCopyInput(readFile, pool.get(), 1 << 20);
+    auto first = input->enqueue({0, kRegionSize}, nullptr);
+    auto second = input->enqueue({4 * kRegionSize, kRegionSize}, nullptr);
+    input->load(LogType::TEST);
+    ASSERT_EQ(input->testingCoalescedLoads().size(), 1);
+    EXPECT_EQ(getNext(*first), content.substr(0, kRegionSize));
+    EXPECT_EQ(suspendedAtRead, true);
+  }
+  {
+    SCOPED_TRACE("stream outside a load");
+    suspendedAtRead.reset();
+    auto input = makeZeroCopyInput(readFile, pool.get(), 1 << 20);
+    auto stream = input->enqueue({0, kRegionSize}, nullptr);
+    EXPECT_EQ(getNext(*stream), content.substr(0, kRegionSize));
+    EXPECT_EQ(suspendedAtRead, true);
+  }
+  EXPECT_FALSE(recorder->suspended());
 }
 
 // A failed IOBuf read leaves nothing charged to the pool.
