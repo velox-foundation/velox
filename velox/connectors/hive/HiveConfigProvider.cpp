@@ -22,12 +22,4 @@ namespace facebook::velox::connector::hive {
 HiveConfigProvider::HiveConfigProvider()
     : connector::FileConfigProvider(HiveConfig::registeredProperties()) {}
 
-HiveConfigProvider::HiveConfigProvider(
-    const std::string& catalogName,
-    const config::ConfigBase* catalogConfig)
-    : connector::FileConfigProvider(
-          HiveConfig::registeredProperties(),
-          catalogName,
-          catalogConfig) {}
-
 } // namespace facebook::velox::connector::hive

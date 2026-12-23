@@ -233,6 +233,7 @@ velox_link_libraries(
   velox_paimon_partition_computer
   velox_file_connector
   velox_hive_connector
+  velox_overriding_config_provider
   velox_dwio_common
   velox_casts
   velox_time

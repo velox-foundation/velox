@@ -24,6 +24,7 @@
 #include "velox/connectors/hive/HivePartitionFunction.h"
 
 #include <boost/lexical_cast.hpp>
+#include <fmt/format.h>
 #include <memory>
 
 using namespace facebook::velox::exec;
@@ -39,7 +40,11 @@ HiveConnector::HiveConnector(
           std::make_shared<HiveConfig>(std::move(config)),
           ioExecutor),
       hiveConfig_(std::static_pointer_cast<HiveConfig>(fileConfig_)),
-      configProvider_(id, connectorConfig().get()) {}
+      configProvider_(
+          std::make_shared<HiveConfigProvider>(),
+          connectorConfig()->rawConfigsBySessionKey(),
+          /*source=*/fmt::format("catalog '{}'", id),
+          /*fixedProperties=*/{}) {}
 
 const config::ConfigProvider* HiveConnector::configProvider() const {
   return &configProvider_;
