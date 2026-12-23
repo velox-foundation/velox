@@ -22,6 +22,7 @@
 #include "velox/functions/lib/TimeUtils.h"
 #include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
+#include "velox/functions/sparksql/TimestampAdd.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -1225,13 +1226,22 @@ struct TimestampAddFunction {
   }
 
   template <typename TInput>
-  FOLLY_ALWAYS_INLINE void call(
+  FOLLY_ALWAYS_INLINE Status call(
       out_type<TTimestamp>& result,
-      const arg_type<Varchar>& /*unitString*/,
+      const arg_type<Varchar>& unitString,
       const TInput value,
       const arg_type<TTimestamp>& timestamp) {
-    const auto unit = unit_.value();
-    result = addToTimestamp(unit, value, timestamp, sessionTimeZone_);
+    const auto sum =
+        timestampAdd(unit_.value(), value, timestamp, sessionTimeZone_);
+    SPARK_USER_RETURN(
+        kDatetimeOverflow,
+        !sum.has_value(),
+        "Datetime operation overflow: add {} {} to {}",
+        value,
+        unitString,
+        timestamp.toString());
+    result = sum.value();
+    return Status::OK();
   }
 
  private:
