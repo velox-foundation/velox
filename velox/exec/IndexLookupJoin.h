@@ -117,7 +117,9 @@ class IndexLookupJoin : public Operator {
     // a mutable pointer. If the buffer is already mutable, returns it directly.
     // Otherwise, creates a new writable buffer by copying the existing data and
     // returns a pointer to the new buffer. This is needed when filters or null
-    // key handling requires modifying the input hit indices.
+    // key handling requires modifying the input hit indices. Replacing the
+    // buffer can free the old one, so callers read the hits through the
+    // returned pointer.
     vector_size_t* ensureInputHitsWritable(memory::MemoryPool* pool);
   };
 
