@@ -3954,7 +3954,8 @@ using EqualIndexLookupConditionPtr = std::shared_ptr<EqualIndexLookupCondition>;
 /// right side, it can only use one index column. Each index column can either
 /// be a join key or a join condition once. The table scan node of the right
 /// input is translated to a connector::IndexSource within
-/// exec::IndexLookupJoin. Only INNER and LEFT joins are supported.
+/// exec::IndexLookupJoin. Supports inner, left, left semi filter, left semi
+/// project and anti joins.
 ///
 /// Take the following query for example, 't' is left table, 'u' is the right
 /// table with indexed columns. 'sid' is the join keys. 'u.event_type in
@@ -3980,8 +3981,7 @@ using EqualIndexLookupConditionPtr = std::shared_ptr<EqualIndexLookupCondition>;
 ///
 class IndexLookupJoinNode : public AbstractJoinNode {
  public:
-  /// @param joinType Specifies the lookup join type. Only INNER and LEFT joins
-  /// are supported.
+  /// @param joinType Specifies the lookup join type. See isSupported().
   /// @param leftKeys Left side join keys used for index lookup.
   /// @param rightKeys Right side join keys that form the index prefix.
   /// @param joinConditions Additional conditions for index lookup that can't
@@ -3990,9 +3990,9 @@ class IndexLookupJoinNode : public AbstractJoinNode {
   /// the right side.sides
   /// @param filter Additional filter to apply on join results. This supports
   /// filters that can't be converted into join conditions.
-  /// @param hasMarker if true, the output type includes a boolean
-  /// column at the end to indicate if a join output row has a match or not.
-  /// This only applies for left join.
+  /// @param hasMarker Specifies whether the last output column is a boolean
+  /// indicating a match. Required for left semi project joins, optional for
+  /// left joins and invalid for other join types.
   /// @param forwardedProbeColumns Probe-side columns that the operator must
   /// include in the connector's lookup input vector even when no join key or
   /// join condition references them. Connectors that need per-row probe
@@ -4063,7 +4063,8 @@ class IndexLookupJoinNode : public AbstractJoinNode {
       return *this;
     }
 
-    /// Set whether to include a marker column for left joins.
+    /// Sets the match marker for a left or left semi project join. Left semi
+    /// project joins require the marker.
     Builder& hasMarker(bool hasMarker) {
       hasMarker_ = hasMarker;
       return *this;
@@ -4152,7 +4153,8 @@ class IndexLookupJoinNode : public AbstractJoinNode {
     return "IndexLookupJoin";
   }
 
-  /// Returns whether this node includes a marker column for left joins.
+  /// Returns whether the output includes the match marker. Left semi project
+  /// joins always include it, and left joins may include it.
   bool hasMarker() const {
     return hasMarker_;
   }
@@ -4182,7 +4184,7 @@ class IndexLookupJoinNode : public AbstractJoinNode {
   /// sides and exactly one index column from the right side.
   const std::vector<IndexLookupConditionPtr> joinConditions_;
 
-  /// Whether to include a marker column for left joins to indicate matches.
+  // Marks matches for left semi project joins and optionally for left joins.
   const bool hasMarker_;
 
   /// Optional flag to control whether to split output batches. When set,
