@@ -4139,10 +4139,8 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadCompositeKeys) {
   }
 }
 
-// DWRF and Parquet readers can read file column names as lowercase, while
-// Nimble readers keep them as written. The merge finds the sequence number and
-// row kind columns of each file, also when the files of a split differ in
-// format.
+// Merge mixed-format splits by field ID even when the session requests
+// lowercase column names and enables the selective Nimble reader.
 TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadLowerCaseColumnNames) {
   const auto rowType = ROW({"id", "value"}, BIGINT());
   const auto older = makeRowVector(
@@ -4192,6 +4190,10 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadLowerCaseColumnNames) {
         .connectorSessionProperty(
             kPaimonConnectorId,
             connector::FileConfig::kFileColumnNamesReadAsLowerCaseSession,
+            "true")
+        .connectorSessionProperty(
+            kPaimonConnectorId,
+            connector::FileConfig::kSelectiveNimbleReaderEnabledSession,
             "true")
         .split(makePaimonSplit(
             dataFiles,
