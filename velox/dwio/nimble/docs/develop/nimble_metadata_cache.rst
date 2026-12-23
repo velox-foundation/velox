@@ -567,7 +567,9 @@ Write Order Example
     [StripeGroup 1] [ChunkStats 1] [ClusterIndex 1] [StrideIndex 1]
 
     [ChunkStats root]         ← pointers to ChunkStats 0, 1
-    [ClusterIndex root]       ← pointers to ClusterIndex 0, 1
+    [ClusterIndex bloom filter]
+                              ← optional, over every key
+    [ClusterIndex root]       ← pointers to ClusterIndex 0, 1 and bloom filter
     [StrideIndex root]        ← pointers to StrideIndex 0, 1
     [Stripes blob]            ← row counts, offsets for all 121 stripes
     [Footer]                  ← pointers to everything above
@@ -746,6 +748,15 @@ Lazy Path
                      decompress -> block cache
 
       result stored in stripeGroupCache_ as a weak ptr
+
+    ClusterIndexBase::maybeLoadBloomFilter()
+      no bloom filter in the file, or already loaded?
+        yes -> return            // zero IO, zero cache lookup
+        no  -> CachedMetadataInput::load([ClusterIndex bloom filter])
+
+      called by point lookups, and at open with preloadIndex
+      result kept as long as the index
+      range scans never load it
 
 8 Cache Write / Read Path Asymmetry
 -----------------------------------
