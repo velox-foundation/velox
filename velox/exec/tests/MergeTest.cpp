@@ -869,8 +869,7 @@ TEST_F(MergeTest, localMergeSourceCloseUnblocksProducer) {
   const auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
 
   ContinueFuture future = ContinueFuture::makeEmpty();
-  ASSERT_EQ(
-      source->enqueue(data, &future), BlockingReason::kWaitForConsumer);
+  ASSERT_EQ(source->enqueue(data, &future), BlockingReason::kWaitForConsumer);
   ASSERT_FALSE(future.isReady());
 
   source->close();
