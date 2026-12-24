@@ -152,7 +152,14 @@ type_list_opt_names : type_list_opt_names COMMA named_type   { $1.names.push_bac
 named_type : type_single_word        { $$ = std::make_pair("", $1); }
            | field_name special_type { $$ = std::make_pair($1, $2); }
            | type_with_spaces        { $$ = facebook::velox::functions::prestosql::inferTypeWithSpaces($1, false); }
-           | QUOTED_ID type          { $1.erase(0, 1); $1.pop_back(); $$ = std::make_pair($1, $2); }  // Remove the quotes.
+           | QUOTED_ID type          { $1.erase(0, 1);
+                                       $1.pop_back();
+                                       size_t pos = 0;
+                                       while ((pos = $1.find("\"\"", pos)) != std::string::npos) {
+                                           $1.replace(pos, 2, "\"");
+                                           ++pos;
+                                       }
+                                       $$ = std::make_pair($1, $2); }
            ;
 
 /*
