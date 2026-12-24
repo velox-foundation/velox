@@ -240,6 +240,15 @@ node **FOO**.
   :width: 600
   :align: center
 
+When constant folding is enabled, the compiler also simplifies IF, SWITCH and
+simple CASE expressions. It removes the trailing (condition, then clause) pairs
+whose then clause is the same expression as the else clause. These pairs
+return the else value whether their conditions are true or not. Their
+conditions are not evaluated, so their errors are not raised. For example,
+**if(c0 > 10, c1, c1)** becomes **c1**.
+
+Pairs whose values can't be compared, such as lambdas, are kept.
+
 Expression Metadata
 ```````````````````
 
