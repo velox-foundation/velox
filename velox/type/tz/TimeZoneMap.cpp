@@ -84,13 +84,8 @@ TTimeZoneDatabase buildTimeZoneDatabase(
     std::unique_ptr<TimeZone> timeZonePtr;
 
     if (entry.first == 0) {
-      if (hasTimeZoneDatabase()) {
-        timeZonePtr = std::make_unique<TimeZone>(
-            "UTC", entry.first, locateZoneImpl("UTC"));
-      } else {
-        timeZonePtr = std::make_unique<TimeZone>(
-            "UTC", entry.first, std::chrono::minutes{0});
-      }
+      timeZonePtr = std::make_unique<TimeZone>(
+          "UTC", entry.first, std::chrono::minutes{0});
     } else if (entry.first <= 1680) {
       timeZonePtr = std::make_unique<TimeZone>(
           entry.second, entry.first, getTimeZoneOffset(entry.first));
@@ -346,35 +341,36 @@ std::string getName(
     TimeZone::milliseconds timestamp,
     TimeZone::TChoose choose,
     const tzdb::time_zone* tz,
+    const TimeZoneNames* names,
     const std::string& timeZoneName) {
   validateRange(date::sys_time<TimeZone::milliseconds>(timestamp));
 
-  // Time zone offsets only have one name.
-  if (tz == nullptr) {
+  // An offset zone without an entry in the table, such as "+05:30", is named
+  // by its offset.
+  if (tz == nullptr && names == nullptr) {
     return timeZoneName;
   }
 
-  static const auto& timeZoneNames = getTimeZoneNames();
-  auto it = timeZoneNames.find(timeZoneName);
-
   VELOX_CHECK(
-      it != timeZoneNames.end(),
+      names != nullptr,
       "Unable to find short name for time zone: {}",
       timeZoneName);
 
   // According to the documentation this is how to determine if DST applies to
-  // a given timestamp in a given time zone.
+  // a given timestamp in a given time zone. An offset zone has no DST.
   // https://howardhinnant.github.io/date/tz.html#sys_info
-  date::local_time<TimeZone::milliseconds> timePoint{timestamp};
-  bool isDst = getZonedTime(tz, timePoint, choose).get_info().save !=
-      std::chrono::minutes(0);
+  bool isDst = false;
+  if (tz != nullptr) {
+    date::local_time<TimeZone::milliseconds> timePoint{timestamp};
+    isDst = getZonedTime(tz, timePoint, choose).get_info().save !=
+        std::chrono::minutes(0);
+  }
 
   if constexpr (isLongName) {
-    return isDst ? it->second.daylightTimeLongName
-                 : it->second.standardTimeLongName;
+    return isDst ? names->daylightTimeLongName : names->standardTimeLongName;
   } else {
-    return isDst ? it->second.daylightTimeAbbreviation
-                 : it->second.standardTimeAbbreviation;
+    return isDst ? names->daylightTimeAbbreviation
+                 : names->standardTimeAbbreviation;
   }
 }
 } // namespace
@@ -504,28 +500,6 @@ TimeZone::milliseconds TimeZone::to_local(
   return toLocalImpl(timestamp, tz_, offset_);
 }
 
-TimeZone::seconds TimeZone::correct_nonexistent_time(
-    TimeZone::seconds timestamp) const {
-  // For a time point outside the supported range, evaluating the DST rules of
-  // the zone can run without end.
-  validateRange(date::sys_time<seconds>{timestamp});
-
-  // If this is an offset time zone.
-  if (tz_ == nullptr) {
-    return timestamp;
-  }
-
-  const auto localInfo = tz_->get_info(date::local_time<seconds>{timestamp});
-
-  if (localInfo.result != tzdb::local_info::nonexistent) {
-    return timestamp;
-  }
-
-  const auto adjustment = localInfo.second.offset - localInfo.first.offset;
-
-  return timestamp + adjustment;
-}
-
 TimeZone::seconds TimeZone::toLocalChecked(TimeZone::seconds timestamp) const {
   try {
     return to_local(timestamp);
@@ -562,14 +536,43 @@ TimeZone::seconds TimeZone::toSysChecked(TimeZone::seconds timestamp) const {
 std::string TimeZone::getShortName(
     TimeZone::milliseconds timestamp,
     TimeZone::TChoose choose) const {
-  return getName<false>(timestamp, choose, tz_, timeZoneName_);
+  return getName<false>(timestamp, choose, tz_, names_, timeZoneName_);
 }
 
 std::string TimeZone::getLongName(
     TimeZone::milliseconds timestamp,
     TimeZone::TChoose choose) const {
-  return getName<true>(timestamp, choose, tz_, timeZoneName_);
+  return getName<true>(timestamp, choose, tz_, names_, timeZoneName_);
 }
+
+namespace {
+// Returns the names table entry for 'timeZoneName', or nullptr if it has none.
+const TimeZoneNames* findNames(std::string_view timeZoneName) {
+  const auto& timeZoneNames = getTimeZoneNames();
+  auto it = timeZoneNames.find(std::string(timeZoneName));
+  return it == timeZoneNames.end() ? nullptr : &it->second;
+}
+} // namespace
+
+TimeZone::TimeZone(
+    std::string_view timeZoneName,
+    int16_t timeZoneID,
+    const tzdb::time_zone* tz)
+    : tz_(tz),
+      offset_(0),
+      timeZoneName_(timeZoneName),
+      timeZoneID_(timeZoneID),
+      names_(findNames(timeZoneName)) {}
+
+TimeZone::TimeZone(
+    std::string_view timeZoneName,
+    int16_t timeZoneID,
+    std::chrono::minutes offset)
+    : tz_(nullptr),
+      offset_(offset),
+      timeZoneName_(timeZoneName),
+      timeZoneID_(timeZoneID),
+      names_(findNames(timeZoneName)) {}
 
 // Exposed for testing only; see header for full documentation.
 std::vector<std::unique_ptr<TimeZone>> testingBuildTimeZoneDatabase(

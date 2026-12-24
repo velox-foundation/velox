@@ -74,34 +74,19 @@ TEST(TimeZoneMapTest, locateZoneUTCAlias) {
 }
 
 TEST(TimeZoneMapTest, utcAsOffsetTimezone) {
-  {
-    const auto* tz = locateZone("UTC");
-    ASSERT_NE(tz, nullptr);
-    EXPECT_NE(tz->tz(), nullptr);
-    EXPECT_FALSE(tz->offset().has_value());
-  }
+  const auto* tz = locateZone("UTC");
+  ASSERT_NE(tz, nullptr);
+  EXPECT_EQ(tz->tz(), nullptr);
+  ASSERT_TRUE(tz->offset().has_value());
+  EXPECT_EQ(0, tz->offset()->count());
 
-  {
-    TimeZone tz("UTC", 0, minutes(0));
-    EXPECT_EQ("UTC", tz.name());
-    EXPECT_EQ(0, tz.id());
-    EXPECT_EQ(tz.tz(), nullptr);
-    ASSERT_TRUE(tz.offset().has_value());
-    EXPECT_EQ(0, tz.offset()->count());
-
-    EXPECT_EQ(0, tz.to_sys(seconds{0}).count());
-    EXPECT_EQ(0, tz.to_local(seconds{0}).count());
-    EXPECT_EQ(1'000'000, tz.to_sys(seconds{1'000'000}).count());
-    EXPECT_EQ(1'000'000, tz.to_local(seconds{1'000'000}).count());
-
-    EXPECT_EQ("UTC", tz.getShortName(milliseconds{0}));
-    EXPECT_EQ("UTC", tz.getLongName(milliseconds{0}));
-  }
+  EXPECT_EQ(1'000'000, tz->to_sys(seconds{1'000'000}).count());
+  EXPECT_EQ(1'000'000, tz->to_local(seconds{1'000'000}).count());
 }
 
 TEST(TimeZoneMapTest, buildTimeZoneDatabase) {
   const std::vector<std::pair<int16_t, std::string>> input = {
-      {0, "UTC"},
+      {0, "+00:00"},
       {1, "-14:00"},
       {1680, "+14:00"},
       {1720, "Africa/Maseru"},
@@ -110,12 +95,13 @@ TEST(TimeZoneMapTest, buildTimeZoneDatabase) {
   const auto database = testingBuildTimeZoneDatabase(input);
   ASSERT_EQ(database.size(), 1721);
 
-  // UTC is tzdb-backed: tz() is non-null and offset() is empty.
+  // UTC is a fixed-offset zone: tz() is null and offset() is zero.
   ASSERT_NE(database[0], nullptr);
   EXPECT_EQ("UTC", database[0]->name());
   EXPECT_EQ(0, database[0]->id());
-  EXPECT_NE(nullptr, database[0]->tz());
-  EXPECT_FALSE(database[0]->offset().has_value());
+  EXPECT_EQ(nullptr, database[0]->tz());
+  ASSERT_TRUE(database[0]->offset().has_value());
+  EXPECT_EQ(0, database[0]->offset()->count());
 
   // Fixed-offset zones are offset-based.
   ASSERT_NE(database[1], nullptr);
@@ -133,7 +119,7 @@ DEBUG_ONLY_TEST(TimeZoneMapTest, buildTimeZoneDatabaseNoTzdb) {
   TestValue::enable();
 
   const std::vector<std::pair<int16_t, std::string>> input = {
-      {0, "UTC"},
+      {0, "+00:00"},
       {1, "-14:00"},
       {1680, "+14:00"},
       {1720, "Africa/Maseru"},
@@ -146,15 +132,11 @@ DEBUG_ONLY_TEST(TimeZoneMapTest, buildTimeZoneDatabaseNoTzdb) {
   const auto database = testingBuildTimeZoneDatabase(input);
   ASSERT_EQ(database.size(), 1721);
 
-  // UTC falls back to a fixed-offset TimeZone (tz()==nullptr, offset==0).
+  // Fixed-offset zones, UTC included, are still present.
   ASSERT_NE(database[0], nullptr);
   EXPECT_EQ("UTC", database[0]->name());
-  EXPECT_EQ(0, database[0]->id());
-  EXPECT_EQ(nullptr, database[0]->tz());
-  ASSERT_TRUE(database[0]->offset().has_value());
-  EXPECT_EQ(0, database[0]->offset()->count());
-
-  // Fixed-offset zones are still present.
+  EXPECT_EQ(
+      "Coordinated Universal Time", database[0]->getLongName(milliseconds{0}));
   ASSERT_NE(database[1], nullptr);
   EXPECT_EQ("-14:00", database[1]->name());
   ASSERT_NE(database[1680], nullptr);
@@ -255,43 +237,70 @@ TEST(TimeZoneMapTest, timePointBoundary) {
   VELOX_ASSERT_THROW(
       tz->to_sys(seconds{std::numeric_limits<int64_t>::max()}),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
-}
 
-TEST(TimeZoneMapTest, correctNonexistentTime) {
-  using namespace date;
-
-  const auto* tz = locateZone("America/Los_Angeles");
-  EXPECT_NE(tz, nullptr);
-
-  // 2021-03-14 02:30 doesn't exist in Los Angeles: clocks go from 02:00 to
-  // 03:00. It moves to 03:30. A time that exists is returned as is.
-  const auto gapStart =
-      seconds(sys_days{year(2021) / 3 / 14}.time_since_epoch());
-  EXPECT_EQ(
-      gapStart + hours(3) + minutes(30),
-      tz->correct_nonexistent_time(gapStart + hours(2) + minutes(30)));
-  EXPECT_EQ(
-      gapStart + hours(4), tz->correct_nonexistent_time(gapStart + hours(4)));
-
-  // Time points just outside the supported range throw.
+  // Time points just outside the supported range throw in a named zone too.
+  const auto* laZone = locateZone("America/Los_Angeles");
   VELOX_ASSERT_THROW(
-      tz->correct_nonexistent_time(
-          seconds{std::numeric_limits<int64_t>::max() / 1000 + 1}),
+      laZone->to_sys(
+          seconds{std::numeric_limits<int64_t>::max() / 1000 + 1},
+          TimeZone::TChoose::kEarliest),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
   VELOX_ASSERT_THROW(
-      tz->correct_nonexistent_time(
-          seconds{std::numeric_limits<int64_t>::min() / 1000 - 1}),
+      laZone->to_sys(
+          seconds{std::numeric_limits<int64_t>::min() / 1000 - 1},
+          TimeZone::TChoose::kEarliest),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
 
   // Time points past year INT32_MAX, in both directions, throw too.
   const seconds pastMaxYear{
       int64_t{std::numeric_limits<int32_t>::max()} * 366 * 86400};
   VELOX_ASSERT_THROW(
-      tz->correct_nonexistent_time(pastMaxYear),
+      laZone->to_sys(pastMaxYear, TimeZone::TChoose::kEarliest),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
   VELOX_ASSERT_THROW(
-      tz->correct_nonexistent_time(-pastMaxYear),
+      laZone->to_sys(-pastMaxYear, TimeZone::TChoose::kEarliest),
       "Timepoint is outside of supported timestamp seconds since epoch range:");
+}
+
+TEST(TimeZoneMapTest, toSysNonexistentOrAmbiguous) {
+  using namespace date;
+
+  const auto* tz = locateZone("America/Los_Angeles");
+  ASSERT_NE(tz, nullptr);
+
+  // 2021-03-14 02:30 doesn't exist in Los Angeles: clocks go from 02:00 PST to
+  // 03:00 PDT. With either choice it moves forward by the gap, to 03:30 PDT.
+  const auto springForward =
+      seconds(sys_days{year(2021) / 3 / 14}.time_since_epoch());
+  const auto gapTime = springForward + hours(2) + minutes(30);
+  const auto gapTimeUtc = springForward + hours(10) + minutes(30);
+  EXPECT_EQ(gapTimeUtc, tz->to_sys(gapTime, TimeZone::TChoose::kEarliest));
+  EXPECT_EQ(gapTimeUtc, tz->to_sys(gapTime, TimeZone::TChoose::kLatest));
+  EXPECT_EQ(
+      milliseconds(gapTimeUtc) + milliseconds(5),
+      tz->to_sys(
+          milliseconds(gapTime) + milliseconds(5),
+          TimeZone::TChoose::kEarliest));
+
+  // 2021-11-07 01:30 happens twice: first in PDT, then an hour later in PST.
+  const auto fallBack =
+      seconds(sys_days{year(2021) / 11 / 7}.time_since_epoch());
+  const auto ambiguousTime = fallBack + hours(1) + minutes(30);
+  EXPECT_EQ(
+      fallBack + hours(8) + minutes(30),
+      tz->to_sys(ambiguousTime, TimeZone::TChoose::kEarliest));
+  EXPECT_EQ(
+      fallBack + hours(9) + minutes(30),
+      tz->to_sys(ambiguousTime, TimeZone::TChoose::kLatest));
+
+  // A time that exists once converts the same way with either choice.
+  const auto uniqueTime = springForward + hours(4);
+  EXPECT_EQ(
+      springForward + hours(11),
+      tz->to_sys(uniqueTime, TimeZone::TChoose::kEarliest));
+  EXPECT_EQ(
+      springForward + hours(11),
+      tz->to_sys(uniqueTime, TimeZone::TChoose::kLatest));
 }
 
 TEST(TimeZoneMapTest, getTimeZoneName) {
@@ -416,15 +425,6 @@ TEST(TimeZoneMapTest, offset) {
   }
 
   // Test named timezones - should return std::nullopt.
-  // Note: UTC is a named timezone with tzdb::time_zone pointer, not
-  // offset-based
-  {
-    const auto* tz = locateZone("UTC");
-    ASSERT_NE(tz, nullptr);
-    auto offset = tz->offset();
-    EXPECT_FALSE(offset.has_value());
-  }
-
   {
     const auto* tz = locateZone("America/Los_Angeles");
     ASSERT_NE(tz, nullptr);
