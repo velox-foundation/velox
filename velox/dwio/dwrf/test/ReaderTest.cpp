@@ -1066,43 +1066,31 @@ TEST_F(TestReader, testFlatmapAsStructRequiringKeyList) {
 // TODO: replace with mock
 TEST_F(TestReader, testMismatchSchemaMoreFields) {
   // file has schema: a int, b struct<a:int, b:float, c:string>, c float
-  RowReaderOptions rowReaderOpts;
-  std::shared_ptr<const RowType> requestedType =
+  const auto requestedType =
       std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse(
           "struct<a:int,b:struct<a:int,b:float,c:string>,c:float,d:string>"));
-  rowReaderOpts.select(
-      std::make_shared<ColumnSelector>(
-          requestedType, std::vector<uint64_t>{1, 2, 3}));
-  auto reader = openReader(getStructFile());
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addFieldRecursively("b", *requestedType->childAt(1), 1);
+  scanSpec->addFieldRecursively("c", *requestedType->childAt(2), 2);
+  scanSpec->addFieldRecursively("d", *requestedType->childAt(3), 3);
+  // The connector supplies constants for missing top-level columns.
+  scanSpec->childByName("d")->setConstantValue(
+      BaseVector::createNullConstant(requestedType->childAt(3), 1, pool()));
+  auto reader = openReader(getStructFile(), makeReaderOptions(scanSpec));
+  RowReaderOptions rowReaderOpts;
+  rowReaderOpts.setRequestedType(requestedType);
   auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
-  rowReader->next(1, batch);
+  VectorPtr batch = BaseVector::create(requestedType, 0, pool());
+  // Force a fresh result so unprojected children have no vector.
+  VectorPtr holder = batch;
+  ASSERT_EQ(rowReader->next(1, batch), 1);
 
-  {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
-    EXPECT_EQ(4, root->childrenSize());
-    EXPECT_EQ(1, root->size());
-    // Column 3 should be filled with NULLs
-    EXPECT_LT(0, root->childAt(3)->getNullCount().value());
-    EXPECT_TRUE(root->childAt(3)->isNullAt(0));
-    // Column 0 should be null since it's not selected
-    EXPECT_FALSE(root->childAt(0));
-  }
-
-  rowReaderOpts.setProjectSelectedType(true);
-  reader = openReader(getStructFile());
-  rowReader = reader->createRowReader(rowReaderOpts);
-  rowReader->next(1, batch);
-
-  {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
-    // We should have 3 columns since projection is pushed
-    EXPECT_EQ(4, root->childrenSize());
-    EXPECT_EQ(1, root->size());
-    // Column 2 should be filled with NULLs
-    EXPECT_LT(0, root->childAt(2)->getNullCount().value());
-    EXPECT_TRUE(root->childAt(2)->isNullAt(0));
-  }
+  const auto* root = batch->as<RowVector>();
+  ASSERT_EQ(root->childrenSize(), 4);
+  ASSERT_EQ(root->size(), 1);
+  EXPECT_FALSE(root->childAt(0));
+  ASSERT_TRUE(root->childAt(3));
+  EXPECT_TRUE(root->childAt(3)->isNullAt(0));
 }
 
 TEST_F(TestReader, testMismatchSchemaFewerFields) {
