@@ -129,6 +129,10 @@ void MapFromArraysFunction::apply(
       valuesArray->elements(),
       throwExceptionOnDuplicateMapKeys_,
       normalizedKeys);
+  if (mapVector == nullptr) {
+    writeNullsOnOverflow(rows, outputType, context, result);
+    return;
+  }
   context.deselectErrors(*remainingRows);
   context.moveOrCopyResult(mapVector, *remainingRows, result);
 }

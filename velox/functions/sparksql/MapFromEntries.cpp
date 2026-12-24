@@ -109,6 +109,10 @@ class MapFromEntriesFunction : public exec::VectorFunction {
             entries->childAt(1)),
         throwOnDuplicateKey_,
         /*normalizedKeyElements=*/nullptr);
+    // The evaluator peels dictionary and constant encodings off the only
+    // argument, and the arrays of a valid vector don't overlap, so the entry
+    // count fits in the elements vector and cannot overflow.
+    VELOX_CHECK_NOT_NULL(mapVector);
     if (nulls != nullptr) {
       mapVector->setNulls(nulls);
     }

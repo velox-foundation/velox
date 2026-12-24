@@ -29,11 +29,23 @@ namespace facebook::velox::functions::sparksql {
 /// Registers Spark's map under the given name.
 void registerMapFunction(const std::string& name);
 
+/// Writes nulls over 'rows' after a map entry count overflowed and 'rows' have
+/// errors, so that a shared result, e.g. of a conditional under TRY, keeps its
+/// other rows.
+void writeNullsOnOverflow(
+    const SelectivityVector& rows,
+    const TypePtr& outputType,
+    exec::EvalCtx& context,
+    VectorPtr& result);
+
 /// Builds a map for the selected rows from per-row key and value arrays,
 /// resolving repeated keys with LastWin. The result has the given size and no
 /// nulls. If 'normalizedKeyElements' is not null, 'decodedKeyElements' decodes
 /// these keys, normalized with normalizeMapKeys, and a map with a repeated key
-/// holds them while the other maps hold 'keyElements'.
+/// holds them while the other maps hold 'keyElements'. If the total number of
+/// keys overflows vector_size_t, sets the error on all 'rows' and returns
+/// nullptr. Only map and map_from_arrays can reach this with valid input; they
+/// then write nulls with writeNullsOnOverflow.
 std::shared_ptr<MapVector> buildDeduplicatedMap(
     const SelectivityVector& rows,
     exec::EvalCtx& context,

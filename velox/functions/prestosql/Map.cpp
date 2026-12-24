@@ -16,12 +16,29 @@
 #include "velox/expression/DecodedArgs.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/lib/CheckDuplicateKeys.h"
+#include "velox/functions/lib/LambdaFunctionUtil.h"
 
 namespace facebook::velox::functions {
 namespace {
 static const char* kNullKeyErrorMessage = "map key cannot be null";
 static const char* kIndeterminateKeyErrorMessage =
     "map key cannot be indeterminate";
+// Names the count in the overflow error when a batch has more map entries than
+// a vector can hold.
+static const char* kEntryCount = "map entry count";
+
+// Writes nulls over 'rows' after the entry count overflowed, so that a shared
+// result, e.g. of a conditional under TRY, keeps its other rows.
+void writeNullsOnOverflow(
+    const SelectivityVector& rows,
+    const TypePtr& outputType,
+    exec::EvalCtx& context,
+    VectorPtr& result) {
+  context.moveOrCopyResult(
+      BaseVector::createNullConstant(outputType, rows.end(), context.pool()),
+      rows,
+      result);
+}
 
 template <bool AllowDuplicateKeys>
 class MapFunction : public exec::VectorFunction {
@@ -243,10 +260,15 @@ class MapFunction : public exec::VectorFunction {
 
       context.deselectErrors(*remainingRows);
 
-      vector_size_t totalElements = 0;
-      remainingRows->applyToSelected([&](auto row) {
-        totalElements += keysArray->sizeAt(keyIndices[row]);
-      });
+      vector_size_t totalElements;
+      try {
+        totalElements = countElements<ArrayVector>(
+            *remainingRows, *decodedKeys, kEntryCount);
+      } catch (const VeloxUserError&) {
+        context.setErrors(*remainingRows, std::current_exception());
+        writeNullsOnOverflow(rows, outputType, context, result);
+        return;
+      }
 
       BufferPtr offsets = allocateOffsets(rows.end(), context.pool());
       auto rawOffsets = offsets->asMutable<vector_size_t>();
