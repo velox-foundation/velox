@@ -286,7 +286,8 @@ std::shared_ptr<MemoryPool> MemoryManager::addRootPool(
       std::move(reclaimer),
       poolDebugOpts,
       /*customAllocator=*/nullptr,
-      /*customArbitrator=*/nullptr);
+      /*customArbitrator=*/nullptr,
+      /*accountingOnly=*/false);
 }
 
 std::shared_ptr<MemoryPool> MemoryManager::addCustomRootPool(
@@ -300,7 +301,8 @@ std::shared_ptr<MemoryPool> MemoryManager::addCustomRootPool(
       resource->newReclaimer(),
       poolDebugOpts,
       resource->allocator(),
-      resource->arbitrator());
+      resource->arbitrator(),
+      /*accountingOnly=*/!resource->hasAllocator());
 }
 
 std::shared_ptr<MemoryPool> MemoryManager::addRootPoolImpl(
@@ -309,7 +311,8 @@ std::shared_ptr<MemoryPool> MemoryManager::addRootPoolImpl(
     std::unique_ptr<MemoryReclaimer> reclaimer,
     const std::optional<MemoryPool::DebugOptions>& poolDebugOpts,
     MemoryAllocator* customAllocator,
-    MemoryArbitrator* customArbitrator) {
+    MemoryArbitrator* customArbitrator,
+    bool accountingOnly) {
   std::string poolName = name;
   if (poolName.empty()) {
     static std::atomic<int64_t> poolId{0};
@@ -325,6 +328,7 @@ std::shared_ptr<MemoryPool> MemoryManager::addRootPoolImpl(
   options.debugOptions = poolDebugOpts;
   options.customAllocator = customAllocator;
   options.customArbitrator = customArbitrator;
+  options.accountingOnly = accountingOnly;
 
   auto pool = createRootPool(poolName, reclaimer, options);
   if (!disableMemoryPoolTracking_) {
