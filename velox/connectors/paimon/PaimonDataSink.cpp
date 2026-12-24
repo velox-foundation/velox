@@ -438,8 +438,8 @@ class ValueStatsCollector {
     int64_t numNulls{0};
 
     // Smallest and largest non-null values added, or nulls before any.
-    Variant min;
-    Variant max;
+    Variant min{};
+    Variant max{};
   };
 
   // Adds the values of the first 'numRows' rows of 'decoded_', of the C++ type

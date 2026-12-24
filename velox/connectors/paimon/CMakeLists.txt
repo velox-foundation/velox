@@ -83,6 +83,7 @@ velox_add_library(velox_paimon_commit_message PaimonCommitMessage.cpp HEADERS Pa
 velox_link_libraries(
   velox_paimon_commit_message
   velox_paimon_binary_row
+  velox_paimon_java
   velox_paimon_split
   velox_exception
 )
@@ -102,6 +103,7 @@ velox_link_libraries(
   velox_paimon_bucket_function
   velox_paimon_chars
   velox_paimon_binary_row
+  velox_paimon_table_options
   velox_hive_hash
   velox_core
   velox_vector
