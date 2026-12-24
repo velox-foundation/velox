@@ -12898,4 +12898,360 @@ TEST_F(WriterTest, suspendAndResumeAreNotImplemented) {
           type, "/tmp/suspended.nimble", *rootPool_, nimble::WriterOptions{}),
       "Nimble writer resume is not implemented yet.");
 }
+
+TEST_F(WriterTest, parallelIntraStreamChunkEncodeByteIdentical) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto makeSingleStringBatch = [&](uint32_t batchIdx, bool withNulls) {
+    constexpr uint32_t kRows = 400;
+    std::vector<std::optional<std::string>> values;
+    values.reserve(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      if (withNulls && (i % 7 == 0)) {
+        values.emplace_back(std::nullopt);
+      } else {
+        values.emplace_back(
+            fmt::format(
+                "batch_{}_row_{:04d}_{}",
+                batchIdx,
+                i,
+                std::string(48 + (i % 32), static_cast<char>('a' + (i % 26)))));
+      }
+    }
+    return vectorMaker.rowVector(
+        {"payload"}, {vectorMaker.flatVectorNullable<std::string>(values)});
+  };
+
+  for (const bool withNulls : {false, true}) {
+    for (const bool disableSharedStringBuffers : {false, true}) {
+      for (const bool enableSelectionCache : {false, true}) {
+        for (const bool earlyChunking : {false, true}) {
+          const uint32_t numStripes = earlyChunking ? 1u : 3u;
+          SCOPED_TRACE(
+              fmt::format(
+                  "withNulls={}, disableSharedStrings={}, selectionCache={}, earlyChunking={}",
+                  withNulls,
+                  disableSharedStringBuffers,
+                  enableSelectionCache,
+                  earlyChunking));
+
+          // For earlyChunking, write 3 batches into one stripe with chunking
+          // triggered after each batch so writeChunks() runs multiple times on
+          // the same stripe (exercising baseChunkSlot > 0 & partial compact()).
+          const uint32_t numBatches = earlyChunking ? 3u : numStripes;
+          std::vector<velox::RowVectorPtr> batches;
+          batches.reserve(numBatches);
+          for (uint32_t b = 0; b < numBatches; ++b) {
+            batches.push_back(makeSingleStringBatch(b, withNulls));
+          }
+
+          auto writeFile = [&](uint32_t parallelism) {
+            std::shared_ptr<folly::CPUThreadPoolExecutor> executor;
+            nimble::WriterOptions options;
+            options.enableChunking = true;
+            options.minStreamChunkRawSize = 0;
+            options.maxStreamChunkRawSize = 4 << 10;
+            options.disableSharedStringBuffers = disableSharedStringBuffers;
+            options.enableEncodingSelectionCache = enableSelectionCache;
+            options.flushPolicyFactory = [earlyChunking] {
+              return std::make_unique<nimble::LambdaFlushPolicy>(
+                  /*flushLambda=*/[earlyChunking](
+                                      auto&) { return !earlyChunking; },
+                  /*chunkLambda=*/
+                  [earlyChunking](auto&) { return earlyChunking; });
+            };
+            if (parallelism > 0) {
+              executor =
+                  std::make_shared<folly::CPUThreadPoolExecutor>(parallelism);
+              options.encodingExecutor = folly::getKeepAliveToken(*executor);
+              options.maxEncodeParallelism = parallelism;
+              options.minStreamsPerEncodingTask = 1;
+            }
+            std::string file;
+            nimble::Writer writer(
+                batches[0]->type(),
+                std::make_unique<velox::InMemoryWriteFile>(&file),
+                *rootPool_,
+                std::move(options));
+            for (const auto& batch : batches) {
+              writer.write(batch);
+            }
+            writer.close();
+            return file;
+          };
+
+          const auto serial = writeFile(/*parallelism=*/0);
+          const auto parallel4 = writeFile(/*parallelism=*/4);
+          EXPECT_EQ(parallel4, serial);
+
+          // Verify full round-trip read matches input vectors.
+          auto readFile = std::make_shared<velox::InMemoryReadFile>(parallel4);
+          nimble::BatchReader reader(readFile.get(), *leafPool_);
+          for (const auto& expected : batches) {
+            velox::VectorPtr actual;
+            ASSERT_TRUE(reader.next(expected->size(), actual));
+            velox::test::assertEqualVectors(expected, actual);
+          }
+        }
+      }
+    }
+  }
+}
+
+DEBUG_ONLY_TEST_F(
+    WriterTest,
+    parallelIntraStreamChunkEncodeDispatchesMultipleTasks) {
+  velox::common::testutil::TestValue::enable();
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+
+  // Single string column (~32 KiB raw) with 2 KiB maxStreamChunkRawSize yields
+  // >12 chunks on a single stream.
+  constexpr uint32_t kRows = 400;
+  std::vector<std::string> values;
+  values.reserve(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    values.push_back(
+        fmt::format(
+            "row_{:04d}_{}",
+            i,
+            std::string(64, static_cast<char>('a' + (i % 26)))));
+  }
+  auto input = vectorMaker.rowVector(
+      {"payload"}, {vectorMaker.flatVector<std::string>(values)});
+
+  folly::CPUThreadPoolExecutor executor{4};
+
+  // RowVector has 2 streams (root nulls + payload). Uncached single-stripe
+  // splits payload into >12 chunks (4 tasks); cached skips splitting on stripe
+  // 0 (2 tasks, one per stream) and splits on stripe 1 (2 + 4 = 6 tasks); high
+  // minStreamsPerEncodingTask falls back to 0 parallel tasks.
+  struct TestCase {
+    bool enableSelectionCache;
+    uint32_t numStripes;
+    uint32_t minStreamsPerEncodingTask;
+    uint32_t expectedTasks;
+  };
+  const std::vector<TestCase> cases = {
+      {false, 1, 1, 4},
+      {true, 1, 1, 2},
+      {true, 2, 1, 6},
+      {false, 1, 64, 0},
+  };
+
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(
+        fmt::format(
+            "selectionCache={}, stripes={}, minStreams={}",
+            testCase.enableSelectionCache,
+            testCase.numStripes,
+            testCase.minStreamsPerEncodingTask));
+    std::atomic<uint32_t> taskCount{0};
+    SCOPED_TESTVALUE_SET(
+        "facebook::nimble::Writer::parallelEncodeTask",
+        std::function<void(const uint32_t*)>([&](const uint32_t*) {
+          taskCount.fetch_add(1, std::memory_order_relaxed);
+        }));
+
+    nimble::WriterOptions options;
+    options.enableChunking = true;
+    options.minStreamChunkRawSize = 0;
+    options.maxStreamChunkRawSize = 2 << 10;
+    options.enableEncodingSelectionCache = testCase.enableSelectionCache;
+    options.encodingExecutor = folly::getKeepAliveToken(executor);
+    options.maxEncodeParallelism = 4;
+    options.minStreamsPerEncodingTask = testCase.minStreamsPerEncodingTask;
+    options.flushPolicyFactory = [] {
+      return std::make_unique<nimble::LambdaFlushPolicy>(
+          /*flushLambda=*/[](auto&) { return true; },
+          /*chunkLambda=*/[](auto&) { return false; });
+    };
+
+    std::string file;
+    nimble::Writer writer(
+        input->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    for (uint32_t stripe = 0; stripe < testCase.numStripes; ++stripe) {
+      writer.write(input);
+    }
+    writer.close();
+
+    EXPECT_EQ(
+        taskCount.load(std::memory_order_relaxed), testCase.expectedTasks);
+
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    nimble::BatchReader reader(readFile.get(), *leafPool_);
+    for (uint32_t stripe = 0; stripe < testCase.numStripes; ++stripe) {
+      velox::VectorPtr actual;
+      ASSERT_TRUE(reader.next(input->size(), actual));
+      velox::test::assertEqualVectors(input, actual);
+    }
+  }
+}
+
+TEST_F(WriterTest, parallelIntraStreamChunkEncodeMixedStreamsAndFeatures) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto makeBatch = [&](uint32_t batchIdx) {
+    constexpr uint32_t kRows = 512;
+    std::vector<int64_t> ids(kRows);
+    std::vector<std::optional<double>> scores(kRows);
+    std::vector<std::optional<bool>> flags(kRows);
+    std::vector<std::optional<std::string>> payloads(kRows);
+    std::vector<std::vector<double>> embeddings(kRows);
+    std::vector<std::string> dictStrings(kRows);
+
+    for (uint32_t i = 0; i < kRows; ++i) {
+      ids[i] = static_cast<int64_t>(batchIdx) * kRows + i;
+      scores[i] = (i % 5 == 0) ? std::nullopt
+                               : std::optional<double>(i * 0.25 + batchIdx);
+      flags[i] = (i % 6 == 0) ? std::nullopt : std::optional<bool>(i % 2 == 0);
+      payloads[i] = (i % 9 == 0)
+          ? std::nullopt
+          : std::optional<std::string>(fmt::format(
+                "b{}_r{:04d}_{}",
+                batchIdx,
+                i,
+                std::string(48, static_cast<char>('a' + (i % 26)))));
+      embeddings[i].resize(16);
+      for (size_t d = 0; d < 16; ++d) {
+        embeddings[i][d] = static_cast<double>(i + d + batchIdx) * 0.125;
+      }
+      dictStrings[i] = fmt::format("shared_dict_token_{:02d}", i % 12);
+    }
+    return vectorMaker.rowVector(
+        {"id", "score", "flag", "payload", "embedding", "dict_str"},
+        {vectorMaker.flatVector<int64_t>(ids),
+         vectorMaker.flatVectorNullable<double>(scores),
+         vectorMaker.flatVectorNullable<bool>(flags),
+         vectorMaker.flatVectorNullable<std::string>(payloads),
+         vectorMaker.arrayVector<double>(embeddings),
+         vectorMaker.flatVector<std::string>(dictStrings)});
+  };
+
+  const std::vector<velox::RowVectorPtr> batches = {makeBatch(0), makeBatch(1)};
+
+  auto writeFile = [&](uint32_t parallelism) {
+    std::shared_ptr<folly::CPUThreadPoolExecutor> executor;
+    nimble::WriterOptions options;
+    options.enableChunking = true;
+    options.enableChunkStats = true;
+    options.enableEncodingSelectionCache = true;
+    options.minStreamChunkRawSize = 0;
+    options.maxStreamChunkRawSize = 4 << 10;
+    options.experimentalSharedDictionaryEncoding =
+        nimble::SharedDictionaryEncodingConfig::builder()
+            .addColumnDictionary(
+                "dict_str",
+                nimble::SharedDictionaryConfig{
+                    .scope = nimble::SharedDictionaryScope::Stripe})
+            .build();
+    options.flushPolicyFactory = [] {
+      return std::make_unique<nimble::LambdaFlushPolicy>(
+          /*flushLambda=*/[](auto&) { return true; },
+          /*chunkLambda=*/[](auto&) { return false; });
+    };
+    if (parallelism > 0) {
+      executor = std::make_shared<folly::CPUThreadPoolExecutor>(parallelism);
+      options.encodingExecutor = folly::getKeepAliveToken(*executor);
+      options.maxEncodeParallelism = parallelism;
+      options.minStreamsPerEncodingTask = 1;
+    }
+    std::string file;
+    nimble::Writer writer(
+        batches[0]->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+    return file;
+  };
+
+  const auto serial = writeFile(/*parallelism=*/0);
+  const auto parallel4 = writeFile(/*parallelism=*/4);
+  EXPECT_EQ(parallel4, serial);
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(parallel4);
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  for (const auto& expected : batches) {
+    velox::VectorPtr actual;
+    ASSERT_TRUE(reader.next(expected->size(), actual));
+    velox::test::assertEqualVectors(expected, actual);
+  }
+}
+
+TEST_F(WriterTest, parallelIntraStreamChunkEncodeWithFsstSymbolTableCache) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto makeBatch = [&](uint32_t batchIdx) {
+    constexpr uint32_t kRows = 600;
+    std::vector<int64_t> nums(kRows);
+    std::vector<std::string> paths(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      nums[i] = static_cast<int64_t>(batchIdx) * kRows + i;
+      paths[i] = fmt::format(
+          "/warehouse/table_{}/partition_{:02d}/file_{:04d}.nimble",
+          batchIdx,
+          i % 16,
+          i);
+    }
+    return vectorMaker.rowVector(
+        {"num", "path"},
+        {vectorMaker.flatVector<int64_t>(nums),
+         vectorMaker.flatVector<std::string>(paths)});
+  };
+
+  const std::vector<velox::RowVectorPtr> batches = {makeBatch(0), makeBatch(1)};
+
+  auto writeFile = [&](uint32_t parallelism) {
+    std::shared_ptr<folly::CPUThreadPoolExecutor> executor;
+    nimble::WriterOptions options;
+    options.enableChunking = true;
+    options.enableFsstSymbolTableCache = true;
+    options.minStreamChunkRawSize = 0;
+    options.maxStreamChunkRawSize = 4 << 10;
+    options.encodingSelectionPolicyCreator = [](nimble::DataType dataType) {
+      return nimble::ManualEncodingSelectionPolicyFactory{
+          {{nimble::EncodingType::Fsst, 1.0},
+           {nimble::EncodingType::Trivial, 1.0}},
+          nimble::CompressionOptions{}}
+          .createPolicy(dataType);
+    };
+    options.flushPolicyFactory = [] {
+      return std::make_unique<nimble::LambdaFlushPolicy>(
+          /*flushLambda=*/[](auto&) { return true; },
+          /*chunkLambda=*/[](auto&) { return false; });
+    };
+    if (parallelism > 0) {
+      executor = std::make_shared<folly::CPUThreadPoolExecutor>(parallelism);
+      options.encodingExecutor = folly::getKeepAliveToken(*executor);
+      options.maxEncodeParallelism = parallelism;
+      options.minStreamsPerEncodingTask = 1;
+    }
+    std::string file;
+    nimble::Writer writer(
+        batches[0]->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+    return file;
+  };
+
+  const auto serial = writeFile(/*parallelism=*/0);
+  const auto parallel4 = writeFile(/*parallelism=*/4);
+  EXPECT_EQ(parallel4, serial);
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(parallel4);
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  for (const auto& expected : batches) {
+    velox::VectorPtr actual;
+    ASSERT_TRUE(reader.next(expected->size(), actual));
+    velox::test::assertEqualVectors(expected, actual);
+  }
+}
 } // namespace facebook
