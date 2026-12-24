@@ -1735,14 +1735,7 @@ FOLLY_ALWAYS_INLINE Timestamp renderTimestampInTimeZone(
     const tz::TimeZone* sessionTimeZone) {
   instant.toTimezone(targetTimeZone);
   if (sessionTimeZone != nullptr) {
-    instant = Timestamp{
-        sessionTimeZone
-            ->correct_nonexistent_time(
-                std::chrono::seconds(instant.getSeconds()))
-            .count(),
-        instant.getNanos(),
-    };
-    instant.toGMT(*sessionTimeZone);
+    return toGMTWithGapCorrection(instant, *sessionTimeZone);
   }
   return instant;
 }

@@ -16,9 +16,9 @@
 #pragma once
 
 #include "velox/functions/Macros.h"
+#include "velox/functions/lib/DateTimeUtil.h"
 #include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
-#include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
@@ -200,10 +200,9 @@ struct MakeTimestampFunction {
     if (!timestamp.has_value()) {
       return false;
     }
-    if (sessionTimeZone_ != nullptr) {
-      toGMTWithGapCorrection(*timestamp, *sessionTimeZone_);
-    }
-    result = *timestamp;
+    result = sessionTimeZone_ != nullptr
+        ? toGMTWithGapCorrection(*timestamp, *sessionTimeZone_)
+        : *timestamp;
     return true;
   }
 
@@ -239,8 +238,7 @@ struct MakeTimestampFunction {
     if (!timestamp.has_value()) {
       return false;
     }
-    toGMTWithGapCorrection(*timestamp, *zone);
-    result = *timestamp;
+    result = toGMTWithGapCorrection(*timestamp, *zone);
     return true;
   }
 
