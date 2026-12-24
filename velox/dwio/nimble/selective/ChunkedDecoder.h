@@ -920,6 +920,11 @@ class ChunkedDecoder {
 
   void prepareInputBuffer(int32_t size);
 
+  // Appends the start of 'run', which the last input_->Next() returned, to the
+  // input gathered in inputBuffer_, up to 'size' bytes of input. Gives the rest
+  // of 'run' back to 'input_', so the next chunk can read it in place.
+  void appendRun(const char* run, int runSize, int size);
+
   // Counts 'bytes' copied to join input split across runs of 'input_'.
   void countInputCopy(int64_t bytes);
 
