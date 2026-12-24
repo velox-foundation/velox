@@ -247,6 +247,7 @@ velox_link_libraries(
   velox_file_connector
   velox_hive_connector
   velox_dwio_common
+  velox_expression
   velox_casts
   velox_time
   velox_functions_utf8_utils

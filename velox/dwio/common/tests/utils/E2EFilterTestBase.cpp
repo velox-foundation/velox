@@ -871,6 +871,7 @@ void E2EFilterTestBase::testMetadataFilterImpl(
   }
   auto metadataFilter =
       std::make_shared<MetadataFilter>(*spec, *typedExpr, evaluator);
+  ASSERT_FALSE(metadataFilter->empty());
   auto specA = spec->getOrCreateChild(common::Subfield("a"));
   auto specB = spec->getOrCreateChild(common::Subfield("b"));
   auto specC = spec->getOrCreateChild(common::Subfield("b.c"));
@@ -1075,6 +1076,7 @@ void E2EFilterTestBase::testMetadataFilter() {
         std::make_shared<MetadataFilter>(*spec, *typedExpr, &evaluator);
     // Top level metadata filter is null, so leaf node shoud not be referenced
     // from ScanSpec.
+    ASSERT_TRUE(metadataFilter->empty());
     ASSERT_EQ(spec->childByName("a")->numMetadataFilters(), 0);
     ASSERT_EQ(spec->childByName("b")->numMetadataFilters(), 0);
     ASSERT_EQ(spec->childByName("c")->numMetadataFilters(), 0);

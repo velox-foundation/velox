@@ -162,7 +162,12 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
         PRIVATE NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
       )
     endif()
-    target_link_libraries(velox_paimon_connector_test nimble_writer nimble_velox_selective)
+    target_link_libraries(
+      velox_paimon_connector_test
+      nimble_writer
+      nimble_velox_reader_factory
+      nimble_velox_selective
+    )
   endif()
 
   # The golden tables are Nimble files.

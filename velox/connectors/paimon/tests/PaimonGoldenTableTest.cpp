@@ -38,6 +38,7 @@
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
+#include "velox/type/Filter.h"
 #include "velox/type/fbhive/HiveTypeParser.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -226,7 +227,12 @@ struct GoldenTable {
   exec::test::MaterializedRowMultiset expectedRows;
 };
 
-GoldenTable readGoldenTable(const std::string& name) {
+// Reads the golden table 'name'. If 'idFilter' is not null, the scan of the
+// table filters 'id', its first column, and the expected rows are those that
+// pass the filter.
+GoldenTable readGoldenTable(
+    const std::string& name,
+    const std::shared_ptr<const common::Filter>& idFilter) {
   const auto directory = test::getDataFilePath(
       "velox/connectors/paimon/tests", "examples/golden/" + name);
 
@@ -276,6 +282,10 @@ GoldenTable readGoldenTable(const std::string& name) {
               .fieldIds = std::move(schemaFieldIds)});
     }
   }
+  common::SubfieldFilters subfieldFilters;
+  if (idFilter != nullptr) {
+    subfieldFilters.emplace(common::Subfield("id"), idFilter->clone());
+  }
   golden.tableHandle = std::make_shared<PaimonTableHandle>(
       kPaimonConnectorId,
       name,
@@ -285,7 +295,7 @@ GoldenTable readGoldenTable(const std::string& name) {
       tableType,
       std::move(partitionKeys),
       std::move(options),
-      common::SubfieldFilters{},
+      std::move(subfieldFilters),
       /*remainingFilter=*/nullptr,
       std::vector<connector::FileColumnHandlePtr>{},
       /*sampleRate=*/1.0,
@@ -307,7 +317,9 @@ GoldenTable readGoldenTable(const std::string& name) {
   }
 
   for (const auto& row : readJson(directory + "/expected.json")) {
-    golden.expectedRows.emplace(toVariant(row, golden.rowType).row());
+    if (idFilter == nullptr || idFilter->testInt64(row[0].asInt())) {
+      golden.expectedRows.emplace(toVariant(row, golden.rowType).row());
+    }
   }
   return golden;
 }
@@ -363,6 +375,8 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
   }
 };
 
+// Reads each table in full and, if it has the primary key 'id', with filters on
+// the key, which merges push into their reads of the files.
 TEST_F(PaimonGoldenTableTest, javaTables) {
   // Each case names the layout of the splits Paimon Java planned.
   const std::vector<std::string> cases{
@@ -447,9 +461,21 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       // files.
       "aggregation_nested_evolved",
   };
+  const std::vector<std::shared_ptr<const common::Filter>> idFilters{
+      std::make_shared<common::BigintRange>(2, 3, false),
+      std::make_shared<common::BigintRange>(4, 4, false),
+  };
   for (const auto& name : cases) {
     SCOPED_TRACE(name);
-    assertGoldenRows(readGoldenTable(name));
+    const auto golden = readGoldenTable(name, /*idFilter=*/nullptr);
+    assertGoldenRows(golden);
+    if (golden.tableHandle->primaryKeys().empty()) {
+      continue;
+    }
+    for (const auto& idFilter : idFilters) {
+      SCOPED_TRACE(idFilter->toString());
+      assertGoldenRows(readGoldenTable(name, idFilter));
+    }
   }
 }
 

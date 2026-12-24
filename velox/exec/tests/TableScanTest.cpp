@@ -2819,6 +2819,48 @@ TEST_F(TableScanTest, statsBasedSkipping) {
   EXPECT_EQ(2, stats.customSum(dwio::common::kSkippedStrides));
 }
 
+// A split that file statistics skip counts only its bytes in the file, also
+// when its length runs past the end of the file.
+TEST_F(TableScanTest, skippedSplitBytes) {
+  const auto rowVector = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  const auto filePath = writeToFileAndDuckDb("tmp", rowVector);
+  const uint64_t fileSize = fs::file_size(filePath->getPath());
+  const auto plan =
+      PlanBuilder()
+          .tableScan(asRowType(rowVector->type()), {"c0 > 100::BIGINT"})
+          .planNode();
+
+  struct TestParam {
+    uint64_t start;
+    uint64_t length;
+    uint64_t expectedBytes;
+
+    std::string debugString() const {
+      return fmt::format("start {}, length {}", start, length);
+    }
+  };
+  constexpr auto kToEnd = std::numeric_limits<uint64_t>::max();
+  const uint64_t middle = fileSize / 2;
+  const std::vector<TestParam> testSettings{
+      {0, kToEnd, fileSize},
+      {0, middle, middle},
+      {middle, kToEnd, fileSize - middle},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto task = assertQuery(
+        plan,
+        {makeHiveConnectorSplit(
+            filePath->getPath(), testData.start, testData.length)},
+        "SELECT c0 FROM tmp WHERE c0 > 100");
+    const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+    EXPECT_EQ(stats.customSum(dwio::common::kSkippedSplits), 1);
+    EXPECT_EQ(
+        stats.customSum(dwio::common::kSkippedSplitBytes),
+        static_cast<int64_t>(testData.expectedBytes));
+  }
+}
+
 // Test skipping files and row groups containing constant values based on
 // statistics
 TEST_F(TableScanTest, statsBasedSkippingConstants) {

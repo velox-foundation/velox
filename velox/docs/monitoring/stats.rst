@@ -589,13 +589,47 @@ reported per column using ``column_<nodeId>`` and the column type. For example,
 
 The Paimon connector reports the same stats. A Paimon split can hold several
 files, and its reader stats, such as ``skippedStrides`` and ``numStripes``, sum
-those of its files. A primary-key split is merged on read when it is not
-``rawConvertible``, or when one of its files, written by an older Paimon
-version, has no ``deleteRowCount``. Under the deduplicate and first-row merge
-engines, a merged split reads each file twice: once to merge the keys and once
-to return the merged rows. Both reads add to the IO stats, and only the second
-adds to the reader stats. Under the partial-update and aggregation merge
-engines, a merged split reads each file once and reports only IO stats.
+those of its files. A split reads each file to its end, whatever the file size
+in its metadata, and a file that its statistics skip adds its size on storage
+to ``skippedSplitBytes``, so the stat needs no file sizes in the split. A
+primary-key split is merged on read when it is not ``rawConvertible``, or when
+one of its files, written by an older Paimon version, has no
+``deleteRowCount``. Under the deduplicate and first-row merge engines, a merged
+split reads each file twice: once to merge the keys and once to return the
+merged rows. Both reads add to the IO stats, and only the second adds to the
+reader stats. The second read skips a file of which the merge picks no row,
+which adds to ``skippedSplits`` and adds its size in the split metadata, or 0
+if unknown, to ``skippedSplitBytes``. Under the partial-update and aggregation
+merge engines, a merged split reads each file once, and that read adds to both.
+
+The reads that merge the keys apply the filters that read only primary keys
+that are not partition columns. What they skip depends on the filter and the
+file format:
+
+- A filter that converts to a filter on one key column, such as ``id = 1`` or
+  ``id IN (1, 2)``, skips files by their statistics, then DWRF and ORC
+  stripes and strides, Parquet row groups and Nimble stripes and chunks by
+  theirs, then rows.
+- A filter on several key columns that does not convert, such as
+  ``id = 1 OR sub = 1``, skips DWRF and ORC strides and Parquet row groups by
+  their statistics only. It skips no files, Nimble stripes or chunks, or rows.
+- A filter on keys that no statistics can test, such as ``id % 2 = 0``, skips
+  nothing and applies after the merge only.
+
+These filters skip nothing in Nimble files read with
+``selective_nimble_reader_enabled`` set to false, since the batch reader does
+not return the file positions of rows.
+
+A skipped stride adds to ``skippedStrides``, yet a DWRF or ORC read that keeps
+another stride of the stripe still loads the stripe. Nimble readers skip
+stripes and chunks only in files with V2 chunk statistics, and add skipped rows
+to ``chunkSkippedRows``.
+
+Filters that read columns other than primary keys, and dynamic filters, such as
+those a hash join pushes into the scan, apply after the merge. Under the
+deduplicate and first-row merge engines, the reader stats come from the second
+read only, so they do not show what the reads that merge the keys skipped; those
+reads show only in the IO stats and in the files the second read skips.
 
 .. list-table::
    :widths: 50 25 50
@@ -606,13 +640,17 @@ engines, a merged split reads each file once and reports only IO stats.
      - Description
    * - skippedSplits
      -
-     - The number of splits skipped based on file statistics.
+     - The number of splits skipped based on file statistics. A Paimon split
+       counts each file skipped this way, and each file of which a merge picks
+       no row.
    * - processedSplits
      -
      - The number of splits processed.
    * - skippedSplitBytes
      - bytes
-     - The total bytes in splits skipped based on file statistics.
+     - The total bytes in the splits, or Paimon files, that skippedSplits
+       counts. These bytes are skipped logically; compare with
+       ``storageReadBytes`` to see what storage IO they saved.
    * - skippedStrides
      -
      - The number of strides (row groups) skipped based on statistics.

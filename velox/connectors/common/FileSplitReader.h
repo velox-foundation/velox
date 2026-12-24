@@ -359,6 +359,11 @@ class FileSplitReader {
   dwio::common::ReaderOptions baseReaderOpts_;
   dwio::common::RowReaderOptions baseRowReaderOpts_;
   bool emptySplit_;
+
+ private:
+  // Size in bytes of the file createReader() opened, which bounds the bytes a
+  // split skipped by file statistics counts.
+  uint64_t fileSize_{0};
 };
 
 } // namespace facebook::velox::connector

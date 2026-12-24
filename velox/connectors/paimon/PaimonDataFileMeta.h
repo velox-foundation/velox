@@ -101,7 +101,7 @@ struct PaimonDataFile {
   /// check against that schema. Unset means the schema of the table handle.
   std::optional<int64_t> schemaId;
 
-  /// Size of the file in bytes.
+  /// Size of the file in bytes, or 0 if unknown. Reads do not depend on it.
   uint64_t size{0};
 
   /// Number of rows in this file.
