@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <fmt/format.h>
+
 #include "folly/Benchmark.h"
 #include "folly/Random.h"
 #include "folly/init/Init.h"
@@ -61,6 +63,70 @@ BENCHMARK(scalarSparse) {
 BENCHMARK_RELATIVE(simdSparse) {
   folly::doNotOptimizeAway(run4x64(sparseValues));
 }
+
+namespace {
+
+std::vector<std::string> makeBytesValues(size_t count, size_t prefixLength) {
+  std::vector<std::string> values;
+  const std::string prefix(prefixLength, 'x');
+  for (size_t i = 0; i < count; ++i) {
+    values.push_back(fmt::format("{}{}{:08}", prefix, i % 2 ? 'z' : 'a', i));
+  }
+  return values;
+}
+
+void bytesValuesRange(
+    size_t iterations,
+    size_t count,
+    size_t prefixLength,
+    bool hit) {
+  folly::BenchmarkSuspender suspender;
+  const auto values = makeBytesValues(count, prefixLength);
+  const BytesValues bytesFilter(values, false);
+  const std::string prefix(prefixLength, 'x');
+  const auto min = hit ? values.front() : prefix + "m";
+  const auto max = prefix + "n";
+  suspender.dismiss();
+  for (size_t i = 0; i < iterations; ++i) {
+    folly::doNotOptimizeAway(bytesFilter.testBytesRange(min, max, false));
+  }
+}
+
+void bytesValuesSetup(
+    size_t iterations,
+    size_t count,
+    size_t prefixLength,
+    bool clone) {
+  folly::BenchmarkSuspender suspender;
+  const auto values = makeBytesValues(count, prefixLength);
+  const BytesValues bytesFilter(values, false);
+  suspender.dismiss();
+  for (size_t i = 0; i < iterations; ++i) {
+    auto copy = clone ? bytesFilter.clone()
+                      : std::make_unique<BytesValues>(values, false);
+    folly::doNotOptimizeAway(copy);
+  }
+}
+
+BENCHMARK_NAMED_PARAM(bytesValuesRange, smallGap, 2, 0, false);
+BENCHMARK_NAMED_PARAM(bytesValuesRange, mediumGap, 10, 0, false);
+BENCHMARK_NAMED_PARAM(bytesValuesRange, largeGap, 10'000, 0, false);
+BENCHMARK_NAMED_PARAM(bytesValuesRange, smallPrefixGap, 2, 128, false);
+BENCHMARK_NAMED_PARAM(bytesValuesRange, mediumPrefixGap, 10, 128, false);
+BENCHMARK_NAMED_PARAM(bytesValuesRange, largePrefixGap, 10'000, 128, false);
+BENCHMARK_NAMED_PARAM(bytesValuesRange, smallHit, 2, 0, true);
+BENCHMARK_NAMED_PARAM(bytesValuesRange, largePrefixHit, 10'000, 128, true);
+BENCHMARK_NAMED_PARAM(bytesValuesSetup, smallConstruct, 2, 0, false);
+BENCHMARK_NAMED_PARAM(
+    bytesValuesSetup,
+    largePrefixConstruct,
+    10'000,
+    128,
+    false);
+BENCHMARK_NAMED_PARAM(bytesValuesSetup, smallClone, 2, 0, true);
+BENCHMARK_NAMED_PARAM(bytesValuesSetup, largePrefixClone, 10'000, 128, true);
+
+} // namespace
 
 int32_t main(int32_t argc, char* argv[]) {
   constexpr int32_t kNumValues = 1000000;

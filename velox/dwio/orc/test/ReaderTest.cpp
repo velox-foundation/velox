@@ -80,6 +80,50 @@ TEST_F(OrcReaderTest, testOrcReaderSimple) {
   }
   EXPECT_EQ(rowNumber, 32768);
 }
+TEST_F(OrcReaderTest, varcharInRowGroupPruning) {
+  const std::string fileName =
+      getExamplesFilePath("TestStringDictionary.testRowIndex.orc");
+  auto makeReader = [&](const std::shared_ptr<common::ScanSpec>& spec) {
+    dwio::common::ReaderOptions readerOpts{pool(), spec};
+    readerOpts.setFileFormat(FileFormat::ORC);
+    return DwrfReader::create(
+        createFileBufferedInput(fileName, readerOpts.memoryPool()), readerOpts);
+  };
+  // This fixture contains row 000000 through row 032767 in eight row groups.
+  auto probe = makeReader(nullptr);
+  ASSERT_EQ(probe->getFooter().rowIndexStride(), 4'096);
+  auto schema = probe->rowType();
+  auto check = [&](const std::vector<std::string>& candidates,
+                   const std::vector<std::string>& expected,
+                   int64_t skippedStrides) {
+    auto spec = std::make_shared<common::ScanSpec>("<root>");
+    spec->addAllChildFields(*schema);
+    spec->childByName(schema->nameOf(0))
+        ->setFilter(std::make_unique<common::BytesValues>(candidates, false));
+    auto reader = makeReader(spec);
+    auto rowReader = reader->createRowReader(RowReaderOptions{});
+    auto batch = BaseVector::create(schema, 0, pool());
+    std::vector<std::string> actual;
+    while (rowReader->next(1'024, batch)) {
+      auto* rows = batch->as<RowVector>();
+      DecodedVector strings(*rows->childAt(0));
+      for (vector_size_t i = 0; i < rows->size(); ++i) {
+        ASSERT_FALSE(strings.isNullAt(i));
+        actual.push_back(strings.valueAt<StringView>(i).str());
+      }
+    }
+    EXPECT_EQ(actual, expected);
+    RuntimeStats stats;
+    rowReader->updateRuntimeStats(stats);
+    EXPECT_EQ(stats.skippedStrides, skippedStrides);
+  };
+  // All row-group bounds overlap the overall candidate range.
+  check({"q", "s"}, {}, 8);
+  // Candidates on the minimum and maximum boundaries must be retained.
+  check({"row 000000", "row 032767"}, {"row 000000", "row 032767"}, 6);
+  check({"row 004095", "row 004096"}, {"row 004095", "row 004096"}, 6);
+}
+
 TEST_F(OrcReaderTest, testOrcReaderComplexTypes) {
   const std::string icebergOrc(getExamplesFilePath("complextypes_iceberg.orc"));
   const std::shared_ptr<const RowType> expectedType =
