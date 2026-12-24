@@ -78,7 +78,8 @@ struct RawScanState {
 
   // See comment in  ScanState below.
   RawDictionaryState dictionary2;
-  const uint64_t* __restrict inDictionary{nullptr};
+  // The data of the AlignedBuffer 'ScanState::inDictionary'.
+  Padded<const uint64_t> inDictionary{nullptr};
   uint8_t* __restrict filterCache;
 };
 
@@ -174,6 +175,10 @@ class SelectiveColumnReader {
   // relative to start of stripe. 'rows' are relative to 'offset', so that row 0
   // is the 'offset'th row from start of stripe. 'rows' is expected to stay
   // constant between this and the next call to read.
+  //
+  // Padding: simd::kPadding bytes after 'rows'. The scan kernels load rows a
+  // SIMD batch at a time. The row sets that readers pass to each other are
+  // raw_vectors, which provide it.
   virtual void
   read(int64_t offset, const RowSet& rows, const uint64_t* incomingNulls) = 0;
 
@@ -241,6 +246,11 @@ class SelectiveColumnReader {
     return outputRows_.data() + numOutConfirmed;
   }
 
+  /// Same as mutableOutputRows(), as Padded: 'outputRows_' is a raw_vector.
+  Padded<vector_size_t> mutablePaddedOutputRows(int32_t size) {
+    return Padded<vector_size_t>::assumePadded(mutableOutputRows(size));
+  }
+
   void* rawValues() {
     return rawValues_;
   }
@@ -249,6 +259,13 @@ class SelectiveColumnReader {
   T* mutableValues(int32_t size) {
     VELOX_DCHECK_GE(values_->capacity(), (numValues_ + size) * sizeof(T));
     return reinterpret_cast<T*>(rawValues_) + numValues_;
+  }
+
+  /// Same as mutableValues(), as Padded: ensureValuesCapacity() allocates
+  /// simd::kPadding bytes past the values.
+  template <typename T>
+  Padded<T> mutablePaddedValues(int32_t size) {
+    return Padded<T>::assumePadded(mutableValues<T>(size));
   }
 
   uint64_t valuesCapacity() const {

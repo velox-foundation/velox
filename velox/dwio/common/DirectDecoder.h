@@ -159,7 +159,8 @@ class DirectDecoder : public IntDecoder<isSigned> {
     auto numRows = visitor.numRows();
     auto numNonNull = numRows;
     auto rowsAsRange = folly::Range<const int32_t*>(rows, numRows);
-    auto data = visitor.rawValues(numRows);
+    const auto paddedValues = visitor.paddedRawValues(numRows);
+    auto* data = paddedValues.get();
     if (hasNulls) {
       int32_t tailSkip = 0;
       raw_vector<int32_t>* innerVector = nullptr;
@@ -175,10 +176,11 @@ class DirectDecoder : public IntDecoder<isSigned> {
         }
       } else {
         innerVector = &visitor.innerNonNullRows();
+        // 'nulls' are the reader's nulls, an AlignedBuffer.
         auto anyNulls = dwio::common::nonNullRowsFromSparse < hasFilter,
              !hasFilter &&
             !hasHook >
-                (nulls,
+                (Padded<const uint64_t>::assumePadded(nulls),
                  rowsAsRange,
                  *innerVector,
                  *outerVector,
@@ -205,27 +207,28 @@ class DirectDecoder : public IntDecoder<isSigned> {
           super::bulkReadRows(*innerVector, data);
         }
         this->template skip<false>(tailSkip, 0, nullptr);
-        auto dataRows = innerVector
-            ? folly::Range<const int*>(innerVector->data(), innerVector->size())
-            : folly::Range<const int32_t*>(rows, outerVector->size());
+        const int32_t numDataRows =
+            innerVector ? innerVector->size() : outerVector->size();
         dwio::common::processFixedWidthRun<T, filterOnly, true, Visitor::dense>(
-            dataRows,
+            innerVector ? innerVector->paddedData() : visitor.paddedRows(),
+            numDataRows,
             0,
-            dataRows.size(),
-            outerVector->data(),
-            data,
-            hasFilter ? visitor.outputRows(numRows) : nullptr,
+            numDataRows,
+            outerVector->paddedData(),
+            paddedValues,
+            hasFilter ? visitor.paddedOutputRows(numRows)
+                      : Padded<int32_t>(nullptr),
             numValues,
             visitor.filter(),
             visitor.hook());
       } else {
         dwio::common::fixedWidthScan<T, filterOnly, true>(
-            innerVector
-                ? folly::Range<const int32_t*>(*innerVector)
-                : folly::Range<const int32_t*>(rows, outerVector->size()),
-            outerVector->data(),
-            visitor.rawValues(numRows),
-            hasFilter ? visitor.outputRows(numRows) : nullptr,
+            innerVector ? innerVector->paddedData() : visitor.paddedRows(),
+            innerVector ? innerVector->size() : outerVector->size(),
+            outerVector->paddedData(),
+            paddedValues,
+            hasFilter ? visitor.paddedOutputRows(numRows)
+                      : Padded<int32_t>(nullptr),
             numValues,
             *super::inputStream_,
             super::bufferStart_,
@@ -235,39 +238,42 @@ class DirectDecoder : public IntDecoder<isSigned> {
         this->template skip<false>(tailSkip, 0, nullptr);
       }
     } else {
+      // With a hook, the values scatter to the rows numbered from the bias.
+      // iota() leaves simd::kPadding bytes past them.
+      const auto hookRows = hasHook ? Padded<const int32_t>::assumePadded(
+                                          velox::iota(
+                                              numRows,
+                                              visitor.innerNonNullRows(),
+                                              visitor.numValuesBias()))
+                                    : Padded<const int32_t>(nullptr);
       if (super::useVInts_) {
         if (Visitor::dense) {
-          super::bulkRead(numRows, visitor.rawValues(numRows));
+          super::bulkRead(numRows, data);
         } else {
           super::bulkReadRows(
-              folly::Range<const int32_t*>(rows, numRows),
-              visitor.rawValues(numRows));
+              folly::Range<const int32_t*>(rows, numRows), data);
         }
         dwio::common::
             processFixedWidthRun<T, filterOnly, false, Visitor::dense>(
-                rowsAsRange,
+                visitor.paddedRows(),
+                numRows,
                 0,
-                rowsAsRange.size(),
-                hasHook ? velox::iota(
-                              numRows,
-                              visitor.innerNonNullRows(),
-                              visitor.numValuesBias())
-                        : nullptr,
-                visitor.rawValues(numRows),
-                hasFilter ? visitor.outputRows(numRows) : nullptr,
+                numRows,
+                hookRows,
+                paddedValues,
+                hasFilter ? visitor.paddedOutputRows(numRows)
+                          : Padded<int32_t>(nullptr),
                 numValues,
                 visitor.filter(),
                 visitor.hook());
       } else {
         dwio::common::fixedWidthScan<T, filterOnly, false>(
-            rowsAsRange,
-            hasHook ? velox::iota(
-                          numRows,
-                          visitor.innerNonNullRows(),
-                          visitor.numValuesBias())
-                    : nullptr,
-            visitor.rawValues(numRows),
-            hasFilter ? visitor.outputRows(numRows) : nullptr,
+            visitor.paddedRows(),
+            numRows,
+            hookRows,
+            paddedValues,
+            hasFilter ? visitor.paddedOutputRows(numRows)
+                      : Padded<int32_t>(nullptr),
             numValues,
             *super::inputStream_,
             super::bufferStart_,

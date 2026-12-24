@@ -202,24 +202,20 @@ class DeltaBpDecoder {
         !std::
             is_same_v<typename Visitor::FilterType, velox::common::AlwaysTrue>;
     const int32_t total = visitor.numRows();
-    DataType* output = visitor.rawValues(total);
-    int32_t* filterHits = kHasFilter ? visitor.outputRows(total) : nullptr;
+    const auto output = visitor.paddedRawValues(total);
+    const auto filterHits =
+        kHasFilter ? visitor.paddedOutputRows(total) : Padded<int32_t>(nullptr);
     int32_t numValues = 0;
     int32_t consumed = 0;
     while (consumed < total) {
       const int32_t n = std::min<int32_t>(kBatch, total - consumed);
-      DataType* dst = output + numValues;
-      decodeLongs(dst, n);
+      const auto dst = output + numValues;
+      decodeLongs(dst.get(), n);
       visitor.template processRun<
           kHasFilter,
           /*hasHook=*/false,
           /*scatter=*/false>(
-          dst,
-          n,
-          /*scatterRows=*/nullptr,
-          filterHits,
-          output,
-          numValues);
+          dst, n, /*scatterRows=*/nullptr, filterHits, output, numValues);
       consumed += n;
     }
     visitor.setNumValues(numValues);

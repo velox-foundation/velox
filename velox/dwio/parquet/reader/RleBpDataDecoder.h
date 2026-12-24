@@ -128,15 +128,16 @@ class RleBpDataDecoder : public facebook::velox::parquet::RleBpDecoder {
         }
         bulkScan<hasFilter, hasHook, true>(
             folly::Range<const int32_t*>(rows, outerVector->size()),
-            outerVector->data(),
+            outerVector->paddedData(),
             visitor);
       } else {
         innerVector = &visitor.innerNonNullRows();
         int32_t tailSkip = -1;
+        // 'nulls' are the reader's nulls, an AlignedBuffer.
         auto anyNulls = dwio::common::nonNullRowsFromSparse < hasFilter,
              !hasFilter &&
             !hasHook >
-                (nulls,
+                (Padded<const uint64_t>::assumePadded(nulls),
                  rowsAsRange,
                  *innerVector,
                  *outerVector,
@@ -156,7 +157,7 @@ class RleBpDataDecoder : public facebook::velox::parquet::RleBpDecoder {
           }
         }
         bulkScan<hasFilter, hasHook, true>(
-            *innerVector, outerVector->data(), visitor);
+            *innerVector, outerVector->paddedData(), visitor);
         skip<false>(tailSkip, 0, nullptr);
       }
     } else {
@@ -170,15 +171,15 @@ class RleBpDataDecoder : public facebook::velox::parquet::RleBpDecoder {
       int32_t rowIndex,
       int32_t currentRow,
       int32_t numRows,
-      const int32_t* scatterRows,
-      int32_t* filterHits,
-      typename Visitor::DataType* values,
+      Padded<const int32_t> scatterRows,
+      Padded<int32_t> filterHits,
+      Padded<typename Visitor::DataType> values,
       int32_t& numValues,
       Visitor& visitor) {
     auto numBits = bitOffset_ +
         (rows[rowIndex + numRows - 1] + 1 - currentRow) * bitWidth_;
 
-    using TValues = typename std::remove_reference<decltype(values[0])>::type;
+    using TValues = typename Visitor::DataType;
     using TIndex = typename std::make_signed_t<
         typename dwio::common::make_index<TValues>::type>;
     facebook::velox::dwio::common::unpack(
@@ -188,7 +189,7 @@ class RleBpDataDecoder : public facebook::velox::parquet::RleBpDecoder {
         currentRow,
         bitWidth_,
         super::bufferEnd_,
-        reinterpret_cast<TIndex*>(values) + numValues);
+        reinterpret_cast<TIndex*>(values.get()) + numValues);
     super::bufferStart_ += numBits >> 3;
     bitOffset_ = numBits & 7;
     visitor.template processRun<hasFilter, hasHook, scatter>(
@@ -231,7 +232,7 @@ class RleBpDataDecoder : public facebook::velox::parquet::RleBpDecoder {
   template <bool hasFilter, bool hasHook, bool scatter, typename Visitor>
   void bulkScan(
       folly::Range<const int32_t*> nonNullRows,
-      const int32_t* scatterRows,
+      Padded<const int32_t> scatterRows,
       Visitor& visitor) {
     auto numAllRows = visitor.numRows();
     visitor.setRows(nonNullRows);
@@ -239,8 +240,9 @@ class RleBpDataDecoder : public facebook::velox::parquet::RleBpDecoder {
     auto numRows = visitor.numRows();
     auto rowIndex = 0;
     int32_t currentRow = 0;
-    auto values = visitor.rawValues(numRows);
-    auto filterHits = hasFilter ? visitor.outputRows(numRows) : nullptr;
+    const auto values = visitor.paddedRawValues(numRows);
+    const auto filterHits = hasFilter ? visitor.paddedOutputRows(numRows)
+                                      : Padded<int32_t>(nullptr);
     int32_t numValues = 0;
     for (;;) {
       if (remainingValues_) {
