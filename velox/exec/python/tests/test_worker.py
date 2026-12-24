@@ -674,6 +674,49 @@ class WorkerTest(unittest.TestCase):
     def test_arguments(self) -> None:
         self.assert_values([(array, [shown]) for array, shown in ARGUMENT_CASES])
 
+    def test_arguments_through_numpy(self) -> None:
+        # BOOLEAN, numeric, VARCHAR and VARBINARY columns are converted through
+        # NumPy when it is installed, and value by value otherwise, to the same
+        # values: NULLs, NaN, negative zero, extremes and slices included.
+        cases = [
+            (pa.array([True, None, False]), ["True", "None", "False"]),
+            (
+                pa.array([7, None, -(2**63)], pa.int64()),
+                ["7", "None", "-9223372036854775808"],
+            ),
+            (pa.array([None, -1, 127], pa.int8()), ["None", "-1", "127"]),
+            (pa.array([1.5, None, -0.0], pa.float64()), ["1.5", "None", "-0.0"]),
+            (
+                pa.array([float("nan"), float("inf"), None], pa.float64()),
+                ["nan", "inf", "None"],
+            ),
+            (
+                pa.array([0.1, None, 2.5], pa.float32()),
+                ["0.10000000149011612", "None", "2.5"],
+            ),
+            (pa.array(["abc", None, "é"], pa.string_view()), ["'abc'", "None", "'é'"]),
+            (
+                pa.array(["", "longer than twelve bytes", None], pa.large_string()),
+                ["''", "'longer than twelve bytes'", "None"],
+            ),
+            (
+                pa.array([b"\x01", None, b""], pa.binary_view()),
+                ["bytearray(b'\\x01')", "None", "bytearray(b'')"],
+            ),
+            (pa.array([0, 1, None, 3, 4], pa.int32()).slice(1, 3), ["1", "None", "3"]),
+        ]
+        # Without NumPy installed, only the value-by-value conversion runs.
+        for numpy in (True, False) if worker._NUMPY else (False,):
+            with (
+                self.subTest(numpy=numpy),
+                mock.patch.object(worker, "_NUMPY", numpy),
+                mock.patch.object(
+                    worker, "_numpy_values", wraps=worker._numpy_values
+                ) as numpy_values,
+            ):
+                self.assert_values(cases)
+                self.assertEqual(numpy_values.called, numpy)
+
     def test_round_trip(self) -> None:
         # A function returning its argument returns the same values, for
         # every type and layout, timestamps to the microsecond.

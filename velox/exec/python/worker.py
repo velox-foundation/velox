@@ -28,6 +28,7 @@ import bisect
 import datetime
 import decimal
 import importlib
+import importlib.util
 import io
 import json
 import math
@@ -62,6 +63,11 @@ _UNITS_PER_SECOND = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
 
 # pyspark's Row once loaded, or False when pyspark is not installed.
 _row: Any = None
+
+# Whether NumPy is installed. pyarrow converts BOOLEAN, numeric, VARCHAR and
+# VARBINARY arrays to Python values much faster through NumPy than with
+# to_pylist(), which builds a pyarrow scalar per value.
+_NUMPY = importlib.util.find_spec("numpy") is not None
 
 
 def _row_class() -> Any:
@@ -466,10 +472,44 @@ def _leaf_values(array: pa.Array) -> list[Any]:
     """Returns pyarrow's Python values of 'array', with an Unconvertible for
     each value pyarrow cannot convert, such as a VARCHAR that is not valid
     UTF-8 or a DATE outside the years Python covers."""
+    if _NUMPY and _converts_through_numpy(array.type):
+        try:
+            return _numpy_values(array)
+        except (ValueError, OverflowError, pa.ArrowException):
+            # Such as a VARCHAR that is not valid UTF-8, which is converted
+            # value by value below so that only its row fails.
+            pass
     try:
         return array.to_pylist()
     except (ValueError, OverflowError):
         return [_leaf_value(array, row) for row in range(len(array))]
+
+
+def _converts_through_numpy(arrow_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_boolean(arrow_type)
+        or _is_signed_integer(arrow_type)
+        or _is_floating(arrow_type)
+        or _is_string(arrow_type)
+        or _is_binary(arrow_type)
+    )
+
+
+def _numpy_values(array: pa.Array) -> list[Any]:
+    """Returns the values to_pylist() returns for a BOOLEAN, numeric, VARCHAR
+    or VARBINARY 'array', converted through NumPy."""
+    arrow_type = array.type
+    if array.null_count == 0 or _is_string(arrow_type) or _is_binary(arrow_type):
+        # NumPy holds strings and binaries as Python objects, NULLs as None.
+        return array.to_numpy(zero_copy_only=False).tolist()
+    # A NumPy array of numbers or booleans has no NULLs: they are converted as
+    # zero or False, then set back to None.
+    zero = False if pa.types.is_boolean(arrow_type) else 0
+    values = array.fill_null(zero).to_numpy(zero_copy_only=False).tolist()
+    nulls = array.is_null().to_numpy(zero_copy_only=False).nonzero()[0]
+    for row in nulls.tolist():
+        values[row] = None
+    return values
 
 
 def _leaf_value(array: pa.Array, row: int) -> Any:

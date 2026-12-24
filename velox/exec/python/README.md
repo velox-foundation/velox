@@ -242,6 +242,10 @@ messages name types as Velox does.
   ones, as for a ROW argument passed back, and by name otherwise. A ROW type
   with repeated field names takes only results by position.
 - `None` is NULL for every type, except as a map key.
+- When NumPy is installed, the worker converts BOOLEAN, integer, REAL,
+  DOUBLE, VARCHAR and VARBINARY values through it, which is much faster than
+  value by value and gives the same values. A column NumPy cannot convert,
+  such as a VARCHAR that is not valid UTF-8, is converted value by value.
 - A function reading another function's results receives them as they would
   arrive through Velox: a DOUBLE result returned as `7` arrives as `7.0`.
 - Timestamps are converted with the session time zone in both directions. The
