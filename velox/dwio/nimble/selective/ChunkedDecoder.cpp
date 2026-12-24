@@ -21,6 +21,7 @@
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
+#include "velox/dwio/nimble/common/FeatureGate.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/compression/Compression.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
@@ -149,11 +150,15 @@ bool ChunkedDecoder::loadNextChunk(const ChunkBoundaryCallback& onChunkLoaded) {
 }
 
 bool ChunkedDecoder::ensureInput(int size) {
+  const bool singleCopyGather = featureGate()->enabled(
+      FeatureGate::FeatureSet::kSingleCopyChunkGather, true);
   while (inputSize_ < size) {
     if (inputSize_ > 0) {
       // We need to copy the values from `inputData_' to our own buffer before
       // calling `input_->Next' because `buf' could be overwritten by the call.
-      prepareInputBuffer(inputSize_);
+      // Reserve the whole `size' so appending later runs does not reallocate
+      // and recopy the bytes gathered so far.
+      prepareInputBuffer(singleCopyGather ? size : inputSize_);
     }
     const char* buf;
     int len{0};
@@ -163,13 +168,15 @@ bool ChunkedDecoder::ensureInput(int size) {
     }
     if (inputSize_ == 0) {
       inputData_ = buf;
+      inputSize_ = len;
+    } else if (singleCopyGather) {
+      appendRun(buf, len, size);
     } else {
       prepareInputBuffer(inputSize_ + len);
-      // Append after the previous content.
       memcpy(const_cast<char*>(inputData_) + inputSize_, buf, len);
       countInputCopy(len);
+      inputSize_ += len;
     }
-    inputSize_ += len;
   }
   if (unreportedInputCopyBytes_ > 0) {
     RECORD_METRIC_VALUE(kMetricNimbleInputCopyBytes, unreportedInputCopyBytes_);
@@ -185,6 +192,20 @@ bool ChunkedDecoder::ensureInputIncremental_hack(int size, const char*& pos) {
     pos = inputData_ + currentOffset;
   }
   return ensured;
+}
+
+void ChunkedDecoder::appendRun(const char* run, int runSize, int size) {
+  const auto numCopied =
+      static_cast<int>(std::min<int64_t>(runSize, size - inputSize_));
+  memcpy(const_cast<char*>(inputData_) + inputSize_, run, numCopied);
+  countInputCopy(numCopied);
+  inputSize_ += numCopied;
+
+  // Back up only after copying: 'run' is valid only until the next call on
+  // 'input_'.
+  if (numCopied < runSize) {
+    input_->BackUp(runSize - numCopied);
+  }
 }
 
 void ChunkedDecoder::countInputCopy(int64_t bytes) {

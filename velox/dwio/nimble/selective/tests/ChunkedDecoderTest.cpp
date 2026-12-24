@@ -25,6 +25,7 @@
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
+#include "velox/dwio/nimble/common/FeatureGate.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
@@ -96,6 +97,7 @@ class ChunkedDecoderTest : public testing::Test {
  protected:
   static void SetUpTestCase() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
+    registerFeatureGate(nullptr);
   }
 
   void SetUp() override {
@@ -210,16 +212,17 @@ TEST_F(ChunkedDecoderTest, ensureInputCountsCopies) {
         &stats);
     ChunkedDecoderTestHelper helper(&decoder);
 
-    // "abc" moves into the decoder's buffer, then "def" is appended to it.
+    // "abc" moves into the decoder's buffer, then "de" is appended to it and
+    // "f" is given back to the stream.
     ASSERT_TRUE(helper.ensureInput(5));
-    EXPECT_EQ(helper.inputData().substr(0, 5), "abcde");
-    EXPECT_EQ(stats.inputCopyBytes.sum(), 6);
+    EXPECT_EQ(helper.inputData(), "abcde");
+    EXPECT_EQ(stats.inputCopyBytes.sum(), 5);
     EXPECT_EQ(stats.inputCopyBytes.count(), 2);
 
     std::unordered_map<std::string, RuntimeMetric> metrics;
     stats.toRuntimeMetrics("column", metrics);
     const auto& metric = metrics.at("column.inputCopyBytes");
-    EXPECT_EQ(metric.sum, 6);
+    EXPECT_EQ(metric.sum, 5);
     EXPECT_EQ(metric.unit, RuntimeCounter::Unit::kBytes);
   }
   {
@@ -237,6 +240,97 @@ TEST_F(ChunkedDecoderTest, ensureInputCountsCopies) {
     ASSERT_TRUE(helper.ensureInput(5));
     EXPECT_EQ(stats.inputCopyBytes.count(), 0);
   }
+}
+
+// Returns each run from a scratch buffer that BackUp() overwrites. The
+// ZeroCopyInputStream contract allows this: a run is valid only until the next
+// call on the stream.
+class OverwriteOnBackUpInputStream
+    : public dwio::common::SeekableArrayInputStream {
+ public:
+  OverwriteOnBackUpInputStream(const std::string& data, uint64_t blockSize)
+      : SeekableArrayInputStream(data.data(), data.size(), blockSize) {}
+
+  bool Next(const void** data, int32_t* size) override {
+    const void* run;
+    if (!SeekableArrayInputStream::Next(&run, size)) {
+      return false;
+    }
+    scratch_.assign(static_cast<const char*>(run), *size);
+    *data = scratch_.data();
+    return true;
+  }
+
+  void BackUp(int32_t count) override {
+    std::fill(scratch_.begin(), scratch_.end(), '\0');
+    SeekableArrayInputStream::BackUp(count);
+  }
+
+ private:
+  std::string scratch_;
+};
+
+// A request that ends inside a run copies only the bytes it needs, before
+// giving the rest of the run back. The next request reads that rest in place.
+TEST_F(ChunkedDecoderTest, ensureInputGivesBackRestOfRun) {
+  constexpr int kRunSize = 64 << 10;
+  std::string data(2 * kRunSize, '\0');
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<char>('a' + i % 26);
+  }
+  dwio::common::DecodingStats stats;
+  ChunkedDecoder decoder(
+      std::make_unique<OverwriteOnBackUpInputStream>(data, kRunSize),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      &pool(),
+      &stats);
+  ChunkedDecoderTestHelper helper(&decoder);
+
+  constexpr int kSize = kRunSize + 100;
+  ASSERT_TRUE(helper.ensureInput(kSize));
+  EXPECT_EQ(helper.inputData(), std::string_view(data).substr(0, kSize));
+  EXPECT_EQ(stats.inputCopyBytes.sum(), kSize);
+
+  helper.advanceInputData(kSize);
+  ASSERT_TRUE(helper.ensureInput(100));
+  EXPECT_FALSE(helper.fromInputBuffer());
+  EXPECT_EQ(helper.inputData(), std::string_view(data).substr(kSize));
+  EXPECT_EQ(stats.inputCopyBytes.sum(), kSize);
+}
+
+// Turns off only the single-copy gather.
+class SingleCopyGatherOffFeatureGate : public FeatureGate {
+ public:
+  bool enabled(std::string_view feature, bool defaultValue) const override {
+    return feature != FeatureGate::FeatureSet::kSingleCopyChunkGather &&
+        defaultValue;
+  }
+};
+
+// With the single-copy gather turned off, whole runs are appended and none is
+// given back.
+TEST_F(ChunkedDecoderTest, ensureInputWithSingleCopyGatherOff) {
+  registerFeatureGate(std::make_shared<SingleCopyGatherOffFeatureGate>());
+  SCOPE_EXIT {
+    registerFeatureGate(nullptr);
+  };
+  const std::string data = "abcdefgh";
+  dwio::common::DecodingStats stats;
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          data.data(), data.size(), /*block_size=*/3),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      &pool(),
+      &stats);
+  ChunkedDecoderTestHelper helper(&decoder);
+
+  ASSERT_TRUE(helper.ensureInput(5));
+  EXPECT_EQ(helper.inputData(), "abcdef");
+  EXPECT_EQ(stats.inputCopyBytes.sum(), 6);
 }
 
 // Verify that ensureInput correctly appends data when inputData_ is mid-buffer
@@ -379,6 +473,11 @@ class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
   using KeyStream = index::test::ClusterIndexTestBase::KeyStream;
   using Stripe = index::test::ClusterIndexTestBase::Stripe;
   using IndexBuffers = index::test::ClusterIndexTestBase::IndexBuffers;
+
+  static void SetUpTestCase() {
+    index::test::ClusterIndexTestBase::SetUpTestCase();
+    registerFeatureGate(nullptr);
+  }
 
   void SetUp() override {}
 
@@ -1591,10 +1690,16 @@ TEST_F(ChunkedDecoderDataTest, fuzzer) {
     // Create stream index for the decoder with index
     auto streamIndex = createTestStreamIndexInternal(chunkInfos);
 
+    // Runs of random size, so chunks and chunk headers span runs and end
+    // inside them.
+    const uint64_t blockSize =
+        std::uniform_int_distribution<uint64_t>(1, streamData.size())(rng);
+    SCOPED_TRACE(fmt::format("blockSize={}", blockSize));
+
     // Create two decoders: one with index, one without
     ChunkedDecoder decoderWithIndex(
         std::make_unique<dwio::common::SeekableArrayInputStream>(
-            streamData.data(), streamData.size()),
+            streamData.data(), streamData.size(), blockSize),
         streamIndex,
         false,
         &encodingFactory(),
@@ -1602,7 +1707,7 @@ TEST_F(ChunkedDecoderDataTest, fuzzer) {
 
     ChunkedDecoder decoderWithoutIndex(
         std::make_unique<dwio::common::SeekableArrayInputStream>(
-            streamData.data(), streamData.size()),
+            streamData.data(), streamData.size(), blockSize),
         nullptr,
         false,
         &encodingFactory(),
@@ -2384,7 +2489,36 @@ TEST_F(ChunkedDecoderTest, ensureInputRecordsCopyMetric) {
   ChunkedDecoderTestHelper helper(&decoder);
 
   ASSERT_TRUE(helper.ensureInput(5));
-  EXPECT_EQ(reporter->counterMap[std::string(kMetricNimbleInputCopyBytes)], 6);
+  EXPECT_EQ(reporter->counterMap[std::string(kMetricNimbleInputCopyBytes)], 5);
+}
+
+TEST_F(ChunkedDecoderTest, ensureInputCopiesEachByteOnce) {
+  auto reporter = std::dynamic_pointer_cast<velox::test::TestReporter>(
+      folly::Singleton<BaseStatsReporter>::try_get());
+  ASSERT_NE(reporter, nullptr);
+  reporter->clear();
+  BaseStatsReporter::registered = true;
+  SCOPE_EXIT {
+    BaseStatsReporter::registered = false;
+  };
+
+  constexpr int kChunkSize = 1 << 20;
+  constexpr int kSegmentSize = 16 << 10;
+  const std::string data(kChunkSize, 'x');
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          data.data(), data.size(), kSegmentSize),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      &pool(),
+      /*decodingStats=*/nullptr);
+  ChunkedDecoderTestHelper helper(&decoder);
+
+  ASSERT_TRUE(helper.ensureInput(kChunkSize));
+  EXPECT_EQ(
+      reporter->counterMap[std::string(kMetricNimbleInputCopyBytes)],
+      kChunkSize);
 }
 
 } // namespace

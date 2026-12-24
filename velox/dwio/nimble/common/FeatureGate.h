@@ -37,6 +37,8 @@ class FeatureGate {
         "stream_deduplication";
     static constexpr std::string_view kDisableSharedStringBuffers =
         "disable_shared_string_buffers";
+    static constexpr std::string_view kSingleCopyChunkGather =
+        "single_copy_chunk_gather";
   };
 
   virtual ~FeatureGate() = default;
