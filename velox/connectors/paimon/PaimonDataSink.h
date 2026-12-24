@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "velox/connectors/hive/FileDataSink.h"
@@ -48,6 +49,12 @@ namespace facebook::velox::connector::paimon {
 /// writers collect them: of a Parquet file as Paimon Java takes them from the
 /// footer of the file, and of a Nimble file as it collects them from the rows
 /// of a file of a format without statistics in the footer, such as Avro.
+///
+/// The file indexes that the 'file-index.*' table options ask for go in the
+/// metadata of the file too, unless they take more bytes than the
+/// 'file-index.in-manifest-threshold' table option. Then they go in a file
+/// next to the data file, named after it with '.index' appended, which the
+/// metadata lists as an extra file, as Paimon Java's DataFileIndexWriter does.
 ///
 /// close() returns each commit message as the version of Paimon Java's
 /// CommitMessageSerializer, a big-endian int, followed by the message that it
@@ -114,6 +121,12 @@ class PaimonDataSink : public hive::FileDataSink {
     // Columns that 'valueStats' are of with the 'metadata.stats-dense-store'
     // option, unless they are all the columns of the table.
     std::optional<std::vector<std::string>> valueStatsColumns{};
+    // File indexes of the rows in Paimon Java's FileIndexFormat, unless the
+    // table has none or 'extraFiles' has a file of them.
+    std::optional<std::string> embeddedIndex{};
+    // Names of the files that belong to the data file: the file of its file
+    // indexes, if they are too large to embed.
+    std::vector<std::string> extraFiles{};
   };
 
   // Wraps the writer of the format of a data file: writes the rows with it, and
@@ -147,6 +160,14 @@ class PaimonDataSink : public hive::FileDataSink {
   // buckets of the table.
   void checkRestoredBuckets(const hive::WriterId& id, int32_t restoredBuckets)
       const;
+
+  // Writes 'bytes', the file indexes of the data file 'fileName' of writer
+  // 'writerIndex', to a file next to the data file, named after it with
+  // '.index' appended. Returns the name of the file.
+  std::string writeIndexFile(
+      size_t writerIndex,
+      std::string_view fileName,
+      std::string_view bytes);
 
   const std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle_;
   const std::shared_ptr<const PaimonConfig> paimonConfig_;

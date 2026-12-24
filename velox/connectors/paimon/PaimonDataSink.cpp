@@ -40,6 +40,7 @@
 #include "velox/connectors/paimon/PaimonChars.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
+#include "velox/connectors/paimon/PaimonFileIndexWriter.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/FileSink.h"
 #include "velox/functions/lib/Utf8Utils.h"
@@ -664,22 +665,33 @@ ValueStatsCollector::Stats ValueStatsCollector::finish() const {
 
 class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
  public:
-  // Writes with 'writer', collects the statistics of the values of the file
-  // of a table of 'handle' in 'format', and calls 'onClose' with what the
-  // metadata of the file holds about its rows when it closes the file.
+  // Writes with 'writer', collects the statistics of the values and the file
+  // indexes of the file of a table of 'handle' in 'format', with memory of
+  // 'pool' for the indexes, and calls 'onClose' with what the metadata of the
+  // file holds about its rows when it closes the file, with the file indexes
+  // in FileMeta::embeddedIndex.
   FileMetaWriter(
       std::unique_ptr<dwio::common::Writer> writer,
       const PaimonInsertTableHandle& handle,
       dwio::common::FileFormat format,
+      memory::MemoryPool* pool,
       std::function<void(FileMeta)> onClose)
       : writer_(std::move(writer)),
         onClose_(std::move(onClose)),
+        indexWriter_(
+            handle.writeOptions().fileIndexes.empty()
+                ? nullptr
+                : std::make_unique<PaimonFileIndexWriter>(handle, pool)),
         collector_(handle, format) {
     setState(State::kRunning);
   }
 
   void write(const VectorPtr& data) override {
-    collector_.add(*data->asChecked<RowVector>());
+    const auto& rows = *data->asChecked<RowVector>();
+    collector_.add(rows);
+    if (indexWriter_ != nullptr) {
+      indexWriter_->add(rows);
+    }
     writer_->write(data);
   }
 
@@ -695,11 +707,14 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
     setState(State::kClosed);
     auto metadata = writer_->close();
     auto stats = collector_.finish();
-    onClose_(
-        FileMeta{
-            .valueStats = std::move(stats.valueStats),
-            .valueStatsColumns = std::move(stats.valueStatsColumns),
-        });
+    FileMeta meta{
+        .valueStats = std::move(stats.valueStats),
+        .valueStatsColumns = std::move(stats.valueStatsColumns),
+    };
+    if (indexWriter_ != nullptr) {
+      meta.embeddedIndex = indexWriter_->serialize();
+    }
+    onClose_(std::move(meta));
     return metadata;
   }
 
@@ -719,6 +734,8 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
  private:
   const std::unique_ptr<dwio::common::Writer> writer_;
   const std::function<void(FileMeta)> onClose_;
+  // Null for a table without file indexes.
+  const std::unique_ptr<PaimonFileIndexWriter> indexWriter_;
   ValueStatsCollector collector_;
 };
 
@@ -856,6 +873,8 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
       dataFile.keyStats = PaimonCommitMessage::Stats::empty();
       dataFile.valueStats = writer.fileMetas[j].valueStats;
       dataFile.valueStatsCols = writer.fileMetas[j].valueStatsColumns;
+      dataFile.embeddedIndex = writer.fileMetas[j].embeddedIndex;
+      dataFile.extraFiles = writer.fileMetas[j].extraFiles;
       dataFile.minSequenceNumber = sequenceNumber;
       dataFile.maxSequenceNumber = sequenceNumber + numRows - 1;
       dataFile.schemaId = insertTableHandle_->schemaId();
@@ -987,9 +1006,46 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
       std::move(writer),
       *insertTableHandle_,
       storageFormat_,
-      [this, writerIndex](FileMeta meta) {
+      info->sinkPool.get(),
+      [this, writerIndex, fileName](FileMeta meta) {
+        if (meta.embeddedIndex.has_value() &&
+            static_cast<int64_t>(meta.embeddedIndex->size()) >
+                insertTableHandle_->writeOptions()
+                    .fileIndexInManifestThreshold) {
+          meta.extraFiles.emplace_back(
+              writeIndexFile(writerIndex, fileName, *meta.embeddedIndex));
+          meta.embeddedIndex.reset();
+        }
         bucketWriters_[writerIndex].fileMetas.emplace_back(std::move(meta));
       });
+}
+
+std::string PaimonDataSink::writeIndexFile(
+    size_t writerIndex,
+    std::string_view fileName,
+    std::string_view bytes) {
+  const auto& info = writerInfo_[writerIndex];
+  auto indexFileName = fmt::format("{}.index", fileName);
+  // Leaves the IoStatistics of the writer alone: FileDataSink takes the size
+  // of the data file from them after the writer closes the file.
+  auto sink = dwio::common::FileSink::create(
+      fmt::format(
+          "{}/{}", info->writerParameters.targetDirectory(), indexFileName),
+      {
+          .bufferWrite = false,
+          .connectorProperties = paimonConfig_->config(),
+          .fileCreateConfig = "",
+          .pool = info->sinkPool.get(),
+          .metricLogger = dwio::common::MetricsLog::voidLog(),
+          .stats = nullptr,
+          .fileSystemStats = fileSystemStats_.get(),
+          .storageParameters = {},
+      });
+  dwio::common::DataBuffer<char> buffer(*info->sinkPool);
+  buffer.append(0, bytes.data(), bytes.size());
+  sink->write(std::move(buffer));
+  sink->close();
+  return indexFileName;
 }
 
 std::shared_ptr<dwio::common::WriterOptions>

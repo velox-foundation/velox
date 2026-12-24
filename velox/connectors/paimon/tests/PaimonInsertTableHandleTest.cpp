@@ -19,6 +19,7 @@
 #include <fmt/ranges.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <limits>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -144,6 +145,8 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
       std::vector<PaimonInsertTableHandle::WriteOptions::ColumnStatsMode>(4));
   EXPECT_FALSE(options.dataEvolution);
   EXPECT_FALSE(options.restoreBuckets);
+  EXPECT_THAT(options.fileIndexes, testing::IsEmpty());
+  EXPECT_EQ(options.fileIndexInManifestThreshold, 500);
 
   // Writes to unaware buckets need no PaimonWriteRestore.
   EXPECT_EQ(makeHandle({.restore = nullptr})->restore(), nullptr);
@@ -219,6 +222,263 @@ TEST_F(PaimonInsertTableHandleTest, statsModes) {
     EXPECT_EQ(
         makeHandle({.options = testData.options})->writeOptions().statsModes,
         testData.statsModes);
+  }
+}
+
+// Returns the arguments of a handle of a table with columns of the types that
+// file indexes take and do not take, and table options 'options'.
+HandleArgs indexedTableArgs(
+    std::unordered_map<std::string, std::string> options) {
+  return {
+      .rowType = ROW({
+          {"id", BIGINT()},
+          {"dt", VARCHAR()},
+          {"ts", TIMESTAMP()},
+          {"tags", ARRAY(VARCHAR())},
+          {"attrs", MAP(VARCHAR(), INTEGER())},
+          {"flag", BOOLEAN()},
+          {"bin", VARBINARY()},
+          {"price", DECIMAL(10, 2)},
+          {"counts", MAP(INTEGER(), INTEGER())},
+          {"times", MAP(VARCHAR(), TIMESTAMP())},
+      }),
+      .fieldIds =
+          {{0, {}},
+           {1, {}},
+           {2, {}},
+           {3, {{-1, {}}}},
+           {4, {{-1, {}}, {-1, {}}}},
+           {5, {}},
+           {6, {}},
+           {7, {}},
+           {8, {{-1, {}}, {-1, {}}}},
+           {9, {{-1, {}}, {-1, {}}}}},
+      .timestampPrecisions = {{"ts", 6}},
+      .options = std::move(options),
+  };
+}
+
+TEST_F(PaimonInsertTableHandleTest, fileIndexes) {
+  using FileIndex = PaimonInsertTableHandle::WriteOptions::FileIndex;
+  using Kind = FileIndex::Kind;
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::vector<FileIndex> fileIndexes;
+    int64_t fileIndexInManifestThreshold;
+
+    std::string debugString() const {
+      return fmt::format("options {}", fmt::join(options, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{{"file-index.bloom-filter.columns", "id"}},
+       {{.kind = Kind::kBloomFilter, .column = "id", .mapKey = std::nullopt}},
+       500},
+      // Paimon Java trims the columns and drops empty ones at the end. The
+      // indexes sort by column.
+      {{{"file-index.bloom-filter.columns", " id , dt,"},
+        {"file-index.bloom-filter.id.items", "100"},
+        {"file-index.bloom-filter.dt.fpp", "0.01"}},
+       {{.kind = Kind::kBloomFilter,
+         .column = "dt",
+         .mapKey = std::nullopt,
+         .bloomFilterFpp = 0.01},
+        {.kind = Kind::kBloomFilter,
+         .column = "id",
+         .mapKey = std::nullopt,
+         .bloomFilterItems = 100}},
+       500},
+      // A column listed twice has one index of the type.
+      {{{"file-index.bloom-filter.columns", "id, id"}},
+       {{.kind = Kind::kBloomFilter, .column = "id", .mapKey = std::nullopt}},
+       500},
+      // Both kinds of a column, the bloom filter first.
+      {{{"file-index.bitmap.columns", "id"},
+        {"file-index.bloom-filter.columns", "id"},
+        {"file-index.bitmap.id.version", "1"},
+        {"file-index.bitmap.id.index-block-size", "1 kb"}},
+       {{.kind = Kind::kBloomFilter, .column = "id", .mapKey = std::nullopt},
+        {.kind = Kind::kBitmap,
+         .column = "id",
+         .mapKey = std::nullopt,
+         .bitmapVersion = 1,
+         .bitmapIndexBlockSize = 1 << 10}},
+       500},
+      // The options of a map column apply to its keys, after their own.
+      {{{"file-index.bloom-filter.columns", "attrs[b],attrs[a]"},
+        {"file-index.bloom-filter.attrs.items", "10"},
+        {"file-index.bloom-filter.attrs.fpp", "0.5"},
+        {"file-index.bloom-filter.attrs[b].items", "20"}},
+       {{.kind = Kind::kBloomFilter,
+         .column = "attrs",
+         .mapKey = "a",
+         .bloomFilterItems = 10,
+         .bloomFilterFpp = 0.5},
+        {.kind = Kind::kBloomFilter,
+         .column = "attrs",
+         .mapKey = "b",
+         .bloomFilterItems = 20,
+         .bloomFilterFpp = 0.5}},
+       500},
+      {{{"file-index.bitmap.columns", "flag"},
+        {"file-index.bloom-filter.columns", "bin,ts"},
+        // Paimon Java ignores the options that do not name an index type, a
+        // column and an option.
+        {"file-index.bloom-filter.ts.items.max", "x"},
+        {"file-index.read.enabled", "true"},
+        {"file-index.in-manifest-threshold", "1 kb"}},
+       {{.kind = Kind::kBloomFilter, .column = "bin", .mapKey = std::nullopt},
+        {.kind = Kind::kBitmap, .column = "flag", .mapKey = std::nullopt},
+        {.kind = Kind::kBloomFilter, .column = "ts", .mapKey = std::nullopt}},
+       1 << 10},
+      // A list of only commas names no columns.
+      {{{"file-index.bloom-filter.columns", ",,"}}, {}, 500},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto handle = makeHandle(indexedTableArgs(testData.options));
+    const auto& options = handle->writeOptions();
+    EXPECT_EQ(options.fileIndexes, testData.fileIndexes);
+    EXPECT_EQ(
+        options.fileIndexInManifestThreshold,
+        testData.fileIndexInManifestThreshold);
+  }
+}
+
+TEST_F(PaimonInsertTableHandleTest, bloomFilterSize) {
+  using FileIndex = PaimonInsertTableHandle::WriteOptions::FileIndex;
+  struct TestParam {
+    int32_t items;
+    double fpp;
+    int32_t bits;
+    int32_t hashFunctions;
+
+    std::string debugString() const {
+      return fmt::format("items {}, fpp {}", items, fpp);
+    }
+  };
+  // Paimon Java's BloomFilter64 rounds the bits up to the next multiple of 8,
+  // even from one.
+  const std::vector<TestParam> testSettings = {
+      {1'000'000, 0.1, 4'792'536, 3},
+      {5, 0.1, 24, 3},
+      {100, 0.01, 960, 7},
+      {1, 0.5, 8, 6},
+      {10, 1.0, 8, 1},
+      // Java's int cast of infinity is Integer.MAX_VALUE and its round of
+      // infinity is Long.MAX_VALUE, which an int cast makes -1.
+      {0, 0.1, 8, 1},
+      {400'000'000, 0.1, 1'917'011'680, 3},
+      // Java's int addition wraps.
+      {2'000'000'000, 0.1, std::numeric_limits<int32_t>::min(), 1},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const FileIndex index{
+        .kind = FileIndex::Kind::kBloomFilter,
+        .column = "id",
+        .mapKey = std::nullopt,
+        .bloomFilterItems = testData.items,
+        .bloomFilterFpp = testData.fpp,
+    };
+    EXPECT_EQ(index.bloomFilterBits(), testData.bits);
+    EXPECT_EQ(index.bloomFilterHashFunctions(), testData.hashFunctions);
+  }
+}
+
+TEST_F(PaimonInsertTableHandleTest, invalidFileIndexes) {
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::string error;
+
+    std::string debugString() const {
+      return fmt::format("options {}", fmt::join(options, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{{"file-index.columns", "id"}},
+       "Paimon table option must name a file index type: file-index.columns"},
+      {{{"file-index.bloom.columns", "id"}},
+       "Paimon file index type must be bloom-filter, bitmap, bsi or "
+       "range-bitmap: bloom"},
+      {{{"file-index.bsi.columns", "id"}},
+       "Paimon writes do not support bsi file indexes yet"},
+      {{{"file-index.range-bitmap.columns", "id"}},
+       "Paimon writes do not support range-bitmap file indexes yet"},
+      {{{"file-index.bloom-filter.columns", "id,,dt"}},
+       "Paimon table option must not name an empty column: "
+       "file-index.bloom-filter.columns"},
+      {{{"file-index.bloom-filter.columns", "id, "}},
+       "Paimon table option must not name an empty column: "
+       "file-index.bloom-filter.columns"},
+      {{{"file-index.bloom-filter.columns", ""}},
+       "Paimon table option must not name an empty column: "
+       "file-index.bloom-filter.columns"},
+      {{{"file-index.bloom-filter.columns", "x"}},
+       "Paimon file index must be of a column of the table: x"},
+      // A name with '[' but no ']' at the end is a column.
+      {{{"file-index.bitmap.columns", "attrs[a"}},
+       "Paimon file index must be of a column of the table: attrs[a"},
+      {{{"file-index.bloom-filter.columns", "id"},
+        {"file-index.bloom-filter.dt.items", "5"}},
+       "Paimon table option must be for a column that a file index is of: "
+       "file-index.bloom-filter.dt.items"},
+      {{{"file-index.bitmap.columns", "id"},
+        {"file-index.bloom-filter.id.items", "5"}},
+       "Paimon table option must be for a column that a file index is of: "
+       "file-index.bloom-filter.id.items"},
+      {{{"file-index.bloom-filter.columns", "id[a]"}},
+       "(BIGINT vs. MAP) Paimon file index of a map key must be of a map "
+       "column: id[a]"},
+      {{{"file-index.bloom-filter.columns", "counts[1]"}},
+       "(INTEGER vs. VARCHAR) Paimon file index of a map key must be of a map "
+       "with VARCHAR keys: counts[1]"},
+      {{{"file-index.bloom-filter.columns", "times[a]"}},
+       "Paimon writes do not support file indexes of TIMESTAMP map values "
+       "yet: times[a]"},
+      {{{"file-index.bloom-filter.columns", "tags"}},
+       "Paimon file index does not support the column type: bloom-filter "
+       "index of tags ARRAY<VARCHAR>"},
+      {{{"file-index.bloom-filter.columns", "flag"}},
+       "Paimon file index does not support the column type: bloom-filter "
+       "index of flag BOOLEAN"},
+      {{{"file-index.bitmap.columns", "bin"}},
+       "Paimon file index does not support the column type: bitmap index of "
+       "bin VARBINARY"},
+      {{{"file-index.bitmap.columns", "price"}},
+       "Paimon file index does not support the column type: bitmap index of "
+       "price DECIMAL(10, 2)"},
+      {{{"file-index.bloom-filter.columns", "attrs[a]"},
+        {"file-index.bloom-filter.attrs.items", "ten"}},
+       "Paimon table option must be an integer: "
+       "file-index.bloom-filter.attrs.items"},
+      {{{"file-index.bloom-filter.columns", "id"},
+        {"file-index.bloom-filter.id.fpp", "0x1p-3"}},
+       "Paimon table option must be a number: file-index.bloom-filter.id.fpp"},
+      // Paimon Java fails to allocate a negative number of bits.
+      {{{"file-index.bloom-filter.columns", "id"},
+        {"file-index.bloom-filter.id.fpp", "2"}},
+       "(-1442680 vs. 0) Paimon bloom filter index must have options that "
+       "give it bits: id"},
+      {{{"file-index.bloom-filter.columns", "id"},
+        {"file-index.bloom-filter.id.items", "-5"}},
+       "(-8 vs. 0) Paimon bloom filter index must have options that give it "
+       "bits: id"},
+      {{{"file-index.bitmap.columns", "id"},
+        {"file-index.bitmap.id.version", "3"}},
+       "Paimon bitmap index version must be 1 or 2: id"},
+      {{{"file-index.bitmap.columns", "id"},
+        {"file-index.bitmap.id.index-block-size", "big"}},
+       "Paimon table option must be a memory size: "
+       "file-index.bitmap.id.index-block-size"},
+      {{{"file-index.in-manifest-threshold", "1.5 kb"}},
+       "Paimon table option must be a memory size: "
+       "file-index.in-manifest-threshold"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    VELOX_ASSERT_THROW(
+        makeHandle(indexedTableArgs(testData.options)), testData.error);
   }
 }
 

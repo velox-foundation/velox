@@ -28,6 +28,7 @@
 #include "velox/connectors/paimon/PaimonBucketFunction.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/connectors/paimon/PaimonSpecialFields.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/dwio/common/Options.h"
 
 namespace facebook::velox::connector::paimon {
@@ -164,6 +165,62 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     /// is -1, or else the 'metadata.stats-mode' option, which defaults to
     /// 'truncate(16)'.
     std::vector<ColumnStatsMode> statsModes;
+
+    /// An index of the values of a column of a data file, which a
+    /// 'file-index.<type>.columns' option asks for, and the
+    /// 'file-index.<type>.<column>.<option>' options of the index.
+    struct FileIndex {
+      /// Type of the index.
+      using Kind = PaimonTableOptions::FileIndexKind;
+
+      Kind kind{Kind::kBloomFilter};
+
+      /// The column of the values.
+      std::string column{};
+
+      /// The key of the entries of the map column 'column' whose values the
+      /// index is of, which the option names as 'column[key]'. For example,
+      /// 'file-index.bloom-filter.columns' = 'attrs[color]' asks for a bloom
+      /// filter of the values of key 'color' in the maps of column 'attrs':
+      /// 'column' is 'attrs' and 'mapKey' is 'color'. Unset for an index of
+      /// the values of 'column'.
+      std::optional<std::string> mapKey{};
+
+      /// The 'items' option of a bloom filter: the number of values it is
+      /// sized for.
+      int32_t bloomFilterItems{1'000'000};
+
+      /// The 'fpp' option of a bloom filter: its false positive probability.
+      double bloomFilterFpp{0.1};
+
+      /// The 'version' option of a bitmap index: 1 or 2.
+      int32_t bitmapVersion{2};
+
+      /// The 'index-block-size' option of a bitmap index of version 2: the
+      /// most bytes of a block of its entries.
+      int64_t bitmapIndexBlockSize{16 << 10};
+
+      bool operator==(const FileIndex& other) const = default;
+
+      /// Returns the number of bits of a bloom filter, as Paimon Java's
+      /// BloomFilter64 sizes it from 'bloomFilterItems' and 'bloomFilterFpp'.
+      int32_t bloomFilterBits() const;
+
+      /// Returns the number of hash functions of a bloom filter, as Paimon
+      /// Java's BloomFilter64 picks it.
+      int32_t bloomFilterHashFunctions() const;
+    };
+
+    /// File indexes of the data files, sorted by column, map key and kind. A
+    /// column, or a key of a map column, has at most one index of each kind,
+    /// as Paimon Java keeps them.
+    std::vector<FileIndex> fileIndexes;
+
+    /// The 'file-index.in-manifest-threshold' option, 500 bytes by default as
+    /// in Paimon Java: the most bytes of file indexes that the metadata of a
+    /// data file holds. A data file with more has its indexes in a file named
+    /// after it with '.index' appended.
+    int64_t fileIndexInManifestThreshold{500};
 
     /// The 'data-evolution.enabled' option: whether the sequence numbers of
     /// the rows of each data file start from 0. With data evolution, a later
