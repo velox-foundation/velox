@@ -391,7 +391,12 @@ inline xsimd::batch_bool<double, xsimd::default_arch> leadingMask(
 template <typename T, typename A>
 xsimd::batch_bool<T, A> leadingMask(int n, const A& arch) {
   constexpr int N = xsimd::batch_bool<T, A>::size;
-  return detail::leadingMask<T, A>(std::min(n, N), arch);
+  if constexpr (std::is_same_v<A, xsimd::default_arch>) {
+    return detail::leadingMask<T, A>(std::min(n, N), arch);
+  } else {
+    // The memoized masks are for the default architecture only.
+    return iota<T>(arch) < xsimd::broadcast<T, A>(std::min(n, N));
+  }
 }
 
 namespace detail {
@@ -1441,7 +1446,7 @@ xsimd::batch<T, A> iota(const A&) {
     constexpr int N = xsimd::batch<T, A>::size;
     T tmp[N];
     std::iota(tmp, tmp + N, 0);
-    xsimd::load_unaligned(tmp);
+    xsimd::load_unaligned<A>(tmp);
   });
   return kMemo;
 }
