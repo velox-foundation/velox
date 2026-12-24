@@ -271,12 +271,9 @@ TEST(PaimonTableOptionsTest, fileIndexKind) {
   EXPECT_EQ(
       PaimonTableOptions::fileIndexKind("bloom-filter"), Kind::kBloomFilter);
   EXPECT_EQ(PaimonTableOptions::fileIndexKind("bitmap"), Kind::kBitmap);
-  VELOX_ASSERT_THROW(
-      PaimonTableOptions::fileIndexKind("bsi"),
-      "Paimon writes do not support bsi file indexes yet");
-  VELOX_ASSERT_THROW(
-      PaimonTableOptions::fileIndexKind("range-bitmap"),
-      "Paimon writes do not support range-bitmap file indexes yet");
+  EXPECT_EQ(PaimonTableOptions::fileIndexKind("bsi"), Kind::kBsi);
+  EXPECT_EQ(
+      PaimonTableOptions::fileIndexKind("range-bitmap"), Kind::kRangeBitmap);
   // Paimon Java looks the type up by its exact name.
   VELOX_ASSERT_THROW(
       PaimonTableOptions::fileIndexKind("Bitmap"),

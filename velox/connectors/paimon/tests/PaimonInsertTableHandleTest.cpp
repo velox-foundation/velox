@@ -241,6 +241,7 @@ HandleArgs indexedTableArgs(
           {"price", DECIMAL(10, 2)},
           {"counts", MAP(INTEGER(), INTEGER())},
           {"times", MAP(VARCHAR(), TIMESTAMP())},
+          {"amount", DECIMAL(20, 2)},
       }),
       .fieldIds =
           {{0, {}},
@@ -252,7 +253,8 @@ HandleArgs indexedTableArgs(
            {6, {}},
            {7, {}},
            {8, {{-1, {}}, {-1, {}}}},
-           {9, {{-1, {}}, {-1, {}}}}},
+           {9, {{-1, {}}, {-1, {}}}},
+           {10, {}}},
       .timestampPrecisions = {{"ts", 6}},
       .options = std::move(options),
   };
@@ -331,6 +333,39 @@ TEST_F(PaimonInsertTableHandleTest, fileIndexes) {
         {.kind = Kind::kBitmap, .column = "flag", .mapKey = std::nullopt},
         {.kind = Kind::kBloomFilter, .column = "ts", .mapKey = std::nullopt}},
        1 << 10},
+      // A bsi index takes decimals of any precision. A range-bitmap index has
+      // chunks of 0 bytes for BOOLEAN, TINYINT and SMALLINT values by default,
+      // and of 16 KB for others, and Paimon Java casts the option to an int.
+      {{{"file-index.bsi.columns", "id,amount,ts,attrs[a]"},
+        {"file-index.range-bitmap.columns", "id,flag,dt,price,ts"},
+        {"file-index.range-bitmap.dt.chunk-size", "1 kb"},
+        {"file-index.range-bitmap.price.chunk-size", "4 gb"},
+        {"file-index.range-bitmap.flag.chunk-size", "4294967304"}},
+       {{.kind = Kind::kBsi, .column = "amount", .mapKey = std::nullopt},
+        {.kind = Kind::kBsi, .column = "attrs", .mapKey = "a"},
+        {.kind = Kind::kRangeBitmap,
+         .column = "dt",
+         .mapKey = std::nullopt,
+         .rangeBitmapChunkSize = 1 << 10},
+        {.kind = Kind::kRangeBitmap,
+         .column = "flag",
+         .mapKey = std::nullopt,
+         .rangeBitmapChunkSize = 8},
+        {.kind = Kind::kBsi, .column = "id", .mapKey = std::nullopt},
+        {.kind = Kind::kRangeBitmap, .column = "id", .mapKey = std::nullopt},
+        {.kind = Kind::kRangeBitmap,
+         .column = "price",
+         .mapKey = std::nullopt,
+         .rangeBitmapChunkSize = 0},
+        {.kind = Kind::kBsi, .column = "ts", .mapKey = std::nullopt},
+        {.kind = Kind::kRangeBitmap, .column = "ts", .mapKey = std::nullopt}},
+       500},
+      {{{"file-index.range-bitmap.columns", "flag"}},
+       {{.kind = Kind::kRangeBitmap,
+         .column = "flag",
+         .mapKey = std::nullopt,
+         .rangeBitmapChunkSize = 0}},
+       500},
       // A list of only commas names no columns.
       {{{"file-index.bloom-filter.columns", ",,"}}, {}, 500},
   };
@@ -401,10 +436,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidFileIndexes) {
       {{{"file-index.bloom.columns", "id"}},
        "Paimon file index type must be bloom-filter, bitmap, bsi or "
        "range-bitmap: bloom"},
-      {{{"file-index.bsi.columns", "id"}},
-       "Paimon writes do not support bsi file indexes yet"},
-      {{{"file-index.range-bitmap.columns", "id"}},
-       "Paimon writes do not support range-bitmap file indexes yet"},
       {{{"file-index.bloom-filter.columns", "id,,dt"}},
        "Paimon table option must not name an empty column: "
        "file-index.bloom-filter.columns"},
@@ -448,6 +479,30 @@ TEST_F(PaimonInsertTableHandleTest, invalidFileIndexes) {
       {{{"file-index.bitmap.columns", "price"}},
        "Paimon file index does not support the column type: bitmap index of "
        "price DECIMAL(10, 2)"},
+      {{{"file-index.bsi.columns", "dt"}},
+       "Paimon file index does not support the column type: bsi index of dt "
+       "VARCHAR"},
+      {{{"file-index.bsi.columns", "flag"}},
+       "Paimon file index does not support the column type: bsi index of flag "
+       "BOOLEAN"},
+      {{{"file-index.range-bitmap.columns", "bin"}},
+       "Paimon file index does not support the column type: range-bitmap "
+       "index of bin VARBINARY"},
+      {{{"file-index.range-bitmap.columns", "amount"}},
+       "(20 vs. 18) Paimon range-bitmap index of DECIMAL values must have a "
+       "precision of at most 18: amount"},
+      {{{"file-index.range-bitmap.columns", "times[a]"}},
+       "Paimon writes do not support file indexes of TIMESTAMP map values "
+       "yet: times[a]"},
+      // Paimon Java fails to allocate a chunk of a negative size.
+      {{{"file-index.range-bitmap.columns", "id"},
+        {"file-index.range-bitmap.id.chunk-size", "2 gb"}},
+       "(-2147483648 vs. 0) Paimon range-bitmap index chunk size must not be "
+       "negative as a Java int: id"},
+      {{{"file-index.range-bitmap.columns", "id"},
+        {"file-index.range-bitmap.id.chunk-size", "-1"}},
+       "Paimon table option must be a memory size: "
+       "file-index.range-bitmap.id.chunk-size"},
       {{{"file-index.bloom-filter.columns", "attrs[a]"},
         {"file-index.bloom-filter.attrs.items", "ten"}},
        "Paimon table option must be an integer: "
@@ -480,6 +535,14 @@ TEST_F(PaimonInsertTableHandleTest, invalidFileIndexes) {
     VELOX_ASSERT_THROW(
         makeHandle(indexedTableArgs(testData.options)), testData.error);
   }
+
+  // A range-bitmap index keeps the microseconds of timestamps.
+  auto args = indexedTableArgs({{"file-index.range-bitmap.columns", "ts"}});
+  args.timestampPrecisions = {{"ts", 7}};
+  VELOX_ASSERT_THROW(
+      makeHandle(std::move(args)),
+      "(7 vs. 6) Paimon range-bitmap index of TIMESTAMP values must have a "
+      "precision of at most 6: ts");
 }
 
 TEST_F(PaimonInsertTableHandleTest, compression) {

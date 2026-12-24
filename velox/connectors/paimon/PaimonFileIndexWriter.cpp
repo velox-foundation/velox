@@ -54,41 +54,24 @@ int64_t timestampValue(const Timestamp& timestamp, int32_t precision) {
   return precision <= 3 ? timestamp.toMillis() : timestamp.toMicros();
 }
 
-// Class of the values that Paimon Java's bitmap index keys bitmaps by, which
-// its value mapper makes of a value of each type.
-enum class JavaKind {
-  kBoolean,
-  kByte,
-  kShort,
-  kInt,
-  kLong,
-  kFloat,
-  kDouble,
-  kString,
-};
-
-JavaKind javaKind(TypeKind kind) {
+// Returns the kind of the keys that Paimon Java's bitmap and range-bitmap
+// indexes make of values of 'kind': the values themselves, except timestamps,
+// which they key by their milliseconds or microseconds as longs.
+TypeKind keyKindOf(TypeKind kind) {
   switch (kind) {
     case TypeKind::BOOLEAN:
-      return JavaKind::kBoolean;
     case TypeKind::TINYINT:
-      return JavaKind::kByte;
     case TypeKind::SMALLINT:
-      return JavaKind::kShort;
     case TypeKind::INTEGER:
-      return JavaKind::kInt;
-    // Paimon Java keys timestamps by their milliseconds or microseconds.
     case TypeKind::BIGINT:
-    case TypeKind::TIMESTAMP:
-      return JavaKind::kLong;
     case TypeKind::REAL:
-      return JavaKind::kFloat;
     case TypeKind::DOUBLE:
-      return JavaKind::kDouble;
     case TypeKind::VARCHAR:
-      return JavaKind::kString;
+      return kind;
+    case TypeKind::TIMESTAMP:
+      return TypeKind::BIGINT;
     default:
-      VELOX_UNREACHABLE("Paimon bitmap indexes do not take: {}", kind);
+      VELOX_UNREACHABLE("Paimon file indexes do not key: {}", kind);
   }
 }
 
@@ -126,6 +109,298 @@ class IndexKeys final : public PaimonHashMap::Keys {
   }
 
   const VectorPtr values_;
+};
+
+// Sizes 'buffer' for at least 'numValues' values of T, doubling its size as
+// it grows, and keeps its values: reallocate() keeps the bytes within the size
+// of a buffer.
+template <typename T>
+void reserveValues(
+    size_t numValues,
+    memory::MemoryPool* pool,
+    BufferPtr& buffer) {
+  const auto size = buffer == nullptr ? 0 : buffer->size() / sizeof(T);
+  if (numValues <= size) {
+    return;
+  }
+  const auto newSize = std::max<size_t>(numValues, 2 * size);
+  if (buffer == nullptr) {
+    buffer = AlignedBuffer::allocate<T>(newSize, pool);
+  } else {
+    AlignedBuffer::reallocate<T>(&buffer, newSize);
+  }
+}
+
+// Keys of the rows of an index, as Paimon Java's bitmap and range-bitmap
+// indexes key their maps of rows by value: values that Java's equals() of
+// their class tells apart have different keys, so NaNs have one key, and -0.0
+// and 0.0 have two. Numbers the keys in the order of their first rows, and
+// keeps the value of the first row of each, as Java's maps keep their first
+// keys.
+class RowKeys {
+ public:
+  // Key of the row of a null.
+  static constexpr uint32_t kNullKey{std::numeric_limits<uint32_t>::max()};
+
+  // Keys of values of 'type', of Paimon precision 'timestampPrecision' for a
+  // TIMESTAMP.
+  RowKeys(
+      const Type& type,
+      int32_t timestampPrecision,
+      memory::MemoryPool* pool)
+      : kind_(type.kind()),
+        keyKind_(keyKindOf(kind_)),
+        timestampPrecision_(timestampPrecision),
+        pool_(pool) {}
+
+  // Adds the keys of the values of 'rows' of 'values', in order, after the
+  // rows it added before. A row of kNullRow adds a null.
+  void add(const DecodedVector& values, std::span<const vector_size_t> rows) {
+    if (rows.empty()) {
+      return;
+    }
+    reserveValues<uint32_t>(numRows_ + rows.size(), pool_, rowKeys_);
+    switch (kind_) {
+      case TypeKind::BOOLEAN:
+        addKeys<bool>(values, rows, [](bool value) { return int64_t{value}; });
+        break;
+      case TypeKind::TINYINT:
+        addKeys<int8_t>(
+            values, rows, [](int8_t value) { return int64_t{value}; });
+        break;
+      case TypeKind::SMALLINT:
+        addKeys<int16_t>(
+            values, rows, [](int16_t value) { return int64_t{value}; });
+        break;
+      case TypeKind::INTEGER:
+        addKeys<int32_t>(
+            values, rows, [](int32_t value) { return int64_t{value}; });
+        break;
+      case TypeKind::BIGINT:
+        addKeys<int64_t>(values, rows, [](int64_t value) { return value; });
+        break;
+      case TypeKind::REAL:
+        addKeys<float>(values, rows, [](float value) {
+          return int64_t{std::bit_cast<uint32_t>(value)};
+        });
+        break;
+      case TypeKind::DOUBLE:
+        addKeys<double>(values, rows, [](double value) {
+          return std::bit_cast<int64_t>(value);
+        });
+        break;
+      case TypeKind::TIMESTAMP:
+        addKeys<Timestamp>(values, rows, [this](const Timestamp& value) {
+          return timestampValue(value, timestampPrecision_);
+        });
+        break;
+      case TypeKind::VARCHAR:
+        // Takes the value by reference: a StringView holds a short string in
+        // itself, so a view of a copy would outlive the copy.
+        addKeys<StringView>(values, rows, [](const StringView& value) {
+          return std::string_view(value.data(), value.size());
+        });
+        break;
+      default:
+        VELOX_UNREACHABLE("Paimon file indexes do not key: {}", kind_);
+    }
+  }
+
+  TypeKind keyKind() const {
+    return keyKind_;
+  }
+
+  uint32_t numRows() const {
+    return numRows_;
+  }
+
+  uint32_t numKeys() const {
+    return static_cast<uint32_t>(
+        keyKind_ == TypeKind::VARCHAR ? stringKeys_.size() : fixedKeys_.size());
+  }
+
+  // Returns the key of row 'row', or kNullKey.
+  uint32_t keyOf(uint32_t row) const {
+    return rowKeys_->as<uint32_t>()[row];
+  }
+
+  // Returns the value of 'key' of a type other than VARCHAR as a long: a
+  // boolean as 0 or 1, the milliseconds or microseconds of a timestamp, and
+  // the bits of a floating-point number.
+  int64_t fixedKey(uint32_t key) const {
+    return fixedKeys_[key];
+  }
+
+  float floatKey(uint32_t key) const {
+    return std::bit_cast<float>(static_cast<uint32_t>(fixedKeys_[key]));
+  }
+
+  double doubleKey(uint32_t key) const {
+    return std::bit_cast<double>(fixedKeys_[key]);
+  }
+
+  std::string_view stringKey(uint32_t key) const {
+    return *stringKeys_[key];
+  }
+
+  // Returns the order of Java's comparator of the values of keys 'left' and
+  // 'right'.
+  int32_t compareKeys(uint32_t left, uint32_t right) const {
+    switch (keyKind_) {
+      case TypeKind::VARCHAR:
+        return stringKeys_[left]->compare(*stringKeys_[right]);
+      case TypeKind::REAL:
+        return PaimonJava::compare(floatKey(left), floatKey(right));
+      case TypeKind::DOUBLE:
+        return PaimonJava::compare(doubleKey(left), doubleKey(right));
+      default:
+        return PaimonJava::compare(fixedKeys_[left], fixedKeys_[right]);
+    }
+  }
+
+  // Returns the number of bytes of the value of 'key' as Java's DataOutput and
+  // ByteBuffer write it.
+  int32_t keySize(uint32_t key) const {
+    switch (keyKind_) {
+      case TypeKind::BOOLEAN:
+      case TypeKind::TINYINT:
+        return 1;
+      case TypeKind::SMALLINT:
+        return 2;
+      case TypeKind::INTEGER:
+      case TypeKind::REAL:
+        return 4;
+      case TypeKind::BIGINT:
+      case TypeKind::DOUBLE:
+        return 8;
+      case TypeKind::VARCHAR:
+        return 4 + static_cast<int32_t>(stringKeys_[key]->size());
+      default:
+        VELOX_UNREACHABLE("Paimon file indexes do not key: {}", keyKind_);
+    }
+  }
+
+  // Appends the value of 'key' as Java's ByteBuffer writes it: a string as its
+  // size and bytes, and a floating-point number with its bits.
+  void appendKey(uint32_t key, std::string& bytes) const {
+    switch (keyKind_) {
+      case TypeKind::BOOLEAN:
+      case TypeKind::TINYINT:
+        bytes.push_back(static_cast<char>(fixedKeys_[key]));
+        break;
+      case TypeKind::SMALLINT:
+        PaimonJava::appendBigEndian(
+            static_cast<int16_t>(fixedKeys_[key]), bytes);
+        break;
+      case TypeKind::INTEGER:
+      case TypeKind::REAL:
+        PaimonJava::appendBigEndian(
+            static_cast<int32_t>(fixedKeys_[key]), bytes);
+        break;
+      case TypeKind::BIGINT:
+      case TypeKind::DOUBLE:
+        PaimonJava::appendBigEndian(fixedKeys_[key], bytes);
+        break;
+      case TypeKind::VARCHAR:
+        PaimonJava::appendBigEndian(
+            static_cast<int32_t>(stringKeys_[key]->size()), bytes);
+        bytes += *stringKeys_[key];
+        break;
+      default:
+        VELOX_UNREACHABLE("Paimon file indexes do not key: {}", keyKind_);
+    }
+  }
+
+  // Returns whether the last non-null row repeats an earlier key, as the
+  // second 'a' of 'a, b, a' does. Paimon Java looks the key of each non-null
+  // row up with HashMap.computeIfAbsent, which resizes the map at the start of
+  // a call once the map holds more keys than its threshold. So the lookup of
+  // such a row can still resize the map, and change the order of its keys.
+  bool endsWithRepeatedKey() const {
+    return numKeyedRows_ > lastNewKeyRow_;
+  }
+
+ private:
+  // Adds the key of the value that 'toKey' makes of the value of each of
+  // 'rows', and records the key of each row.
+  template <typename T, typename ToKey>
+  void addKeys(
+      const DecodedVector& values,
+      std::span<const vector_size_t> rows,
+      const ToKey& toKey) {
+    auto* rowKeys = rowKeys_->asMutable<uint32_t>();
+    for (const auto row : rows) {
+      if (row == kNullRow || values.isNullAt(row)) {
+        rowKeys[numRows_++] = kNullKey;
+        continue;
+      }
+      const auto value = values.valueAt<T>(row);
+      rowKeys[numRows_++] = addKey(toKey(value));
+    }
+  }
+
+  // Returns the key of the value of a type other than VARCHAR whose long is
+  // 'value', which it adds unless an earlier row has it.
+  uint32_t addKey(int64_t value) {
+    ++numKeyedRows_;
+    const auto [it, inserted] = fixedIds_.try_emplace(
+        javaBits(value), static_cast<uint32_t>(fixedKeys_.size()));
+    if (inserted) {
+      fixedKeys_.push_back(value);
+      lastNewKeyRow_ = numKeyedRows_;
+    }
+    return it->second;
+  }
+
+  uint32_t addKey(std::string_view value) {
+    ++numKeyedRows_;
+    if (const auto it = stringIds_.find(value); it != stringIds_.end()) {
+      return it->second;
+    }
+    const auto key = static_cast<uint32_t>(stringKeys_.size());
+    const auto [it, _] = stringIds_.emplace(std::string(value), key);
+    stringKeys_.push_back(&it->first);
+    lastNewKeyRow_ = numKeyedRows_;
+    return key;
+  }
+
+  // Returns the long 'value' of a value as the bits that Java's equals() of
+  // its class compares: those of the canonical NaN for each NaN.
+  int64_t javaBits(int64_t value) const {
+    switch (keyKind_) {
+      case TypeKind::REAL:
+        return int64_t{static_cast<uint32_t>(PaimonJava::floatToIntBits(
+            std::bit_cast<float>(static_cast<uint32_t>(value))))};
+      case TypeKind::DOUBLE:
+        return PaimonJava::doubleToLongBits(std::bit_cast<double>(value));
+      default:
+        return value;
+    }
+  }
+
+  const TypeKind kind_;
+  // Kind of the keys: that of the values, or BIGINT for timestamps.
+  const TypeKind keyKind_;
+  const int32_t timestampPrecision_;
+  memory::MemoryPool* const pool_;
+
+  // Key of each row, or kNullKey.
+  BufferPtr rowKeys_;
+  uint32_t numRows_{0};
+
+  // Keys of values of types other than VARCHAR by the bits that Java's
+  // equals() compares, and the long of the value of each key.
+  folly::F14FastMap<int64_t, uint32_t> fixedIds_;
+  std::vector<int64_t> fixedKeys_;
+
+  // Keys of strings by value, and the value of each key.
+  folly::F14NodeMap<std::string, uint32_t> stringIds_;
+  std::vector<const std::string*> stringKeys_;
+
+  // Number of non-null rows, and of those up to the first row of the last
+  // new key.
+  int64_t numKeyedRows_{0};
+  int64_t lastNewKeyRow_{0};
 };
 
 } // namespace
@@ -235,61 +510,13 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
       memory::MemoryPool* pool)
       : version_(index.bitmapVersion),
         blockSize_(index.bitmapIndexBlockSize),
-        kind_(type.kind()),
-        javaKind_(javaKind(kind_)),
-        timestampPrecision_(timestampPrecision),
         name_(std::move(name)),
-        pool_(pool) {}
+        pool_(pool),
+        keys_(type, timestampPrecision, pool) {}
 
   void add(const DecodedVector& values, std::span<const vector_size_t> rows)
       override {
-    if (rows.empty()) {
-      return;
-    }
-    reserveRows(numRows_ + rows.size());
-    switch (kind_) {
-      case TypeKind::BOOLEAN:
-        addKeys<bool>(values, rows, [](bool value) { return int64_t{value}; });
-        break;
-      case TypeKind::TINYINT:
-        addKeys<int8_t>(
-            values, rows, [](int8_t value) { return int64_t{value}; });
-        break;
-      case TypeKind::SMALLINT:
-        addKeys<int16_t>(
-            values, rows, [](int16_t value) { return int64_t{value}; });
-        break;
-      case TypeKind::INTEGER:
-        addKeys<int32_t>(
-            values, rows, [](int32_t value) { return int64_t{value}; });
-        break;
-      case TypeKind::BIGINT:
-        addKeys<int64_t>(values, rows, [](int64_t value) { return value; });
-        break;
-      case TypeKind::REAL:
-        addKeys<float>(values, rows, [](float value) {
-          return int64_t{
-              static_cast<uint32_t>(PaimonJava::floatToIntBits(value))};
-        });
-        break;
-      case TypeKind::DOUBLE:
-        addKeys<double>(values, rows, PaimonJava::doubleToLongBits);
-        break;
-      case TypeKind::TIMESTAMP:
-        addKeys<Timestamp>(values, rows, [this](const Timestamp& value) {
-          return timestampValue(value, timestampPrecision_);
-        });
-        break;
-      case TypeKind::VARCHAR:
-        // Takes the value by reference: a StringView holds a short string in
-        // itself, so a view of a copy would outlive the copy.
-        addKeys<StringView>(values, rows, [](const StringView& value) {
-          return std::string_view(value.data(), value.size());
-        });
-        break;
-      default:
-        VELOX_UNREACHABLE("Paimon bitmap indexes do not take: {}", kind_);
-    }
+    keys_.add(values, rows);
   }
 
   // BitmapFileIndex.Writer.serializedBytes: the version, the meta of the
@@ -297,19 +524,21 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
   // and the bitmaps of the values that the meta does not hold the one row of,
   // in the order of Java's HashMap of the values.
   std::string serialize() override {
-    const auto numKeys = static_cast<uint32_t>(
-        javaKind_ == JavaKind::kString ? stringKeys_.size()
-                                       : fixedKeys_.size());
+    // TODO: Allocate the vectors here, which hold a value for each key or row,
+    // from the memory pool as Velox buffers, so that the pool tracks their
+    // memory.
+    const auto numRows = keys_.numRows();
+    const auto numKeys = keys_.numKeys();
     // The rows of each value in ascending order, grouped by key with a counting
     // sort, and the rows of nulls.
     std::vector<uint32_t> keyRowOffsets(numKeys + 1, 0);
     std::vector<uint32_t> nullRows;
-    const auto* rowIds = rowIds_ == nullptr ? nullptr : rowIds_->as<uint32_t>();
-    for (uint32_t row = 0; row < numRows_; ++row) {
-      if (rowIds[row] == kNullId) {
+    for (uint32_t row = 0; row < numRows; ++row) {
+      const auto key = keys_.keyOf(row);
+      if (key == RowKeys::kNullKey) {
         nullRows.push_back(row);
       } else {
-        ++keyRowOffsets[rowIds[row] + 1];
+        ++keyRowOffsets[key + 1];
       }
     }
     // Turns the number of rows of each key into the offset of its rows in
@@ -320,9 +549,10 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
         keyRowOffsets.begin(), keyRowOffsets.end(), keyRowOffsets.begin());
     std::vector<uint32_t> keyRows(keyRowOffsets.back());
     auto nextRows = keyRowOffsets;
-    for (uint32_t row = 0; row < numRows_; ++row) {
-      if (rowIds[row] != kNullId) {
-        keyRows[nextRows[rowIds[row]]++] = row;
+    for (uint32_t row = 0; row < numRows; ++row) {
+      const auto key = keys_.keyOf(row);
+      if (key != RowKeys::kNullKey) {
+        keyRows[nextRows[key]++] = row;
       }
     }
     const auto rowsOf = [&](uint32_t key) {
@@ -355,7 +585,7 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
 
     std::string bytes;
     bytes.push_back(static_cast<char>(version_));
-    PaimonJava::appendBigEndian(static_cast<int32_t>(numRows_), bytes);
+    PaimonJava::appendBigEndian(static_cast<int32_t>(numRows), bytes);
     PaimonJava::appendBigEndian(static_cast<int32_t>(numKeys), bytes);
     bytes.push_back(nullRows.empty() ? 0 : 1);
     if (!nullRows.empty()) {
@@ -390,66 +620,6 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
   }
 
  private:
-  // Key of the row of a null.
-  static constexpr uint32_t kNullId{std::numeric_limits<uint32_t>::max()};
-
-  // Makes room for the keys of 'numRows' rows: sizes the buffer for them, as
-  // reallocate() keeps only the bytes within the size of a buffer.
-  void reserveRows(size_t numRows) {
-    const auto size =
-        rowIds_ == nullptr ? 0 : rowIds_->size() / sizeof(uint32_t);
-    if (numRows <= size) {
-      return;
-    }
-    const auto newSize = std::max<size_t>(numRows, 2 * size);
-    if (rowIds_ == nullptr) {
-      rowIds_ = AlignedBuffer::allocate<uint32_t>(newSize, pool_);
-    } else {
-      AlignedBuffer::reallocate<uint32_t>(&rowIds_, newSize);
-    }
-  }
-
-  // Adds the key that 'toKey' makes of the value of each of 'rows', as Java's
-  // HashMap.computeIfAbsent does, and records the key of each row.
-  template <typename T, typename ToKey>
-  void addKeys(
-      const DecodedVector& values,
-      std::span<const vector_size_t> rows,
-      const ToKey& toKey) {
-    auto* rowIds = rowIds_->asMutable<uint32_t>();
-    for (const auto row : rows) {
-      if (row == kNullRow || values.isNullAt(row)) {
-        rowIds[numRows_++] = kNullId;
-        continue;
-      }
-      const auto value = values.valueAt<T>(row);
-      rowIds[numRows_++] = keyOf(toKey(value));
-    }
-  }
-
-  uint32_t keyOf(int64_t value) {
-    ++numKeyedRows_;
-    const auto [it, inserted] =
-        fixedIds_.try_emplace(value, static_cast<uint32_t>(fixedKeys_.size()));
-    if (inserted) {
-      fixedKeys_.push_back(value);
-      lastNewKeyRow_ = numKeyedRows_;
-    }
-    return it->second;
-  }
-
-  uint32_t keyOf(std::string_view value) {
-    ++numKeyedRows_;
-    if (const auto it = stringIds_.find(value); it != stringIds_.end()) {
-      return it->second;
-    }
-    const auto key = static_cast<uint32_t>(stringKeys_.size());
-    const auto [it, _] = stringIds_.emplace(std::string(value), key);
-    stringKeys_.push_back(&it->first);
-    lastNewKeyRow_ = numKeyedRows_;
-    return key;
-  }
-
   // Returns the keys in the order of Java's HashMap of them. Java looks each
   // key of a non-null row up with computeIfAbsent, which resizes the map in a
   // call after the call that fills it.
@@ -467,13 +637,12 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
     for (int32_t key = 0; key < static_cast<int32_t>(numKeys); ++key) {
       map.computeIfAbsent(key);
     }
-    // A non-null row after the first row of the last new key, as the last 'a'
-    // of 'a, b, a', can still resize the map and change its order: Java's
-    // computeIfAbsent resizes at the start of a call once the map holds more
-    // keys than its threshold. For example, 13 keys stay in 16 bins unless a
-    // row follows the first row of the 13th, which resizes the map to 32 bins.
-    // Key 0 stands for the key of that row, which the map already has.
-    if (numKeyedRows_ > lastNewKeyRow_) {
+    // Only resizes the map, as the lookup of the repeated key of the last row
+    // does in Java: key 0 is in the map, so the call inserts nothing. For
+    // example, 13 keys stay in 16 bins unless a row follows the first row of
+    // the 13th, which resizes the map to 32 bins. One call is enough, as a
+    // resize doubles the threshold.
+    if (keys_.endsWithRepeatedKey()) {
       map.computeIfAbsent(0);
     }
     std::vector<uint32_t> orderedKeys;
@@ -486,38 +655,41 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
 
   // Returns the keys as Java's values: a vector of the type that holds them.
   VectorPtr javaKeys(uint32_t numKeys) const {
-    switch (javaKind_) {
-      case JavaKind::kBoolean:
+    switch (keys_.keyKind()) {
+      case TypeKind::BOOLEAN:
         return makeKeys<bool>(BOOLEAN(), numKeys, [&](uint32_t key) {
-          return fixedKeys_[key] != 0;
+          return keys_.fixedKey(key) != 0;
         });
-      case JavaKind::kByte:
+      case TypeKind::TINYINT:
         return makeKeys<int8_t>(TINYINT(), numKeys, [&](uint32_t key) {
-          return static_cast<int8_t>(fixedKeys_[key]);
+          return static_cast<int8_t>(keys_.fixedKey(key));
         });
-      case JavaKind::kShort:
+      case TypeKind::SMALLINT:
         return makeKeys<int16_t>(SMALLINT(), numKeys, [&](uint32_t key) {
-          return static_cast<int16_t>(fixedKeys_[key]);
+          return static_cast<int16_t>(keys_.fixedKey(key));
         });
-      case JavaKind::kInt:
+      case TypeKind::INTEGER:
         return makeKeys<int32_t>(INTEGER(), numKeys, [&](uint32_t key) {
-          return static_cast<int32_t>(fixedKeys_[key]);
+          return static_cast<int32_t>(keys_.fixedKey(key));
         });
-      case JavaKind::kLong:
-        return makeKeys<int64_t>(
-            BIGINT(), numKeys, [&](uint32_t key) { return fixedKeys_[key]; });
-      case JavaKind::kFloat:
+      case TypeKind::BIGINT:
+        return makeKeys<int64_t>(BIGINT(), numKeys, [&](uint32_t key) {
+          return keys_.fixedKey(key);
+        });
+      case TypeKind::REAL:
         return makeKeys<float>(
-            REAL(), numKeys, [&](uint32_t key) { return floatKey(key); });
-      case JavaKind::kDouble:
-        return makeKeys<double>(
-            DOUBLE(), numKeys, [&](uint32_t key) { return doubleKey(key); });
-      case JavaKind::kString:
+            REAL(), numKeys, [&](uint32_t key) { return keys_.floatKey(key); });
+      case TypeKind::DOUBLE:
+        return makeKeys<double>(DOUBLE(), numKeys, [&](uint32_t key) {
+          return keys_.doubleKey(key);
+        });
+      case TypeKind::VARCHAR:
         return makeKeys<StringView>(VARCHAR(), numKeys, [&](uint32_t key) {
-          return StringView(*stringKeys_[key]);
+          return StringView(keys_.stringKey(key));
         });
       default:
-        VELOX_FAIL("Unknown JavaKind: {}", static_cast<int>(javaKind_));
+        VELOX_UNREACHABLE(
+            "Paimon file indexes do not key: {}", keys_.keyKind());
     }
   }
 
@@ -535,77 +707,21 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
     return keys;
   }
 
-  float floatKey(uint32_t key) const {
-    return std::bit_cast<float>(static_cast<uint32_t>(fixedKeys_[key]));
-  }
-
-  double doubleKey(uint32_t key) const {
-    return std::bit_cast<double>(fixedKeys_[key]);
-  }
-
-  // Returns the order of Java's comparator of the values of keys 'left' and
-  // 'right'.
-  int32_t compareKeys(uint32_t left, uint32_t right) const {
-    switch (javaKind_) {
-      case JavaKind::kString:
-        return stringKeys_[left]->compare(*stringKeys_[right]);
-      case JavaKind::kFloat:
-        return PaimonJava::compare(floatKey(left), floatKey(right));
-      case JavaKind::kDouble:
-        return PaimonJava::compare(doubleKey(left), doubleKey(right));
-      default:
-        return PaimonJava::compare(fixedKeys_[left], fixedKeys_[right]);
-    }
-  }
-
-  // Returns the number of bytes of the value of 'key' in a meta.
-  int32_t keySize(uint32_t key) const {
-    switch (javaKind_) {
-      case JavaKind::kBoolean:
-      case JavaKind::kByte:
-        return 1;
-      case JavaKind::kShort:
-        return 2;
-      case JavaKind::kInt:
-      case JavaKind::kFloat:
-        return 4;
-      case JavaKind::kLong:
-      case JavaKind::kDouble:
-        return 8;
-      case JavaKind::kString:
-        return 4 + static_cast<int32_t>(stringKeys_[key]->size());
-      default:
-        VELOX_FAIL("Unknown JavaKind: {}", static_cast<int>(javaKind_));
-    }
-  }
-
-  // Appends the value of 'key' as Java's DataOutput writes its class: a
-  // string as its size and bytes.
+  // Appends the value of 'key' as Java's DataOutput writes it, with the bits
+  // of the canonical NaN for a NaN.
   void appendKey(uint32_t key, std::string& bytes) const {
-    const auto value = fixedKeys_.empty() ? 0 : fixedKeys_[key];
-    switch (javaKind_) {
-      case JavaKind::kBoolean:
-      case JavaKind::kByte:
-        bytes.push_back(static_cast<char>(value));
-        break;
-      case JavaKind::kShort:
-        PaimonJava::appendBigEndian(static_cast<int16_t>(value), bytes);
-        break;
-      case JavaKind::kInt:
-      case JavaKind::kFloat:
-        PaimonJava::appendBigEndian(static_cast<int32_t>(value), bytes);
-        break;
-      case JavaKind::kLong:
-      case JavaKind::kDouble:
-        PaimonJava::appendBigEndian(value, bytes);
-        break;
-      case JavaKind::kString:
+    switch (keys_.keyKind()) {
+      case TypeKind::REAL:
         PaimonJava::appendBigEndian(
-            static_cast<int32_t>(stringKeys_[key]->size()), bytes);
-        bytes += *stringKeys_[key];
+            PaimonJava::floatToIntBits(keys_.floatKey(key)), bytes);
+        break;
+      case TypeKind::DOUBLE:
+        PaimonJava::appendBigEndian(
+            PaimonJava::doubleToLongBits(keys_.doubleKey(key)), bytes);
         break;
       default:
-        VELOX_FAIL("Unknown JavaKind: {}", static_cast<int>(javaKind_));
+        keys_.appendKey(key, bytes);
+        break;
     }
   }
 
@@ -627,7 +743,7 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
     std::vector<uint32_t> sorted = orderedKeys;
     std::stable_sort(
         sorted.begin(), sorted.end(), [&](uint32_t left, uint32_t right) {
-          return compareKeys(left, right) < 0;
+          return keys_.compareKeys(left, right) < 0;
         });
     struct Block {
       int32_t offset{0};
@@ -637,7 +753,7 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
     };
     std::vector<Block> blocks;
     for (const auto key : sorted) {
-      const auto entrySize = 8 + keySize(key);
+      const auto entrySize = 8 + keys_.keySize(key);
       if (blocks.empty() || blocks.back().size + entrySize > blockSize_) {
         // Paimon Java fails the write too when an entry, such as one of a long
         // string, does not fit an empty block.
@@ -677,27 +793,479 @@ class PaimonFileIndexWriter::BitmapIndex : public ColumnIndex {
 
   const int32_t version_;
   const int64_t blockSize_;
+  const std::string name_;
+  memory::MemoryPool* const pool_;
+  RowKeys keys_;
+};
+
+class PaimonFileIndexWriter::BsiIndex : public ColumnIndex {
+ public:
+  // Bit-sliced index, named 'name', of values of 'type', of Paimon precision
+  // 'timestampPrecision' for a TIMESTAMP.
+  BsiIndex(
+      const Type& type,
+      int32_t timestampPrecision,
+      std::string name,
+      memory::MemoryPool* pool)
+      : kind_(type.kind()),
+        timestampPrecision_(timestampPrecision),
+        name_(std::move(name)),
+        pool_(pool) {}
+
+  void add(const DecodedVector& values, std::span<const vector_size_t> rows)
+      override {
+    if (rows.empty()) {
+      return;
+    }
+    reserveValues<int64_t>(numRows_ + rows.size(), pool_, values_);
+    // The value mapper of BitSliceIndexBitmapFileIndex: integers and the
+    // unscaled values of decimals as longs, and timestamps as their
+    // milliseconds or microseconds.
+    switch (kind_) {
+      case TypeKind::TINYINT:
+        addValues<int8_t>(
+            values, rows, [](int8_t value) { return int64_t{value}; });
+        break;
+      case TypeKind::SMALLINT:
+        addValues<int16_t>(
+            values, rows, [](int16_t value) { return int64_t{value}; });
+        break;
+      case TypeKind::INTEGER:
+        addValues<int32_t>(
+            values, rows, [](int32_t value) { return int64_t{value}; });
+        break;
+      case TypeKind::BIGINT:
+        addValues<int64_t>(values, rows, [](int64_t value) { return value; });
+        break;
+      case TypeKind::HUGEINT:
+        // Decimal.toUnscaledLong of a decimal of a precision above 18 fails
+        // unless its unscaled value fits in a long.
+        addValues<int128_t>(values, rows, [this](int128_t value) {
+          VELOX_USER_CHECK_GE(
+              value,
+              std::numeric_limits<int64_t>::min(),
+              "Paimon bsi index must have DECIMAL values whose unscaled "
+              "values fit in a BIGINT: {}",
+              name_);
+          VELOX_USER_CHECK_LE(
+              value,
+              std::numeric_limits<int64_t>::max(),
+              "Paimon bsi index must have DECIMAL values whose unscaled "
+              "values fit in a BIGINT: {}",
+              name_);
+          return static_cast<int64_t>(value);
+        });
+        break;
+      case TypeKind::TIMESTAMP:
+        addValues<Timestamp>(values, rows, [this](const Timestamp& value) {
+          return timestampValue(value, timestampPrecision_);
+        });
+        break;
+      default:
+        VELOX_UNREACHABLE("Paimon bsi indexes do not take: {}", kind_);
+    }
+  }
+
+  // BitSliceIndexBitmapFileIndex.Writer.serializedBytes: version 1, the
+  // number of rows, then whether a value is not negative and the bit-sliced
+  // index of those values, and whether a value is negative and the bit-sliced
+  // index of the magnitudes of those values.
+  std::string serialize() override {
+    std::string bytes;
+    bytes.push_back(kVersion);
+    PaimonJava::appendBigEndian(static_cast<int32_t>(numRows_), bytes);
+    appendSlices(/*negative=*/false, bytes);
+    appendSlices(/*negative=*/true, bytes);
+    return bytes;
+  }
+
+ private:
+  // Version of the index, BitSliceIndexBitmapFileIndex.VERSION_1.
+  static constexpr char kVersion{1};
+
+  // Version of the bit-sliced index of the values of a sign,
+  // BitSliceIndexRoaringBitmap.VERSION_1.
+  static constexpr char kSlicesVersion{1};
+
+  // Value of the row of a null. Values do not have it, as Paimon Java fails to
+  // negate it.
+  static constexpr int64_t kNullValue{std::numeric_limits<int64_t>::min()};
+
+  // Adds the value that 'toValue' makes of the value of each of 'rows'.
+  template <typename T, typename ToValue>
+  void addValues(
+      const DecodedVector& values,
+      std::span<const vector_size_t> rows,
+      const ToValue& toValue) {
+    auto* rowValues = values_->asMutable<int64_t>();
+    for (const auto row : rows) {
+      if (row == kNullRow || values.isNullAt(row)) {
+        rowValues[numRows_++] = kNullValue;
+        continue;
+      }
+      const auto value = toValue(values.valueAt<T>(row));
+      // StatsCollectList takes the magnitude of the smallest long, which
+      // Math.abs leaves negative, as the smallest magnitude, and the appender
+      // of the negative values rejects it.
+      VELOX_USER_CHECK_NE(
+          value,
+          kNullValue,
+          "Paimon bsi index must not have the smallest BIGINT value: {}",
+          name_);
+      rowValues[numRows_++] = value;
+      if (value < 0) {
+        maxNegative_ = std::max(maxNegative_, -value);
+      } else {
+        maxPositive_ = std::max(maxPositive_, value);
+      }
+    }
+  }
+
+  // Appends whether a value has the sign 'negative', and if one has,
+  // BitSliceIndexRoaringBitmap.Appender.serialize of the magnitudes of those
+  // values: version 1, the smallest magnitude 0 and the largest magnitude as
+  // longs, the bitmap of the rows of the values, the number of bits of the
+  // largest magnitude, then the bitmap of the rows of each bit, lowest first.
+  //
+  // TODO: Write the index into a buffer preallocated for its size, as Nimble's
+  // writers do, to avoid reallocating 'bytes' as it grows, and allocate the
+  // vectors of rows from the memory pool as Velox buffers, so that the pool
+  // tracks their memory.
+  void appendSlices(bool negative, std::string& bytes) const {
+    const auto* rowValues =
+        values_ == nullptr ? nullptr : values_->as<int64_t>();
+    std::vector<uint32_t> rows;
+    rows.reserve(numRows_);
+    for (uint32_t row = 0; row < numRows_; ++row) {
+      if (rowValues[row] != kNullValue && (rowValues[row] < 0) == negative) {
+        rows.push_back(row);
+      }
+    }
+    bytes.push_back(rows.empty() ? 0 : 1);
+    if (rows.empty()) {
+      return;
+    }
+    const auto maxMagnitude = negative ? maxNegative_ : maxPositive_;
+    bytes.push_back(kSlicesVersion);
+    PaimonJava::appendBigEndian(int64_t{0}, bytes);
+    PaimonJava::appendBigEndian(maxMagnitude, bytes);
+    bytes += PaimonRoaringBitmap::serialize32(rows);
+    const auto numSlices = static_cast<int32_t>(
+        std::bit_width(static_cast<uint64_t>(maxMagnitude)));
+    PaimonJava::appendBigEndian(numSlices, bytes);
+    std::vector<uint32_t> sliceRows;
+    sliceRows.reserve(rows.size());
+    for (int32_t bit = 0; bit < numSlices; ++bit) {
+      sliceRows.clear();
+      for (const auto row : rows) {
+        const auto magnitude =
+            static_cast<uint64_t>(negative ? -rowValues[row] : rowValues[row]);
+        if (((magnitude >> bit) & 1) != 0) {
+          sliceRows.push_back(row);
+        }
+      }
+      bytes += PaimonRoaringBitmap::serialize32(sliceRows);
+    }
+  }
+
   const TypeKind kind_;
-  const JavaKind javaKind_;
   const int32_t timestampPrecision_;
   const std::string name_;
   memory::MemoryPool* const pool_;
 
-  // Key of each row, or kNullId.
-  BufferPtr rowIds_;
+  // Value of each row as a long, or kNullValue.
+  BufferPtr values_;
   uint32_t numRows_{0};
 
-  // Keys by value, numbered in the order of their first rows. Values of
-  // floating-point numbers are their bits.
-  folly::F14FastMap<int64_t, uint32_t> fixedIds_;
-  std::vector<int64_t> fixedKeys_;
-  folly::F14NodeMap<std::string, uint32_t> stringIds_;
-  std::vector<const std::string*> stringKeys_;
+  // The largest value that is not negative, and the largest magnitude of a
+  // negative value.
+  int64_t maxPositive_{0};
+  int64_t maxNegative_{0};
+};
 
-  // Number of non-null rows, and of those up to the first row of the last
-  // new key.
-  int64_t numKeyedRows_{0};
-  int64_t lastNewKeyRow_{0};
+class PaimonFileIndexWriter::RangeBitmapIndex : public ColumnIndex {
+ public:
+  // Range bitmap index 'index' of values of 'type', of Paimon precision
+  // 'timestampPrecision' for a TIMESTAMP.
+  RangeBitmapIndex(
+      const FileIndex& index,
+      const Type& type,
+      int32_t timestampPrecision,
+      memory::MemoryPool* pool)
+      : chunkSize_(index.rangeBitmapChunkSize),
+        keys_(type, timestampPrecision, pool) {
+    VELOX_CHECK_GE(chunkSize_, 0);
+  }
+
+  void add(const DecodedVector& values, std::span<const vector_size_t> rows)
+      override {
+    keys_.add(values, rows);
+  }
+
+  // RangeBitmap.Appender.serialize. Numbers are big endian, with their sizes in
+  // bytes below:
+  //
+  //   +----------------------------------------------------------+
+  //   | size of the header (4)                                   |
+  //   | version 1 (1) | number of rows (4)                       |  header
+  //   | number of values (4)                                     |
+  //   | smallest value | largest value, unless there are none    |
+  //   | size of the dictionary (4)                               |
+  //   +----------------------------------------------------------+
+  //   | dictionary of the values in the order of Java's          |
+  //   |   comparator: serializeDictionary()                      |
+  //   +----------------------------------------------------------+
+  //   | bit-sliced index of the position in the dictionary of    |
+  //   |   the value of each row: serializeCodes()                |
+  //   +----------------------------------------------------------+
+  std::string serialize() override {
+    // TODO: Allocate the vectors here and in serializeCodes(), which hold a
+    // value for each key or row, from the memory pool as Velox buffers, so
+    // that the pool tracks their memory.
+    const auto numKeys = keys_.numKeys();
+    std::vector<uint32_t> sorted(numKeys);
+    std::iota(sorted.begin(), sorted.end(), 0);
+    std::sort(sorted.begin(), sorted.end(), [&](uint32_t left, uint32_t right) {
+      return keys_.compareKeys(left, right) < 0;
+    });
+    // The position of each key in 'sorted'.
+    std::vector<uint32_t> codes(numKeys);
+    for (uint32_t code = 0; code < numKeys; ++code) {
+      codes[sorted[code]] = code;
+    }
+    const auto dictionary = serializeDictionary(sorted);
+    std::string header;
+    header.push_back(kVersion);
+    PaimonJava::appendBigEndian(static_cast<int32_t>(keys_.numRows()), header);
+    PaimonJava::appendBigEndian(static_cast<int32_t>(numKeys), header);
+    if (numKeys > 0) {
+      keys_.appendKey(sorted.front(), header);
+      keys_.appendKey(sorted.back(), header);
+    }
+    PaimonJava::appendBigEndian(
+        static_cast<int32_t>(dictionary.size()), header);
+    std::string bytes;
+    PaimonJava::appendBigEndian(static_cast<int32_t>(header.size()), bytes);
+    bytes += header;
+    bytes += dictionary;
+    bytes += serializeCodes(codes);
+    return bytes;
+  }
+
+ private:
+  // Version of the index, RangeBitmap.CURRENT_VERSION.
+  static constexpr char kVersion{1};
+
+  // Version of the dictionary, ChunkedDictionary.CURRENT_VERSION.
+  static constexpr char kDictionaryVersion{1};
+
+  // Version of a chunk of the dictionary, the CURRENT_VERSION of
+  // FixedLengthChunk and VariableLengthChunk.
+  static constexpr char kChunkVersion{1};
+
+  // Version of the bit-sliced index of the codes of the rows,
+  // BitSliceIndexBitmap.CURRENT_VERSION.
+  static constexpr char kCodesVersion{1};
+
+  // A chunk of the dictionary: FixedLengthChunk, or VariableLengthChunk of
+  // strings, which has the offset of each value after the first.
+  struct Chunk {
+    // Position of the first value of the chunk in the dictionary.
+    uint32_t firstCode{0};
+    // Number of the values after the first, and their offsets and bytes.
+    int32_t numValues{0};
+    std::string offsets{};
+    std::string values{};
+  };
+
+  // Adds the value of 'key' to 'chunk' unless its values after the first would
+  // take more than 'chunkSize_' bytes, as tryAdd of FixedLengthChunk and
+  // VariableLengthChunk does. Returns whether it added the value.
+  // VariableLengthChunk also limits the offsets of the values to 'chunkSize_'
+  // bytes, which the limit of the values implies: each value takes at least
+  // the 4 bytes of its offset.
+  bool tryAdd(uint32_t key, Chunk& chunk) const {
+    if (keys_.keySize(key) >
+        int64_t{chunkSize_} - static_cast<int64_t>(chunk.values.size())) {
+      return false;
+    }
+    if (keys_.keyKind() == TypeKind::VARCHAR) {
+      PaimonJava::appendBigEndian(
+          static_cast<int32_t>(chunk.values.size()), chunk.offsets);
+    }
+    keys_.appendKey(key, chunk.values);
+    ++chunk.numValues;
+    return true;
+  }
+
+  // ChunkedDictionary.Appender.serialize of the keys 'sorted'. Numbers are big
+  // endian, with their sizes in bytes below:
+  //
+  //   +----------------------------------------------------------+
+  //   | size of the header (4)                                   |
+  //   | version 1 (1) | number of chunks (4)                     |  header
+  //   | size of the chunk offsets (4) | size of the chunks (4)   |
+  //   +----------------------------------------------------------+
+  //   | offset of each chunk in the chunks (4)                   |
+  //   +----------------------------------------------------------+
+  //   | chunks: the head of each chunk, below                    |
+  //   +----------------------------------------------------------+
+  //   | the values after the first of each chunk, below          |
+  //   +----------------------------------------------------------+
+  //
+  // A chunk of strings, VariableLengthChunk, finds its values after the first
+  // by their offsets, as strings differ in size:
+  //
+  //   +----------------------------------------------------------+
+  //   | version 1 (1) | first value | position of the value (4)  |  head
+  //   | offset of its values after the first in the values (4)   |
+  //   | number of its values after the first (4)                 |
+  //   | size of their offsets (4) | size of the values (4)       |
+  //   +----------------------------------------------------------+
+  //   | offset of each value in the values (4) | the values      |  values
+  //   +----------------------------------------------------------+
+  //
+  // A chunk of other values, FixedLengthChunk, holds values of one size, so it
+  // finds its value i after the first at i times the size of a value:
+  //
+  //   +----------------------------------------------------------+
+  //   | version 1 (1) | first value | position of the value (4)  |  head
+  //   | offset of its values after the first in the values (4)   |
+  //   | number of its values after the first (4)                 |
+  //   | size of the values (4) | size of a value (4)             |
+  //   +----------------------------------------------------------+
+  //   | the values                                               |  values
+  //   +----------------------------------------------------------+
+  std::string serializeDictionary(const std::vector<uint32_t>& sorted) const {
+    int32_t numChunks{0};
+    std::string offsets;
+    std::string chunks;
+    std::string values;
+    Chunk chunk;
+    // Appends the head of 'chunk' to 'chunks', and its values after the first
+    // to 'values'.
+    const auto appendChunk = [&]() {
+      const auto firstKey = sorted[chunk.firstCode];
+      PaimonJava::appendBigEndian(static_cast<int32_t>(chunks.size()), offsets);
+      chunks.push_back(kChunkVersion);
+      keys_.appendKey(firstKey, chunks);
+      PaimonJava::appendBigEndian(
+          static_cast<int32_t>(chunk.firstCode), chunks);
+      PaimonJava::appendBigEndian(static_cast<int32_t>(values.size()), chunks);
+      PaimonJava::appendBigEndian(chunk.numValues, chunks);
+      if (keys_.keyKind() == TypeKind::VARCHAR) {
+        PaimonJava::appendBigEndian(
+            static_cast<int32_t>(chunk.offsets.size()), chunks);
+        PaimonJava::appendBigEndian(
+            static_cast<int32_t>(chunk.values.size()), chunks);
+      } else {
+        PaimonJava::appendBigEndian(
+            static_cast<int32_t>(chunk.values.size()), chunks);
+        PaimonJava::appendBigEndian(keys_.keySize(firstKey), chunks);
+      }
+      values += chunk.offsets;
+      values += chunk.values;
+      ++numChunks;
+    };
+    // As ChunkedDictionary.Appender.append does: a chunk keeps its first value
+    // in its head and the values after it in 'values'. The first value, of
+    // code 0, starts the first chunk. Each later value, of a code above 0,
+    // goes after the values of the open chunk if they still fit 'chunkSize_'
+    // bytes, or else closes that chunk and starts the next one. A chunk size
+    // of 0 makes each value start its own chunk.
+    for (uint32_t code = 0; code < sorted.size(); ++code) {
+      if (code > 0) {
+        if (tryAdd(sorted[code], chunk)) {
+          continue;
+        }
+        appendChunk();
+      }
+      chunk = {.firstCode = code, .numValues = 0, .offsets = {}, .values = {}};
+    }
+    if (!sorted.empty()) {
+      appendChunk();
+    }
+    // The version, the number of chunks, and the sizes of the chunk offsets
+    // and of the chunks.
+    constexpr int32_t kHeaderSize{1 + 4 + 4 + 4};
+    std::string bytes;
+    PaimonJava::appendBigEndian(kHeaderSize, bytes);
+    bytes.push_back(kDictionaryVersion);
+    PaimonJava::appendBigEndian(numChunks, bytes);
+    PaimonJava::appendBigEndian(static_cast<int32_t>(offsets.size()), bytes);
+    PaimonJava::appendBigEndian(static_cast<int32_t>(chunks.size()), bytes);
+    bytes += offsets;
+    bytes += chunks;
+    bytes += values;
+    return bytes;
+  }
+
+  // BitSliceIndexBitmap.Appender.serialize of the code of each row: the
+  // position in the dictionary of the value of the row, 'codes' of its key.
+  // Numbers are big endian, with their sizes in bytes below:
+  //
+  //   +----------------------------------------------------------+
+  //   | size of the header (4)                                   |
+  //   | version 1 (1) | number of slices (1)                     |  header
+  //   | size of the bitmap of the rows of values (4)             |
+  //   | size of the slice starts and sizes (4)                   |
+  //   | start (4) and size (4) of each slice in the slices       |
+  //   +----------------------------------------------------------+
+  //   | bitmap of the rows of values, the non-null rows          |
+  //   +----------------------------------------------------------+
+  //   | slices: the bitmap of the rows of each bit of the codes, |
+  //   |   lowest first                                           |
+  //   +----------------------------------------------------------+
+  //
+  // Java makes a slice of each bit of the largest code as a long, and at least
+  // one, so 64 when there are no values.
+  std::string serializeCodes(const std::vector<uint32_t>& codes) const {
+    const auto maxCode = static_cast<int64_t>(codes.size()) - 1;
+    const auto numSlices = std::max<int32_t>(
+        static_cast<int32_t>(std::bit_width(static_cast<uint64_t>(maxCode))),
+        1);
+    std::vector<uint32_t> rows;
+    rows.reserve(keys_.numRows());
+    for (uint32_t row = 0; row < keys_.numRows(); ++row) {
+      if (keys_.keyOf(row) != RowKeys::kNullKey) {
+        rows.push_back(row);
+      }
+    }
+    std::string indexes;
+    std::string slices;
+    std::vector<uint32_t> sliceRows;
+    sliceRows.reserve(rows.size());
+    for (int32_t bit = 0; bit < numSlices; ++bit) {
+      sliceRows.clear();
+      for (const auto row : rows) {
+        if (((uint64_t{codes[keys_.keyOf(row)]} >> bit) & 1) != 0) {
+          sliceRows.push_back(row);
+        }
+      }
+      const auto slice = PaimonRoaringBitmap::serialize32(sliceRows);
+      PaimonJava::appendBigEndian(static_cast<int32_t>(slices.size()), indexes);
+      PaimonJava::appendBigEndian(static_cast<int32_t>(slice.size()), indexes);
+      slices += slice;
+    }
+    const auto valueRows = PaimonRoaringBitmap::serialize32(rows);
+    // The version, the number of slices, the sizes of the bitmap of the rows
+    // of values and of the slice starts and sizes, then those starts and sizes.
+    const auto headerSize =
+        static_cast<int32_t>(1 + 1 + 4 + 4 + indexes.size());
+    std::string bytes;
+    PaimonJava::appendBigEndian(headerSize, bytes);
+    bytes.push_back(kCodesVersion);
+    bytes.push_back(static_cast<char>(numSlices));
+    PaimonJava::appendBigEndian(static_cast<int32_t>(valueRows.size()), bytes);
+    PaimonJava::appendBigEndian(static_cast<int32_t>(indexes.size()), bytes);
+    bytes += indexes;
+    bytes += valueRows;
+    bytes += slices;
+    return bytes;
+  }
+
+  const int32_t chunkSize_;
+  RowKeys keys_;
 };
 
 PaimonFileIndexWriter::PaimonFileIndexWriter(
@@ -727,14 +1295,27 @@ PaimonFileIndexWriter::PaimonFileIndexWriter(
         .type = "",
         .index = nullptr,
     };
-    if (index.kind == FileIndex::Kind::kBloomFilter) {
-      indexColumn.type = "bloom-filter";
-      indexColumn.index = std::make_unique<BloomFilterIndex>(
-          index, *type, timestampPrecision, pool);
-    } else {
-      indexColumn.type = "bitmap";
-      indexColumn.index = std::make_unique<BitmapIndex>(
-          index, *type, timestampPrecision, std::move(name), pool);
+    switch (index.kind) {
+      case FileIndex::Kind::kBloomFilter:
+        indexColumn.type = "bloom-filter";
+        indexColumn.index = std::make_unique<BloomFilterIndex>(
+            index, *type, timestampPrecision, pool);
+        break;
+      case FileIndex::Kind::kBitmap:
+        indexColumn.type = "bitmap";
+        indexColumn.index = std::make_unique<BitmapIndex>(
+            index, *type, timestampPrecision, std::move(name), pool);
+        break;
+      case FileIndex::Kind::kBsi:
+        indexColumn.type = "bsi";
+        indexColumn.index = std::make_unique<BsiIndex>(
+            *type, timestampPrecision, std::move(name), pool);
+        break;
+      case FileIndex::Kind::kRangeBitmap:
+        indexColumn.type = "range-bitmap";
+        indexColumn.index = std::make_unique<RangeBitmapIndex>(
+            index, *type, timestampPrecision, pool);
+        break;
     }
     indexColumns_.emplace_back(std::move(indexColumn));
   }

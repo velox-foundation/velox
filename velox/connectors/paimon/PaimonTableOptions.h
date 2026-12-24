@@ -201,11 +201,16 @@ class PaimonTableOptions {
     kBloomFilter,
     /// 'bitmap': the rows of each value.
     kBitmap,
+    /// 'bsi': the rows of each bit of the integer values, a bit-sliced index.
+    kBsi,
+    /// 'range-bitmap': the sorted values in a dictionary, and a bit-sliced
+    /// index of the position of the value of each row in it.
+    kRangeBitmap,
   };
 
   /// Returns the kind of file index that 'type' of a
   /// 'file-index.<type>.columns' option names. Throws a user error for a type
-  /// that Paimon Java does not have, and NYI for one that Velox does not write.
+  /// that Paimon Java does not have.
   static FileIndexKind fileIndexKind(std::string_view type);
 };
 

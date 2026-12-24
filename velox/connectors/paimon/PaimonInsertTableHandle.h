@@ -200,6 +200,13 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       /// most bytes of a block of its entries.
       int64_t bitmapIndexBlockSize{16 << 10};
 
+      /// The 'chunk-size' option of a range-bitmap index: the most bytes of
+      /// the values that a chunk of its dictionary holds after its first
+      /// value. Paimon Java casts the option to an int, which keeps its low 32
+      /// bits. By default 0 for BOOLEAN, TINYINT and SMALLINT values, whose
+      /// chunks hold one value each, and 16 KB for others.
+      int32_t rangeBitmapChunkSize{16 << 10};
+
       bool operator==(const FileIndex& other) const = default;
 
       /// Returns the number of bits of a bloom filter, as Paimon Java's

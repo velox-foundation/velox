@@ -591,9 +591,9 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
   }
 
   // Returns the columns of the table of the file index cases of the fixtures
-  // but 'index_bitmap_containers': one of each type that a bloom filter or a
-  // bitmap index takes, a map, and 'bin0', whose values fall in the first bin
-  // of a Java HashMap of up to 64 bins.
+  // but 'index_bitmap_containers' and 'index_bitmap_resize': one of each type
+  // that a file index takes, a map, and 'bin0', whose values fall in the first
+  // bin of a Java HashMap of up to 64 bins.
   static RowTypePtr indexTableType() {
     return ROW({
         {"b", BOOLEAN()},
@@ -610,19 +610,21 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         {"bin", VARBINARY()},
         {"m", MAP(VARCHAR(), INTEGER())},
         {"bin0", INTEGER()},
+        {"dec", DECIMAL(10, 2)},
     });
   }
 
   // Returns rows 'firstRow' to 'firstRow' + 'numRows' - 1 of the 30 rows of
   // the data file of the file index cases of indexTableType(), as the fixture
   // generator makes them: columns without nulls, with one null and with many,
-  // values that occur once and values that repeat, NaN, -0.0 and 0.0, strings
-  // of characters of 1, 2 and 4 bytes, map keys that some rows lack, and 12
-  // values of 'bin0' that a Java HashMap of 64 bins keeps in a tree in its
-  // first bin.
+  // values that occur once and values that repeat, negative values, NaNs of
+  // two bit patterns, -0.0 and 0.0, strings of characters of 1, 2 and 4 bytes,
+  // map keys that some rows lack, and 12 values of 'bin0' that a Java HashMap
+  // of 64 bins keeps in a tree in its first bin.
   RowVectorPtr makeIndexRows(int32_t firstRow, vector_size_t numRows) {
     // NaNs other than Java's canonical ones, which its floatToIntBits and
-    // doubleToLongBits make canonical.
+    // doubleToLongBits make canonical. Rows from 20 have the canonical ones.
+    // A range-bitmap index keeps the bits of the first NaN.
     static const std::vector<float> kFloats{
         std::bit_cast<float>(uint32_t{0x7fc0'0001}),
         -0.0f,
@@ -661,6 +663,9 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
       if (r % 3 == 0) {
         entries.emplace_back("c", 5);
       }
+      if (r % 4 == 1) {
+        entries.emplace_back("d", 0);
+      }
       maps.emplace_back(std::move(entries));
     }
     return makeRowVector(
@@ -698,11 +703,21 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
                 }),
             makeFlatVector<float>(
                 numRows,
-                [&](auto row) { return kFloats[(firstRow + row) % 5]; },
+                [&](auto row) {
+                  const auto r = firstRow + row;
+                  return r >= 20 && r % 5 == 0
+                      ? std::bit_cast<float>(uint32_t{0x7fc0'0000})
+                      : kFloats[r % 5];
+                },
                 [&](auto row) { return (firstRow + row) % 6 == 5; }),
             makeFlatVector<double>(
                 numRows,
-                [&](auto row) { return kDoubles[(firstRow + row) % 4]; },
+                [&](auto row) {
+                  const auto r = firstRow + row;
+                  return r >= 20 && r % 4 == 0
+                      ? std::bit_cast<double>(uint64_t{0x7ff8'0000'0000'0000})
+                      : kDoubles[r % 4];
+                },
                 [&](auto row) { return (firstRow + row) % 9 == 8; }),
             makeFlatVector<std::string>(
                 numRows,
@@ -737,6 +752,11 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
             makeNullableMapVector<StringView, int32_t>(maps),
             makeFlatVector<int32_t>(
                 numRows, [&](auto row) { return (firstRow + row) % 12 * 64; }),
+            makeFlatVector<int64_t>(
+                numRows,
+                [&](auto row) { return (firstRow + row) * 37 - 500; },
+                [&](auto row) { return (firstRow + row) % 7 == 3; },
+                DECIMAL(10, 2)),
         });
   }
 
@@ -1377,6 +1397,25 @@ TEST_F(PaimonDataSinkTest, fileIndexes) {
        {{"file-index.bitmap.columns", "resized,unresized"},
         {"file-index.bitmap.resized.version", "1"},
         {"file-index.bitmap.unresized.version", "1"}}},
+      // 'm[d]' has only zeros, which take no bits, and 'm[z]' has no values:
+      // the map has no key 'z'.
+      {"index_bsi",
+       indexTable,
+       {{"file-index.bsi.columns", "ti,si,i,l,dt,ts,ts6,dec,m[b],m[d],m[z]"}}},
+      // The chunks of the dictionaries of 'ti' and 'i' hold three values each,
+      // those of 's' hold up to 20 bytes of values after their first, and
+      // those of 'l' hold one value each, as Java's int cast makes 4 GB 0
+      // bytes.
+      // The positions of the one value of 'm[c]' take one bit, and those of the
+      // no values of 'm[z]' take 64.
+      {"index_range_bitmap",
+       indexTable,
+       {{"file-index.range-bitmap.columns",
+         "b,ti,si,i,l,f,d,s,dt,ts,ts6,dec,m[a],m[c],m[z]"},
+        {"file-index.range-bitmap.ti.chunk-size", "2 b"},
+        {"file-index.range-bitmap.i.chunk-size", "8 b"},
+        {"file-index.range-bitmap.s.chunk-size", "20 b"},
+        {"file-index.range-bitmap.l.chunk-size", "4 gb"}}},
   };
   std::vector<std::string> formats{"parquet"};
 #ifdef VELOX_ENABLE_NIMBLE
@@ -1483,6 +1522,66 @@ TEST_F(PaimonDataSinkTest, fileIndexThreshold) {
       EXPECT_THAT(file.extraFiles, testing::ElementsAre(indexFileName));
       EXPECT_EQ(readFileBytes(written.paths.at(indexFileName)), expected);
     }
+  }
+}
+
+TEST_F(PaimonDataSinkTest, bsiIndexValues) {
+  // Paimon Java's bsi index takes the unscaled long of a DECIMAL value, which
+  // a DECIMAL of a precision above 18 has when it fits in a long. Parquet
+  // files take such decimals, and Nimble files do not.
+  const auto rowType = ROW({{"l", BIGINT()}, {"dec", DECIMAL(20, 2)}});
+  const auto makeRows =
+      [&](const std::vector<std::optional<int64_t>>& longs,
+          const std::vector<std::optional<int128_t>>& decimals) {
+        return makeRowVector(
+            rowType->names(),
+            {makeNullableFlatVector<int64_t>(longs),
+             makeNullableFlatVector<int128_t>(decimals, DECIMAL(20, 2))});
+      };
+  const auto makeIndexHandle = [&]() {
+    return makeHandle({
+        .rowType = rowType,
+        .options =
+            {{"file-index.bsi.columns", "l,dec"},
+             {"file-index.in-manifest-threshold", "1 mb"}},
+    });
+  };
+  constexpr auto kMaxLong = std::numeric_limits<int64_t>::max();
+  constexpr auto kMinLong = std::numeric_limits<int64_t>::min();
+  {
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const std::vector<std::optional<int64_t>> values{
+        0, -1, kMaxLong, std::nullopt, kMinLong + 1, 12'345};
+    const auto written = write(
+        makeIndexHandle(),
+        {makeRows(
+            values,
+            std::vector<std::optional<int128_t>>(
+                values.begin(), values.end()))});
+    ASSERT_EQ(written.messages.size(), 1);
+    ASSERT_EQ(written.messages[0].dataIncrement.newFiles.size(), 1);
+    const auto& file = written.messages[0].dataIncrement.newFiles[0];
+    ASSERT_TRUE(file.embeddedIndex.has_value());
+    const auto indexes = parseFileIndex(*file.embeddedIndex);
+    ASSERT_EQ(indexes.size(), 2);
+    EXPECT_EQ(indexes.at("dec").at("bsi"), indexes.at("l").at("bsi"));
+  }
+  // Java fails to make a long of a larger decimal, and to negate the smallest
+  // long.
+  {
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    VELOX_ASSERT_THROW(
+        write(
+            makeIndexHandle(),
+            {makeRows({1, 2}, {1, static_cast<int128_t>(kMaxLong) + 1})}),
+        "Paimon bsi index must have DECIMAL values whose unscaled values fit "
+        "in a BIGINT: dec");
+  }
+  {
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    VELOX_ASSERT_THROW(
+        write(makeIndexHandle(), {makeRows({1, kMinLong}, {1, 2})}),
+        "Paimon bsi index must not have the smallest BIGINT value: l");
   }
 }
 

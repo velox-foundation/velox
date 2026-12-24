@@ -29,10 +29,10 @@
 namespace facebook::velox::connector::paimon {
 
 /// Writes the file indexes of a data file of a Paimon table as Paimon Java's
-/// DataFileIndexWriter does: the bloom filters and bitmap indexes that
-/// PaimonInsertTableHandle::WriteOptions::fileIndexes asks for, of the values
-/// of columns and of the values of keys of map columns, in Paimon Java's
-/// FileIndexFormat.
+/// DataFileIndexWriter does: the bloom filter, bitmap, bsi and range-bitmap
+/// indexes that PaimonInsertTableHandle::WriteOptions::fileIndexes asks for,
+/// of the values of columns and of the values of keys of map columns, in
+/// Paimon Java's FileIndexFormat.
 ///
 /// Each index has the bytes that Paimon Java writes for it. The format lists
 /// the indexes in the order of WriteOptions::fileIndexes, where Paimon Java
@@ -81,6 +81,14 @@ class PaimonFileIndexWriter {
   // The rows of each value, as Paimon Java's BitmapFileIndex writes them.
   class BitmapIndex;
 
+  // The rows of each bit of integer values, as Paimon Java's
+  // BitSliceIndexBitmapFileIndex writes them.
+  class BsiIndex;
+
+  // The sorted values and the position of the value of each row among them,
+  // as Paimon Java's RangeBitmapFileIndex writes them.
+  class RangeBitmapIndex;
+
   // An index and what it is of.
   struct IndexColumn {
     // Channel of the column of the values.
@@ -94,7 +102,8 @@ class PaimonFileIndexWriter {
     // 'column[key]'.
     std::string name{};
 
-    // Type of the index in the format: 'bloom-filter' or 'bitmap'.
+    // Type of the index in the format: 'bloom-filter', 'bitmap', 'bsi' or
+    // 'range-bitmap'.
     std::string type{};
 
     std::unique_ptr<ColumnIndex> index{};

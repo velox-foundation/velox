@@ -204,8 +204,11 @@ PaimonTableOptions::FileIndexKind PaimonTableOptions::fileIndexKind(
   if (type == "bitmap") {
     return FileIndexKind::kBitmap;
   }
-  if (type == "bsi" || type == "range-bitmap") {
-    VELOX_NYI("Paimon writes do not support {} file indexes yet", type);
+  if (type == "bsi") {
+    return FileIndexKind::kBsi;
+  }
+  if (type == "range-bitmap") {
+    return FileIndexKind::kRangeBitmap;
   }
   VELOX_USER_FAIL(
       "Paimon file index type must be bloom-filter, bitmap, bsi or "

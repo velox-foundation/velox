@@ -212,28 +212,37 @@ std::vector<ColumnStatsMode> statsModes(
 using FileIndex = PaimonInsertTableHandle::WriteOptions::FileIndex;
 
 // Fails unless a file index of 'kind', which the option names 'type', takes
-// values of 'valueType', as Paimon Java's FastHash of a bloom filter and
-// BitmapTypeVisitor of a bitmap index do. 'column' names the index.
+// values of 'valueType', of Paimon precision 'timestampPrecision' for a
+// TIMESTAMP, as Paimon Java's FastHash of a bloom filter, BitmapTypeVisitor of
+// a bitmap index, value mapper of a bsi index and KeyFactory of a range-bitmap
+// index do. 'column' names the index.
 void checkFileIndexType(
     FileIndex::Kind kind,
     const std::string& type,
     const Type& valueType,
+    int32_t timestampPrecision,
     const std::string& column) {
   bool supported{false};
-  if (!valueType.isDecimal()) {
+  if (valueType.isDecimal()) {
+    supported =
+        kind == FileIndex::Kind::kBsi || kind == FileIndex::Kind::kRangeBitmap;
+  } else {
     switch (valueType.kind()) {
       case TypeKind::TINYINT:
       case TypeKind::SMALLINT:
       case TypeKind::INTEGER:
       case TypeKind::BIGINT:
-      case TypeKind::REAL:
-      case TypeKind::DOUBLE:
-      case TypeKind::VARCHAR:
       case TypeKind::TIMESTAMP:
         supported = true;
         break;
+      case TypeKind::REAL:
+      case TypeKind::DOUBLE:
+      case TypeKind::VARCHAR:
+        supported = kind != FileIndex::Kind::kBsi;
+        break;
       case TypeKind::BOOLEAN:
-        supported = kind == FileIndex::Kind::kBitmap;
+        supported = kind == FileIndex::Kind::kBitmap ||
+            kind == FileIndex::Kind::kRangeBitmap;
         break;
       case TypeKind::VARBINARY:
         supported = kind == FileIndex::Kind::kBloomFilter;
@@ -248,13 +257,36 @@ void checkFileIndexType(
       type,
       column,
       valueType.toString());
+  if (kind != FileIndex::Kind::kRangeBitmap) {
+    return;
+  }
+  // KeyFactory keys decimals by their unscaled longs and timestamps by their
+  // milliseconds or microseconds, so it takes up to 18 digits and up to
+  // microseconds.
+  if (valueType.isDecimal()) {
+    VELOX_USER_CHECK_LE(
+        static_cast<int32_t>(getDecimalPrecisionScale(valueType).first),
+        18,
+        "Paimon range-bitmap index of DECIMAL values must have a precision of "
+        "at most 18: {}",
+        column);
+  } else if (valueType.kind() == TypeKind::TIMESTAMP) {
+    VELOX_USER_CHECK_LE(
+        timestampPrecision,
+        6,
+        "Paimon range-bitmap index of TIMESTAMP values must have a precision "
+        "of at most 6: {}",
+        column);
+  }
 }
 
 // Returns the file indexes of the columns 'rowType' that the table options
 // 'options' ask for, as Paimon Java's FileIndexOptions and DataFileIndexWriter
-// read them. See WriteOptions::fileIndexes.
+// read them. See WriteOptions::fileIndexes. 'timestampPrecisions' has the
+// Paimon precision of each TIMESTAMP column.
 std::vector<FileIndex> fileIndexes(
     const RowType& rowType,
+    const std::unordered_map<std::string, int32_t>& timestampPrecisions,
     const Options& options) {
   constexpr std::string_view kPrefix{"file-index."};
   constexpr std::string_view kColumnsSuffix{".columns"};
@@ -360,40 +392,74 @@ std::vector<FileIndex> fileIndexes(
         .column = column.column,
         .mapKey = column.mapKey,
     };
-    checkFileIndexType(index.kind, type, *valueType, columnName);
+    // Indexes of TIMESTAMP map values fail above, so only columns have a
+    // precision.
+    const int32_t timestampPrecision = valueType->kind() == TypeKind::TIMESTAMP
+        ? timestampPrecisions.at(column.column)
+        : 0;
+    checkFileIndexType(
+        index.kind, type, *valueType, timestampPrecision, columnName);
 
     // Returns the table option of the index option 'option', or nullptr.
     const auto findKey = [&](const std::string& option) -> const std::string* {
       const auto it = optionKeys.find(option);
       return it == optionKeys.end() ? nullptr : &it->second;
     };
-    if (index.kind == FileIndex::Kind::kBloomFilter) {
-      if (const auto* key = findKey("items")) {
-        index.bloomFilterItems =
-            PaimonTableOptions::parseInteger(*key, options.at(*key));
-      }
-      if (const auto* key = findKey("fpp")) {
-        index.bloomFilterFpp =
-            PaimonTableOptions::parseDouble(*key, options.at(*key));
-      }
-      VELOX_USER_CHECK_GT(
-          index.bloomFilterBits(),
-          0,
-          "Paimon bloom filter index must have options that give it bits: {}",
-          columnName);
-    } else {
-      if (const auto* key = findKey("version")) {
-        index.bitmapVersion =
-            PaimonTableOptions::parseInteger(*key, options.at(*key));
-      }
-      VELOX_USER_CHECK(
-          index.bitmapVersion == 1 || index.bitmapVersion == 2,
-          "Paimon bitmap index version must be 1 or 2: {}",
-          columnName);
-      if (const auto* key = findKey("index-block-size")) {
-        index.bitmapIndexBlockSize =
-            PaimonTableOptions::parseMemorySize(*key, options.at(*key));
-      }
+    switch (index.kind) {
+      case FileIndex::Kind::kBloomFilter:
+        if (const auto* key = findKey("items")) {
+          index.bloomFilterItems =
+              PaimonTableOptions::parseInteger(*key, options.at(*key));
+        }
+        if (const auto* key = findKey("fpp")) {
+          index.bloomFilterFpp =
+              PaimonTableOptions::parseDouble(*key, options.at(*key));
+        }
+        VELOX_USER_CHECK_GT(
+            index.bloomFilterBits(),
+            0,
+            "Paimon bloom filter index must have options that give it bits: {}",
+            columnName);
+        break;
+      case FileIndex::Kind::kBitmap:
+        if (const auto* key = findKey("version")) {
+          index.bitmapVersion =
+              PaimonTableOptions::parseInteger(*key, options.at(*key));
+        }
+        VELOX_USER_CHECK(
+            index.bitmapVersion == 1 || index.bitmapVersion == 2,
+            "Paimon bitmap index version must be 1 or 2: {}",
+            columnName);
+        if (const auto* key = findKey("index-block-size")) {
+          index.bitmapIndexBlockSize =
+              PaimonTableOptions::parseMemorySize(*key, options.at(*key));
+        }
+        break;
+      case FileIndex::Kind::kBsi:
+        // BitSliceIndexBitmapFileIndex takes no options.
+        break;
+      case FileIndex::Kind::kRangeBitmap:
+        // Paimon Java takes the 'chunk-size' option, cast to an int, or else
+        // the default chunk size of the KeyFactory of the value type: 0 bytes,
+        // which chunks nothing, for BOOLEAN, TINYINT and SMALLINT values, and
+        // 16 KB, the default of 'rangeBitmapChunkSize', for others.
+        if (const auto* key = findKey("chunk-size")) {
+          index.rangeBitmapChunkSize =
+              static_cast<int32_t>(static_cast<uint32_t>(
+                  PaimonTableOptions::parseMemorySize(*key, options.at(*key))));
+          VELOX_USER_CHECK_GE(
+              index.rangeBitmapChunkSize,
+              0,
+              "Paimon range-bitmap index chunk size must not be negative as "
+              "a Java int: {}",
+              columnName);
+        } else if (
+            valueType->kind() == TypeKind::BOOLEAN ||
+            valueType->kind() == TypeKind::TINYINT ||
+            valueType->kind() == TypeKind::SMALLINT) {
+          index.rangeBitmapChunkSize = 0;
+        }
+        break;
     }
     result.emplace_back(std::move(index));
   }
@@ -419,13 +485,47 @@ void checkPartitionKeys(
   }
 }
 
+void checkTimestampPrecisions(
+    const RowType& rowType,
+    const std::unordered_map<std::string, int32_t>& timestampPrecisions) {
+  size_t numTimestamps{0};
+  for (column_index_t i = 0; i < rowType.size(); ++i) {
+    if (rowType.childAt(i)->kind() != TypeKind::TIMESTAMP) {
+      continue;
+    }
+    ++numTimestamps;
+    const auto& name = rowType.nameOf(i);
+    const auto it = timestampPrecisions.find(name);
+    VELOX_USER_CHECK(
+        it != timestampPrecisions.end(),
+        "Paimon TIMESTAMP column must have a precision: {}",
+        name);
+    VELOX_USER_CHECK_GE(
+        it->second,
+        0,
+        "Precision of a Paimon TIMESTAMP column must be from 0 to 9: {}",
+        name);
+    VELOX_USER_CHECK_LE(
+        it->second,
+        9,
+        "Precision of a Paimon TIMESTAMP column must be from 0 to 9: {}",
+        name);
+  }
+  VELOX_USER_CHECK_EQ(
+      timestampPrecisions.size(),
+      numTimestamps,
+      "Paimon timestamp precisions must be of TIMESTAMP columns");
+}
+
 PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     const RowTypePtr& rowType,
+    const std::unordered_map<std::string, int32_t>& timestampPrecisions,
     const std::vector<std::string>& partitionKeys,
     const std::vector<std::string>& primaryKeys,
     const Options& options,
     bool overwrite) {
   VELOX_USER_CHECK_NOT_NULL(rowType, "Paimon write must have a row type");
+  checkTimestampPrecisions(*rowType, timestampPrecisions);
   checkPartitionKeys(*rowType, partitionKeys);
   if (!primaryKeys.empty()) {
     VELOX_NYI("Paimon writes to primary-key tables are not supported yet");
@@ -509,7 +609,8 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   writeOptions.statsDenseStore =
       booleanOption(options, "metadata.stats-dense-store", true);
   writeOptions.statsModes = statsModes(*rowType, options);
-  writeOptions.fileIndexes = fileIndexes(*rowType, options);
+  writeOptions.fileIndexes =
+      fileIndexes(*rowType, timestampPrecisions, options);
   if (const auto* threshold =
           findOption(options, "file-index.in-manifest-threshold")) {
     writeOptions.fileIndexInManifestThreshold =
@@ -519,38 +620,6 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   writeOptions.dataEvolution =
       booleanOption(options, "data-evolution.enabled", false);
   return writeOptions;
-}
-
-void checkTimestampPrecisions(
-    const RowType& rowType,
-    const std::unordered_map<std::string, int32_t>& timestampPrecisions) {
-  size_t numTimestamps{0};
-  for (column_index_t i = 0; i < rowType.size(); ++i) {
-    if (rowType.childAt(i)->kind() != TypeKind::TIMESTAMP) {
-      continue;
-    }
-    ++numTimestamps;
-    const auto& name = rowType.nameOf(i);
-    const auto it = timestampPrecisions.find(name);
-    VELOX_USER_CHECK(
-        it != timestampPrecisions.end(),
-        "Paimon TIMESTAMP column must have a precision: {}",
-        name);
-    VELOX_USER_CHECK_GE(
-        it->second,
-        0,
-        "Precision of a Paimon TIMESTAMP column must be from 0 to 9: {}",
-        name);
-    VELOX_USER_CHECK_LE(
-        it->second,
-        9,
-        "Precision of a Paimon TIMESTAMP column must be from 0 to 9: {}",
-        name);
-  }
-  VELOX_USER_CHECK_EQ(
-      timestampPrecisions.size(),
-      numTimestamps,
-      "Paimon timestamp precisions must be of TIMESTAMP columns");
 }
 
 void checkCharLengths(
@@ -634,6 +703,7 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
       restore_(std::move(restore)),
       writeOptions_(parseWriteOptions(
           rowType_,
+          timestampPrecisions_,
           partitionKeys_,
           primaryKeys_,
           options_,
@@ -646,7 +716,6 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
   for (const auto& fieldId : fieldIds_) {
     addFieldIds(fieldId, ids);
   }
-  checkTimestampPrecisions(*rowType_, timestampPrecisions_);
   checkCharLengths(*rowType_, charLengths_);
   if (writeOptions_.restoreBuckets) {
     VELOX_USER_CHECK_NOT_NULL(
