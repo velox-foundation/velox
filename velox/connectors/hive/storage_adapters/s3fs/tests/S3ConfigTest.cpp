@@ -31,7 +31,7 @@ TEST(S3ConfigTest, defaultConfig) {
   ASSERT_EQ(s3Config.useSSL(), true);
   ASSERT_EQ(s3Config.useInstanceCredentials(), false);
   ASSERT_EQ(s3Config.endpoint(), std::nullopt);
-  ASSERT_EQ(s3Config.endpointRegion(), std::nullopt);
+  ASSERT_EQ(s3Config.endpointRegion(), kS3AwsGlobalRegion);
   ASSERT_EQ(s3Config.accessKey(), std::nullopt);
   ASSERT_EQ(s3Config.secretKey(), std::nullopt);
   ASSERT_EQ(s3Config.iamRole(), std::nullopt);
@@ -42,6 +42,59 @@ TEST(S3ConfigTest, defaultConfig) {
   ASSERT_EQ(s3Config.useIMDS(), true);
   ASSERT_EQ(s3Config.minPartSize(), 10485760);
   ASSERT_EQ(s3Config.useFips(), std::nullopt);
+}
+
+TEST(S3ConfigTest, endpointRegionDefaultsToAwsGlobal) {
+  auto configFor = [](std::unordered_map<std::string, std::string> values) {
+    return S3Config(
+        "", std::make_shared<config::ConfigBase>(std::move(values)));
+  };
+
+  // Neither endpoint nor region set: AWS is implied, since the S3-compatible
+  // backends all require an endpoint.
+  ASSERT_EQ(configFor({}).endpointRegion(), kS3AwsGlobalRegion);
+
+  // A configured region wins, with or without an endpoint.
+  ASSERT_EQ(
+      configFor({{S3Config::baseConfigKey(S3Config::Keys::kEndpointRegion),
+                  "us-west-2"}})
+          .endpointRegion(),
+      "us-west-2");
+  ASSERT_EQ(
+      configFor({{S3Config::baseConfigKey(S3Config::Keys::kEndpoint),
+                  "s3.us-east-1.amazonaws.com"},
+                 {S3Config::baseConfigKey(S3Config::Keys::kEndpointRegion),
+                  "us-west-2"}})
+          .endpointRegion(),
+      "us-west-2");
+
+  // Region inferred from an AWS endpoint host.
+  ASSERT_EQ(
+      configFor({{S3Config::baseConfigKey(S3Config::Keys::kEndpoint),
+                  "bucket.s3.us-west-2.amazonaws.com"}})
+          .endpointRegion(),
+      "us-west-2");
+
+  // The global endpoint with a bucket prefix names no region.
+  ASSERT_EQ(
+      configFor({{S3Config::baseConfigKey(S3Config::Keys::kEndpoint),
+                  "bucket.s3.amazonaws.com"}})
+          .endpointRegion(),
+      kS3AwsGlobalRegion);
+
+  // A DNS alias fronting AWS defeats host-based inference.
+  ASSERT_EQ(
+      configFor({{S3Config::baseConfigKey(S3Config::Keys::kEndpoint),
+                  "my-alias.internal.example.com"}})
+          .endpointRegion(),
+      kS3AwsGlobalRegion);
+
+  // Non-AWS backend.
+  ASSERT_EQ(
+      configFor({{S3Config::baseConfigKey(S3Config::Keys::kEndpoint),
+                  "10.0.0.1:9000"}})
+          .endpointRegion(),
+      kS3AwsGlobalRegion);
 }
 
 TEST(S3ConfigTest, overrideConfig) {
@@ -69,6 +122,7 @@ TEST(S3ConfigTest, overrideConfig) {
   ASSERT_EQ(s3Config.useSSL(), false);
   ASSERT_EQ(s3Config.useInstanceCredentials(), true);
   ASSERT_EQ(s3Config.endpoint(), "endpoint");
+  // A configured region is passed through as-is, region-shaped or not.
   ASSERT_EQ(s3Config.endpointRegion(), "region");
   ASSERT_EQ(s3Config.accessKey(), std::optional("access"));
   ASSERT_EQ(s3Config.secretKey(), std::optional("secret"));
@@ -93,7 +147,7 @@ TEST(S3ConfigTest, overrideBucketConfig) {
        "true"},
       {S3Config::baseConfigKey(S3Config::Keys::kEndpoint), "endpoint"},
       {S3Config::bucketConfigKey(S3Config::Keys::kEndpoint, bucket),
-       "bucket.s3-region.amazonaws.com"},
+       "bucket.s3-eu-west-1.amazonaws.com"},
       {S3Config::baseConfigKey(S3Config::Keys::kAccessKey), "access"},
       {S3Config::bucketConfigKey(S3Config::Keys::kAccessKey, bucket),
        "bucket-access"},
@@ -117,9 +171,9 @@ TEST(S3ConfigTest, overrideBucketConfig) {
   ASSERT_EQ(s3Config.useVirtualAddressing(), false);
   ASSERT_EQ(s3Config.useSSL(), false);
   ASSERT_EQ(s3Config.useInstanceCredentials(), true);
-  ASSERT_EQ(s3Config.endpoint(), "bucket.s3-region.amazonaws.com");
+  ASSERT_EQ(s3Config.endpoint(), "bucket.s3-eu-west-1.amazonaws.com");
   // Inferred from the endpoint.
-  ASSERT_EQ(s3Config.endpointRegion(), "region");
+  ASSERT_EQ(s3Config.endpointRegion(), "eu-west-1");
   ASSERT_EQ(s3Config.accessKey(), std::optional("bucket-access"));
   ASSERT_EQ(s3Config.secretKey(), std::optional("bucket-secret"));
   ASSERT_EQ(s3Config.iamRole(), std::optional("iam"));
@@ -127,7 +181,7 @@ TEST(S3ConfigTest, overrideBucketConfig) {
   ASSERT_EQ(s3Config.payloadSigningPolicy(), "Always");
   ASSERT_EQ(
       s3Config.cacheKey(bucket, configBase),
-      "bucket.s3-region.amazonaws.com-bucket");
+      "bucket.s3-eu-west-1.amazonaws.com-bucket");
   ASSERT_EQ(s3Config.cacheKey("foo", configBase), "endpoint-foo");
   ASSERT_EQ(s3Config.credentialsProvider(), "override-credentials-provider");
   ASSERT_EQ(s3Config.useIMDS(), false);

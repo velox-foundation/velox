@@ -248,9 +248,8 @@ class S3FileSystem::Impl {
       clientConfig.endpointOverride = s3Config_->endpoint().value();
     }
 
-    if (s3Config_->endpointRegion().has_value()) {
-      clientConfig.region = s3Config_->endpointRegion().value();
-    }
+    clientConfig.region =
+        awsString(s3Config_->endpointRegion().value_or(kS3AwsGlobalRegion));
 
     if (s3Config_->useProxyFromEnv()) {
       auto proxyConfig =
@@ -352,8 +351,8 @@ class S3FileSystem::Impl {
       Aws::Client::ClientConfigurationInitValues initValues;
       initValues.shouldDisableIMDS = !s3Config.useIMDS();
       Aws::STS::STSClientConfiguration stsConfig(initValues);
-      if (s3Config.endpointRegion().has_value()) {
-        stsConfig.region = s3Config.endpointRegion().value();
+      if (const auto region = stsRegion(s3Config)) {
+        stsConfig.region = region.value();
       }
       stsConfig.useFIPS = true;
       stsClient = std::make_shared<Aws::STS::STSClient>(stsConfig);
