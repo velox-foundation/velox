@@ -206,6 +206,36 @@ velox_link_libraries(
 )
 
 velox_add_library(
+  velox_paimon_file_index
+  PaimonBitmapIndex.cpp
+  PaimonBloomFilterIndex.cpp
+  PaimonBsiIndex.cpp
+  PaimonColumnIndex.cpp
+  PaimonRangeBitmapIndex.cpp
+  PaimonRowKeys.cpp
+  HEADERS
+  PaimonBitmapIndex.h
+  PaimonBloomFilterIndex.h
+  PaimonBsiIndex.h
+  PaimonColumnIndex.h
+  PaimonRangeBitmapIndex.h
+  PaimonRowKeys.h
+)
+
+velox_link_libraries(
+  velox_paimon_file_index
+  velox_paimon_bloom_filter64
+  velox_paimon_insert_table_handle
+  velox_paimon_java
+  velox_paimon_merge_function
+  velox_common_base
+  velox_memory
+  velox_vector
+  velox_exception
+  Folly::folly
+)
+
+velox_add_library(
   velox_paimon_connector
   PaimonConnector.cpp
   PaimonDataSink.cpp
@@ -233,10 +263,10 @@ velox_add_library(
 
 velox_link_libraries(
   velox_paimon_connector
-  velox_paimon_bloom_filter64
   velox_paimon_bucket_function
   velox_paimon_chars
   velox_paimon_commit_message
+  velox_paimon_file_index
   velox_paimon_insert_table_handle
   velox_paimon_java
   velox_paimon_merge_function

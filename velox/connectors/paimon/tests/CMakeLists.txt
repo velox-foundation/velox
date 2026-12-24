@@ -226,6 +226,24 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     )
   endif()
 
+  add_executable(
+    velox_paimon_file_index_test
+    PaimonBitmapIndexTest.cpp
+    PaimonBloomFilterIndexTest.cpp
+    PaimonBsiIndexTest.cpp
+    PaimonRangeBitmapIndexTest.cpp
+    PaimonRowKeysTest.cpp
+  )
+  add_test(velox_paimon_file_index_test velox_paimon_file_index_test)
+  target_link_libraries(
+    velox_paimon_file_index_test
+    velox_paimon_file_index
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(velox_paimon_file_index_writer_test PaimonFileIndexWriterTest.cpp)
   add_test(velox_paimon_file_index_writer_test velox_paimon_file_index_writer_test)
   target_link_libraries(
