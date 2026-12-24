@@ -49,6 +49,7 @@ add_library(
   subintsplit/EncodingConfig.h
   subintsplit/BitSection.h
   subintsplit/DeltaTransform.h
+  subintsplit/Format.cpp
   subintsplit/Format.h
   subintsplit/Sampler.h
   subintsplit/SectionAccumulator.h
