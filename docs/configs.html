@@ -2261,7 +2261,7 @@ Applies only while cuDF is enabled: a query with <code class="docutils literal n
 <h2>Cudf Hive Connector Configuration (Experimental)<a class="headerlink" href="#cudf-hive-connector-configuration-experimental" title="Link to this heading">¶</a></h2>
 <p>These configurations apply to the cuDF Hive connector (Parquet reader/writer via cuDF).
 Connector config is initialized on velox runtime startup and is shared among queries as the default config.
-Each query can override the config by setting the corresponding session property.
+A query can override settings that have a corresponding session property.
 Reader options map to <a class="reference external" href="https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options">libcudf parquet_reader_options</a> (used with the chunked reader when applicable).</p>
 <table class="docutils align-default">
 <colgroup>
@@ -2304,67 +2304,73 @@ Reader options map to <a class="reference external" href="https://docs.rapids.ai
 <td><p>false</p></td>
 <td><p>Whether to serialize I/O submission batches to prevent requests from concurrent splits from interleaving.</p></td>
 </tr>
-<tr class="row-even"><td><p>parquet.reader.use-pandas-metadata</p></td>
+<tr class="row-even"><td><p>cudf.hive.parsed-footer-cache-bytes</p></td>
+<td><p>N/A</p></td>
+<td><p>integer</p></td>
+<td><p>0</p></td>
+<td><p>Maximum estimated host bytes of parsed Parquet footers retained per cuDF Hive connector. Zero disables caching. No Velox memory pool tracks this memory. Only cacheable splits with a known file size and a positive modification time qualify. Custom open options, remote KvikIO reads and scans that ignore missing files bypass the cache. The cache does not apply to Iceberg.</p></td>
+</tr>
+<tr class="row-odd"><td><p>parquet.reader.use-pandas-metadata</p></td>
 <td><p>parquet.reader.use_pandas_metadata</p></td>
 <td><p>bool</p></td>
 <td><p>true</p></td>
 <td><p>Enable or disable use of pandas metadata while reading. Maps to <code class="docutils literal notranslate"><span class="pre">enable_use_pandas_metadata</span></code> in <a class="reference external" href="https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options">libcudf parquet_reader_options</a>.</p></td>
 </tr>
-<tr class="row-odd"><td><p>parquet.reader.use-arrow-schema</p></td>
+<tr class="row-even"><td><p>parquet.reader.use-arrow-schema</p></td>
 <td><p>parquet.reader.use_arrow_schema</p></td>
 <td><p>bool</p></td>
 <td><p>true</p></td>
 <td><p>Enable or disable use of Arrow schema while reading. Maps to <code class="docutils literal notranslate"><span class="pre">enable_use_arrow_schema</span></code> in <a class="reference external" href="https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options">libcudf parquet_reader_options</a>.</p></td>
 </tr>
-<tr class="row-even"><td><p>parquet.reader.allow-mismatched-parquet-schemas</p></td>
+<tr class="row-odd"><td><p>parquet.reader.allow-mismatched-parquet-schemas</p></td>
 <td><p>parquet.reader.allow_mismatched_parquet_schemas</p></td>
 <td><p>bool</p></td>
 <td><p>false</p></td>
 <td><p>Enable or disable reading matching projected and filter columns from mismatched Parquet sources. Maps to <code class="docutils literal notranslate"><span class="pre">enable_allow_mismatched_pq_schemas</span></code> in <a class="reference external" href="https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options">libcudf parquet_reader_options</a>.</p></td>
 </tr>
-<tr class="row-odd"><td><p>parquet.reader.timestamp-type</p></td>
+<tr class="row-even"><td><p>parquet.reader.timestamp-type</p></td>
 <td><p>parquet.reader.timestamp_type</p></td>
 <td><p>string</p></td>
 <td><p>TIMESTAMP_MILLISECONDS</p></td>
 <td><p>Output type for TIMESTAMP columns, as a <code class="docutils literal notranslate"><span class="pre">cudf::type_id</span></code> integer: 13 (TIMESTAMP_SECONDS), 14 (TIMESTAMP_MILLISECONDS), 15 (TIMESTAMP_MICROSECONDS) or 16 (TIMESTAMP_NANOSECONDS). 12 (TIMESTAMP_DAYS) is not supported as a TIMESTAMP reader unit; SQL DATE columns are unaffected. TIMESTAMP range filters pushed into the scan compare values at each column’s file unit. If the file has any INT96 column, read or not, they compare at microseconds and drop sub-microsecond digits, unless this option is 16 (TIMESTAMP_NANOSECONDS). Maps to <code class="docutils literal notranslate"><span class="pre">set_timestamp_type</span></code> in <a class="reference external" href="https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options">libcudf parquet_reader_options</a>.</p></td>
 </tr>
-<tr class="row-even"><td><p>parquet.reader.chunk-read-limit</p></td>
+<tr class="row-odd"><td><p>parquet.reader.chunk-read-limit</p></td>
 <td><p>parquet.reader.chunk_read_limit</p></td>
 <td><p>integer</p></td>
 <td><p>0</p></td>
 <td><p>Limit on total number of bytes to be returned per read (per table chunk); 0 means no limit. Maps to <code class="docutils literal notranslate"><span class="pre">chunk_read_limit</span></code> in <code class="docutils literal notranslate"><span class="pre">setup_chunking_for_all_columns</span></code> of <a class="reference external" href="https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet_1_1experimental_1_1hybrid__scan__multifile">libcudf hybrid_scan_multifile</a>.</p></td>
 </tr>
-<tr class="row-odd"><td><p>parquet.reader.pass-read-limit</p></td>
+<tr class="row-even"><td><p>parquet.reader.pass-read-limit</p></td>
 <td><p>parquet.reader.pass_read_limit</p></td>
 <td><p>integer</p></td>
 <td><p>0</p></td>
 <td><p>Limit on the amount of memory (bytes) used for reading and decompressing data; 0 means no limit. This is a hint, not an absolute limit—if a single row group cannot fit within the limit, it will still be loaded. When <code class="docutils literal notranslate"><span class="pre">cudf.hive.preload-column-chunks</span></code> is enabled, the first column chunk pass is fetched for up to <code class="docutils literal notranslate"><span class="pre">max_split_preload_per_driver</span></code> additional splits per driver. Budget this limit against the number of passes held at once rather than against a single pass. Maps to <code class="docutils literal notranslate"><span class="pre">pass_read_limit</span></code> in <code class="docutils literal notranslate"><span class="pre">construct_row_group_passes</span></code> and <code class="docutils literal notranslate"><span class="pre">setup_chunking_for_all_columns</span></code> of <a class="reference external" href="https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet_1_1experimental_1_1hybrid__scan__multifile">libcudf hybrid_scan_multifile</a>.</p></td>
 </tr>
-<tr class="row-even"><td><p>parquet.reader.convert-strings-to-categories</p></td>
+<tr class="row-odd"><td><p>parquet.reader.convert-strings-to-categories</p></td>
 <td><p>parquet.reader.convert_strings_to_categories</p></td>
 <td><p>bool</p></td>
 <td><p>false</p></td>
 <td><p>Whether to store string data as categorical type.</p></td>
 </tr>
-<tr class="row-odd"><td><p>parquet.writer.write-timestamps-as-utc</p></td>
+<tr class="row-even"><td><p>parquet.writer.write-timestamps-as-utc</p></td>
 <td><p>parquet.writer.write_timestamps_as_utc</p></td>
 <td><p>bool</p></td>
 <td><p>true</p></td>
 <td><p>Whether to write timestamps as UTC.</p></td>
 </tr>
-<tr class="row-even"><td><p>sort-writer_finish_time_slice_limit_ms</p></td>
+<tr class="row-odd"><td><p>sort-writer_finish_time_slice_limit_ms</p></td>
 <td><p>sort_writer_finish_time_slice_limit_ms</p></td>
 <td><p>integer</p></td>
 <td><p>5000</p></td>
 <td><p>Sort writer exits finish() after this many milliseconds even if work is not complete; 0 means no time limit.</p></td>
 </tr>
-<tr class="row-odd"><td><p>parquet.writer.write-arrow-schema</p></td>
+<tr class="row-even"><td><p>parquet.writer.write-arrow-schema</p></td>
 <td><p>parquet.writer.write_arrow_schema</p></td>
 <td><p>bool</p></td>
 <td><p>false</p></td>
 <td><p>Whether to write ARROW schema.</p></td>
 </tr>
-<tr class="row-even"><td><p>parquet.writer.write-v2-page-headers</p></td>
+<tr class="row-odd"><td><p>parquet.writer.write-v2-page-headers</p></td>
 <td><p>parquet.writer.write_v2_page_headers</p></td>
 <td><p>bool</p></td>
 <td><p>false</p></td>
