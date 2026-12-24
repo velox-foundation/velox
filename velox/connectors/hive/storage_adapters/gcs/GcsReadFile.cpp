@@ -17,6 +17,8 @@
 #include "velox/connectors/hive/storage_adapters/gcs/GcsReadFile.h"
 #include "velox/connectors/hive/storage_adapters/gcs/GcsUtil.h"
 
+#include <limits>
+
 namespace facebook::velox::filesystems {
 
 namespace gcs = ::google::cloud::storage;
@@ -134,6 +136,12 @@ class GcsReadFile::Impl {
       checkGcsStatus(
           stream.status(), "Failed to get read object", bucket_, key_);
     }
+    // Read to the end of the response so google-cloud-cpp returns the
+    // connection to its pool. Destroying the stream before the client has seen
+    // the end of the response closes the connection, and the next request pays
+    // a new TCP and TLS handshake. The range is exact, so this fetches no
+    // extra bytes.
+    stream.ignore(std::numeric_limits<std::streamsize>::max());
     bytesRead_ += length;
   }
 
