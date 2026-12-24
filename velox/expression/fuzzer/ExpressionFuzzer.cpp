@@ -71,6 +71,12 @@ class FullSignatureBinder : public SignatureBinderBase {
     return bound_;
   }
 
+  // Returns the types bound to type variables. Valid only if tryBind() returns
+  // true.
+  const std::unordered_map<std::string, TypePtr>& bindings() const {
+    return typeVariablesBindings_;
+  }
+
  private:
   bool bound_{false};
 };
@@ -999,7 +1005,10 @@ const SignatureTemplate* ExpressionFuzzer::chooseRandomSignatureTemplate(
   for (auto signatureTemplate : signatureTemplates) {
     exec::ReverseSignatureBinder binder{
         *signatureTemplate->signature, returnType};
-    if (binder.tryBind()) {
+    if (binder.tryBind() &&
+        (options_.comparableMaps ||
+         !bindsMapToComparableVariable(
+             *signatureTemplate->signature, binder.bindings()))) {
       eligible.push_back(signatureTemplate);
     }
   }
@@ -1034,7 +1043,10 @@ const SignatureTemplate* ExpressionFuzzer::findSignatureTemplate(
 
     FullSignatureBinder binder{
         *signatureTemplate->signature, argTypes, returnType};
-    if (binder.tryBind()) {
+    if (binder.tryBind() &&
+        (options_.comparableMaps ||
+         !bindsMapToComparableVariable(
+             *signatureTemplate->signature, binder.bindings()))) {
       return signatureTemplate;
     }
   }
@@ -1059,7 +1071,11 @@ core::TypedExprPtr ExpressionFuzzer::generateExpressionFromSignatureTemplate(
 
   auto chosenSignature = *chosen->signature;
   ArgumentTypeFuzzer fuzzer{
-      chosenSignature, returnType, rng_, supportedScalarTypes_};
+      chosenSignature,
+      returnType,
+      rng_,
+      supportedScalarTypes_,
+      options_.comparableMaps};
 
   std::vector<TypePtr> argumentTypes;
   // Check if a custom argument type generator exists for this function.
@@ -1186,7 +1202,10 @@ TypePtr ExpressionFuzzer::fuzzReturnType() {
         !signatureTemplates_.empty(), "No function signature available.");
     size_t idx = rand32(0, signatureTemplates_.size() - 1);
     ArgumentTypeFuzzer typeFuzzer{
-        *signatureTemplates_[idx].signature, rng_, supportedScalarTypes_};
+        *signatureTemplates_[idx].signature,
+        rng_,
+        supportedScalarTypes_,
+        options_.comparableMaps};
     rootType = typeFuzzer.fuzzReturnType();
   }
   return rootType;

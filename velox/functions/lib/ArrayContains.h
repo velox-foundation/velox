@@ -21,7 +21,7 @@
 namespace facebook::velox::functions {
 
 /// Returns the signatures of the function made by makeArrayContains():
-/// array(T), T -> boolean.
+/// array(T), T -> boolean. T must be comparable.
 std::vector<std::shared_ptr<exec::FunctionSignature>> arrayContainsSignatures();
 
 /// Makes a function that returns true if the array contains the value. If it

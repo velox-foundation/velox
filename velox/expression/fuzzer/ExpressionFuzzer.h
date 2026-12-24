@@ -52,6 +52,10 @@ class ExpressionFuzzer {
     // types.
     bool enableComplexTypes = false;
 
+    // Whether type variables that require comparable types can bind to maps,
+    // including maps nested in other types.
+    bool comparableMaps = true;
+
     // Enable testing of function signatures with decimal argument or return
     // types.
     bool enableDecimalType = false;

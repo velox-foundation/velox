@@ -139,6 +139,12 @@ DEFINE_bool(
     "Enable testing of function signatures with complex argument or return types.");
 
 DEFINE_bool(
+    velox_fuzzer_comparable_maps,
+    true,
+    "Whether type variables that require comparable types can bind to maps, "
+    "including maps nested in other types.");
+
+DEFINE_bool(
     velox_fuzzer_enable_decimal_type,
     false,
     "Enable testing of function signatures with decimal argument or return types.");
@@ -197,6 +203,7 @@ ExpressionFuzzer::Options getExpressionFuzzerOptions(
   opts.enableVariadicSignatures = FLAGS_enable_variadic_signatures;
   opts.enableDereference = FLAGS_enable_dereference;
   opts.enableComplexTypes = FLAGS_velox_fuzzer_enable_complex_types;
+  opts.comparableMaps = FLAGS_velox_fuzzer_comparable_maps;
   opts.enableDecimalType = FLAGS_velox_fuzzer_enable_decimal_type;
   opts.enableColumnReuse = FLAGS_velox_fuzzer_enable_column_reuse;
   opts.enableExpressionReuse = FLAGS_velox_fuzzer_enable_expression_reuse;

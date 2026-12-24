@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/exec/fuzzer/FuzzerUtil.h"
 #include "velox/expression/fuzzer/ExpressionFuzzer.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/types/QDigestRegistration.h"
@@ -80,6 +81,30 @@ auto makeOptionsWithMaxLevelNesting(int32_t value) {
   ExpressionFuzzer::Options options;
   options.maxLevelOfNesting = value;
   return options;
+}
+
+// Returns the number of calls to 'eq' and 'distinct' in 'expression' with an
+// input that contains a map.
+int32_t countMapComparisons(const core::TypedExprPtr& expression) {
+  int32_t numMapComparisons{0};
+  if (expression->isCallKind()) {
+    const auto& name = expression->asUnchecked<core::CallTypedExpr>()->name();
+    if (name == "eq" || name == "distinct") {
+      for (const auto& input : expression->inputs()) {
+        if (exec::test::containsTypeKind(input->type(), TypeKind::MAP)) {
+          ++numMapComparisons;
+          break;
+        }
+      }
+    }
+  } else if (expression->isLambdaKind()) {
+    numMapComparisons += countMapComparisons(
+        expression->asUnchecked<core::LambdaTypedExpr>()->body());
+  }
+  for (const auto& input : expression->inputs()) {
+    numMapComparisons += countMapComparisons(input);
+  }
+  return numMapComparisons;
 }
 } // namespace
 TEST_F(ExpressionFuzzerUnitTest, restrictedLevelOfNesting) {
@@ -210,6 +235,68 @@ TEST_F(ExpressionFuzzerUnitTest, exprBank) {
     testLevelOfNesting(5);
     testLevelOfNesting(2);
     testLevelOfNesting(1);
+  }
+}
+
+TEST_F(ExpressionFuzzerUnitTest, comparableMaps) {
+  // Type variables of 'eq' and 'distinct' require comparable types. 'apply'
+  // passes maps to 'distinct' through 'array(T)' and to 'eq' through the
+  // lambda.
+  const auto eq = exec::FunctionSignatureBuilder()
+                      .comparableTypeVariable("T")
+                      .returnType("boolean")
+                      .argumentType("T")
+                      .argumentType("T")
+                      .build();
+  const auto distinct = exec::FunctionSignatureBuilder()
+                            .comparableTypeVariable("T")
+                            .returnType("array(T)")
+                            .argumentType("array(T)")
+                            .build();
+  const auto apply = exec::FunctionSignatureBuilder()
+                         .typeVariable("T")
+                         .returnType("boolean")
+                         .argumentType("array(T)")
+                         .argumentType("function(T,T,boolean)")
+                         .build();
+  const FunctionSignatureMap signatures{
+      {"apply", {apply.get()}},
+      {"distinct", {distinct.get()}},
+      {"eq", {eq.get()}},
+  };
+
+  // Returns the number of map comparisons and the number of root types that
+  // contain a map.
+  const auto fuzzMaps = [&](bool comparableMaps) {
+    ExpressionFuzzer::Options options;
+    options.enableComplexTypes = true;
+    options.comparableMaps = comparableMaps;
+    ExpressionFuzzer fuzzer{signatures, 0, vectorfuzzer, options};
+
+    int32_t numMapComparisons{0};
+    int32_t numMapRootTypes{0};
+    for (int i = 0; i < 1'000; ++i) {
+      const auto expression = fuzzer.fuzzExpression().expressions[0];
+      numMapComparisons += countMapComparisons(expression);
+      if (exec::test::containsTypeKind(expression->type(), TypeKind::MAP)) {
+        ++numMapRootTypes;
+      }
+    }
+    return std::make_pair(numMapComparisons, numMapRootTypes);
+  };
+
+  {
+    const auto [numMapComparisons, numMapRootTypes] =
+        fuzzMaps(/*comparableMaps=*/true);
+    EXPECT_GT(numMapComparisons, 0);
+    EXPECT_GT(numMapRootTypes, 0);
+  }
+
+  {
+    const auto [numMapComparisons, numMapRootTypes] =
+        fuzzMaps(/*comparableMaps=*/false);
+    EXPECT_EQ(numMapComparisons, 0);
+    EXPECT_EQ(numMapRootTypes, 0);
   }
 }
 

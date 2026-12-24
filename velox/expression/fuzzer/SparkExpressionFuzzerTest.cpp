@@ -46,6 +46,8 @@ DEFINE_int64(
     "Initial seed for random number generator "
     "(use it to reproduce previous results).");
 
+DECLARE_bool(velox_fuzzer_comparable_maps);
+
 using facebook::velox::fuzzer::ArgValuesGenerator;
 using facebook::velox::fuzzer::FuzzerRunner;
 using facebook::velox::fuzzer::LevenshteinArgValuesGenerator;
@@ -54,6 +56,10 @@ int main(int argc, char** argv) {
   facebook::velox::functions::sparksql::registerFunctions("");
 
   ::testing::InitGoogleTest(&argc, argv);
+
+  // Spark rejects maps in comparisons. Set the default before folly::Init so
+  // that the command line can override it.
+  FLAGS_velox_fuzzer_comparable_maps = false;
 
   // Calls common init functions in the necessary order, initializing
   // singletons, installing proper signal handlers for better debugging

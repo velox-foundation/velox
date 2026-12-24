@@ -27,24 +27,34 @@ namespace facebook::velox::fuzzer {
 /// arguments types. Optionally, allows to specify a desired return type. If
 /// specified, the return type acts as a constraint on the possible set of
 /// argument types. If no return type is specified, it also allows generate a
-/// random type that can bind to the function's return type.
+/// random type that can bind to the function's return type. If
+/// 'comparableMaps' is false, type variables that require comparable types
+/// don't bind to maps, including maps nested in other types.
 class ArgumentTypeFuzzer {
  public:
   ArgumentTypeFuzzer(
       const exec::FunctionSignature& signature,
       FuzzerGenerator& rng,
-      const std::vector<TypePtr>& scalarTypes = velox::defaultScalarTypes())
-      : ArgumentTypeFuzzer(signature, nullptr, rng, scalarTypes) {}
+      const std::vector<TypePtr>& scalarTypes = velox::defaultScalarTypes(),
+      bool comparableMaps = true)
+      : ArgumentTypeFuzzer(
+            signature,
+            nullptr,
+            rng,
+            scalarTypes,
+            comparableMaps) {}
 
   ArgumentTypeFuzzer(
       const exec::FunctionSignature& signature,
       const TypePtr& returnType,
       FuzzerGenerator& rng,
-      const std::vector<TypePtr>& scalarTypes = velox::defaultScalarTypes())
+      const std::vector<TypePtr>& scalarTypes = velox::defaultScalarTypes(),
+      bool comparableMaps = true)
       : signature_{signature},
         returnType_{returnType},
         rng_{rng},
-        scalarTypes_(scalarTypes) {}
+        scalarTypes_(scalarTypes),
+        comparableMaps_{comparableMaps} {}
 
   /// Generate random argument types. If the desired returnType has been
   /// specified, checks that it can be bound to the return type of signature_.
@@ -129,6 +139,9 @@ class ArgumentTypeFuzzer {
 
   /// The set of scalar types that can be used in random argument types.
   const std::vector<TypePtr> scalarTypes_;
+
+  // Whether type variables that require comparable types can bind to maps.
+  const bool comparableMaps_;
 };
 
 /// Return the kind name of type in lower case. This is expected to match the
@@ -137,5 +150,11 @@ std::string typeToBaseName(const TypePtr& type);
 
 /// Return the TypeKind that corresponds to typeName.
 std::optional<TypeKind> baseNameToTypeKind(const std::string& typeName);
+
+/// Returns true if 'bindings' bind a type variable of 'signature' that requires
+/// comparable types to a type that contains a map at any nesting level.
+bool bindsMapToComparableVariable(
+    const exec::FunctionSignature& signature,
+    const std::unordered_map<std::string, TypePtr>& bindings);
 
 } // namespace facebook::velox::fuzzer

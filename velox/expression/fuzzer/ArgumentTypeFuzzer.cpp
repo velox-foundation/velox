@@ -49,6 +49,22 @@ std::optional<TypeKind> baseNameToTypeKind(const std::string& typeName) {
   return TypeKindName::tryToTypeKind(kindName);
 }
 
+bool bindsMapToComparableVariable(
+    const exec::FunctionSignature& signature,
+    const std::unordered_map<std::string, TypePtr>& bindings) {
+  for (const auto& [name, variable] : signature.variables()) {
+    if (!variable.isTypeParameter() || !variable.comparableTypesOnly()) {
+      continue;
+    }
+    const auto it = bindings.find(name);
+    if (it != bindings.end() && it->second != nullptr &&
+        exec::test::containsTypeKind(it->second, TypeKind::MAP)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 namespace {
 
 bool isDecimalBaseName(const std::string& typeName) {
@@ -166,7 +182,10 @@ void ArgumentTypeFuzzer::determineUnboundedTypeVariables() {
     // Random randomType() never generates unknown here.
     // TODO: we should extend randomType types and exclude unknown based
     // on variableInfo.
-    if (variableInfo.orderableTypesOnly()) {
+    // randOrderableType() generates no maps, so it also serves type variables
+    // that require comparable types when maps are not comparable.
+    if (variableInfo.orderableTypesOnly() ||
+        (variableInfo.comparableTypesOnly() && !comparableMaps_)) {
       bindings_[variableName] = randOrderableType();
     } else {
       bindings_[variableName] = randType();
@@ -190,6 +209,10 @@ bool ArgumentTypeFuzzer::fuzzArgumentTypes(uint32_t maxVariadicArgs) {
   } else {
     exec::ReverseSignatureBinder binder{signature_, returnType_};
     if (!binder.tryBind()) {
+      return false;
+    }
+    if (!comparableMaps_ &&
+        bindsMapToComparableVariable(signature_, binder.bindings())) {
       return false;
     }
 
