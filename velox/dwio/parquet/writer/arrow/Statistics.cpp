@@ -401,6 +401,11 @@ template <typename T>
   return {{min, max}};
 }
 
+optional<std::pair<Int96, Int96>> cleanStatistic(
+    std::pair<Int96, Int96> minMax) {
+  return minMax;
+}
+
 optional<std::pair<FLBA, FLBA>> cleanStatistic(std::pair<FLBA, FLBA> minMax) {
   if (minMax.first.ptr == nullptr || minMax.second.ptr == nullptr) {
     return ::std::nullopt;
@@ -577,8 +582,10 @@ class TypedStatisticsImpl : public TypedStatistics<DType> {
         pool_(pool),
         minBuffer_(allocateBuffer(pool_, 0)),
         maxBuffer_(allocateBuffer(pool_, 0)) {
-    auto comp = Comparator::make(descr);
-    comparator_ = std::static_pointer_cast<TypedComparator<DType>>(comp);
+    if (descr->sortOrder() != SortOrder::kUnknown) {
+      comparator_ = std::static_pointer_cast<TypedComparator<DType>>(
+          Comparator::make(descr));
+    }
     TypedStatisticsImpl::reset();
   }
 
@@ -751,7 +758,7 @@ class TypedStatisticsImpl : public TypedStatistics<DType> {
       incrementNumValues(values.length() - values.null_count());
     }
 
-    if (values.null_count() == values.length()) {
+    if (values.null_count() == values.length() || comparator_ == nullptr) {
       return;
     }
 
@@ -906,12 +913,18 @@ class TypedStatisticsImpl : public TypedStatistics<DType> {
   }
 
   bool maxGreaterThan(const Statistics& other) const override {
+    VELOX_CHECK_NOT_NULL(
+        comparator_,
+        "Cannot compare min or max for a column with an unknown sort order.");
     const auto* typedOther =
         dynamic_cast<const TypedStatisticsImpl<DType>*>(&other);
     return comparator_->compare(max_, typedOther->max_) ? false : true;
   }
 
   bool minLessThan(const Statistics& other) const override {
+    VELOX_CHECK_NOT_NULL(
+        comparator_,
+        "Cannot compare min or max for a column with an unknown sort order.");
     const auto* typedOther =
         dynamic_cast<const TypedStatisticsImpl<DType>*>(&other);
     return comparator_->compare(min_, typedOther->min_) ? true : false;
@@ -935,6 +948,7 @@ class TypedStatisticsImpl : public TypedStatistics<DType> {
   // NaN count is tracked separately since it's not written to the parquet file.
   int64_t nanCount_ = 0;
   EncodedStatistics statistics_;
+  // Null if the sort order is unknown. Only the counts are tracked then.
   std::shared_ptr<TypedComparator<DType>> comparator_;
   std::shared_ptr<ResizableBuffer> minBuffer_, maxBuffer_;
 
@@ -971,6 +985,9 @@ class TypedStatisticsImpl : public TypedStatistics<DType> {
   }
 
   void setMinMaxPair(std::pair<T, T> minMax) {
+    if (comparator_ == nullptr) {
+      return;
+    }
     // CleanStatistic can return a nullopt in case of erroneous values, e.g.
     // NaN.
     auto maybeMinMax = cleanStatistic(minMax);
@@ -1089,7 +1106,9 @@ void TypedStatisticsImpl<DType>::update(
 
   if (numValues == 0)
     return;
-  setMinMaxPair(comparator_->getMinMax(values, numValues));
+  if (comparator_ != nullptr) {
+    setMinMaxPair(comparator_->getMinMax(values, numValues));
+  }
   incrementNaNValues(countNaN(values, numValues));
 }
 
@@ -1109,8 +1128,10 @@ void TypedStatisticsImpl<DType>::updateSpaced(
 
   if (numValues == 0)
     return;
-  setMinMaxPair(comparator_->getMinMaxSpaced(
-      values, numSpacedValues, validBits, validBitsOffset));
+  if (comparator_ != nullptr) {
+    setMinMaxPair(comparator_->getMinMaxSpaced(
+        values, numSpacedValues, validBits, validBitsOffset));
+  }
   incrementNaNValues(
       countNaNSpaced(values, numSpacedValues, validBits, validBitsOffset));
 }
@@ -1218,6 +1239,8 @@ std::shared_ptr<Statistics> Statistics::make(
       return std::make_shared<TypedStatisticsImpl<Int32Type>>(descr, pool);
     case Type::kInt64:
       return std::make_shared<TypedStatisticsImpl<Int64Type>>(descr, pool);
+    case Type::kInt96:
+      return std::make_shared<TypedStatisticsImpl<Int96Type>>(descr, pool);
     case Type::kFloat:
       return std::make_shared<TypedStatisticsImpl<FloatType>>(descr, pool);
     case Type::kDouble:

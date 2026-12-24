@@ -20,6 +20,7 @@
 
 #include "arrow/testing/builder.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/parquet/reader/ParquetReader.h"
 #include "velox/dwio/parquet/reader/ParquetTypeWithId.h"
 #include "velox/dwio/parquet/writer/arrow/FileWriter.h"
@@ -1455,6 +1456,67 @@ TEST(TestStatistic, int32Extrema) {
 }
 TEST(TestStatistic, int64Extrema) {
   checkExtrema<Int64Type>();
+}
+
+// Statistics of a column with an unknown sort order track only the null and
+// value counts.
+TEST(TestStatistic, unknownSortOrder) {
+  {
+    NodePtr node =
+        PrimitiveNode::make("int96", Repetition::kOptional, Type::kInt96);
+    ColumnDescriptor descr(node, 1, 0);
+    ASSERT_EQ(descr.sortOrder(), SortOrder::kUnknown);
+
+    const std::array<Int96, 3> values{
+        Int96{{1, 2, 3}}, Int96{{4, 5, 6}}, Int96{{7, 8, 9}}};
+    // Rows 0 and 2 are valid.
+    const uint8_t validBits{0b101};
+
+    auto stats = makeStatistics<Int96Type>(&descr);
+    stats->update(values.data(), 2, 1);
+    stats->updateSpaced(values.data(), &validBits, 0, 3, 2, 1);
+    stats->setMinMax(values[0], values[1]);
+
+    auto allNullStats = makeStatistics<Int96Type>(&descr);
+    allNullStats->update(values.data(), 0, 2);
+    stats->merge(*allNullStats);
+
+    EXPECT_FALSE(stats->hasMinMax());
+    EXPECT_EQ(stats->numValues(), 4);
+    EXPECT_EQ(stats->nullCount(), 4);
+
+    const auto encoded = stats->encode();
+    EXPECT_FALSE(encoded.hasMin);
+    EXPECT_FALSE(encoded.hasMax);
+    ASSERT_TRUE(encoded.hasNullCount);
+    EXPECT_EQ(encoded.nullCount, 4);
+    EXPECT_FALSE(encoded.allNullValue);
+
+    VELOX_ASSERT_THROW(
+        stats->maxGreaterThan(*allNullStats),
+        "Cannot compare min or max for a column with an unknown sort order.");
+    VELOX_ASSERT_THROW(
+        stats->minLessThan(*allNullStats),
+        "Cannot compare min or max for a column with an unknown sort order.");
+  }
+
+  // BYTE_ARRAY columns update statistics from Arrow arrays.
+  {
+    NodePtr node = PrimitiveNode::make(
+        "null",
+        Repetition::kOptional,
+        LogicalType::nullType(),
+        Type::kByteArray);
+    ColumnDescriptor descr(node, 1, 0);
+    ASSERT_EQ(descr.sortOrder(), SortOrder::kUnknown);
+
+    auto stats = makeStatistics<ByteArrayType>(&descr);
+    stats->update(*::arrow::ArrayFromJSON(::arrow::binary(), R"(["a", null])"));
+
+    EXPECT_FALSE(stats->hasMinMax());
+    EXPECT_EQ(stats->numValues(), 1);
+    EXPECT_EQ(stats->nullCount(), 1);
+  }
 }
 
 // PARQUET-1225: Float NaN values may lead to incorrect min-max.

@@ -1472,8 +1472,9 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
     currentDictEncoder_ =
         dynamic_cast<DictEncoder<DType>*>(currentEncoder_.get());
 
-    if (properties->statisticsEnabled(descr_->path()) &&
-        (SortOrder::kUnknown != descr_->sortOrder())) {
+    // Columns with an unknown sort order, such as INT96, get statistics too.
+    // Readers use their null count, for example to answer COUNT(column).
+    if (properties->statisticsEnabled(descr_->path())) {
       pageStatistics_ = makeStatistics<DType>(descr_, allocator_);
       chunkStatistics_ = makeStatistics<DType>(descr_, allocator_);
     }

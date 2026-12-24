@@ -575,9 +575,9 @@ TEST_F(IcebergParquetStatsTest, nullValues) {
 
 TEST_F(IcebergParquetStatsTest, nullTypeColumn) {
   // Parquet NullType columns (Velox UNKNOWN type) carry SortOrder::kUnknown, so
-  // the Parquet writer never initialises a statistics object for them. Verify
-  // that null_value_count still equals the row count so that the Iceberg
-  // aggregate optimizer can correctly compute COUNT(unknown_col) = 0.
+  // ColumnChunkMetaData::statistics() returns null for them. Verify that
+  // null_value_count still equals the row count so that the Iceberg aggregate
+  // optimizer can correctly compute COUNT(unknown_col) = 0.
   constexpr vector_size_t size = 100;
   constexpr int32_t intColId = 1;
   constexpr int32_t unknownColId = 2;

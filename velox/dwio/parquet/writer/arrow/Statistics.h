@@ -218,7 +218,8 @@ class PARQUET_EXPORT Statistics {
   virtual ~Statistics() {}
 
   /// \brief Create a new statistics instance given a column schema
-  /// definition.
+  /// definition. For a column with an unknown sort order, only the null and
+  /// value counts are tracked.
   /// \param[in] descr The column schema.
   /// \param[in] pool A memory pool to use for any memory allocations, optional.
   static std::shared_ptr<Statistics> make(
