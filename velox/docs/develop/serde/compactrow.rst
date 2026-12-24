@@ -19,7 +19,8 @@ used, 6 bits unused).
 Fixed-width fields (integers, boolean, floating point numbers) take up a fixed
 number of bytes regardless of whether they are null or not. A row with 10
 bigint fields takes up 2 + 10 * 8 = 82 bytes. 2 bytes for null flags + 8 bytes
-per field.
+per field. All bytes of a null fixed-width value are zero, so equal rows
+serialize to equal bytes and consumers can hash or compare them.
 
 The sizes of fixed-width fields are:
 
@@ -49,7 +50,8 @@ string. Empty string uses 4 bytes. 1-character string uses 5 bytes.
 Arrays of fixed-width values or strings, e.g. arrays of integers, use 4 bytes
 for the size of the array, a few bytes for nulls flags indicating null-ness of
 the elements (1 bit per element) plus the space taken by the elements
-themselves.
+themselves. A null fixed-width element takes up the same number of bytes as a
+non-null one, all zero. A null string element takes up no space.
 
 For example, an array of 5 integers [1, 2, 3, 4, 5] uses 4 bytes for size, 1
 byte for 5 null flags and 5 * 4 bytes for 5 values. A total of 25 bytes.
