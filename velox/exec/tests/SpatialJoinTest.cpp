@@ -711,6 +711,63 @@ TEST_F(SpatialJoinTest, failOnGroupedExecution) {
       task->start(1), "Spatial joins do not support grouped execution.");
 }
 
+// A filter on the build side wraps the build geometry column in a dictionary
+// whose indices skip the rows it removes. Each kept row must still be matched.
+TEST_F(SpatialJoinTest, filteredBuild) {
+  // Build rows 0 to 3 are polygons A to D; keep is true for rows 1 and 3.
+  auto buildBatch = makeRowVector(
+      {"right_g", "keep"},
+      {makeFlatVector<std::string>(
+           {std::string(kPolygonA),
+            std::string(kPolygonB),
+            std::string(kPolygonC),
+            std::string(kPolygonD)}),
+       makeFlatVector<bool>({false, true, false, true})});
+  // Z is only in B, S only in D, X only in A and V only in C.
+  auto probeBatch = makeNamedRowVector(
+      "left_g",
+      makeFlatVector<std::string>(
+          {std::string(kPointZ),
+           std::string(kPointS),
+           std::string(kPointX),
+           std::string(kPointV)}));
+  auto expectedRows = makeRowVector(
+      {"left_g", "right_g"},
+      {makeFlatVector<std::string>(
+           {std::string(kPointZ), std::string(kPointS)}),
+       makeFlatVector<std::string>(
+           {std::string(kPolygonB), std::string(kPolygonD)})});
+
+  for (int32_t maxDrivers : {1, 4}) {
+    PlanBuilder builder;
+    auto plan =
+        builder.newPlan()
+            .values({probeBatch})
+            .project({"ST_GeometryFromText(left_g) AS left_g"})
+            .localPartitionRoundRobinRow()
+            .spatialJoin(
+                builder.newPlan()
+                    .values({buildBatch})
+                    .filter("keep")
+                    .project({"ST_GeometryFromText(right_g) AS right_g"})
+                    .localPartition({})
+                    .planNode(),
+                "ST_Intersects(left_g, right_g)",
+                "left_g",
+                "right_g",
+                std::nullopt,
+                {"left_g", "right_g"},
+                core::JoinType::kInner)
+            .project(
+                {"ST_AsText(left_g) AS left_g",
+                 "ST_AsText(right_g) AS right_g"})
+            .planNode();
+    AssertQueryBuilder(plan)
+        .maxDrivers(maxDrivers)
+        .assertResults({expectedRows});
+  }
+}
+
 TEST_F(SpatialJoinTest, testLargeJoinSize) {
   size_t numRows = 64;
   size_t maxCoord = 17;
