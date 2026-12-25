@@ -27,6 +27,13 @@
 namespace facebook::velox::connector::paimon {
 namespace {
 
+TEST(PaimonTableOptionsTest, fieldStatsMode) {
+  EXPECT_EQ(PaimonTableOptions::fieldStatsMode("id"), "fields.id.stats-mode");
+  EXPECT_EQ(
+      PaimonTableOptions::fieldStatsMode("_KEY_id"),
+      "fields._KEY_id.stats-mode");
+}
+
 TEST(PaimonTableOptionsTest, parseBoolean) {
   EXPECT_TRUE(PaimonTableOptions::parseBoolean("k", "true"));
   EXPECT_TRUE(PaimonTableOptions::parseBoolean("k", "TRUE"));

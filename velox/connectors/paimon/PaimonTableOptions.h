@@ -94,6 +94,62 @@ class PaimonTableOptions {
   static constexpr const char* kPartialUpdateRemoveRecordOnSequenceGroup =
       "partial-update.remove-record-on-sequence-group";
 
+  /// VARCHAR column whose values give the row kinds of the rows that writes
+  /// take.
+  static constexpr const char* kRowKindField = "rowkind.field";
+
+  /// Whether writes skip UPDATE_BEFORE rows.
+  static constexpr const char* kIgnoreUpdateBefore = "ignore-update-before";
+
+  /// Number of buckets of each partition: greater than 0 for fixed buckets, or
+  /// -1 for dynamic buckets of a primary-key table and unaware buckets of an
+  /// append-only table. Primary-key tables also take -2, the postpone bucket.
+  static constexpr const char* kBucket = "bucket";
+
+  /// Comma-separated columns whose hash picks the bucket of a row.
+  static constexpr const char* kBucketKey = "bucket-key";
+
+  /// Function that maps the bucket key of a row to its bucket. See
+  /// PaimonBucketFunctionType.
+  static constexpr const char* kBucketFunctionType = "bucket-function.type";
+
+  /// Whether the files of a bucket of an append-only table keep the order of
+  /// their rows. True unless set.
+  static constexpr const char* kBucketAppendOrdered = "bucket-append-ordered";
+
+  /// Whether files of an append-only table may write some of the columns of
+  /// rows that other files hold.
+  static constexpr const char* kDataEvolutionEnabled = "data-evolution.enabled";
+
+  /// Whether writes skip compactions and snapshot expiration, which a
+  /// dedicated compaction job then runs. False unless set.
+  static constexpr const char* kWriteOnly = "write-only";
+
+  /// Older name of kWriteOnly, which Paimon Java reads when kWriteOnly is not
+  /// set.
+  static constexpr const char* kWriteCompactionSkip = "write.compaction-skip";
+
+  /// Whether the data files of a primary-key table leave out the _KEY_
+  /// columns, which copy columns of the table.
+  static constexpr const char* kDataFileThinMode = "data-file.thin-mode";
+
+  /// Stats mode of the columns that do not set one with fieldStatsMode():
+  /// 'none', 'counts', 'full' or 'truncate(<length>)'. 'truncate(16)' unless
+  /// set.
+  static constexpr const char* kMetadataStatsMode = "metadata.stats-mode";
+
+  /// Number of first columns of data files that collect stats. All unless
+  /// set.
+  static constexpr const char* kMetadataStatsKeepFirstNColumns =
+      "metadata.stats-keep-first-n-columns";
+
+  /// Size of the memory that buffers the rows of a primary-key table that
+  /// writes take, a memory size.
+  static constexpr const char* kWriteBufferSize = "write-buffer-size";
+
+  /// Size of data files at which writes start new files, a memory size.
+  static constexpr const char* kTargetFileSize = "target-file-size";
+
   /// Returns the name of the option that sets the aggregate function of
   /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.
   /// Its value is one of the PaimonAggregateFunction values.
@@ -127,6 +183,10 @@ class PaimonTableOptions {
   /// 'column' that orders them for 'merge_map_with_keytime',
   /// 'fields.<column>.ts-field'.
   static std::string fieldTsField(std::string_view column);
+
+  /// Returns the name of the option that sets the stats mode of 'column',
+  /// 'fields.<column>.stats-mode'. Its value is as of kMetadataStatsMode.
+  static std::string fieldStatsMode(std::string_view column);
 
   /// Parses 'value' of the boolean option 'key': 'true' or 'false' in any
   /// capitalization.

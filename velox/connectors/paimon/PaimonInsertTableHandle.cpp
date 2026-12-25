@@ -180,33 +180,238 @@ ColumnStatsMode parseStatsMode(
       key);
 }
 
+// A column of a data file, which columnStatsModes() picks the stats mode of.
+struct StatsColumn {
+  std::string name;
+
+  // Whether the column is a system column of the data files of primary-key
+  // tables, _KEY_<column>, _SEQUENCE_NUMBER or _VALUE_KIND, or in thin mode,
+  // whose data files leave out the _KEY_<column> columns, a key column of the
+  // table, whose statistics are then the key statistics of the file. Paimon
+  // Java's StatsCollectorFactories gives such a column 'truncate(128)' unless
+  // its 'fields.<column>.stats-mode' option is set, without counting it
+  // towards 'metadata.stats-keep-first-n-columns'.
+  bool systemOrKey{false};
+};
+
+// Returns the stats mode of each of 'columns', in order, with the table options
+// 'options', as Paimon Java's StatsCollectorFactories picks them: the
+// 'fields.<column>.stats-mode' option of the column if set, or else
+// 'truncate(128)' for a 'systemOrKey' column, or else 'none' after the first
+// 'metadata.stats-keep-first-n-columns' columns that are not 'systemOrKey'
+// unless that option is -1, or else the 'metadata.stats-mode' option, which
+// defaults to 'truncate(16)'. Parses the table-wide options once, so unlike
+// Paimon Java it fails on an invalid 'metadata.stats-mode' that no column
+// takes.
+std::vector<ColumnStatsMode> columnStatsModes(
+    const std::vector<StatsColumn>& columns,
+    const Options& options) {
+  int32_t numFirstColumns{-1};
+  if (const auto* value = findOption(
+          options, PaimonTableOptions::kMetadataStatsKeepFirstNColumns)) {
+    numFirstColumns = PaimonTableOptions::parseInteger(
+        PaimonTableOptions::kMetadataStatsKeepFirstNColumns, *value);
+  }
+  const auto tableMode = parseStatsMode(
+      PaimonTableOptions::kMetadataStatsMode,
+      stringOption(
+          options,
+          PaimonTableOptions::kMetadataStatsMode,
+          kDefaultMetadataStatsMode));
+  std::vector<ColumnStatsMode> modes;
+  modes.reserve(columns.size());
+  int32_t numCountedColumns{0};
+  for (const auto& column : columns) {
+    const auto key = PaimonTableOptions::fieldStatsMode(column.name);
+    if (const auto* value = findOption(options, key)) {
+      modes.emplace_back(parseStatsMode(key, *value));
+      ++numCountedColumns;
+    } else if (column.systemOrKey) {
+      modes.emplace_back(
+          ColumnStatsMode{
+              .kind = ColumnStatsMode::Kind::kTruncate,
+              .truncateLength = kSystemOrKeyStatsTruncateLength});
+    } else if (numFirstColumns >= 0 && numCountedColumns >= numFirstColumns) {
+      modes.emplace_back(ColumnStatsMode{.kind = ColumnStatsMode::Kind::kNone});
+      ++numCountedColumns;
+    } else {
+      modes.emplace_back(tableMode);
+      ++numCountedColumns;
+    }
+  }
+  return modes;
+}
+
 // Returns the stats mode of each column of 'rowType' with the table options
 // 'options'. See WriteOptions::statsModes.
 std::vector<ColumnStatsMode> statsModes(
     const RowType& rowType,
     const Options& options) {
-  int32_t numFirstColumns{-1};
-  if (const auto* value =
-          findOption(options, "metadata.stats-keep-first-n-columns")) {
-    numFirstColumns = PaimonTableOptions::parseInteger(
-        "metadata.stats-keep-first-n-columns", *value);
+  std::vector<StatsColumn> columns;
+  columns.reserve(rowType.size());
+  for (const auto& name : rowType.names()) {
+    columns.emplace_back(StatsColumn{.name = name});
   }
-  const auto defaultMode = parseStatsMode(
-      "metadata.stats-mode",
-      stringOption(options, "metadata.stats-mode", "truncate(16)"));
-  std::vector<ColumnStatsMode> modes;
-  modes.reserve(rowType.size());
-  for (int32_t i = 0; i < static_cast<int32_t>(rowType.size()); ++i) {
-    const auto key = fmt::format("fields.{}.stats-mode", rowType.nameOf(i));
-    if (const auto* value = findOption(options, key)) {
-      modes.emplace_back(parseStatsMode(key, *value));
-    } else if (numFirstColumns >= 0 && i >= numFirstColumns) {
-      modes.push_back({.kind = ColumnStatsMode::Kind::kNone});
-    } else {
-      modes.emplace_back(defaultMode);
+  return columnStatsModes(columns, options);
+}
+
+// Returns the stats modes of the key columns and of the columns of the table
+// of the data files of a primary-key table of the columns 'rowType' with the
+// key 'keys', as Paimon Java's StatsCollectorFactories picks them for the
+// columns of the files: _KEY_<key>... unless 'thinMode', _SEQUENCE_NUMBER,
+// _VALUE_KIND and the columns of the table. See
+// WriteOptions::PrimaryKey::keyStatsModes.
+std::pair<std::vector<ColumnStatsMode>, std::vector<ColumnStatsMode>>
+statsModesWithPrimaryKey(
+    const RowType& rowType,
+    const std::vector<std::string>& keys,
+    bool thinMode,
+    const Options& options) {
+  const size_t numKeyColumns = thinMode ? 0 : keys.size();
+  std::vector<StatsColumn> columns;
+  columns.reserve(numKeyColumns + 2 + rowType.size());
+  for (size_t i = 0; i < numKeyColumns; ++i) {
+    columns.emplace_back(
+        StatsColumn{
+            .name = fmt::format(
+                "{}{}", PaimonSpecialFields::kKeyColumnPrefix, keys[i]),
+            .systemOrKey = true});
+  }
+  for (const auto name :
+       {PaimonSpecialFields::kSequenceNumberColumn,
+        PaimonSpecialFields::kValueKindColumn}) {
+    columns.emplace_back(
+        StatsColumn{.name = std::string(name), .systemOrKey = true});
+  }
+  for (const auto& name : rowType.names()) {
+    const bool key = std::find(keys.begin(), keys.end(), name) != keys.end();
+    columns.emplace_back(
+        StatsColumn{.name = name, .systemOrKey = thinMode && key});
+  }
+  const auto modes = columnStatsModes(columns, options);
+  std::vector<ColumnStatsMode> keyModes(
+      modes.begin(), modes.begin() + numKeyColumns);
+  std::vector<ColumnStatsMode> valueModes(
+      modes.begin() + numKeyColumns + 2, modes.end());
+  if (thinMode) {
+    for (const auto& key : keys) {
+      keyModes.emplace_back(valueModes[rowType.getChildIdx(key)]);
     }
   }
-  return modes;
+  return {std::move(keyModes), std::move(valueModes)};
+}
+
+// Sets the stats modes of the columns 'rowType' of the table in
+// 'writeOptions', and for a primary-key table those of its key columns.
+void setStatsModes(
+    const RowType& rowType,
+    const Options& options,
+    PaimonInsertTableHandle::WriteOptions& writeOptions) {
+  if (!writeOptions.primaryKey.has_value()) {
+    writeOptions.statsModes = statsModes(rowType, options);
+    return;
+  }
+  auto& primaryKey = writeOptions.primaryKey.value();
+  auto [keyStatsModes, valueStatsModes] = statsModesWithPrimaryKey(
+      rowType, primaryKey.keys, primaryKey.thinMode, options);
+  primaryKey.keyStatsModes = std::move(keyStatsModes);
+  writeOptions.statsModes = std::move(valueStatsModes);
+}
+
+// Names of the columns of the data files of primary-key tables, which the
+// columns of the tables must not have, as Paimon Java's SpecialFields lists
+// them.
+const std::vector<std::string_view>& systemColumns() {
+  static const std::vector<std::string_view> kColumns{
+      PaimonSpecialFields::kSequenceNumberColumn,
+      PaimonSpecialFields::kValueKindColumn,
+      PaimonSpecialFields::kLevelColumn,
+      PaimonSpecialFields::kRowKindColumn,
+      PaimonSpecialFields::kRowIdColumn,
+  };
+  return kColumns;
+}
+
+// Parses the write settings of a primary-key table of the columns 'rowType'
+// with the primary key 'primaryKeys' and the partition columns
+// 'partitionKeys' from the table options 'options'.
+PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
+    const RowTypePtr& rowType,
+    const std::vector<std::string>& partitionKeys,
+    const std::vector<std::string>& primaryKeys,
+    const Options& options) {
+  for (const auto& name : rowType->names()) {
+    VELOX_USER_CHECK(
+        !name.starts_with(PaimonSpecialFields::kKeyColumnPrefix),
+        "Paimon column name must not start with {}: {}",
+        PaimonSpecialFields::kKeyColumnPrefix,
+        name);
+    VELOX_USER_CHECK(
+        std::find(systemColumns().begin(), systemColumns().end(), name) ==
+            systemColumns().end(),
+        "Paimon column name must not be a system column name: {}",
+        name);
+  }
+  PaimonInsertTableHandle::WriteOptions::PrimaryKey primaryKey;
+  std::unordered_set<std::string> seen;
+  for (const auto& key : primaryKeys) {
+    VELOX_USER_CHECK(
+        rowType->containsChild(key), "Unknown Paimon primary key: {}", key);
+    VELOX_USER_CHECK(
+        seen.insert(key).second, "Duplicate Paimon primary key: {}", key);
+    VELOX_USER_CHECK(
+        rowType->findChild(key)->isPrimitiveType(),
+        "Paimon primary key must not be an ARRAY, MAP or ROW column: {}",
+        key);
+    // The rows of a data file share their partition, so its key leaves out
+    // the partition columns and keeps the order of the other primary key
+    // columns, as Paimon Java's TableSchema.trimmedPrimaryKeys() does. Paimon
+    // Java requires no order of the partition columns in the primary key,
+    // which need not even include all of them.
+    if (std::find(partitionKeys.begin(), partitionKeys.end(), key) ==
+        partitionKeys.end()) {
+      primaryKey.keys.push_back(key);
+    }
+  }
+  VELOX_USER_CHECK(
+      !primaryKey.keys.empty(),
+      "Paimon primary keys must not all be partition columns: [{}]",
+      fmt::join(primaryKeys, ", "));
+  primaryKey.mergeOptions =
+      PaimonTableHandle::MergeOptions::parse(rowType, primaryKeys, options);
+  if (const auto* producerOpts =
+          findOption(options, PaimonTableOptions::kChangelogProducer)) {
+    std::string value{*producerOpts};
+    folly::toLowerAscii(value);
+    if (value == PaimonChangelogProducer::kInput) {
+      VELOX_NYI(
+          "Paimon writes do not support the 'changelog-producer' table "
+          "option 'input' yet");
+    }
+  }
+  if (const auto* fieldOpts =
+          findOption(options, PaimonTableOptions::kRowKindField)) {
+    VELOX_USER_CHECK(
+        rowType->containsChild(*fieldOpts),
+        "Paimon table option 'rowkind.field' must name a column: {}",
+        *fieldOpts);
+    VELOX_USER_CHECK_EQ(
+        rowType->findChild(*fieldOpts)->kind(),
+        TypeKind::VARCHAR,
+        "Paimon table option 'rowkind.field' must name a VARCHAR column: {}",
+        *fieldOpts);
+    primaryKey.rowKindField = *fieldOpts;
+  }
+  primaryKey.ignoreUpdateBefore =
+      booleanOption(options, PaimonTableOptions::kIgnoreUpdateBefore, false);
+  primaryKey.thinMode =
+      booleanOption(options, PaimonTableOptions::kDataFileThinMode, false);
+  if (const auto* sizeOpts =
+          findOption(options, PaimonTableOptions::kWriteBufferSize)) {
+    primaryKey.writeBufferSize = PaimonTableOptions::parseMemorySize(
+        PaimonTableOptions::kWriteBufferSize, *sizeOpts);
+  }
+  return primaryKey;
 }
 
 using FileIndex = PaimonInsertTableHandle::WriteOptions::FileIndex;
@@ -517,6 +722,47 @@ void checkTimestampPrecisions(
       "Paimon timestamp precisions must be of TIMESTAMP columns");
 }
 
+// Returns whether writes to the fixed buckets of a table restore them. See
+// WriteOptions::restoreBuckets.
+bool restoreBuckets(
+    bool primaryKeyTable,
+    bool overwrite,
+    const Options& options) {
+  if (primaryKeyTable) {
+    // New files take the sequence numbers after those of the existing files,
+    // with 'write-only' too.
+    return !overwrite;
+  }
+  if (booleanOption(options, PaimonTableOptions::kBucketAppendOrdered, true)) {
+    // An ordered bucket, the default, is a log like a bucket of a primary-key
+    // table: new files take the sequence numbers after those of the existing
+    // files, unless the write overwrites them.
+    return !overwrite;
+  }
+  // The files of an unordered bucket need no sequence numbers. Writes,
+  // overwrites included, restore the bucket only to compact its files, which
+  // 'write-only' skips, as Paimon Java's BucketedAppendFileStoreWrite does.
+  // Paimon Java falls back to the 'write.compaction-skip' option.
+  const std::string writeOnlyKey =
+      options.contains(PaimonTableOptions::kWriteOnly)
+      ? PaimonTableOptions::kWriteOnly
+      : PaimonTableOptions::kWriteCompactionSkip;
+  return !booleanOption(options, writeOnlyKey, false);
+}
+
+// Returns the 'target-file-size' option of a table, or else its default, which
+// Paimon Java's CoreOptions.targetFileSize() makes smaller for a primary-key
+// table than for an append-only table.
+int64_t targetFileSize(bool primaryKeyTable, const Options& options) {
+  if (const auto* size =
+          findOption(options, PaimonTableOptions::kTargetFileSize)) {
+    return PaimonTableOptions::parseMemorySize(
+        PaimonTableOptions::kTargetFileSize, *size);
+  }
+  return primaryKeyTable ? kDefaultPrimaryKeyTargetFileSize
+                         : kDefaultTargetFileSize;
+}
+
 PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     const RowTypePtr& rowType,
     const std::unordered_map<std::string, int32_t>& timestampPrecisions,
@@ -527,22 +773,49 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   VELOX_USER_CHECK_NOT_NULL(rowType, "Paimon write must have a row type");
   checkTimestampPrecisions(*rowType, timestampPrecisions);
   checkPartitionKeys(*rowType, partitionKeys);
-  if (!primaryKeys.empty()) {
-    VELOX_NYI("Paimon writes to primary-key tables are not supported yet");
-  }
-  if (findOption(options, "rowkind.field") != nullptr) {
+  PaimonInsertTableHandle::WriteOptions writeOptions;
+  const bool primaryKeyTable = !primaryKeys.empty();
+  if (primaryKeyTable) {
+    writeOptions.primaryKey =
+        parsePrimaryKey(rowType, partitionKeys, primaryKeys, options);
+  } else if (
+      findOption(options, PaimonTableOptions::kRowKindField) != nullptr) {
     VELOX_NYI(
-        "Paimon writes do not support the 'rowkind.field' table option yet");
+        "Paimon writes to append-only tables do not support the "
+        "'rowkind.field' table option yet");
   }
 
-  PaimonInsertTableHandle::WriteOptions writeOptions;
-  if (const auto* bucket = findOption(options, "bucket")) {
+  if (const auto* bucket = findOption(options, PaimonTableOptions::kBucket)) {
     writeOptions.numBuckets =
-        PaimonTableOptions::parseInteger("bucket", *bucket);
+        PaimonTableOptions::parseInteger(PaimonTableOptions::kBucket, *bucket);
+  }
+  if (primaryKeyTable) {
+    // With dynamic buckets, Paimon Java's writers look up the bucket of each
+    // key in an index of its partition, which maps the hash of every key to
+    // its bucket, and open a new bucket when the others reach
+    // 'dynamic-bucket.target-row-num' rows.
+    if (writeOptions.numBuckets == -1) {
+      VELOX_NYI(
+          "Paimon writes to primary-key tables with dynamic buckets are not "
+          "supported yet");
+    }
+    // With the postpone bucket, Paimon Java's writers put the rows of each
+    // partition in bucket -2, unsorted and unmerged, and a compaction moves
+    // them to fixed buckets later, as PostponeBucketFileStoreWrite does.
+    if (writeOptions.numBuckets == -2) {
+      VELOX_NYI(
+          "Paimon writes to primary-key tables with postpone buckets are not "
+          "supported yet");
+    }
+    VELOX_USER_CHECK(
+        !booleanOption(
+            options, PaimonTableOptions::kDataEvolutionEnabled, false),
+        "Paimon table option 'data-evolution.enabled' must not be true for a "
+        "primary-key table");
   }
   if (writeOptions.numBuckets == -1) {
     VELOX_USER_CHECK_NULL(
-        findOption(options, "bucket-key"),
+        findOption(options, PaimonTableOptions::kBucketKey),
         "Paimon table option 'bucket-key' must not be set with 'bucket' = -1");
   } else {
     VELOX_USER_CHECK_GT(
@@ -551,17 +824,13 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
         "Paimon table option 'bucket' must be -1 or greater than 0");
     writeOptions.bucketKeys =
         paimonBucketKeys(*rowType, partitionKeys, primaryKeys, options);
-    if (const auto* type = findOption(options, "bucket-function.type")) {
+    if (const auto* type =
+            findOption(options, PaimonTableOptions::kBucketFunctionType)) {
       writeOptions.bucketFunctionType =
           paimonBucketFunctionTypeFromString(*type);
     }
-    // Paimon Java falls back to the 'write.compaction-skip' option.
-    const std::string writeOnlyKey =
-        options.contains("write-only") ? "write-only" : "write.compaction-skip";
-    const bool writeOnly = booleanOption(options, writeOnlyKey, false);
     writeOptions.restoreBuckets =
-        booleanOption(options, "bucket-append-ordered", true) ? !overwrite
-                                                              : !writeOnly;
+        restoreBuckets(primaryKeyTable, overwrite, options);
   }
 
   const auto format =
@@ -598,17 +867,14 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
       VELOX_NYI("Paimon writes do not support external data file paths yet");
     }
   }
-  if (const auto* size = findOption(options, "target-file-size")) {
-    writeOptions.targetFileSize =
-        PaimonTableOptions::parseMemorySize("target-file-size", *size);
-  }
+  writeOptions.targetFileSize = targetFileSize(primaryKeyTable, options);
   writeOptions.partitionDefaultName = stringOption(
       options, "partition.default-name", writeOptions.partitionDefaultName);
   writeOptions.partitionLegacyName =
       booleanOption(options, "partition.legacy-name", true);
   writeOptions.statsDenseStore =
       booleanOption(options, "metadata.stats-dense-store", true);
-  writeOptions.statsModes = statsModes(*rowType, options);
+  setStatsModes(*rowType, options, writeOptions);
   writeOptions.fileIndexes =
       fileIndexes(*rowType, timestampPrecisions, options);
   if (const auto* threshold =
@@ -618,7 +884,7 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
             "file-index.in-manifest-threshold", *threshold);
   }
   writeOptions.dataEvolution =
-      booleanOption(options, "data-evolution.enabled", false);
+      booleanOption(options, PaimonTableOptions::kDataEvolutionEnabled, false);
   return writeOptions;
 }
 

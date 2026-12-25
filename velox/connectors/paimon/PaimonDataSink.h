@@ -31,10 +31,9 @@
 
 namespace facebook::velox::connector::paimon {
 
-/// Writes rows to the data files of an append-only Paimon table as Paimon
-/// Java's writers do, and returns a commit message for each bucket of a
-/// partition that it wrote files to. The engine commits the messages in a
-/// snapshot of the table.
+/// Writes rows to the data files of a Paimon table as Paimon Java's writers
+/// do, and returns a commit message for each bucket of a partition that it
+/// wrote files to. The engine commits the messages in a snapshot of the table.
 ///
 /// A data file goes straight to the directory of its bucket with the name that
 /// Paimon Java gives it, for example
@@ -43,6 +42,11 @@ namespace facebook::velox::connector::paimon {
 /// commit. A file rolls over to the next at the 'target-file-size' table
 /// option. Each file holds all columns of the table, partition columns
 /// included, with their Paimon field IDs.
+///
+/// The rows of a primary-key table go to level-0 data files through a
+/// PaimonMergeTreeWriter for each bucket, which merges the rows of each key.
+/// Those files also have the key columns, sequence numbers and row kinds of
+/// the rows, and their metadata the range and statistics of the keys.
 ///
 /// The metadata of a file holds the statistics of the values of its columns
 /// that the 'metadata.stats-mode' table options ask for, as Paimon Java's
@@ -109,13 +113,33 @@ class PaimonDataSink : public hive::FileDataSink {
       const std::optional<std::string>& partition,
       std::optional<uint32_t> bucketId) const override;
 
-  // Returns true: Paimon Java's writers roll the files of fixed buckets over
-  // too.
+  // Returns true for an append-only table: Paimon Java's writers roll the
+  // files of fixed buckets over too. The writer of a bucket of a primary-key
+  // table rolls its files over itself.
   bool canRotate() const override;
 
  private:
   // What the metadata of a data file holds about the rows of the file.
   struct FileMeta {
+    // What the metadata of a data file of a primary-key table holds about the
+    // keys, sequence numbers and row kinds of its rows.
+    struct PrimaryKey {
+      // Copies what this holds to the fields of 'dataFile'.
+      void copyTo(PaimonCommitMessage::DataFile& dataFile) const;
+
+      // Keys of the first and last rows, which are sorted by key, as
+      // serialized BinaryRows.
+      std::string minKey{};
+      std::string maxKey{};
+      // Statistics of the values of the key columns.
+      PaimonCommitMessage::Stats keyStats{};
+      int64_t minSequenceNumber{0};
+      int64_t maxSequenceNumber{0};
+      // Number of DELETE and UPDATE_BEFORE rows.
+      int64_t numDeletes{0};
+      int64_t numRows{0};
+    };
+
     // Statistics of the values of the columns.
     PaimonCommitMessage::Stats valueStats{};
     // Columns that 'valueStats' are of with the 'metadata.stats-dense-store'
@@ -127,7 +151,13 @@ class PaimonDataSink : public hive::FileDataSink {
     // Names of the files that belong to the data file: the file of its file
     // indexes, if they are too large to embed.
     std::vector<std::string> extraFiles{};
+    // Unset for an append-only table.
+    std::optional<PrimaryKey> primaryKey{};
   };
+
+  // Collects what the metadata of a data file of a primary-key table holds
+  // about the keys, sequence numbers and row kinds of its rows.
+  class KeyStatsCollector;
 
   // Wraps the writer of the format of a data file: writes the rows with it, and
   // collects what the metadata of the file holds about them.
@@ -169,6 +199,10 @@ class PaimonDataSink : public hive::FileDataSink {
       std::string_view fileName,
       std::string_view bytes);
 
+  // Returns the writer of the next data file of writer 'writerIndex'.
+  std::unique_ptr<dwio::common::Writer> createDataFileWriter(
+      size_t writerIndex);
+
   const std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle_;
   const std::shared_ptr<const PaimonConfig> paimonConfig_;
 
@@ -176,9 +210,13 @@ class PaimonDataSink : public hive::FileDataSink {
   // table.
   const std::unique_ptr<PaimonPartitionComputer> partitionComputer_;
 
-  // Paimon field IDs of the columns, as a tree that mirrors the file schema.
-  // The Parquet writer takes them in this form and stores them in the schema of
-  // the file.
+  // Columns of the data files: the columns of the table, or for a primary-key
+  // table those of PaimonMergeTreeWriter::keyValueType().
+  const RowTypePtr fileType_;
+
+  // Paimon field IDs of the columns of 'fileType_', as a tree that mirrors
+  // the file schema. The Parquet writer takes them in this form and stores
+  // them in the schema of the file.
   const std::vector<dwio::common::FieldId> fieldIdTree_;
 
   // The same field IDs as 'fieldIdTree_', one for each node of the file schema

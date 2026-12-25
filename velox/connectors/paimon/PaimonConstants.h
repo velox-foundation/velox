@@ -62,8 +62,22 @@ inline constexpr common::CompressionKind kDefaultCompressionKind{
 inline constexpr std::string_view kDefaultDataFilePrefix{"data-"};
 
 /// Default of the 'target-file-size' table option of append-only tables, in
-/// bytes. Paimon Java's default for primary-key tables is 128 MB.
+/// bytes, as Paimon Java's CoreOptions.targetFileSize() picks it.
 inline constexpr int64_t kDefaultTargetFileSize{int64_t{256} << 20};
+
+/// Default of the 'target-file-size' table option of primary-key tables, in
+/// bytes, as Paimon Java's CoreOptions.targetFileSize() picks it.
+inline constexpr int64_t kDefaultPrimaryKeyTargetFileSize{int64_t{128} << 20};
+
+/// Default of the 'metadata.stats-mode' table option: the statistics that data
+/// files keep of each column.
+inline constexpr std::string_view kDefaultMetadataStatsMode{"truncate(16)"};
+
+/// Length to which Paimon Java's StatsCollectorFactories truncates the
+/// statistics of the system columns of the data files of primary-key tables,
+/// and in thin mode of their key columns, unless the
+/// 'fields.<column>.stats-mode' option of the column is set.
+inline constexpr int32_t kSystemOrKeyStatsTruncateLength{128};
 
 /// Default of the 'partition.default-name' table option: the partition value
 /// of a path for a null or blank value.

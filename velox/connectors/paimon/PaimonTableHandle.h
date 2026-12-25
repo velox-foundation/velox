@@ -305,6 +305,15 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     /// these columns replaces the merged row, which the key returns as a
     /// DELETE when that row comes last.
     std::vector<std::string> partialUpdateRemoveRecordOnSequenceGroup;
+
+    /// Parses the merge settings of a primary-key table of the columns
+    /// 'rowType' with the primary key 'primaryKeys' from the table options
+    /// 'options', as the constructor does. Throws a user error for options
+    /// that Paimon Java rejects. Paimon writes merge with them too.
+    static MergeOptions parse(
+        const RowTypePtr& rowType,
+        const std::vector<std::string>& primaryKeys,
+        const std::unordered_map<std::string, std::string>& options);
   };
 
   /// A schema of the table, with the field IDs of its columns at every level.

@@ -44,6 +44,28 @@ TEST(PaimonRowKindTest, rowKindFromValue) {
       paimonRowKindFromValue(-1), "Unknown PaimonRowKind value: -1");
 }
 
+TEST(PaimonRowKindTest, rowKindFromShortString) {
+  EXPECT_EQ(paimonRowKindFromShortString("+I"), PaimonRowKind::kInsert);
+  EXPECT_EQ(paimonRowKindFromShortString("-U"), PaimonRowKind::kUpdateBefore);
+  EXPECT_EQ(paimonRowKindFromShortString("+U"), PaimonRowKind::kUpdateAfter);
+  EXPECT_EQ(paimonRowKindFromShortString("-D"), PaimonRowKind::kDelete);
+  // Paimon Java takes the letter in either case.
+  EXPECT_EQ(paimonRowKindFromShortString("+i"), PaimonRowKind::kInsert);
+  EXPECT_EQ(paimonRowKindFromShortString("-u"), PaimonRowKind::kUpdateBefore);
+  EXPECT_EQ(paimonRowKindFromShortString("+u"), PaimonRowKind::kUpdateAfter);
+  EXPECT_EQ(paimonRowKindFromShortString("-d"), PaimonRowKind::kDelete);
+
+  // Values of another size, swapped characters, a sign that does not go with
+  // the letter, another sign and another letter.
+  for (const std::string value :
+       {"", "+", "+II", " +I", "+I ", "I+", "-I", "+D", "*U", "+X", "+x"}) {
+    SCOPED_TRACE(value);
+    VELOX_ASSERT_USER_THROW(
+        paimonRowKindFromShortString(value),
+        fmt::format("Paimon row kind must be +I, -U, +U or -D: {}", value));
+  }
+}
+
 TEST(PaimonRowKindTest, rowKindStreamAndFormat) {
   {
     std::ostringstream os;

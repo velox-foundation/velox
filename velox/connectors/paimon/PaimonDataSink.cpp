@@ -22,6 +22,7 @@
 #include <ctime>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <type_traits>
 
 #include <boost/uuid/uuid_generators.hpp>
@@ -41,6 +42,7 @@
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/connectors/paimon/PaimonFileIndexWriter.h"
+#include "velox/connectors/paimon/PaimonMergeTreeWriter.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/FileSink.h"
 #include "velox/functions/lib/Utf8Utils.h"
@@ -68,6 +70,18 @@ std::vector<column_index_t> columnChannels(
     channels.emplace_back(rowType.getChildIdx(name));
   }
   return channels;
+}
+
+// Returns the columns 'names' of 'rowType', in order.
+RowTypePtr selectColumns(
+    const RowType& rowType,
+    const std::vector<std::string>& names) {
+  std::vector<TypePtr> types;
+  types.reserve(names.size());
+  for (const auto& name : names) {
+    types.emplace_back(rowType.findChild(name));
+  }
+  return ROW(std::vector<std::string>(names), std::move(types));
 }
 
 // Returns the Paimon precision of column 'channel' of the table of 'handle' if
@@ -212,6 +226,21 @@ std::optional<TimestampPrecision> parquetTimestampUnit(
   }
   return hasMicros ? TimestampPrecision::kMicroseconds
                    : TimestampPrecision::kMilliseconds;
+}
+
+// Returns the columns of the data files of the table of 'handle'.
+RowTypePtr dataFileType(const PaimonInsertTableHandle& handle) {
+  return handle.writeOptions().primaryKey.has_value()
+      ? PaimonMergeTreeWriter::keyValueType(handle)
+      : handle.rowType();
+}
+
+// Returns the field IDs of the columns of dataFileType('handle').
+std::vector<PaimonFieldId> dataFileFieldIds(
+    const PaimonInsertTableHandle& handle) {
+  return handle.writeOptions().primaryKey.has_value()
+      ? PaimonMergeTreeWriter::keyValueFieldIds(handle)
+      : handle.fieldIds();
 }
 
 // Returns the name of data file 'count' of a writer with UUID 'uuid', as Paimon
@@ -398,11 +427,21 @@ void setParquetOptions(
 // statistics of a Nimble file from them rather than from its rows.
 class ValueStatsCollector {
  public:
+  using ColumnStatsMode =
+      PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
+
+  // Collects the statistics of the columns 'columns' of the table of 'handle'
+  // in a file in 'format', with the stats mode of each column in 'modes'.
+  // 'denseStore' leaves out the columns without statistics, as the
+  // 'metadata.stats-dense-store' table option does.
   ValueStatsCollector(
       const PaimonInsertTableHandle& handle,
-      dwio::common::FileFormat format);
+      dwio::common::FileFormat format,
+      const std::vector<std::string>& columns,
+      const std::vector<ColumnStatsMode>& modes,
+      bool denseStore);
 
-  // Adds the values of 'rows', which have the columns of the table.
+  // Adds the values of 'rows', which have the columns of the statistics.
   void add(const RowVector& rows);
 
   // Statistics of the values of a data file, as its metadata holds them.
@@ -419,9 +458,6 @@ class ValueStatsCollector {
   Stats finish() const;
 
  private:
-  using ColumnStatsMode =
-      PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
-
   // Statistics of the values of a column.
   struct Column {
     ColumnStatsMode mode{};
@@ -463,18 +499,21 @@ class ValueStatsCollector {
 
 ValueStatsCollector::ValueStatsCollector(
     const PaimonInsertTableHandle& handle,
-    dwio::common::FileFormat format)
-    : rowType_(handle.rowType()),
+    dwio::common::FileFormat format,
+    const std::vector<std::string>& columns,
+    const std::vector<ColumnStatsMode>& modes,
+    bool denseStore)
+    : rowType_(selectColumns(*handle.rowType(), columns)),
       parquet_(format == dwio::common::FileFormat::PARQUET),
-      statsDenseStore_(handle.writeOptions().statsDenseStore) {
-  const auto& modes = handle.writeOptions().statsModes;
+      statsDenseStore_(denseStore) {
   VELOX_CHECK_EQ(modes.size(), rowType_->size());
   columns_.reserve(rowType_->size());
   for (column_index_t i = 0; i < rowType_->size(); ++i) {
     const auto& type = *rowType_->childAt(i);
     auto& column = columns_.emplace_back(Column{.mode = modes[i]});
     if (type.kind() == TypeKind::TIMESTAMP) {
-      column.timestampPrecision = timestampPrecision(handle, i);
+      column.timestampPrecision =
+          handle.timestampPrecision(rowType_->nameOf(i));
     }
     // The 'none' mode collects nothing, and 'counts' only the number of nulls.
     // The footer of a Parquet file has the statistics of the fields of an
@@ -661,7 +700,170 @@ ValueStatsCollector::Stats ValueStatsCollector::finish() const {
   return stats;
 }
 
+// Returns the channels of the key columns of the table of 'handle' in the rows
+// of a data file of the table, which have the columns of
+// PaimonMergeTreeWriter::keyValueType(): the columns of the table follow
+// _VALUE_KIND, whose channel is 'valueKindChannel'.
+std::vector<column_index_t> keyChannels(
+    const PaimonInsertTableHandle& handle,
+    column_index_t valueKindChannel) {
+  std::vector<column_index_t> channels;
+  for (const auto& key : handle.writeOptions().primaryKey->keys) {
+    channels.emplace_back(
+        valueKindChannel + 1 + handle.rowType()->getChildIdx(key));
+  }
+  return channels;
+}
+
+// Returns the Paimon precision of each key column of the table of 'handle'
+// that is a TIMESTAMP, and 0 for the other key columns.
+std::vector<int32_t> keyTimestampPrecisions(
+    const PaimonInsertTableHandle& handle) {
+  std::vector<int32_t> precisions;
+  for (const auto& key : handle.writeOptions().primaryKey->keys) {
+    precisions.emplace_back(
+        handle.rowType()->findChild(key)->kind() == TypeKind::TIMESTAMP
+            ? handle.timestampPrecision(key)
+            : 0);
+  }
+  return precisions;
+}
+
 } // namespace
+
+// Collects what the metadata of a data file of a primary-key table holds about
+// its rows, which have the columns of PaimonMergeTreeWriter::keyValueType()
+// and are sorted by key: the keys of the first and last rows, the statistics
+// of the key columns, which Paimon Java holds for all key columns, the range
+// of the sequence numbers and the number of DELETE and UPDATE_BEFORE rows.
+class PaimonDataSink::KeyStatsCollector {
+ public:
+  KeyStatsCollector(
+      const PaimonInsertTableHandle& handle,
+      dwio::common::FileFormat format);
+
+  // Adds 'rows', whose keys come after those of the rows added before.
+  void add(const RowVector& rows);
+
+  // Returns what the metadata holds about the rows added. Call once, after
+  // the last add().
+  FileMeta::PrimaryKey finish();
+
+ private:
+  // Returns the key of row 'row' of 'keys', which have the key columns, as a
+  // serialized BinaryRow.
+  std::string serializeKey(const RowVector& keys, vector_size_t row);
+
+  // Key columns, in the order of the primary key.
+  const RowTypePtr keyType_;
+  // Channels of _SEQUENCE_NUMBER and _VALUE_KIND in the rows.
+  const column_index_t sequenceNumberChannel_;
+  const column_index_t valueKindChannel_;
+  // Channels of the key columns of the table in the rows, and the Paimon
+  // precision of each that is a TIMESTAMP.
+  const std::vector<column_index_t> keyChannels_;
+  const std::vector<int32_t> timestampPrecisions_;
+  ValueStatsCollector stats_;
+  // Keys of the first and last rows added, as serialized BinaryRows.
+  std::string minKey_;
+  std::string maxKey_;
+  int64_t minSequenceNumber_{std::numeric_limits<int64_t>::max()};
+  int64_t maxSequenceNumber_{std::numeric_limits<int64_t>::min()};
+  // Number of DELETE and UPDATE_BEFORE rows added.
+  int64_t numDeletes_{0};
+  int64_t numRows_{0};
+  DecodedVector decoded_;
+};
+
+PaimonDataSink::KeyStatsCollector::KeyStatsCollector(
+    const PaimonInsertTableHandle& handle,
+    dwio::common::FileFormat format)
+    : keyType_(selectColumns(
+          *handle.rowType(),
+          handle.writeOptions().primaryKey->keys)),
+      sequenceNumberChannel_(
+          PaimonMergeTreeWriter::keyValueType(handle)->getChildIdx(
+              PaimonSpecialFields::kSequenceNumberColumn)),
+      valueKindChannel_(sequenceNumberChannel_ + 1),
+      keyChannels_(keyChannels(handle, valueKindChannel_)),
+      timestampPrecisions_(keyTimestampPrecisions(handle)),
+      stats_(
+          handle,
+          format,
+          handle.writeOptions().primaryKey->keys,
+          handle.writeOptions().primaryKey->keyStatsModes,
+          /*denseStore=*/false) {}
+
+void PaimonDataSink::KeyStatsCollector::add(const RowVector& rows) {
+  const auto numRows = rows.size();
+  if (numRows == 0) {
+    return;
+  }
+  std::vector<VectorPtr> keyColumns;
+  keyColumns.reserve(keyChannels_.size());
+  for (const auto channel : keyChannels_) {
+    keyColumns.emplace_back(rows.childAt(channel));
+  }
+  const auto keys = std::make_shared<RowVector>(
+      rows.pool(), keyType_, nullptr, numRows, std::move(keyColumns));
+  stats_.add(*keys);
+  if (numRows_ == 0) {
+    minKey_ = serializeKey(*keys, 0);
+  }
+  maxKey_ = serializeKey(*keys, numRows - 1);
+
+  decoded_.decode(*rows.childAt(sequenceNumberChannel_));
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    const auto sequenceNumber = decoded_.valueAt<int64_t>(row);
+    minSequenceNumber_ = std::min(minSequenceNumber_, sequenceNumber);
+    maxSequenceNumber_ = std::max(maxSequenceNumber_, sequenceNumber);
+  }
+  decoded_.decode(*rows.childAt(valueKindChannel_));
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    const auto kind = paimonRowKindFromValue(decoded_.valueAt<int8_t>(row));
+    if (kind == PaimonRowKind::kUpdateBefore ||
+        kind == PaimonRowKind::kDelete) {
+      ++numDeletes_;
+    }
+  }
+  numRows_ += numRows;
+}
+
+std::string PaimonDataSink::KeyStatsCollector::serializeKey(
+    const RowVector& keys,
+    vector_size_t row) {
+  const auto numKeys = static_cast<int32_t>(keyType_->size());
+  auto writer = PaimonBinaryWriter::row(numKeys);
+  for (int32_t i = 0; i < numKeys; ++i) {
+    decoded_.decode(*keys.childAt(i));
+    writer.writeField(
+        i, decoded_, row, *keyType_->childAt(i), timestampPrecisions_[i]);
+  }
+  return PaimonBinaryRow::serialize(numKeys, writer.complete());
+}
+
+PaimonDataSink::FileMeta::PrimaryKey
+PaimonDataSink::KeyStatsCollector::finish() {
+  return {
+      .minKey = std::move(minKey_),
+      .maxKey = std::move(maxKey_),
+      .keyStats = stats_.finish().valueStats,
+      .minSequenceNumber = minSequenceNumber_,
+      .maxSequenceNumber = maxSequenceNumber_,
+      .numDeletes = numDeletes_,
+      .numRows = numRows_,
+  };
+}
+
+void PaimonDataSink::FileMeta::PrimaryKey::copyTo(
+    PaimonCommitMessage::DataFile& dataFile) const {
+  dataFile.minKey = minKey;
+  dataFile.maxKey = maxKey;
+  dataFile.keyStats = keyStats;
+  dataFile.minSequenceNumber = minSequenceNumber;
+  dataFile.maxSequenceNumber = maxSequenceNumber;
+  dataFile.deleteRowCount = numDeletes;
+}
 
 class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
  public:
@@ -669,7 +871,9 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
   // indexes of the file of a table of 'handle' in 'format', with memory of
   // 'pool' for the indexes, and calls 'onClose' with what the metadata of the
   // file holds about its rows when it closes the file, with the file indexes
-  // in FileMeta::embeddedIndex.
+  // in FileMeta::embeddedIndex. The rows of a file of a primary-key table have
+  // the columns of PaimonMergeTreeWriter::keyValueType(), and the metadata of
+  // the file what it holds about their keys too.
   FileMetaWriter(
       std::unique_ptr<dwio::common::Writer> writer,
       const PaimonInsertTableHandle& handle,
@@ -678,20 +882,31 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
       std::function<void(FileMeta)> onClose)
       : writer_(std::move(writer)),
         onClose_(std::move(onClose)),
+        tableType_(handle.rowType()),
         indexWriter_(
             handle.writeOptions().fileIndexes.empty()
                 ? nullptr
                 : std::make_unique<PaimonFileIndexWriter>(handle, pool)),
-        collector_(handle, format) {
+        keyCollector_(
+            handle.writeOptions().primaryKey.has_value()
+                ? std::make_unique<KeyStatsCollector>(handle, format)
+                : nullptr),
+        collector_(
+            handle,
+            format,
+            handle.rowType()->names(),
+            handle.writeOptions().statsModes,
+            handle.writeOptions().statsDenseStore) {
     setState(State::kRunning);
   }
 
   void write(const VectorPtr& data) override {
-    const auto& rows = *data->asChecked<RowVector>();
-    collector_.add(rows);
-    if (indexWriter_ != nullptr) {
-      indexWriter_->add(rows);
+    const auto rows = std::dynamic_pointer_cast<RowVector>(data);
+    VELOX_CHECK_NOT_NULL(rows);
+    if (keyCollector_ != nullptr) {
+      keyCollector_->add(*rows);
     }
+    addValues(*tableColumns(rows));
     writer_->write(data);
   }
 
@@ -714,6 +929,9 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
     if (indexWriter_ != nullptr) {
       meta.embeddedIndex = indexWriter_->serialize();
     }
+    if (keyCollector_ != nullptr) {
+      meta.primaryKey = keyCollector_->finish();
+    }
     onClose_(std::move(meta));
     return metadata;
   }
@@ -732,10 +950,39 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
   }
 
  private:
+  // Returns the columns of the table in 'rows': 'rows' themselves for an
+  // append-only table, and their last columns for a primary-key table, whose
+  // rows have the columns of PaimonMergeTreeWriter::keyValueType().
+  RowVectorPtr tableColumns(const RowVectorPtr& rows) const {
+    if (keyCollector_ == nullptr) {
+      return rows;
+    }
+    const auto& children = rows->children();
+    return std::make_shared<RowVector>(
+        rows->pool(),
+        tableType_,
+        nullptr,
+        rows->size(),
+        std::vector<VectorPtr>(
+            children.end() - tableType_->size(), children.end()));
+  }
+
+  // Adds 'rows', which have the columns of the table, to the statistics and
+  // the file indexes.
+  void addValues(const RowVector& rows) {
+    collector_.add(rows);
+    if (indexWriter_ != nullptr) {
+      indexWriter_->add(rows);
+    }
+  }
+
   const std::unique_ptr<dwio::common::Writer> writer_;
   const std::function<void(FileMeta)> onClose_;
+  const RowTypePtr tableType_;
   // Null for a table without file indexes.
   const std::unique_ptr<PaimonFileIndexWriter> indexWriter_;
+  // Null for an append-only table.
+  const std::unique_ptr<KeyStatsCollector> keyCollector_;
   ValueStatsCollector collector_;
 };
 
@@ -774,20 +1021,24 @@ PaimonDataSink::PaimonDataSink(
               1)),
           /*partitionKeyAsLowerCase=*/false,
           /*spillConfig=*/nullptr,
-          /*sortWriterFinishTimeSliceLimitMs=*/0),
+          // Finishes the writers of the buckets of a primary-key table in one
+          // call, as Hive does without a time slice limit.
+          /*sortWriterFinishTimeSliceLimitMs=*/
+          std::numeric_limits<uint64_t>::max()),
       insertTableHandle_(std::move(insertTableHandle)),
       paimonConfig_(std::move(paimonConfig)),
       partitionComputer_(makePartitionComputer(
           *insertTableHandle_,
           insertTableHandle_->writeOptions().partitionDefaultName)),
+      fileType_(dataFileType(*insertTableHandle_)),
       fieldIdTree_(
           PaimonSpecialFields::fieldIdTree(
-              *insertTableHandle_->rowType(),
-              insertTableHandle_->fieldIds())),
+              *fileType_,
+              dataFileFieldIds(*insertTableHandle_))),
       preorderFieldIds_(
           PaimonSpecialFields::preorderFieldIds(
-              *insertTableHandle_->rowType(),
-              insertTableHandle_->fieldIds())),
+              *fileType_,
+              dataFileFieldIds(*insertTableHandle_))),
       parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)),
       charColumns_(charColumns(*insertTableHandle_)) {
   VELOX_USER_CHECK(
@@ -810,6 +1061,8 @@ PaimonDataSink::PaimonDataSink(
       }
     }
   }
+  // The writer of a bucket of a primary-key table sorts its rows by key.
+  sortWrite_ = insertTableHandle_->writeOptions().primaryKey.has_value();
 }
 
 void PaimonDataSink::appendData(RowVectorPtr input) {
@@ -882,6 +1135,9 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
       dataFile.creationTimeMs = creationTimeMs;
       dataFile.deleteRowCount = 0;
       dataFile.fileSource = PaimonDataFile::Source::kAppend;
+      if (const auto& primaryKey = writer.fileMetas[j].primaryKey) {
+        primaryKey->copyTo(dataFile);
+      }
       message.dataIncrement.newFiles.emplace_back(std::move(dataFile));
       sequenceNumber += numRows;
     }
@@ -974,7 +1230,23 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
   VELOX_CHECK_LT(writerIndex, writerInfo_.size());
   VELOX_CHECK_LT(writerIndex, ioStats_.size());
   VELOX_CHECK_LT(writerIndex, bucketWriters_.size());
+  if (!insertTableHandle_->writeOptions().primaryKey.has_value()) {
+    return createDataFileWriter(writerIndex);
+  }
+  const auto& info = *writerInfo_[writerIndex];
+  return std::make_unique<PaimonMergeTreeWriter>(
+      insertTableHandle_,
+      bucketWriters_[writerIndex].firstSequenceNumber,
+      info.sortPool.get(),
+      info.sinkPool.get(),
+      info.nonReclaimableSectionHolder.get(),
+      connectorQueryCtx_->prefixSortConfig(),
+      [this, writerIndex]() { return createDataFileWriter(writerIndex); },
+      [this, writerIndex]() { return getCurrentFileBytes(writerIndex); });
+}
 
+std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
+    size_t writerIndex) {
   auto& info = writerInfo_[writerIndex];
   const auto fileName = dataFileName(
       insertTableHandle_->writeOptions(),
@@ -1015,6 +1287,15 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
           meta.extraFiles.emplace_back(
               writeIndexFile(writerIndex, fileName, *meta.embeddedIndex));
           meta.embeddedIndex.reset();
+        }
+        // The writer of a bucket of a primary-key table rolls its data files
+        // over itself, and writes fewer rows than it takes when keys merge.
+        if (meta.primaryKey.has_value()) {
+          auto& writerInfo = *writerInfo_[writerIndex];
+          writerInfo.currentFileWrittenRows =
+              static_cast<uint64_t>(meta.primaryKey->numRows);
+          finalizeWriterFile(writerIndex);
+          ++writerInfo.fileSequenceNumber;
         }
         bucketWriters_[writerIndex].fileMetas.emplace_back(std::move(meta));
       });
@@ -1060,7 +1341,7 @@ PaimonDataSink::createWriterOptions(size_t writerIndex) const {
   const auto& info = *writerInfo_[writerIndex];
   std::shared_ptr<dwio::common::WriterOptions> options =
       writerFactory_->createWriterOptions();
-  options->schema = insertTableHandle_->rowType();
+  options->schema = fileType_;
   options->memoryPool = info.writerPool.get();
   options->nonReclaimableSection = info.nonReclaimableSectionHolder.get();
   // Paimon writers give no memory back to the arbitrator yet, so their pools
@@ -1142,7 +1423,7 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
 }
 
 bool PaimonDataSink::canRotate() const {
-  return true;
+  return !insertTableHandle_->writeOptions().primaryKey.has_value();
 }
 
 } // namespace facebook::velox::connector::paimon

@@ -92,6 +92,19 @@ class PaimonSpecialFields {
   static constexpr int32_t kValueKindFieldId{
       std::numeric_limits<int32_t>::max() - 2};
 
+  /// Column of the row ID of each row of an append-only table with row
+  /// tracking, as Paimon Java's SpecialFields.ROW_ID names it.
+  static constexpr std::string_view kRowIdColumn{"_ROW_ID"};
+
+  /// VARCHAR column of the kind of each row of Paimon Java's audit_log system
+  /// table, as Paimon Java's SpecialFields.ROW_KIND names it.
+  static constexpr std::string_view kRowKindColumn{"rowkind"};
+
+  /// INT column of the level of the data file of each row, which Paimon Java's
+  /// readers of primary-key tables add, as Paimon Java's SpecialFields.LEVEL
+  /// names it.
+  static constexpr std::string_view kLevelColumn{"_LEVEL"};
+
   /// Name prefix of the key columns.
   static constexpr std::string_view kKeyColumnPrefix{"_KEY_"};
 

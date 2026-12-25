@@ -252,4 +252,9 @@ std::string PaimonTableOptions::fieldTsField(std::string_view column) {
   return fmt::format("fields.{}.ts-field", column);
 }
 
+// static
+std::string PaimonTableOptions::fieldStatsMode(std::string_view column) {
+  return fmt::format("fields.{}.stats-mode", column);
+}
+
 } // namespace facebook::velox::connector::paimon

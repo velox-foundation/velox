@@ -570,6 +570,15 @@ PaimonFieldId PaimonTableHandle::fieldIdFromColumnId(
   return fieldId;
 }
 
+// static
+PaimonTableHandle::MergeOptions PaimonTableHandle::MergeOptions::parse(
+    const RowTypePtr& rowType,
+    const std::vector<std::string>& primaryKeys,
+    const std::unordered_map<std::string, std::string>& options) {
+  return parseMergeOptions(
+      PaimonTableType::kPrimaryKey, rowType, primaryKeys, options);
+}
+
 PaimonTableHandle::PaimonTableHandle(
     std::string connectorId,
     std::string tableName,

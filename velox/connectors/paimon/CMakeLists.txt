@@ -152,6 +152,8 @@ velox_link_libraries(
   velox_paimon_bucket_function
   velox_paimon_java
   velox_paimon_special_fields
+  velox_paimon_split
+  velox_paimon_table_handle
   velox_paimon_table_options
   velox_common_compression
   velox_connector
@@ -245,6 +247,7 @@ velox_add_library(
   PaimonFileIndexWriter.cpp
   PaimonMergeSplitReader.cpp
   PaimonMergeStream.cpp
+  PaimonMergeTreeWriter.cpp
   PaimonSchemaEvolution.cpp
   PaimonSplitReader.cpp
   HEADERS
@@ -257,6 +260,7 @@ velox_add_library(
   PaimonFileIndexWriter.h
   PaimonMergeSplitReader.h
   PaimonMergeStream.h
+  PaimonMergeTreeWriter.h
   PaimonSchemaEvolution.h
   PaimonSplitReader.h
 )
@@ -280,6 +284,7 @@ velox_link_libraries(
   velox_casts
   velox_time
   velox_functions_utf8_utils
+  velox_exec
   Boost::headers
 )
 

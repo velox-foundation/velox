@@ -682,6 +682,209 @@ TEST_F(PaimonInsertTableHandleTest, fixedBuckets) {
   }
 }
 
+// Returns the arguments of a handle of a table partitioned by 'dt' with the
+// primary key (dt, name, id), and table options 'options' with 2 fixed buckets
+// unless they set 'bucket'.
+HandleArgs primaryKeyTableArgs(
+    std::unordered_map<std::string, std::string> options) {
+  options.emplace("bucket", "2");
+  return {
+      .rowType = ROW({
+          {"id", BIGINT()},
+          {"dt", VARCHAR()},
+          {"name", VARCHAR()},
+          {"kind", VARCHAR()},
+          {"price", DOUBLE()},
+      }),
+      .fieldIds = {{0, {}}, {1, {}}, {2, {}}, {3, {}}, {4, {}}},
+      .timestampPrecisions = {},
+      .primaryKeys = {"dt", "name", "id"},
+      .options = std::move(options),
+  };
+}
+
+TEST_F(PaimonInsertTableHandleTest, primaryKey) {
+  {
+    const auto handle = makeHandle(primaryKeyTableArgs({}));
+    const auto& options = handle->writeOptions();
+    ASSERT_TRUE(options.primaryKey.has_value());
+    const auto& primaryKey = options.primaryKey.value();
+    // The data files leave the partition columns out of the keys.
+    EXPECT_THAT(primaryKey.keys, testing::ElementsAre("name", "id"));
+    EXPECT_EQ(
+        primaryKey.mergeOptions.mergeEngine, PaimonMergeEngine::kDeduplicate);
+    EXPECT_EQ(primaryKey.rowKindField, std::nullopt);
+    EXPECT_FALSE(primaryKey.ignoreUpdateBefore);
+    EXPECT_FALSE(primaryKey.thinMode);
+    EXPECT_EQ(primaryKey.writeBufferSize, 256 << 20);
+    EXPECT_THAT(options.bucketKeys, testing::ElementsAre("name", "id"));
+    EXPECT_EQ(options.targetFileSize, 128 << 20);
+    EXPECT_TRUE(options.restoreBuckets);
+  }
+  {
+    // Writes to primary-key tables restore buckets unless they overwrite,
+    // whatever 'write-only' says.
+    const auto handle = makeHandle(primaryKeyTableArgs({
+        {"merge-engine", "First-Row"},
+        {"rowkind.field", "kind"},
+        {"ignore-update-before", "true"},
+        {"data-file.thin-mode", "true"},
+        {"write-buffer-size", "64 mb"},
+        {"target-file-size", "1 mb"},
+        {"write-only", "true"},
+    }));
+    const auto& options = handle->writeOptions();
+    const auto& primaryKey = options.primaryKey.value();
+    EXPECT_EQ(
+        primaryKey.mergeOptions.mergeEngine, PaimonMergeEngine::kFirstRow);
+    EXPECT_EQ(primaryKey.rowKindField, "kind");
+    EXPECT_TRUE(primaryKey.ignoreUpdateBefore);
+    EXPECT_TRUE(primaryKey.thinMode);
+    EXPECT_EQ(primaryKey.writeBufferSize, 64 << 20);
+    EXPECT_EQ(options.targetFileSize, 1 << 20);
+    EXPECT_TRUE(options.restoreBuckets);
+
+    auto args = primaryKeyTableArgs({{"write-only", "true"}});
+    args.overwrite = true;
+    args.restore = nullptr;
+    EXPECT_FALSE(makeHandle(args)->writeOptions().restoreBuckets);
+  }
+}
+
+TEST_F(PaimonInsertTableHandleTest, primaryKeyStatsModes) {
+  using ColumnStatsMode =
+      PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
+  using Kind = ColumnStatsMode::Kind;
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::vector<ColumnStatsMode> keyStatsModes;
+    std::vector<ColumnStatsMode> statsModes;
+
+    std::string debugString() const {
+      return fmt::format("options {}", fmt::join(options, ", "));
+    }
+  };
+  const ColumnStatsMode none{.kind = Kind::kNone};
+  const ColumnStatsMode counts{.kind = Kind::kCounts};
+  const ColumnStatsMode truncate{.kind = Kind::kTruncate, .truncateLength = 16};
+  const ColumnStatsMode truncate128{
+      .kind = Kind::kTruncate, .truncateLength = 128};
+  const ColumnStatsMode full{.kind = Kind::kFull};
+  // The data files have the columns _KEY_name, _KEY_id unless thin mode,
+  // _SEQUENCE_NUMBER, _VALUE_KIND, id, dt, name, kind and price.
+  const std::vector<TestParam> testSettings = {
+      // The _KEY_, _SEQUENCE_NUMBER and _VALUE_KIND columns take
+      // 'truncate(128)', and with thin mode so do the key columns of the
+      // table, without counting them towards
+      // 'metadata.stats-keep-first-n-columns'.
+      {{},
+       {truncate128, truncate128},
+       std::vector<ColumnStatsMode>(5, truncate)},
+      {{{"data-file.thin-mode", "true"}},
+       {truncate128, truncate128},
+       {truncate128, truncate, truncate128, truncate, truncate}},
+      {{{"metadata.stats-mode", "full"},
+        {"metadata.stats-keep-first-n-columns", "2"}},
+       {truncate128, truncate128},
+       {full, full, none, none, none}},
+      {{{"fields._KEY_id.stats-mode", "counts"},
+        {"metadata.stats-keep-first-n-columns", "2"}},
+       {truncate128, counts},
+       {truncate, none, none, none, none}},
+      {{{"data-file.thin-mode", "true"}, {"fields.id.stats-mode", "full"}},
+       {truncate128, full},
+       {full, truncate, truncate128, truncate, truncate}},
+      // Nimble files take the same modes.
+      {{{"file.format", "nimble"},
+        {"metadata.stats-mode", "full"},
+        {"metadata.stats-keep-first-n-columns", "2"}},
+       {truncate128, truncate128},
+       {full, full, none, none, none}},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto handle = makeHandle(primaryKeyTableArgs(testData.options));
+    const auto& options = handle->writeOptions();
+    EXPECT_EQ(options.primaryKey->keyStatsModes, testData.keyStatsModes);
+    EXPECT_EQ(options.statsModes, testData.statsModes);
+  }
+}
+
+TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
+  struct TestParam {
+    HandleArgs args;
+    std::string error;
+
+    std::string debugString() const {
+      return error;
+    }
+  };
+  // Returns the arguments of primaryKeyTableArgs() with the primary key
+  // 'primaryKeys'.
+  const auto withPrimaryKeys = [](std::vector<std::string> primaryKeys) {
+    auto args = primaryKeyTableArgs({});
+    args.primaryKeys = std::move(primaryKeys);
+    return args;
+  };
+  // Returns the arguments of primaryKeyTableArgs() with a column 'name'.
+  const auto withColumn = [](const std::string& name) {
+    auto args = primaryKeyTableArgs({});
+    args.rowType = ROW(
+        {{"id", BIGINT()},
+         {"dt", VARCHAR()},
+         {"name", VARCHAR()},
+         {"kind", VARCHAR()},
+         {name, DOUBLE()}});
+    return args;
+  };
+  const std::vector<TestParam> testSettings = {
+      {withPrimaryKeys({"x"}), "Unknown Paimon primary key: x"},
+      {withPrimaryKeys({"id", "id"}), "Duplicate Paimon primary key: id"},
+      {{.primaryKeys = {"tags"}, .options = {{"bucket", "2"}}},
+       "Paimon primary key must not be an ARRAY, MAP or ROW column: tags"},
+      {withPrimaryKeys({"dt"}),
+       "Paimon primary keys must not all be partition columns: [dt]"},
+      {withColumn("_KEY_price"),
+       "Paimon column name must not start with _KEY_: _KEY_price"},
+      {withColumn("_SEQUENCE_NUMBER"),
+       "Paimon column name must not be a system column name: "
+       "_SEQUENCE_NUMBER"},
+      {withColumn("rowkind"),
+       "Paimon column name must not be a system column name: rowkind"},
+      {primaryKeyTableArgs({{"bucket", "-1"}}),
+       "Paimon writes to primary-key tables with dynamic buckets are not "
+       "supported yet"},
+      {primaryKeyTableArgs({{"bucket", "-2"}}),
+       "Paimon writes to primary-key tables with postpone buckets are not "
+       "supported yet"},
+      {primaryKeyTableArgs({{"bucket-key", "kind"}}),
+       "Paimon bucket key of a primary-key table must be a primary key: kind"},
+      {primaryKeyTableArgs({{"changelog-producer", "Input"}}),
+       "Paimon writes do not support the 'changelog-producer' table option "
+       "'input' yet"},
+      {primaryKeyTableArgs({{"rowkind.field", "x"}}),
+       "Paimon table option 'rowkind.field' must name a column: x"},
+      {primaryKeyTableArgs({{"rowkind.field", "price"}}),
+       "Paimon table option 'rowkind.field' must name a VARCHAR column: price"},
+      {primaryKeyTableArgs({{"data-evolution.enabled", "true"}}),
+       "Paimon table option 'data-evolution.enabled' must not be true for a "
+       "primary-key table"},
+      {primaryKeyTableArgs({{"write-buffer-size", "big"}}),
+       "Paimon table option must be a memory size: write-buffer-size"},
+      {primaryKeyTableArgs({{"ignore-update-before", "1"}}),
+       "Paimon table option must be true or false: ignore-update-before"},
+      {primaryKeyTableArgs({{"data-file.thin-mode", "yes"}}),
+       "Paimon table option must be true or false: data-file.thin-mode"},
+      {primaryKeyTableArgs(
+           {{"merge-engine", "first-row"}, {"sequence.field", "price"}}),
+       "Paimon first-row merge engine does not support sequence.field"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    VELOX_ASSERT_THROW(makeHandle(testData.args), testData.error);
+  }
+}
+
 TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
   struct TestParam {
     std::unordered_map<std::string, std::string> options;
@@ -718,7 +921,8 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
        "Paimon table option must be a Parquet compression codec: "
        "parquet.compression"},
       {{{"rowkind.field", "kind"}},
-       "Paimon writes do not support the 'rowkind.field' table option yet"},
+       "Paimon writes to append-only tables do not support the "
+       "'rowkind.field' table option yet"},
       {{{"data-file.external-paths", "s3://bucket/path"},
         {"data-file.external-paths.strategy", "Round-Robin"}},
        "Paimon writes do not support external data file paths yet"},
@@ -793,9 +997,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidSchema) {
   VELOX_ASSERT_THROW(
       makeHandle({.partitionKeys = {"dt", "dt"}}),
       "Duplicate Paimon partition column: dt");
-  VELOX_ASSERT_THROW(
-      makeHandle({.primaryKeys = {"id"}}),
-      "Paimon writes to primary-key tables are not supported yet");
 }
 
 TEST_F(PaimonInsertTableHandleTest, serde) {

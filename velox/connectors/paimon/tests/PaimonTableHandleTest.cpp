@@ -791,6 +791,47 @@ TEST_F(PaimonTableHandleTest, mergeOptions) {
   EXPECT_TRUE(copyOptions.sequenceSnapshotOrdering);
 }
 
+TEST_F(PaimonTableHandleTest, parseMergeOptions) {
+  {
+    const auto options =
+        PaimonTableHandle::MergeOptions::parse(rowType(), {"id"}, {});
+    EXPECT_EQ(options.mergeEngine, PaimonMergeEngine::kDeduplicate);
+    EXPECT_FALSE(options.ignoreDelete);
+    EXPECT_TRUE(options.sequenceFields.empty());
+    EXPECT_TRUE(options.fieldAggregations.empty());
+  }
+
+  // In an aggregation table, the primary keys take the 'primary-key' function,
+  // the sequence fields 'last_value' and the other columns the function of
+  // their options.
+  const auto options = PaimonTableHandle::MergeOptions::parse(
+      rowType(),
+      {"id"},
+      {{"merge-engine", "aggregation"},
+       {"fields.value.aggregate-function", "sum"},
+       {"ignore-delete", "true"},
+       {"sequence.field", "p"}});
+  EXPECT_EQ(options.mergeEngine, PaimonMergeEngine::kAggregation);
+  EXPECT_TRUE(options.ignoreDelete);
+  EXPECT_EQ(options.sequenceFields, std::vector<std::string>{"p"});
+  EXPECT_EQ(
+      options.fieldAggregations.at("id").function,
+      PaimonAggregateFunction::kPrimaryKey);
+  EXPECT_EQ(options.fieldAggregations.at("value").function, "sum");
+  EXPECT_EQ(
+      options.fieldAggregations.at("p").function,
+      PaimonAggregateFunction::kLastValue);
+
+  VELOX_ASSERT_USER_THROW(
+      PaimonTableHandle::MergeOptions::parse(
+          rowType(), {"id"}, {{"merge-engine", "first_row"}}),
+      "Unknown Paimon merge engine: first_row");
+  VELOX_ASSERT_USER_THROW(
+      PaimonTableHandle::MergeOptions::parse(
+          rowType(), {"id"}, {{"sequence.field", "missing"}}),
+      "Unknown Paimon sequence field: missing");
+}
+
 TEST_F(PaimonTableHandleTest, needLookup) {
   const auto make = [](std::unordered_map<std::string, std::string> options) {
     return PaimonTableHandle(
@@ -1101,6 +1142,7 @@ TEST_F(PaimonTableHandleTest, fieldOptionNames) {
   EXPECT_EQ(PaimonTableOptions::fieldNestedKey("a"), "fields.a.nested-key");
   EXPECT_EQ(PaimonTableOptions::fieldCountLimit("a"), "fields.a.count-limit");
   EXPECT_EQ(PaimonTableOptions::fieldTsField("a"), "fields.a.ts-field");
+  EXPECT_EQ(PaimonTableOptions::fieldStatsMode("a"), "fields.a.stats-mode");
   // Java keeps the column name as is, dots included.
   EXPECT_EQ(PaimonTableOptions::fieldDistinct("s.x"), "fields.s.x.distinct");
 }

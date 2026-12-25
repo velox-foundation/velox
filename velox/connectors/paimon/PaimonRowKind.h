@@ -43,6 +43,11 @@ enum class PaimonRowKind : int8_t {
 std::string paimonRowKindString(PaimonRowKind kind);
 PaimonRowKind paimonRowKindFromValue(int8_t value);
 
+/// Returns the row kind that 'value' names, as Paimon Java's
+/// RowKind.fromShortString() parses it: '+I', '-U', '+U' or '-D' in any
+/// capitalization. Throws a user error for other values.
+PaimonRowKind paimonRowKindFromShortString(std::string_view value);
+
 /// Returns true for the kinds that withdraw a row, UPDATE_BEFORE and DELETE,
 /// as Paimon Java's RowKind.isRetract() does.
 constexpr bool isRetract(PaimonRowKind kind) {

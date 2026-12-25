@@ -267,6 +267,7 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     std::unordered_map<std::string, int32_t> timestampPrecisions{};
     std::unordered_map<std::string, int32_t> charLengths{};
     std::vector<std::string> partitionKeys{};
+    std::vector<std::string> primaryKeys{};
     std::unordered_map<std::string, std::string> options{};
     bool overwrite{false};
     std::shared_ptr<const PaimonWriteRestore> restore{};
@@ -368,7 +369,7 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         std::move(timestampPrecisions),
         args.charLengths,
         args.partitionKeys,
-        /*primaryKeys=*/std::vector<std::string>{},
+        args.primaryKeys,
         args.options,
         args.overwrite,
         args.restore);
@@ -561,25 +562,31 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     };
   }
 
-  // Compares the value statistics of 'file' with those of a fixture: the hex
-  // of the serialized minimum and maximum BinaryRows, the null counts and the
-  // columns.
-  static void assertValueStats(
-      const PaimonCommitMessage::DataFile& file,
+  // Compares 'stats' with the statistics of a fixture: the hex of the
+  // serialized minimum and maximum BinaryRows, and the null counts.
+  static void assertStats(
+      const PaimonCommitMessage::Stats& stats,
       const folly::dynamic& expected) {
     EXPECT_EQ(
-        folly::hexlify(file.valueStats.minValues),
-        expected.at("minValues").asString());
+        folly::hexlify(stats.minValues), expected.at("minValues").asString());
     EXPECT_EQ(
-        folly::hexlify(file.valueStats.maxValues),
-        expected.at("maxValues").asString());
+        folly::hexlify(stats.maxValues), expected.at("maxValues").asString());
     std::vector<std::optional<int64_t>> nullCounts;
     for (const auto& nullCount : expected.at("nullCounts")) {
       nullCounts.emplace_back(
           nullCount.isNull() ? std::nullopt
                              : std::optional<int64_t>(nullCount.asInt()));
     }
-    EXPECT_EQ(file.valueStats.nullCounts, nullCounts);
+    EXPECT_EQ(stats.nullCounts, nullCounts);
+  }
+
+  // Compares the value statistics of 'file' with those of a fixture: the hex
+  // of the serialized minimum and maximum BinaryRows, the null counts and the
+  // columns.
+  static void assertValueStats(
+      const PaimonCommitMessage::DataFile& file,
+      const folly::dynamic& expected) {
+    assertStats(file.valueStats, expected);
     std::optional<std::vector<std::string>> columns;
     if (!expected.at("valueStatsCols").isNull()) {
       columns.emplace();
@@ -814,6 +821,96 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         });
   }
 
+  // Returns the columns of the tables of the primary-key cases of the
+  // fixtures, whose primary key is (name, id).
+  static RowTypePtr primaryKeyTableType() {
+    return ROW({
+        {"id", BIGINT()},
+        {"name", VARCHAR()},
+        {"seq", BIGINT()},
+        {"v", INTEGER()},
+        {"price", DOUBLE()},
+        {"tag", VARCHAR()},
+        {"kind", VARCHAR()},
+    });
+  }
+
+  // Returns column 'column' of 'rows' of a fixture, JSON arrays of numbers,
+  // strings and nulls, as a vector of 'type'.
+  template <typename T>
+  VectorPtr makeFixtureColumn(
+      const folly::dynamic& rows,
+      column_index_t column,
+      const TypePtr& type) {
+    std::vector<std::optional<T>> values;
+    for (const auto& row : rows) {
+      const auto& value = row[column];
+      if (value.isNull()) {
+        values.emplace_back(std::nullopt);
+      } else if constexpr (std::is_same_v<T, std::string>) {
+        values.emplace_back(value.asString());
+      } else if constexpr (std::is_floating_point_v<T>) {
+        values.emplace_back(value.asDouble());
+      } else {
+        values.emplace_back(static_cast<T>(value.asInt()));
+      }
+    }
+    return makeNullableFlatVector<T>(values, type);
+  }
+
+  // Returns 'rows' of a fixture, JSON arrays of the values of the columns
+  // 'rowType' in order, which are TINYINT, INTEGER, BIGINT, DOUBLE and
+  // VARCHAR columns.
+  RowVectorPtr makeFixtureRows(
+      const RowTypePtr& rowType,
+      const folly::dynamic& rows) {
+    std::vector<VectorPtr> columns;
+    for (column_index_t i = 0; i < rowType->size(); ++i) {
+      const auto& type = rowType->childAt(i);
+      switch (type->kind()) {
+        case TypeKind::TINYINT:
+          columns.emplace_back(makeFixtureColumn<int8_t>(rows, i, type));
+          break;
+        case TypeKind::INTEGER:
+          columns.emplace_back(makeFixtureColumn<int32_t>(rows, i, type));
+          break;
+        case TypeKind::BIGINT:
+          columns.emplace_back(makeFixtureColumn<int64_t>(rows, i, type));
+          break;
+        case TypeKind::DOUBLE:
+          columns.emplace_back(makeFixtureColumn<double>(rows, i, type));
+          break;
+        case TypeKind::VARCHAR:
+          columns.emplace_back(makeFixtureColumn<std::string>(rows, i, type));
+          break;
+        default:
+          VELOX_UNREACHABLE("Fixtures have no values of: {}", type->toString());
+      }
+    }
+    return makeRowVector(rowType->names(), columns);
+  }
+
+  // Reads the rows of the data file 'path' of 'format' as the columns
+  // 'rowType', which the reader matches with the columns of the file by their
+  // field IDs 'fieldIds'.
+  RowVectorPtr readDataFile(
+      const std::string& path,
+      dwio::common::FileFormat format,
+      const RowTypePtr& rowType,
+      const std::vector<PaimonFieldId>& fieldIds) {
+    const auto split =
+        PaimonConnectorSplitBuilder(
+            kPaimonConnectorId,
+            /*snapshotId=*/1,
+            PaimonTableType::kAppendOnly)
+            .addFile(path, format, std::filesystem::file_size(path))
+            .build();
+    return exec::test::AssertQueryBuilder(
+               scanPlan(/*schemaId=*/3, rowType, fieldIds))
+        .split(split)
+        .copyResults(pool());
+  }
+
   // Writes 'batches' with a sink of the connector and returns the commit
   // messages with the paths of the data files.
   Written write(
@@ -862,28 +959,27 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     return written;
   }
 
-  // Reads the data files of 'written' back through the Paimon connector and
-  // compares them with 'expected'.
-  void assertReadBack(
-      const Written& written,
-      const std::vector<RowVectorPtr>& expected) {
-    const auto& handle = *written.handle;
-    const auto& rowType = handle.rowType();
+  // Returns a plan that scans the columns 'rowType' of an append-only table
+  // with the field IDs 'fieldIds' through the Paimon connector.
+  static core::PlanNodePtr scanPlan(
+      int64_t schemaId,
+      const RowTypePtr& rowType,
+      const std::vector<PaimonFieldId>& fieldIds) {
     connector::ColumnHandleMap assignments;
     for (column_index_t i = 0; i < rowType->size(); ++i) {
       const auto& name = rowType->nameOf(i);
       assignments[name] = std::make_shared<PaimonColumnHandle>(
           name,
-          handle.fieldIds()[i].id,
+          fieldIds[i].id,
           connector::FileColumnHandle::ColumnType::kRegular,
           rowType->childAt(i));
     }
     const auto tableHandle = std::make_shared<PaimonTableHandle>(
         kPaimonConnectorId,
         "paimon_table",
-        handle.schemaId(),
+        schemaId,
         rowType,
-        handle.fieldIds(),
+        fieldIds,
         PaimonTableType::kAppendOnly,
         /*partitionNames=*/std::vector<std::string>{},
         /*options=*/std::unordered_map<std::string, std::string>{},
@@ -893,14 +989,24 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         /*sampleRate=*/1.0,
         /*dbName=*/"",
         /*primaryKeys=*/std::vector<std::string>{});
-    const auto plan = exec::test::PlanBuilder()
-                          .startTableScan()
-                          .connectorId(kPaimonConnectorId)
-                          .outputType(rowType)
-                          .tableHandle(tableHandle)
-                          .assignments(assignments)
-                          .endTableScan()
-                          .planNode();
+    return exec::test::PlanBuilder()
+        .startTableScan()
+        .connectorId(kPaimonConnectorId)
+        .outputType(rowType)
+        .tableHandle(tableHandle)
+        .assignments(assignments)
+        .endTableScan()
+        .planNode();
+  }
+
+  // Reads the data files of 'written' back through the Paimon connector and
+  // compares them with 'expected'.
+  void assertReadBack(
+      const Written& written,
+      const std::vector<RowVectorPtr>& expected) {
+    const auto& handle = *written.handle;
+    const auto plan =
+        scanPlan(handle.schemaId(), handle.rowType(), handle.fieldIds());
     std::vector<std::shared_ptr<connector::ConnectorSplit>> splits;
     for (const auto& message : written.messages) {
       for (const auto& file : message.dataIncrement.newFiles) {
@@ -921,6 +1027,76 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
             kPaimonConnectorId, PaimonConfig::kReadTimestampUnitSession, "9")
         .splits(splits)
         .assertResults(expected);
+  }
+
+  // Reads the data files of 'written', of a primary-key table with the table
+  // options 'options', back through the Paimon connector, which merges the
+  // rows of each key, and compares them with 'expected'.
+  void assertPrimaryKeyReadBack(
+      const Written& written,
+      const std::unordered_map<std::string, std::string>& options,
+      const std::vector<RowVectorPtr>& expected) {
+    const auto& handle = *written.handle;
+    const auto& rowType = handle.rowType();
+    connector::ColumnHandleMap assignments;
+    for (column_index_t i = 0; i < rowType->size(); ++i) {
+      const auto& name = rowType->nameOf(i);
+      assignments[name] = std::make_shared<PaimonColumnHandle>(
+          name,
+          handle.fieldIds()[i].id,
+          connector::FileColumnHandle::ColumnType::kRegular,
+          rowType->childAt(i));
+    }
+    const auto tableHandle = std::make_shared<PaimonTableHandle>(
+        kPaimonConnectorId,
+        "paimon_table",
+        handle.schemaId(),
+        rowType,
+        handle.fieldIds(),
+        PaimonTableType::kPrimaryKey,
+        /*partitionNames=*/std::vector<std::string>{},
+        options,
+        /*subfieldFilters=*/common::SubfieldFilters{},
+        /*remainingFilter=*/nullptr,
+        /*filterColumns=*/std::vector<connector::FileColumnHandlePtr>{},
+        /*sampleRate=*/1.0,
+        /*dbName=*/"",
+        handle.primaryKeys());
+    const auto plan = exec::test::PlanBuilder()
+                          .startTableScan()
+                          .connectorId(kPaimonConnectorId)
+                          .outputType(rowType)
+                          .tableHandle(tableHandle)
+                          .assignments(assignments)
+                          .endTableScan()
+                          .planNode();
+    std::vector<std::shared_ptr<connector::ConnectorSplit>> splits;
+    for (const auto& message : written.messages) {
+      // Merge reads check the row counts of the files.
+      std::vector<PaimonDataFile> dataFiles;
+      for (const auto& file : message.dataIncrement.newFiles) {
+        PaimonDataFile dataFile;
+        dataFile.path = written.paths.at(file.fileName);
+        dataFile.fileFormat = handle.writeOptions().fileFormat;
+        dataFile.size = static_cast<uint64_t>(file.fileSize);
+        dataFile.rowCount = static_cast<uint64_t>(file.rowCount);
+        dataFile.level = file.level;
+        dataFile.minSequenceNumber = file.minSequenceNumber;
+        dataFile.maxSequenceNumber = file.maxSequenceNumber;
+        dataFiles.emplace_back(std::move(dataFile));
+      }
+      splits.emplace_back(
+          std::make_shared<PaimonConnectorSplit>(
+              kPaimonConnectorId,
+              /*snapshotId=*/1,
+              PaimonTableType::kPrimaryKey,
+              dataFiles,
+              /*partitionKeys=*/
+              std::unordered_map<std::string, std::optional<std::string>>{},
+              message.bucket,
+              /*rawConvertible=*/false));
+    }
+    exec::test::AssertQueryBuilder(plan).splits(splits).assertResults(expected);
   }
 
   // Checks the fields of the data file metadata of 'file' that Paimon Java's
@@ -1838,6 +2014,484 @@ TEST_F(PaimonDataSinkTest, rotation) {
       EXPECT_THAT(names, testing::ElementsAre("data-<uuid>-0.parquet"));
     }
     assertReadBack(written, batches);
+  }
+}
+
+// Returns the columns of the data files of a table of the columns 'tableType'
+// with the primary key (name, id), with their field IDs: the _KEY_ columns of
+// the primary key unless 'thinMode', _SEQUENCE_NUMBER, _VALUE_KIND, and the
+// columns of the table with the field IDs of makeFieldIds().
+std::pair<RowTypePtr, std::vector<PaimonFieldId>> primaryKeyFileColumns(
+    const RowType& tableType,
+    bool thinMode) {
+  const auto tableFieldIds = makeFieldIds(tableType);
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  std::vector<PaimonFieldId> fieldIds;
+  if (!thinMode) {
+    for (const auto* key : {"name", "id"}) {
+      const auto index = tableType.getChildIdx(key);
+      names.emplace_back(fmt::format("_KEY_{}", key));
+      types.emplace_back(tableType.childAt(index));
+      fieldIds.push_back(
+          {PaimonSpecialFields::keyFieldId(tableFieldIds[index].id), {}});
+    }
+  }
+  names.emplace_back("_SEQUENCE_NUMBER");
+  types.emplace_back(BIGINT());
+  fieldIds.push_back({PaimonSpecialFields::kSequenceNumberFieldId, {}});
+  names.emplace_back("_VALUE_KIND");
+  types.emplace_back(TINYINT());
+  fieldIds.push_back({PaimonSpecialFields::kValueKindFieldId, {}});
+  for (column_index_t i = 0; i < tableType.size(); ++i) {
+    names.emplace_back(tableType.nameOf(i));
+    types.emplace_back(tableType.childAt(i));
+    fieldIds.emplace_back(tableFieldIds[i]);
+  }
+  return {ROW(std::move(names), std::move(types)), std::move(fieldIds)};
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
+  struct TestParam {
+    // Name of the fixture, which Paimon Java wrote with the options of the
+    // case. The Nimble cases compare with the Parquet fixtures of the same
+    // options, whose files take the same statistics.
+    std::string name;
+    std::unordered_map<std::string, std::string> options;
+    dwio::common::FileFormat format{dwio::common::FileFormat::PARQUET};
+
+    std::string debugString() const {
+      return fmt::format("name {}, format {}", name, format);
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {"pk_deduplicate",
+       {{"rowkind.field", "kind"},
+        {"file-index.bloom-filter.columns", "tag"},
+        {"file-index.bloom-filter.tag.items", "5"}}},
+#ifdef VELOX_ENABLE_NIMBLE
+      {"pk_deduplicate",
+       {{"file.format", "nimble"},
+        {"rowkind.field", "kind"},
+        {"file-index.bloom-filter.columns", "tag"},
+        {"file-index.bloom-filter.tag.items", "5"}},
+       dwio::common::FileFormat::NIMBLE},
+#endif
+      {"pk_first_row",
+       {{"merge-engine", "first-row"}, {"rowkind.field", "kind"}}},
+      {"pk_partial_update",
+       {{"merge-engine", "partial-update"},
+        {"partial-update.remove-record-on-delete", "true"},
+        {"rowkind.field", "kind"}}},
+      {"pk_partial_update_groups",
+       {{"merge-engine", "partial-update"},
+        {"fields.seq.sequence-group", "price,tag"},
+        {"rowkind.field", "kind"}}},
+      {"pk_aggregation",
+       {{"merge-engine", "aggregation"},
+        {"fields.v.aggregate-function", "sum"},
+        {"fields.price.aggregate-function", "max"},
+        {"fields.price.ignore-retract", "true"},
+        {"rowkind.field", "kind"}}},
+      {"pk_aggregation_remove_on_delete",
+       {{"merge-engine", "aggregation"},
+        {"fields.v.aggregate-function", "sum"},
+        {"aggregation.remove-record-on-delete", "true"},
+        {"rowkind.field", "kind"}}},
+      // Paimon Java sorts the rows of a key by ascending sequence fields when
+      // it writes them, whatever 'sequence.field.sort-order' says.
+      {"pk_sequence_field",
+       {{"sequence.field", "seq"},
+        {"sequence.field.sort-order", "descending"},
+        {"rowkind.field", "kind"}}},
+      {"pk_thin", {{"data-file.thin-mode", "true"}, {"rowkind.field", "kind"}}},
+      {"pk_ignore_delete",
+       {{"ignore-delete", "true"}, {"rowkind.field", "kind"}}},
+      {"pk_ignore_update_before",
+       {{"ignore-update-before", "true"}, {"rowkind.field", "kind"}}},
+      {"pk_first_columns",
+       {{"metadata.stats-mode", "full"},
+        {"metadata.stats-keep-first-n-columns", "2"},
+        {"rowkind.field", "kind"}}},
+#ifdef VELOX_ENABLE_NIMBLE
+      {"pk_first_columns",
+       {{"file.format", "nimble"},
+        {"metadata.stats-mode", "full"},
+        {"metadata.stats-keep-first-n-columns", "2"},
+        {"rowkind.field", "kind"}},
+       dwio::common::FileFormat::NIMBLE},
+#endif
+  };
+  const auto tableType = primaryKeyTableType();
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    auto options = testData.options;
+    options["bucket"] = "1";
+    const auto handle = makeHandle({
+        .rowType = tableType,
+        .primaryKeys = {"name", "id"},
+        .options = options,
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    const auto& expected = fixture(testData.name);
+    const auto written =
+        write(handle, {makeFixtureRows(tableType, expected.at("input"))});
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& message = written.messages[0];
+    EXPECT_EQ(message.bucket, 0);
+    EXPECT_EQ(message.totalBuckets, 1);
+    EXPECT_THAT(message.dataIncrement.changelogFiles, testing::IsEmpty());
+    const auto& files = message.dataIncrement.newFiles;
+    const auto& expectedFiles = expected.at("files");
+    ASSERT_EQ(files.size(), expectedFiles.size());
+    const bool thinMode = options.contains("data-file.thin-mode");
+    const auto [fileType, fileFieldIds] =
+        primaryKeyFileColumns(*tableType, thinMode);
+    // The rows of the files as Paimon Java reads them: their sequence numbers,
+    // row kinds and columns.
+    std::vector<std::string> rowNames{"_SEQUENCE_NUMBER", "_VALUE_KIND"};
+    std::vector<TypePtr> rowTypes{BIGINT(), TINYINT()};
+    for (column_index_t i = 0; i < tableType->size(); ++i) {
+      rowNames.emplace_back(tableType->nameOf(i));
+      rowTypes.emplace_back(tableType->childAt(i));
+    }
+    const auto rowType = ROW(rowNames, rowTypes);
+    std::vector<RowVectorPtr> readBack;
+    for (size_t i = 0; i < files.size(); ++i) {
+      const auto& file = files[i];
+      const auto& expectedFile = expectedFiles[i];
+      SCOPED_TRACE(file.fileName);
+      auto expectedName = expectedFile.at("fileName").asString();
+      if (testData.format == dwio::common::FileFormat::NIMBLE) {
+        expectedName.replace(
+            expectedName.rfind('.'), std::string::npos, ".nimble");
+      }
+      EXPECT_EQ(maskUuid(file.fileName), expectedName);
+      EXPECT_EQ(file.rowCount, expectedFile.at("rowCount").asInt());
+      EXPECT_EQ(
+          folly::hexlify(file.minKey), expectedFile.at("minKey").asString());
+      EXPECT_EQ(
+          folly::hexlify(file.maxKey), expectedFile.at("maxKey").asString());
+      assertStats(file.keyStats, expectedFile.at("keyStats"));
+      assertValueStats(file, expectedFile);
+      EXPECT_EQ(
+          file.minSequenceNumber, expectedFile.at("minSequenceNumber").asInt());
+      EXPECT_EQ(
+          file.maxSequenceNumber, expectedFile.at("maxSequenceNumber").asInt());
+      EXPECT_EQ(file.deleteRowCount, expectedFile.at("deleteRowCount").asInt());
+      EXPECT_EQ(file.level, expectedFile.at("level").asInt());
+      EXPECT_EQ(file.fileSource, PaimonDataFile::Source::kAppend);
+      EXPECT_EQ(file.schemaId, 3);
+      EXPECT_THAT(file.extraFiles, testing::IsEmpty());
+      const auto& embeddedIndex = expectedFile.at("embeddedIndex");
+      EXPECT_EQ(
+          file.embeddedIndex.has_value()
+              ? std::optional<std::string>(folly::hexlify(*file.embeddedIndex))
+              : std::nullopt,
+          embeddedIndex.isNull()
+              ? std::nullopt
+              : std::optional<std::string>(embeddedIndex.asString()));
+      EXPECT_EQ(
+          file.fileSize,
+          std::filesystem::file_size(written.paths.at(file.fileName)));
+
+      const auto fileRows = readDataFile(
+          written.paths.at(file.fileName),
+          testData.format,
+          fileType,
+          fileFieldIds);
+      std::vector<VectorPtr> columns;
+      columns.reserve(rowNames.size());
+      for (const auto& name : rowNames) {
+        columns.emplace_back(fileRows->childAt(name));
+      }
+      velox::test::assertEqualVectors(
+          makeFixtureRows(rowType, expectedFile.at("rows")),
+          makeRowVector(rowNames, columns));
+      // The _KEY_ columns copy the primary key columns.
+      if (!thinMode) {
+        velox::test::assertEqualVectors(
+            fileRows->childAt("name"), fileRows->childAt("_KEY_name"));
+        velox::test::assertEqualVectors(
+            fileRows->childAt("id"), fileRows->childAt("_KEY_id"));
+      }
+      // A merge read keeps the INSERT and UPDATE_AFTER rows of the files,
+      // which have one row per key.
+      std::vector<vector_size_t> kept;
+      const auto* kinds =
+          fileRows->childAt("_VALUE_KIND")->asFlatVector<int8_t>();
+      for (vector_size_t row = 0; row < fileRows->size(); ++row) {
+        const auto kind = paimonRowKindFromValue(kinds->valueAt(row));
+        if (kind == PaimonRowKind::kInsert ||
+            kind == PaimonRowKind::kUpdateAfter) {
+          kept.push_back(row);
+        }
+      }
+      std::vector<VectorPtr> tableColumns;
+      tableColumns.reserve(tableType->size());
+      for (const auto& name : tableType->names()) {
+        tableColumns.emplace_back(fileRows->childAt(name));
+      }
+      const auto tableRows = makeRowVector(tableType->names(), tableColumns);
+      const auto numKept = static_cast<vector_size_t>(kept.size());
+      auto keptRows = std::static_pointer_cast<RowVector>(
+          BaseVector::create(tableType, numKept, pool()));
+      for (vector_size_t j = 0; j < numKept; ++j) {
+        keptRows->copy(tableRows.get(), j, kept[j], 1);
+      }
+      readBack.emplace_back(std::move(keptRows));
+    }
+    assertPrimaryKeyReadBack(written, options, readBack);
+  }
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeySequenceNumbers) {
+  // The rows of a restored bucket take the sequence numbers after the largest
+  // existing one, 41, in the order of the rows over the batches. A merged row
+  // takes that of the last row of its key.
+  const auto restore = std::make_shared<RecordingWriteRestore>(
+      PaimonWriteRestore::Bucket{.totalBuckets = 1, .maxSequenceNumber = 41});
+  const auto tableType = primaryKeyTableType();
+  const auto handle = makeHandle({
+      .rowType = tableType,
+      .primaryKeys = {"name", "id"},
+      .options = {{"bucket", "1"}},
+      .restore = restore,
+  });
+  const auto makeBatch = [&](const std::vector<int64_t>& ids,
+                             const std::vector<int32_t>& values) {
+    const auto numRows = static_cast<vector_size_t>(ids.size());
+    return makeRowVector(
+        tableType->names(),
+        {
+            makeFlatVector<int64_t>(ids),
+            makeConstant<std::string>("a", numRows),
+            makeNullConstant(TypeKind::BIGINT, numRows),
+            makeFlatVector<int32_t>(values),
+            makeNullConstant(TypeKind::DOUBLE, numRows),
+            makeNullConstant(TypeKind::VARCHAR, numRows),
+            makeConstant<std::string>("+I", numRows),
+        });
+  };
+  const auto written =
+      write(handle, {makeBatch({1, 2}, {10, 20}), makeBatch({1}, {30})});
+  ASSERT_EQ(written.messages.size(), 1);
+  EXPECT_THAT(
+      sequenceNumbers(written.messages[0]),
+      testing::ElementsAre(std::pair<int64_t, int64_t>{43, 44}));
+  EXPECT_THAT(
+      restore->requests(),
+      testing::ElementsAre(
+          RecordingWriteRestore::Request{
+              std::string(PaimonBinaryWriter::row(0).complete()), 0}));
+  const auto& file = written.messages[0].dataIncrement.newFiles[0];
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto fileRows = readDataFile(
+      written.paths.at(file.fileName),
+      dwio::common::FileFormat::PARQUET,
+      fileType,
+      fileFieldIds);
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({44, 43}), fileRows->childAt("_SEQUENCE_NUMBER"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int32_t>({30, 20}), fileRows->childAt("v"));
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyWriteBuffer) {
+  // Rows that take 'write-buffer-size' go to a data file before the next
+  // batch, so a write buffer of a byte writes a data file per batch, and a
+  // key in two batches has a row in each file.
+  const auto tableType = primaryKeyTableType();
+  const auto handle = makeHandle({
+      .rowType = tableType,
+      .primaryKeys = {"name", "id"},
+      .options = {{"bucket", "1"}, {"write-buffer-size", "1 b"}},
+      .restore =
+          std::make_shared<RecordingWriteRestore>(PaimonWriteRestore::Bucket{}),
+  });
+  const auto makeBatch = [&](const std::vector<std::string>& names) {
+    const auto numRows = static_cast<vector_size_t>(names.size());
+    return makeRowVector(
+        tableType->names(),
+        {
+            makeConstant<int64_t>(1, numRows),
+            makeFlatVector<std::string>(names),
+            makeNullConstant(TypeKind::BIGINT, numRows),
+            makeConstant<int32_t>(0, numRows),
+            makeNullConstant(TypeKind::DOUBLE, numRows),
+            makeNullConstant(TypeKind::VARCHAR, numRows),
+            makeConstant<std::string>("+I", numRows),
+        });
+  };
+  const auto written =
+      write(handle, {makeBatch({"b", "a"}), makeBatch({"c", "a"})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& files = written.messages[0].dataIncrement.newFiles;
+  std::vector<std::string> names;
+  names.reserve(files.size());
+  for (const auto& file : files) {
+    names.emplace_back(maskUuid(file.fileName));
+  }
+  EXPECT_THAT(
+      names,
+      testing::ElementsAre("data-<uuid>-0.parquet", "data-<uuid>-1.parquet"));
+  EXPECT_THAT(
+      sequenceNumbers(written.messages[0]),
+      testing::ElementsAre(
+          std::pair<int64_t, int64_t>{0, 1},
+          std::pair<int64_t, int64_t>{2, 3}));
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const std::vector<std::vector<std::string>> expectedNames = {
+      {"a", "b"}, {"a", "c"}};
+  for (size_t i = 0; i < files.size(); ++i) {
+    const auto fileRows = readDataFile(
+        written.paths.at(files[i].fileName),
+        dwio::common::FileFormat::PARQUET,
+        fileType,
+        fileFieldIds);
+    velox::test::assertEqualVectors(
+        makeFlatVector<std::string>(expectedNames[i]),
+        fileRows->childAt("name"));
+  }
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyRollover) {
+  // The merged rows of a flush go to the data files in batches of 1,024 rows,
+  // and a file rolls over at 'target-file-size' after a batch. Each file then
+  // has a range of keys after those of the file before.
+  for (const auto* targetFileSize : {"1 b", "128 mb"}) {
+    SCOPED_TRACE(targetFileSize);
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto tableType = primaryKeyTableType();
+    const auto handle = makeHandle({
+        .rowType = tableType,
+        .primaryKeys = {"name", "id"},
+        .options = {{"bucket", "1"}, {"target-file-size", targetFileSize}},
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    constexpr vector_size_t kNumRows{2'500};
+    const auto batch = makeRowVector(
+        tableType->names(),
+        {
+            makeFlatVector<int64_t>(
+                kNumRows, [](auto row) { return kNumRows - row; }),
+            makeConstant<std::string>("a", kNumRows),
+            makeNullConstant(TypeKind::BIGINT, kNumRows),
+            makeFlatVector<int32_t>(kNumRows, [](auto row) { return row; }),
+            makeNullConstant(TypeKind::DOUBLE, kNumRows),
+            makeNullConstant(TypeKind::VARCHAR, kNumRows),
+            makeConstant<std::string>("+I", kNumRows),
+        });
+    const auto written = write(handle, {batch});
+    ASSERT_EQ(written.messages.size(), 1);
+    std::vector<int64_t> rowCounts;
+    std::vector<std::string> minKeys;
+    for (const auto& file : written.messages[0].dataIncrement.newFiles) {
+      rowCounts.push_back(file.rowCount);
+      minKeys.emplace_back(file.minKey);
+    }
+    if (std::string_view(targetFileSize) == "1 b") {
+      EXPECT_THAT(rowCounts, testing::ElementsAre(1'024, 1'024, 452));
+    } else {
+      EXPECT_THAT(rowCounts, testing::ElementsAre(kNumRows));
+    }
+    // The keys of a file are (a, id) with ids from 1 up.
+    auto key = PaimonBinaryWriter::row(2);
+    for (size_t i = 0; i < minKeys.size(); ++i) {
+      key.reset();
+      key.writeBinary(0, "a");
+      key.writeLong(1, static_cast<int64_t>(i * 1'024 + 1));
+      EXPECT_EQ(minKeys[i], PaimonBinaryRow::serialize(2, key.complete()));
+    }
+    assertPrimaryKeyReadBack(written, {{"bucket", "1"}}, {batch});
+  }
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyErrors) {
+  const auto tableType = primaryKeyTableType();
+  const auto makeBatch =
+      [&](const std::vector<std::optional<std::string>>& names,
+          const std::vector<std::optional<std::string>>& kinds) {
+        const auto numRows = static_cast<vector_size_t>(names.size());
+        return makeRowVector(
+            tableType->names(),
+            {
+                makeConstant<int64_t>(1, numRows),
+                makeNullableFlatVector<std::string>(names),
+                makeNullConstant(TypeKind::BIGINT, numRows),
+                makeConstant<int32_t>(0, numRows),
+                makeNullConstant(TypeKind::DOUBLE, numRows),
+                makeNullConstant(TypeKind::VARCHAR, numRows),
+                makeNullableFlatVector<std::string>(kinds),
+            });
+      };
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    RowVectorPtr batch;
+    std::string error;
+
+    std::string debugString() const {
+      return error;
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      // Paimon Java checks the rows of a key against its merge engine only when
+      // they meet in the write buffer.
+      {{{"merge-engine", "first-row"}, {"rowkind.field", "kind"}},
+       makeBatch({"a", "a"}, {"+I", "-D"}),
+       "Paimon first-row table cannot merge a DELETE or UPDATE_BEFORE row "
+       "unless 'ignore-delete' is true"},
+      {{{"merge-engine", "partial-update"}, {"rowkind.field", "kind"}},
+       makeBatch({"a", "a"}, {"+I", "-U"}),
+       "Paimon partial-update table cannot merge a DELETE or UPDATE_BEFORE "
+       "row"},
+      {{{"rowkind.field", "kind"}},
+       makeBatch({"a", std::nullopt}, {"+I", "+I"}),
+       "Paimon primary key column must not be null: name"},
+      {{{"rowkind.field", "kind"}},
+       makeBatch({"a"}, {"+X"}),
+       "Paimon row kind must be +I, -U, +U or -D: +X"},
+      {{{"rowkind.field", "kind"}},
+       makeBatch({"a"}, {std::nullopt}),
+       "Paimon row kind column must not be null: kind"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    auto options = testData.options;
+    options["bucket"] = "1";
+    const auto handle = makeHandle({
+        .rowType = tableType,
+        .primaryKeys = {"name", "id"},
+        .options = options,
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    VELOX_ASSERT_THROW(write(handle, {testData.batch}), testData.error);
+  }
+  // Lone DELETE and UPDATE_BEFORE rows of their keys pass the merge engine by,
+  // as in Paimon Java, and count as deleted rows.
+  {
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto handle = makeHandle({
+        .rowType = tableType,
+        .primaryKeys = {"name", "id"},
+        .options =
+            {{"bucket", "1"},
+             {"merge-engine", "first-row"},
+             {"rowkind.field", "kind"}},
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    const auto written =
+        write(handle, {makeBatch({"a", "b", "c"}, {"+I", "-D", "-U"})});
+    ASSERT_EQ(written.messages.size(), 1);
+    EXPECT_EQ(written.messages[0].dataIncrement.newFiles[0].deleteRowCount, 2);
   }
 }
 

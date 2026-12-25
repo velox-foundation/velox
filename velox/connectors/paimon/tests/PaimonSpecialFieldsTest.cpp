@@ -98,6 +98,9 @@ TEST(PaimonSpecialFieldsTest, columnNames) {
   EXPECT_EQ(PaimonSpecialFields::kKeyColumnPrefix, "_KEY_");
   EXPECT_EQ(PaimonSpecialFields::kSequenceNumberColumn, "_SEQUENCE_NUMBER");
   EXPECT_EQ(PaimonSpecialFields::kValueKindColumn, "_VALUE_KIND");
+  EXPECT_EQ(PaimonSpecialFields::kRowIdColumn, "_ROW_ID");
+  EXPECT_EQ(PaimonSpecialFields::kLevelColumn, "_LEVEL");
+  EXPECT_EQ(PaimonSpecialFields::kRowKindColumn, "rowkind");
 }
 
 TEST(PaimonSpecialFieldsTest, primitives) {
