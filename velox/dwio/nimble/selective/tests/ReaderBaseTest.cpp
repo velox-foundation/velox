@@ -1032,7 +1032,11 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   EXPECT_EQ(
       alphabet->physicalValueAt<int32_t>(1),
       std::numeric_limits<int32_t>::max());
-  EXPECT_FALSE(streams.dictionaryAlphabetLoader(sharedStreamId));
+  // The stripe's cache keeps the entry, so a second request shares the
+  // alphabet already built.
+  auto secondLoader = streams.dictionaryAlphabetLoader(sharedStreamId);
+  ASSERT_TRUE(secondLoader);
+  EXPECT_EQ(secondLoader(), alphabet);
 
   auto plainLoader = streams.dictionaryAlphabetLoader(plainStreamId);
   EXPECT_FALSE(plainLoader);

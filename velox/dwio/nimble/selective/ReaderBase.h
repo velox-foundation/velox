@@ -31,6 +31,7 @@
 #include "velox/dwio/nimble/index/ClusterIndex.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
+#include "velox/dwio/nimble/tablet/StripeDictionaryCache.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 
@@ -314,7 +315,7 @@ class StripeStreams {
   void setStripe(int stripe) {
     stripe_ = stripe;
     lazyInput_.reset();
-    dictionaryInputs_.clear();
+    dictionaryCache_.clear();
     prefetchedStripe_.reset();
     enqueuedStreamIds_.clear();
     // Keep previous stripe's shared_ptrs (StripeGroup, ChunkStatsGroup)
@@ -385,14 +386,6 @@ class StripeStreams {
   DictionaryAlphabetLoader dictionaryAlphabetLoader(uint32_t valueStreamId);
 
  private:
-  struct DictionaryInput {
-    // Enqueued stripe dictionary stream held until its alphabet is first
-    // requested.
-    std::unique_ptr<velox::dwio::common::SeekableInputStream> input;
-    // Serialized byte length of the dictionary stream.
-    uint64_t size{};
-  };
-
   std::optional<velox::common::Region> streamRegion(uint32_t streamId) const;
 
   // Enqueues on 'input' the stripe dictionary stream used by 'valueStreamId',
@@ -402,8 +395,16 @@ class StripeStreams {
       velox::dwio::common::BufferedInput& input);
 
   // Moves the read-ahead stripe dictionary stream used by 'valueStreamId'
-  // into 'dictionaryInputs_'. Returns false if there is none.
+  // into 'dictionaryCache_'. Returns false if there is none.
   bool takePrefetchedDictionary(uint32_t valueStreamId);
+
+  // Registers in 'dictionaryCache_' the stripe dictionary stream
+  // 'dictionaryStreamId', whose alphabet is built from 'dictionaryInput' on
+  // first use.
+  void registerDictionary(
+      uint32_t dictionaryStreamId,
+      std::unique_ptr<velox::dwio::common::SeekableInputStream> dictionaryInput,
+      uint64_t size);
 
   const std::shared_ptr<ReaderBase> readerBase_;
 
@@ -413,8 +414,9 @@ class StripeStreams {
   // guarded by the numReads_ version check.
   std::unique_ptr<LazyInput> lazyInput_;
   std::optional<StripeIdentifier> stripeIdentifier_;
-  // Inputs awaiting alphabet creation, keyed by projected value stream ID.
-  folly::F14FastMap<uint32_t, DictionaryInput> dictionaryInputs_;
+  // The stripe's dictionary streams, each enqueued once even when several
+  // value streams share it.
+  StripeDictionaryCache dictionaryCache_;
   // The current stripe's read-ahead streams, if any.
   std::shared_ptr<PrefetchedStripe> prefetchedStripe_;
   // Eager stream IDs enqueued for the current stripe.

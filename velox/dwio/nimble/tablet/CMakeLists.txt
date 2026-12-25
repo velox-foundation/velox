@@ -236,6 +236,8 @@ add_library(
   FileLayout.cpp
   SharedDictionaryReader.cpp
   SharedDictionaryReader.h
+  StripeDictionaryCache.cpp
+  StripeDictionaryCache.h
   StripeGroup.cpp
   TabletReader.cpp
   TabletReader.h
@@ -253,6 +255,7 @@ target_link_libraries(
     nimble_cluster_index_fb
     nimble_chunk_stats_fb
     nimble_hash_index_fb
+  PRIVATE velox_cached_factory velox_simple_lru_cache
 )
 
 add_library(nimble_tablet_reader_cache TabletReaderCache.cpp TabletReaderCache.h)

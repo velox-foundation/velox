@@ -1327,6 +1327,46 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionaryStringColumn) {
   }
 }
 
+// A flat map whose keys share one stripe dictionary binds every key's value
+// stream to the same alphabet stream, so the reader enqueues and builds that
+// alphabet once for all keys rather than once per key.
+TEST_P(SelectiveNimbleReaderTest, flatMapKeysShareStripeDictionary) {
+  constexpr velox::vector_size_t kRowCount = 2'000;
+  static constexpr int32_t kNumKeys = 6;
+  static constexpr int32_t kDomainSize = 50;
+  for (const bool nullableData : {false, true}) {
+    SCOPED_TRACE(fmt::format("nullableData={}", nullableData));
+    velox::test::VectorMaker maker{pool()};
+    auto features = maker.mapVector<int64_t, int64_t>(
+        kRowCount,
+        [](auto /*row*/) { return kNumKeys; },
+        [](auto index) { return index % kNumKeys; },
+        [](auto index) {
+          return 1'000'003 * ((index * 7 + index / 13) % kDomainSize);
+        },
+        nullableData ? velox::test::VectorMaker::nullEvery(9) : nullptr);
+    auto input = maker.rowVector({"features"}, {features});
+
+    WriterOptions options;
+    test::configureSharedDictionarySelectionPolicy(options);
+    options.flatMapColumns.emplace("features", std::set<std::string>{});
+    options.experimentalSharedDictionaryEncoding =
+        SharedDictionaryEncodingConfig::builder()
+            .addCrossStreamDictionaryGroup({0}, SharedDictionaryScope::Stripe)
+            .build();
+
+    const auto file = test::createNimbleFile(*rootPool(), input, options);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*input->type());
+    auto readers = makeReaders(input, file, scanSpec);
+    validate(
+        *input,
+        *readers.rowReader,
+        /*batchSize=*/127,
+        [](auto /*row*/) { return true; });
+  }
+}
+
 TEST_P(SelectiveNimbleReaderTest, sharedDictionaryRandomizedSourcesAndStripes) {
   constexpr uint32_t kSeed{0x51A9D1C7};
   SCOPED_TRACE(fmt::format("seed={}", kSeed));
