@@ -2321,10 +2321,7 @@ CudfVectorPtr CudfGroupby::releaseAndResetBufferedResult() {
         RuntimeCounter(numOutputRows));
     lockedStats->addRuntimeStat(
         std::string(exec::HashAggregationStatNames::kFlushTimes),
-        RuntimeCounter(
-            1,
-            RuntimeCounter::Unit::kNone,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperator(1));
     lockedStats->addRuntimeStat(
         std::string(exec::HashAggregationStatNames::kPartialAggregationPct),
         RuntimeCounter(aggregationPct));

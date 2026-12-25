@@ -1734,16 +1734,10 @@ void RPCOperator::recordRuntimeStats() {
     auto snapshot = state_->operatorSnapshot();
     lockedStats->addRuntimeStat(
         RPCOperatorStatNames::kRpcCongestionWindowFinal,
-        RuntimeCounter(
-            snapshot.windowLimit,
-            RuntimeCounter::Unit::kNone,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperator(snapshot.windowLimit));
     lockedStats->addRuntimeStat(
         RPCOperatorStatNames::kRpcPeakInFlight,
-        RuntimeCounter(
-            snapshot.peakInFlight,
-            RuntimeCounter::Unit::kNone,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperator(snapshot.peakInFlight));
     if (snapshot.numShrinks > 0) {
       lockedStats->addRuntimeStat(
           RPCOperatorStatNames::kRpcCongestionShrinks,
@@ -1777,25 +1771,16 @@ void RPCOperator::recordRuntimeStats() {
     if (snapshot.baselineRttNs > 0) {
       lockedStats->addRuntimeStat(
           RPCOperatorStatNames::kRpcBaselineRttNanos,
-          RuntimeCounter(
-              snapshot.baselineRttNs,
-              RuntimeCounter::Unit::kNanos,
-              RuntimeCounter::AggregationKind::kPerOperator));
+          RuntimeCounter::perOperatorNanos(snapshot.baselineRttNs));
     }
 
     if (snapshot.numRttSamples > 0) {
       lockedStats->addRuntimeStat(
           RPCOperatorStatNames::kRpcRttMinWallNanos,
-          RuntimeCounter(
-              snapshot.rttMinNs,
-              RuntimeCounter::Unit::kNanos,
-              RuntimeCounter::AggregationKind::kPerOperator));
+          RuntimeCounter::perOperatorNanos(snapshot.rttMinNs));
       lockedStats->addRuntimeStat(
           RPCOperatorStatNames::kRpcRttMaxWallNanos,
-          RuntimeCounter(
-              snapshot.rttMaxNs,
-              RuntimeCounter::Unit::kNanos,
-              RuntimeCounter::AggregationKind::kPerOperator));
+          RuntimeCounter::perOperatorNanos(snapshot.rttMaxNs));
       lockedStats->addRuntimeStat(
           RPCOperatorStatNames::kRpcRttCount,
           RuntimeCounter(snapshot.numRttSamples));
@@ -1803,10 +1788,8 @@ void RPCOperator::recordRuntimeStats() {
 
     lockedStats->addRuntimeStat(
         RPCOperatorStatNames::kRpcStreamingMode,
-        RuntimeCounter(
-            snapshot.streamingMode == RPCStreamingMode::kBatch ? 1 : 0,
-            RuntimeCounter::Unit::kNone,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperator(
+            snapshot.streamingMode == RPCStreamingMode::kBatch ? 1 : 0));
   }
 
   if (numErrorsRateLimited_ > 0) {

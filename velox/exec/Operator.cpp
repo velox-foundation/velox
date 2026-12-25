@@ -416,12 +416,10 @@ void Operator::recordBlockingTime(uint64_t start, BlockingReason reason) {
   lockedStats->blockedWallNanos += wallNanos;
   lockedStats->addRuntimeStat(
       fmt::format("blocked{}WallNanos", blockReason),
-      RuntimeCounter(
-          wallNanos,
-          RuntimeCounter::Unit::kNanos,
-          RuntimeCounter::AggregationKind::kPerOperator));
+      RuntimeCounter::perOperatorNanos(wallNanos));
   lockedStats->addRuntimeStat(
-      fmt::format("blocked{}Times", blockReason), RuntimeCounter(1));
+      fmt::format("blocked{}Times", blockReason),
+      RuntimeCounter::perOperator(1));
 }
 
 void Operator::recordSpillStats() {

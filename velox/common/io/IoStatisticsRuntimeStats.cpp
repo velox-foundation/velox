@@ -87,13 +87,12 @@ void addIoLatencyMetric(
 void addIoStatsToRuntimeStats(
     IoStatistics& ioStats,
     std::string_view prefix,
+    AggregationKind aggregation,
     std::unordered_map<std::string, RuntimeMetric>& runtimeStats) {
   auto key = [&](std::string_view name) {
     return prefix.empty() ? std::string(name)
                           : fmt::format("{}.{}", prefix, name);
   };
-  const auto aggregation = prefix.empty() ? AggregationKind::kPerOperator
-                                          : AggregationKind::kPerEvent;
 
   addIoLatencyMetric(
       ioStats.queryThreadIoLatencyUs(),

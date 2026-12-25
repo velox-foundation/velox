@@ -23,6 +23,8 @@
 #include <string>
 #include <string_view>
 
+#include "velox/common/EnumDeclare.h"
+
 namespace facebook::velox {
 
 /// Converts unsigned bigint to signed, capping at int64_t max if overflow
@@ -34,9 +36,23 @@ inline int64_t saturateCast(uint64_t value) {
 
 struct RuntimeCounter {
   enum class Unit { kNone, kNanos, kBytes };
-  enum class AggregationKind { kPerEvent, kPerOperator };
+
+  /// How the values recorded for a metric are combined in operator stats.
+  enum class AggregationKind {
+    /// Each value is one event. The metric reports the sum, count, min and max
+    /// of all values, across events and drivers.
+    kPerEvent,
+    /// The values are parts of one total per operator. The values recorded by
+    /// a driver's operator are summed into one value, so the metric's count,
+    /// min and max are over drivers rather than events.
+    kPerOperator,
+  };
+
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(AggregationKind);
+
   int64_t value;
   Unit unit{Unit::kNone};
+  /// How the values of the metric are combined.
   AggregationKind aggregation{AggregationKind::kPerEvent};
 
   explicit RuntimeCounter(
@@ -44,8 +60,25 @@ struct RuntimeCounter {
       Unit _unit = Unit::kNone,
       AggregationKind _aggregation = AggregationKind::kPerEvent)
       : value(_value), unit(_unit), aggregation(_aggregation) {}
+
+  /// Returns a counter of 'value' aggregated per operator.
+  static RuntimeCounter perOperator(int64_t value) {
+    return RuntimeCounter(value, Unit::kNone, AggregationKind::kPerOperator);
+  }
+
+  /// Returns a counter of 'value' nanoseconds aggregated per operator.
+  static RuntimeCounter perOperatorNanos(int64_t value) {
+    return RuntimeCounter(value, Unit::kNanos, AggregationKind::kPerOperator);
+  }
+
+  /// Returns a counter of 'value' bytes aggregated per operator.
+  static RuntimeCounter perOperatorBytes(int64_t value) {
+    return RuntimeCounter(value, Unit::kBytes, AggregationKind::kPerOperator);
+  }
 };
 
+/// Declares a runtime metric: its name, the unit of its values, and how they
+/// are combined. Code that records the metric takes all three from here.
 struct RuntimeMetricDefinition {
   constexpr RuntimeMetricDefinition(
       std::string_view _name,
@@ -61,6 +94,7 @@ struct RuntimeMetricDefinition {
 struct RuntimeMetric {
   // Sum, min, max have the same unit, count has kNone.
   RuntimeCounter::Unit unit;
+  /// How the values of the metric are combined.
   RuntimeCounter::AggregationKind aggregation;
   int64_t sum{0};
   uint64_t count{0};
@@ -99,6 +133,11 @@ struct RuntimeMetric {
         count{_count},
         min{_min},
         max{_max} {}
+
+  /// Returns true if the metric's values are combined per operator.
+  bool isPerOperator() const {
+    return aggregation == RuntimeCounter::AggregationKind::kPerOperator;
+  }
 
   void addValue(int64_t value);
 
@@ -233,12 +272,4 @@ struct fmt::formatter<facebook::velox::RuntimeCounter::Unit> : formatter<int> {
   }
 };
 
-template <>
-struct fmt::formatter<facebook::velox::RuntimeCounter::AggregationKind>
-    : formatter<int> {
-  auto format(
-      facebook::velox::RuntimeCounter::AggregationKind kind,
-      format_context& ctx) const {
-    return formatter<int>::format(static_cast<int>(kind), ctx);
-  }
-};
+VELOX_EMBEDDED_ENUM_FORMATTER(facebook::velox::RuntimeCounter, AggregationKind);

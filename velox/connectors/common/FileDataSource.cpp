@@ -607,8 +607,13 @@ void FileDataSource::fireScanBatchCallback(core::ScanBatchEvent event) {
 std::unordered_map<std::string, RuntimeMetric>
 FileDataSource::getRuntimeStats() {
   auto res = runtimeStats_.toRuntimeMetricMap();
-  io::addIoStatsToRuntimeStats(*dataIoStats_, "", res);
-  io::addIoStatsToRuntimeStats(*metadataIoStats_, kMetadataPrefix, res);
+  io::addIoStatsToRuntimeStats(
+      *dataIoStats_, "", RuntimeCounter::AggregationKind::kPerOperator, res);
+  io::addIoStatsToRuntimeStats(
+      *metadataIoStats_,
+      kMetadataPrefix,
+      RuntimeCounter::AggregationKind::kPerEvent,
+      res);
   res.insert(
       {{std::string(Connector::kTotalRemainingFilterTime),
         RuntimeMetric(

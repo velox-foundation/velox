@@ -511,8 +511,7 @@ void setOperatorRuntimeStats(
 void aggregateOperatorRuntimeStats(
     std::unordered_map<std::string, RuntimeMetric>& stats) {
   for (auto& runtimeMetric : stats) {
-    if (runtimeMetric.second.aggregation ==
-        RuntimeCounter::AggregationKind::kPerOperator) {
+    if (runtimeMetric.second.isPerOperator()) {
       runtimeMetric.second.aggregate();
     }
   }

@@ -36,24 +36,15 @@ class LazyIoStatsRecorder {
     auto cpuDelta = timer_.elapsed();
     addThreadLocalRuntimeStat(
         LazyVector::kWallNanos,
-        RuntimeCounter(
-            cpuDelta.wallNanos,
-            RuntimeCounter::Unit::kNanos,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperatorNanos(cpuDelta.wallNanos));
     addThreadLocalRuntimeStat(
         LazyVector::kCpuNanos,
-        RuntimeCounter(
-            cpuDelta.cpuNanos,
-            RuntimeCounter::Unit::kNanos,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperatorNanos(cpuDelta.cpuNanos));
 
     if (*vector_) {
       addThreadLocalRuntimeStat(
           LazyVector::kInputBytes,
-          RuntimeCounter(
-              (*vector_)->estimateFlatSize(),
-              RuntimeCounter::Unit::kBytes,
-              RuntimeCounter::AggregationKind::kPerOperator));
+          RuntimeCounter::perOperatorBytes((*vector_)->estimateFlatSize()));
     }
   }
 

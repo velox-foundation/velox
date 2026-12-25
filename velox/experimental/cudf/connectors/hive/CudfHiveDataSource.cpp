@@ -1123,7 +1123,11 @@ CudfHiveDataSource::getRuntimeStats() {
     result.emplace(
         kCudfStatsTestedStrides, RuntimeMetric(cudfStatsTestedStrides_));
   }
-  io::addIoStatsToRuntimeStats(*ioStatistics_, "", result);
+  io::addIoStatsToRuntimeStats(
+      *ioStatistics_,
+      "",
+      RuntimeCounter::AggregationKind::kPerOperator,
+      result);
   if (const auto it = result.find(std::string(io::kStorageReadBytes));
       it != result.end()) {
     // Preserve the DWIO value before a ReadFile-layer value overrides it.

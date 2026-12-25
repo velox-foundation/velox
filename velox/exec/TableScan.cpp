@@ -231,10 +231,7 @@ RowVectorPtr TableScan::getOutput() {
       auto lockedStats = stats_.wlock();
       lockedStats->addRuntimeStat(
           std::string(TableScanStatNames::kDataSourceReadWallNanos),
-          RuntimeCounter(
-              ioTimeUs * 1'000,
-              RuntimeCounter::Unit::kNanos,
-              RuntimeCounter::AggregationKind::kPerOperator));
+          RuntimeCounter::perOperatorNanos(ioTimeUs * 1'000));
 
       if (!dataOptional.has_value()) {
         blockingReason_ = BlockingReason::kWaitForConnector;
@@ -294,19 +291,13 @@ RowVectorPtr TableScan::getOutput() {
       if (numPreloadedSplits_ > 0) {
         lockedStats->addRuntimeStat(
             std::string(TableScanStatNames::kPreloadedSplits),
-            RuntimeCounter(
-                numPreloadedSplits_,
-                RuntimeCounter::Unit::kNone,
-                RuntimeCounter::AggregationKind::kPerOperator));
+            RuntimeCounter::perOperator(numPreloadedSplits_));
         numPreloadedSplits_ = 0;
       }
       if (numReadyPreloadedSplits_ > 0) {
         lockedStats->addRuntimeStat(
             std::string(TableScanStatNames::kReadyPreloadedSplits),
-            RuntimeCounter(
-                numReadyPreloadedSplits_,
-                RuntimeCounter::Unit::kNone,
-                RuntimeCounter::AggregationKind::kPerOperator));
+            RuntimeCounter::perOperator(numReadyPreloadedSplits_));
         numReadyPreloadedSplits_ = 0;
       }
       copyConnectorRuntimeStatsLocked(dataSource_.get(), *lockedStats);
@@ -422,10 +413,7 @@ bool TableScan::getSplit() {
     auto preparedDataSource = connectorSplit->dataSource->move();
     stats_.wlock()->addRuntimeStat(
         std::string(TableScanStatNames::kWaitForPreloadSplitNanos),
-        RuntimeCounter(
-            moveWatch.elapsed().count(),
-            RuntimeCounter::Unit::kNanos,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperatorNanos(moveWatch.elapsed().count()));
     if (preparedDataSource == nullptr) {
       // There must be a cancellation.
       VELOX_CHECK(operatorCtx_->task()->isCancelled());
@@ -434,10 +422,8 @@ bool TableScan::getSplit() {
     }
     stats_.wlock()->addRuntimeStat(
         std::string(TableScanStatNames::kPreloadSplitPrepareTimeNanos),
-        RuntimeCounter(
-            connectorSplit->dataSource->prepareTiming().wallNanos,
-            RuntimeCounter::Unit::kNanos,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperatorNanos(
+            connectorSplit->dataSource->prepareTiming().wallNanos));
     dataSource_->setFromDataSource(std::move(preparedDataSource));
   } else {
     uint64_t addSplitTimeUs{0};
@@ -448,10 +434,7 @@ bool TableScan::getSplit() {
     }
     stats_.wlock()->addRuntimeStat(
         std::string(TableScanStatNames::kDataSourceAddSplitWallNanos),
-        RuntimeCounter(
-            addSplitTimeUs * 1'000,
-            RuntimeCounter::Unit::kNanos,
-            RuntimeCounter::AggregationKind::kPerOperator));
+        RuntimeCounter::perOperatorNanos(addSplitTimeUs * 1'000));
   }
   ++stats_.wlock()->numSplits;
   return true;

@@ -16,11 +16,30 @@
 
 #include <folly/ThreadLocal.h>
 
+#include "velox/common/EnumDefine.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/base/SuccinctPrinter.h"
 
 namespace facebook::velox {
+
+namespace {
+
+const auto& aggregationKindNames() {
+  using AggregationKind = RuntimeCounter::AggregationKind;
+  static const folly::F14FastMap<AggregationKind, std::string_view> kNames = {
+      {AggregationKind::kPerEvent, "PerEvent"},
+      {AggregationKind::kPerOperator, "PerOperator"},
+  };
+  return kNames;
+}
+
+} // namespace
+
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(
+    RuntimeCounter,
+    AggregationKind,
+    aggregationKindNames)
 
 void RuntimeMetric::addValue(int64_t value) {
   sum += value;

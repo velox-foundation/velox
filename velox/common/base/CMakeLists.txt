@@ -90,8 +90,14 @@ velox_add_library(
 
 velox_link_libraries(
   velox_common_base
-  PUBLIC velox_exception Folly::folly fmt::fmt xsimd
-  PRIVATE velox_caching velox_common_compression velox_process velox_test_util glog::glog
+  PUBLIC velox_enum_declare velox_exception Folly::folly fmt::fmt xsimd
+  PRIVATE
+    velox_enum_define
+    velox_caching
+    velox_common_compression
+    velox_process
+    velox_test_util
+    glog::glog
 )
 
 # Flex 2.6.5 and later declare a virtual yyFlexLexer::yyread() that
