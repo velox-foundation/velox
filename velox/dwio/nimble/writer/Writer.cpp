@@ -276,21 +276,7 @@ class WriterContext : public FieldWriterContext {
 
  private:
   static bool hasStripeDictionaryConfig(const WriterOptions& options) {
-    for (const auto& columnDictionary :
-         options.experimentalSharedDictionaryEncoding.columns) {
-      if (columnDictionary.dictionary.scope == SharedDictionaryScope::Stripe) {
-        return true;
-      }
-    }
-    for (const auto& flatMap :
-         options.experimentalSharedDictionaryEncoding.flatMaps) {
-      for (const auto& flatMapKey : flatMap.keys) {
-        if (flatMapKey.dictionary.scope == SharedDictionaryScope::Stripe) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return options.experimentalSharedDictionaryEncoding.hasStripeDictionary();
   }
 
   const WriterOptions options_;
@@ -1589,8 +1575,128 @@ struct DictionaryConfigs {
       flatMaps;
 };
 
-// Resolves shared dictionary configs to writer schema targets. Flat-map value
-// stream assignment is deferred until each configured key is materialized.
+// Rejects a shared dictionary on a value stream that targeted SubIntSplit
+// encoding already claims.
+void checkNoTargetedEncoding(
+    const detail::WriterContext& context,
+    uint32_t valueNodeId,
+    const std::string& fieldPath) {
+  NIMBLE_USER_CHECK(
+      !context.subIntSplitEncodingNodeIds().contains(valueNodeId),
+      "Targeted SubIntSplit and shared dictionary column '{}' resolve to the same "
+      "value stream (schema node {}).",
+      fieldPath,
+      valueNodeId);
+}
+
+// Rejects a provided dictionary that the writer would have to name: Stripe.
+// The builder rejects it too; this covers a config set on the struct directly.
+void checkProvidedScope(
+    const SharedDictionaryConfig& dictionary,
+    const std::string& fieldPath) {
+  NIMBLE_USER_CHECK_NE(
+      dictionary.scope,
+      SharedDictionaryScope::Stripe,
+      "Provided shared dictionary must not use stripe scope: {}.",
+      fieldPath);
+}
+
+// Records that 'valueNodeId' has a shared dictionary, rejecting a second one,
+// whether enabled or provided, on the same value stream.
+void recordDictionaryValueNode(
+    uint32_t valueNodeId,
+    const std::string& fieldPath,
+    folly::F14FastSet<uint32_t>& valueNodeIds) {
+  const bool inserted = valueNodeIds.insert(valueNodeId).second;
+  NIMBLE_USER_CHECK(
+      inserted,
+      "Shared dictionary '{}' configures value stream (schema node {}) that "
+      "another shared dictionary configuration already covers.",
+      fieldPath,
+      valueNodeId);
+}
+
+// Registers one enabled top-level column, found by exact name. Each eligible
+// value stream under it is given the intent to use a stripe dictionary, and
+// decides per stripe whether to keep it. A flat map registers its value node:
+// every key's value stream is created from that node, so keys that first
+// appear while writing are covered too. E.g. enabling 'features' as a flat map
+// with keys 10 and 20 gives each key's value stream its own dictionary.
+void collectEnabledColumn(
+    const TypeWithId& type,
+    const std::string& column,
+    const SharedDictionaryConfig& dictionary,
+    const detail::WriterContext& context,
+    folly::F14FastSet<uint32_t>& valueNodeIds,
+    DictionaryConfigs& configs) {
+  NIMBLE_USER_CHECK(
+      type.type()->asRow().containsChild(column),
+      "Shared dictionary column is not in the writer schema: {}.",
+      column);
+  const auto& columnType = *type.childByName(column);
+  // Hybrid FlatMap splits a column's values into one stream per group, while
+  // a shared dictionary configuration targets a single stream.
+  NIMBLE_USER_CHECK(
+      !context.hasHybridFlatMapNodeId(columnType.id()),
+      "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
+      column);
+  const auto& targetType = context.hasFlatMapNodeId(columnType.id())
+      ? *columnType.childAt(1)
+      : columnType;
+  const auto& valueType = resolveDictionaryValueType(targetType, column);
+  NIMBLE_USER_CHECK(
+      isSharedDictionaryLogicalType(*valueType.type()),
+      "Shared dictionary column '{}' must resolve to an integer or string "
+      "scalar, array element, or map value, got {}.",
+      column,
+      valueType.type()->toString());
+  const auto valueNodeId = static_cast<uint32_t>(valueType.id());
+  checkNoTargetedEncoding(context, valueNodeId, column);
+  recordDictionaryValueNode(valueNodeId, column, valueNodeIds);
+  configs.columns.emplace(static_cast<uint32_t>(targetType.id()), dictionary);
+}
+
+// Registers one path-addressed provided dictionary.
+void collectProvidedDictionary(
+    const TypeWithId& type,
+    const ProvidedDictionary& provided,
+    const detail::WriterContext& context,
+    folly::F14FastSet<uint32_t>& valueNodeIds,
+    folly::F14FastSet<uint32_t>& fileDictionaryIds,
+    DictionaryConfigs& configs) {
+  checkProvidedScope(provided.dictionary, provided.fieldPath);
+  const auto subfield = parseValueStreamSubfield(provided.fieldPath);
+  const auto& fieldType = resolveValueStreamSubfield(type, subfield);
+  // Hybrid FlatMap splits a column's values into one stream per group, while
+  // a shared dictionary configuration targets a single stream.
+  NIMBLE_USER_CHECK(
+      !context.hasHybridFlatMapNodeId(
+          type.childByName(subfield.baseName())->id()),
+      "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
+      provided.fieldPath);
+  const auto& valueType =
+      resolveDictionaryValueType(fieldType, provided.fieldPath);
+  const auto valueNodeId = static_cast<uint32_t>(valueType.id());
+  recordDictionaryValueNode(valueNodeId, provided.fieldPath, valueNodeIds);
+  NIMBLE_USER_CHECK(
+      isSharedDictionaryLogicalType(*valueType.type()),
+      "Provided shared dictionary '{}' must resolve to an integer or string "
+      "scalar, array element, or map value, got {}.",
+      provided.fieldPath,
+      valueType.type()->toString());
+  checkNoTargetedEncoding(context, valueNodeId, provided.fieldPath);
+  maybeAddFileDictionaryId(provided.dictionary, fileDictionaryIds);
+  const auto nodeId = static_cast<uint32_t>(fieldType.id());
+  const auto inserted =
+      configs.columns.emplace(nodeId, provided.dictionary).second;
+  NIMBLE_USER_CHECK(
+      inserted,
+      "Duplicate shared dictionary configuration for schema node {}.",
+      nodeId);
+}
+
+// Resolves shared dictionary configs to writer schema targets. Value streams of
+// flat-map keys are configured as each key is materialized.
 DictionaryConfigs collectDictionaryConfigs(
     const TypeWithId& type,
     const detail::WriterContext& context) {
@@ -1607,62 +1713,32 @@ DictionaryConfigs collectDictionaryConfigs(
       velox::TypeKind::ROW,
       "Shared dictionary encoding requires a row root type, got {}.",
       type.type()->toString());
-  folly::F14FastSet<uint32_t> fileDictionaryIds;
-  folly::F14FastSet<uint32_t> columnValueNodeIds;
-  configs.columns.reserve(dictionaryEncodingConfig.columns.size());
-  for (const auto& columnDictionary : dictionaryEncodingConfig.columns) {
-    const auto subfield = parseValueStreamSubfield(columnDictionary.fieldPath);
-    const auto& fieldType = resolveValueStreamSubfield(type, subfield);
 
-    // Hybrid FlatMap splits a column's values into one stream per group, while
-    // a shared dictionary configuration targets a single stream.
-    NIMBLE_USER_CHECK(
-        !context.hasHybridFlatMapNodeId(
-            type.childByName(subfield.baseName())->id()),
-        "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
-        columnDictionary.fieldPath);
-    const auto& valueType =
-        resolveDictionaryValueType(fieldType, columnDictionary.fieldPath);
-    const auto valueNodeId = static_cast<uint32_t>(valueType.id());
-    const auto insertedValueNode =
-        columnValueNodeIds.insert(valueNodeId).second;
-    NIMBLE_USER_CHECK(
-        insertedValueNode,
-        "Duplicate shared dictionary column configuration for schema value "
-        "node {}.",
-        valueNodeId);
-    NIMBLE_USER_CHECK(
-        isSharedDictionaryLogicalType(*valueType.type()),
-        "Shared dictionary column '{}' must resolve to an integer or string "
-        "scalar, array element, or map value, got {}.",
-        columnDictionary.fieldPath,
-        valueType.type()->toString());
-    NIMBLE_USER_CHECK(
-        !subIntSplitEncodingNodeIds.contains(valueNodeId),
-        "Targeted SubIntSplit and shared dictionary column '{}' resolve to the same "
-        "value stream (schema node {}).",
-        columnDictionary.fieldPath,
-        valueNodeId);
-    maybeAddFileDictionaryId(columnDictionary.dictionary, fileDictionaryIds);
-    const auto nodeId = static_cast<uint32_t>(fieldType.id());
-    const auto inserted =
-        configs.columns.emplace(nodeId, columnDictionary.dictionary).second;
-    NIMBLE_USER_CHECK(
-        inserted,
-        "Duplicate shared dictionary column configuration for schema node {}.",
-        nodeId);
+  configs.columns.reserve(
+      dictionaryEncodingConfig.columns.size() +
+      dictionaryEncodingConfig.provided.size());
+  folly::F14FastSet<uint32_t> valueNodeIds;
+  // The writer names an enabled column's dictionaries, so a column entry
+  // carries only the file-wide alphabet settings.
+  const SharedDictionaryConfig enabledDictionary{
+      .scope = SharedDictionaryScope::Stripe,
+      .alphabetEncodings = dictionaryEncodingConfig.alphabetEncodings,
+      .compressAlphabet = dictionaryEncodingConfig.compressAlphabet};
+  for (const auto& column : dictionaryEncodingConfig.columns) {
+    collectEnabledColumn(
+        type, column, enabledDictionary, context, valueNodeIds, configs);
   }
 
-  configs.flatMaps.reserve(dictionaryEncodingConfig.flatMaps.size());
-  for (const auto& flatMap : dictionaryEncodingConfig.flatMaps) {
-    const auto subfield = parseValueStreamSubfield(flatMap.fieldPath);
-    NIMBLE_USER_CHECK_EQ(
-        subfield.path().size(),
-        1,
-        "Shared dictionary flat-map path '{}' must be a top-level writer input "
-        "column.",
-        flatMap.fieldPath);
-    const auto& fieldType = resolveValueStreamSubfield(type, subfield);
+  folly::F14FastSet<uint32_t> fileDictionaryIds;
+  for (const auto& provided : dictionaryEncodingConfig.provided) {
+    collectProvidedDictionary(
+        type, provided, context, valueNodeIds, fileDictionaryIds, configs);
+  }
+
+  configs.flatMaps.reserve(dictionaryEncodingConfig.providedFlatMaps.size());
+  for (const auto& flatMap : dictionaryEncodingConfig.providedFlatMaps) {
+    const auto& fieldType = resolveValueStreamSubfield(
+        type, parseValueStreamSubfield(flatMap.fieldPath));
     NIMBLE_USER_CHECK_EQ(
         fieldType.type()->kind(),
         velox::TypeKind::MAP,
@@ -1675,10 +1751,16 @@ DictionaryConfigs collectDictionaryConfigs(
         flatMap.fieldPath);
 
     const auto nodeId = static_cast<uint32_t>(fieldType.id());
+    NIMBLE_USER_CHECK(
+        !configs.columns.contains(
+            static_cast<uint32_t>(fieldType.childAt(1)->id())),
+        "Flat-map column '{}' is both enabled and configured with provided "
+        "per-key dictionaries.",
+        flatMap.fieldPath);
     auto& flatMapKeys = configs.flatMaps[nodeId];
     const auto& mapValueType = *fieldType.childAt(1);
     for (const auto& flatMapKey : flatMap.keys) {
-      const auto& config = flatMapKey.dictionary;
+      checkProvidedScope(flatMapKey.dictionary, flatMap.fieldPath);
       if (!subIntSplitEncodingNodeIds.empty()) {
         const TypeWithId* configuredType = &mapValueType;
         if (!flatMapKey.valueSubfield.empty()) {
@@ -1699,10 +1781,11 @@ DictionaryConfigs collectDictionaryConfigs(
             flatMapKey.valueSubfield,
             valueType.id());
       }
-      maybeAddFileDictionaryId(config, fileDictionaryIds);
+      maybeAddFileDictionaryId(flatMapKey.dictionary, fileDictionaryIds);
       flatMapKeys[std::to_string(flatMapKey.key)].push_back(
           FlatmapEncodingLayoutContext::ValueDictionaryConfig{
-              .valueSubfield = flatMapKey.valueSubfield, .dictionary = config});
+              .valueSubfield = flatMapKey.valueSubfield,
+              .dictionary = flatMapKey.dictionary});
     }
   }
   return configs;

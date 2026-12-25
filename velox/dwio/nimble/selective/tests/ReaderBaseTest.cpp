@@ -39,6 +39,7 @@
 #include "velox/dwio/nimble/tablet/FileLayout.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 #include "velox/dwio/nimble/tests/HybridFlatMapGroup.h"
+#include "velox/dwio/nimble/tests/SharedDictionaryTestUtils.h"
 #include "velox/dwio/nimble/writer/BufferPolicy.h"
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
 #include "velox/dwio/nimble/writer/Writer.h"
@@ -337,13 +338,29 @@ class ReaderBaseTest : public ::testing::TestWithParam<CreationMode> {
           .createPolicy(dataType);
     };
     writerOptions.flatMapColumns.emplace("shared", std::set<std::string>{});
-    writerOptions.experimentalSharedDictionaryEncoding =
-        SharedDictionaryEncodingConfig::builder()
-            .addFlatmapValueDictionary(
-                "shared",
-                /*key=*/10,
-                SharedDictionaryConfig{.scope = scope})
-            .build();
+    auto builder = SharedDictionaryEncodingConfig::builder();
+    if (scope == SharedDictionaryScope::Stripe) {
+      builder.addColumn("shared");
+    } else {
+      // A File dictionary copies the caller's alphabet into the file, so it is
+      // configured on the one key the input holds, with a resolver.
+      constexpr uint32_t kDictionaryId{7};
+      builder
+          .setExternalResolver(
+              std::make_shared<test::SharedDictionaryTestResolver>(
+                  std::vector<test::SharedDictionaryTestDictionary>{
+                      {kDictionaryId,
+                       {0, std::numeric_limits<int32_t>::max()}}},
+                  pool_.get()))
+          .addProvidedFlatmapValueDictionary(
+              "shared",
+              /*key=*/10,
+              SharedDictionaryConfig{
+                  .scope = scope,
+                  .dictionaryId = kDictionaryId,
+                  .useExternalAlphabet = true});
+    }
+    writerOptions.experimentalSharedDictionaryEncoding = builder.build();
 
     auto writer = std::make_unique<Writer>(
         vector->type(),
