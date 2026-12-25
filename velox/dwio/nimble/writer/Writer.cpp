@@ -1589,8 +1589,9 @@ void checkNoTargetedEncoding(
       valueNodeId);
 }
 
-// Rejects a provided dictionary that the writer would have to name: Stripe.
-// The builder rejects it too; this covers a config set on the struct directly.
+// Rejects a provided dictionary that the writer would have to name or build:
+// Stripe, or File without a provided alphabet. The builder rejects these too;
+// this covers a config set on the struct directly.
 void checkProvidedScope(
     const SharedDictionaryConfig& dictionary,
     const std::string& fieldPath) {
@@ -1599,6 +1600,12 @@ void checkProvidedScope(
       SharedDictionaryScope::Stripe,
       "Provided shared dictionary must not use stripe scope: {}.",
       fieldPath);
+  if (dictionary.scope == SharedDictionaryScope::File) {
+    NIMBLE_USER_CHECK(
+        dictionary.useExternalAlphabet,
+        "Provided File shared dictionary must read a provided alphabet: {}.",
+        fieldPath);
+  }
 }
 
 // Records that 'valueNodeId' has a shared dictionary, rejecting a second one,
