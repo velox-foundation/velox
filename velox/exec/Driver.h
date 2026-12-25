@@ -32,6 +32,7 @@
 #include "velox/common/time/CpuWallTimer.h"
 #include "velox/core/PlanFragment.h"
 #include "velox/exec/BlockingReason.h"
+#include "velox/exec/OperatorCallListener.h"
 #include "velox/exec/PartitionedOutputFactory.h"
 #include "velox/exec/trace/TraceCtx.h"
 
@@ -303,13 +304,20 @@ struct DriverCtx {
 };
 
 constexpr const char* kOpMethodNone = "";
-constexpr const char* kOpMethodIsBlocked = "isBlocked";
-constexpr const char* kOpMethodNeedsInput = "needsInput";
-constexpr const char* kOpMethodGetOutput = "getOutput";
-constexpr const char* kOpMethodAddInput = "addInput";
-constexpr const char* kOpMethodNoMoreInput = "noMoreInput";
-constexpr const char* kOpMethodIsFinished = "isFinished";
-constexpr const char* kOpMethodClose = "close";
+constexpr const char* kOpMethodIsBlocked =
+    operatorMethodName(OperatorMethod::kIsBlocked);
+constexpr const char* kOpMethodNeedsInput =
+    operatorMethodName(OperatorMethod::kNeedsInput);
+constexpr const char* kOpMethodGetOutput =
+    operatorMethodName(OperatorMethod::kGetOutput);
+constexpr const char* kOpMethodAddInput =
+    operatorMethodName(OperatorMethod::kAddInput);
+constexpr const char* kOpMethodNoMoreInput =
+    operatorMethodName(OperatorMethod::kNoMoreInput);
+constexpr const char* kOpMethodIsFinished =
+    operatorMethodName(OperatorMethod::kIsFinished);
+constexpr const char* kOpMethodClose =
+    operatorMethodName(OperatorMethod::kClose);
 
 /// Non-atomic snapshot of OpCallStatus, used to return a consistent status from
 /// OpCallStatus which uses atomic members internally.
@@ -735,6 +743,11 @@ class Driver : public std::enable_shared_from_this<Driver> {
   BarrierState barrier_;
 
   OpCallStatus opCallStatus_;
+
+  // The task's operator call listener, or null. Cached each time the driver
+  // goes on thread so that an operator call tests one member instead of
+  // chasing the Task.
+  OperatorCallListener* operatorCallListener_{nullptr};
 
   // Set via Task and serialized by Task's mutex.
   ThreadState state_;

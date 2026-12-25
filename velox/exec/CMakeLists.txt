@@ -205,6 +205,7 @@ velox_add_library(
   Observe.h
   OneWayStatusFlag.h
   Operator.h
+  OperatorCallListener.h
   OperatorStats.h
   OperatorTraceCtx.h
   OperatorTraceReader.h

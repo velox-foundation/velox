@@ -254,6 +254,21 @@ class Task : public std::enable_shared_from_this<Task> {
     return mode_;
   }
 
+  /// Sets the listener notified around every operator call the drivers of this
+  /// task make, or clears it if 'listener' is null. A task has no listener by
+  /// default. Must be called before start() in parallel mode and before the
+  /// first next() in serial mode: from then on drivers read the listener
+  /// without synchronization, both while they run and when they are closed.
+  /// Does nothing if the task has already been terminated, since the
+  /// terminating thread closes the drivers a serial task creates up front. The
+  /// task shares ownership of the listener until it is destroyed.
+  void setOperatorCallListener(std::shared_ptr<OperatorCallListener> listener);
+
+  /// Returns the listener set with setOperatorCallListener(), or null.
+  OperatorCallListener* operatorCallListener() const {
+    return operatorCallListener_.get();
+  }
+
   bool isGroupedExecution() const;
 
   bool isUngroupedExecution() const;
@@ -1519,6 +1534,14 @@ class Task : public std::enable_shared_from_this<Task> {
   const std::shared_ptr<std::atomic_int64_t> uniqueRowIdPool_;
 
   ConsumerSupplier consumerSupplier_;
+
+  // Notified around the operator calls of this task's drivers. Null if not
+  // set.
+  std::shared_ptr<OperatorCallListener> operatorCallListener_;
+
+  // True once start() or next() has been called, after which
+  // 'operatorCallListener_' must not change. Written under 'mutex_'.
+  bool operatorCallListenerFrozen_{false};
 
   // Runs this fragment instead of a Driver pipeline when it contains a
   // FixedPointNode; null otherwise.  Destroyed early in ~Task, while the pool

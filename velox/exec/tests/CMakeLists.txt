@@ -241,6 +241,7 @@ add_executable(
   FunctionSignatureBuilderTest.cpp
   GroupedExecutionTest.cpp
   Main.cpp
+  OperatorCallListenerTest.cpp
   OperatorUtilsTest.cpp
   OutputTransportTest.cpp
   PlanBuilderTest.cpp

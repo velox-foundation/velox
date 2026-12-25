@@ -85,6 +85,71 @@ std::string addContextOnException(
       e.what());
 }
 
+// Brackets one operator call with the listener's onEnter() and onExit(). The
+// exit is reported from the destructor so that it is also made when the call
+// throws. Without a listener, the cost is the two inlined null checks: all
+// other work is out of line.
+class OperatorCallScope {
+ public:
+  OperatorCallScope(
+      OperatorCallListener* listener,
+      const Operator& op,
+      OperatorMethod method)
+      : listener_{listener} {
+    if (listener_ != nullptr) [[unlikely]] {
+      enter(op, method);
+    }
+  }
+
+  OperatorCallScope(const OperatorCallScope&) = delete;
+  OperatorCallScope& operator=(const OperatorCallScope&) = delete;
+
+  ~OperatorCallScope() {
+    if (listener_ != nullptr) [[unlikely]] {
+      exit();
+    }
+  }
+
+  // Marks that the operator call returned. Without it the destructor reports
+  // that the call threw.
+  void setReturned() {
+    returned_ = true;
+  }
+
+ private:
+  OperatorCallInfo makeInfo() const {
+    const auto* driverCtx = op_->operatorCtx()->driverCtx();
+    return OperatorCallInfo{
+        .taskId = driverCtx->task->taskId(),
+        .splitGroupId = driverCtx->splitGroupId,
+        .pipelineId = driverCtx->pipelineId,
+        .driverId = driverCtx->driverId,
+        .operatorId = op_->operatorId(),
+        .planNodeId = op_->planNodeId(),
+        .operatorType = op_->operatorType(),
+        .method = method_,
+    };
+  }
+
+  FOLLY_NOINLINE void enter(const Operator& op, OperatorMethod method) {
+    op_ = &op;
+    method_ = method;
+    token_ = listener_->onEnter(makeInfo());
+  }
+
+  FOLLY_NOINLINE void exit() noexcept {
+    listener_->onExit(makeInfo(), token_, !returned_);
+  }
+
+  OperatorCallListener* const listener_;
+  bool returned_{false};
+  // Set by enter() and otherwise left uninitialized, so that a call without a
+  // listener does not pay for them.
+  const Operator* op_;
+  OperatorMethod method_;
+  uint64_t token_;
+};
+
 std::exception_ptr makeException(
     const std::string& message,
     const char* file,
@@ -348,8 +413,15 @@ void Driver::initializeOperators() {
     return;
   }
   operatorsInitialized_ = true;
+  // Uses 'operatorCallListener_', which is set when the driver goes on thread,
+  // and deliberately not the Task's listener. A DriverAdapter can call this
+  // while the Task creates the driver under its mutex, and a listener must
+  // never be called under that mutex. Such an initialize() is not reported.
   for (auto& op : operators_) {
+    OperatorCallScope listenerScope(
+        operatorCallListener_, *op, OperatorMethod::kInitialize);
     op->initialize();
+    listenerScope.setReturned();
   }
 }
 
@@ -406,16 +478,19 @@ void Driver::enqueueInternal() {
     Operator::NonReclaimableSectionGuard nonReclaimableGuard(operatorPtr); \
     RuntimeStatWriterScopeGuard statsWriterGuard(operatorPtr);             \
     threadNumVeloxThrow() = 0;                                             \
-    opCallStatus_.start(operatorId, operatorMethod);                       \
+    opCallStatus_.start(operatorId, operatorMethodName(operatorMethod));   \
     ExceptionContextSetter exceptionContext(                               \
         {addContextOnException, operatorPtr, true});                       \
     auto stopGuard = folly::makeGuard([&]() { opCallStatus_.stop(); });    \
+    OperatorCallScope listenerScope(                                       \
+        operatorCallListener_, *operatorPtr, operatorMethod);              \
     call;                                                                  \
+    listenerScope.setReturned();                                           \
     recordSilentThrows(*operatorPtr);                                      \
   } catch (const VeloxException&) {                                        \
     throw;                                                                 \
   } catch (const std::exception& e) {                                      \
-    failOperatorCall(operatorMethod, *operatorPtr, e);                     \
+    failOperatorCall(operatorMethodName(operatorMethod), *operatorPtr, e); \
   }
 
 void OpCallStatus::start(int32_t operatorId, const char* operatorMethod) {
@@ -582,6 +657,8 @@ StopReason Driver::runInternal(
         kMetricDriverQueueTimeMs, queuedTimeUs / 1'000);
   }
 
+  operatorCallListener_ = task()->operatorCallListener();
+
   CancelGuard guard(self, task().get(), &state_, [&](StopReason reason) {
     // This is run on error or cancel exit.
     if (reason == StopReason::kTerminate) {
@@ -607,7 +684,7 @@ StopReason Driver::runInternal(
           addInput(tracedOp, traceInput_),
           tracedOp,
           startingOperator,
-          kOpMethodAddInput);
+          OperatorMethod::kAddInput);
       traceInput_ = nullptr;
     }
 
@@ -653,7 +730,7 @@ StopReason Driver::runInternal(
               blockingReason_ = op->isBlocked(&future),
               op,
               curOperatorId_,
-              kOpMethodIsBlocked);
+              OperatorMethod::kIsBlocked);
         });
         if (blockingReason_ != BlockingReason::kNotBlocked) {
           return blockDriver(self, i, std::move(future), blockingState, guard);
@@ -667,7 +744,7 @@ StopReason Driver::runInternal(
                 blockingReason_ = nextOp->isBlocked(&future),
                 nextOp,
                 curOperatorId_ + 1,
-                kOpMethodIsBlocked);
+                OperatorMethod::kIsBlocked);
           });
           if (blockingReason_ != BlockingReason::kNotBlocked) {
             return blockDriver(
@@ -679,7 +756,7 @@ StopReason Driver::runInternal(
               needsInput = nextOp->needsInput(),
               nextOp,
               curOperatorId_ + 1,
-              kOpMethodNeedsInput);
+              OperatorMethod::kNeedsInput);
 
           if (needsInput) {
             uint64_t resultBytes = 0;
@@ -692,7 +769,7 @@ StopReason Driver::runInternal(
                   getOutput(op, intermediateResult),
                   op,
                   curOperatorId_,
-                  kOpMethodGetOutput);
+                  OperatorMethod::kGetOutput);
               if (intermediateResult) {
                 validateOperatorOutputResult(intermediateResult, *op);
                 if (enableOperatorBatchSizeStats()) {
@@ -730,7 +807,7 @@ StopReason Driver::runInternal(
                         addInput(nextOp, intermediateResult),
                         nextOp,
                         curOperatorId_ + 1,
-                        kOpMethodAddInput);
+                        OperatorMethod::kAddInput);
                   });
               // The next iteration will see if operators_[i + 1] has
               // output now that it got input.
@@ -753,7 +830,7 @@ StopReason Driver::runInternal(
                     blockingReason_ = op->isBlocked(&future),
                     op,
                     curOperatorId_,
-                    kOpMethodIsBlocked);
+                    OperatorMethod::kIsBlocked);
               });
               if (blockingReason_ != BlockingReason::kNotBlocked) {
                 return blockDriver(
@@ -766,7 +843,7 @@ StopReason Driver::runInternal(
                     finished = op->isFinished(),
                     op,
                     curOperatorId_,
-                    kOpMethodIsFinished);
+                    OperatorMethod::kIsFinished);
               });
               if (finished) {
                 withDeltaCpuWallTimer(
@@ -778,7 +855,7 @@ StopReason Driver::runInternal(
                           nextOp->noMoreInput(),
                           nextOp,
                           curOperatorId_ + 1,
-                          kOpMethodNoMoreInput);
+                          OperatorMethod::kNoMoreInput);
                     });
                 break;
               }
@@ -803,7 +880,10 @@ StopReason Driver::runInternal(
           // will come back here after this is again on thread.
           withDeltaCpuWallTimer(op, &OperatorStats::getOutputTiming, [&]() {
             CALL_OPERATOR(
-                getOutput(op, result), op, curOperatorId_, kOpMethodGetOutput);
+                getOutput(op, result),
+                op,
+                curOperatorId_,
+                OperatorMethod::kGetOutput);
             if (result) {
               validateOperatorOutputResult(result, *op);
               vector_size_t resultByteSize{0};
@@ -828,7 +908,7 @@ StopReason Driver::runInternal(
                 finished = op->isFinished(),
                 op,
                 curOperatorId_,
-                kOpMethodIsFinished);
+                OperatorMethod::kIsFinished);
           });
           if (finished) {
             guard.notThrown();
@@ -928,12 +1008,15 @@ void Driver::initializeOperatorStats(std::vector<OperatorStats>& stats) {
 }
 
 namespace {
-// Closes 'op', annotating exceptions with operator info as CALL_OPERATOR does
-// for the other operator methods.
-void closeOperator(Operator& op) {
+// Closes 'op', annotating exceptions with operator info and reporting the call
+// to 'listener', which can be null, as CALL_OPERATOR does for the other
+// operator methods.
+void closeOperator(Operator& op, OperatorCallListener* listener) {
   try {
     ExceptionContextSetter exceptionContext({addContextOnException, &op, true});
+    OperatorCallScope listenerScope(listener, op, OperatorMethod::kClose);
     op.close();
+    listenerScope.setReturned();
   } catch (const VeloxException&) {
     throw;
   } catch (const std::exception& e) {
@@ -944,9 +1027,12 @@ void closeOperator(Operator& op) {
 
 std::exception_ptr Driver::closeOperators() {
   std::exception_ptr error;
+  // Read from the Task, not from 'operatorCallListener_': a driver the task
+  // closes before it ever ran has not cached the listener.
+  auto* listener = task()->operatorCallListener();
   for (auto& op : operators_) {
     try {
-      closeOperator(*op);
+      closeOperator(*op, listener);
     } catch (...) {
       if (!error) {
         error = std::current_exception();

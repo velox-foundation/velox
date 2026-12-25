@@ -1075,6 +1075,23 @@ velox::memory::MemoryPool* Task::addExchangeClientPool(
   return childPools_.back().get();
 }
 
+void Task::setOperatorCallListener(
+    std::shared_ptr<OperatorCallListener> listener) {
+  std::lock_guard<std::timed_mutex> l(mutex_);
+  VELOX_CHECK(
+      !operatorCallListenerFrozen_,
+      "Operator call listener must be set before the task starts running: {}",
+      taskId_);
+  if (!isRunningLocked()) {
+    // The task was terminated before it started. The thread that terminated
+    // it may be closing the drivers of a serial task, which read the listener.
+    return;
+  }
+  // Swaps so that a listener this replaces is destroyed by the caller's
+  // 'listener', after the lock is released.
+  operatorCallListener_.swap(listener);
+}
+
 bool Task::supportSerialExecutionMode() const {
   if (consumerSupplier_) {
     return false;
@@ -1098,6 +1115,10 @@ bool Task::supportSerialExecutionMode() const {
 }
 
 RowVectorPtr Task::next(ContinueFuture* future) {
+  if (!operatorCallListenerFrozen_) {
+    std::lock_guard<std::timed_mutex> l(mutex_);
+    operatorCallListenerFrozen_ = true;
+  }
   if (fixedPoint_ != nullptr && !fixedPoint_->succeeded()) {
     // Same invariant as the driver path below: next() is the serial API.
     checkExecutionMode(ExecutionMode::kSerial);
@@ -1251,6 +1272,7 @@ void Task::start(uint32_t maxDrivers, uint32_t concurrentSplitGroups) {
 
     {
       std::unique_lock<std::timed_mutex> l(mutex_);
+      operatorCallListenerFrozen_ = true;
       taskStats_.executionStartTimeMs =
           EpochTime::now<std::chrono::milliseconds>();
       executionStartWatch_.emplace();
