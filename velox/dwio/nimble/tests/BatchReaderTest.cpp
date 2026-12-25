@@ -1892,6 +1892,95 @@ TEST_P(BatchReaderTest, sharedDictionaryRandomizedSourcesAndStripes) {
   validateSharedDictionaryRead(input, file, resolver, readSizes);
 }
 
+// Flat-map keys that share one stripe dictionary decode on different tasks,
+// so they request its alphabet concurrently. Each stripe builds it once and
+// every key reads its values through it.
+DEBUG_ONLY_TEST_P(BatchReaderTest, crossKeySharedDictionaryParallelDecode) {
+  velox::common::testutil::TestValue::enable();
+  static constexpr int32_t kNumKeys{16};
+  constexpr velox::vector_size_t kNumRows{512};
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const auto input = maker.rowVector(
+      {"features"},
+      {maker.mapVector<int32_t, int64_t>(
+          kNumRows,
+          [](auto /*row*/) { return kNumKeys; },
+          [](auto index) { return index % kNumKeys; },
+          [](auto index) { return (index * 7) % 64; })});
+
+  auto writerOptions = sharedDictionaryWriterOptions(/*sources=*/{}, {});
+  writerOptions.flatMapColumns.emplace("features", std::set<std::string>{});
+  writerOptions.experimentalSharedDictionaryEncoding =
+      nimble::SharedDictionaryEncodingConfig::builder()
+          .addCrossStreamDictionaryGroup(
+              {0}, nimble::SharedDictionaryScope::Stripe)
+          .build();
+  const auto file =
+      nimble::test::createNimbleFile(*rootPool_, input, writerOptions);
+  const auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+
+  {
+    auto tablet = nimble::TabletReader::create(
+        readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+    std::set<uint32_t> dictionaryStreamIds;
+    int32_t numBoundValueStreams{0};
+    const auto numStreams =
+        tablet->streamCount(tablet->stripeIdentifier(/*stripeIndex=*/0));
+    for (uint32_t streamId{0}; streamId < numStreams; ++streamId) {
+      if (const auto id = tablet->stripeDictionaryStreamId(streamId)) {
+        dictionaryStreamIds.insert(*id);
+        ++numBoundValueStreams;
+      }
+    }
+    ASSERT_EQ(dictionaryStreamIds.size(), 1);
+    ASSERT_EQ(numBoundValueStreams, kNumKeys);
+  }
+
+  constexpr uint32_t kMaxDecodeParallelism{4};
+  folly::CPUThreadPoolExecutor executor{kMaxDecodeParallelism};
+  std::vector<std::shared_ptr<velox::memory::MemoryPool>> decodePoolOwners;
+  nimble::BatchReadParams params = createReadParams();
+  params.readFlatMapFieldAsStruct.insert("features");
+  for (int32_t key = 0; key < kNumKeys; ++key) {
+    params.flatMapFeatureSelector["features"].features.push_back(
+        std::to_string(key));
+  }
+  params.decodeExecutor = &executor;
+  params.maxDecodeParallelism = kMaxDecodeParallelism;
+  params.minStreamsPerDecodeTask = 1;
+  for (uint32_t i = 0; i < kMaxDecodeParallelism; ++i) {
+    decodePoolOwners.emplace_back(
+        rootPool_->addLeafChild(fmt::format("parallel_decode_{}", i)));
+    params.decodePools.emplace_back(decodePoolOwners.back().get());
+  }
+
+  std::atomic_uint32_t numParallelDecodes{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::decodeChildRanges",
+      std::function<void(const uint32_t*)>([&](const uint32_t* taskCount) {
+        if (*taskCount > 1) {
+          ++numParallelDecodes;
+        }
+      }));
+  auto reader = createBatchReader(readFile, *leafPool_, nullptr, params);
+  velox::VectorPtr result;
+  ASSERT_TRUE(reader->next(kNumRows, result));
+  EXPECT_GT(numParallelDecodes, 0);
+
+  const auto& features =
+      *result->as<velox::RowVector>()->childAt(0)->as<velox::RowVector>();
+  ASSERT_EQ(features.childrenSize(), kNumKeys);
+  for (int32_t key = 0; key < kNumKeys; ++key) {
+    SCOPED_TRACE(fmt::format("key={}", key));
+    const auto expected = maker.flatVector<int64_t>(
+        kNumRows, [key](auto row) { return (row * kNumKeys + key) * 7 % 64; });
+    for (velox::vector_size_t row = 0; row < kNumRows; ++row) {
+      EXPECT_TRUE(expected->equalValueAt(features.childAt(key).get(), row, row))
+          << "Mismatch at row " << row;
+    }
+  }
+}
+
 TEST_P(BatchReaderTest, readComplexData) {
   auto type = velox::ROW({
       {"tinyint_val", velox::TINYINT()},

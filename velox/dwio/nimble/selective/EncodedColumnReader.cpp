@@ -355,8 +355,11 @@ struct StreamsContext {
   std::unique_ptr<EncodedStreamReader> openStream(
       const StreamDescriptor& descriptor) {
     const auto streamId = descriptor.offset();
+    // enqueue() registers the stream's stripe dictionary, which
+    // dictionaryAlphabetLoader() then looks up, so it must run first.
+    auto input = params.streams().enqueue(streamId, params.lazyColumnIo());
     return std::make_unique<EncodedStreamReader>(
-        params.streams().enqueue(streamId, params.lazyColumnIo()),
+        std::move(input),
         params.streams().dictionaryAlphabetLoader(streamId),
         options.useVarintRowCount,
         pool);
