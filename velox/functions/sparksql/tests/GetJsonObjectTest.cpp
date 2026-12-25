@@ -76,7 +76,16 @@ TEST_F(GetJsonObjectTest, basic) {
   EXPECT_EQ(getJsonObject(R"({"a b": "1"})", "$.a b "), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({ "a b": "1" })", "$['a b']"), "1");
   EXPECT_EQ(getJsonObject(R"({ "a b ": "1" })", "$['a b ']"), "1");
+  EXPECT_EQ(getJsonObject(R"({"a": "3.5"})", "$['a']"), "3.5");
+  EXPECT_EQ(getJsonObject(R"({"a[": "3.5"})", "$['a[']"), "3.5");
+  EXPECT_EQ(getJsonObject(R"({"a]b": "3.5"})", "$['a]b']"), "3.5");
+  EXPECT_EQ(getJsonObject(R"({"a..b": "3.5"})", "$['a..b']"), "3.5");
+  EXPECT_EQ(
+      getJsonObject(R"({"a. b": "3.5", "a.b": "x"})", "$['a. b']"), "3.5");
+  EXPECT_EQ(getJsonObject(R"({"*": "3.5"})", "$[' *']"), "3.5");
+  EXPECT_EQ(getJsonObject(R"({"*": "3.5"})", "$. *"), "3.5");
   EXPECT_EQ(getJsonObject(R"({ " a b": "1" })", "$[' a b']"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"b": "3.5", " b": "x"})", "$[' b']"), "3.5");
   EXPECT_EQ(getJsonObject(R"({ "a b": "1" })", "$[ 'a b']"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({ "a b": "1" })", "$['a b' ]"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({"a": {"a b": 1}})", "$.a['a b']"), "1");
@@ -85,12 +94,31 @@ TEST_F(GetJsonObjectTest, basic) {
   EXPECT_EQ(
       getJsonObject(R"({"two spaces": "1"})", "$.  two spaces "), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({"a": "1"})", "$ .a"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": "1"})", "$ ['a']"), "1");
+  EXPECT_EQ(getJsonObject(R"({"a": "1"})", "$\t['a']"), "1");
+  EXPECT_EQ(getJsonObject(R"({"a": "1"})", "$['a'] "), "1");
+  EXPECT_EQ(getJsonObject(R"({"a": {"b": "1"}})", "$['a'] ['b']"), "1");
+  EXPECT_EQ(
+      getJsonObject(R"({"a ": {"b": "1"}, "a": {"b": "x"}})", "$.a ['b']"),
+      "1");
   EXPECT_EQ(
       getJsonObject(R"({"my": {"hello": true}})", "$.  my.  hello"), "true");
   EXPECT_EQ(
       getJsonObject(R"({"my": {"hello": true}})", "$.my.  hello"), "true");
   EXPECT_EQ(getJsonObject(R"({"a$ ": {"b": 10}})", "$.a$ .b"), "10");
   EXPECT_EQ(getJsonObject(R"({"a$. b": {"c": 10}})", "$.a$. b"), std::nullopt);
+  // A name that has '"' or '\' is compared with the decoded field name.
+  EXPECT_EQ(getJsonObject(R"({"a\"": 1})", R"($['a"'])"), "1");
+  EXPECT_EQ(getJsonObject(R"({"a\\b": 1})", R"($.a\b)"), "1");
+  EXPECT_EQ(getJsonObject(R"({"a":"b","a\":":"c"})", R"($['a":'])"), "c");
+  EXPECT_EQ(getJsonObject(R"({"x": 1, "a\"": [5, 6]})", R"($['a"'][1])"), "6");
+  // A field name with a lone surrogate escape matches no name, not even one
+  // with U+FFFD in its place.
+  EXPECT_EQ(getJsonObject(R"({"\ud800": 0, "a\"": 7})", R"($['a"'])"), "7");
+  EXPECT_EQ(
+      getJsonObject(
+          R"({"q\u0022\ud800": 1, "q\u0022\ufffd": 2})", "$['q\"\uFFFD']"),
+      "2");
   // Json object as result.
   EXPECT_EQ(
       getJsonObject(
@@ -120,6 +148,9 @@ TEST_F(GetJsonObjectTest, basic) {
           R"([{"my": {"info": {"name": "Alice"}}}, {"other": ["v1", "v2"]}])",
           "$[1].other[1]"),
       "v2");
+  EXPECT_EQ(getJsonObject(R"([0,1,2,3,4,5,6,7,8,9,10])", "$[10]"), "10");
+  EXPECT_EQ(getJsonObject("[1, 2]", "$[01]"), "2");
+  EXPECT_EQ(getJsonObject("[1, 2]", "$[ 1]"), "2");
 
   // Valid escape sequences: \", \\, \/, \b, \f, \n, \r, \t, \uXXXX.
   EXPECT_EQ(getJsonObject(R"({"hello": "a\"b"})", "$.hello"), R"(a"b)");
@@ -211,6 +242,16 @@ TEST_F(GetJsonObjectTest, nonAsciiResultOfAsciiInput) {
 TEST_F(GetJsonObjectTest, nullResult) {
   // Field not found.
   EXPECT_EQ(getJsonObject(R"({"hello": "3.5"})", "$.hi"), std::nullopt);
+  // A name matches only an object field, and an index only an array element.
+  EXPECT_EQ(getJsonObject(R"({"1": "3.5"})", "$[1]"), std::nullopt);
+  EXPECT_EQ(getJsonObject("[1, 2]", "$.1"), std::nullopt);
+  // An index above 9223372036854775807 matches no element. Spark fails the
+  // query instead.
+  EXPECT_EQ(getJsonObject("[5]", "$[18446744073709551616]"), std::nullopt);
+  // A name that has '"' or '\' must equal the whole decoded field name.
+  EXPECT_EQ(getJsonObject(R"({"a":"b"})", R"($['a":'])"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a\"": 1})", R"($.a\)"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a\\b": 1})", R"($.a\\b)"), std::nullopt);
 
   // Illegal json.
   EXPECT_EQ(getJsonObject(R"({"hello"-3.5})", "$.hello"), std::nullopt);
@@ -219,6 +260,31 @@ TEST_F(GetJsonObjectTest, nullResult) {
   // Illegal json path.
   EXPECT_EQ(getJsonObject(R"({"hello": "3.5"})", "$hello"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({"hello": "3.5"})", "$."), std::nullopt);
+  // Single-quoted field name in square brackets that is empty or contains a
+  // single quote.
+  EXPECT_EQ(getJsonObject(R"({"": "3.5"})", "$['']"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {"": "3.5"}})", "$.a['']"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a'b": "3.5"})", "$['a'b']"), std::nullopt);
+  // Unquoted square brackets that hold anything but digits.
+  EXPECT_EQ(getJsonObject(R"({"": "3.5"})", "$[]"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {"": "3.5"}})", "$.a[]"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {"": "3.5"}})", "$['a'][]"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": "3.5"})", "$[a]"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {"b": "3.5"}})", "$.a[b]"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {" ": "3.5"}})", "$['a'][ ]"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": {"0b": "3.5"}})", "$.a[0b]"), std::nullopt);
+  // Spark returns NULL for the wildcards ".*" and "['*']".
+  EXPECT_EQ(getJsonObject(R"({"*": "3.5"})", "$.*"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"*": "3.5"})", "$['*']"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"*": "3.5"})", "$ ['*']"), std::nullopt);
+  // Spark applies the wildcard "[*]" only to an array, so it returns NULL for
+  // an object. Velox doesn't support "[*]" (#16855) and returns NULL for an
+  // array too.
+  EXPECT_EQ(getJsonObject(R"({"*": "3.5"})", "$[*]"), std::nullopt);
+  // Text that is not a step, including whitespace before the '[' of an index.
+  EXPECT_EQ(getJsonObject(R"({"ab": "3.5"})", "$['a']b"), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"0b": "3.5"})", "$[0]b"), std::nullopt);
+  EXPECT_EQ(getJsonObject("[1, 2]", "$ [0]"), std::nullopt);
   // The first char is not '$'.
   EXPECT_EQ(getJsonObject(R"({"hello": "3.5"})", ".hello"), std::nullopt);
   // Contains '$' not in the first position.
@@ -241,6 +307,60 @@ TEST_F(GetJsonObjectTest, nullResult) {
   EXPECT_EQ(getJsonObject(R"({"hello": "\u"})", "$.hello"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({"hello": "\u123"})", "$.hello"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({"hello": "\uGHIJ"})", "$.hello"), std::nullopt);
+}
+
+TEST_F(GetJsonObjectTest, constantPath) {
+  // The function parses a constant path once and reuses its steps for every
+  // row.
+  auto input = makeRowVector({makeFlatVector<std::string>(
+      {"[1, 2]", R"({"1": "3", "0b": "4"})", "[5, 6]"})});
+  velox::test::assertEqualVectors(
+      makeNullableFlatVector<std::string>({"2", std::nullopt, "6"}),
+      evaluate("get_json_object(c0, '$[01]')", input));
+  velox::test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {std::nullopt, std::nullopt, std::nullopt}),
+      evaluate("get_json_object(c0, '$[0]b')", input));
+}
+
+TEST_F(GetJsonObjectTest, varyingPath) {
+  // The function parses a path that is not constant again for every row, so
+  // each row uses only the steps of its own path.
+  const std::string object = R"({"a":{"b":"1"}})";
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          {object,
+           object,
+           object,
+           "[7,8]",
+           "[7,8]",
+           "[7,8]",
+           "[7,8]",
+           "[7,8]",
+           "[7,8]"}),
+      makeNullableFlatVector<std::string>(
+          {"$.a.b",
+           "$.a['x",
+           "$",
+           "$[01]",
+           "$[0]x",
+           "$[2]",
+           "",
+           std::nullopt,
+           "$[ 0]"}),
+  });
+  velox::test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"1",
+           std::nullopt,
+           object,
+           "8",
+           std::nullopt,
+           std::nullopt,
+           std::nullopt,
+           std::nullopt,
+           "7"}),
+      evaluate("get_json_object(c0, c1)", input));
 }
 
 TEST_F(GetJsonObjectTest, incompleteJson) {
