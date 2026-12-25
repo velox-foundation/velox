@@ -242,6 +242,32 @@ void registerIntegralDecimalDivide(const std::string& functionName) {
   registerFunction<Func, int64_t, LongDecimal<P1, S1>, ShortDecimal<P2, S2>>(
       {functionName});
 }
+
+template <template <class> typename Func>
+void registerDecimalPmod(const std::string& name) {
+  const auto resultScale = fmt::format("max({}, {})", S1::name(), S2::name());
+  const auto resultPrecision = fmt::format(
+      "min({} - {}, {} - {}) + {}",
+      P1::name(),
+      S1::name(),
+      P2::name(),
+      S2::name(),
+      resultScale);
+  const auto constraints = makeConstraints(resultPrecision, resultScale, false);
+  registerDecimalBinary<Func>(name, constraints);
+  // The smaller integral precision can produce a short result when one
+  // operand is a long decimal.
+  registerFunction<
+      Func,
+      ShortDecimal<P3, S3>,
+      ShortDecimal<P1, S1>,
+      LongDecimal<P2, S2>>({name}, constraints);
+  registerFunction<
+      Func,
+      ShortDecimal<P3, S3>,
+      LongDecimal<P1, S1>,
+      ShortDecimal<P2, S2>>({name}, constraints);
+}
 } // namespace
 
 void registerDecimalAdd(const std::string& prefix) {
@@ -305,5 +331,11 @@ void registerDecimalIntegralDivide(const std::string& prefix) {
   registerIntegralDecimalDivide<DecimalIntegralDivideFunction>(prefix + "div");
   registerIntegralDecimalDivide<CheckedDecimalIntegralDivideFunction>(
       prefix + "checked_div");
+}
+
+void registerDecimalPmod(const std::string& prefix) {
+  registerDecimalPmod<DecimalPmodFunction>(prefix + "pmod");
+  registerDecimalPmod<DecimalPmodFunction>(
+      prefix + "pmod" + kDenyPrecisionLoss);
 }
 } // namespace facebook::velox::functions::sparksql
