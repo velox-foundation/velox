@@ -544,6 +544,8 @@ TEST_F(DateTimeFunctionsTest, fromUnixtimeWithTimeZone) {
       fromUnixtime(123, "Etc/GMT+5"), TimestampWithTimezone(123000, "-05:00"));
   EXPECT_EQ(
       fromUnixtime(123, "Etc/UT-14"), TimestampWithTimezone(123000, "-14:00"));
+  EXPECT_EQ(
+      fromUnixtime(123, "UTC+05:30"), TimestampWithTimezone(123000, "+05:30"));
 
   // Nan.
   static const double kNan = std::numeric_limits<double>::quiet_NaN();

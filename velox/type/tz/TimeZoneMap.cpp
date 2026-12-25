@@ -218,7 +218,9 @@ std::string normalizeTimeZone(const std::string& originalZoneId) {
   bool startsWithGmt = startsWith(zoneId, "gmt");
   bool startsWithUt = !startsWithUtc && startsWith(zoneId, "ut");
 
-  // Check for Etc/GMT(+/-)H[H] UTC(+/-)H[H] GMT(+/-)H[H] UT(+/-)H[H] patterns.
+  // Check for UTC, GMT and UT, each with an optional Etc/ prefix, followed by
+  // (+/-)H[H], (+/-)HH:M, (+/-)HHMM or (+/-)HH:MM, the last two optionally with
+  // zero seconds. Only Etc/GMT flips the sign.
   if ((zoneId.size() > 4 && (startsWithUtc || startsWithGmt)) ||
       (zoneId.size() > 3 && startsWithUt)) {
     if (startsWithUtc || startsWithGmt) {
@@ -234,6 +236,29 @@ std::string normalizeTimeZone(const std::string& originalZoneId) {
       // ETC flips the sign for GMT.
       if (startsWithEtc && startsWithGmt) {
         signChar = (signChar == '-') ? '+' : '-';
+      }
+
+      // Pad a one-digit minute as Spark does, so (+/-)HH:M is (+/-)HH:0M.
+      // Otherwise, drop zero seconds, then normalize (+/-)HHMM and (+/-)HH:MM
+      // like a plain offset so they keep their minutes. Other forms longer than
+      // (+/-)HH, including nonzero seconds, are not found.
+      if (zoneId.size() > 3) {
+        if (zoneId.size() == 5 && zoneId[3] == ':') {
+          std::string offset(zoneId);
+          offset[0] = signChar;
+          offset.insert(4, "0");
+          return offset;
+        }
+        if ((zoneId.size() == 9 && zoneId.substr(6) == ":00") ||
+            (zoneId.size() == 7 && zoneId.substr(5) == "00")) {
+          zoneId.remove_suffix(zoneId.size() == 9 ? 3 : 2);
+        }
+        if (zoneId.size() != 5 && zoneId.size() != 6) {
+          return originalZoneId;
+        }
+        auto offset = normalizeTimeZoneOffset(std::string(zoneId));
+        offset[0] = signChar;
+        return offset;
       }
 
       // Extract the tens and ones characters for the hour.

@@ -187,6 +187,9 @@ TEST_F(DateTimeFunctionsTest, fromUtcTimestamp) {
   EXPECT_EQ(
       "2015-01-24T08:00:00.000000000",
       fromUtcTimestamp("2015-01-24 00:00:00", "+08:00"));
+  EXPECT_EQ(
+      "2015-01-24T05:30:00.000000000",
+      fromUtcTimestamp("2015-01-24 00:00:00", "GMT+05:30"));
   VELOX_ASSERT_THROW(
       fromUtcTimestamp("2015-01-24 00:00:00", "Asia/Ooty"),
       "Unknown time zone: 'Asia/Ooty'");
