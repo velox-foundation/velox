@@ -36,7 +36,7 @@ TEST(StripeDictionaryCacheTest, findReturnsRegisteredEntry) {
 
   auto entry = cache.registerDictionary(3, [] { return nullptr; });
   EXPECT_NE(entry, nullptr);
-  EXPECT_NE(cache.find(3), nullptr);
+  EXPECT_EQ(cache.find(3), entry);
   EXPECT_TRUE(cache.contains(3));
   EXPECT_EQ(cache.find(4), nullptr);
   EXPECT_FALSE(cache.contains(4));

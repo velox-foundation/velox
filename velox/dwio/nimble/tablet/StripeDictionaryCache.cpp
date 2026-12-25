@@ -105,15 +105,12 @@ StripeDictionaryCache::Entry::alphabet() {
 
 std::shared_ptr<StripeDictionaryCache::Entry> StripeDictionaryCache::find(
     uint32_t dictionaryStreamId) const {
-  if (!contains(dictionaryStreamId)) {
-    return nullptr;
-  }
-  return std::make_shared<Entry>(factory_, dictionaryStreamId);
+  const auto it = entries_.find(dictionaryStreamId);
+  return it != entries_.end() ? it->second : nullptr;
 }
 
 bool StripeDictionaryCache::contains(uint32_t dictionaryStreamId) const {
-  return factory_ != nullptr &&
-      factory_->generators.contains(dictionaryStreamId);
+  return entries_.contains(dictionaryStreamId);
 }
 
 std::shared_ptr<StripeDictionaryCache::Entry>
@@ -130,10 +127,13 @@ StripeDictionaryCache::registerDictionary(
       inserted,
       "Stripe dictionary stream {} is already registered.",
       dictionaryStreamId);
-  return std::make_shared<Entry>(factory_, dictionaryStreamId);
+  auto entry = std::make_shared<Entry>(factory_, dictionaryStreamId);
+  entries_.emplace(dictionaryStreamId, entry);
+  return entry;
 }
 
 void StripeDictionaryCache::clear() {
+  entries_.clear();
   factory_.reset();
 }
 

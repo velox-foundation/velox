@@ -18,6 +18,7 @@
 #include <memory>
 
 #include "folly/Function.h"
+#include "folly/container/F14Map.h"
 
 namespace facebook::nimble {
 
@@ -81,6 +82,9 @@ class StripeDictionaryCache {
   // Created on the first registration. Entries share it, so they outlive the
   // cache.
   std::shared_ptr<detail::StripeDictionaryFactory> factory_;
+  // One entry per registered dictionary stream, which find() hands to every
+  // value stream bound to it.
+  folly::F14FastMap<uint32_t, std::shared_ptr<Entry>> entries_;
 };
 
 } // namespace facebook::nimble
