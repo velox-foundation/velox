@@ -960,3 +960,19 @@ TEST_F(ParquetPageReaderTest, refillSpansMultipleStreamChunks) {
   EXPECT_EQ(*second.type(), thrift::PageType::DATA_PAGE);
   EXPECT_EQ(*second.data_page_header()->num_values(), 11);
 }
+
+TEST_F(ParquetPageReaderTest, splitPageSize) {
+  // Split compressed_page_size after its first byte. The next read reuses
+  // the file stream's buffer while that byte is still needed.
+  constexpr int32_t kCompressedSize = 131'079;
+  const auto bytes = serializePageHeader(
+      createDataPageV1Header(131'072, kCompressedSize, 16'384));
+  auto file = std::make_shared<ReadFileInputStream>(
+      std::make_shared<InMemoryReadFile>(bytes));
+  SeekableFileInputStream input(
+      file, 0, bytes.size(), *leafPool_, LogType::TEST, /*blockSize=*/8);
+
+  thrift::PageHeader header;
+  thrift::deserialize(&header, &input, nullptr, 0);
+  EXPECT_EQ(*header.compressed_page_size(), kCompressedSize);
+}

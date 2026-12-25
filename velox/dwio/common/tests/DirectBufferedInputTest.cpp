@@ -20,6 +20,7 @@
 
 #include <fmt/core.h>
 #include <folly/ScopeGuard.h>
+#include <folly/Singleton.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/ManualExecutor.h>
 #include <folly/io/IOBuf.h>
@@ -208,6 +209,8 @@ std::string makeContent(size_t size) {
 class DirectBufferedInputTest : public testing::Test {
  protected:
   static void SetUpTestCase() {
+    // gtest_main does not initialize Folly for the stats reporter.
+    folly::SingletonVault::singleton()->registrationComplete();
     TestValue::enable();
     MemoryManager::testingSetInstance(MemoryManager::Options{});
   }
