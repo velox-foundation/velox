@@ -751,6 +751,53 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
   }
 }
 
+// Writes do not compact, so they leave the compaction of primary-key tables
+// that need it to a dedicated job, which 'write-only' asks for.
+TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    // Option that the error names.
+    std::string option;
+
+    std::string debugString() const {
+      return option;
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{{"deletion-vectors.enabled", "true"}},
+       "'deletion-vectors.enabled' = true"},
+      {{{"merge-engine", "First-Row"}}, "'merge-engine' = first-row"},
+      {{{"changelog-producer", "Lookup"}}, "'changelog-producer' = lookup"},
+      {{{"changelog-producer", "full-compaction"}},
+       "'changelog-producer' = full-compaction"},
+      {{{"force-lookup", "true"}}, "'force-lookup' = true"},
+  };
+  // Writes to fixed buckets restore them.
+  const auto restoresBuckets = [&](const auto& options) {
+    return makeHandle(primaryKeyTableArgs(options))
+        ->writeOptions()
+        .restoreBuckets;
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto error = fmt::format(
+        "Paimon writes do not compact, so table option 'write-only' must be "
+        "true for a primary-key table with: {}",
+        testData.option);
+    auto options = testData.options;
+    VELOX_ASSERT_THROW(makeHandle(primaryKeyTableArgs(options)), error);
+    // 'write-only' overrides its fallback name 'write.compaction-skip'.
+    options["write-only"] = "false";
+    options["write.compaction-skip"] = "true";
+    VELOX_ASSERT_THROW(makeHandle(primaryKeyTableArgs(options)), error);
+    options.erase("write-only");
+    EXPECT_TRUE(restoresBuckets(options));
+    options.erase("write.compaction-skip");
+    options["write-only"] = "true";
+    EXPECT_TRUE(restoresBuckets(options));
+  }
+}
+
 TEST_F(PaimonInsertTableHandleTest, primaryKeyStatsModes) {
   using ColumnStatsMode =
       PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
@@ -875,6 +922,8 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
        "Paimon table option must be true or false: ignore-update-before"},
       {primaryKeyTableArgs({{"data-file.thin-mode", "yes"}}),
        "Paimon table option must be true or false: data-file.thin-mode"},
+      {primaryKeyTableArgs({{"write-only", "yes"}}),
+       "Paimon table option must be true or false: write-only"},
       {primaryKeyTableArgs(
            {{"merge-engine", "first-row"}, {"sequence.field", "price"}}),
        "Paimon first-row merge engine does not support sequence.field"},

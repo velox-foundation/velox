@@ -414,6 +414,45 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
   return primaryKey;
 }
 
+// Returns whether writes leave compaction to a dedicated job, as the table
+// option 'write-only', or its fallback name 'write.compaction-skip', asks.
+bool isWriteOnly(const Options& options) {
+  return booleanOption(
+      options,
+      options.contains(PaimonTableOptions::kWriteOnly)
+          ? PaimonTableOptions::kWriteOnly
+          : PaimonTableOptions::kWriteCompactionSkip,
+      false);
+}
+
+// Returns the table option that makes a primary-key table with the settings
+// 'primaryKey' and the table options 'options' need compaction after writes,
+// or nullopt if none does. Paimon Java and paimon-cpp batch scans skip the
+// level-0 files of deletion-vector and first-row tables. The lookup and
+// full-compaction changelog producers write changelog files only when they
+// compact. 'force-lookup' asks writes to compact level 0 before each commit.
+std::optional<std::string> optionRequiringCompaction(
+    const PaimonInsertTableHandle::WriteOptions::PrimaryKey& primaryKey,
+    const Options& options) {
+  if (booleanOption(options, "deletion-vectors.enabled", false)) {
+    return "'deletion-vectors.enabled' = true";
+  }
+  if (primaryKey.mergeOptions.mergeEngine == PaimonMergeEngine::kFirstRow) {
+    return "'merge-engine' = first-row";
+  }
+  if (const auto* producer = findOption(options, "changelog-producer")) {
+    std::string value{*producer};
+    folly::toLowerAscii(value);
+    if (value == "lookup" || value == "full-compaction") {
+      return fmt::format("'changelog-producer' = {}", value);
+    }
+  }
+  if (booleanOption(options, "force-lookup", false)) {
+    return "'force-lookup' = true";
+  }
+  return std::nullopt;
+}
+
 using FileIndex = PaimonInsertTableHandle::WriteOptions::FileIndex;
 
 // Fails unless a file index of 'kind', which the option names 'type', takes
@@ -742,12 +781,7 @@ bool restoreBuckets(
   // The files of an unordered bucket need no sequence numbers. Writes,
   // overwrites included, restore the bucket only to compact its files, which
   // 'write-only' skips, as Paimon Java's BucketedAppendFileStoreWrite does.
-  // Paimon Java falls back to the 'write.compaction-skip' option.
-  const std::string writeOnlyKey =
-      options.contains(PaimonTableOptions::kWriteOnly)
-      ? PaimonTableOptions::kWriteOnly
-      : PaimonTableOptions::kWriteCompactionSkip;
-  return !booleanOption(options, writeOnlyKey, false);
+  return !isWriteOnly(options);
 }
 
 // Returns the 'target-file-size' option of a table, or else its default, which
@@ -831,6 +865,16 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     }
     writeOptions.restoreBuckets =
         restoreBuckets(primaryKeyTable, overwrite, options);
+  }
+  // Writes do not compact.
+  if (primaryKeyTable && !isWriteOnly(options)) {
+    if (const auto errorMsg =
+            optionRequiringCompaction(*writeOptions.primaryKey, options)) {
+      VELOX_USER_FAIL(
+          "Paimon writes do not compact, so table option 'write-only' must be "
+          "true for a primary-key table with: {}",
+          *errorMsg);
+    }
   }
 
   const auto format =

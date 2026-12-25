@@ -2128,6 +2128,9 @@ TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
     tableDirectory_ = common::testutil::TempDirectoryPath::create();
     auto options = testData.options;
     options["bucket"] = "1";
+    // Paimon Java wrote the fixtures with 'write-only', so it did not compact
+    // them.
+    options.emplace("write-only", "true");
     const auto handle = makeHandle({
         .rowType = tableType,
         .primaryKeys = {"name", "id"},
@@ -2442,7 +2445,9 @@ TEST_F(PaimonDataSinkTest, primaryKeyErrors) {
   const std::vector<TestParam> testSettings = {
       // Paimon Java checks the rows of a key against its merge engine only when
       // they meet in the write buffer.
-      {{{"merge-engine", "first-row"}, {"rowkind.field", "kind"}},
+      {{{"merge-engine", "first-row"},
+        {"rowkind.field", "kind"},
+        {"write-only", "true"}},
        makeBatch({"a", "a"}, {"+I", "-D"}),
        "Paimon first-row table cannot merge a DELETE or UPDATE_BEFORE row "
        "unless 'ignore-delete' is true"},
@@ -2484,7 +2489,8 @@ TEST_F(PaimonDataSinkTest, primaryKeyErrors) {
         .options =
             {{"bucket", "1"},
              {"merge-engine", "first-row"},
-             {"rowkind.field", "kind"}},
+             {"rowkind.field", "kind"},
+             {"write-only", "true"}},
         .restore = std::make_shared<RecordingWriteRestore>(
             PaimonWriteRestore::Bucket{}),
     });
