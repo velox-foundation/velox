@@ -147,7 +147,8 @@ TEST_F(PythonCallTest, basic) {
   const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
   EXPECT_EQ(stats.customCount(PythonCallStatNames::kFunctionWallNanos), 2);
   EXPECT_GT(stats.customSum(PythonCallStatNames::kUnpickleWallNanos), 0);
-  EXPECT_GT(stats.customSum(PythonCallStatNames::kWorkerCpuNanos), 0);
+  EXPECT_GT(stats.backgroundTiming.cpuNanos, 0);
+  EXPECT_GT(stats.backgroundTiming.wallNanos, 0);
   EXPECT_GT(stats.customSum(PythonCallStatNames::kWorkerPeakMemoryBytes), 0);
 }
 
@@ -628,6 +629,46 @@ DEBUG_ONLY_TEST_F(PythonCallTest, fluctuatingWorkerMemory) {
   EXPECT_GE(usedBytes[1], 64 * kMB);
   // Charging the peak would keep the query at 64MB or more.
   EXPECT_LT(usedBytes[3], 32 * kMB);
+}
+
+DEBUG_ONLY_TEST_F(PythonCallTest, workerTime) {
+  // The worker reports 1000s of CPU and 2000s of busy time more in each
+  // sample. Samples follow each batch sent and each result received. The real
+  // stats read at close are far lower than the last sample and add nothing.
+  constexpr uint64_t kStep{1'000'000'000'000};
+  int numSamples{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::PythonCall::accountForWorker",
+      std::function<void(PythonWorker::ProcessStats*)>([&](auto* stats) {
+        ++numSamples;
+        stats->cpuNanos = numSamples * kStep;
+        stats->busyWallNanos = numSamples * 2 * kStep;
+      }));
+
+  const auto plan =
+      startPlan()
+          .values(
+              {makeRowVector({makeFlatVector<std::string>({"a"})}),
+               makeRowVector({makeFlatVector<std::string>({"bb"})})})
+          .pythonCall(registry(), {"len(c0) AS n"})
+          .planNode();
+  const auto task =
+      makeQuery(plan)
+          .config(core::QueryConfig::kPythonCallMaxPendingBatches, 1)
+          .assertResults(makeRowVector({
+              makeFlatVector<std::string>({"a", "bb"}),
+              makeFlatVector<int64_t>({1, 2}),
+          }));
+
+  ASSERT_EQ(numSamples, 4);
+  const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  EXPECT_EQ(
+      stats.backgroundTiming,
+      (CpuWallTiming{
+          .count = 4,
+          .wallNanos = 8 * kStep,
+          .cpuNanos = 4 * kStep,
+      }));
 }
 
 TEST_F(PythonCallTest, queryResolvers) {

@@ -395,6 +395,7 @@ void PythonCall::accountForWorker() {
   auto stats = worker_->processStats();
   common::testutil::TestValue::adjust(
       "facebook::velox::exec::PythonCall::accountForWorker", &stats);
+  recordWorkerTime(stats);
   // The worker's memory and the results buffered from it, which live outside
   // any pool.
   const auto workerBytes =
@@ -405,6 +406,27 @@ void PythonCall::accountForWorker() {
     workerPool_->reportExternalFree(workerMemoryBytes_ - workerBytes);
   }
   workerMemoryBytes_ = workerBytes;
+}
+
+void PythonCall::recordWorkerTime(
+    const python::PythonWorker::ProcessStats& stats) {
+  // The final CPU time the worker reports may be below the last read from
+  // /proc.
+  const auto cpuNanos = std::max(stats.cpuNanos, recordedWorkerCpuNanos_);
+  const auto wallNanos =
+      std::max(stats.busyWallNanos, recordedWorkerWallNanos_);
+  if (cpuNanos == recordedWorkerCpuNanos_ &&
+      wallNanos == recordedWorkerWallNanos_) {
+    return;
+  }
+  stats_.wlock()->backgroundTiming.add(
+      CpuWallTiming{
+          .count = 1,
+          .wallNanos = wallNanos - recordedWorkerWallNanos_,
+          .cpuNanos = cpuNanos - recordedWorkerCpuNanos_,
+      });
+  recordedWorkerCpuNanos_ = cpuNanos;
+  recordedWorkerWallNanos_ = wallNanos;
 }
 
 RowVectorPtr PythonCall::getOutput() {
@@ -478,9 +500,7 @@ void PythonCall::close() {
     // A worker that returned every result answers END with its final stats.
     worker_->stop(/*waitForEnd=*/noMoreInput_ && pending_.empty());
     const auto stats = worker_->processStats();
-    addRuntimeStat(
-        PythonCallStatNames::kWorkerCpuNanos,
-        RuntimeCounter(stats.cpuNanos, RuntimeCounter::Unit::kNanos));
+    recordWorkerTime(stats);
     addRuntimeStat(
         PythonCallStatNames::kWorkerPeakMemoryBytes,
         RuntimeCounter(stats.peakMemoryBytes, RuntimeCounter::Unit::kBytes));
