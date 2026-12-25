@@ -15,6 +15,7 @@
  */
 #include "velox/expression/NullIfExpr.h"
 #include "velox/expression/ExprConstants.h"
+#include "velox/expression/OrdinaryEquality.h"
 
 namespace facebook::velox::exec {
 
@@ -104,16 +105,9 @@ void NullIfExpr::evalSpecialForm(
   // indeterminate and return a's value (which may itself be null).
   LocalSelectivityVector nonNullRows(context, rows);
 
-  // TODO: Spark uses kNullAsValue which produces different results for complex
-  // types with nested nulls, e.g. NULLIF(ARRAY[1, NULL], ARRAY[1, NULL]).
   bool anyEqual = false;
   compareRows.applyToSelected([&](auto row) {
-    auto equal = compareA->equalValueAt(
-        compareB.get(),
-        row,
-        row,
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-    if (equal.has_value() && equal.value()) {
+    if (detail::ordinaryEqualityIsTrue(*compareA, *compareB, row)) {
       nonNullRows->setValid(row, false);
       anyEqual = true;
     }

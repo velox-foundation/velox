@@ -197,36 +197,67 @@ TEST_F(NullIfExprTest, differentTypes) {
   assertEqualVectors(expected, result);
 }
 
-// Arrays with nested nulls. With kNullAsIndeterminate, ARRAY[1, NULL] is not
-// equal to ARRAY[1, NULL] (comparison is indeterminate), so NULLIF returns the
-// first array unchanged.
+// Native simple CASE and NULLIF match exactly the rows where Presto equality
+// is TRUE. An unequal element after a nested null makes equality FALSE.
 TEST_F(NullIfExprTest, arrayWithNestedNulls) {
   auto a = makeArrayVectorFromJson<int32_t>({
       "[1, null, 3]",
       "[4, 5]",
       "[null]",
       "[1, 2, null]",
+      "[null, 4]",
+      "null",
+      "[1]",
   });
   auto b = makeArrayVectorFromJson<int32_t>({
       "[1, null, 3]",
       "[4, 5]",
       "[null]",
       "[1, 1, null]",
-  });
-
-  auto result = evaluateNullIf(a, b);
-
-  // Row 0: [1, null, 3] vs [1, null, 3] — indeterminate, returns a.
-  // Row 1: [4, 5] vs [4, 5] — equal, returns NULL.
-  // Row 2: [null] vs [null] — indeterminate, returns a ([null]).
-  // Row 3: [1, 2, null] vs [1, 1, null] — not equal, returns a.
-  auto expected = makeArrayVectorFromJson<int32_t>({
-      "[1, null, 3]",
+      "[null, 5]",
       "null",
-      "[null]",
-      "[1, 2, null]",
+      "null",
   });
-  assertEqualVectors(expected, result);
+  auto input = makeRowVector({"a", "b"}, {a, b});
+  auto aExpr = parseExpr("a", input->rowType());
+  auto bExpr = parseExpr("b", input->rowType());
+
+  // Construct both forms directly so parser rewrites cannot bypass them.
+  auto eq =
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "eq", aExpr, bExpr);
+  auto simpleCase = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      "case",
+      aExpr,
+      bExpr,
+      std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true),
+      std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false));
+
+  assertEqualVectors(
+      makeNullableFlatVector<bool>({
+          std::nullopt,
+          true,
+          std::nullopt,
+          false,
+          false,
+          std::nullopt,
+          std::nullopt,
+      }),
+      evaluate(eq, input));
+  assertEqualVectors(
+      makeFlatVector<bool>({false, true, false, false, false, false, false}),
+      evaluate(simpleCase, input));
+  assertEqualVectors(
+      makeArrayVectorFromJson<int32_t>({
+          "[1, null, 3]",
+          "null",
+          "[null]",
+          "[1, 2, null]",
+          "[null, 4]",
+          "null",
+          "[1]",
+      }),
+      evaluateNullIf(aExpr, bExpr, input));
 }
 
 // Asserts the result has at least one null and returns the set of unique
