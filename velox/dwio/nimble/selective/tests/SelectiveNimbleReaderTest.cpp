@@ -1268,6 +1268,63 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionaryPrunedExternal) {
   }
 }
 
+TEST_P(SelectiveNimbleReaderTest, sharedDictionaryCompressedStringAlphabet) {
+  constexpr velox::vector_size_t kRowCount = 5'000;
+  // Long entries that share most of their bytes, so that compression pays off.
+  std::vector<std::string> alphabet;
+  for (int i = 0; i < 500; ++i) {
+    alphabet.push_back(
+        fmt::format("ad_delivery.ranking.daily_training_data.task_{:04}", i));
+  }
+
+  for (const auto scope :
+       {SharedDictionaryScope::Stripe, SharedDictionaryScope::File}) {
+    for (const bool nullableData : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format("scope={}, nullableData={}", scope, nullableData));
+      velox::test::VectorMaker maker{pool()};
+      auto values = maker.flatVector<std::string>(
+          kRowCount,
+          [&](auto row) { return alphabet[(row * 7) % alphabet.size()]; },
+          nullableData ? velox::test::VectorMaker::nullEvery(7) : nullptr);
+      auto input = maker.rowVector({"c0"}, {values});
+
+      const auto writeFile = [&](bool compressAlphabet) {
+        WriterOptions options;
+        options.maxStreamChunkRawSize = 4'096;
+        options.minStreamChunkRawSize = 1;
+        options.compressionOptions = {
+            .compressionType = CompressionType::Zstd,
+            .zstdMinCompressionSize = 0};
+        test::configureSharedDictionarySelectionPolicy(options);
+        SharedDictionaryConfig dictionary{
+            .scope = scope, .compressAlphabet = compressAlphabet};
+        if (scope != SharedDictionaryScope::Stripe) {
+          dictionary.dictionaryId = 17;
+        }
+        options.experimentalSharedDictionaryEncoding =
+            SharedDictionaryEncodingConfig::builder()
+                .addColumnDictionary("c0", std::move(dictionary))
+                .build();
+        return test::createNimbleFile(*rootPool(), input, options);
+      };
+
+      const auto uncompressedFile = writeFile(/*compressAlphabet=*/false);
+      const auto file = writeFile(/*compressAlphabet=*/true);
+      EXPECT_LT(file.size(), uncompressedFile.size());
+
+      auto scanSpec = std::make_shared<common::ScanSpec>("root");
+      scanSpec->addAllChildFields(*input->type());
+      auto readers = makeReaders(input, file, scanSpec);
+      validate(
+          *input,
+          *readers.rowReader,
+          /*batchSize=*/127,
+          [](auto /*row*/) { return true; });
+    }
+  }
+}
+
 // Shared dictionary encoding is defined for strings as well as integers, but
 // the selective read dispatch is split by value kind and only the integer half
 // listed it. A string column therefore wrote a well-formed file that threw on

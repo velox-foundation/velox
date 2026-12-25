@@ -1494,6 +1494,90 @@ TEST_F(SharedDictionaryEncodingTest, viewReadsNullableRows) {
   EXPECT_THAT(rows, testing::ElementsAre(30, testing::_, 10, testing::_, 20));
 }
 
+// Returns options that compress every leaf stream with Zstd, however small.
+CompressionOptions zstdCompressionOptions() {
+  return {
+      .compressionType = CompressionType::Zstd, .zstdMinCompressionSize = 0};
+}
+
+TEST_F(SharedDictionaryEncodingTest, compressedStringAlphabetReadsThroughView) {
+  // Long entries that share most of their bytes, so that compression pays off.
+  std::vector<std::string> entries;
+  for (int i = 0; i < 1'000; ++i) {
+    entries.push_back(
+        fmt::format("ad_delivery.ranking.daily_training_data.task_{:04}", i));
+  }
+  const std::vector<std::string_view> alphabetValues{
+      entries.begin(), entries.end()};
+  const std::string uncompressed{
+      SharedDictionaryAlphabet::encode<std::string_view>(
+          alphabetValues, std::array{EncodingType::Trivial}, *buffer_)};
+  auto alphabetOwner = std::make_shared<const std::string>(
+      SharedDictionaryAlphabet::encode<std::string_view>(
+          alphabetValues,
+          std::array{EncodingType::Trivial},
+          *buffer_,
+          /*options=*/{},
+          zstdCompressionOptions()));
+  EXPECT_LT(alphabetOwner->size(), uncompressed.size() / 2);
+
+  const std::string_view encodedAlphabet{*alphabetOwner};
+  auto alphabet = SharedDictionaryAlphabet::create(
+      encodedAlphabet, std::move(alphabetOwner), pool_.get());
+  ASSERT_EQ(alphabet->encodingType(), EncodingType::Trivial);
+  ASSERT_EQ(alphabet->entryCount(), entries.size());
+  EXPECT_EQ(alphabet->physicalValueAt<std::string_view>(17), entries[17]);
+
+  const std::vector<uint32_t> indices{999, 0, 500, 0};
+  std::vector<std::string_view> strings(indices.size());
+  std::vector<velox::BufferPtr> stringBuffers;
+  alphabet->readStrings(
+      indices,
+      [&](velox::BufferPtr buffer) {
+        stringBuffers.push_back(std::move(buffer));
+      },
+      strings.data());
+  const std::vector<std::string> expected{
+      entries[999], entries[0], entries[500], entries[0]};
+  EXPECT_THAT(strings, testing::ElementsAreArray(expected));
+  EXPECT_TRUE(liesIn(strings, stringBuffers));
+
+  // The strings point into the decompressed entries, which the passed buffers
+  // keep alive after the alphabet is gone.
+  alphabet.reset();
+  EXPECT_THAT(strings, testing::ElementsAreArray(expected));
+}
+
+TEST_F(
+    SharedDictionaryEncodingTest,
+    compressedIntegerAlphabetReadsThroughView) {
+  std::vector<int64_t> values(2'000);
+  std::iota(values.begin(), values.end(), int64_t{1'000'000'000});
+  const std::string uncompressed{SharedDictionaryAlphabet::encode<int64_t>(
+      values, std::array{EncodingType::Trivial}, *buffer_)};
+  auto alphabetOwner = std::make_shared<const std::string>(
+      SharedDictionaryAlphabet::encode<int64_t>(
+          values,
+          std::array{EncodingType::Trivial},
+          *buffer_,
+          /*options=*/{},
+          zstdCompressionOptions()));
+  EXPECT_LT(alphabetOwner->size(), uncompressed.size());
+
+  const std::string_view encodedAlphabet{*alphabetOwner};
+  const auto alphabet = SharedDictionaryAlphabet::create(
+      encodedAlphabet, std::move(alphabetOwner), pool_.get());
+  ASSERT_EQ(alphabet->entryCount(), values.size());
+  EXPECT_EQ(alphabet->physicalValueAt<int64_t>(1'234), 1'000'001'234);
+
+  const std::vector<uint32_t> indices{1'999, 0, 7};
+  std::vector<TypeTraits<int64_t>::physicalType> materialized(indices.size());
+  alphabet->materialize<int64_t>(indices, materialized.data());
+  const std::vector<TypeTraits<int64_t>::physicalType> expected{
+      1'000'001'999, 1'000'000'000, 1'000'000'007};
+  EXPECT_EQ(materialized, expected);
+}
+
 TEST_F(SharedDictionaryEncodingTest, viewRejectsInvalidAlphabet) {
   const std::string encoded{encodeShared({0})};
 
