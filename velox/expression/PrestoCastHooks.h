@@ -70,7 +70,7 @@ class PrestoCastHooks : public CastHooks {
     VELOX_UNSUPPORTED("Cast from TIMESTAMP_UTC to VARCHAR is not supported");
   }
 
-  bool truncate() const override {
+  bool truncateDecimalToIntegral() const override {
     return false;
   }
 
