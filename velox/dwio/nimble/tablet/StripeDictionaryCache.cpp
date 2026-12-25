@@ -92,15 +92,12 @@ StripeDictionaryCache::Entry::Entry(
 
 std::shared_ptr<const SharedDictionaryAlphabet>
 StripeDictionaryCache::Entry::alphabet() {
-  // generate() opens a process::TraceContext on every call, hits included,
-  // which costs more than the lookup. get() looks up without one, so only a
-  // build pays for the trace.
-  auto& cachedFactory = factory_->cachedFactory;
-  if (auto cached = cachedFactory.get(dictionaryStreamId_);
-      cached.get() != nullptr) {
-    return *cached;
-  }
-  return *cachedFactory.generate(dictionaryStreamId_);
+  // A build that throws leaves the flag unset, so the next caller asks the
+  // factory again and gets its "failed to load earlier" error.
+  folly::call_once(onceFlag_, [this] {
+    alphabet_ = *factory_->cachedFactory.generate(dictionaryStreamId_);
+  });
+  return alphabet_;
 }
 
 std::shared_ptr<StripeDictionaryCache::Entry> StripeDictionaryCache::find(

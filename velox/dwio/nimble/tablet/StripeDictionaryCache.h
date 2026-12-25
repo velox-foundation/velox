@@ -19,6 +19,7 @@
 
 #include "folly/Function.h"
 #include "folly/container/F14Map.h"
+#include "folly/synchronization/CallOnce.h"
 
 namespace facebook::nimble {
 
@@ -60,6 +61,10 @@ class StripeDictionaryCache {
    private:
     const std::shared_ptr<detail::StripeDictionaryFactory> factory_;
     const uint32_t dictionaryStreamId_;
+    // The alphabet once built. Every value stream bound to the dictionary
+    // stream holds this entry, so the factory runs once per dictionary.
+    std::shared_ptr<const SharedDictionaryAlphabet> alphabet_;
+    folly::once_flag onceFlag_;
   };
 
   /// Returns the entry of |dictionaryStreamId|, or nullptr when it is not
