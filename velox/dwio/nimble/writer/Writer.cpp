@@ -1702,6 +1702,65 @@ void collectProvidedDictionary(
       nodeId);
 }
 
+// Validates the cross-stream dictionary groups. Each column belongs to at most
+// one kind of shared dictionary configuration: a column in a group cannot also
+// carry a per-column or provided dictionary.
+void checkCrossStreamDictionaryGroups(
+    const TypeWithId& type,
+    const detail::WriterContext& context,
+    const SharedDictionaryEncodingConfig& config) {
+  if (config.crossStreamDictionaryGroups.empty()) {
+    return;
+  }
+  folly::F14FastSet<std::string> otherColumns;
+  for (const auto& column : config.columns) {
+    otherColumns.insert(column);
+  }
+  for (const auto& provided : config.provided) {
+    otherColumns.insert(
+        std::string{parseValueStreamSubfield(provided.fieldPath).baseName()});
+  }
+  for (const auto& flatMap : config.providedFlatMaps) {
+    otherColumns.insert(
+        std::string{parseValueStreamSubfield(flatMap.fieldPath).baseName()});
+  }
+  const auto& rowType = type.type()->asRow();
+  for (const auto& group : config.crossStreamDictionaryGroups) {
+    // The builder enforces this too, but the groups are a public field that
+    // callers can fill directly.
+    NIMBLE_USER_CHECK_EQ(
+        group.columns.size(),
+        1,
+        "Cross-stream dictionary group must have exactly one column for now.");
+    NIMBLE_USER_CHECK_EQ(
+        group.scope,
+        SharedDictionaryScope::Stripe,
+        "Cross-stream dictionary group must use stripe scope.");
+    for (const auto ordinal : group.columns) {
+      NIMBLE_USER_CHECK_LT(
+          ordinal,
+          rowType.size(),
+          "Cross-stream dictionary group column {} is out of range for {} "
+          "columns.",
+          ordinal,
+          rowType.size());
+      const auto& column = rowType.nameOf(ordinal);
+      NIMBLE_USER_CHECK(
+          !otherColumns.contains(column),
+          "Column '{}' is in a cross-stream dictionary group and also has a "
+          "per-column or provided shared dictionary.",
+          column);
+      NIMBLE_USER_CHECK(
+          !context.hasHybridFlatMapNodeId(type.childAt(ordinal)->id()),
+          "Cross-stream dictionary group cannot target a Hybrid FlatMap column: "
+          "{}.",
+          column);
+    }
+  }
+  NIMBLE_NOT_IMPLEMENTED(
+      "Cross-stream dictionary groups are not supported yet.");
+}
+
 // Resolves shared dictionary configs to writer schema targets. Value streams of
 // flat-map keys are configured as each key is materialized.
 DictionaryConfigs collectDictionaryConfigs(
@@ -1795,6 +1854,7 @@ DictionaryConfigs collectDictionaryConfigs(
               .dictionary = flatMapKey.dictionary});
     }
   }
+  checkCrossStreamDictionaryGroups(type, context, dictionaryEncodingConfig);
   return configs;
 }
 

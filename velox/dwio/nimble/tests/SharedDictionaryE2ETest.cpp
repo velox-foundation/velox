@@ -1673,6 +1673,68 @@ TEST_F(SharedDictionaryE2ETest, stripeScopeEvaluatesWithChunkingOff) {
   }
 }
 
+TEST_F(SharedDictionaryE2ETest, crossStreamGroupValidation) {
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const auto input = maker.rowVector(
+      {"a", "b"},
+      {maker.flatVector<int32_t>({1, 2, 1}),
+       maker.flatVector<int32_t>({3, 4, 3})});
+  const auto write = [&](SharedDictionaryEncodingConfig config) {
+    auto options = makeSharedDictionaryWriterOptions();
+    options.experimentalSharedDictionaryEncoding = std::move(config);
+    return writeInput({input}, std::move(options));
+  };
+
+  NIMBLE_ASSERT_USER_THROW(
+      write(
+          SharedDictionaryEncodingConfig::builder()
+              .addCrossStreamDictionaryGroup({2})
+              .build()),
+      "Cross-stream dictionary group column 2 is out of range for 2 columns.");
+  // Filled directly rather than through the builder, which also rejects it.
+  SharedDictionaryEncodingConfig multiColumn;
+  multiColumn.crossStreamDictionaryGroups.push_back({.columns = {0, 1}});
+  NIMBLE_ASSERT_USER_THROW(
+      write(std::move(multiColumn)),
+      "Cross-stream dictionary group must have exactly one column for now.");
+  SharedDictionaryEncodingConfig fileScope;
+  fileScope.crossStreamDictionaryGroups.push_back(
+      {.columns = {0}, .scope = SharedDictionaryScope::File});
+  NIMBLE_ASSERT_USER_THROW(
+      write(std::move(fileScope)),
+      "Cross-stream dictionary group must use stripe scope.");
+  // A column is in a group or has another shared dictionary configuration,
+  // never both.
+  NIMBLE_ASSERT_USER_THROW(
+      write(
+          SharedDictionaryEncodingConfig::builder()
+              .addColumn("a")
+              .addCrossStreamDictionaryGroup({0})
+              .build()),
+      "Column 'a' is in a cross-stream dictionary group and also has a "
+      "per-column or provided shared dictionary.");
+  NIMBLE_ASSERT_USER_THROW(
+      write(
+          SharedDictionaryEncodingConfig::builder()
+              .setExternalResolver(
+                  makeExternalResolver(externalDictionaryValues()))
+              .addProvidedDictionary(
+                  "b",
+                  sharedDictionaryConfig(
+                      SharedDictionaryScope::External, /*dictionaryId=*/17))
+              .addCrossStreamDictionaryGroup({1})
+              .build()),
+      "Column 'b' is in a cross-stream dictionary group and also has a "
+      "per-column or provided shared dictionary.");
+  NIMBLE_ASSERT_THROW(
+      write(
+          SharedDictionaryEncodingConfig::builder()
+              .addColumn("a")
+              .addCrossStreamDictionaryGroup({1})
+              .build()),
+      "Cross-stream dictionary groups are not supported yet.");
+}
+
 TEST_F(SharedDictionaryE2ETest, fileScopeCompactRowCountRoundTrip) {
   const std::vector<StripeValueType> stripeValueTypes{
       StripeValueType::Dictionary, StripeValueType::Direct};

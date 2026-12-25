@@ -130,6 +130,11 @@ bool SharedDictionaryEncodingConfig::hasStripeDictionary() const {
   if (!columns.empty()) {
     return true;
   }
+  for (const auto& group : crossStreamDictionaryGroups) {
+    if (group.scope == SharedDictionaryScope::Stripe) {
+      return true;
+    }
+  }
   // The builder rejects stripe-scoped provided dictionaries, but the fields are
   // public and assignable, so scan rather than trust that invariant here: the
   // writer sizes stripe state off this answer and under-reporting is silent.
@@ -178,6 +183,36 @@ SharedDictionaryConfigBuilder& SharedDictionaryConfigBuilder::addColumn(
   const auto inserted = config_.columns.insert(column).second;
   NIMBLE_USER_CHECK(
       inserted, "Duplicate shared dictionary column '{}'.", column);
+  return *this;
+}
+
+SharedDictionaryConfigBuilder&
+SharedDictionaryConfigBuilder::addCrossStreamDictionaryGroup(
+    std::vector<uint32_t> columns,
+    SharedDictionaryScope scope,
+    bool compressAlphabet) {
+  NIMBLE_USER_CHECK_EQ(
+      scope,
+      SharedDictionaryScope::Stripe,
+      "Cross-stream dictionary group must use stripe scope; the writer names "
+      "its dictionary, while File and External dictionaries are named by the "
+      "caller.");
+  NIMBLE_USER_CHECK_EQ(
+      columns.size(),
+      1,
+      "Cross-stream dictionary group must have exactly one column for now.");
+  for (const auto& group : config_.crossStreamDictionaryGroups) {
+    for (const auto column : group.columns) {
+      NIMBLE_USER_CHECK(
+          std::find(columns.begin(), columns.end(), column) == columns.end(),
+          "Column {} is already in a cross-stream dictionary group.",
+          column);
+    }
+  }
+  config_.crossStreamDictionaryGroups.push_back(
+      {.columns = std::move(columns),
+       .scope = scope,
+       .compressAlphabet = compressAlphabet});
   return *this;
 }
 
