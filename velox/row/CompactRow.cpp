@@ -663,14 +663,18 @@ int32_t CompactRow::serializeAsArray(
   auto* rawNulls = reinterpret_cast<uint8_t*>(buffer + nullsOffset);
 
   if (elements.supportsBulkCopy_) {
+    elements.serializeFixedWidth(offset, size, buffer + elementsOffset);
     if (elements.decoded_.mayHaveNulls()) {
       for (auto i = 0; i < size; ++i) {
         if (elements.isNullAt(offset + i)) {
           bits::setBit(rawNulls, i, true);
+          ::memset(
+              buffer + elementsOffset + i * elements.valueBytes_,
+              0,
+              elements.valueBytes_);
         }
       }
     }
-    elements.serializeFixedWidth(offset, size, buffer + elementsOffset);
     return elementsOffset + size * elements.valueBytes_;
   }
 
@@ -965,20 +969,23 @@ int32_t CompactRow::serializeFlatMapRawArrays(
       const auto offset = array->offsetAt(baseIndex);
       const auto numElements = array->sizeAt(baseIndex);
       writeInt32(buffer + elementsOffset, numElements);
+      auto* rawElements =
+          buffer + elementsOffset + kSizeBytes + bits::nbytes(numElements);
+      ::memcpy(
+          rawElements,
+          flatMapRawValues_[channel] + offset * elementBytes,
+          numElements * elementBytes);
       if (const auto* elementNulls = flatMapRawNulls_[channel]) {
         auto* rawElementNulls =
             reinterpret_cast<uint8_t*>(buffer + elementsOffset + kSizeBytes);
         for (auto j = 0; j < numElements; ++j) {
           if (bits::isBitNull(elementNulls, offset + j)) {
             bits::setBit(rawElementNulls, j, true);
+            ::memset(rawElements + j * elementBytes, 0, elementBytes);
           }
         }
       }
       elementsOffset += kSizeBytes + bits::nbytes(numElements);
-      ::memcpy(
-          buffer + elementsOffset,
-          flatMapRawValues_[channel] + offset * elementBytes,
-          numElements * elementBytes);
       elementsOffset += numElements * elementBytes;
     }
   }
