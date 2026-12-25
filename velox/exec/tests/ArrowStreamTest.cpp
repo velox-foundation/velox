@@ -16,7 +16,7 @@
 
 #include "velox/vector/arrow/Bridge.h"
 
-#include <folly/String.h>
+#include <cerrno>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -26,7 +26,11 @@ using namespace facebook::velox;
 using namespace facebook::velox::exec::test;
 
 namespace {
-enum class ErrorCode { kNoError, kGetNextFailed, kGetSchemaFailed };
+enum class ErrorCode {
+  kNoError = 0,
+  kGetNextFailed = EIO,
+  kGetSchemaFailed = EINVAL,
+};
 } // namespace
 
 class ArrowStreamTest : public OperatorTestBase {
@@ -265,37 +269,34 @@ TEST_F(ArrowStreamTest, error) {
         "Failed to call get_schema on ArrowStream: get_schema failed.");
   }
 
-  // A stream may provide no error message. The error code describes the
-  // failure instead.
-  {
-    SCOPED_TRACE("No error message from get_next");
-    auto arrowStream = makeStream(
-        /*failGetNext=*/true,
-        /*failGetSchema=*/false,
-        /*writeOutputOnFailure=*/false);
-    arrowStream.get_last_error = [](struct ArrowArrayStream*) -> const char* {
-      return nullptr;
-    };
-    assertError(
-        arrowStream,
-        fmt::format(
-            "Failed to call get_next on ArrowStream: {}",
-            folly::errnoStr(static_cast<int>(ErrorCode::kGetNextFailed))));
-  }
+  // A stream may provide no error message, as either null or an empty string.
+  // The error code describes the failure instead.
+  auto nullMessage = +[](ArrowArrayStream*) -> const char* { return nullptr; };
+  auto emptyMessage = +[](ArrowArrayStream*) -> const char* { return ""; };
 
-  {
-    SCOPED_TRACE("No error message from get_schema");
-    auto arrowStream = makeStream(
-        /*failGetNext=*/false,
-        /*failGetSchema=*/true,
-        /*writeOutputOnFailure=*/false);
-    arrowStream.get_last_error = [](struct ArrowArrayStream*) -> const char* {
-      return nullptr;
-    };
-    assertError(
-        arrowStream,
-        fmt::format(
-            "Failed to call get_schema on ArrowStream: {}",
-            folly::errnoStr(static_cast<int>(ErrorCode::kGetSchemaFailed))));
+  for (auto getLastError : {nullMessage, emptyMessage}) {
+    SCOPED_TRACE(
+        getLastError == nullMessage ? "Null message" : "Empty message");
+    {
+      auto arrowStream = makeStream(
+          /*failGetNext=*/true,
+          /*failGetSchema=*/false,
+          /*writeOutputOnFailure=*/false);
+      arrowStream.get_last_error = getLastError;
+      assertError(
+          arrowStream,
+          "Failed to call get_next on ArrowStream: Input/output error");
+    }
+
+    {
+      auto arrowStream = makeStream(
+          /*failGetNext=*/false,
+          /*failGetSchema=*/true,
+          /*writeOutputOnFailure=*/false);
+      arrowStream.get_last_error = getLastError;
+      assertError(
+          arrowStream,
+          "Failed to call get_schema on ArrowStream: Invalid argument");
+    }
   }
 }

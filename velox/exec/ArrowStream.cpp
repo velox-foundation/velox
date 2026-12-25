@@ -84,7 +84,7 @@ bool ArrowStream::isFinished() {
 
 std::string ArrowStream::getError(int errorCode) const {
   const char* lastError = arrowStream_->get_last_error(arrowStream_.get());
-  if (lastError == nullptr) {
+  if (lastError == nullptr || lastError[0] == '\0') {
     return folly::errnoStr(errorCode);
   }
   return lastError;

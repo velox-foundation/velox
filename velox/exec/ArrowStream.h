@@ -40,8 +40,8 @@ class ArrowStream : public SourceOperator {
   void close() override;
 
  private:
-  /// Returns the last error message of the Arrow array stream. Falls back to
-  /// describing 'errorCode', an errno value, when the stream has no message.
+  // Returns the last error message of the Arrow array stream. Falls back to
+  // describing 'errorCode', an errno value, when the message is null or empty.
   std::string getError(int errorCode) const;
 
   bool finished_ = false;
