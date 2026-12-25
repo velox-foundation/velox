@@ -216,6 +216,9 @@ std::vector<Stream> DefaultLayoutPlanner::getLayout(
     return true;
   };
   auto appendStream = [&](uint32_t offset) {
+    // A stripe dictionary stream follows the first value stream that uses it
+    // and has data in the stripe. Value streams that share it, such as a flat
+    // map's keys, write it even when the one it was created for has no data.
     if (!tryAppendStream(offset)) {
       return;
     }
