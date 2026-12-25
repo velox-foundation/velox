@@ -161,6 +161,18 @@ class RowVector : public BaseVector {
   // buffers in proportion to the target's size.
   using BaseVector::copy;
 
+  /// A null child is a field that was not projected. The copy functions below
+  /// copy child values only to the copied rows that get a non-null value.
+  /// - If 'source' did not project a child, these rows get nulls in the child.
+  ///   The copy drops the child if no other non-null row has a non-null child
+  ///   value. If another non-null row exists, this check loads a lazy child.
+  /// - If this vector did not project a child, the copy creates the child only
+  ///   if a copied row gets a non-null value. The other rows get nulls.
+  /// - A field that neither side projects stays null.
+  /// If both sides project a row child and the copy can drop a field below it,
+  /// that child also gets nulls at the rows where this vector is null after the
+  /// copy, so that the drop sees only the rows where this vector is not null.
+  /// This step runs only if a copied row gets a non-null value.
   void copy(
       const BaseVector* source,
       const SelectivityVector& rows,
@@ -216,7 +228,9 @@ class RowVector : public BaseVector {
     }
 
     for (const auto& child : children_) {
-      if (child->mayHaveNullsRecursive()) {
+      // A null child is a field that was not projected. Skip it, as
+      // containsNullAt() does.
+      if (child != nullptr && child->mayHaveNullsRecursive()) {
         return true;
       }
     }

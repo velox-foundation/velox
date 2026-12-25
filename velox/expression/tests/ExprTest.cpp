@@ -2220,6 +2220,168 @@ TEST_P(ParameterizedExprTest, ifMixesFlatMapAndMap) {
   assertEqualVectors(expected, evaluate("if(c0, c2, c1)", input));
 }
 
+namespace {
+template <typename T>
+struct TestRowWriterFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void call(out_type<Row<int64_t, int64_t>>& out, const int64_t& n) {
+    out.template get_writer_at<0>() = n;
+    out.template get_writer_at<1>() = n * 2;
+  }
+};
+
+template <typename T>
+struct TestGenericCopyFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void call(out_type<Generic<T1>>& out, const arg_type<Generic<T1>>& input) {
+    out.copy_from(input);
+  }
+};
+} // namespace
+
+TEST_P(ParameterizedExprTest, ifWithUnprojectedRowChild) {
+  // A null child is a column the reader did not project.
+  auto makeRow = [&](const TypePtr& type, const VectorPtr& child) {
+    return std::make_shared<RowVector>(
+        pool(), type, nullptr, 3, std::vector<VectorPtr>{child, nullptr});
+  };
+  auto check = [&](const std::string& expression,
+                   const RowVectorPtr& input,
+                   const VectorPtr& expected) {
+    SCOPED_TRACE(expression);
+    auto result = evaluate(expression, input);
+    result->validate();
+    assertEqualVectors(expected, result);
+  };
+
+  auto input = makeRowVector({
+      makeFlatVector<bool>({true, false, true}),
+      makeRow(
+          ROW({"c0", "c1"}, VARCHAR()),
+          makeFlatVector<std::string>({"x", "y", "z"})),
+      makeRowVector({
+          makeFlatVector<std::string>({"a", "b", "c"}),
+          makeFlatVector<std::string>({"d", "e", "f"}),
+      }),
+      makeRow(
+          ROW({"c0", "c1"}, VARCHAR()),
+          makeFlatVector<std::string>({"u", "v", "w"})),
+  });
+  check(
+      "if(c0, c1, c2)",
+      input,
+      makeRowVector({
+          makeFlatVector<std::string>({"x", "b", "z"}),
+          makeNullableFlatVector<std::string>(
+              {std::nullopt, "e", std::nullopt}),
+      }));
+  check(
+      "if(c0, c2, c1)",
+      input,
+      makeRowVector({
+          makeFlatVector<std::string>({"a", "y", "c"}),
+          makeNullableFlatVector<std::string>({"d", std::nullopt, "f"}),
+      }));
+  // Neither branch projects 'c1', so the result does not project it.
+  check(
+      "if(c0, c1, c3)",
+      input,
+      makeRow(
+          ROW({"c0", "c1"}, VARCHAR()),
+          makeFlatVector<std::string>({"x", "v", "z"})));
+  // Same with a null row in the else branch.
+  auto nullRow = makeRow(
+      ROW({"c0", "c1"}, VARCHAR()),
+      makeFlatVector<std::string>({"u", "v", "w"}));
+  nullRow->setNull(1, true);
+  auto expected = makeRow(
+      ROW({"c0", "c1"}, VARCHAR()),
+      makeFlatVector<std::string>({"x", "v", "z"}));
+  expected->setNull(1, true);
+  check(
+      "if(c0, c1, c2)",
+      makeRowVector({input->childAt(0), input->childAt(1), nullRow}),
+      expected);
+  // Without an else branch, the other rows are null. The result does not
+  // project 'c1', the same as the input.
+  expected = makeRow(
+      ROW({"c0", "c1"}, VARCHAR()),
+      makeFlatVector<std::string>({"x", "y", "z"}));
+  expected->setNull(1, true);
+  check(
+      "switch(c0, c1)",
+      makeRowVector({input->childAt(0), input->childAt(1)}),
+      expected);
+
+  // A function that writes rows writes to every child of the result.
+  registerFunction<TestRowWriterFunction, Row<int64_t, int64_t>, int64_t>(
+      {"test_row_writer"});
+  check(
+      "if(c0, c1, test_row_writer(c2))",
+      makeRowVector({
+          makeFlatVector<bool>({true, false, true}),
+          makeRow(
+              ROW({BIGINT(), BIGINT()}), makeFlatVector<int64_t>({1, 2, 3})),
+          makeFlatVector<int64_t>({10, 20, 30}),
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({1, 20, 3}),
+          makeNullableFlatVector<int64_t>({std::nullopt, 40, std::nullopt}),
+      }));
+  // The function runs after two branches that do not project the second
+  // child.
+  check(
+      "switch(c0, c1, c3, c4, test_row_writer(c2))",
+      makeRowVector({
+          makeFlatVector<bool>({true, false, false}),
+          makeRow(
+              ROW({BIGINT(), BIGINT()}), makeFlatVector<int64_t>({1, 2, 3})),
+          makeFlatVector<int64_t>({10, 20, 30}),
+          makeFlatVector<bool>({false, true, false}),
+          makeRow(
+              ROW({BIGINT(), BIGINT()}), makeFlatVector<int64_t>({4, 5, 6})),
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({1, 5, 30}),
+          makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 60}),
+      }));
+
+  // Same with a function that writes rows through a generic writer.
+  registerFunction<TestGenericCopyFunction, Generic<T1>, Generic<T1>>(
+      {"test_generic_copy"});
+  const auto rowType = ROW({"c0", "c1"}, BIGINT());
+  auto projected = makeRowVector({
+      makeFlatVector<int64_t>({10, 20, 30}),
+      makeFlatVector<int64_t>({40, 50, 60}),
+  });
+  check(
+      "if(c0, c1, test_generic_copy(c2))",
+      makeRowVector({
+          makeFlatVector<bool>({true, false, true}),
+          makeRow(rowType, makeFlatVector<int64_t>({1, 2, 3})),
+          projected,
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({1, 20, 3}),
+          makeNullableFlatVector<int64_t>({std::nullopt, 50, std::nullopt}),
+      }));
+  check(
+      "switch(c0, c1, c3, c4, test_generic_copy(c2))",
+      makeRowVector({
+          makeFlatVector<bool>({true, false, false}),
+          makeRow(rowType, makeFlatVector<int64_t>({1, 2, 3})),
+          projected,
+          makeFlatVector<bool>({false, true, false}),
+          makeRow(rowType, makeFlatVector<int64_t>({4, 5, 6})),
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({1, 5, 30}),
+          makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 60}),
+      }));
+}
+
 // Make sure that switch do set nulls for rows that are not evaluated by the
 // switch due to a throw.
 TEST_P(ParameterizedExprTest, switchSetNullsForThrowIndices) {

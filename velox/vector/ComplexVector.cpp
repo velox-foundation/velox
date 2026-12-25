@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <bit>
 #include <optional>
 #include <sstream>
@@ -126,10 +127,161 @@ void RowVector::appendToChildren(
   }
 }
 
+namespace {
+
+// Returns the rows below 'size' that are not in 'rows' and that are not null
+// in 'parent'. A copy into 'rows' keeps the child values of these rows.
+SelectivityVector keptRows(
+    const RowVector& parent,
+    const SelectivityVector& rows,
+    vector_size_t size) {
+  SelectivityVector result(size);
+  result.deselect(rows);
+  if (parent.rawNulls()) {
+    result.deselectNulls(parent.rawNulls(), 0, size);
+  }
+  return result;
+}
+
+// Returns true if a copy from 'source' into 'target' can drop a field of
+// 'target' or a field below it. The copy drops only a field that 'source' did
+// not project.
+bool mayDropField(const BaseVector& source, const RowVector& target) {
+  const auto* sourceRow =
+      source.loadedVector()->wrappedVector()->as<RowVector>();
+  if (sourceRow == nullptr) {
+    return false;
+  }
+  const auto size = std::min(target.childrenSize(), sourceRow->childrenSize());
+  for (column_index_t i = 0; i < size; ++i) {
+    const auto& targetChild = target.childAt(i);
+    if (targetChild == nullptr) {
+      continue;
+    }
+    const auto& sourceChild = sourceRow->childAt(i);
+    if (sourceChild == nullptr) {
+      return true;
+    }
+    if (targetChild->type()->isRow()) {
+      const auto* targetRow = targetChild->as<RowVector>();
+      if (targetRow == nullptr || mayDropField(*sourceChild, *targetRow)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Returns true if a row below 'size' that no range of 'sortedRanges' covers has
+// a set bit in both 'nulls' and 'childNulls'. A null pointer has a set bit for
+// each row. 'sortedRanges' are in the order of their targetIndex.
+bool hasRowOutsideRanges(
+    const std::vector<BaseVector::CopyRange>& sortedRanges,
+    vector_size_t size,
+    const uint64_t* nulls,
+    const uint64_t* childNulls) {
+  const auto word = [&](int32_t index) {
+    return (nulls != nullptr ? nulls[index] : bits::kNotNull64) &
+        (childNulls != nullptr ? childNulls[index] : bits::kNotNull64);
+  };
+  // testWords() stops at the first word with a set bit and returns false.
+  const auto hasRow = [&](vector_size_t begin, vector_size_t end) {
+    return !bits::testWords(
+        begin,
+        end,
+        [&](int32_t index, uint64_t mask) { return (word(index) & mask) == 0; },
+        [&](int32_t index) { return word(index) == 0; });
+  };
+  vector_size_t begin = 0;
+  for (const auto& range : sortedRanges) {
+    if (begin >= size) {
+      return false;
+    }
+    if (hasRow(begin, std::min(range.targetIndex, size))) {
+      return true;
+    }
+    begin = std::max(begin, range.targetIndex + range.count);
+  }
+  return hasRow(begin, size);
+}
+
+// Prepares 'child' of 'parent' for a copy into 'rows'. 'nonNullRows' are the
+// rows of 'rows' that get a non-null value. A null child is a field that was
+// not projected. Returns true if the caller must copy 'sourceChild' into
+// 'child' for 'nonNullRows'.
+bool prepareChildForCopy(
+    const RowVector& parent,
+    const TypePtr& type,
+    const VectorPtr& sourceChild,
+    const SelectivityVector& rows,
+    const SelectivityVector& nonNullRows,
+    VectorPtr& child) {
+  if (!sourceChild) {
+    if (!child) {
+      return false;
+    }
+    // The source did not project this field, so 'nonNullRows' get nulls. Drop
+    // the child if no kept row has a non-null child value. This loads a lazy
+    // child.
+    auto valueRows =
+        keptRows(parent, rows, std::min(parent.size(), child->size()));
+    if (valueRows.hasSelections()) {
+      DecodedVector decoded(*child->loadedVector(), valueRows);
+      if (const auto* nulls = decoded.nulls(&valueRows)) {
+        valueRows.deselectNulls(nulls, 0, valueRows.end());
+      }
+    }
+    if (!valueRows.hasSelections()) {
+      child.reset();
+      return false;
+    }
+    if (nonNullRows.hasSelections()) {
+      BaseVector::ensureWritable(rows, type, parent.pool(), child);
+      child->addNulls(nonNullRows);
+    }
+    return false;
+  }
+  if (!nonNullRows.hasSelections()) {
+    return false;
+  }
+  if (!child) {
+    // The target did not project this field. The other rows get nulls.
+    child = BaseVector::create(
+        type, std::max(parent.size(), rows.end()), parent.pool());
+    SelectivityVector nullRows(child->size());
+    nullRows.deselect(nonNullRows);
+    child->addNulls(nullRows);
+    return true;
+  }
+  BaseVector::ensureWritable(rows, type, parent.pool(), child);
+  if (type->isRow() &&
+      (parent.rawNulls() ||
+       nonNullRows.countSelected() != rows.countSelected())) {
+    const auto* rowChild = child->as<RowVector>();
+    if (rowChild != nullptr && !mayDropField(*sourceChild, *rowChild)) {
+      return true;
+    }
+    // The copy into a row child uses the nulls of that child to drop its own
+    // children. Set nulls at the rows where 'parent' is null after this copy.
+    const auto size = std::min(parent.size(), child->size());
+    SelectivityVector nullRows(size);
+    nullRows.deselect(nonNullRows);
+    nullRows.deselect(keptRows(parent, rows, size));
+    child->addNulls(nullRows);
+  }
+  return true;
+}
+
+} // namespace
+
 void RowVector::copy(
     const BaseVector* source,
     const SelectivityVector& rows,
     const vector_size_t* toSourceRow) {
+  if (!rows.hasSelections()) {
+    return;
+  }
+
   if (source->typeKind() == TypeKind::UNKNOWN) {
     rows.applyToSelected([&](auto row) { setNull(row, true); });
     return;
@@ -157,13 +309,15 @@ void RowVector::copy(
 
     auto rowSource = source->loadedVector()->as<RowVector>();
     for (auto i = 0; i < childrenSize_; ++i) {
-      if (rowSource->childAt(i)) {
-        BaseVector::ensureWritable(
-            rows, type()->asRow().childAt(i), pool(), children_[i]);
+      if (prepareChildForCopy(
+              *this,
+              type()->asRow().childAt(i),
+              rowSource->childAt(i),
+              rows,
+              nonNullRows,
+              children_[i])) {
         children_[i]->copy(
             rowSource->childAt(i)->loadedVector(), nonNullRows, toSourceRow);
-      } else {
-        children_[i].reset();
       }
     }
   } else {
@@ -193,18 +347,21 @@ void RowVector::copy(
 
     auto baseSource = decodedSource.base()->as<RowVector>();
     for (auto i = 0; i < childrenSize_; ++i) {
-      if (baseSource->childAt(i)) {
-        BaseVector::ensureWritable(
-            rows, type()->asRow().childAt(i), pool(), children_[i]);
+      if (prepareChildForCopy(
+              *this,
+              type()->asRow().childAt(i),
+              baseSource->childAt(i),
+              rows,
+              nonNullRows,
+              children_[i])) {
         children_[i]->copy(
             baseSource->childAt(i)->loadedVector(),
             nonNullRows,
             rawMappedIndices ? rawMappedIndices : indices);
-      } else {
-        children_[i].reset();
       }
     }
   }
+  invalidateContainsLazyNotLoaded();
 
   if (nulls_) {
     nonNullRows.clearNulls(nulls_);
@@ -264,48 +421,154 @@ void RowVector::copyChildRanges(
         maxTargetIndex = std::max(maxTargetIndex, targetIndex + count);
       });
 
-  std::optional<SelectivityVector> rows;
-  for (auto i = 0; i < childrenSize_; ++i) {
-    const auto& sourceChild = sourceChildren[i];
-    auto& child = children_[i];
-    if (sourceChild == nullptr) {
-      // Readers such as the selective struct reader make rows with null
-      // children. A source without the child leaves the target without it
-      // too, as copy() of selected rows does.
-      child.reset();
-      continue;
+  // True if a row of 'targetRanges' is not null. The parent nulls of these
+  // rows are already set.
+  std::optional<bool> hasNonNullRow;
+  const auto copiesNonNullRow = [&]() {
+    if (!hasNonNullRow.has_value()) {
+      hasNonNullRow = std::any_of(
+          targetRanges.begin(), targetRanges.end(), [&](const auto& range) {
+            return range.count > 0 &&
+                (rawNulls_ == nullptr ||
+                 bits::findFirstBit(
+                     rawNulls_,
+                     range.targetIndex,
+                     range.targetIndex + range.count) >= 0);
+          });
     }
+    return hasNonNullRow.value();
+  };
 
-    if (child != nullptr && child->size() >= maxTargetIndex &&
+  std::optional<std::vector<CopyRange>> sortedTargetRanges;
+  const auto sortedRanges = [&]() -> const std::vector<CopyRange>& {
+    if (!sortedTargetRanges.has_value()) {
+      sortedTargetRanges.emplace(targetRanges.begin(), targetRanges.end());
+      std::sort(
+          sortedTargetRanges->begin(),
+          sortedTargetRanges->end(),
+          [](const auto& left, const auto& right) {
+            return left.targetIndex < right.targetIndex;
+          });
+    }
+    return sortedTargetRanges.value();
+  };
+
+  std::optional<SelectivityVector> rows;
+  const auto ensureChildWritable = [&](column_index_t i) {
+    auto& child = children_[i];
+    if (child->size() >= maxTargetIndex &&
         BaseVector::isVectorWritable(child)) {
       // A child that is already writable needs no rows sized by the target.
       child->resetDataDependentFlags(nullptr);
-    } else {
-      // ensureWritable() copies the rows of a shared or encoded child that
-      // are not in 'rows' into its new flat child, and skips the rows in
-      // 'rows', which the copy below overwrites. A size alone would copy
-      // the rows about to be overwritten too.
-      if (!rows.has_value()) {
-        rows.emplace(maxTargetIndex, false);
-        applyToEachRange(
-            targetRanges,
-            [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
-              rows->setValidRange(targetIndex, targetIndex + count, true);
-            });
-        rows->updateBounds();
+      return;
+    }
+    // ensureWritable() copies the rows of a shared or encoded child that are
+    // not in 'rows' into its new flat child, and skips the rows in 'rows',
+    // which the copy overwrites. A size alone would copy the rows about to be
+    // overwritten too.
+    if (!rows.has_value()) {
+      rows.emplace(maxTargetIndex, false);
+      applyToEachRange(
+          targetRanges,
+          [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
+            rows->setValidRange(targetIndex, targetIndex + count, true);
+          });
+      rows->updateBounds();
+    }
+    BaseVector::ensureWritable(
+        *rows, type()->asRow().childAt(i), pool(), child);
+  };
+
+  // A null child is a field that was not projected. Readers such as the
+  // selective struct reader make rows with null children.
+  for (column_index_t i = 0; i < childrenSize_; ++i) {
+    const auto& sourceChild = sourceChildren[i];
+    auto& child = children_[i];
+    if (sourceChild == nullptr) {
+      if (child == nullptr) {
+        continue;
       }
-      BaseVector::ensureWritable(
-          *rows, type()->asRow().childAt(i), pool(), child);
+      // The source did not project this field, so the rows of 'targetRanges'
+      // that are not null get nulls. Drop the child if no other row that is
+      // not null has a child value that is not null. This check loads a lazy
+      // child only if such a row exists.
+      const auto numRows = std::min(size(), child->size());
+      bool keepChild =
+          hasRowOutsideRanges(sortedRanges(), numRows, rawNulls_, nullptr);
+      if (keepChild) {
+        DecodedVector decoded(*child->loadedVector());
+        keepChild = hasRowOutsideRanges(
+            sortedRanges(), numRows, rawNulls_, decoded.nulls(nullptr));
+      }
+      if (!keepChild) {
+        child.reset();
+        continue;
+      }
+      if (!copiesNonNullRow()) {
+        continue;
+      }
+      ensureChildWritable(i);
+      auto* childNulls = child->mutableRawNulls();
+      applyToEachRange(
+          targetRanges,
+          [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
+            if (rawNulls_ != nullptr) {
+              bits::andWithNegatedBits(
+                  childNulls, rawNulls_, targetIndex, targetIndex + count);
+            } else {
+              bits::fillBits(
+                  childNulls, targetIndex, targetIndex + count, bits::kNull);
+            }
+          });
+      continue;
+    }
+
+    bool newChild = false;
+    if (child == nullptr) {
+      // The target did not project this field. Create the child only if a
+      // copied row is not null. The other rows get nulls.
+      if (!copiesNonNullRow()) {
+        continue;
+      }
+      child = BaseVector::create(
+          type()->asRow().childAt(i), std::max(size(), maxTargetIndex), pool());
+      bits::fillBits(child->mutableRawNulls(), 0, child->size(), bits::kNull);
+      newChild = true;
+    } else {
+      ensureChildWritable(i);
+      if (rawNulls_ != nullptr && child->type()->isRow() &&
+          copiesNonNullRow()) {
+        // The copy into a row child uses the nulls of that child to drop its
+        // own children. Set nulls at the rows where this vector is null.
+        const auto* rowChild = child->as<RowVector>();
+        if (rowChild == nullptr || mayDropField(*sourceChild, *rowChild)) {
+          bits::andBits(
+              child->mutableRawNulls(),
+              rawNulls_,
+              0,
+              std::min(size(), child->size()));
+        }
+      }
     }
 
     child->copyRanges(sourceChild->loadedVector(), sourceRanges);
+    if (newChild && child->rawNulls() != nullptr &&
+        bits::isAllSet(child->rawNulls(), 0, child->size(), bits::kNotNull)) {
+      // No row is null, for example after a copy of all rows. A child that
+      // copy() creates has no nulls buffer and no null count in this case.
+      child->resetNulls();
+      child->resetDataDependentFlags(nullptr);
+    }
   }
+  invalidateContainsLazyNotLoaded();
 }
 
 void RowVector::copyRanges(
     const BaseVector* source,
     const folly::Range<const CopyRange*>& ranges) {
-  if (ranges.empty()) {
+  if (std::all_of(ranges.begin(), ranges.end(), [](const auto& range) {
+        return range.count == 0;
+      })) {
     return;
   }
 
