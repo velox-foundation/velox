@@ -11496,6 +11496,18 @@ TEST_F(WriterTest, hybridFlatMapRejectsInvalidOptions) {
         "Shared dictionary column cannot target a Hybrid FlatMap column: m[*].");
   }
 
+  {
+    auto options = makeOptions(grouping);
+    options.experimentalSharedDictionaryEncoding =
+        nimble::SharedDictionaryEncodingConfig::builder()
+            .addCrossStreamDictionaryGroup({0})
+            .build();
+    expectWriterCreationThrows(
+        type,
+        std::move(options),
+        "Cross-stream dictionary group cannot target a Hybrid FlatMap column: m.");
+  }
+
   for (const auto& keyType :
        std::vector<velox::TypePtr>{velox::BOOLEAN(), velox::VARBINARY()}) {
     SCOPED_TRACE(keyType->toString());
