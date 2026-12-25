@@ -324,7 +324,6 @@ const std::unordered_set<std::string>& prestoSkippedFunctionsSOT() {
       "normalize",
       "concat",
       "trim", // https://github.com/facebookincubator/velox/issues/13176
-      "map_key_exists", // https://github.com/facebookincubator/velox/issues/13190
       "map_from_entries", // https://github.com/facebookincubator/velox/issues/13191
       "switch", // https://github.com/prestodb/presto/issues/25077
       "degrees", // https://github.com/facebookincubator/velox/issues/13608

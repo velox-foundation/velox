@@ -31,41 +31,6 @@
 
 namespace facebook::velox::exec {
 
-/// Base class for views that need comparison. Default comparison is forbidden
-/// and this class requires specialization. For now, defaulting the
-/// == flag to be kNullAsValue and other comparison flag to be
-/// kNullAsIndeterminate. Can adjust in the future to be more configurable.
-template <typename T>
-struct ViewWithComparison {
-  friend bool operator==(const T& lhs, const T& rhs) {
-    static constexpr auto kEqualValueAtFlags =
-        CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue);
-    return compareOrThrow(lhs, rhs, kEqualValueAtFlags) == 0;
-  }
-
-  friend std::strong_ordering operator<=>(const T& lhs, const T& rhs) {
-    const auto cmp = compareOrThrow(lhs, rhs);
-    return cmp < 0 ? std::strong_ordering::less
-        : cmp > 0  ? std::strong_ordering::greater
-                   : std::strong_ordering::equal;
-  }
-
- private:
-  static int32_t compareOrThrow(
-      const T& lhs,
-      const T& rhs,
-      CompareFlags flags = CompareFlags{
-          .nullHandlingMode =
-              CompareFlags::NullHandlingMode::kNullAsIndeterminate}) {
-    auto result = lhs.compare(rhs, flags);
-    // Will throw if it encounters null elements before result is determined.
-    VELOX_DCHECK(
-        result.has_value(),
-        "Compare should have thrown when null is encountered in child.");
-    return result.value();
-  }
-};
-
 template <typename T>
 struct VectorReader;
 
@@ -895,8 +860,7 @@ class DynamicRowView {
 };
 
 template <bool returnsOptionalValues, typename... T>
-class RowView
-    : public ViewWithComparison<RowView<returnsOptionalValues, T...>> {
+class RowView {
   using reader_t = std::tuple<std::unique_ptr<VectorReader<T>>...>;
   using types = std::tuple<T...>;
 
@@ -912,8 +876,11 @@ class RowView
   }
 
  public:
-  RowView(const reader_t* childReaders, vector_size_t offset)
-      : childReaders_{childReaders}, offset_{offset} {}
+  RowView(
+      const BaseVector* row,
+      const reader_t* childReaders,
+      vector_size_t offset)
+      : row_{row}, childReaders_{childReaders}, offset_{offset} {}
 
   template <size_t I>
   elem_n_t<I> at() const {
@@ -938,39 +905,10 @@ class RowView
 
   std::optional<int32_t> compare(const RowView& other, const CompareFlags flags)
       const {
-    return compareImpl(other, flags);
+    return row_->compare(other.row_, offset_, other.offset_, flags);
   }
 
  private:
-  void initialize() {
-    initializeImpl(std::index_sequence_for<T...>());
-  }
-
-  template <std::size_t Is = 0>
-  std::optional<int32_t> compareImpl(
-      const RowView& other,
-      const CompareFlags flags) const {
-    if constexpr (Is < sizeof...(T)) {
-      auto result =
-          std::get<Is>(*childReaders_)
-              ->baseVector()
-              ->compare(
-                  std::get<Is>(*other.childReaders_)->baseVector(),
-                  std::get<Is>(*childReaders_)->index(offset_),
-                  std::get<Is>(*other.childReaders_)->index(other.offset_),
-                  flags);
-      if (!result.has_value()) {
-        return std::nullopt;
-      }
-      if (result.value() != 0) {
-        return result;
-      }
-
-      return compareImpl<Is + 1>(other, flags);
-    }
-    return 0;
-  }
-
   using children_types = std::tuple<T...>;
   template <std::size_t... Is>
   void materializeImpl(materialize_t& result, std::index_sequence<Is...>)
@@ -991,6 +929,7 @@ class RowView
         }(),
         ...);
   }
+  const BaseVector* row_;
   const reader_t* childReaders_;
   vector_size_t offset_;
 };
@@ -1067,7 +1006,7 @@ struct AllGenericExceptTop<Row<T...>> {
   }
 };
 
-class GenericView : public ViewWithComparison<GenericView> {
+class GenericView {
  public:
   GenericView(
       const DecodedVector& decoded,
@@ -1200,6 +1139,34 @@ class GenericView : public ViewWithComparison<GenericView> {
   std::array<std::shared_ptr<void>, 3>& castReaders_;
   std::optional<const std::type_info*>& castTypeInfo_;
   vector_size_t index_;
+};
+
+/// Equality for hash containers keyed by GenericView.
+template <CompareFlags::NullHandlingMode mode>
+struct GenericViewEquals {
+  bool operator()(const GenericView& lhs, const GenericView& rhs) const {
+    const auto result = lhs.compare(rhs, CompareFlags::equality(mode));
+    if constexpr (
+        mode == CompareFlags::NullHandlingMode::kNullAsIndeterminate) {
+      VELOX_USER_CHECK(
+          result.has_value(), "Comparison on null elements is not supported");
+    }
+    return result.value() == 0;
+  }
+};
+
+using GenericViewEqualsNullAsValue =
+    GenericViewEquals<CompareFlags::NullHandlingMode::kNullAsValue>;
+using GenericViewEqualsNullAsIndeterminate =
+    GenericViewEquals<CompareFlags::NullHandlingMode::kNullAsIndeterminate>;
+
+/// map_intersect and map_keys_overlap treat unknown as a non-match.
+struct GenericViewEqualsOrFalse {
+  bool operator()(const GenericView& lhs, const GenericView& rhs) const {
+    static constexpr auto kFlags = CompareFlags::equality(
+        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+    return lhs.compare(rhs, kFlags) == 0;
+  }
 };
 
 template <typename T>

@@ -27,6 +27,8 @@
 
 namespace facebook::velox {
 namespace {
+constexpr exec::GenericViewEqualsNullAsValue kEqualAsValues{};
+
 DecodedVector* decode(DecodedVector& decoder, const BaseVector& vector) {
   SelectivityVector rows(vector.size());
   decoder.decode(vector, rows);
@@ -90,7 +92,8 @@ class GenericViewTest : public functions::test::FunctionBaseTest {
       ASSERT_EQ(data2[i].has_value(), reader2.isSet(i));
       if (data1[i].has_value() && data2[i].has_value()) {
         ASSERT_EQ(
-            data1[i].value() == data2[i].value(), reader1[i] == reader2[i]);
+            data1[i].value() == data2[i].value(),
+            kEqualAsValues(reader1[i], reader2[i]));
       }
     }
   }
@@ -162,6 +165,15 @@ TEST_F(GenericViewTest, compare) {
     exec::VectorReader<Any> reader(decode(decoded, *arrayVector));
     ASSERT_EQ(reader[0].compare(reader[1], flags).value(), -1);
     ASSERT_EQ(reader[0].compare(reader[0], flags), kIndeterminate);
+    ASSERT_TRUE(kEqualAsValues(reader[0], reader[0]));
+    const exec::GenericViewEqualsNullAsIndeterminate checkedEqual;
+    const exec::GenericViewEqualsOrFalse equalOrFalse;
+    VELOX_ASSERT_THROW(
+        checkedEqual(reader[0], reader[0]),
+        "Comparison on null elements is not supported");
+    EXPECT_FALSE(equalOrFalse(reader[0], reader[0]));
+    EXPECT_FALSE(checkedEqual(reader[0], reader[1]));
+    EXPECT_FALSE(equalOrFalse(reader[0], reader[1]));
   }
 }
 
@@ -196,7 +208,9 @@ TEST_F(GenericViewTest, arrayOfGeneric) {
         auto generic2 = arrayView2[k];
 
         ASSERT_EQ(
-            generic1 == generic2,
+            generic1 && generic2
+                ? kEqualAsValues(generic1.value(), generic2.value())
+                : generic1.has_value() == generic2.has_value(),
             arrayData1[i].value()[j] == arrayData2[i].value()[k]);
       }
     }
@@ -249,7 +263,7 @@ struct CompareFunc {
 
   template <typename G>
   void call(bool& out, const G& a, const G& b) {
-    out = (a == b);
+    out = kEqualAsValues(a, b);
   }
 };
 
@@ -805,7 +819,11 @@ template <typename T>
 struct ArrayHasDuplicateFunc {
   VELOX_DEFINE_FUNCTION_TYPES(T);
   bool call(bool& out, const arg_type<Array<Any>>& input) {
-    std::unordered_set<arg_type<Any>> set;
+    std::unordered_set<
+        arg_type<Any>,
+        std::hash<arg_type<Any>>,
+        exec::GenericViewEqualsNullAsValue>
+        set;
     for (auto item : input) {
       if (!item.has_value()) {
         // Return null if null is encountered.

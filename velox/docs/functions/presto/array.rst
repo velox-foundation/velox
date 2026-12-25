@@ -252,15 +252,18 @@ Array Functions
         SELECT array_top_n(ARRAY [1, 100], 5); -- [100, 1]
         SELECT array_top_n(ARRAY ['a', 'zzz', 'zz', 'b', 'g', 'f'], 3); -- ['zzz', 'zz', 'g']
 
+.. function:: array_union(array(T), array(T)) -> array(T)
+
+    Returns the distinct elements of both arrays in order of first occurrence.
+    Duplicate detection treats nulls as equal, including nulls inside arrays
+    and rows. For REAL and DOUBLE, NaNs are considered equal. ::
+
+        SELECT array_union(ARRAY[ARRAY[1, NULL]], ARRAY[ARRAY[1, NULL]]); -- [[1, NULL]]
+
 .. function:: arrays_overlap(x, y) -> boolean
 
     Tests if arrays ``x`` and ``y`` have any non-null elements in common.
     Returns null if there are no non-null elements in common but either array contains null.
-    For REAL and DOUBLE, NANs (Not-a-Number) are considered equal.
-
-.. function:: arrays_union(x, y) -> array
-
-    Returns an array of the elements in the union of x and y, without duplicates.
     For REAL and DOUBLE, NANs (Not-a-Number) are considered equal.
 
 .. function:: cardinality(x) -> bigint

@@ -486,12 +486,12 @@ struct VectorReader<Row<T...>> {
 
   exec_in_t operator[](size_t offset) const {
     auto index = decoded_.index(offset);
-    return {&childReaders_, index};
+    return {&vector_, &childReaders_, index};
   }
 
   exec_null_free_in_t readNullFree(size_t offset) const {
     auto index = decoded_.index(offset);
-    return {&childReaders_, index};
+    return {&vector_, &childReaders_, index};
   }
 
   bool isSet(size_t offset) const {

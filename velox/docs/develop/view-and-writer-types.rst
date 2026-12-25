@@ -146,63 +146,80 @@ would skip reading the nullity when mayHaveNulls() is false.
 Note: calls to operator[], iterator de-referencing, and iterator pointer de-referencing are r-values (temporaries),
 versus l-values in STD containers. Hence those can be bound to const references or l-values but not normal references.
 
-**NullableMapView<K, V> and  NullFreeMapView<K, V>**
+**NullableMapView<K, V> and NullFreeMapView<K, V>**
 
-NullableMapView and NullFreeMapView has an interfaces similar to std::map<K, std::optional<V>> and std::map<K, V>,
-the code below shows an example function mapSum, sums up the keys and values.
+A map key must be non-null at the top level. Values can be null in
+``NullableMapView`` and are always non-null in ``NullFreeMapView``.
+The following function sums the keys and non-null values of a map.
 
 .. code-block:: c++
 
   template <typename T>
-  struct MapSum{
-    bool call(const int64_t& output, const arg_type<Map<int64_t, int64_t>>& map) {
+  struct MapSum {
+    VELOX_DEFINE_FUNCTION_TYPES(T);
+
+    bool call(int64_t& output, const arg_type<Map<int64_t, int64_t>>& map) {
       output = 0;
       for (const auto& [key, value] : map) {
         output += key;
         if (value.has_value()) {
-          value += value.value();
+          output += value.value();
         }
       }
       return true;
     }
   };
 
-MapView supports the following:
+``size()`` returns the number of entries. Use ``begin()`` and ``end()`` to
+iterate over them. Dereferencing an iterator produces a temporary ``Element``.
+Its ``first`` member is the key (``arg_type<K>`` or ``null_free_arg_type<K>``)
+and its ``second`` member is the value. The example above uses structured
+bindings to access both members.
 
-- MapView<K,V>::Element **begin** () : iterator to the first map element.
+**Looking up a key**
 
-- MapView<K,V>::Element **end** ()   : iterator that indicates end of iteration.
+Each of these methods performs a linear search.
 
-- size_t **size** ()                 : number of elements in the map.
+- ``find(key)`` returns an ``Iterator`` to the matching entry or ``end()`` if the
+  key is missing.
+- ``contains(key)`` returns true if the key exists, even if its value is null.
+- ``at(key)`` and ``operator[]`` return a ``ValueAccessor`` and throw if the key
+  is missing. For ``NullableMapView``, the accessor is an ``OptionalAccessor<V>``.
+  For ``NullFreeMapView``, it is the value of type ``null_free_arg_type<V>``.
 
-- MapView<K,V>::Iterator **find** (const key_t& key): performs a linear search for the key, and returns iterator to the element if found otherwise returns end(). Only supported for primitive key types.
+All four methods require ``operator==``, which ``GenericView`` and ``RowView``
+no longer provide. For either key type, iterate over the entries and call
+``entry.first.compare(key, flags)`` with explicit ``CompareFlags``. Handle
+``std::nullopt`` according to the function's contract.
 
-- MapView<K,V>::Iterator **operator[]** (const key_t& key): same as find, throws an exception if element not found.
+**GenericView**
 
-- MapView<K,V>::Element
+Velox represents ``Generic<T1>`` inputs as ``GenericView``, which provides the following methods.
 
-MapView<K, V>::Element is the type returned by dereferencing MapView<K, V>::Iterator. It has two members:
-
-- first : arg_type<K> | null_free_arg_type<K>
-
-- second: OptionalAccessor<V> | null_free_arg_type<V>
-
-- MapView<K, V>::Element participates in struct binding: auto [v, k] = \*map.begin();
-
-Note: iterator de-referencing and iterator pointer de-referencing result in temporaries. Hence those can be bound to
-const references or value variables but not normal references.
-
-Generic<T1> input types are implemented using GenericView that supports the following:
-
-- uint64_t **hash** () const : returns a hash of the value; used to define std::hash<GenericView>(); allows GenericView's to be stored in folly::F14 sets and maps as well as STL's sets and maps.
+- uint64_t **hash** () const : returns the hash used by ``std::hash<GenericView>``
 - bool **isNull** () const   : returns true if the value is NULL
-- bool **operator==** (const GenericView& other) const : equality comparison with another GenericView
-- std::optional<int64_t> **compare** (const GenericView& other, const CompareFlags flags) const : comparison with another GenericView
+- std::optional<int32_t> **compare** (const GenericView& other, const CompareFlags flags) const : compares two values using the supplied flags
 - TypeKind **kind** () const : returns TypeKind of the value
 - const TypePtr& **type** () const : returns Velox type of the value
 - std::string **toString** () const : returns string representation of the value for logging and debugging
 - template <typename ToType> typename VectorReader<ToType>::exec_in_t **castTo** () const : cast to concrete view type
 - template <typename ToType> std::optional<typename VectorReader<ToType>::exec_in_t> **tryCastTo** () const : best-effort attempt to cast to a concrete view type
+
+**Comparing views**
+
+``GenericView`` and ``RowView`` have no default equality or ordering operators.
+Call ``compare`` with explicit ``CompareFlags``. For Presto SQL equality, use
+``CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsIndeterminate)``.
+A result of zero means equal and a nonzero result means unequal. Handle
+``std::nullopt`` according to the function's contract. For example, ``eq``
+returns SQL NULL while ``contains`` raises a user error.
+
+For duplicate detection that treats nested nulls as equal, use
+``CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue)``.
+When using ``GenericView`` as a key in a Folly F14 or standard unordered
+container, supply an explicit equality predicate consistent with the hash.
+For example, ``array_union`` uses ``GenericViewEqualsNullAsValue``.
+Ordered containers require an explicit ordering comparator.
 
 **Temporaries lifetime C++**
 

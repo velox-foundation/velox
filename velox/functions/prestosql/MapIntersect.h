@@ -175,23 +175,6 @@ struct MapIntersectVarcharFunction {
   std::vector<std::string> searchKeyStrings_;
 };
 
-struct MapIntersectFunctionEqualComparator {
-  bool operator()(const exec::GenericView& lhs, const exec::GenericView& rhs)
-      const {
-    static constexpr auto kEqualValueAtFlags = CompareFlags::equality(
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-
-    auto result = lhs.compare(rhs, kEqualValueAtFlags);
-
-    // If comparison returns indeterminate (null), treat as not equal.
-    if (!result.has_value()) {
-      return false;
-    }
-
-    return result.value() == 0;
-  }
-};
-
 /// Generic implementation. Doesn't provide an optimization for constant search
 /// keys.
 template <typename TExec>
@@ -247,7 +230,7 @@ struct MapIntersectFunction {
   folly::F14FastSet<
       exec::GenericView,
       std::hash<exec::GenericView>,
-      MapIntersectFunctionEqualComparator>
+      exec::GenericViewEqualsOrFalse>
       searchKeys_;
 };
 

@@ -174,21 +174,6 @@ struct MapUpdateVarcharFunction {
   }
 };
 
-struct MapUpdateFunctionEqualComparator {
-  bool operator()(const exec::GenericView& lhs, const exec::GenericView& rhs)
-      const {
-    static constexpr auto kEqualValueAtFlags = CompareFlags::equality(
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-
-    auto result = lhs.compare(rhs, kEqualValueAtFlags);
-
-    VELOX_USER_CHECK(
-        result.has_value(), "Comparison on null elements is not supported");
-
-    return result.value() == 0;
-  }
-};
-
 /// Generic implementation for complex types.
 template <typename TExec>
 struct MapUpdateFunction {
@@ -209,7 +194,7 @@ struct MapUpdateFunction {
         exec::GenericView,
         size_t,
         std::hash<exec::GenericView>,
-        MapUpdateFunctionEqualComparator>
+        exec::GenericViewEqualsNullAsIndeterminate>
         updateKeyIndex;
     for (size_t i = 0; i < keys.size(); ++i) {
       if (keys[i].has_value()) {
@@ -223,7 +208,7 @@ struct MapUpdateFunction {
     folly::F14FastSet<
         exec::GenericView,
         std::hash<exec::GenericView>,
-        MapUpdateFunctionEqualComparator>
+        exec::GenericViewEqualsNullAsIndeterminate>
         usedUpdateKeys;
 
     // Process entries from input map, updating values where needed.
