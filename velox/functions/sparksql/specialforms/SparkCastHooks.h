@@ -132,6 +132,21 @@ class SparkCastHooks : public exec::CastHooks {
     return mode_ == SparkCastMode::kLegacy;
   }
 
+  /// In ANSI mode, returns:
+  /// - for floating point to TIMESTAMP, the code castDoubleToTimestamp()
+  ///   attaches to 'error', which depends on the value;
+  /// - for VARCHAR to DECIMAL, SPARK:CAST_INVALID_INPUT if the string is not a
+  ///   number, and an empty code if the value does not fit;
+  /// - for other casts from VARCHAR, SPARK:CAST_INVALID_INPUT;
+  /// - for other casts to integral types, which fail only on overflow,
+  ///   SPARK:CAST_OVERFLOW.
+  /// Returns an empty code for other casts, e.g. from numbers to DECIMAL,
+  /// which Spark reports with NUMERIC_VALUE_OUT_OF_RANGE, and in other modes.
+  std::string_view castErrorCode(
+      const TypePtr& fromType,
+      const TypePtr& toType,
+      const Status& error) const override;
+
  private:
   // Casts a number to a timestamp. The number is treated as the number of
   // seconds since the epoch (1970-01-01 00:00:00 UTC).

@@ -490,6 +490,13 @@ class DecimalUtil : public DecimalArithmetic {
     }
   }
 
+  /// Error code of the status castFromString() returns when the string is not
+  /// a number, neither for castFromString() nor for java.math.BigDecimal after
+  /// String.trim(). It is the default code, INVALID_ARGUMENT, so callers that
+  /// throw the status keep the default code.
+  static constexpr std::string_view kNotANumberErrorCode =
+      error_code::kInvalidArgument;
+
   /// Converts string view to decimal value of given precision and scale.
   /// Derives from Arrow function DecimalFromString. Arrow implementation:
   /// https://github.com/apache/arrow/blob/56c0e2f508fdc5137d6734b406634386f9284a52/cpp/src/arrow/util/decimal.cc#L862.
@@ -497,7 +504,13 @@ class DecimalUtil : public DecimalArithmetic {
   /// Firstly, it parses the varchar to DecimalComponents which contains the
   /// message that can represent a decimal value. Secondly, processes the
   /// exponent to get the scale. Thirdly, compute the rescaled value. Returns
-  /// status for the outcome of computing.
+  /// status for the outcome of computing. If 's' is not a number, the error
+  /// has the error code kNotANumberErrorCode, so callers can tell it apart
+  /// from a value that does not fit, which has no error code. A string that
+  /// java.math.BigDecimal may parse after String.trim(), e.g. with non-ASCII
+  /// digits or leading control characters, has no error code either. If
+  /// threadSkipErrorDetails() is set, the error for a string that is not a
+  /// number has no message or code.
   template <typename T>
   static Status castFromString(
       const StringView s,

@@ -23,8 +23,10 @@
 #include "velox/common/EnumDefine.h"
 #include "velox/common/base/VeloxException.h"
 #include "velox/functions/lib/string/StringImpl.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
+#include "velox/type/DecimalUtil.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -127,18 +129,26 @@ Expected<Timestamp> SparkCastHooks::castNumberToTimestamp(
     if (allowOverflow) {
       return Timestamp::fromMicrosNoError(std::numeric_limits<int64_t>::max());
     }
+    if (threadSkipErrorDetails()) {
+      return folly::makeUnexpected(Status::UserError());
+    }
     return folly::makeUnexpected(
         Status::UserError(
-            "The value cannot be cast to TIMESTAMP due to an overflow."));
+            "The value cannot be cast to TIMESTAMP due to an overflow.")
+            .withErrorCode(std::string(spark_error_code::kCastOverflow)));
   }
 
   if (micros < kMinTimestampMicros) {
     if (allowOverflow) {
       return Timestamp::fromMicrosNoError(std::numeric_limits<int64_t>::min());
     }
+    if (threadSkipErrorDetails()) {
+      return folly::makeUnexpected(Status::UserError());
+    }
     return folly::makeUnexpected(
         Status::UserError(
-            "The value cannot be cast to TIMESTAMP due to an overflow."));
+            "The value cannot be cast to TIMESTAMP due to an overflow.")
+            .withErrorCode(std::string(spark_error_code::kCastOverflow)));
   }
 
   return Timestamp::fromMicrosNoError(static_cast<int64_t>(micros));
@@ -171,9 +181,13 @@ Expected<std::optional<Timestamp>> SparkCastHooks::castDoubleToTimestamp(
   }
 
   if (std::isnan(value) || std::isinf(value)) [[unlikely]] {
+    if (threadSkipErrorDetails()) {
+      return folly::makeUnexpected(Status::UserError());
+    }
     return folly::makeUnexpected(
         Status::UserError(
-            "The value cannot be cast to TIMESTAMP because it is malformed."));
+            "The value cannot be cast to TIMESTAMP because it is malformed.")
+            .withErrorCode(std::string(spark_error_code::kCastInvalidInput)));
   }
 
   auto result = castNumberToTimestamp(value, /*allowOverflow=*/false);
@@ -252,5 +266,30 @@ exec::PolicyType SparkCastHooks::getPolicy() const {
     return exec::PolicyType::SparkCastPolicy;
   }
   return exec::PolicyType::SparkAnsiCastPolicy;
+}
+
+std::string_view SparkCastHooks::castErrorCode(
+    const TypePtr& fromType,
+    const TypePtr& toType,
+    const Status& error) const {
+  if (mode_ != SparkCastMode::kAnsi) {
+    return {};
+  }
+  if ((fromType->isDouble() || fromType->isReal()) && toType->isTimestamp()) {
+    return error.errorCode();
+  }
+  if (fromType->isVarchar()) {
+    if (toType->isDecimal() &&
+        error.errorCode() != DecimalUtil::kNotANumberErrorCode) {
+      return {};
+    }
+    // Spark reports any other string it cannot cast with CAST_INVALID_INPUT,
+    // including integral strings out of the range of the target type.
+    return spark_error_code::kCastInvalidInput;
+  }
+  if (toType->isIntegral()) {
+    return spark_error_code::kCastOverflow;
+  }
+  return {};
 }
 } // namespace facebook::velox::functions::sparksql
