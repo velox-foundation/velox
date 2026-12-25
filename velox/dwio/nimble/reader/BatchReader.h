@@ -30,6 +30,7 @@
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/reader/FieldReader.h"
+#include "velox/dwio/nimble/tablet/StripeDictionaryCache.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -173,7 +174,7 @@ class BatchReader {
   // Returns the base encoding factory unless the stream has an alphabet.
   BatchReadParams::StreamEncodingFactory createStreamEncodingFactory(
       uint32_t valueStreamId,
-      std::unique_ptr<StreamLoader> dictionaryStream) const;
+      std::shared_ptr<StripeDictionaryCache::Entry> dictionaryEntry) const;
 
   // True if the file contain zero rows.
   bool isEmptyFile() const {

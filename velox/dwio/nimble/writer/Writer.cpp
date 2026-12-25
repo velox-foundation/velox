@@ -276,21 +276,7 @@ class WriterContext : public FieldWriterContext {
 
  private:
   static bool hasStripeDictionaryConfig(const WriterOptions& options) {
-    for (const auto& columnDictionary :
-         options.experimentalSharedDictionaryEncoding.columns) {
-      if (columnDictionary.dictionary.scope == SharedDictionaryScope::Stripe) {
-        return true;
-      }
-    }
-    for (const auto& flatMap :
-         options.experimentalSharedDictionaryEncoding.flatMaps) {
-      for (const auto& flatMapKey : flatMap.keys) {
-        if (flatMapKey.dictionary.scope == SharedDictionaryScope::Stripe) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return options.experimentalSharedDictionaryEncoding.hasStripeDictionary();
   }
 
   const WriterOptions options_;
@@ -765,27 +751,41 @@ class WriterStreamContext : public StreamContext {
     encoding_.emplace(std::move(value));
   }
 
-  // Stores the shared dictionary configuration selected for this value stream.
-  void setSharedDictionaryConfig(const SharedDictionaryConfig& config) {
-    sharedDictionaryConfig_ = config;
-  }
-
-  // Returns the shared dictionary configuration, if this stream is configured
-  // to use one.
-  const std::optional<SharedDictionaryConfig>& sharedDictionaryConfig() const {
-    return sharedDictionaryConfig_;
+  // Stores the shared dictionary selected for this value stream. Value streams
+  // that share a dictionary are handed the same writer.
+  void setSharedDictionary(
+      std::shared_ptr<SharedDictionaryWriter> sharedDictionary) {
+    sharedDictionaryWriter_ = std::move(sharedDictionary);
   }
 
   SharedDictionaryWriter* sharedDictionaryWriter() const {
     return sharedDictionaryWriter_.get();
   }
 
-  void setSharedDictionaryWriter(
-      std::unique_ptr<SharedDictionaryWriter> writer) const {
-    NIMBLE_CHECK_NULL(
-        sharedDictionaryWriter_, "Shared dictionary writer already exists.");
-    sharedDictionaryWriter_ = std::move(writer);
+  // Returns whether this value stream's stripe shared dictionary is evaluated
+  // per stripe. A forced one, such as a key-shared flat map's, is not.
+  bool usesStripeSharedDictionary() const {
+    return sharedDictionaryWriter_ != nullptr &&
+        sharedDictionaryWriter_->evaluatesStripe();
   }
+
+  // Returns whether a shared dictionary owns this value stream's encoding
+  // selection.
+  bool usesSharedDictionary() const {
+    // A shared dictionary owns the entire selection for its value stream: the
+    // indices it emits are meaningful only against its own alphabet, so a
+    // replayed layout can neither be applied to nor captured from this stream.
+    return sharedDictionaryWriter_ != nullptr;
+  }
+
+  // Creates the encoding selection policy for one chunk of this stream. A
+  // shared dictionary config, if set, takes over selection. Otherwise
+  // |encodingLayout| is replayed, or nullopt runs a fresh selection; callers
+  // pass nullopt to retry a failed replay.
+  template <typename T>
+  std::unique_ptr<EncodingSelectionPolicy<T>> createEncodingPolicy(
+      std::optional<EncodingLayout> encodingLayout,
+      detail::WriterContext& context);
 
   // FSST symbol table kept across this stream's chunks when
   // WriterOptions::enableFsstSymbolTableCache is set. Empty otherwise.
@@ -799,8 +799,7 @@ class WriterStreamContext : public StreamContext {
   // Per-stream state mutated during chunk encoding must be reflected in
   // canParallelEncodeChunks() so concurrent chunk encodes stay race-free.
   std::optional<EncodingLayout> encoding_;
-  std::optional<SharedDictionaryConfig> sharedDictionaryConfig_;
-  mutable std::unique_ptr<SharedDictionaryWriter> sharedDictionaryWriter_;
+  std::shared_ptr<SharedDictionaryWriter> sharedDictionaryWriter_;
   FsstSymbolTableCache fsstSymbolTableCache_;
 };
 
@@ -825,12 +824,22 @@ class FlatmapEncodingLayoutContext : public TypeBuilderContext {
 
   explicit FlatmapEncodingLayoutContext(
       KeyEncodingMap keyEncodings = {},
-      ValueDictionaryMap valueDictionaries = {})
+      ValueDictionaryMap valueDictionaries = {},
+      std::optional<SharedDictionaryConfig> crossKeyDictionary = std::nullopt)
       : keyEncodings{std::move(keyEncodings)},
-        valueDictionaries{std::move(valueDictionaries)} {}
+        valueDictionaries{std::move(valueDictionaries)},
+        crossKeyDictionary{std::move(crossKeyDictionary)} {}
 
   const KeyEncodingMap keyEncodings;
   const ValueDictionaryMap valueDictionaries;
+  // Set when the column is in a cross-stream dictionary group: every key that
+  // materializes joins the column's one dictionary, built with these settings.
+  // Mutually exclusive with valueDictionaries, which names specific keys.
+  const std::optional<SharedDictionaryConfig> crossKeyDictionary;
+  // With crossKeyDictionary, the dictionary the first materialized key creates
+  // and every later key joins. Keys materialize while writing, after this
+  // context is installed, hence mutable.
+  mutable std::shared_ptr<SharedDictionaryWriter> crossKeySharedDictionary;
 };
 
 WriterStreamContext& streamContext(const StreamDescriptorBuilder& descriptor);
@@ -847,11 +856,22 @@ Encoding::Options makeEncodingOptions(
   return encodingOptions;
 }
 
-bool hasDictionaryConfig(const StreamData& streamData) {
-  const auto* streamContext =
-      streamData.descriptor().context<WriterStreamContext>();
-  return streamContext != nullptr &&
-      streamContext->sharedDictionaryConfig().has_value();
+// Creates the encoding selection policy for a stream that carries no
+// state of its own beyond an optional layout to replay.
+template <typename T>
+std::unique_ptr<EncodingSelectionPolicy<T>> createReplayedOrDefaultPolicy(
+    std::optional<EncodingLayout> encodingLayout,
+    const WriterOptions& options) {
+  if (encodingLayout.has_value()) {
+    return std::make_unique<ReplayedEncodingSelectionPolicy<T>>(
+        std::move(encodingLayout.value()),
+        options.compressionOptions,
+        options.encodingSelectionPolicyCreator);
+  }
+  return std::unique_ptr<EncodingSelectionPolicy<T>>(
+      static_cast<EncodingSelectionPolicy<T>*>(
+          options.encodingSelectionPolicyCreator(TypeTraits<T>::dataType)
+              .release()));
 }
 
 // A stripe-scoped shared dictionary is evaluated once, over every value of the
@@ -861,9 +881,7 @@ bool usesStripeSharedDictionary(const StreamData& streamData) {
   const auto* streamContext =
       streamData.descriptor().context<WriterStreamContext>();
   return streamContext != nullptr &&
-      streamContext->sharedDictionaryConfig().has_value() &&
-      streamContext->sharedDictionaryConfig()->scope ==
-      SharedDictionaryScope::Stripe;
+      streamContext->usesStripeSharedDictionary();
 }
 
 // Returns whether chunks of 'streamData' can be encoded concurrently across
@@ -938,76 +956,14 @@ bool isSharedDictionaryLogicalType(const velox::Type& type) {
 namespace {
 
 template <typename T>
-// NOLINTNEXTLINE(facebook-hte-NullableReturn)
-TypedSharedDictionaryWriter<T>* sharedDictionaryWriter(
-    const StreamData& streamData,
-    detail::WriterContext& context,
-    Buffer& buffer,
-    velox::BufferPool* encodingScratchBufferPool,
-    EncodingBufferPool* encodingBufferPool) {
-  auto* streamContext = streamData.descriptor().context<WriterStreamContext>();
-  if (streamContext == nullptr) {
-    return nullptr;
-  }
-
-  // Chunked writes revisit the same value stream, so the writer is cached in
-  // the stream context. The type check guards against reusing that state with
-  // a different physical value type.
-  if (auto* dictionaryWriter = streamContext->sharedDictionaryWriter()) {
-    NIMBLE_CHECK_EQ(
-        dictionaryWriter->dataType(),
-        TypeTraits<T>::dataType,
-        "Shared dictionary writer has unexpected value type.");
-    return velox::checkedPointerCast<TypedSharedDictionaryWriter<T>>(
-        dictionaryWriter);
-  }
-
-  const auto& config = streamContext->sharedDictionaryConfig();
-  if (!config.has_value()) {
-    return nullptr;
-  }
-  const auto& writerOptions = context.options();
-  auto encodingOptions = makeEncodingOptions(
-      writerOptions, encodingScratchBufferPool, encodingBufferPool);
-  SharedDictionaryWriter::Options dictionaryOptions{
-      .scope = config->scope,
-      .dictionaryId = config->dictionaryId,
-      .useExternalAlphabet = config->useExternalAlphabet,
-      .alphabetEncodings = config->alphabetEncodings,
-      .encodingSelectionPolicyCreator =
-          writerOptions.encodingSelectionPolicyCreator,
-      .encodingOptions = std::move(encodingOptions),
-      .resolver =
-          writerOptions.experimentalSharedDictionaryEncoding.externalResolver,
-      .integerEfficacyThreshold = config->integerEfficacyThreshold,
-      .stringEfficacyThreshold = config->stringEfficacyThreshold,
-      .alphabetCompressionOptions = config->compressAlphabet
-          ? std::optional{writerOptions.compressionOptions}
-          : std::nullopt,
-  };
-  auto writer = std::make_unique<TypedSharedDictionaryWriter<T>>(
-      &buffer.getMemoryPool(), dictionaryOptions);
-  auto* writerPtr = writer.get();
-  streamContext->setSharedDictionaryWriter(std::move(writer));
-  return writerPtr;
-}
-
-template <typename T>
 void evaluateStripeDictionaryTyped(
     StreamData& streamData,
-    detail::WriterContext& context,
-    Buffer& buffer,
-    velox::BufferPool* encodingScratchBufferPool,
-    EncodingBufferPool* encodingBufferPool) {
-  auto* writer = sharedDictionaryWriter<T>(
-      streamData,
-      context,
-      buffer,
-      encodingScratchBufferPool,
-      encodingBufferPool);
-  if (writer == nullptr) {
-    return;
-  }
+    detail::WriterContext& context) {
+  // The caller checked that this stream uses a stripe shared dictionary.
+  auto* writer = velox::checkedPointerCast<TypedSharedDictionaryWriter<T>>(
+      streamData.descriptor()
+          .context<WriterStreamContext>()
+          ->sharedDictionaryWriter());
   // String streams expose their values only once materialized.
   streamData.materialize();
   const auto data = streamData.data();
@@ -1029,10 +985,7 @@ void evaluateStripeDictionaryTyped(
 // never evaluates. A no-op for other streams and once evaluated.
 void evaluateStripeDictionary(
     StreamData& streamData,
-    detail::WriterContext& context,
-    Buffer& buffer,
-    velox::BufferPool* encodingScratchBufferPool,
-    EncodingBufferPool* encodingBufferPool) {
+    detail::WriterContext& context) {
   if (!usesStripeSharedDictionary(streamData)) {
     return;
   }
@@ -1040,12 +993,7 @@ void evaluateStripeDictionary(
   switch (scalarKind) {
 #define NIMBLE_EVALUATE_STRIPE_DICTIONARY(kind, type) \
   case ScalarKind::kind:                              \
-    return evaluateStripeDictionaryTyped<type>(       \
-        streamData,                                   \
-        context,                                      \
-        buffer,                                       \
-        encodingScratchBufferPool,                    \
-        encodingBufferPool);
+    return evaluateStripeDictionaryTyped<type>(streamData, context);
     NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int8, int8_t)
     NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt8, uint8_t)
     NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int16, int16_t)
@@ -1068,52 +1016,104 @@ void evaluateStripeDictionary(
 }
 
 template <typename T>
-std::unique_ptr<EncodingSelectionPolicy<T>> makeEncodingPolicy(
-    bool hasEncodingLayout,
+std::unique_ptr<EncodingSelectionPolicy<T>>
+WriterStreamContext::createEncodingPolicy(
     std::optional<EncodingLayout> encodingLayout,
-    detail::WriterContext& context,
-    Buffer& buffer,
-    velox::BufferPool* encodingScratchBufferPool,
-    EncodingBufferPool* encodingBufferPool,
-    const StreamData& streamData) {
-  if (hasDictionaryConfig(streamData)) {
+    detail::WriterContext& context) {
+  if (usesSharedDictionary()) {
     NIMBLE_USER_CHECK(
         isSharedDictionaryType(TypeTraits<T>::dataType),
         "Shared dictionary encoding only supports integer or string streams, "
         "got {}.",
         TypeTraits<T>::dataType);
     if constexpr (isSharedDictionaryType<T>()) {
-      auto* dictionaryWriter = sharedDictionaryWriter<T>(
-          streamData,
-          context,
-          buffer,
-          encodingScratchBufferPool,
-          encodingBufferPool);
-      NIMBLE_CHECK_NOT_NULL(dictionaryWriter);
-      return dictionaryWriter->createEncodingPolicy(context.getStripeIndex());
+      // The type check guards against a value type the writer was not built
+      // for.
+      NIMBLE_CHECK_EQ(
+          sharedDictionaryWriter_->dataType(),
+          TypeTraits<T>::dataType,
+          "Shared dictionary writer has unexpected value type.");
+      return velox::checkedPointerCast<TypedSharedDictionaryWriter<T>>(
+                 sharedDictionaryWriter_.get())
+          ->createEncodingPolicy(context.getStripeIndex());
     } else {
       NIMBLE_UNREACHABLE(
           "Shared dictionary type validation accepted unsupported {}.",
           TypeTraits<T>::dataType);
     }
   }
-  if (hasEncodingLayout) {
-    return std::make_unique<ReplayedEncodingSelectionPolicy<T>>(
-        std::move(encodingLayout.value()),
-        context.options().compressionOptions,
-        context.options().encodingSelectionPolicyCreator);
-  }
-  return std::unique_ptr<EncodingSelectionPolicy<T>>(
-      static_cast<EncodingSelectionPolicy<T>*>(
-          context.options()
-              .encodingSelectionPolicyCreator(TypeTraits<T>::dataType)
-              .release()));
+  return createReplayedOrDefaultPolicy<T>(
+      std::move(encodingLayout), context.options());
 }
 
+// Builds the writer of one shared dictionary for a value stream of
+// |scalarKind|, over |config|, which carries the id allocated for it. Value
+// streams that share the dictionary hold this one writer, so they build one
+// alphabet together. A forced writer keeps the dictionary for every stripe.
+std::shared_ptr<SharedDictionaryWriter> createSharedDictionaryWriter(
+    ScalarKind scalarKind,
+    const SharedDictionaryConfig& config,
+    bool forced,
+    detail::WriterContext& context) {
+  const auto& writerOptions = context.options();
+  // Pool free: the writer only encodes its alphabet, once per stripe or file,
+  // on the thread that writes the stripe.
+  SharedDictionaryWriter::Options dictionaryOptions{
+      .scope = config.scope,
+      .dictionaryId = config.dictionaryId,
+      .useExternalAlphabet = config.useExternalAlphabet,
+      .alphabetEncodings = config.alphabetEncodings,
+      .encodingSelectionPolicyCreator =
+          writerOptions.encodingSelectionPolicyCreator,
+      .encodingOptions = writerOptions.buildEncodingOptions(),
+      .resolver =
+          writerOptions.experimentalSharedDictionaryEncoding.externalResolver,
+      .integerEfficacyThreshold = config.integerEfficacyThreshold,
+      .stringEfficacyThreshold = config.stringEfficacyThreshold,
+      .alphabetCompressionOptions = config.compressAlphabet
+          ? std::optional{writerOptions.compressionOptions}
+          : std::nullopt,
+      .forceSharedDictionary = forced,
+  };
+  auto* pool = context.bufferMemoryPool().get();
+  switch (scalarKind) {
+#define NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(kind, type)      \
+  case ScalarKind::kind:                                        \
+    return std::make_shared<TypedSharedDictionaryWriter<type>>( \
+        pool, dictionaryOptions);
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(Int8, int8_t)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(UInt8, uint8_t)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(Int16, int16_t)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(UInt16, uint16_t)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(Int32, int32_t)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(UInt32, uint32_t)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(Int64, int64_t)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(UInt64, uint64_t)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(String, std::string_view)
+    NIMBLE_CREATE_SHARED_DICTIONARY_WRITER(Binary, std::string_view)
+#undef NIMBLE_CREATE_SHARED_DICTIONARY_WRITER
+    case ScalarKind::Float:
+    case ScalarKind::Double:
+    case ScalarKind::Bool:
+    case ScalarKind::Undefined:
+      break;
+  }
+  NIMBLE_UNREACHABLE(
+      "Shared dictionary configuration accepted unsupported {}.", scalarKind);
+}
+
+// Gives the value stream that |typeBuilder| resolves to a shared dictionary.
+// When |sharedDictionary| holds a dictionary, the stream joins it. Otherwise
+// the stream creates one there, forced when |forced| is set, so the value
+// streams of a cross-stream group pass the same slot and the first to arrive
+// creates it.
 void configureDictionary(
     const TypeBuilder& typeBuilder,
     SharedDictionaryConfig config,
-    SchemaBuilder& schemaBuilder) {
+    bool forced,
+    detail::WriterContext& context,
+    std::shared_ptr<SharedDictionaryWriter>& sharedDictionary) {
+  auto& schemaBuilder = context.schemaBuilder();
   switch (typeBuilder.kind()) {
     case Kind::Scalar: {
       const auto& scalar = typeBuilder.asScalar();
@@ -1122,43 +1122,79 @@ void configureDictionary(
           "Shared dictionary value must be an integer or string scalar, got "
           "{}.",
           scalar.scalarDescriptor().scalarKind());
-      if (config.scope == SharedDictionaryScope::Stripe) {
-        NIMBLE_USER_CHECK_EQ(
-            config.dictionaryId,
-            0,
-            "Stripe shared dictionary config must leave dictionaryId unset.");
-        config.dictionaryId = schemaBuilder.createSharedDictionaryStream(
-            scalar.scalarDescriptor().offset());
+      if (sharedDictionary != nullptr) {
+        // A Stripe dictionary's id is its stream, which the layout planner
+        // places after the first value stream with data that uses it.
+        if (sharedDictionary->scope() == SharedDictionaryScope::Stripe) {
+          schemaBuilder.bindSharedDictionaryStream(
+              scalar.scalarDescriptor().offset(),
+              sharedDictionary->dictionaryId());
+        }
+        streamContext(scalar.scalarDescriptor())
+            .setSharedDictionary(sharedDictionary);
+        return;
       }
+      // A Stripe dictionary is named inside the written file, so the writer
+      // allocates its id here, once per dictionary. File and External
+      // dictionaries are named by the caller and keep the id they came with.
+      switch (config.scope) {
+        case SharedDictionaryScope::Stripe:
+          NIMBLE_USER_CHECK_EQ(
+              config.dictionaryId,
+              0,
+              "Stripe shared dictionary config must leave dictionaryId unset.");
+          config.dictionaryId = schemaBuilder.createSharedDictionaryStream(
+              scalar.scalarDescriptor().offset());
+          break;
+        case SharedDictionaryScope::File:
+        case SharedDictionaryScope::External:
+          break;
+      }
+      sharedDictionary = createSharedDictionaryWriter(
+          scalar.scalarDescriptor().scalarKind(), config, forced, context);
       streamContext(scalar.scalarDescriptor())
-          .setSharedDictionaryConfig(config);
+          .setSharedDictionary(sharedDictionary);
       return;
     }
     case Kind::Array:
       configureDictionary(
-          typeBuilder.asArray().elements(), std::move(config), schemaBuilder);
+          typeBuilder.asArray().elements(),
+          std::move(config),
+          forced,
+          context,
+          sharedDictionary);
       return;
     case Kind::ArrayWithOffsets:
       configureDictionary(
           typeBuilder.asArrayWithOffsets().elements(),
           std::move(config),
-          schemaBuilder);
+          forced,
+          context,
+          sharedDictionary);
       return;
     case Kind::SlidingWindowArray:
       configureDictionary(
           typeBuilder.asSlidingWindowArray().elements(),
           std::move(config),
-          schemaBuilder);
+          forced,
+          context,
+          sharedDictionary);
       return;
     case Kind::Map:
       configureDictionary(
-          typeBuilder.asMap().values(), std::move(config), schemaBuilder);
+          typeBuilder.asMap().values(),
+          std::move(config),
+          forced,
+          context,
+          sharedDictionary);
       return;
     case Kind::MapWithOffsets:
       configureDictionary(
           typeBuilder.asMapWithOffsets().values(),
           std::move(config),
-          schemaBuilder);
+          forced,
+          context,
+          sharedDictionary);
       return;
     case Kind::TimestampMicroNano:
     case Kind::Row:
@@ -1246,14 +1282,13 @@ std::string_view encode(
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::encode", const_cast<bool*>(&hasEncodingLayout));
 
-  auto policy = makeEncodingPolicy<T>(
-      hasEncodingLayout,
-      std::move(encodingLayout),
-      context,
-      buffer,
-      encodingScratchBufferPool,
-      encodingBufferPool,
-      streamData);
+  auto* writerStreamContext =
+      streamData.descriptor().context<WriterStreamContext>();
+  auto policy = writerStreamContext != nullptr
+      ? writerStreamContext->createEncodingPolicy<T>(
+            std::move(encodingLayout), context)
+      : createReplayedOrDefaultPolicy<T>(
+            std::move(encodingLayout), context.options());
 
   auto encodingOptions = makeEncodingOptions(
       context.options(), encodingScratchBufferPool, encodingBufferPool);
@@ -1355,14 +1390,16 @@ std::string_view encodeStreamTyped(
     const StreamData& streamData) {
   const auto* writerStreamContext =
       streamData.descriptor().context<WriterStreamContext>();
-  const bool hasDictionary = hasDictionaryConfig(streamData);
+  // Streams with no context of their own carry no state to select over.
+  const bool usesSharedDictionary = writerStreamContext != nullptr &&
+      writerStreamContext->usesSharedDictionary();
 
   // A string stream keeps one FSST symbol table across its chunks, in all
   // stripes, when the writer option is on, unless a shared dictionary encodes
   // the stream.
   FsstSymbolTableCache* symbolTableCache{nullptr};
   if constexpr (std::is_same_v<T, std::string_view>) {
-    if (!hasDictionary && context.options().enableFsstSymbolTableCache) {
+    if (!usesSharedDictionary && context.options().enableFsstSymbolTableCache) {
       symbolTableCache =
           &streamContext(streamData.descriptor()).fsstSymbolTableCache();
     }
@@ -1372,8 +1409,8 @@ std::string_view encodeStreamTyped(
   // layout, falling back to a fresh selection if it no longer fits the data.
   // TODO: Replace the exception-based best-effort replay in encodeWithFallback
   // with a non-throwing compatibility check before the replay attempt.
-  if (!hasDictionary && writerStreamContext &&
-      writerStreamContext->encoding()) {
+  if (!usesSharedDictionary && writerStreamContext != nullptr &&
+      writerStreamContext->encoding() != nullptr) {
     return encodeWithFallback<T>(
         writerStreamContext->encoding(),
         context,
@@ -1399,7 +1436,7 @@ std::string_view encodeStreamTyped(
   // already strips any Nullable/Sentinel wrapper, so the cached layout is the
   // data encoding alone — Nimble re-applies per-chunk nullability at encode
   // time, so it stays valid regardless of a later chunk's nulls.
-  if (!hasDictionary && context.options().enableEncodingSelectionCache) {
+  if (!usesSharedDictionary && context.options().enableEncodingSelectionCache) {
     streamContext(streamData.descriptor())
         .setEncoding(
             cacheEncodingLayout<T>(EncodingLayoutCapture::capture(
@@ -1568,14 +1605,234 @@ collectFlatMapKeyEncodings(
   return flatMapKeyEncodings;
 }
 
+// Shared dictionary configs resolved to the writer's schema. Every key below is
+// the node id of the writer input schema (TypeWithId::id()), which
+// configureAddedType() receives for the Nimble schema node built from it; it is
+// not a top-level column ordinal. A provided dictionary on a subfield, such as
+// "col.values", is keyed by that subfield's node.
 struct DictionaryConfigs {
+  // Value stream nodes with their own dictionary: enabled non-flat-map columns
+  // and provided dictionaries.
   folly::F14FastMap<uint32_t, SharedDictionaryConfig> columns;
+  // Flat-map column nodes with provided dictionaries on named keys, mapped to
+  // those keys' configs.
   folly::F14FastMap<uint32_t, FlatmapEncodingLayoutContext::ValueDictionaryMap>
-      flatMaps;
+      selectiveFlatmaps;
+  // Flat-map columns of cross-stream dictionary groups, mapped to the config of
+  // the one dictionary that every key of the column shares.
+  folly::F14FastMap<uint32_t, SharedDictionaryConfig> crossKeyFlatmaps;
 };
 
-// Resolves shared dictionary configs to writer schema targets. Flat-map value
-// stream assignment is deferred until each configured key is materialized.
+// Rejects a shared dictionary on a value stream that targeted SubIntSplit
+// encoding already claims.
+void checkNoTargetedEncoding(
+    const detail::WriterContext& context,
+    uint32_t valueNodeId,
+    const std::string& fieldPath) {
+  NIMBLE_USER_CHECK(
+      !context.subIntSplitEncodingNodeIds().contains(valueNodeId),
+      "Targeted SubIntSplit and shared dictionary column '{}' resolve to the same "
+      "value stream (schema node {}).",
+      fieldPath,
+      valueNodeId);
+}
+
+// Rejects a provided dictionary that the writer would have to name or build:
+// Stripe, or File without a provided alphabet. The builder rejects these too;
+// this covers a config set on the struct directly.
+void checkProvidedScope(
+    const SharedDictionaryConfig& dictionary,
+    const std::string& fieldPath) {
+  NIMBLE_USER_CHECK_NE(
+      dictionary.scope,
+      SharedDictionaryScope::Stripe,
+      "Provided shared dictionary must not use stripe scope: {}.",
+      fieldPath);
+  if (dictionary.scope == SharedDictionaryScope::File) {
+    NIMBLE_USER_CHECK(
+        dictionary.useExternalAlphabet,
+        "Provided File shared dictionary must read a provided alphabet: {}.",
+        fieldPath);
+  }
+}
+
+// Records that 'valueNodeId' has a shared dictionary, rejecting a second one,
+// whether enabled or provided, on the same value stream.
+void recordDictionaryValueNode(
+    uint32_t valueNodeId,
+    const std::string& fieldPath,
+    folly::F14FastSet<uint32_t>& valueNodeIds) {
+  const bool inserted = valueNodeIds.insert(valueNodeId).second;
+  NIMBLE_USER_CHECK(
+      inserted,
+      "Shared dictionary '{}' configures value stream (schema node {}) that "
+      "another shared dictionary configuration already covers.",
+      fieldPath,
+      valueNodeId);
+}
+
+// Registers one enabled top-level column, found by exact name. Each eligible
+// value stream under it is given the intent to use a stripe dictionary, and
+// decides per stripe whether to keep it. A flat map registers its value node:
+// every key's value stream is created from that node, so keys that first
+// appear while writing are covered too. E.g. enabling 'features' as a flat map
+// with keys 10 and 20 gives each key's value stream its own dictionary.
+void collectEnabledColumn(
+    const TypeWithId& type,
+    const std::string& column,
+    const SharedDictionaryConfig& dictionary,
+    const detail::WriterContext& context,
+    folly::F14FastSet<uint32_t>& valueNodeIds,
+    DictionaryConfigs& configs) {
+  NIMBLE_USER_CHECK(
+      type.type()->asRow().containsChild(column),
+      "Shared dictionary column is not in the writer schema: {}.",
+      column);
+  const auto& columnType = *type.childByName(column);
+  // Hybrid FlatMap splits a column's values into one stream per group, while
+  // a shared dictionary configuration targets a single stream.
+  NIMBLE_USER_CHECK(
+      !context.hasHybridFlatMapNodeId(columnType.id()),
+      "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
+      column);
+  const auto& targetType = context.hasFlatMapNodeId(columnType.id())
+      ? *columnType.childAt(1)
+      : columnType;
+  const auto& valueType = resolveDictionaryValueType(targetType, column);
+  NIMBLE_USER_CHECK(
+      isSharedDictionaryLogicalType(*valueType.type()),
+      "Shared dictionary column '{}' must resolve to an integer or string "
+      "scalar, array element, or map value, got {}.",
+      column,
+      valueType.type()->toString());
+  const auto valueNodeId = static_cast<uint32_t>(valueType.id());
+  checkNoTargetedEncoding(context, valueNodeId, column);
+  recordDictionaryValueNode(valueNodeId, column, valueNodeIds);
+  configs.columns.emplace(static_cast<uint32_t>(targetType.id()), dictionary);
+}
+
+// Registers one path-addressed provided dictionary.
+void collectProvidedDictionary(
+    const TypeWithId& type,
+    const ProvidedDictionary& provided,
+    const detail::WriterContext& context,
+    folly::F14FastSet<uint32_t>& valueNodeIds,
+    folly::F14FastSet<uint32_t>& fileDictionaryIds,
+    DictionaryConfigs& configs) {
+  checkProvidedScope(provided.dictionary, provided.fieldPath);
+  const auto subfield = parseValueStreamSubfield(provided.fieldPath);
+  const auto& fieldType = resolveValueStreamSubfield(type, subfield);
+  // Hybrid FlatMap splits a column's values into one stream per group, while
+  // a shared dictionary configuration targets a single stream.
+  NIMBLE_USER_CHECK(
+      !context.hasHybridFlatMapNodeId(
+          type.childByName(subfield.baseName())->id()),
+      "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
+      provided.fieldPath);
+  const auto& valueType =
+      resolveDictionaryValueType(fieldType, provided.fieldPath);
+  const auto valueNodeId = static_cast<uint32_t>(valueType.id());
+  recordDictionaryValueNode(valueNodeId, provided.fieldPath, valueNodeIds);
+  NIMBLE_USER_CHECK(
+      isSharedDictionaryLogicalType(*valueType.type()),
+      "Provided shared dictionary '{}' must resolve to an integer or string "
+      "scalar, array element, or map value, got {}.",
+      provided.fieldPath,
+      valueType.type()->toString());
+  checkNoTargetedEncoding(context, valueNodeId, provided.fieldPath);
+  maybeAddFileDictionaryId(provided.dictionary, fileDictionaryIds);
+  const auto nodeId = static_cast<uint32_t>(fieldType.id());
+  const auto inserted =
+      configs.columns.emplace(nodeId, provided.dictionary).second;
+  NIMBLE_USER_CHECK(
+      inserted,
+      "Duplicate shared dictionary configuration for schema node {}.",
+      nodeId);
+}
+
+// Validates the cross-stream dictionary groups and registers their columns.
+// Each column belongs to at most one kind of shared dictionary configuration: a
+// column in a group cannot also carry a per-column or provided dictionary.
+void collectCrossStreamDictionaryGroups(
+    const TypeWithId& type,
+    const detail::WriterContext& context,
+    const SharedDictionaryEncodingConfig& config,
+    DictionaryConfigs& configs) {
+  if (config.crossStreamDictionaryGroups.empty()) {
+    return;
+  }
+  folly::F14FastSet<std::string> otherColumns;
+  for (const auto& column : config.columns) {
+    otherColumns.insert(column);
+  }
+  for (const auto& provided : config.provided) {
+    otherColumns.insert(
+        std::string{parseValueStreamSubfield(provided.fieldPath).baseName()});
+  }
+  for (const auto& flatMap : config.providedFlatMaps) {
+    otherColumns.insert(
+        std::string{parseValueStreamSubfield(flatMap.fieldPath).baseName()});
+  }
+  const auto& rowType = type.type()->asRow();
+  for (const auto& group : config.crossStreamDictionaryGroups) {
+    // The builder enforces this too, but the groups are a public field that
+    // callers can fill directly.
+    NIMBLE_USER_CHECK_EQ(
+        group.columns.size(),
+        1,
+        "Cross-stream dictionary group must have exactly one column for now.");
+    NIMBLE_USER_CHECK_EQ(
+        group.scope,
+        SharedDictionaryScope::Stripe,
+        "Cross-stream dictionary group must use stripe scope.");
+    for (const auto ordinal : group.columns) {
+      NIMBLE_USER_CHECK_LT(
+          ordinal,
+          rowType.size(),
+          "Cross-stream dictionary group column {} is out of range for {} "
+          "columns.",
+          ordinal,
+          rowType.size());
+      const auto& column = rowType.nameOf(ordinal);
+      NIMBLE_USER_CHECK(
+          !otherColumns.contains(column),
+          "Column '{}' is in a cross-stream dictionary group and also has a "
+          "per-column or provided shared dictionary.",
+          column);
+      NIMBLE_USER_CHECK(
+          !context.hasHybridFlatMapNodeId(type.childAt(ordinal)->id()),
+          "Cross-stream dictionary group cannot target a Hybrid FlatMap column: "
+          "{}.",
+          column);
+      // Only a flat map has several value streams to share one dictionary.
+      NIMBLE_USER_CHECK(
+          context.hasFlatMapNodeId(type.childAt(ordinal)->id()),
+          "Cross-stream dictionary group column '{}' must be a flat map for "
+          "now.",
+          column);
+      const auto& columnType = *type.childAt(ordinal);
+      const auto& valueType =
+          resolveDictionaryValueType(*columnType.childAt(1), column);
+      NIMBLE_USER_CHECK(
+          isSharedDictionaryLogicalType(*valueType.type()),
+          "Cross-stream dictionary group column '{}' must have integer or "
+          "string values, got {}.",
+          column,
+          valueType.type()->toString());
+      checkNoTargetedEncoding(
+          context, static_cast<uint32_t>(valueType.id()), column);
+      configs.crossKeyFlatmaps.emplace(
+          static_cast<uint32_t>(columnType.id()),
+          SharedDictionaryConfig{
+              .scope = group.scope,
+              .alphabetEncodings = config.alphabetEncodings,
+              .compressAlphabet = group.compressAlphabet});
+    }
+  }
+}
+
+// Resolves shared dictionary configs to writer schema targets. Value streams of
+// flat-map keys are configured as each key is materialized.
 DictionaryConfigs collectDictionaryConfigs(
     const TypeWithId& type,
     const detail::WriterContext& context) {
@@ -1592,62 +1849,33 @@ DictionaryConfigs collectDictionaryConfigs(
       velox::TypeKind::ROW,
       "Shared dictionary encoding requires a row root type, got {}.",
       type.type()->toString());
-  folly::F14FastSet<uint32_t> fileDictionaryIds;
-  folly::F14FastSet<uint32_t> columnValueNodeIds;
-  configs.columns.reserve(dictionaryEncodingConfig.columns.size());
-  for (const auto& columnDictionary : dictionaryEncodingConfig.columns) {
-    const auto subfield = parseValueStreamSubfield(columnDictionary.fieldPath);
-    const auto& fieldType = resolveValueStreamSubfield(type, subfield);
 
-    // Hybrid FlatMap splits a column's values into one stream per group, while
-    // a shared dictionary configuration targets a single stream.
-    NIMBLE_USER_CHECK(
-        !context.hasHybridFlatMapNodeId(
-            type.childByName(subfield.baseName())->id()),
-        "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
-        columnDictionary.fieldPath);
-    const auto& valueType =
-        resolveDictionaryValueType(fieldType, columnDictionary.fieldPath);
-    const auto valueNodeId = static_cast<uint32_t>(valueType.id());
-    const auto insertedValueNode =
-        columnValueNodeIds.insert(valueNodeId).second;
-    NIMBLE_USER_CHECK(
-        insertedValueNode,
-        "Duplicate shared dictionary column configuration for schema value "
-        "node {}.",
-        valueNodeId);
-    NIMBLE_USER_CHECK(
-        isSharedDictionaryLogicalType(*valueType.type()),
-        "Shared dictionary column '{}' must resolve to an integer or string "
-        "scalar, array element, or map value, got {}.",
-        columnDictionary.fieldPath,
-        valueType.type()->toString());
-    NIMBLE_USER_CHECK(
-        !subIntSplitEncodingNodeIds.contains(valueNodeId),
-        "Targeted SubIntSplit and shared dictionary column '{}' resolve to the same "
-        "value stream (schema node {}).",
-        columnDictionary.fieldPath,
-        valueNodeId);
-    maybeAddFileDictionaryId(columnDictionary.dictionary, fileDictionaryIds);
-    const auto nodeId = static_cast<uint32_t>(fieldType.id());
-    const auto inserted =
-        configs.columns.emplace(nodeId, columnDictionary.dictionary).second;
-    NIMBLE_USER_CHECK(
-        inserted,
-        "Duplicate shared dictionary column configuration for schema node {}.",
-        nodeId);
+  configs.columns.reserve(
+      dictionaryEncodingConfig.columns.size() +
+      dictionaryEncodingConfig.provided.size());
+  folly::F14FastSet<uint32_t> valueNodeIds;
+  // The writer names an enabled column's dictionaries, so a column entry
+  // carries only the file-wide alphabet settings.
+  const SharedDictionaryConfig enabledDictionary{
+      .scope = SharedDictionaryScope::Stripe,
+      .alphabetEncodings = dictionaryEncodingConfig.alphabetEncodings,
+      .compressAlphabet = dictionaryEncodingConfig.compressAlphabet};
+  for (const auto& column : dictionaryEncodingConfig.columns) {
+    collectEnabledColumn(
+        type, column, enabledDictionary, context, valueNodeIds, configs);
   }
 
-  configs.flatMaps.reserve(dictionaryEncodingConfig.flatMaps.size());
-  for (const auto& flatMap : dictionaryEncodingConfig.flatMaps) {
-    const auto subfield = parseValueStreamSubfield(flatMap.fieldPath);
-    NIMBLE_USER_CHECK_EQ(
-        subfield.path().size(),
-        1,
-        "Shared dictionary flat-map path '{}' must be a top-level writer input "
-        "column.",
-        flatMap.fieldPath);
-    const auto& fieldType = resolveValueStreamSubfield(type, subfield);
+  folly::F14FastSet<uint32_t> fileDictionaryIds;
+  for (const auto& provided : dictionaryEncodingConfig.provided) {
+    collectProvidedDictionary(
+        type, provided, context, valueNodeIds, fileDictionaryIds, configs);
+  }
+
+  configs.selectiveFlatmaps.reserve(
+      dictionaryEncodingConfig.providedFlatMaps.size());
+  for (const auto& flatMap : dictionaryEncodingConfig.providedFlatMaps) {
+    const auto& fieldType = resolveValueStreamSubfield(
+        type, parseValueStreamSubfield(flatMap.fieldPath));
     NIMBLE_USER_CHECK_EQ(
         fieldType.type()->kind(),
         velox::TypeKind::MAP,
@@ -1660,10 +1888,16 @@ DictionaryConfigs collectDictionaryConfigs(
         flatMap.fieldPath);
 
     const auto nodeId = static_cast<uint32_t>(fieldType.id());
-    auto& flatMapKeys = configs.flatMaps[nodeId];
+    NIMBLE_USER_CHECK(
+        !configs.columns.contains(
+            static_cast<uint32_t>(fieldType.childAt(1)->id())),
+        "Flat-map column '{}' is both enabled and configured with provided "
+        "per-key dictionaries.",
+        flatMap.fieldPath);
+    auto& flatMapKeys = configs.selectiveFlatmaps[nodeId];
     const auto& mapValueType = *fieldType.childAt(1);
     for (const auto& flatMapKey : flatMap.keys) {
-      const auto& config = flatMapKey.dictionary;
+      checkProvidedScope(flatMapKey.dictionary, flatMap.fieldPath);
       if (!subIntSplitEncodingNodeIds.empty()) {
         const TypeWithId* configuredType = &mapValueType;
         if (!flatMapKey.valueSubfield.empty()) {
@@ -1684,12 +1918,15 @@ DictionaryConfigs collectDictionaryConfigs(
             flatMapKey.valueSubfield,
             valueType.id());
       }
-      maybeAddFileDictionaryId(config, fileDictionaryIds);
+      maybeAddFileDictionaryId(flatMapKey.dictionary, fileDictionaryIds);
       flatMapKeys[std::to_string(flatMapKey.key)].push_back(
           FlatmapEncodingLayoutContext::ValueDictionaryConfig{
-              .valueSubfield = flatMapKey.valueSubfield, .dictionary = config});
+              .valueSubfield = flatMapKey.valueSubfield,
+              .dictionary = flatMapKey.dictionary});
     }
   }
+  collectCrossStreamDictionaryGroups(
+      type, context, dictionaryEncodingConfig, configs);
   return configs;
 }
 
@@ -1731,11 +1968,24 @@ void configureFlatMapValueStreams(
     }
   }
 
+  // Every key of a cross-stream group column joins the column's one
+  // dictionary, so this key needs no configuration of its own.
+  if (flatMapContext.crossKeyDictionary.has_value()) {
+    configureDictionary(
+        fieldType,
+        flatMapContext.crossKeyDictionary.value(),
+        /*forced=*/true,
+        context,
+        flatMapContext.crossKeySharedDictionary);
+    return;
+  }
+
   auto it = flatMapContext.valueDictionaries.find(std::string{fieldKey});
   if (it == flatMapContext.valueDictionaries.end()) {
     return;
   }
   for (const auto& valueDictionary : it->second) {
+    std::shared_ptr<SharedDictionaryWriter> keyDictionary;
     configureDictionary(
         valueDictionary.valueSubfield.empty()
             ? fieldType
@@ -1743,7 +1993,9 @@ void configureFlatMapValueStreams(
                   fieldType,
                   parseValueStreamSubfield(valueDictionary.valueSubfield)),
         valueDictionary.dictionary,
-        context.schemaBuilder());
+        /*forced=*/false,
+        context,
+        keyDictionary);
   }
 }
 
@@ -1771,16 +2023,23 @@ void configureAddedType(
       keyEncodings = keyEncodingIt->second;
     }
     FlatmapEncodingLayoutContext::ValueDictionaryMap valueDictionaries;
-    auto dictionaryIt = dictionaryConfigs.flatMaps.find(nodeId);
-    if (dictionaryIt != dictionaryConfigs.flatMaps.end()) {
+    auto dictionaryIt = dictionaryConfigs.selectiveFlatmaps.find(nodeId);
+    if (dictionaryIt != dictionaryConfigs.selectiveFlatmaps.end()) {
       valueDictionaries = dictionaryIt->second;
     }
-    const bool hasFlatMapValueEncoding =
-        !keyEncodings.empty() || !valueDictionaries.empty();
+    std::optional<SharedDictionaryConfig> crossKeyDictionary;
+    auto crossKeyIt = dictionaryConfigs.crossKeyFlatmaps.find(nodeId);
+    if (crossKeyIt != dictionaryConfigs.crossKeyFlatmaps.end()) {
+      crossKeyDictionary = crossKeyIt->second;
+    }
+    const bool hasFlatMapValueEncoding = !keyEncodings.empty() ||
+        !valueDictionaries.empty() || crossKeyDictionary.has_value();
     if (hasFlatMapValueEncoding) {
       type.setContext(
           std::make_unique<FlatmapEncodingLayoutContext>(
-              std::move(keyEncodings), std::move(valueDictionaries)));
+              std::move(keyEncodings),
+              std::move(valueDictionaries),
+              std::move(crossKeyDictionary)));
     }
     const auto* predefinedKeys = context.getFlatMapNodeKeys(nodeId);
     if (predefinedKeys != nullptr && hasFlatMapValueEncoding) {
@@ -1811,8 +2070,13 @@ void configureAddedType(
 
   auto columnDictionaryIt = dictionaryConfigs.columns.find(nodeId);
   if (columnDictionaryIt != dictionaryConfigs.columns.end()) {
+    std::shared_ptr<SharedDictionaryWriter> sharedDictionary;
     configureDictionary(
-        type, columnDictionaryIt->second, context.schemaBuilder());
+        type,
+        columnDictionaryIt->second,
+        /*forced=*/false,
+        context,
+        sharedDictionary);
   }
 
   const auto& schemaAttributes = context.options().schemaAttributes;
@@ -2641,6 +2905,9 @@ void Writer::writeStripeDictionaryStreams() {
   if (!context_->hasStripeDictionaryConfig()) {
     return;
   }
+  // Value streams that share a dictionary hold the same writer, whose alphabet
+  // is encoded once.
+  folly::F14FastSet<const SharedDictionaryWriter*> streamDictionaryWriters;
   for (const auto& [nodeId, streamData] : context_->streams()) {
     const auto* streamContext =
         streamData->descriptor().context<WriterStreamContext>();
@@ -2652,6 +2919,9 @@ void Writer::writeStripeDictionaryStreams() {
       continue;
     }
     if (writer->scope() != SharedDictionaryScope::Stripe) {
+      continue;
+    }
+    if (!streamDictionaryWriters.insert(writer).second) {
       continue;
     }
     auto alphabetChunk = writer->encodeAlphabet(*encodingBuffer_);
@@ -2688,6 +2958,9 @@ void Writer::writeDictionarySection(
   std::vector<SharedDictionaryReference> fileDictionaryReferences;
   std::vector<SharedDictionaryReference> externalDictionaryReferences;
   std::vector<FileDictionary> fileDictionaries;
+  // Value streams that share a file dictionary hold the same writer, whose
+  // alphabet is stored once; each stream still gets its own reference.
+  folly::F14FastSet<const SharedDictionaryWriter*> fileDictionaryWriters;
   for (const auto& [_, streamData] : context_->streams()) {
     const auto* streamContext =
         streamData->descriptor().context<WriterStreamContext>();
@@ -2701,7 +2974,8 @@ void Writer::writeDictionarySection(
     if (!writer->hasUsedDictionary()) {
       continue;
     }
-    if (writer->scope() == SharedDictionaryScope::File) {
+    if (writer->scope() == SharedDictionaryScope::File &&
+        fileDictionaryWriters.insert(writer).second) {
       auto alphabet = writer->encodeAlphabet(*encodingBuffer_);
       NIMBLE_CHECK(
           alphabet.has_value(),
@@ -3434,12 +3708,7 @@ void Writer::encodeStream(
   NIMBLE_CHECK(encodedStream.chunks.empty());
   // With chunking off the stream is encoded once, whole, so this is where its
   // stripe shared dictionary is evaluated.
-  evaluateStripeDictionary(
-      streamData,
-      *context_,
-      *encodingBuffer_,
-      encodingScratchBufferPool,
-      encodingBufferPool);
+  evaluateStripeDictionary(streamData, *context_);
   auto& chunk = encodedStream.chunks.emplace_back();
   const auto chunkBytes = encodeChunk(
       streamData, chunk, encodingScratchBufferPool, encodingBufferPool);
@@ -3591,12 +3860,7 @@ bool Writer::encodeStreamChunk(
     return false;
   }
 
-  evaluateStripeDictionary(
-      streamData,
-      *context_,
-      *encodingBuffer_,
-      encodingScratchBufferPool,
-      encodingBufferPool);
+  evaluateStripeDictionary(streamData, *context_);
 
   bool writtenChunk{false};
   logicalBytes += streamData.memoryUsed();

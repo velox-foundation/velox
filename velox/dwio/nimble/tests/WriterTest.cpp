@@ -65,6 +65,7 @@
 #include "velox/dwio/nimble/tablet/FileLayout.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
 #include "velox/dwio/nimble/tests/HybridFlatMapGroup.h"
+#include "velox/dwio/nimble/tests/SharedDictionaryTestUtils.h"
 #include "velox/dwio/nimble/tests/WriterTestUtils.h"
 #include "velox/dwio/nimble/writer/BufferPolicy.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
@@ -811,7 +812,7 @@ TEST_F(WriterTest, subIntSplitRejectsDictionaryCollision) {
   options.subIntSplitEncodingSubfields = {"target"};
   options.experimentalSharedDictionaryEncoding =
       nimble::SharedDictionaryEncodingConfig::builder()
-          .addColumnDictionary("target", nimble::SharedDictionaryConfig{})
+          .addColumn("target")
           .build();
   expectWriterCreationThrows(
       velox::ROW("target", velox::BIGINT()),
@@ -2163,21 +2164,8 @@ TEST_F(WriterTest, featureReorderingSharedDictionaryStreamCollocation) {
       options.experimentalSharedDictionaryEncoding =
           nimble::SharedDictionaryEncodingConfig::builder(
               std::move(options.experimentalSharedDictionaryEncoding))
-              .addFlatmapValueDictionary(
-                  "flatmap",
-                  4,
-                  nimble::SharedDictionaryConfig{
-                      .scope = nimble::SharedDictionaryScope::Stripe})
-              .addFlatmapValueDictionary(
-                  "flatmap",
-                  2,
-                  nimble::SharedDictionaryConfig{
-                      .scope = nimble::SharedDictionaryScope::Stripe})
-              .addFlatmapValueDictionary(
-                  "flatmap",
-                  0,
-                  nimble::SharedDictionaryConfig{
-                      .scope = nimble::SharedDictionaryScope::Stripe})
+              // Enabling the column covers every key.
+              .addColumn("flatmap")
               .build();
 
       if (enableIndex) {
@@ -6642,12 +6630,7 @@ TEST_F(WriterTest, fsstSymbolTableCacheSkipsSharedDictionaryStreams) {
   auto options = fsstChunkOptions(/*chunksPerStripe=*/1);
   options.enableFsstSymbolTableCache = true;
   options.experimentalSharedDictionaryEncoding =
-      nimble::SharedDictionaryEncodingConfig::builder()
-          .addColumnDictionary(
-              "c0",
-              nimble::SharedDictionaryConfig{
-                  .scope = nimble::SharedDictionaryScope::Stripe})
-          .build();
+      nimble::SharedDictionaryEncodingConfig::builder().addColumn("c0").build();
   const auto trained = writeAndCaptureChunkSymbolTables(
       stripes, std::move(options), kStripeCount);
   ASSERT_EQ(trained.size(), static_cast<size_t>(kStripeCount));
@@ -7835,14 +7818,23 @@ DEBUG_ONLY_TEST_F(WriterTest, cachedEncodingLayoutSkipsSharedDictionary) {
         /*chunkLambda=*/[](auto&) { return true; });
   };
   options.flatMapColumns.emplace("c0", std::set<std::string>{});
+  // A File dictionary chunks as usual, unlike a Stripe one, which waits for
+  // the stripe to flush; it copies the caller's alphabet into the file.
+  constexpr uint32_t kDictionaryId{1};
   options.experimentalSharedDictionaryEncoding =
       nimble::SharedDictionaryEncodingConfig::builder()
-          .addFlatmapValueDictionary(
+          .setExternalResolver(
+              std::make_shared<nimble::test::SharedDictionaryTestResolver>(
+                  std::vector<nimble::test::SharedDictionaryTestDictionary>{
+                      {kDictionaryId, {0, 1, 2, 3}}},
+                  leafPool_.get()))
+          .addProvidedFlatmapValueDictionary(
               "c0",
               /*key=*/10,
               nimble::SharedDictionaryConfig{
                   .scope = nimble::SharedDictionaryScope::File,
-                  .dictionaryId = 17})
+                  .dictionaryId = kDictionaryId,
+                  .useExternalAlphabet = true})
           .build();
 
   std::string file;
@@ -11429,16 +11421,36 @@ TEST_F(WriterTest, hybridFlatMapRejectsInvalidOptions) {
   for (const auto* fieldPath : {"m", "m[*]"}) {
     SCOPED_TRACE(fieldPath);
     auto options = makeOptions(grouping);
-    options.experimentalSharedDictionaryEncoding =
-        nimble::SharedDictionaryEncodingConfig::builder()
-            .addColumnDictionary(fieldPath, nimble::SharedDictionaryConfig{})
-            .build();
+    auto builder = nimble::SharedDictionaryEncodingConfig::builder();
+    if (std::string_view{fieldPath} == "m") {
+      builder.addColumn(fieldPath);
+    } else {
+      // A path-addressed dictionary must be caller-named.
+      builder.addProvidedDictionary(
+          fieldPath,
+          nimble::SharedDictionaryConfig{
+              .scope = nimble::SharedDictionaryScope::External,
+              .dictionaryId = 1});
+    }
+    options.experimentalSharedDictionaryEncoding = builder.build();
     expectWriterCreationThrows(
         type,
         std::move(options),
         fmt::format(
             "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
             fieldPath));
+  }
+
+  {
+    auto options = makeOptions(grouping);
+    options.experimentalSharedDictionaryEncoding =
+        nimble::SharedDictionaryEncodingConfig::builder()
+            .addCrossStreamDictionaryGroup({0})
+            .build();
+    expectWriterCreationThrows(
+        type,
+        std::move(options),
+        "Cross-stream dictionary group cannot target a Hybrid FlatMap column: m.");
   }
 
   for (const auto& keyType :
