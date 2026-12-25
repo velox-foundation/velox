@@ -457,11 +457,7 @@ class SubscriptImpl : public exec::Subscript {
           index += arraySize;
         }
       } else {
-        context.setStatus(
-            row,
-            Status::UserError(
-                "Array subscript index cannot be negative, Index: {}",
-                originalIndex));
+        context.setStatus(row, negativeIndexError(originalIndex, arraySize));
         return -1;
       }
     }
@@ -472,12 +468,7 @@ class SubscriptImpl : public exec::Subscript {
       if constexpr (allowOutOfBound) {
         return -1;
       } else {
-        context.setStatus(
-            row,
-            Status::UserError(
-                "Array subscript index out of bounds, Index: {} Array size: {}",
-                originalIndex,
-                arraySize));
+        context.setStatus(row, indexOutOfBoundsError(originalIndex, arraySize));
         return -1;
       }
     }
@@ -485,6 +476,29 @@ class SubscriptImpl : public exec::Subscript {
     // Resultant index is the sum of the offset in the input array and the
     // index.
     return rawOffsets[indices[row]] + static_cast<vector_size_t>(index);
+  }
+
+ protected:
+  // Returns the error for a negative 'index' of an array of 'arraySize'
+  // elements when negative indices are not allowed. 'index' is the index
+  // passed to the function. Subclasses override the error methods to report
+  // dialect-specific errors, e.g. with an error code. They are called only for
+  // invalid indices.
+  virtual Status negativeIndexError(int64_t index, vector_size_t /*arraySize*/)
+      const {
+    return Status::UserError(
+        "Array subscript index cannot be negative, Index: {}", index);
+  }
+
+  // Returns the error for an 'index' out of the bounds of an array of
+  // 'arraySize' elements when out of bound accesses are not allowed. 'index'
+  // is the index passed to the function.
+  virtual Status indexOutOfBoundsError(int64_t index, vector_size_t arraySize)
+      const {
+    return Status::UserError(
+        "Array subscript index out of bounds, Index: {} Array size: {}",
+        index,
+        arraySize);
   }
 
  private:

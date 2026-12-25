@@ -16,11 +16,26 @@
 
 #include "velox/functions/sparksql/ArrayGetFunction.h"
 #include "velox/functions/lib/SubscriptUtil.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 
 namespace facebook::velox::functions::sparksql {
 
 namespace {
+
+// Returns a user error with the error code SPARK:INVALID_ARRAY_INDEX and a
+// message that ends with the index and the array size. Under TRY the error
+// details are skipped, so no message or code is built.
+Status invalidArrayIndexError(int64_t index, vector_size_t arraySize) {
+  if (threadSkipErrorDetails()) {
+    return Status::UserError();
+  }
+  return Status::UserError(
+             "Array subscript index out of bounds, Index: {} Array size: {}",
+             index,
+             arraySize)
+      .withErrorCode(std::string(spark_error_code::kInvalidArrayIndex));
+}
 
 // get(array, index) and get_array_item(array, index) -> array[index]
 //
@@ -54,6 +69,19 @@ class ArrayGetFunction : public SubscriptImpl<
     }
 
     return signatures;
+  }
+
+ protected:
+  // Both return a user error with the error code SPARK:INVALID_ARRAY_INDEX for
+  // a negative or out-of-bounds index. Used only when ANSI mode is enabled.
+  Status negativeIndexError(int64_t index, vector_size_t arraySize)
+      const override {
+    return invalidArrayIndexError(index, arraySize);
+  }
+
+  Status indexOutOfBoundsError(int64_t index, vector_size_t arraySize)
+      const override {
+    return invalidArrayIndexError(index, arraySize);
   }
 };
 } // namespace
