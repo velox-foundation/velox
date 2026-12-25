@@ -6,12 +6,19 @@ String Functions
 
     Unless specified otherwise, all functions return NULL if at least one of the arguments is NULL.
 
-    These functions assume that input strings contain valid UTF-8 encoded Unicode code points.
-    The behavior is undefined if they are not.
+    Unless specified otherwise, these functions assume that input strings contain valid UTF-8
+    encoded Unicode code points. The behavior is undefined if they are not.
 
 .. spark:function:: ascii(string) -> integer
 
     Returns unicode code point of the first character of ``string``. Returns 0 if ``string`` is empty.
+    Returns 65533, the code point of the replacement character ``U+FFFD``, if ``string`` starts
+    with malformed UTF-8. Malformed UTF-8 after the first character does not change the result.
+    If ``string`` ends inside its first character, Spark 3.5 to 4.3 complete that character with
+    the bytes that follow ``string`` in memory. If the result is a valid character, Spark returns
+    its code point instead of 65533.
+    `SPARK-62933 <https://issues.apache.org/jira/browse/SPARK-62933>`_ makes Spark return 65533
+    for these strings.
 
 .. spark:function:: base64(expr) -> varchar
 

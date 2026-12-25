@@ -91,6 +91,65 @@ TEST_F(StringTest, ascii) {
   EXPECT_EQ(ascii("Ȼ %($)"), 571);
   EXPECT_EQ(ascii("@£Ɇ123"), 64);
   EXPECT_EQ(ascii(std::nullopt), std::nullopt);
+
+  // Well-formed characters at each limit that the decoder checks: the highest
+  // one-byte code point, the lowest and highest code point of each longer
+  // length, and the code points next to the surrogates. Each character fills
+  // the whole string.
+  for (const auto& [input, expected] :
+       std::vector<std::pair<std::string, int32_t>>{
+           {"\x7F", 0x7F},
+           {"\xC2\x80", 0x80},
+           {"\xDF\xBF", 0x7FF},
+           {"\xE0\xA0\x80", 0x800},
+           {"\xED\x9F\xBF", 0xD7FF},
+           {"\xEE\x80\x80", 0xE000},
+           {"\xEF\xBF\xBF", 0xFFFF},
+           {"\xF0\x90\x80\x80", 0x10000},
+           {"\xF4\x8F\xBF\xBF", 0x10FFFF},
+       }) {
+    SCOPED_TRACE(::testing::PrintToString(input));
+    EXPECT_EQ(ascii(input), expected);
+  }
+
+  // Malformed UTF-8 at the start gives the code point of U+FFFD.
+  constexpr int32_t kReplacementCodePoint{0xFFFD};
+  for (const auto& input : std::vector<std::string>{
+           // An invalid byte and a lone continuation byte.
+           "\xFF\x41",
+           "\x80\x41",
+           // Incomplete sequences followed by an ASCII byte.
+           "\xC3\x41",
+           "\xE4\x41\x42",
+           "\xE4\xBD\x41",
+           "\xF0\x9F\x98\x41",
+           // Overlong encodings.
+           "\xC0\x80",
+           "\xE0\x80\x80",
+           // A surrogate.
+           "\xED\xA0\x80",
+           // Code points above U+10FFFF.
+           "\xF4\x90\x80\x80",
+           "\xF5\x80\x80\x80",
+           // An incomplete sequence at the end of the string.
+           "\xC3",
+       }) {
+    SCOPED_TRACE(::testing::PrintToString(input));
+    EXPECT_EQ(ascii(input), kReplacementCodePoint);
+  }
+
+  // Malformed UTF-8 after a well-formed first character does not change the
+  // result.
+  EXPECT_EQ(ascii("A\xFF"), 65);
+  EXPECT_EQ(ascii("\xC3\xA9\xFF"), 233);
+
+  // A non-ASCII row sends every row of the batch, including an empty one,
+  // through call().
+  velox::test::assertEqualVectors(
+      makeFlatVector<int32_t>({0, kReplacementCodePoint}),
+      evaluate(
+          "ascii(c0)",
+          makeRowVector({makeFlatVector<std::string>({"", "\xE2\x82\x41"})})));
 }
 
 TEST_F(StringTest, bitLength) {
