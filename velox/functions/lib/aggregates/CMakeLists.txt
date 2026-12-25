@@ -21,6 +21,7 @@ velox_add_library(
   Compare.cpp
   CovarianceAggregatesBase.cpp
   MinMaxAggregateBase.cpp
+  SingleStringAccumulator.cpp
   SingleValueAccumulator.cpp
   ValueList.cpp
   ValueSet.cpp
@@ -37,6 +38,7 @@ velox_add_library(
   MinMaxByAggregatesBase.h
   SetBaseAggregate.h
   SimpleNumericAggregate.h
+  SingleStringAccumulator.h
   SingleValueAccumulator.h
   SumAggregateBase.h
   ValueList.h
