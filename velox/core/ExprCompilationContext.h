@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <optional>
+#include "velox/common/base/CompareFlags.h"
 
 namespace facebook::velox::core {
 
@@ -26,6 +27,10 @@ namespace facebook::velox::core {
 struct ExprCompilationContext {
   /// See ExecCtx::driverUniqueId().
   std::optional<int64_t> driverUniqueId;
+
+  /// Captured for simple CASE and NULLIF, including nested constant folding.
+  CompareFlags::NullHandlingMode ordinaryEqualityMode{
+      CompareFlags::NullHandlingMode::kNullAsIndeterminate};
 
   /// Returns the context of the expressions this thread is compiling, or an
   /// empty context if none.

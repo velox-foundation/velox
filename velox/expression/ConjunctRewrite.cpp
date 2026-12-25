@@ -40,7 +40,7 @@ core::TypedExprPtr ConjunctRewrite::rewrite(const core::TypedExprPtr& expr) {
   bool nullInput = false;
 
   for (const auto& input : flat) {
-    if (input->isConstantKind()) {
+    if (utils::isIndependentConstant(input)) {
       const auto* constInput = input->asUnchecked<core::ConstantTypedExpr>();
       if (auto boolInput = constInput->toBool()) {
         if (!boolInput.value() && conjunct) {

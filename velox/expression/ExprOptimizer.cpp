@@ -37,9 +37,10 @@ core::TypedExprPtr tryConstantFold(
     memory::MemoryPool* pool,
     const MakeFailExpr& makeFailExpr) {
   try {
-    if (auto results =
-            exec::tryEvaluateConstantExpression(expr, pool, queryCtx, false)) {
-      return std::make_shared<core::ConstantTypedExpr>(results);
+    auto dependency = core::OrdinaryEqualityDependency::kIndependent;
+    if (auto results = exec::tryEvaluateConstantExpression(
+            expr, pool, queryCtx, false, &dependency)) {
+      return std::make_shared<core::ConstantTypedExpr>(results, dependency);
     }
   } catch (VeloxUserError& e) {
     if (makeFailExpr != nullptr) {

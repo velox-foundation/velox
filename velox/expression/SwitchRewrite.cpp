@@ -41,7 +41,7 @@ core::TypedExprPtr SwitchRewrite::rewrite(const core::TypedExprPtr& expr) {
     const auto& condition = inputs.at(i);
     const auto& value = inputs.at(i + 1);
 
-    if (condition->isConstantKind()) {
+    if (utils::isIndependentConstant(condition)) {
       const auto* constCondition =
           condition->asUnchecked<core::ConstantTypedExpr>();
       if (auto boolCondition = constCondition->toBool()) {

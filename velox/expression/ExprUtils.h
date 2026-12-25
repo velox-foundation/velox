@@ -19,6 +19,14 @@
 
 namespace facebook::velox::expression::utils {
 
+/// Dropping a condition based on a folded comparison would also drop the
+/// equality binding required to reuse the result under another query.
+inline bool isIndependentConstant(const core::TypedExprPtr& expr) {
+  return expr->isConstantKind() &&
+      expr->asUnchecked<core::ConstantTypedExpr>()->equalityDependency() ==
+      core::OrdinaryEqualityDependency::kIndependent;
+}
+
 /// Returns true if expr is of type CallTypedExpr and the expr name matches
 /// the passed name. Otherwise, returns false.
 bool isCall(const core::TypedExprPtr& expr, const std::string& name);

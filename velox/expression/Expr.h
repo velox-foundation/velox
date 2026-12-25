@@ -25,6 +25,7 @@
 #include "velox/common/time/CpuWallTimer.h"
 #include "velox/core/ExprDag.h"
 #include "velox/core/ExpressionEvaluator.h"
+#include "velox/core/Expressions.h"
 #include "velox/exec/trace/TraceWriter.h"
 #include "velox/expression/EvalCtx.h"
 #include "velox/expression/ExprStats.h"
@@ -228,10 +229,19 @@ class Expr {
   // current expression including its inputs.
   bool isCurrentFunctionDeterministic() const;
 
-  // Compute the following properties: deterministic_, propagatesNulls_,
+  // Compute the following properties: equalityDependency_, deterministic_,
+  // propagatesNulls_,
   // distinctFields_, multiplyReferencedFields_, hasConditionals_ and
   // sameAsParentDistinctFields_.
-  void computeMetadata();
+  void computeMetadata(
+      core::OrdinaryEqualityDependency dependency =
+          core::OrdinaryEqualityDependency::kIndependent);
+
+  core::OrdinaryEqualityDependency equalityDependency() const {
+    return equalityDependency_;
+  }
+
+  void checkOrdinaryEquality(const EvalCtx& context) const;
 
   // Utility function to add fields to both distinct and multiply referenced
   // fields.
@@ -843,6 +853,8 @@ class Expr {
   // If true computeMetaData returns, otherwise meta data is computed and the
   // flag is set to true.
   bool metaDataComputed_ = false;
+  core::OrdinaryEqualityDependency equalityDependency_{
+      core::OrdinaryEqualityDependency::kIndependent};
 
   // True if distinctFields_ are identical to at least one of the parent
   // expression's distinct fields.
@@ -961,6 +973,10 @@ class ExprSet {
       bool excludeSpecialForm = false) const;
 
  protected:
+  // Validate all requested roots before any result is written.
+  void checkOrdinaryEquality(int32_t begin, int32_t end, const EvalCtx& context)
+      const;
+
   /// Initializes adaptive CPU sampling state on the EvalCtx. Sets
   /// sampling flags, max overhead percentage, and measures CpuWallTimer
   /// overhead once per ExprSet.
@@ -1046,12 +1062,14 @@ VectorPtr tryEvaluateConstantExpression(
     bool suppressEvaluationFailures = false);
 
 /// Variant of `tryEvaluateConstantExpression` with a raw pointer to QueryCtx
-/// instead of a shared_ptr, used by `ExprOptimizer`.
+/// instead of a shared_ptr, used by `ExprOptimizer`. On success, dependency
+/// receives the binding required by the evaluated expression.
 VectorPtr tryEvaluateConstantExpression(
     const core::TypedExprPtr& expr,
     memory::MemoryPool* pool,
     core::QueryCtx* queryCtx,
-    bool suppressEvaluationFailures);
+    bool suppressEvaluationFailures,
+    core::OrdinaryEqualityDependency* dependency = nullptr);
 
 /// Returns a string representation of the expression trees annotated with
 /// runtime statistics. Expected to be called after calling ExprSet::eval one or

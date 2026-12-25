@@ -247,14 +247,23 @@ bool Expr::isCurrentFunctionDeterministic() const {
   }
 }
 
-void Expr::computeMetadata() {
+void Expr::computeMetadata(core::OrdinaryEqualityDependency dependency) {
   if (metaDataComputed_) {
     return;
   }
 
-  // Compute metadata for all the inputs.
+  // Only dependencies of retained children contribute to this expression.
+  // A lambda body is stored separately from its captured inputs.
+  equalityDependency_ = dependency;
+  if (auto* lambda = as<LambdaExpr>()) {
+    equalityDependency_ = lambda->body()->equalityDependency();
+  }
   for (auto& input : inputs_) {
     input->computeMetadata();
+    if (input->equalityDependency_ !=
+        core::OrdinaryEqualityDependency::kIndependent) {
+      equalityDependency_ = input->equalityDependency_;
+    }
   }
 
   // (1) Compute deterministic_.
@@ -477,6 +486,7 @@ void Expr::evalSimplified(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   if (!rows.hasSelections()) {
     checkOrSetEmptyResult(type(), context.pool(), result);
     return;
@@ -784,6 +794,7 @@ void Expr::evalFlatNoNulls(
     EvalCtx& context,
     VectorPtr& result,
     const ExprSet* parentExprSet) {
+  checkOrdinaryEquality(context);
   if (shouldEvaluateSharedSubexp(context)) {
     evaluateSharedSubexpr(
         rows,
@@ -851,6 +862,7 @@ void Expr::eval(
     EvalCtx& context,
     VectorPtr& result,
     const ExprSet* parentExprSet) {
+  checkOrdinaryEquality(context);
   if (supportsFlatNoNullsFastPath_ && context.throwOnError() &&
       context.inputFlatNoNulls() &&
       context.execCtx()->queryCtx()->queryConfig().exprEvalFlatNoNulls()) {
@@ -2364,6 +2376,28 @@ void ExprSet::initializeAdaptiveCpuSampling(EvalCtx& context) {
   context.setTimerOverheadNanos(timerOverheadNanos_);
 }
 
+void Expr::checkOrdinaryEquality(const EvalCtx& context) const {
+  if (equalityDependency_ != core::OrdinaryEqualityDependency::kIndependent) {
+    const auto* query = context.execCtx()->queryCtx();
+    VELOX_USER_CHECK(
+        query &&
+            core::ordinaryEqualityDependency(query->ordinaryEqualityMode()) ==
+                equalityDependency_,
+        "Incompatible ordinary equality binding for expression evaluation");
+  }
+}
+
+void ExprSet::checkOrdinaryEquality(
+    int32_t begin,
+    int32_t end,
+    const EvalCtx& context) const {
+  if (execCtx_ != context.execCtx()) {
+    for (auto i = begin; i < end; ++i) {
+      exprs_[i]->checkOrdinaryEquality(context);
+    }
+  }
+}
+
 void ExprSet::eval(
     int32_t begin,
     int32_t end,
@@ -2371,6 +2405,7 @@ void ExprSet::eval(
     const SelectivityVector& rows,
     EvalCtx& context,
     std::vector<VectorPtr>& result) {
+  checkOrdinaryEquality(begin, end, context);
   VELOX_CHECK_EQ(lazyDereference_, context.lazyDereference());
   result.resize(exprs_.size());
   if (initialize) {
@@ -2445,6 +2480,7 @@ void ExprSetSimplified::eval(
     const SelectivityVector& rows,
     EvalCtx& context,
     std::vector<VectorPtr>& result) {
+  checkOrdinaryEquality(begin, end, context);
   result.resize(exprs_.size());
   if (initialize) {
     clearSharedSubexprs();
@@ -2512,7 +2548,8 @@ VectorPtr tryEvaluateConstantExpressionInternal(
     const core::TypedExprPtr& expr,
     memory::MemoryPool* pool,
     core::ExecCtx* execCtx,
-    bool suppressEvaluationFailures) {
+    bool suppressEvaluationFailures,
+    core::OrdinaryEqualityDependency* dependency = nullptr) {
   // Disable constant folding to avoid an infinite loop between ExprOptimizer
   // and ExprCompiler.
   velox::exec::ExprSet exprSet(
@@ -2533,6 +2570,9 @@ VectorPtr tryEvaluateConstantExpressionInternal(
     velox::SelectivityVector singleRow(1);
     std::vector<velox::VectorPtr> results(1);
     exprSet.eval(singleRow, evalCtx, results);
+    if (dependency) {
+      *dependency = exprSet.expr(0)->equalityDependency();
+    }
     return results.at(0);
   }
 
@@ -2554,10 +2594,11 @@ VectorPtr tryEvaluateConstantExpression(
     const core::TypedExprPtr& expr,
     memory::MemoryPool* pool,
     core::QueryCtx* queryCtx,
-    bool suppressEvaluationFailures) {
+    bool suppressEvaluationFailures,
+    core::OrdinaryEqualityDependency* dependency) {
   velox::core::ExecCtx execCtx{pool, queryCtx};
   return tryEvaluateConstantExpressionInternal(
-      expr, pool, &execCtx, suppressEvaluationFailures);
+      expr, pool, &execCtx, suppressEvaluationFailures, dependency);
 }
 
 } // namespace facebook::velox::exec

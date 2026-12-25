@@ -379,6 +379,8 @@ TEST_F(ComparisonsTest, equalto) {
   testArrayInput("[1.0, 2.0, 3.0]", "[1.0, 2.0, 3.0]", true);
   testArrayInput("[1.0, 2.0, 3.0]", "[1.0, 2.0, 4.0]", false);
 
+  testArrayInput("[1.0, null, 3.0]", "[1.0, null, 3.0]", true);
+  testArrayInput("[null, 4.0]", "[null, 5.0]", false);
   testArrayInput("[1.0, null]", "[6.0, 2.0]", false);
   testArrayInput("[1.0, null]", "[1.0, 2.0]", false);
   testArrayInput("[1.0, NaN]", "[1.0, NaN]", true);

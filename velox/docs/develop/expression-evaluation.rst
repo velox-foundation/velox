@@ -116,6 +116,42 @@ trees. Evaluation takes input data as a RowVector, evaluates compiled
 expressions and returns the results. The evaluation step can be repeated as
 many times as needed to process all the data.
 
+Ordinary equality in simple CASE and NULLIF
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Simple CASE and NULLIF match only when ordinary equality is true. For
+example, comparing two arrays containing ``[1, NULL]`` produces unknown
+under Presto semantics and true under Spark semantics. A top-level null
+never matches in either mode.
+
+Choose the nested-null rule when building the query, before validation
+or constant folding. Use the same selection for every context created
+for the request.
+
+.. code-block:: c++
+
+   using Mode = CompareFlags::NullHandlingMode;
+   const auto expected = Mode::kNullAsValue; // Spark
+   auto query = core::QueryCtx::Builder().ordinaryEqualityMode(expected).build();
+
+   // For an existing context, derive expected from the original request.
+   query->requireOrdinaryEqualityMode(expected);
+
+Use ``kNullAsIndeterminate`` for Presto. Unbound queries keep historical
+Presto behavior but fail explicit validation. Copying registries leaves
+the destination's choice unchanged. In null-as-value mode, NULLIF requires
+both inputs to already have their common type.
+
+Velox retains the binding on folded constants and expressions that use
+them. A literal with the same value remains independent. Before writing
+results, an ExprSet checks only the requested range. Direct evaluation
+also checks the selected expression. An incompatible binding requires
+recompilation from the original expression.
+
+An external optimizer or cache that replaces a comparison with a plain
+literal must preserve and validate its origin separately. A literal alone
+cannot establish compatibility.
+
 Compilation
 ^^^^^^^^^^^
 

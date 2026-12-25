@@ -491,7 +491,23 @@ ExprPtr compileRewrittenExpression(
     }
   }
 
-  result->computeMetadata();
+  auto dependency = core::OrdinaryEqualityDependency::kIndependent;
+  if (result->isSpecialForm() &&
+      (result->specialFormKind() == SpecialFormKind::kCase ||
+       result->specialFormKind() == SpecialFormKind::kNullIf)) {
+    dependency =
+        core::ordinaryEqualityDependency(ctx.queryCtx->ordinaryEqualityMode());
+  } else if (expr->isConstantKind()) {
+    dependency =
+        expr->asUnchecked<core::ConstantTypedExpr>()->equalityDependency();
+    VELOX_USER_CHECK(
+        dependency == core::OrdinaryEqualityDependency::kIndependent ||
+            dependency ==
+                core::ordinaryEqualityDependency(
+                    ctx.queryCtx->ordinaryEqualityMode()),
+        "Incompatible ordinary equality binding for folded constant");
+  }
+  result->computeMetadata(dependency);
   scope->visited[expr.get()] = result;
   return result;
 }
@@ -542,7 +558,10 @@ std::vector<std::shared_ptr<Expr>> compileExpressions(
     ExprSet* exprSet,
     bool enableConstantFolding) {
   const core::ExprCompilationContext::Scope compilationContextScope(
-      {.driverUniqueId = execCtx->driverUniqueId()});
+      {.driverUniqueId = execCtx->driverUniqueId(),
+       .ordinaryEqualityMode =
+           execCtx->queryCtx()->ordinaryEqualityMode().value_or(
+               CompareFlags::NullHandlingMode::kNullAsIndeterminate)});
   Scope scope({}, nullptr, exprSet);
   std::vector<std::shared_ptr<Expr>> exprs;
   exprs.reserve(sources.size());
