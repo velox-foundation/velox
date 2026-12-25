@@ -526,14 +526,16 @@ class FormatStringExpr final : public exec::SpecialForm {
   FormatStringExpr(
       TypePtr type,
       std::vector<exec::ExprPtr>&& inputs,
-      bool trackCpuUsage)
+      bool trackCpuUsage,
+      std::string tag)
       : SpecialForm(
             exec::SpecialFormKind::kCustom,
             std::move(type),
             std::move(inputs),
             FormatStringCallToSpecialForm::kFormatString,
             false,
-            trackCpuUsage) {}
+            trackCpuUsage,
+            std::move(tag)) {}
 
   // Evaluates only rows with a non-null, error-free format pattern.
   void evalSpecialForm(
@@ -615,7 +617,8 @@ exec::ExprPtr FormatStringCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<exec::ExprPtr>&& arguments,
     bool trackCpuUsage,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    const std::string& tag) {
   const auto numArguments{arguments.size()};
   VELOX_USER_CHECK_GE(
       numArguments, 1, "format_string requires at least one argument");
@@ -625,7 +628,7 @@ exec::ExprPtr FormatStringCallToSpecialForm::constructSpecialForm(
       arguments[0]->type());
 
   return std::make_shared<FormatStringExpr>(
-      type, std::move(arguments), trackCpuUsage);
+      type, std::move(arguments), trackCpuUsage, tag);
 }
 
 exec::SpecialFormSignatures FormatStringCallToSpecialForm::signatures() const {

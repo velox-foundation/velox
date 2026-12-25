@@ -76,8 +76,8 @@ class ConstantTypedExpr : public ITypedExpr {
 
   // Creates constant expression. For complex types, only
   // Variant::null() value is supported.
-  ConstantTypedExpr(TypePtr type, Variant value)
-      : ITypedExpr{ExprKind::kConstant, std::move(type)},
+  ConstantTypedExpr(TypePtr type, Variant value, std::string tag = {})
+      : ITypedExpr{ExprKind::kConstant, std::move(type), {}, std::move(tag)},
         value_{std::move(value)} {
     VELOX_CHECK(
         value_.isTypeCompatible(ITypedExpr::type()),
@@ -88,8 +88,8 @@ class ConstantTypedExpr : public ITypedExpr {
 
   // Creates constant expression of scalar or complex type. The value comes from
   // index zero.
-  explicit ConstantTypedExpr(const VectorPtr& value)
-      : ITypedExpr{ExprKind::kConstant, value->type()},
+  explicit ConstantTypedExpr(const VectorPtr& value, std::string tag = {})
+      : ITypedExpr{ExprKind::kConstant, value->type(), {}, std::move(tag)},
         valueVector_{
             value->isConstantEncoding()
                 ? value
@@ -144,9 +144,9 @@ class ConstantTypedExpr : public ITypedExpr {
       const std::unordered_map<std::string, TypedExprPtr>& /*mapping*/)
       const override {
     if (hasValueVector()) {
-      return std::make_shared<ConstantTypedExpr>(valueVector_);
+      return std::make_shared<ConstantTypedExpr>(valueVector_, tag());
     } else {
-      return std::make_shared<ConstantTypedExpr>(type(), value_);
+      return std::make_shared<ConstantTypedExpr>(type(), value_, tag());
     }
   }
 
@@ -213,11 +213,13 @@ class CallTypedExpr : public ITypedExpr {
   /// @param type Return type.
   /// @param inputs List of input expressions. May be empty.
   /// @param name Name of the function or special form.
+  /// @param tag Opaque tag. See ITypedExpr::tag().
   CallTypedExpr(
       TypePtr type,
       std::vector<TypedExprPtr> inputs,
-      std::string name)
-      : ITypedExpr{ExprKind::kCall, std::move(type), std::move(inputs)},
+      std::string name,
+      std::string tag = {})
+      : ITypedExpr{ExprKind::kCall, std::move(type), std::move(inputs), std::move(tag)},
         name_(std::move(name)) {}
 
   /// @param type Return type.
@@ -238,7 +240,7 @@ class CallTypedExpr : public ITypedExpr {
       const std::unordered_map<std::string, TypedExprPtr>& mapping)
       const override {
     return std::make_shared<CallTypedExpr>(
-        type(), rewriteInputsRecursive(mapping), name_);
+        type(), rewriteInputsRecursive(mapping), name_, tag());
   }
 
   std::string toString() const override;
@@ -278,7 +280,8 @@ class CallTypedExpr : public ITypedExpr {
   folly::dynamic serializeNode(SerializeContext& ctx) const override;
 
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
-    return std::make_shared<CallTypedExpr>(type(), std::move(inputs), name_);
+    return std::make_shared<CallTypedExpr>(
+        type(), std::move(inputs), name_, tag());
   }
 
   const std::string name_;
@@ -292,15 +295,19 @@ class FieldAccessTypedExpr : public ITypedExpr {
   VELOX_DEFINE_CLASS_NAME(FieldAccessTypedExpr)
 
   /// Used as a leaf in an expression tree specifying input column by name.
-  FieldAccessTypedExpr(TypePtr type, std::string name)
-      : ITypedExpr{ExprKind::kFieldAccess, std::move(type)},
+  FieldAccessTypedExpr(TypePtr type, std::string name, std::string tag = {})
+      : ITypedExpr{ExprKind::kFieldAccess, std::move(type), {}, std::move(tag)},
         name_(std::move(name)),
         isInputColumn_(true) {}
 
   /// Used as a dereference expression which selects a subfield in a struct by
   /// name.
-  FieldAccessTypedExpr(TypePtr type, TypedExprPtr input, std::string name)
-      : ITypedExpr{ExprKind::kFieldAccess, std::move(type), {std::move(input)}},
+  FieldAccessTypedExpr(
+      TypePtr type,
+      TypedExprPtr input,
+      std::string name,
+      std::string tag = {})
+      : ITypedExpr{ExprKind::kFieldAccess, std::move(type), {std::move(input)}, std::move(tag)},
         name_(std::move(name)),
         isInputColumn_(inputs()[0]->isInputKind()) {}
 
@@ -367,8 +374,12 @@ class DereferenceTypedExpr : public ITypedExpr {
  public:
   VELOX_DEFINE_CLASS_NAME(DereferenceTypedExpr)
 
-  DereferenceTypedExpr(TypePtr type, TypedExprPtr input, uint32_t index)
-      : ITypedExpr{ExprKind::kDereference, std::move(type), {std::move(input)}},
+  DereferenceTypedExpr(
+      TypePtr type,
+      TypedExprPtr input,
+      uint32_t index,
+      std::string tag = {})
+      : ITypedExpr{ExprKind::kDereference, std::move(type), {std::move(input)}, std::move(tag)},
         index_(index) {
     // Make sure this isn't being used to access a top level column.
     VELOX_USER_CHECK(
@@ -390,7 +401,8 @@ class DereferenceTypedExpr : public ITypedExpr {
     auto newInputs = rewriteInputsRecursive(mapping);
     VELOX_CHECK_EQ(1, newInputs.size());
 
-    return std::make_shared<DereferenceTypedExpr>(type(), newInputs[0], index_);
+    return std::make_shared<DereferenceTypedExpr>(
+        type(), newInputs[0], index_, tag());
   }
 
   std::string toString() const override {
@@ -438,7 +450,7 @@ class DereferenceTypedExpr : public ITypedExpr {
 
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<DereferenceTypedExpr>(
-        type(), std::move(inputs[0]), index_);
+        type(), std::move(inputs[0]), index_, tag());
   }
 
   const uint32_t index_;
@@ -453,13 +465,14 @@ class ConcatTypedExpr : public ITypedExpr {
 
   ConcatTypedExpr(
       const std::vector<std::string>& names,
-      const std::vector<TypedExprPtr>& inputs);
+      const std::vector<TypedExprPtr>& inputs,
+      std::string tag = {});
 
   TypedExprPtr rewriteInputNames(
       const std::unordered_map<std::string, TypedExprPtr>& mapping)
       const override {
     return std::make_shared<ConcatTypedExpr>(
-        type()->asRow().names(), rewriteInputsRecursive(mapping));
+        type()->asRow().names(), rewriteInputsRecursive(mapping), tag());
   }
 
   std::string toString() const override;
@@ -497,7 +510,7 @@ class ConcatTypedExpr : public ITypedExpr {
 
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<ConcatTypedExpr>(
-        type()->asRow().names(), std::move(inputs));
+        type()->asRow().names(), std::move(inputs), tag());
   }
 };
 
@@ -507,12 +520,14 @@ class LambdaTypedExpr : public ITypedExpr {
  public:
   VELOX_DEFINE_CLASS_NAME(LambdaTypedExpr)
 
-  LambdaTypedExpr(RowTypePtr signature, TypedExprPtr body)
+  LambdaTypedExpr(RowTypePtr signature, TypedExprPtr body, std::string tag = {})
       : ITypedExpr(
             ExprKind::kLambda,
             std::make_shared<FunctionType>(
                 std::vector<TypePtr>(signature->children()),
-                body->type())),
+                body->type()),
+            {},
+            std::move(tag)),
         signature_(std::move(signature)),
         body_(std::move(body)) {}
 
@@ -589,14 +604,22 @@ class CastTypedExpr : public ITypedExpr {
   /// @param input Single input. The type of input is referred to as from-type
   /// and expected to be different from to-type.
   /// @param isTryCast Whether this expression is used for `try_cast`.
-  CastTypedExpr(const TypePtr& type, const TypedExprPtr& input, bool isTryCast)
-      : ITypedExpr{ExprKind::kCast, type, {input}}, isTryCast_(isTryCast) {}
+  /// @param tag Opaque tag. See ITypedExpr::tag().
+  CastTypedExpr(
+      const TypePtr& type,
+      const TypedExprPtr& input,
+      bool isTryCast,
+      std::string tag = {})
+      : ITypedExpr{ExprKind::kCast, type, {input}, std::move(tag)},
+        isTryCast_(isTryCast) {}
 
   CastTypedExpr(
       const TypePtr& type,
       const std::vector<TypedExprPtr>& inputs,
-      bool isTryCast)
-      : ITypedExpr{ExprKind::kCast, type, inputs}, isTryCast_(isTryCast) {
+      bool isTryCast,
+      std::string tag = {})
+      : ITypedExpr{ExprKind::kCast, type, inputs, std::move(tag)},
+        isTryCast_(isTryCast) {
     VELOX_USER_CHECK_EQ(
         1, inputs.size(), "Cast expression requires exactly one input");
   }
@@ -605,7 +628,7 @@ class CastTypedExpr : public ITypedExpr {
       const std::unordered_map<std::string, TypedExprPtr>& mapping)
       const override {
     return std::make_shared<CastTypedExpr>(
-        type(), rewriteInputsRecursive(mapping), isTryCast_);
+        type(), rewriteInputsRecursive(mapping), isTryCast_, tag());
   }
 
   std::string toString() const override;
@@ -645,7 +668,7 @@ class CastTypedExpr : public ITypedExpr {
 
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<CastTypedExpr>(
-        type(), std::move(inputs), isTryCast_);
+        type(), std::move(inputs), isTryCast_, tag());
   }
 
   // Whether this expression is used for `try_cast`. When true, Presto cast
@@ -669,10 +692,12 @@ class NullIfTypedExpr : public ITypedExpr {
   /// @param comparand The second argument to compare against.
   /// @param commonType The common supertype used to cast both inputs for
   /// comparison.
+  /// @param tag Opaque tag. See ITypedExpr::tag().
   NullIfTypedExpr(
       TypedExprPtr value,
       TypedExprPtr comparand,
-      TypePtr commonType);
+      TypePtr commonType,
+      std::string tag = {});
 
   /// Returns the common supertype used for comparison.
   const TypePtr& commonType() const {
@@ -705,7 +730,7 @@ class NullIfTypedExpr : public ITypedExpr {
 
   TypedExprPtr withInputsImpl(std::vector<TypedExprPtr> inputs) const override {
     return std::make_shared<NullIfTypedExpr>(
-        std::move(inputs[0]), std::move(inputs[1]), commonType_);
+        std::move(inputs[0]), std::move(inputs[1]), commonType_, tag());
   }
 
   // The common supertype used to cast both inputs for comparison.

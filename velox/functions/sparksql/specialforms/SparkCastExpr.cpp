@@ -35,14 +35,16 @@ exec::ExprPtr makeSparkCastExpr(
     exec::ExprPtr&& input,
     bool trackCpuUsage,
     SparkCastMode mode,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    const std::string& tag) {
   const bool isTryCast = mode != SparkCastMode::kAnsi;
   return std::make_shared<SparkCastExpr>(
       type,
       std::move(input),
       trackCpuUsage,
       isTryCast,
-      std::make_shared<SparkCastHooks>(config, mode));
+      std::make_shared<SparkCastHooks>(config, mode),
+      tag);
 }
 
 // Per-expression ANSI cast special form. Spark cast support has four special
@@ -58,7 +60,8 @@ class SparkAnsiCastCallToSpecialForm : public exec::CastCallToSpecialForm {
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override {
+      const core::QueryConfig& config,
+      const std::string& tag) override {
     VELOX_CHECK_EQ(
         compiledChildren.size(),
         1,
@@ -71,7 +74,7 @@ class SparkAnsiCastCallToSpecialForm : public exec::CastCallToSpecialForm {
         ? SparkCastMode::kAnsi
         : SparkCastMode::kLegacy;
     return makeSparkCastExpr(
-        type, std::move(compiledChildren[0]), trackCpuUsage, mode, config);
+        type, std::move(compiledChildren[0]), trackCpuUsage, mode, config, tag);
   }
 };
 
@@ -85,7 +88,8 @@ class SparkLegacyCastCallToSpecialForm : public exec::CastCallToSpecialForm {
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override {
+      const core::QueryConfig& config,
+      const std::string& tag) override {
     VELOX_CHECK_EQ(
         compiledChildren.size(),
         1,
@@ -97,7 +101,8 @@ class SparkLegacyCastCallToSpecialForm : public exec::CastCallToSpecialForm {
         std::move(compiledChildren[0]),
         trackCpuUsage,
         SparkCastMode::kLegacy,
-        config);
+        config,
+        tag);
   }
 };
 
@@ -161,7 +166,8 @@ exec::ExprPtr SparkCastCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<exec::ExprPtr>&& compiledChildren,
     bool trackCpuUsage,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    const std::string& tag) {
   VELOX_CHECK_EQ(
       compiledChildren.size(),
       1,
@@ -177,14 +183,15 @@ exec::ExprPtr SparkCastCallToSpecialForm::constructSpecialForm(
       : SparkCastMode::kLegacy;
 
   return makeSparkCastExpr(
-      type, std::move(compiledChildren[0]), trackCpuUsage, mode, config);
+      type, std::move(compiledChildren[0]), trackCpuUsage, mode, config, tag);
 }
 
 exec::ExprPtr SparkTryCastCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<exec::ExprPtr>&& compiledChildren,
     bool trackCpuUsage,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    const std::string& tag) {
   VELOX_CHECK_EQ(
       compiledChildren.size(),
       1,
@@ -196,7 +203,8 @@ exec::ExprPtr SparkTryCastCallToSpecialForm::constructSpecialForm(
       std::move(compiledChildren[0]),
       trackCpuUsage,
       SparkCastMode::kTry,
-      config);
+      config,
+      tag);
 }
 
 void registerSparkCastModeSpecialForms() {

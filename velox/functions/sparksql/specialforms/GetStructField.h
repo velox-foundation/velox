@@ -35,7 +35,8 @@ class GetStructFieldCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& args,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 
   exec::VectorFunctionMetadata metadata() const override {
     return exec::VectorFunctionMetadata{};

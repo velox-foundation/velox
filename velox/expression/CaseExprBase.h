@@ -52,7 +52,8 @@ class CaseExprBase : public SpecialForm {
       const std::vector<ExprPtr>& inputs,
       const std::string& name,
       bool hasSubject,
-      bool inputsSupportFlatNoNullsFastPath);
+      bool inputsSupportFlatNoNullsFastPath,
+      std::string tag);
 
   /// Evaluates the condition of case 'index' on 'rows' into a boolean 'result'.
   /// 'subject' is the value of the subject, or nullptr if there is no subject.

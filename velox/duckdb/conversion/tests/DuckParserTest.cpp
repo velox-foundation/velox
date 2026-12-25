@@ -29,6 +29,41 @@ std::shared_ptr<const core::IExpr> parseExpr(const std::string& exprString) {
   ParseOptions options;
   return parseExpr(exprString, options);
 }
+
+// Returns 'expr' with the tag of each node after '@', for example
+// plus@2("a"@0,"b"@4). Omits empty tags.
+std::string toTaggedString(const core::ExprPtr& expr) {
+  std::string name;
+  std::vector<core::ExprPtr> inputs;
+  for (const auto& input : expr->inputs()) {
+    if (!input->is(core::IExpr::Kind::kInput)) {
+      inputs.push_back(input);
+    }
+  }
+  if (const auto* call = expr->as<core::CallExpr>()) {
+    name = call->name();
+  } else if (const auto* field = expr->as<core::FieldAccessExpr>()) {
+    name = fmt::format("\"{}\"", field->name());
+  } else if (expr->is(core::IExpr::Kind::kCast)) {
+    name = "cast";
+  } else if (const auto* lambda = expr->as<core::LambdaExpr>()) {
+    name = "lambda";
+    inputs.push_back(lambda->body());
+  } else {
+    name = expr->dropAlias()->toString();
+  }
+  if (!expr->tag().empty()) {
+    name += "@" + expr->tag();
+  }
+  if (inputs.empty()) {
+    return name;
+  }
+  name += "(";
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    name += (i > 0 ? "," : "") + toTaggedString(inputs[i]);
+  }
+  return name + ")";
+}
 } // namespace
 
 TEST(DuckParserTest, constants) {
@@ -552,6 +587,72 @@ TEST(DuckParserTest, alias) {
       "cast(\"a\" as DOUBLE) AS a_double",
       parseExpr("cast(a AS DOUBLE) AS a_double")->toString());
   EXPECT_EQ("\"a\" AS b", parseExpr("a AS b")->toString());
+}
+
+TEST(DuckParserTest, tagWithQueryLocation) {
+  ParseOptions options;
+  options.tagWithQueryLocation = true;
+  const auto parse = [&](const std::string& sql) {
+    return toTaggedString(parseExpr(sql, options));
+  };
+
+  // Without the option there are no tags.
+  EXPECT_EQ(
+      toTaggedString(parseExpr("a + foo(b, 1)")), "plus(\"a\",foo(\"b\",1))");
+
+  // Each tag is the offset of the node in the SQL text. An operator is at the
+  // operator, a function call at its name, a column at its first character.
+  EXPECT_EQ(
+      parse("a + foo(b, 1) * c"),
+      "plus@2(\"a\"@0,multiply@14(foo@4(\"b\"@8,1),\"c\"@16))");
+  EXPECT_EQ(parse("  a BETWEEN 1 AND b"), "between@4(\"a\"@2,1,\"b\"@18)");
+  EXPECT_EQ(parse("a NOT LIKE 'x'"), "not@2(like@2(\"a\"@0,x))");
+  EXPECT_EQ(parse("a NOT IN (1, 2)"), "not@2(in@2(\"a\"@0,{1, 2}))");
+  EXPECT_EQ(parse("NOT (a > b)"), "lte@7(\"a\"@5,\"b\"@9)");
+  EXPECT_EQ(parse("-a"), "negate@0(\"a\"@1)");
+  EXPECT_EQ(parse("a || b"), "||@2(\"a\"@0,\"b\"@5)");
+  EXPECT_EQ(parse("a.b.c"), "\"c\"@0(\"b\"@0)");
+
+  // DuckDB records the location of NOT BETWEEN on the NOT only.
+  EXPECT_EQ(
+      parse("a NOT BETWEEN b AND c"),
+      "not@2(between(\"a\"@0,\"b\"@14,\"c\"@20))");
+
+  // DuckDB records no location for the expressions below, so these have no tag.
+  // Their inputs keep theirs. DuckDB turns if() into a CASE.
+  EXPECT_EQ(parse("if(a, b, c)"), "if(\"a\"@3,\"b\"@6,\"c\"@9)");
+  EXPECT_EQ(parse("cast(c AS bigint)"), "cast(\"c\"@5)");
+  EXPECT_EQ(parse("a AND b OR c"), "or(and(\"a\"@0,\"b\"@6),\"c\"@11)");
+  EXPECT_EQ(
+      parse("CASE WHEN a THEN b ELSE c END"), "if(\"a\"@10,\"b\"@17,\"c\"@24)");
+  EXPECT_EQ(parse("a IS NOT NULL"), "not(is_null(\"a\"@0))");
+  EXPECT_EQ(parse("NOT a"), "not(\"a\"@4)");
+  EXPECT_EQ(parse("coalesce(a, b)"), "coalesce(\"a\"@9,\"b\"@12)");
+  EXPECT_EQ(parse("a[b]"), "subscript(\"a\"@0,\"b\"@2)");
+  EXPECT_EQ(parse("(foo(a)).b"), "\"b\"(foo@1(\"a\"@5))");
+  EXPECT_EQ(parse("INTERVAL (a) DAY"), "to_days(cast(\"a\"@10))");
+  EXPECT_EQ(parse("ARRAY[a, 1]"), "array_constructor(\"a\"@6,1)");
+
+  // DuckDB copies the operand of IS TRUE, IS FALSE and CASE, which drops the
+  // locations inside it.
+  EXPECT_EQ(
+      parse("a + b IS TRUE"),
+      "IS NOT DISTINCT FROM(cast(plus(\"a\",\"b\")),true)");
+  EXPECT_EQ(parse("a IS NOT FALSE"), "distinct_from(cast(\"a\"),false)");
+  EXPECT_EQ(
+      parse("CASE a WHEN b THEN c ELSE d END"),
+      "if(eq(\"a\",\"b\"@12),\"c\"@19,\"d\"@26)");
+
+  EXPECT_EQ(
+      parse("transform(a, x -> x + 1)"),
+      "transform@0(\"a\"@10,lambda(plus@20(\"x\"@18,1)))");
+
+  // Aliases do not change the tag.
+  const auto aliased = parseExpr("a + b AS s", options);
+  EXPECT_EQ(aliased->tag(), "2");
+  EXPECT_EQ(aliased->dropAlias()->tag(), "2");
+  EXPECT_EQ(aliased->withAlias("t")->tag(), "2");
+  EXPECT_EQ(aliased->replaceInputs(aliased->inputs())->tag(), "2");
 }
 
 TEST(DuckParserTest, like) {

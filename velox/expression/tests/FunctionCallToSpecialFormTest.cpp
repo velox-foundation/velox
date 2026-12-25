@@ -51,11 +51,12 @@ TEST_F(FunctionCallToSpecialFormTest, andCall) {
       "and",
       BOOLEAN(),
       {std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<bool>({true})),
+           vectorMaker_.constantVector<bool>({true}), ""),
        std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<bool>({false}))},
+           vectorMaker_.constantVector<bool>({false}), "")},
       false,
-      config_);
+      config_,
+      "");
   ASSERT_EQ(typeid(*specialForm), typeid(const ConjunctExpr&));
 }
 
@@ -68,10 +69,12 @@ TEST_F(FunctionCallToSpecialFormTest, castCall) {
       "cast",
       DOUBLE(),
       {std::make_shared<ConstantExpr>(
-          vectorMaker_.constantVector<int32_t>({0}))},
+          vectorMaker_.constantVector<int32_t>({0}), "")},
       false,
-      config_);
+      config_,
+      "cast tag");
   ASSERT_EQ(typeid(*specialForm), typeid(const CastExpr&));
+  ASSERT_EQ(specialForm->tag(), "cast tag");
 }
 
 TEST_F(FunctionCallToSpecialFormTest, coalesceCall) {
@@ -84,9 +87,10 @@ TEST_F(FunctionCallToSpecialFormTest, coalesceCall) {
       "coalesce",
       INTEGER(),
       {std::make_shared<ConstantExpr>(
-          vectorMaker_.constantVector<int32_t>({0}))},
+          vectorMaker_.constantVector<int32_t>({0}), "")},
       false,
-      config_);
+      config_,
+      "");
   ASSERT_EQ(typeid(*specialForm), typeid(const CoalesceExpr&));
 }
 
@@ -101,13 +105,14 @@ TEST_F(FunctionCallToSpecialFormTest, ifCall) {
       "if",
       INTEGER(),
       {std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<bool>({true})),
+           vectorMaker_.constantVector<bool>({true}), ""),
        std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<int32_t>({0})),
+           vectorMaker_.constantVector<int32_t>({0}), ""),
        std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<int32_t>({1}))},
+           vectorMaker_.constantVector<int32_t>({1}), "")},
       false,
-      config_);
+      config_,
+      "");
   ASSERT_EQ(typeid(*specialForm), typeid(const SwitchExpr&));
 }
 
@@ -121,11 +126,12 @@ TEST_F(FunctionCallToSpecialFormTest, orCall) {
       "or",
       BOOLEAN(),
       {std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<bool>({true})),
+           vectorMaker_.constantVector<bool>({true}), ""),
        std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<bool>({false}))},
+           vectorMaker_.constantVector<bool>({false}), "")},
       false,
-      config_);
+      config_,
+      "");
   ASSERT_EQ(typeid(*specialForm), typeid(const ConjunctExpr&));
 }
 
@@ -140,17 +146,18 @@ TEST_F(FunctionCallToSpecialFormTest, switchCall) {
       "switch",
       INTEGER(),
       {std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<bool>({true})),
+           vectorMaker_.constantVector<bool>({true}), ""),
        std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<int32_t>({0})),
+           vectorMaker_.constantVector<int32_t>({0}), ""),
        std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<bool>({false})),
+           vectorMaker_.constantVector<bool>({false}), ""),
        std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<int32_t>({1})),
+           vectorMaker_.constantVector<int32_t>({1}), ""),
        std::make_shared<ConstantExpr>(
-           vectorMaker_.constantVector<int32_t>({2}))},
+           vectorMaker_.constantVector<int32_t>({2}), "")},
       false,
-      config_);
+      config_,
+      "");
   ASSERT_EQ(typeid(*specialForm), typeid(const SwitchExpr&));
 }
 
@@ -164,9 +171,10 @@ TEST_F(FunctionCallToSpecialFormTest, tryCall) {
       "try",
       INTEGER(),
       {std::make_shared<ConstantExpr>(
-          vectorMaker_.constantVector<int32_t>({0}))},
+          vectorMaker_.constantVector<int32_t>({0}), "")},
       false,
-      config_);
+      config_,
+      "");
   ASSERT_EQ(typeid(*specialForm), typeid(const TryExpr&));
 }
 
@@ -209,9 +217,10 @@ TEST_F(FunctionCallToSpecialFormTest, notASpecialForm) {
       "not_a_special_form",
       INTEGER(),
       {std::make_shared<ConstantExpr>(
-          vectorMaker_.constantVector<int32_t>({0}))},
+          vectorMaker_.constantVector<int32_t>({0}), "")},
       false,
-      config_);
+      config_,
+      "");
   ASSERT_EQ(specialForm, nullptr);
 }
 
@@ -246,11 +255,12 @@ TEST_F(FunctionCallToSpecialFormSanitizeNameTest, sanitizeName) {
         name,
         BOOLEAN(),
         {std::make_shared<ConstantExpr>(
-             vectorMaker_.constantVector<bool>({true})),
+             vectorMaker_.constantVector<bool>({true}), ""),
          std::make_shared<ConstantExpr>(
-             vectorMaker_.constantVector<bool>({false}))},
+             vectorMaker_.constantVector<bool>({false}), "")},
         false,
-        core::QueryConfig{{}});
+        core::QueryConfig{{}},
+        "");
     ASSERT_EQ(typeid(*specialForm), typeid(const ConjunctExpr&));
   };
 

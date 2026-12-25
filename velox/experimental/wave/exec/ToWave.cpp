@@ -92,8 +92,8 @@ Value CompileState::toValue(const core::FieldAccessTypedExpr& field) {
   } else {
     auto name = field.name();
     static std::vector<exec::ExprPtr> empty;
-    exec::ExprPtr newExpr =
-        std::make_shared<exec::FieldReference>(field.type(), empty, name);
+    exec::ExprPtr newExpr = std::make_shared<exec::FieldReference>(
+        field.type(), empty, name, field.tag());
     expr = newExpr.get();
     fieldToExpr_[name] = std::move(newExpr);
   }

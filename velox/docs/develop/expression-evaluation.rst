@@ -484,3 +484,48 @@ The hash is computed recursively:
   all input expressions
 
 This enables use cases like expression-based sampling and deduplication.
+
+Expression Tags
+```````````````
+
+Each expression node can carry an optional opaque tag, a string passed to the
+constructor and read with ``tag()``. The tag is const: it is set when the node
+is built and never changes. The caller that builds the plan chooses the tag,
+for example to point back to the place in the query text an expression came
+from. Velox never interprets it.
+
+The tag does not take part in ``hash()`` or ``operator==``. Expressions that
+differ only in their tags are still compiled into one Expr instance, which
+keeps the tag of the first one. ``withInputs()``, ``rewriteInputNames()`` and
+serialization keep the tag. A rewrite keeps the tag of the expression it
+replaces, for example ``split_to_map`` rewritten to
+``$internal$split_to_map``.
+
+``ExprCompiler`` passes the tag of each ``ITypedExpr`` to the constructor of
+the ``Expr`` it compiles it into. Special forms, such as ``CAST``, ``IF`` and
+``AND``, get it as the last argument of
+``FunctionCallToSpecialForm::constructSpecialForm()``.
+
+When evaluation of a tagged expression fails, the error reports the tag in
+``ExpressionExceptionProperties::tag``, next to ``functionName`` and
+``expression``. The error reports the tag of the innermost expression that
+throws, never that of an enclosing expression. If the expression that throws
+has no tag, the error has no tag either, even when an enclosing expression has
+one. A cast to the type of its input compiles to the input, so an error there
+reports the tag of the input.
+
+The untyped ``core::IExpr`` carries a tag as well, and
+``Expressions::inferTypes()`` copies it to the ``ITypedExpr`` it builds. With
+``ParseOptions::tagWithQueryLocation`` the DuckDB SQL parser tags each
+expression whose location DuckDB records with its 0-based byte offset in the SQL
+text. For example, in ``c0 + c0 % c1`` the ``%`` is tagged ``8``, so a division
+by zero there reports tag ``8``. DuckDB records the location of column
+references, function calls other than ``if()``, and arithmetic, comparison,
+string concatenation, ``LIKE``, ``BETWEEN`` and ``IN`` operators. In
+``NOT BETWEEN`` only the ``NOT`` has one. Other expressions get no tag, for
+example constants, casts, ``AND``, ``OR``, standalone ``NOT``, ``CASE``,
+``COALESCE``, ``IS NULL``, ``IS TRUE``, ``INTERVAL``, ``ARRAY[...]``, subscripts
+(``a[i]``), field access on an expression (``(f(a)).b``) and lambdas. The error
+for an out-of-bounds ``a[i]`` has no tag. DuckDB also drops the locations inside
+``x`` in ``x IS [NOT] TRUE``, ``x IS [NOT] FALSE`` and ``CASE x WHEN ... END``,
+so nothing in ``x`` gets a tag.

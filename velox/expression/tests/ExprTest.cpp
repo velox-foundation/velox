@@ -33,6 +33,7 @@
 #include "velox/expression/ConjunctExpr.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
+#include "velox/expression/ExpressionExceptionProperties.h"
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/SwitchExpr.h"
 #include "velox/functions/Udf.h"
@@ -3050,6 +3051,125 @@ TEST_P(ParameterizedExprTest, sharedExceptionContext) {
   }
 }
 
+// The error reports the tag of the expression that throws. The SQL parser
+// tags each expression with its offset in the SQL text.
+TEST_P(ParameterizedExprTest, exceptionTag) {
+  const auto data = makeRowVector({
+      makeFlatVector<int64_t>({1, 2, 3}),
+      makeFlatVector<int64_t>({0, 0, 0}),
+      makeFlatVector<std::string>({"1", "x", "3"}),
+  });
+  const auto rowType = asRowType(data->type());
+
+  const auto assertErrorTag = [&](exec::ExprSet& exprSet,
+                                  const std::string& expectedTag) {
+    ASSERT_VELOX_EXCEPTION(
+        evaluate(&exprSet, data), [&](const VeloxException& e) {
+          const auto* properties =
+              dynamic_cast<const ExpressionExceptionProperties*>(
+                  e.properties().get());
+          ASSERT_NE(properties, nullptr);
+          ASSERT_EQ(properties->tag, expectedTag);
+        });
+  };
+
+  // With constant folding the optimizer rewrites the expression before
+  // compilation. Without it the compiler sees the expression as is.
+  const auto assertExprErrorTag = [&](const core::TypedExprPtr& expr,
+                                      const std::string& expectedTag) {
+    for (const bool enableConstantFolding : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, enableConstantFolding: {}",
+              expr->toString(),
+              enableConstantFolding));
+      exec::ExprSet exprSet({expr}, execCtx_.get(), enableConstantFolding);
+      assertErrorTag(exprSet, expectedTag);
+    }
+  };
+
+  const auto assertSqlErrorTag = [&](const std::string& sql,
+                                     const std::string& expectedTag) {
+    SCOPED_TRACE(sql);
+    assertExprErrorTag(parseExpression(sql, rowType), expectedTag);
+  };
+
+  // c0 % c1 fails on every row: c1 is 0. Without the option there is no tag.
+  assertSqlErrorTag("c0 % c1", "");
+
+  options_.tagWithQueryLocation = true;
+
+  // Top-level and nested expressions. The tag is the one of the expression
+  // that throws, not of its parent.
+  assertSqlErrorTag("c0 % c1", "3");
+  assertSqlErrorTag("c0 + c0 % c1", "8");
+  assertSqlErrorTag("abs(c0 % c1)", "7");
+
+  // With constant folding, (1 - 1) folds to 0 and the optimizer rebuilds the
+  // mod over it, which keeps the tag.
+  assertSqlErrorTag("c0 % (1 - 1)", "3");
+
+  // Special forms get the tag through constructSpecialForm().
+  {
+    exec::ExprSet exprSet(
+        {parseExpression("try(c0 % c1)", rowType)}, execCtx_.get());
+    ASSERT_EQ(exprSet.exprs()[0]->name(), "try");
+    ASSERT_EQ(exprSet.exprs()[0]->tag(), "0");
+  }
+  assertSqlErrorTag("if(c0 > 0, c0 % c1, 0)", "14");
+  assertSqlErrorTag("coalesce(c0 % c1, 1)", "12");
+  assertSqlErrorTag("c0 > 0 AND c0 % c1 > 0", "14");
+
+  // Lambda bodies.
+  assertSqlErrorTag("transform(array[c0], x -> x % c1)", "28");
+
+  // DuckDB records no location for casts, so a cast parsed from SQL has no
+  // tag. A cast to the type of its input compiles to the input, which keeps
+  // its own tag.
+  assertSqlErrorTag("cast(c2 AS bigint)", "");
+  assertSqlErrorTag("cast(c0 % c1 AS bigint)", "8");
+
+  // An expression without a tag does not report the tag of its parent.
+  assertSqlErrorTag("abs(cast(c2 AS bigint))", "");
+  assertSqlErrorTag("abs((array[c0])[2])", "");
+
+  // A cast that fails reports its own tag.
+  const auto c2 = parseExpression("c2", rowType);
+  assertExprErrorTag(
+      std::make_shared<core::CastTypedExpr>(BIGINT(), c2, false, "cast"),
+      "cast");
+  assertExprErrorTag(
+      std::make_shared<core::CallTypedExpr>(
+          BIGINT(),
+          "plus",
+          parseExpression("c0", rowType),
+          std::make_shared<core::CastTypedExpr>(BIGINT(), c2, false, "cast")),
+      "cast");
+
+  // A rewrite keeps the tag of the expression it replaces: constant folding
+  // rewrites split_to_map with a lambda to $internal$split_to_map.
+  {
+    exec::ExprSet exprSet(
+        {parseExpression(
+            "split_to_map(c2, ',', ':', (k, v1, v2) -> v1)", rowType)},
+        execCtx_.get(),
+        /*enableConstantFolding=*/true);
+    ASSERT_EQ(exprSet.exprs()[0]->name(), "$internal$split_to_map");
+    assertErrorTag(exprSet, "0");
+  }
+
+  // Expressions that differ only in their tags are compiled once. The one
+  // compiled first keeps its tag.
+  {
+    exec::ExprSet exprSet(
+        {parseExpression("c0 % c1 + c0 % c1", rowType)}, execCtx_.get());
+    const auto& inputs = exprSet.exprs()[0]->inputs();
+    ASSERT_EQ(inputs[0], inputs[1]);
+    ASSERT_EQ(inputs[0]->tag(), "3");
+    assertErrorTag(exprSet, "3");
+  }
+}
+
 TEST_P(ParameterizedExprTest, exceptionContextWithCustomOwner) {
   auto data = makeFlatVector<int32_t>({1, 2, 3});
 
@@ -5339,7 +5459,8 @@ TEST_P(ParameterizedExprTest, switchRowInputTypesAreTheSame) {
         exec::SwitchExpr(
             ROW("c0", BOOLEAN()),
             {condition->expr(0), thenBranch->expr(0), elseBranch->expr(0)},
-            false),
+            false,
+            ""),
         "Switch expression type different than then clause. "
         "Expected ROW<f1:BOOLEAN>, but got ROW<c0:BOOLEAN>.");
   }
@@ -5356,7 +5477,7 @@ TEST_P(ParameterizedExprTest, coalesceRowInputTypesAreTheSame) {
     auto expr2 = compileExpression(makeRow("f1"), {});
     VELOX_ASSERT_THROW(
         exec::CoalesceExpr(
-            ROW("c0", BOOLEAN()), {expr1->expr(0), expr2->expr(0)}, false),
+            ROW("c0", BOOLEAN()), {expr1->expr(0), expr2->expr(0)}, false, ""),
         "Coalesce expression type different than its inputs. "
         "Expected ROW<f1:BOOLEAN>, but got ROW<c0:BOOLEAN>.");
   }

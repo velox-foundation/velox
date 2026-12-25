@@ -62,7 +62,8 @@ class AtTimeZoneCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 
   /// Deterministic with default null behavior, like every implementation the
   /// form creates.

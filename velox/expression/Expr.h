@@ -134,21 +134,25 @@ VELOX_DECLARE_ENUM_NAME(SpecialFormKind);
 // An executable expression.
 class Expr {
  public:
+  /// @param tag Tag of the typed expression this is compiled from. See tag().
   Expr(
       TypePtr type,
       std::vector<std::shared_ptr<Expr>>&& inputs,
       std::string name,
       std::optional<SpecialFormKind> specialFormKind,
       bool supportsFlatNoNullsFastPath,
-      bool trackCpuUsage)
+      bool trackCpuUsage,
+      std::string tag)
       : type_(std::move(type)),
         inputs_(std::move(inputs)),
         name_(std::move(name)),
+        tag_(std::move(tag)),
         vectorFunction_(nullptr),
         specialFormKind_{specialFormKind},
         supportsFlatNoNullsFastPath_{supportsFlatNoNullsFastPath},
         trackCpuUsage_{trackCpuUsage} {}
 
+  /// @param tag Tag of the typed expression this is compiled from. See tag().
   Expr(
       TypePtr type,
       std::vector<std::shared_ptr<Expr>>&& inputs,
@@ -156,6 +160,7 @@ class Expr {
       VectorFunctionMetadata metadata,
       std::string name,
       bool trackCpuUsage,
+      std::string tag,
       std::vector<VectorFunctionListeners> listeners = {});
 
   virtual ~Expr() = default;
@@ -349,6 +354,12 @@ class Expr {
 
   void setMultiplyReferenced() {
     isMultiplyReferenced_ = true;
+  }
+
+  /// The tag of the typed expression this was compiled from. Empty when none.
+  /// See core::ITypedExpr::tag().
+  const std::string& tag() const {
+    return tag_;
   }
 
   std::vector<common::Subfield> extractSubfields() const;
@@ -705,6 +716,7 @@ class Expr {
   const TypePtr type_;
   const std::vector<std::shared_ptr<Expr>> inputs_;
   const std::string name_;
+  const std::string tag_;
   const std::shared_ptr<VectorFunction> vectorFunction_;
   const VectorFunctionMetadata vectorFunctionMetadata_;
   const std::optional<SpecialFormKind> specialFormKind_;

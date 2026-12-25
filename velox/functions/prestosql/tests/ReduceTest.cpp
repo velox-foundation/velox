@@ -15,6 +15,7 @@
  */
 #include "velox/common/base/ConcurrentRuntimeStatWriter.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/expression/ExprRewriteRegistry.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 
 namespace facebook::velox {
@@ -325,6 +326,48 @@ TEST_F(ReduceTest, rewrites) {
     SCOPED_TRACE("if");
     testReduceRewrite(input, "if(x % 2 = 0, s + 1, s)");
   }
+}
+
+// The expressions that replace 'reduce' take its tag. The inputs that are kept
+// keep their own tags.
+TEST_F(ReduceTest, rewriteTag) {
+  options_.tagWithQueryLocation = true;
+  const auto rowType = ROW({{"c0", ARRAY(BIGINT())}, {"c1", BIGINT()}});
+
+  const auto rewrite = [&](const std::string& sql) {
+    return expression::ExprRewriteRegistry::instance().rewrite(
+        makeTypedExpr(sql, rowType));
+  };
+
+  // reduce(c0, c1, (s, x) -> s + x - 1, s -> s) is rewritten to
+  // plus(c1, cast(array_sum_propagate_element_null(
+  //     transform(c0, x -> x - 1)))).
+  const auto plus = rewrite("reduce(c0, c1, (s, x) -> s + x - 1, s -> s)");
+  ASSERT_TRUE(plus->isCallKind());
+  ASSERT_EQ(plus->asUnchecked<core::CallTypedExpr>()->name(), "plus");
+  const auto& cast = plus->inputs()[1];
+  ASSERT_TRUE(cast->isCastKind());
+  const auto& arraySum = cast->inputs()[0];
+  ASSERT_EQ(
+      arraySum->asUnchecked<core::CallTypedExpr>()->name(),
+      "array_sum_propagate_element_null");
+  const auto& transform = arraySum->inputs()[0];
+  ASSERT_EQ(transform->asUnchecked<core::CallTypedExpr>()->name(), "transform");
+  const auto& lambda = transform->inputs()[1];
+  ASSERT_TRUE(lambda->isLambdaKind());
+  for (const auto& expr : {plus, cast, arraySum, transform, lambda}) {
+    SCOPED_TRACE(expr->toString());
+    EXPECT_EQ(expr->tag(), "0");
+  }
+
+  // 'c0' and 'c1' keep their tags. The minus that replaces 's + x - 1' takes
+  // its tag, the offset of '-'. 'x' keeps its tag.
+  EXPECT_EQ(transform->inputs()[0]->tag(), "7");
+  EXPECT_EQ(plus->inputs()[0]->tag(), "11");
+  const auto& minus = lambda->asUnchecked<core::LambdaTypedExpr>()->body();
+  ASSERT_EQ(minus->asUnchecked<core::CallTypedExpr>()->name(), "minus");
+  EXPECT_EQ(minus->tag(), "31");
+  EXPECT_EQ(minus->inputs()[0]->tag(), "29");
 }
 
 } // namespace

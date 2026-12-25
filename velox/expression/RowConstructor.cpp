@@ -30,7 +30,8 @@ ExprPtr RowConstructorCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool trackCpuUsage,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    const std::string& tag) {
   auto [function, metadata] = vectorFunctionFactories().withRLock(
       [&config](auto& functionMap) -> std::pair<
                                        std::shared_ptr<VectorFunction>,
@@ -53,7 +54,8 @@ ExprPtr RowConstructorCallToSpecialForm::constructSpecialForm(
       function,
       metadata,
       expression::kRowConstructor,
-      trackCpuUsage);
+      trackCpuUsage,
+      tag);
 }
 
 // Calls run the registered row_constructor vector function, so its metadata

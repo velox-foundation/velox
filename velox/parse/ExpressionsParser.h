@@ -39,6 +39,21 @@ struct ParseOptions {
   // When true, corrects this default.
   bool correctWindowFrameDefault = false;
 
+  /// When true, sets the tag of each expression whose location DuckDB records
+  /// to its 0-based byte offset in the SQL text, for example "2" for '+' in
+  /// "a + b". Errors raised while evaluating the expression report the tag in
+  /// ExpressionExceptionProperties::tag. DuckDB records the location of column
+  /// references, function calls other than if(), and arithmetic, comparison,
+  /// string concatenation, LIKE, BETWEEN and IN operators. In NOT BETWEEN only
+  /// the NOT has one. Other expressions get no tag, for example constants,
+  /// casts, AND, OR, standalone NOT, CASE, COALESCE, IS NULL, IS TRUE,
+  /// INTERVAL, ARRAY[...], subscripts (a[i]), field access on an expression
+  /// ((f(a)).b) and lambdas. The error for an out-of-bounds a[i] has no tag.
+  /// DuckDB also drops the locations inside x in x IS [NOT] TRUE,
+  /// x IS [NOT] FALSE and CASE x WHEN ... END, so nothing in x gets a tag. See
+  /// core::IExpr::tag().
+  bool tagWithQueryLocation = false;
+
   /// SQL functions could be registered with different prefixes by the user.
   /// This parameter is the registered prefix of presto or spark functions,
   /// which helps generate the correct Velox expression.

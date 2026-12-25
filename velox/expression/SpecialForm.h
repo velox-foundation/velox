@@ -27,14 +27,16 @@ class SpecialForm : public Expr {
       std::vector<ExprPtr> inputs,
       const std::string& name,
       bool supportsFlatNoNullsFastPath,
-      bool trackCpuUsage)
+      bool trackCpuUsage,
+      std::string tag)
       : Expr(
             std::move(type),
             std::move(inputs),
             name,
             kind,
             supportsFlatNoNullsFastPath,
-            trackCpuUsage) {}
+            trackCpuUsage,
+            std::move(tag)) {}
 
   // This is safe to call only after all metadata is computed for input
   // expressions.

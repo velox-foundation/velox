@@ -24,14 +24,15 @@ namespace facebook::velox::exec {
 class TryExpr : public SpecialForm {
  public:
   /// Try expression adds nulls, hence, doesn't support flat-no-nulls fast path.
-  TryExpr(TypePtr type, ExprPtr&& input)
+  TryExpr(TypePtr type, ExprPtr&& input, std::string tag)
       : SpecialForm(
             SpecialFormKind::kTry,
             std::move(type),
             {std::move(input)},
             expression::kTry,
             false /* supportsFlatNoNullsFastPath */,
-            false /* trackCpuUsage */) {}
+            false /* trackCpuUsage */,
+            std::move(tag)) {}
 
   void evalSpecialForm(
       const SelectivityVector& rows,
@@ -64,7 +65,8 @@ class TryCallToSpecialForm : public FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadata{};

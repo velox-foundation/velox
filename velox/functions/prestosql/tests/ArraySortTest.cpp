@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/expression/ExprRewriteRegistry.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/Registerer.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
@@ -597,6 +598,42 @@ TEST_F(ArraySortTest, lambda) {
   testDesc(
       "array_sort",
       "(x, y) -> if(length(x) < length(y), 1, if(length(x) = length(y), 0, -1))");
+}
+
+// The rewrite keeps the tags of the call, the lambda and the expression it
+// sorts by.
+TEST_F(ArraySortTest, rewriteTag) {
+  options_.tagWithQueryLocation = true;
+  const auto call = makeTypedExpr(
+      "array_sort(c0, (x, y) -> if(length(x) < length(y), -1, "
+      "if(length(x) > length(y), 1, 0)))",
+      ROW("c0", ARRAY(VARCHAR())));
+
+  // DuckDB records no location for lambdas. Give the lambda a tag.
+  const auto* lambda = call->inputs()[1]->asUnchecked<core::LambdaTypedExpr>();
+  const auto tagged = std::make_shared<core::CallTypedExpr>(
+      call->type(),
+      std::vector<core::TypedExprPtr>{
+          call->inputs()[0],
+          std::make_shared<core::LambdaTypedExpr>(
+              lambda->signature(), lambda->body(), "lambda")},
+      call->asUnchecked<core::CallTypedExpr>()->name(),
+      call->tag());
+
+  // array_sort(c0, (x, y) -> ...) is rewritten to
+  // array_sort(c0, x -> length(x)).
+  const auto rewritten =
+      expression::ExprRewriteRegistry::instance().rewrite(tagged);
+  ASSERT_NE(rewritten, tagged);
+  ASSERT_EQ(
+      rewritten->asUnchecked<core::CallTypedExpr>()->name(), "array_sort");
+  EXPECT_EQ(rewritten->tag(), "0");
+  EXPECT_EQ(rewritten->inputs()[0]->tag(), "11");
+  const auto* newLambda =
+      rewritten->inputs()[1]->asUnchecked<core::LambdaTypedExpr>();
+  ASSERT_EQ(newLambda->signature()->size(), 1);
+  EXPECT_EQ(newLambda->tag(), "lambda");
+  EXPECT_EQ(newLambda->body()->tag(), "28");
 }
 
 TEST_F(ArraySortTest, unsupporteLambda) {

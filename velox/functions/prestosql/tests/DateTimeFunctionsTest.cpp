@@ -310,8 +310,10 @@ TEST_F(DateTimeFunctionsTest, atTimezoneSignatures) {
 
 TEST_F(DateTimeFunctionsTest, atTimezoneResultTypeMismatch) {
   std::vector<exec::ExprPtr> inputs{
-      std::make_shared<exec::ConstantExpr>(makeConstant(Timestamp(0, 0), 1)),
-      std::make_shared<exec::ConstantExpr>(makeConstant<StringView>("UTC", 1)),
+      std::make_shared<exec::ConstantExpr>(
+          makeConstant(Timestamp(0, 0), 1), ""),
+      std::make_shared<exec::ConstantExpr>(
+          makeConstant<StringView>("UTC", 1), ""),
   };
   VELOX_ASSERT_THROW(
       exec::constructSpecialForm(
@@ -319,7 +321,8 @@ TEST_F(DateTimeFunctionsTest, atTimezoneResultTypeMismatch) {
           TIMESTAMP_WITH_TIME_ZONE(),
           std::move(inputs),
           false,
-          queryCtx_->queryConfig()),
+          queryCtx_->queryConfig(),
+          ""),
       "AT TIME ZONE return type must match its input types: "
       "TIMESTAMP WITH TIME ZONE vs. TIMESTAMP for "
       "session_at_timezone(TIMESTAMP, VARCHAR)");
@@ -327,7 +330,7 @@ TEST_F(DateTimeFunctionsTest, atTimezoneResultTypeMismatch) {
 
 TEST_F(DateTimeFunctionsTest, atTimezoneInputCount) {
   auto child = std::make_shared<exec::ConstantExpr>(
-      vectorMaker_.constantVector<int32_t>({0}));
+      vectorMaker_.constantVector<int32_t>({0}), "");
   for (const auto numInputs : {0, 1, 3}) {
     SCOPED_TRACE(numInputs);
     VELOX_ASSERT_THROW(
@@ -340,7 +343,8 @@ TEST_F(DateTimeFunctionsTest, atTimezoneInputCount) {
             TIMESTAMP_WITH_TIME_ZONE(),
             std::vector<exec::ExprPtr>(numInputs, child),
             false,
-            queryCtx_->queryConfig()),
+            queryCtx_->queryConfig(),
+            ""),
         "AT TIME ZONE must have exactly two inputs");
   }
 }

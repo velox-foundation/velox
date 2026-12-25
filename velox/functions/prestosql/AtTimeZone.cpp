@@ -162,7 +162,8 @@ exec::ExprPtr AtTimeZoneCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<exec::ExprPtr>&& compiledChildren,
     bool trackCpuUsage,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    const std::string& tag) {
   VELOX_USER_CHECK_EQ(
       compiledChildren.size(), 2, "AT TIME ZONE must have exactly two inputs");
 
@@ -194,6 +195,7 @@ exec::ExprPtr AtTimeZoneCallToSpecialForm::constructSpecialForm(
       functionMetadata,
       name_,
       trackCpuUsage,
+      tag,
       exec::createVectorFunctionListeners(name_, functionMetadata, config));
 }
 

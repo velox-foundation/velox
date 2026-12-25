@@ -2007,7 +2007,8 @@ exec::ExprPtr FromJsonCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<exec::ExprPtr>&& args,
     bool trackCpuUsage,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    const std::string& tag) {
   VELOX_USER_CHECK_EQ(args.size(), 1, "from_json expects one argument.");
   VELOX_USER_CHECK_EQ(
       args[0]->type()->kind(),
@@ -2026,6 +2027,6 @@ exec::ExprPtr FromJsonCallToSpecialForm::constructSpecialForm(
   }
 
   return std::make_shared<exec::Expr>(
-      type, std::move(args), func, metadata(), kFromJson, trackCpuUsage);
+      type, std::move(args), func, metadata(), kFromJson, trackCpuUsage, tag);
 }
 } // namespace facebook::velox::functions::sparksql

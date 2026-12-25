@@ -133,8 +133,10 @@ TypePtr resolveTypeImpl(
   return Expressions::getResolverHook()(inputs, expr, nullOnFailure);
 }
 
+// Returns an implicit cast of 'input' to 'type'. The cast takes the tag of
+// 'input'.
 CastTypedExprPtr makeTypedCast(const TypePtr& type, const TypedExprPtr& input) {
-  return std::make_shared<CastTypedExpr>(type, input, false);
+  return std::make_shared<CastTypedExpr>(type, input, false, input->tag());
 }
 
 std::vector<TypePtr> implicitCastTargets(const TypePtr& type) {
@@ -196,7 +198,7 @@ TypedExprPtr adjustLastNArguments(
   auto type = resolveTypeImpl(inputs, expr, true /*nullOnFailure*/);
   if (type != nullptr) {
     return std::make_shared<CallTypedExpr>(
-        type, inputs, std::string{expr->name()});
+        type, inputs, std::string{expr->name()}, expr->tag());
   }
 
   if (n == 0) {
@@ -231,7 +233,8 @@ TypedExprPtr createWithImplicitCast(
     return adjusted;
   }
   auto type = resolveTypeImpl(inputs, expr, /*nullOnFailure=*/false);
-  return std::make_shared<CallTypedExpr>(type, inputs, expr->name());
+  return std::make_shared<CallTypedExpr>(
+      type, inputs, expr->name(), expr->tag());
 }
 
 bool isLambdaArgument(
@@ -293,7 +296,7 @@ TypedExprPtr Expressions::inferTypes(
               ->name();
       auto rowType = asRowType(ccInputRow->type());
       return std::make_shared<ConstantTypedExpr>(
-          ccInputRow->childAt(rowType->getChildIdx(name)));
+          ccInputRow->childAt(rowType->getChildIdx(name)), expr->tag());
     }
   }
 
@@ -317,10 +320,13 @@ TypedExprPtr Expressions::inferTypes(
     auto childIndex = row.getChildIdx(fae->name());
     if (fae->isRootColumn()) {
       return std::make_shared<FieldAccessTypedExpr>(
-          input->childAt(childIndex), children.at(0), std::string{fae->name()});
+          input->childAt(childIndex),
+          children.at(0),
+          std::string{fae->name()},
+          fae->tag());
     } else {
       return std::make_shared<DereferenceTypedExpr>(
-          input->childAt(childIndex), children.at(0), childIndex);
+          input->childAt(childIndex), children.at(0), childIndex, fae->tag());
     }
   }
 
@@ -335,19 +341,19 @@ TypedExprPtr Expressions::inferTypes(
   if (auto constant = std::dynamic_pointer_cast<const ConstantExpr>(expr)) {
     if (constant->type()->isPrimitiveType() || constant->value().isNull()) {
       return std::make_shared<ConstantTypedExpr>(
-          constant->type(), constant->value());
+          constant->type(), constant->value(), constant->tag());
     }
 
     VELOX_CHECK_NOT_NULL(
         pool, "parsing complex literals requires a memory pool");
     auto constantVector = BaseVector::createConstant(
         constant->type(), constant->value(), 1, pool);
-    return std::make_shared<ConstantTypedExpr>(constantVector);
+    return std::make_shared<ConstantTypedExpr>(constantVector, constant->tag());
   }
 
   if (auto cast = std::dynamic_pointer_cast<const CastExpr>(expr)) {
     return std::make_shared<CastTypedExpr>(
-        cast->type(), std::move(children), cast->isTryCast());
+        cast->type(), std::move(children), cast->isTryCast(), cast->tag());
   }
 
   if (auto alreadyTyped = std::dynamic_pointer_cast<const ITypedExpr>(expr)) {
@@ -388,7 +394,9 @@ TypedExprPtr Expressions::resolveLambdaExpr(
   auto lambdaRow = ROW(std::move(names), std::move(types));
 
   return std::make_shared<LambdaTypedExpr>(
-      signature, inferTypes(body, lambdaRow, pool, complexConstants));
+      signature,
+      inferTypes(body, lambdaRow, pool, complexConstants),
+      lambdaExpr->tag());
 }
 
 namespace {

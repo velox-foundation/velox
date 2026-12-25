@@ -450,7 +450,8 @@ ExprPtr ConjunctCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool /* trackCpuUsage */,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    const std::string& tag) {
   bool inputsSupportFlatNoNullsFastPath =
       Expr::allSupportFlatNoNullsFastPath(compiledChildren);
 
@@ -458,7 +459,8 @@ ExprPtr ConjunctCallToSpecialForm::constructSpecialForm(
       type,
       std::move(compiledChildren),
       isAnd_,
-      inputsSupportFlatNoNullsFastPath);
+      inputsSupportFlatNoNullsFastPath,
+      tag);
 }
 
 SpecialFormSignatures ConjunctCallToSpecialForm::signatures() const {

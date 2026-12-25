@@ -726,7 +726,8 @@ class MetadataCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       const TypePtr& /*type*/,
       std::vector<exec::ExprPtr>&& /*compiledChildren*/,
       bool /*trackCpuUsage*/,
-      const core::QueryConfig& /*config*/) override {
+      const core::QueryConfig& /*config*/,
+      const std::string& /*tag*/) override {
     VELOX_UNREACHABLE();
   }
 

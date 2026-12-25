@@ -28,13 +28,15 @@ class SparkCastExpr : public exec::CastExpr {
       exec::ExprPtr&& input,
       bool trackCpuUsage,
       bool isTryCast,
-      std::shared_ptr<exec::CastHooks> hooks)
+      std::shared_ptr<exec::CastHooks> hooks,
+      std::string tag)
       : exec::CastExpr(
             std::move(type),
             std::move(input),
             trackCpuUsage,
             isTryCast,
-            std::move(hooks)) {}
+            std::move(hooks),
+            std::move(tag)) {}
 };
 
 class SparkCastCallToSpecialForm : public exec::CastCallToSpecialForm {
@@ -43,7 +45,8 @@ class SparkCastCallToSpecialForm : public exec::CastCallToSpecialForm {
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 
   /// Determines if ANSI mode is supported for casting from fromType to toType.
   /// TODO: Remove this function once all cast operations support ANSI mode.
@@ -59,7 +62,8 @@ class SparkTryCastCallToSpecialForm : public exec::TryCastCallToSpecialForm {
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 };
 
 /// Registers private Spark cast special forms for integrations that translate

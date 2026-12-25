@@ -33,7 +33,8 @@ class NullIfExpr : public SpecialForm {
   NullIfExpr(
       std::vector<ExprPtr>&& inputs,
       std::shared_ptr<CastExpr> castExpr,
-      bool trackCpuUsage);
+      bool trackCpuUsage,
+      std::string tag);
 
   /// Creates a NullIfExpr, building a CastExpr with proper hooks when input
   /// types differ from commonType.
@@ -41,7 +42,8 @@ class NullIfExpr : public SpecialForm {
       std::vector<ExprPtr>&& inputs,
       const TypePtr& commonType,
       bool trackCpuUsage,
-      const core::QueryConfig& config);
+      const core::QueryConfig& config,
+      const std::string& tag);
 
   void evalSpecialForm(
       const SelectivityVector& rows,

@@ -1108,7 +1108,7 @@ bool CompileState::tryPlanOperator(
                 std::dynamic_pointer_cast<const core::ConstantTypedExpr>(
                     expr)) {
           auto expr = std::make_shared<exec::ConstantExpr>(
-              literal->toConstantVector(pool_));
+              literal->toConstantVector(pool_), literal->tag());
           args.push_back(exprToOperand(*expr, &topScope_));
         } else {
           VELOX_FAIL("Bad arg to aggregation");

@@ -193,13 +193,14 @@ ExprPtr getSpecialForm(
     const std::string& name,
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
-    bool trackCpuUsage) {
+    bool trackCpuUsage,
+    const std::string& tag) {
   // If we just check the output of constructSpecialForm we'll have moved
   // compiledChildren, and if the function isn't a special form we'll still need
   // compiledChildren. Splitting the check in two avoids this use after move.
   if (isFunctionCallToSpecialFormRegistered(name)) {
     return constructSpecialForm(
-        name, type, std::move(compiledChildren), trackCpuUsage, config);
+        name, type, std::move(compiledChildren), trackCpuUsage, config, tag);
   }
 
   return nullptr;
@@ -242,7 +243,7 @@ std::shared_ptr<Expr> compileLambda(
     if (!reference) {
       auto inner = lambdaScope.captureReferences[i];
       reference = std::make_shared<FieldReference>(
-          inner->type(), std::vector<ExprPtr>{}, inner->field());
+          inner->type(), std::vector<ExprPtr>{}, inner->field(), inner->tag());
       scope->visited[expr] = reference;
     }
     captureReferences.emplace_back(
@@ -256,7 +257,8 @@ std::shared_ptr<Expr> compileLambda(
       std::move(signature),
       std::move(captureReferences),
       std::move(body),
-      ctx.queryCtx->queryConfig().exprTrackCpuUsage());
+      ctx.queryCtx->queryConfig().exprTrackCpuUsage(),
+      lambda->tag());
 }
 
 /// Returns a vector aligned with exprs vector where elements that correspond to
@@ -294,7 +296,8 @@ ExprPtr compileCall(
         resultType,
         std::move(inputs),
         trackCpuUsage,
-        ctx.queryCtx->queryConfig());
+        ctx.queryCtx->queryConfig(),
+        expr->tag());
   }
 
   std::shared_ptr<VectorFunction> vectorFunction;
@@ -372,6 +375,7 @@ ExprPtr compileCall(
       metadata,
       call->name(),
       trackCpuUsage,
+      expr->tag(),
       std::move(listeners));
 }
 
@@ -384,6 +388,7 @@ ExprPtr compileCast(
 
   const auto& resultType = expr->type();
 
+  // A cast to the input's type compiles to the input, which keeps its own tag.
   if (*resultType == *inputs[0]->type()) [[unlikely]] {
     return inputs[0];
   }
@@ -394,7 +399,8 @@ ExprPtr compileCast(
       cast->isTryCast() ? expression::kTryCast : expression::kCast,
       resultType,
       std::move(inputs),
-      trackCpuUsage);
+      trackCpuUsage,
+      expr->tag());
 }
 
 ExprPtr compileRewrittenExpression(
@@ -424,7 +430,8 @@ ExprPtr compileRewrittenExpression(
           expression::kRowConstructor,
           resultType,
           std::move(compiledInputs),
-          trackCpuUsage);
+          trackCpuUsage,
+          expr->tag());
       break;
     }
     case core::ExprKind::kCast: {
@@ -438,7 +445,8 @@ ExprPtr compileRewrittenExpression(
           std::move(compiledInputs),
           nullIf->commonType(),
           trackCpuUsage,
-          ctx.queryCtx->queryConfig());
+          ctx.queryCtx->queryConfig(),
+          expr->tag());
       break;
     }
     case core::ExprKind::kCall: {
@@ -448,7 +456,7 @@ ExprPtr compileRewrittenExpression(
     case core::ExprKind::kFieldAccess: {
       const auto* access = expr->asUnchecked<core::FieldAccessTypedExpr>();
       auto fieldReference = std::make_shared<FieldReference>(
-          expr->type(), std::move(compiledInputs), access->name());
+          expr->type(), std::move(compiledInputs), access->name(), expr->tag());
       if (access->isInputColumn()) {
         // We only want to capture references to top level fields, not struct
         // fields.
@@ -460,7 +468,10 @@ ExprPtr compileRewrittenExpression(
     case core::ExprKind::kDereference: {
       const auto* dereference = expr->asUnchecked<core::DereferenceTypedExpr>();
       result = std::make_shared<FieldReference>(
-          expr->type(), std::move(compiledInputs), dereference->index());
+          expr->type(),
+          std::move(compiledInputs),
+          dereference->index(),
+          expr->tag());
       break;
     }
     case core::ExprKind::kInput: {
@@ -478,7 +489,7 @@ ExprPtr compileRewrittenExpression(
         value = BaseVector::wrapInConstant(
             1, 0, value->wrappedVector()->slice(value->wrappedIndex(0), 1));
       }
-      result = std::make_shared<ConstantExpr>(std::move(value));
+      result = std::make_shared<ConstantExpr>(std::move(value), expr->tag());
       break;
     }
     case core::ExprKind::kLambda: {

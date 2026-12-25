@@ -163,14 +163,16 @@ LambdaExpr::LambdaExpr(
     RowTypePtr&& signature,
     std::vector<std::shared_ptr<FieldReference>>&& capture,
     std::shared_ptr<Expr>&& body,
-    bool trackCpuUsage)
+    bool trackCpuUsage,
+    std::string tag)
     : SpecialForm(
           SpecialFormKind::kLambda,
           std::move(type),
           std::vector<std::shared_ptr<Expr>>(),
           "lambda",
           false /* supportsFlatNoNullsFastPath */,
-          trackCpuUsage),
+          trackCpuUsage,
+          std::move(tag)),
       signature_(std::move(signature)),
       body_(std::move(body)),
       capture_(std::move(capture)) {

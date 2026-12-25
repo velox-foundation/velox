@@ -25,7 +25,8 @@ class CoalesceExpr : public SpecialForm {
   CoalesceExpr(
       TypePtr type,
       std::vector<ExprPtr>&& inputs,
-      bool inputsSupportFlatNoNullsFastPath);
+      bool inputsSupportFlatNoNullsFastPath,
+      std::string tag);
 
   void evalSpecialForm(
       const SelectivityVector& rows,
@@ -55,7 +56,8 @@ class CoalesceCallToSpecialForm : public FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();

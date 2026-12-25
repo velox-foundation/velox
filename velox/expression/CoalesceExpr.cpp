@@ -77,14 +77,16 @@ TypePtr resolveTypeInt(const std::vector<TypePtr>& argTypes) {
 CoalesceExpr::CoalesceExpr(
     TypePtr type,
     std::vector<ExprPtr>&& inputs,
-    bool inputsSupportFlatNoNullsFastPath)
+    bool inputsSupportFlatNoNullsFastPath,
+    std::string tag)
     : SpecialForm(
           SpecialFormKind::kCoalesce,
           std::move(type),
           std::move(inputs),
           expression::kCoalesce,
           inputsSupportFlatNoNullsFastPath,
-          false /* trackCpuUsage */) {
+          false /* trackCpuUsage */,
+          std::move(tag)) {
   std::vector<TypePtr> inputTypes;
   inputTypes.reserve(inputs_.size());
   std::transform(
@@ -159,11 +161,12 @@ ExprPtr CoalesceCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool /* trackCpuUsage */,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    const std::string& tag) {
   bool inputsSupportFlatNoNullsFastPath =
       Expr::allSupportFlatNoNullsFastPath(compiledChildren);
   return std::make_shared<CoalesceExpr>(
-      type, std::move(compiledChildren), inputsSupportFlatNoNullsFastPath);
+      type, std::move(compiledChildren), inputsSupportFlatNoNullsFastPath, tag);
 }
 
 SpecialFormSignatures CoalesceCallToSpecialForm::signatures() const {

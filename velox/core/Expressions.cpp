@@ -48,6 +48,13 @@ std::vector<TypedExprPtr> deserializeInputs(
   return inputs;
 }
 
+// Returns the tag that ITypedExpr::serializeBase() wrote, or an empty string if
+// there is none.
+std::string deserializeTag(const folly::dynamic& obj) {
+  const auto* tag = obj.get_ptr("tag");
+  return tag == nullptr ? std::string{} : tag->asString();
+}
+
 // Reads an expression through the general deserialization registry, as a new
 // expression with 'context' as its memory pool.
 std::shared_ptr<const ISerializable> deserializeExpr(
@@ -111,6 +118,9 @@ folly::dynamic ITypedExpr::serializeBase(
   folly::dynamic obj = folly::dynamic::object;
   obj["name"] = name;
   obj["type"] = type_->serialize();
+  if (!tag_.empty()) {
+    obj["tag"] = tag_;
+  }
 
   if (!inputs_.empty()) {
     folly::dynamic serializedInputs = folly::dynamic::array;
@@ -233,7 +243,8 @@ TypedExprPtr ConstantTypedExpr::create(
 
   if (obj.count("value")) {
     auto value = Variant::create(obj["value"]);
-    return std::make_shared<ConstantTypedExpr>(std::move(type), value);
+    return std::make_shared<ConstantTypedExpr>(
+        std::move(type), value, deserializeTag(obj));
   }
 
   auto encodedData = obj["valueVector"].asString();
@@ -241,7 +252,7 @@ TypedExprPtr ConstantTypedExpr::create(
   std::istringstream dataStream(serializedData);
 
   return std::make_shared<ConstantTypedExpr>(
-      restoreVector(dataStream, ctx.pool));
+      restoreVector(dataStream, ctx.pool), deserializeTag(obj));
 }
 
 // static
@@ -579,7 +590,10 @@ TypedExprPtr CallTypedExpr::create(
   auto inputs = deserializeInputs(obj, ctx);
 
   return std::make_shared<CallTypedExpr>(
-      std::move(type), std::move(inputs), obj["functionName"].asString());
+      std::move(type),
+      std::move(inputs),
+      obj["functionName"].asString(),
+      deserializeTag(obj));
 }
 
 TypedExprPtr FieldAccessTypedExpr::withInputsImpl(
@@ -591,7 +605,7 @@ TypedExprPtr FieldAccessTypedExpr::withInputsImpl(
 
   // A field access by name on an input expression.
   return std::make_shared<FieldAccessTypedExpr>(
-      type(), std::move(inputs[0]), name_);
+      type(), std::move(inputs[0]), name_, tag());
 }
 
 TypedExprPtr FieldAccessTypedExpr::rewriteInputNames(
@@ -600,7 +614,7 @@ TypedExprPtr FieldAccessTypedExpr::rewriteInputNames(
     auto it = mapping.find(name_);
     return it != mapping.end()
         ? it->second
-        : std::make_shared<FieldAccessTypedExpr>(type(), name_);
+        : std::make_shared<FieldAccessTypedExpr>(type(), name_, tag());
   }
 
   auto newInputs = rewriteInputsRecursive(mapping);
@@ -608,7 +622,8 @@ TypedExprPtr FieldAccessTypedExpr::rewriteInputNames(
   // Only rewrite name if input in InputTypedExpr. Rewrite in other
   // cases(like dereference) is unsound.
   if (!newInputs[0]->isInputKind()) {
-    return std::make_shared<FieldAccessTypedExpr>(type(), newInputs[0], name_);
+    return std::make_shared<FieldAccessTypedExpr>(
+        type(), newInputs[0], name_, tag());
   }
   auto it = mapping.find(name_);
   auto newName = name_;
@@ -618,7 +633,8 @@ TypedExprPtr FieldAccessTypedExpr::rewriteInputNames(
       newName = name->name();
     }
   }
-  return std::make_shared<FieldAccessTypedExpr>(type(), newInputs[0], newName);
+  return std::make_shared<FieldAccessTypedExpr>(
+      type(), newInputs[0], newName, tag());
 }
 
 std::string FieldAccessTypedExpr::toString() const {
@@ -665,10 +681,11 @@ TypedExprPtr FieldAccessTypedExpr::create(
   auto name = obj["fieldName"].asString();
 
   if (inputs.empty()) {
-    return std::make_shared<FieldAccessTypedExpr>(std::move(type), name);
+    return std::make_shared<FieldAccessTypedExpr>(
+        std::move(type), name, deserializeTag(obj));
   } else {
     return std::make_shared<FieldAccessTypedExpr>(
-        std::move(type), std::move(inputs[0]), name);
+        std::move(type), std::move(inputs[0]), name, deserializeTag(obj));
   }
 }
 
@@ -696,7 +713,7 @@ TypedExprPtr DereferenceTypedExpr::create(
   uint32_t index = obj["fieldIndex"].asInt();
 
   return std::make_shared<DereferenceTypedExpr>(
-      std::move(type), std::move(inputs[0]), index);
+      std::move(type), std::move(inputs[0]), index, deserializeTag(obj));
 }
 
 namespace {
@@ -716,8 +733,13 @@ TypePtr toRowType(
 
 ConcatTypedExpr::ConcatTypedExpr(
     const std::vector<std::string>& names,
-    const std::vector<TypedExprPtr>& inputs)
-    : ITypedExpr{ExprKind::kConcat, toRowType(names, inputs), inputs} {}
+    const std::vector<TypedExprPtr>& inputs,
+    std::string tag)
+    : ITypedExpr{
+          ExprKind::kConcat,
+          toRowType(names, inputs),
+          inputs,
+          std::move(tag)} {}
 
 std::string ConcatTypedExpr::toString() const {
   return toStringWithSharing();
@@ -753,7 +775,7 @@ TypedExprPtr ConcatTypedExpr::create(
   auto inputs = deserializeInputs(obj, ctx);
 
   return std::make_shared<ConcatTypedExpr>(
-      type->asRow().names(), std::move(inputs));
+      type->asRow().names(), std::move(inputs), deserializeTag(obj));
 }
 
 TypedExprPtr LambdaTypedExpr::rewriteInputNames(
@@ -764,7 +786,7 @@ TypedExprPtr LambdaTypedExpr::rewriteInputNames(
     }
   }
   return std::make_shared<LambdaTypedExpr>(
-      signature_, body_->rewriteInputNames(mapping));
+      signature_, body_->rewriteInputNames(mapping), tag());
 }
 
 void LambdaTypedExpr::accept(
@@ -790,7 +812,7 @@ TypedExprPtr LambdaTypedExpr::create(
   auto body = ITypedExpr::deserialize(obj["body"], bodyCtx);
 
   return std::make_shared<LambdaTypedExpr>(
-      asRowType(signature), std::move(body));
+      asRowType(signature), std::move(body), deserializeTag(obj));
 }
 
 std::string CastTypedExpr::toString() const {
@@ -824,21 +846,25 @@ TypedExprPtr CastTypedExpr::create(
   auto inputs = deserializeInputs(obj, ctx);
 
   return std::make_shared<CastTypedExpr>(
-      std::move(type), std::move(inputs), obj["isTryCast"].asBool());
+      std::move(type),
+      std::move(inputs),
+      obj["isTryCast"].asBool(),
+      deserializeTag(obj));
 }
 
 NullIfTypedExpr::NullIfTypedExpr(
     TypedExprPtr value,
     TypedExprPtr comparand,
-    TypePtr commonType)
-    : ITypedExpr{ExprKind::kNullIf, value->type(), {std::move(value), std::move(comparand)}},
+    TypePtr commonType,
+    std::string tag)
+    : ITypedExpr{ExprKind::kNullIf, value->type(), {std::move(value), std::move(comparand)}, std::move(tag)},
       commonType_(std::move(commonType)) {}
 
 TypedExprPtr NullIfTypedExpr::rewriteInputNames(
     const std::unordered_map<std::string, TypedExprPtr>& mapping) const {
   auto newInputs = rewriteInputsRecursive(mapping);
   return std::make_shared<NullIfTypedExpr>(
-      std::move(newInputs[0]), std::move(newInputs[1]), commonType_);
+      std::move(newInputs[0]), std::move(newInputs[1]), commonType_, tag());
 }
 
 size_t NullIfTypedExpr::localHash() const {
@@ -893,7 +919,10 @@ TypedExprPtr NullIfTypedExpr::create(
 
   VELOX_CHECK_EQ(inputs.size(), 2);
   return std::make_shared<NullIfTypedExpr>(
-      std::move(inputs[0]), std::move(inputs[1]), std::move(commonType));
+      std::move(inputs[0]),
+      std::move(inputs[1]),
+      std::move(commonType),
+      deserializeTag(obj));
 }
 
 } // namespace facebook::velox::core

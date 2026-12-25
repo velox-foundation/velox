@@ -324,16 +324,27 @@ core::TypedExprPtr toArraySum(
     default:
       return nullptr;
   }
+  // The expressions that replace 'reduce' take its tag.
+  const auto& tag = reduce.tag();
   auto lambda = std::make_shared<core::LambdaTypedExpr>(
-      ROW({inputArgs->nameOf(1)}, {inputArgs->childAt(1)}), expr);
+      ROW(inputArgs->nameOf(1), inputArgs->childAt(1)), expr, tag);
   auto transform = std::make_shared<core::CallTypedExpr>(
-      ARRAY(expr->type()), prefix + "transform", reduce.inputs()[0], lambda);
+      ARRAY(expr->type()),
+      std::vector<core::TypedExprPtr>{reduce.inputs()[0], lambda},
+      prefix + "transform",
+      tag);
   auto arraySum = std::make_shared<core::CallTypedExpr>(
-      sumType, prefix + "array_sum_propagate_element_null", transform);
-  auto cast =
-      std::make_shared<core::CastTypedExpr>(initial->type(), arraySum, false);
+      sumType,
+      std::vector<core::TypedExprPtr>{transform},
+      prefix + "array_sum_propagate_element_null",
+      tag);
+  auto cast = std::make_shared<core::CastTypedExpr>(
+      initial->type(), arraySum, false, tag);
   auto plus = std::make_shared<core::CallTypedExpr>(
-      initial->type(), prefix + "plus", initial, cast);
+      initial->type(),
+      std::vector<core::TypedExprPtr>{initial, cast},
+      prefix + "plus",
+      tag);
   VLOG(1) << "Rewrite expression: " << reduce.toString() << " => "
           << plus->toString();
   addThreadLocalRuntimeStat("numReduceRewrite", RuntimeCounter(1));
@@ -389,7 +400,10 @@ core::TypedExprPtr rewriteReduce(
       return nullptr;
     }
     auto minus = std::make_shared<core::CallTypedExpr>(
-        fx->type(), prefix + "minus", fx, inputBody->inputs()[1]);
+        fx->type(),
+        std::vector<core::TypedExprPtr>{fx, inputBody->inputs()[1]},
+        prefix + "minus",
+        inputBody->tag());
     return toArraySum(prefix, *reduce, inputArgs, minus);
   } else if (
       inputBody->name() == expression::kIf && inputBody->inputs().size() == 3) {
@@ -404,7 +418,10 @@ core::TypedExprPtr rewriteReduce(
       return nullptr;
     }
     auto ifExpr = std::make_shared<core::CallTypedExpr>(
-        fx->type(), expression::kIf, inputBody->inputs()[0], fx, gx);
+        fx->type(),
+        std::vector<core::TypedExprPtr>{inputBody->inputs()[0], fx, gx},
+        expression::kIf,
+        inputBody->tag());
     return toArraySum(prefix, *reduce, inputArgs, ifExpr);
   }
   return nullptr;

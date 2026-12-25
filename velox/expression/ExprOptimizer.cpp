@@ -39,7 +39,7 @@ core::TypedExprPtr tryConstantFold(
   try {
     if (auto results =
             exec::tryEvaluateConstantExpression(expr, pool, queryCtx, false)) {
-      return std::make_shared<core::ConstantTypedExpr>(results);
+      return std::make_shared<core::ConstantTypedExpr>(results, expr->tag());
     }
   } catch (VeloxUserError& e) {
     if (makeFailExpr != nullptr) {
@@ -75,7 +75,7 @@ core::TypedExprPtr optimizeInputs(
       return expr;
     }
     return std::make_shared<core::LambdaTypedExpr>(
-        lambdaExpr->signature(), std::move(foldedBody));
+        lambdaExpr->signature(), std::move(foldedBody), lambdaExpr->tag());
   }
 
   // Optimize every input.

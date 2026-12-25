@@ -41,7 +41,8 @@ class SwitchExpr : public CaseExprBase {
   SwitchExpr(
       TypePtr type,
       const std::vector<ExprPtr>& inputs,
-      bool inputsSupportFlatNoNullsFastPath);
+      bool inputsSupportFlatNoNullsFastPath,
+      std::string tag);
 
  private:
   void evalCondition(
@@ -69,7 +70,8 @@ class SwitchCallToSpecialForm : public FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();

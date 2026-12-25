@@ -133,10 +133,12 @@ Expr::Expr(
     VectorFunctionMetadata metadata,
     std::string name,
     bool trackCpuUsage,
+    std::string tag,
     std::vector<VectorFunctionListeners> listeners)
     : type_(std::move(type)),
       inputs_(std::move(inputs)),
       name_(std::move(name)),
+      tag_(std::move(tag)),
       vectorFunction_(std::move(vectorFunction)),
       vectorFunctionMetadata_{std::move(metadata)},
       specialFormKind_{std::nullopt},
@@ -749,7 +751,7 @@ std::string onException(VeloxException::Type /*exceptionType*/, void* arg) {
 }
 
 // Returns typed expression error context: the owner (if any), the function
-// name, and the expression.
+// name, the expression, and its tag (if any).
 std::shared_ptr<const ExceptionContextProperties> makeExprExceptionProperties(
     const Expr* expr) {
   if (expr == nullptr) {
@@ -759,6 +761,7 @@ std::shared_ptr<const ExceptionContextProperties> makeExprExceptionProperties(
   properties->owner = expr->vectorFunctionMetadata().owner;
   properties->functionName = expr->name();
   properties->expression = expr->toString();
+  properties->tag = expr->tag();
   return properties;
 }
 

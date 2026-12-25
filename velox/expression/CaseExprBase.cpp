@@ -33,7 +33,8 @@ CaseExprBase::CaseExprBase(
     const std::vector<ExprPtr>& inputs,
     const std::string& name,
     bool hasSubject,
-    bool inputsSupportFlatNoNullsFastPath)
+    bool inputsSupportFlatNoNullsFastPath,
+    std::string tag)
     : SpecialForm(
           kind,
           std::move(type),
@@ -41,7 +42,8 @@ CaseExprBase::CaseExprBase(
           name,
           numClauses(inputs, hasSubject) % 2 == 1 &&
               inputsSupportFlatNoNullsFastPath,
-          false /* trackCpuUsage */),
+          false /* trackCpuUsage */,
+          std::move(tag)),
       hasSubject_{hasSubject},
       numCases_{numClauses(inputs, hasSubject) / 2},
       hasElseClause_{numClauses(inputs, hasSubject) % 2 == 1} {}

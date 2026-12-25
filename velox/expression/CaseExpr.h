@@ -44,7 +44,8 @@ class CaseExpr : public CaseExprBase {
   CaseExpr(
       TypePtr type,
       const std::vector<ExprPtr>& inputs,
-      bool inputsSupportFlatNoNullsFastPath);
+      bool inputsSupportFlatNoNullsFastPath,
+      std::string tag);
 
   /// Generates standard SQL CASE syntax so that the round-trip in testToSql
   /// produces an identical expression tree.  The base Expr::toSql() would emit
@@ -82,7 +83,8 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();

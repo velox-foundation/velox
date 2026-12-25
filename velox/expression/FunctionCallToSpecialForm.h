@@ -71,11 +71,14 @@ class FunctionCallToSpecialForm {
 
   /// Given the output Type, the child expresssions, and whether or not to track
   /// CPU usage, returns the SpecialForm.
+  /// @param tag Tag of the call being compiled. The returned expression must
+  /// report it from Expr::tag(). See core::ITypedExpr::tag().
   virtual ExprPtr constructSpecialForm(
       const TypePtr& type,
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) = 0;
+      const core::QueryConfig& config,
+      const std::string& tag) = 0;
 
   /// Returns the properties of a call to this form as a whole.
   /// velox::isDeterministic and velox::isDefaultNullBehavior report them for
@@ -107,7 +110,8 @@ ExprPtr constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool trackCpuUsage,
-    const core::QueryConfig& config);
+    const core::QueryConfig& config,
+    const std::string& tag);
 
 /// Returns true iff a FunctionCallToSpeicalForm object has been registered for
 /// the given functionName.

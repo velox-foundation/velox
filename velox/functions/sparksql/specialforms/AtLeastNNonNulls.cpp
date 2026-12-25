@@ -28,14 +28,16 @@ class AtLeastNNonNullsExpr : public SpecialForm {
       TypePtr type,
       bool trackCpuUsage,
       std::vector<ExprPtr>&& inputs,
-      int n)
+      int n,
+      std::string tag)
       : SpecialForm(
             SpecialFormKind::kCustom,
             std::move(type),
             std::move(inputs),
             AtLeastNNonNullsCallToSpecialForm::kAtLeastNNonNulls,
             true,
-            trackCpuUsage),
+            trackCpuUsage,
+            std::move(tag)),
         n_(n) {}
 
   void evalSpecialForm(
@@ -139,7 +141,8 @@ ExprPtr AtLeastNNonNullsCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool trackCpuUsage,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    const std::string& tag) {
   VELOX_USER_CHECK_GT(
       compiledChildren.size(),
       1,
@@ -161,7 +164,7 @@ ExprPtr AtLeastNNonNullsCallToSpecialForm::constructSpecialForm(
       !constVector->isNullAt(0), "The first parameter should not be null.");
   const int32_t n = constVector->valueAt(0);
   return std::make_shared<AtLeastNNonNullsExpr>(
-      type, trackCpuUsage, std::move(compiledChildren), n);
+      type, trackCpuUsage, std::move(compiledChildren), n, tag);
 }
 
 exec::SpecialFormSignatures AtLeastNNonNullsCallToSpecialForm::signatures()

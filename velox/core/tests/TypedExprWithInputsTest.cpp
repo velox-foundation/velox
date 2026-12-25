@@ -86,5 +86,32 @@ TEST_F(TypedExprWithInputsTest, wrongNumberOfInputs) {
   VELOX_ASSERT_THROW(a_->withInputs({b_}), "(1 vs. 0)");
 }
 
+// The tag is set at construction. It survives withInputs() and
+// rewriteInputNames() and does not take part in hash() or operator==.
+TEST_F(TypedExprWithInputsTest, tag) {
+  const auto call = std::make_shared<CallTypedExpr>(BIGINT(), "plus", a_, a_);
+  const auto tagged = std::make_shared<CallTypedExpr>(
+      BIGINT(), std::vector<TypedExprPtr>{a_, a_}, "plus", "t1");
+  EXPECT_EQ(call->tag(), "");
+  EXPECT_EQ(tagged->tag(), "t1");
+  EXPECT_TRUE(*tagged == *call);
+  EXPECT_EQ(tagged->hash(), call->hash());
+
+  EXPECT_EQ(tagged->withInputs({b_, b_})->tag(), "t1");
+  EXPECT_EQ(call->withInputs({b_, b_})->tag(), "");
+  EXPECT_EQ(tagged->rewriteInputNames({{"a", b_}})->tag(), "t1");
+
+  // Expressions without inputs are rebuilt as copies.
+  const auto field =
+      std::make_shared<FieldAccessTypedExpr>(BIGINT(), "a", "t2");
+  EXPECT_EQ(field->withInputs({})->tag(), "t2");
+  EXPECT_EQ(field->rewriteInputNames({{"b", a_}})->tag(), "t2");
+  // A field replaced by another expression takes the tag of that expression.
+  EXPECT_EQ(field->rewriteInputNames({{"a", b_}})->tag(), "");
+
+  const auto cast = std::make_shared<CastTypedExpr>(BIGINT(), a_, false, "t3");
+  EXPECT_EQ(cast->withInputs({b_})->tag(), "t3");
+}
+
 } // namespace
 } // namespace facebook::velox::core::test

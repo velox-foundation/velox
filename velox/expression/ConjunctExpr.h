@@ -28,14 +28,16 @@ class ConjunctExpr : public SpecialForm {
       TypePtr type,
       std::vector<ExprPtr>&& inputs,
       bool isAnd,
-      bool inputsSupportFlatNoNullsFastPath)
+      bool inputsSupportFlatNoNullsFastPath,
+      std::string tag)
       : SpecialForm(
             isAnd ? SpecialFormKind::kAnd : SpecialFormKind::kOr,
             std::move(type),
             std::move(inputs),
             isAnd ? expression::kAnd : expression::kOr,
             inputsSupportFlatNoNullsFastPath,
-            false /* trackCpuUsage */),
+            false /* trackCpuUsage */,
+            std::move(tag)),
         isAnd_(isAnd) {
     selectivity_.resize(inputs_.size());
     inputOrder_.resize(inputs_.size());
@@ -124,7 +126,8 @@ class ConjunctCallToSpecialForm : public FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      const std::string& tag) override;
 
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();

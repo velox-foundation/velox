@@ -71,7 +71,8 @@ exec::ExprPtr GetStructFieldCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<exec::ExprPtr>&& args,
     bool trackCpuUsage,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    const std::string& tag) {
   VELOX_USER_CHECK_EQ(
       args.size(), 2, "get_struct_field expects two arguments.");
 
@@ -111,6 +112,7 @@ exec::ExprPtr GetStructFieldCallToSpecialForm::constructSpecialForm(
       std::move(getStructFieldFunction),
       metadata(),
       kGetStructField,
-      trackCpuUsage);
+      trackCpuUsage,
+      tag);
 }
 } // namespace facebook::velox::functions::sparksql
