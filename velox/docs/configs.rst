@@ -47,7 +47,7 @@ Generic Configuration
    * - max_elements_size_in_repeat_and_sequence
      - integer
      - 10000
-     - Max number of elements that can be set in `repeat` and `sequence` functions.
+     - Max number of elements that can be set in `repeat`, `sequence` and Spark `array_insert` functions.
    * - table_scan_getoutput_time_limit_ms
      - integer
      - 5000

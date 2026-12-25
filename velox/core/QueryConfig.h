@@ -504,7 +504,8 @@ class QueryConfig {
       "max_elements_size_in_repeat_and_sequence",
       int32_t,
       10'000,
-      "Maximum elements size in repeat and sequence functions.")
+      "Maximum elements size in repeat, sequence and Spark array_insert "
+      "functions.")
 
   /// If true, the PartitionedOutput operator will flush rows eagerly.
   VELOX_QUERY_CONFIG(

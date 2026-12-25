@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
@@ -353,6 +355,75 @@ TEST_F(ArrayInsertTest, sparkSizeLimit) {
               int64_t{arraySize} + 1));
     }
   }
+}
+
+// The size limit follows max_elements_size_in_repeat_and_sequence, up to
+// Spark's own limit.
+TEST_F(ArrayInsertTest, configuredSizeLimit) {
+  const auto arrays = makeArrayVectorFromJson<int64_t>({"[1]"});
+
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kMaxElementsSizeInRepeatAndSequence, "10001"}});
+
+  // 1 and 9 are at the two ends, with nulls between them.
+  std::vector<std::vector<std::optional<int64_t>>> elements(1);
+  elements[0].resize(10'001);
+  elements[0].front() = 1;
+  elements[0].back() = 9;
+  testExpression(
+      "array_insert(c0, 10001, 9, false)",
+      {arrays},
+      makeNullableArrayVector(elements));
+
+  std::reverse(elements[0].begin(), elements[0].end());
+  const auto expected = makeNullableArrayVector(elements);
+  testExpression("array_insert(c0, -10001, 9, false)", {arrays}, expected);
+  testExpression("array_insert(c0, -10000, 9, true)", {arrays}, expected);
+
+  for (const auto* expression :
+       {"array_insert(c0, 10002, 9, false)",
+        "array_insert(c0, -10002, 9, false)",
+        "array_insert(c0, -10001, 9, true)"}) {
+    SCOPED_TRACE(expression);
+    VELOX_ASSERT_USER_THROW_CODE(
+        evaluateExpression(expression, {arrays}),
+        error_code::kInvalidArgument.c_str(),
+        "(10002 vs. 10001) The size of result array must be less than or equal to 10001.");
+  }
+
+  // A limit below the default, with the new element inside the array.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kMaxElementsSizeInRepeatAndSequence, "2"}});
+  testExpression(
+      "array_insert(c0, 1, 9, false)",
+      {arrays},
+      makeArrayVectorFromJson<int64_t>({"[9, 1]"}));
+  for (const auto* expression :
+       {"array_insert(c0, 1, 9, false)", "array_insert(c0, -1, 9, false)"}) {
+    SCOPED_TRACE(expression);
+    VELOX_ASSERT_USER_THROW_CODE(
+        evaluateExpression(
+            expression, {makeArrayVectorFromJson<int64_t>({"[1, 2]"})}),
+        error_code::kInvalidArgument.c_str(),
+        "(3 vs. 2) The size of result array must be less than or equal to 2.");
+  }
+
+  // Above Spark's limit but within a higher configured limit.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kMaxElementsSizeInRepeatAndSequence, "2147483647"}});
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateExpression("array_insert(c0, 2147483633, 9, false)", {arrays}),
+      spark_error_code::kCollectionSizeLimitExceededFunction,
+      "(2147483633 vs. 2147483632) The size of result array must be less than or equal to 2147483632.");
+
+  // Each result array is within the limit, but the batch has too many elements.
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateExpression(
+          "array_insert(c0, c1, 9, false)",
+          {makeArrayVectorFromJson<int64_t>({"[1]", "[1]"}),
+           makeFlatVector<int32_t>({16, 2'147'483'632})}),
+      error_code::kInvalidArgument.c_str(),
+      "array_insert result too large: 2147483648 elements exceeds maximum 2147483647");
 }
 
 TEST_F(ArrayInsertTest, zeroPos) {

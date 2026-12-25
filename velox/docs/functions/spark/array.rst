@@ -71,9 +71,10 @@ Array Functions
     is true, -1 points to the last but one position. Otherwise, -1 points to the last position. Index
     above array size appends the array or prepends the array if index is negative, with 'null' elements.
     ``legacyNegativeIndex`` must be constant.
-    Throws an error when the result array has more than 10000 elements. The error code is
-    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION`` when the size is also above Spark's limit of
-    2147483632 (INT_MAX - 15) elements. ::
+    Throws an error with the error code ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION`` when the
+    result array has more than 2147483632 (INT_MAX - 15) elements, Spark's limit. Throws an error
+    without a Spark error code when the result array has more elements than
+    ``max_elements_size_in_repeat_and_sequence`` but no more than Spark's limit. ::
 
         SELECT array_insert(NULL, 1, 0, false); -- NULL
         SELECT array_insert(NULL, 1, 0, true); -- NULL
