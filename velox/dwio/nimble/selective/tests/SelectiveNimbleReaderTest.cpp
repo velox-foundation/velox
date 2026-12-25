@@ -1164,7 +1164,7 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionary) {
       const uint32_t dictionaryId =
           scope == SharedDictionaryScope::Stripe ? 0 : 17;
       std::shared_ptr<const ExternalDictionaryResolver> resolver;
-      if (scope == SharedDictionaryScope::External) {
+      if (scope != SharedDictionaryScope::Stripe) {
         resolver = std::make_shared<SharedDictionaryTestResolver>(
             std::vector<std::pair<uint32_t, std::vector<int32_t>>>{
                 {dictionaryId, valueUniverse}},
@@ -1287,8 +1287,9 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionaryStringColumn) {
   const std::vector<velox::TypePtr> valueTypes{
       velox::VARCHAR(), velox::VARBINARY()};
   for (const auto& valueType : valueTypes) {
-    for (const auto scope :
-         {SharedDictionaryScope::Stripe, SharedDictionaryScope::File}) {
+    // A File dictionary needs a provided alphabet; the test resolver holds
+    // integers only, so this string test covers Stripe scope.
+    for (const auto scope : {SharedDictionaryScope::Stripe}) {
       for (const bool nullableData : {false, true}) {
         SCOPED_TRACE(
             fmt::format(
@@ -1309,14 +1310,8 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionaryStringColumn) {
         options.maxStreamChunkRawSize = 512;
         options.minStreamChunkRawSize = 1;
         test::configureSharedDictionarySelectionPolicy(options);
-        SharedDictionaryConfig dictionary{.scope = scope};
-        if (scope != SharedDictionaryScope::Stripe) {
-          dictionary.dictionaryId = 17;
-        }
         options.experimentalSharedDictionaryEncoding =
-            SharedDictionaryEncodingConfig::builder()
-                .addColumnDictionary("c0", std::move(dictionary))
-                .build();
+            SharedDictionaryEncodingConfig::builder().addColumn("c0").build();
 
         const auto file = test::createNimbleFile(*rootPool(), input, options);
         auto scanSpec = std::make_shared<common::ScanSpec>("root");
@@ -1359,6 +1354,7 @@ TEST_P(SelectiveNimbleReaderTest, sharedDictionaryRandomizedSourcesAndStripes) {
   };
   auto resolver = std::make_shared<SharedDictionaryTestResolver>(
       std::vector<std::pair<uint32_t, std::vector<int32_t>>>{
+          {sources[1].dictionaryId, valueUniverse},
           {sources.back().dictionaryId, valueUniverse}},
       pool());
   auto input = makeSharedDictionaryInput(
@@ -5559,7 +5555,7 @@ TEST_P(SelectiveNimbleReaderTest, prunedSharedDictionaryRandomized) {
     options.experimentalSharedDictionaryEncoding =
         SharedDictionaryEncodingConfig::builder()
             .setExternalResolver(resolver)
-            .addColumnDictionary(
+            .addProvidedDictionary(
                 "c0",
                 SharedDictionaryConfig{
                     .scope = scope,

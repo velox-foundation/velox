@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -368,12 +369,10 @@ class SharedDictionaryE2ETest : public testing::Test {
   velox::RowVectorPtr makeNumericScalarStripe(StripeValueType stripeValueType) {
     velox::test::VectorMaker maker{leafPool_.get()};
     return maker.rowVector(
-        {"nested"},
-        {maker.rowVector(
-            {"value"},
-            {maker.flatVector<T>(kStripeRows, [stripeValueType](auto row) {
-              return scalarStripeValue<T>(stripeValueType, row);
-            })})});
+        {"value"},
+        {maker.flatVector<T>(kStripeRows, [stripeValueType](auto row) {
+          return scalarStripeValue<T>(stripeValueType, row);
+        })});
   }
 
   velox::RowVectorPtr makeStringStripe(
@@ -381,16 +380,14 @@ class SharedDictionaryE2ETest : public testing::Test {
       const velox::TypePtr& type) {
     velox::test::VectorMaker maker{leafPool_.get()};
     return maker.rowVector(
-        {"nested"},
-        {maker.rowVector(
-            {"value"},
-            {maker.flatVector<std::string>(
-                kStripeRows,
-                [stripeValueType](auto row) {
-                  return stringStripeValue(stripeValueType, row);
-                },
-                nullptr,
-                type)})});
+        {"value"},
+        {maker.flatVector<std::string>(
+            kStripeRows,
+            [stripeValueType](auto row) {
+              return stringStripeValue(stripeValueType, row);
+            },
+            nullptr,
+            type)});
   }
 
   velox::RowVectorPtr makeScalarStripe(
@@ -628,27 +625,67 @@ class SharedDictionaryE2ETest : public testing::Test {
     NIMBLE_UNREACHABLE("Unsupported file dictionary alphabet order.");
   }
 
-  void addFlatmapDictionary(
-      WriterOptions& options,
-      SharedDictionaryConfig dictionary) {
+  // Value streams these input shapes target sit behind a struct member or a
+  // flat-map value subfield, which only a path can name. Enabled columns name
+  // a top-level column and expand to every value stream under it, so these
+  // shapes are only configurable as provided dictionaries.
+  static bool requiresProvidedDictionary(InputType inputType) {
+    switch (inputType) {
+      case InputType::FlatMapScalar:
+      case InputType::NullableFlatMapScalar:
+      case InputType::FlatMapArray:
+      case InputType::FlatMapArrayArray:
+      case InputType::FlatMapMap:
+        return false;
+      case InputType::FlatMapRowValue:
+      case InputType::NestedScalar:
+      case InputType::NestedArray:
+      case InputType::NestedMap:
+      case InputType::NestedArrayRow:
+      case InputType::NestedMapRow:
+        return true;
+    }
+    NIMBLE_UNREACHABLE("Unsupported input type.");
+  }
+
+  // Provided dictionaries need a caller-owned resolver key, so a scope that
+  // has no resolver cannot express these shapes.
+  static bool supportsInputType(
+      InputType inputType,
+      SharedDictionaryScope scope) {
+    return !requiresProvidedDictionary(inputType) ||
+        scope != SharedDictionaryScope::Stripe;
+  }
+
+  void enableColumn(WriterOptions& options) {
     options.experimentalSharedDictionaryEncoding =
         SharedDictionaryEncodingConfig::builder(
             std::move(options.experimentalSharedDictionaryEncoding))
-            .addFlatmapValueDictionary(
-                "features",
-                /*key=*/10,
-                std::move(dictionary))
+            .addColumn("features")
             .build();
+  }
+
+  // Gives a File dictionary, which copies a provided alphabet into the file, a
+  // resolver holding |values| under the ids the tests use, unless the options
+  // already carry one.
+  void ensureFileResolver(WriterOptions& options, std::vector<int32_t> values) {
+    auto& config = options.experimentalSharedDictionaryEncoding;
+    if (config.externalResolver != nullptr) {
+      return;
+    }
+    config.externalResolver = makeExternalResolver(
+        std::vector<test::SharedDictionaryTestDictionary>{
+            {7, values}, {17, std::move(values)}});
   }
 
   void addFlatmapDictionary(
       WriterOptions& options,
       SharedDictionaryConfig dictionary,
-      std::string valueSubfield) {
+      std::string valueSubfield = "") {
     options.experimentalSharedDictionaryEncoding =
         SharedDictionaryEncodingConfig::builder(
             std::move(options.experimentalSharedDictionaryEncoding))
-            .addFlatmapValueDictionary(
+            .addProvidedFlatmapValueDictionary(
                 "features",
                 /*key=*/10,
                 std::move(dictionary),
@@ -663,7 +700,7 @@ class SharedDictionaryE2ETest : public testing::Test {
     options.experimentalSharedDictionaryEncoding =
         SharedDictionaryEncodingConfig::builder(
             std::move(options.experimentalSharedDictionaryEncoding))
-            .addColumnDictionary(std::move(fieldPath), std::move(dictionary))
+            .addProvidedDictionary(std::move(fieldPath), std::move(dictionary))
             .build();
   }
 
@@ -674,6 +711,8 @@ class SharedDictionaryE2ETest : public testing::Test {
     if (scope != SharedDictionaryScope::Stripe) {
       dictionary.dictionaryId = dictionaryId;
     }
+    // A File dictionary takes the caller's alphabet.
+    dictionary.useExternalAlphabet = scope == SharedDictionaryScope::File;
     return dictionary;
   }
 
@@ -681,6 +720,11 @@ class SharedDictionaryE2ETest : public testing::Test {
       WriterOptions& options,
       InputType inputType,
       SharedDictionaryConfig dictionary) {
+    if (dictionary.scope == SharedDictionaryScope::File) {
+      dictionary.useExternalAlphabet = true;
+      ensureFileResolver(
+          options, externalDictionaryValues(dictionaryValueCount(inputType)));
+    }
     switch (inputType) {
       case InputType::FlatMapScalar:
       case InputType::NullableFlatMapScalar:
@@ -688,7 +732,11 @@ class SharedDictionaryE2ETest : public testing::Test {
       case InputType::FlatMapArrayArray:
       case InputType::FlatMapMap:
         options.flatMapColumns.emplace("features", std::set<std::string>{});
-        addFlatmapDictionary(options, std::move(dictionary));
+        if (dictionary.scope == SharedDictionaryScope::Stripe) {
+          enableColumn(options);
+        } else {
+          addFlatmapDictionary(options, std::move(dictionary));
+        }
         return;
       case InputType::FlatMapRowValue:
         options.flatMapColumns.emplace("features", std::set<std::string>{});
@@ -842,11 +890,19 @@ class SharedDictionaryE2ETest : public testing::Test {
       addDictionary(
           options,
           inputType,
-          sharedDictionaryConfig(
-              scope, scope == SharedDictionaryScope::External ? 17 : 7));
+          sharedDictionaryConfig(scope, /*dictionaryId=*/17));
     }
-    options.experimentalSharedDictionaryEncoding.externalResolver =
-        std::move(externalDictionaryResolver);
+    // A File dictionary copies a provided alphabet into the file, so it needs
+    // a resolver as an External one does.
+    if (externalDictionaryResolver == nullptr &&
+        scope == SharedDictionaryScope::File) {
+      externalDictionaryResolver =
+          makeExternalResolver(inputType, dictionaryTargetSet);
+    }
+    if (externalDictionaryResolver != nullptr) {
+      options.experimentalSharedDictionaryEncoding.externalResolver =
+          std::move(externalDictionaryResolver);
+    }
 
     std::vector<velox::RowVectorPtr> stripeInputs;
     stripeInputs.reserve(stripeValueTypes.size());
@@ -930,9 +986,9 @@ class SharedDictionaryE2ETest : public testing::Test {
     auto options = makeSharedDictionaryWriterOptions();
     options.experimentalSharedDictionaryEncoding.externalResolver =
         std::move(resolver);
-    addDictionary(
+    options.flatMapColumns.emplace("features", std::set<std::string>{});
+    addFlatmapDictionary(
         options,
-        InputType::FlatMapScalar,
         SharedDictionaryConfig{
             .scope = SharedDictionaryScope::File,
             .dictionaryId = 17,
@@ -1383,6 +1439,9 @@ class SharedDictionaryE2ETabletReaderApiTest
 
 TEST_P(SharedDictionaryE2EInputTypeTest, stripeScopeRoundTrip) {
   const auto inputType = GetParam();
+  if (!supportsInputType(inputType, SharedDictionaryScope::Stripe)) {
+    GTEST_SKIP() << "Input shape needs a path, so it is provided-only.";
+  }
   const std::vector<StripeValueType> stripeValueTypes{
       StripeValueType::Dictionary, StripeValueType::Direct};
   const auto file =
@@ -1410,6 +1469,9 @@ TEST_F(SharedDictionaryE2ETest, predefinedFlatMapKeyUsesSharedDictionary) {
   addFlatmapDictionary(
       options,
       sharedDictionaryConfig(SharedDictionaryScope::File, /*dictionaryId=*/7));
+  ensureFileResolver(
+      options,
+      externalDictionaryValues(dictionaryValueCount(InputType::FlatMapScalar)));
 
   std::vector<velox::RowVectorPtr> stripeInputs;
   stripeInputs.reserve(stripeValueTypes.size());
@@ -1433,6 +1495,9 @@ TEST_F(SharedDictionaryE2ETest, predefinedFlatMapKeyUsesSharedDictionary) {
 
 TEST_P(SharedDictionaryE2EInputTypeTest, fileScopeRoundTrip) {
   const auto inputType = GetParam();
+  if (!supportsInputType(inputType, SharedDictionaryScope::File)) {
+    GTEST_SKIP() << "Input shape needs a path, so it is provided-only.";
+  }
   const std::vector<StripeValueType> stripeValueTypes{
       StripeValueType::Dictionary, StripeValueType::Direct};
   const auto file =
@@ -1470,10 +1535,8 @@ TEST_F(SharedDictionaryE2ETest, sharedStripeDictionaryColumnPhysicalStats) {
 // dictionary regardless, so it must tolerate one that has nothing to encode.
 TEST_F(SharedDictionaryE2ETest, stripeScopeIdleStripe) {
   auto options = makeSharedDictionaryWriterOptions();
-  addColumnDictionary(
-      options,
-      sharedDictionaryConfig(SharedDictionaryScope::Stripe, /*dictionaryId=*/0),
-      "value");
+  options.experimentalSharedDictionaryEncoding =
+      SharedDictionaryEncodingConfig::builder().addColumn("value").build();
 
   velox::test::VectorMaker maker{leafPool_.get()};
   const auto valued = maker.rowVector(
@@ -1534,11 +1597,8 @@ TEST_F(SharedDictionaryE2ETest, stripeScopeEvaluatesWholeStripeBeforeChunking) {
           /*chunkLambda=*/
           [memoryPressure](const StripeProgress&) { return memoryPressure; });
     };
-    addColumnDictionary(
-        options,
-        sharedDictionaryConfig(
-            SharedDictionaryScope::Stripe, /*dictionaryId=*/0),
-        "value");
+    options.experimentalSharedDictionaryEncoding =
+        SharedDictionaryEncodingConfig::builder().addColumn("value").build();
 
     std::string file;
     Writer writer{
@@ -1587,11 +1647,8 @@ TEST_F(SharedDictionaryE2ETest, stripeScopeEvaluatesWithChunkingOff) {
         {"value"}, {maker.flatVector<int32_t>(kRows, param.value)});
     auto options = makeSharedDictionaryWriterOptions();
     options.enableChunking = false;
-    addColumnDictionary(
-        options,
-        sharedDictionaryConfig(
-            SharedDictionaryScope::Stripe, /*dictionaryId=*/0),
-        "value");
+    options.experimentalSharedDictionaryEncoding =
+        SharedDictionaryEncodingConfig::builder().addColumn("value").build();
 
     std::string file;
     Writer writer{
@@ -1671,10 +1728,11 @@ TEST_P(SharedDictionaryE2EScalarValueTypeTest, columnRoundTrip) {
       StripeValueType::Dictionary};
   auto options = makeSharedDictionaryWriterOptions();
   test::configureSharedDictionarySelectionPolicy(options);
-  addColumnDictionary(
-      options,
-      sharedDictionaryConfig(testCase.scope, /*dictionaryId=*/7),
-      "nested.value");
+  options.experimentalSharedDictionaryEncoding =
+      SharedDictionaryEncodingConfig::builder(
+          std::move(options.experimentalSharedDictionaryEncoding))
+          .addColumn("value")
+          .build();
 
   std::vector<velox::RowVectorPtr> stripeInputs;
   stripeInputs.reserve(stripeValueTypes.size());
@@ -1686,8 +1744,7 @@ TEST_P(SharedDictionaryE2EScalarValueTypeTest, columnRoundTrip) {
 
   auto tablet = openTablet(file);
   const auto schema = readSchema(*tablet);
-  const auto valueStreamId =
-      scalarStreamId(*schema->asRow().childAt(0)->asRow().childAt(0));
+  const auto valueStreamId = scalarStreamId(*schema->asRow().childAt(0));
   ASSERT_TRUE(hasSharedDictionary(*tablet, valueStreamId));
   expectDictionaryValueEncodingTypes(
       *tablet, valueStreamId, testCase.scope, stripeValueTypes);
@@ -1696,6 +1753,9 @@ TEST_P(SharedDictionaryE2EScalarValueTypeTest, columnRoundTrip) {
 
 TEST_P(SharedDictionaryE2EFlatMapRowValueSubfieldsTest, roundTrip) {
   const auto scope = GetParam();
+  if (!supportsInputType(InputType::FlatMapRowValue, scope)) {
+    GTEST_SKIP() << "Value subfields need a path, so they are provided-only.";
+  }
   const std::vector<StripeValueType> stripeValueTypes{
       StripeValueType::Dictionary, StripeValueType::Direct};
   std::shared_ptr<const ExternalDictionaryResolver> resolver;
@@ -1770,8 +1830,11 @@ TEST_F(SharedDictionaryE2ETest, fuzzRoundTrip) {
   for (size_t iteration{0}; iteration < kIterationCount; ++iteration) {
     const auto inputType = inputTypes[std::uniform_int_distribution<size_t>{
         0, inputTypes.size() - 1}(rng)];
-    const auto scope = scopes[std::uniform_int_distribution<size_t>{
+    auto scope = scopes[std::uniform_int_distribution<size_t>{
         0, scopes.size() - 1}(rng)];
+    if (!supportsInputType(inputType, scope)) {
+      scope = SharedDictionaryScope::External;
+    }
     const auto dictionaryTargetSet = randomDictionaryTargetSet(inputType, rng);
     const auto stripeCount = std::uniform_int_distribution<size_t>{1, 4}(rng);
     std::vector<StripeValueType> stripeValueTypes;
@@ -1867,38 +1930,20 @@ INSTANTIATE_TEST_SUITE_P(
             ScalarValueType::Tinyint,
             SharedDictionaryScope::Stripe},
         ScalarValueRoundTripTestCase{
-            ScalarValueType::Tinyint,
-            SharedDictionaryScope::File},
-        ScalarValueRoundTripTestCase{
             ScalarValueType::Smallint,
             SharedDictionaryScope::Stripe},
-        ScalarValueRoundTripTestCase{
-            ScalarValueType::Smallint,
-            SharedDictionaryScope::File},
         ScalarValueRoundTripTestCase{
             ScalarValueType::Integer,
             SharedDictionaryScope::Stripe},
         ScalarValueRoundTripTestCase{
-            ScalarValueType::Integer,
-            SharedDictionaryScope::File},
-        ScalarValueRoundTripTestCase{
             ScalarValueType::Bigint,
             SharedDictionaryScope::Stripe},
-        ScalarValueRoundTripTestCase{
-            ScalarValueType::Bigint,
-            SharedDictionaryScope::File},
         ScalarValueRoundTripTestCase{
             ScalarValueType::Varchar,
             SharedDictionaryScope::Stripe},
         ScalarValueRoundTripTestCase{
-            ScalarValueType::Varchar,
-            SharedDictionaryScope::File},
-        ScalarValueRoundTripTestCase{
             ScalarValueType::Varbinary,
-            SharedDictionaryScope::Stripe},
-        ScalarValueRoundTripTestCase{
-            ScalarValueType::Varbinary,
-            SharedDictionaryScope::File}),
+            SharedDictionaryScope::Stripe}),
     [](const testing::TestParamInfo<ScalarValueRoundTripTestCase>& testInfo) {
       return fmt::format(
           "{}_{}",
@@ -1906,22 +1951,124 @@ INSTANTIATE_TEST_SUITE_P(
           SharedDictionaryScopeName::toName(testInfo.param.scope));
     });
 
-TEST_F(SharedDictionaryE2ETest, stripeScopeRejectsConfiguredDictionaryId) {
+TEST_F(SharedDictionaryE2ETest, flatMapColumnRejectsEnabledAndProvidedKeys) {
   auto input = makeDictionaryStripe(InputType::FlatMapScalar);
   WriterOptions options;
-  addDictionary(
+  options.flatMapColumns.emplace("features", std::set<std::string>{});
+  enableColumn(options);
+  addFlatmapDictionary(
       options,
-      InputType::FlatMapScalar,
-      SharedDictionaryConfig{
-          .scope = SharedDictionaryScope::Stripe, .dictionaryId = 7});
+      sharedDictionaryConfig(
+          SharedDictionaryScope::External, /*dictionaryId=*/17));
 
   std::string file;
   auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
-  Writer writer{
-      input->type(), std::move(writeFile), *rootPool_, std::move(options)};
   NIMBLE_ASSERT_USER_THROW(
-      writer.write(input),
-      "Stripe shared dictionary config must leave dictionaryId unset.");
+      (Writer{
+          input->type(), std::move(writeFile), *rootPool_, std::move(options)}),
+      "is both enabled and configured with provided per-key dictionaries");
+}
+
+TEST_F(SharedDictionaryE2ETest, enabledFlatMapCoversKeysFoundWhileWriting) {
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const auto makeInput = [&](int32_t numKeys) {
+    return maker.rowVector(
+        {"features"},
+        {maker.mapVector<int32_t, int32_t>(
+            kStripeRows,
+            [numKeys](auto /*row*/) { return numKeys; },
+            [numKeys](auto index) { return index % numKeys; },
+            [](auto index) { return (index * 7) % 16; })});
+  };
+  // The second input adds keys 3 and 4, which the writer first sees then.
+  const std::vector<velox::RowVectorPtr> inputs{makeInput(3), makeInput(5)};
+  auto options = makeSharedDictionaryWriterOptions();
+  options.flatMapColumns.emplace("features", std::set<std::string>{});
+  enableColumn(options);
+  const auto file = writeInput(inputs, std::move(options));
+
+  auto tablet = openTablet(file);
+  const auto stripeIndex = tablet->stripeCount() - 1;
+  std::set<uint32_t> dictionaryStreamIds;
+  const auto numStreams =
+      tablet->streamCount(tablet->stripeIdentifier(stripeIndex));
+  for (uint32_t streamId{0}; streamId < numStreams; ++streamId) {
+    if (const auto id = tablet->stripeDictionaryStreamId(streamId)) {
+      dictionaryStreamIds.insert(*id);
+    }
+  }
+  // Each of the five keys has its own dictionary.
+  EXPECT_EQ(dictionaryStreamIds.size(), 5);
+}
+
+TEST_F(SharedDictionaryE2ETest, enabledColumnNameIsMatchedExactly) {
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const auto input = maker.rowVector(
+      {"a", "a.b"},
+      {maker.rowVector(
+           {"b"},
+           {maker.flatVector<int32_t>(
+               kStripeRows, [](auto row) { return row; })}),
+       maker.flatVector<int32_t>(
+           kStripeRows, [](auto row) { return row % 4; })});
+  auto options = makeSharedDictionaryWriterOptions();
+  options.experimentalSharedDictionaryEncoding =
+      SharedDictionaryEncodingConfig::builder().addColumn("a.b").build();
+  const auto file =
+      writeInput(std::vector<velox::RowVectorPtr>{input}, std::move(options));
+
+  auto tablet = openTablet(file);
+  const auto schema = readSchema(*tablet);
+  // The column named 'a.b' gets the dictionary, not field 'b' of column 'a'.
+  EXPECT_TRUE(hasSharedDictionary(
+      *tablet, scalarStreamId(*schema->asRow().childAt(1))));
+  EXPECT_FALSE(hasSharedDictionary(
+      *tablet,
+      scalarStreamId(*schema->asRow().childAt(0)->asRow().childAt(0))));
+}
+
+TEST_F(SharedDictionaryE2ETest, enabledAndProvidedRejectSameValueStream) {
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const auto input = maker.rowVector(
+      {"items"},
+      {maker.arrayVector<int32_t>(
+          kStripeRows,
+          [](auto /*row*/) { return 2; },
+          [](auto index) { return index % 4; })});
+  // Both resolve to the element stream of 'items'.
+  WriterOptions options;
+  options.experimentalSharedDictionaryEncoding =
+      SharedDictionaryEncodingConfig::builder()
+          .addColumn("items")
+          .addProvidedDictionary(
+              "items",
+              sharedDictionaryConfig(
+                  SharedDictionaryScope::External, /*dictionaryId=*/17))
+          .build();
+
+  std::string file;
+  auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+  NIMBLE_ASSERT_USER_THROW(
+      (Writer{
+          input->type(), std::move(writeFile), *rootPool_, std::move(options)}),
+      "another shared dictionary configuration already covers");
+}
+
+TEST_F(SharedDictionaryE2ETest, providedRejectsWriterNamedScope) {
+  auto input = makeDictionaryStripe(InputType::NestedScalar);
+  // Set on the struct directly, bypassing the builder's check.
+  WriterOptions options;
+  options.experimentalSharedDictionaryEncoding.provided.push_back(
+      ProvidedDictionary{
+          .fieldPath = "nested.value",
+          .dictionary = {.scope = SharedDictionaryScope::Stripe}});
+
+  std::string file;
+  auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+  NIMBLE_ASSERT_USER_THROW(
+      (Writer{
+          input->type(), std::move(writeFile), *rootPool_, std::move(options)}),
+      "Provided shared dictionary must not use stripe scope: nested.value.");
 }
 
 TEST_P(SharedDictionaryE2ETabletReaderApiTest, dictionaryApis) {
@@ -2044,7 +2191,7 @@ TEST_P(
       addFlatmapDictionary(
           options,
           sharedDictionaryConfig(
-              SharedDictionaryScope::File, /*dictionaryId=*/17));
+              SharedDictionaryScope::External, /*dictionaryId=*/17));
       break;
     case InvalidDictionaryTarget::RegularRowColumnValue:
       input = maker.rowVector(
@@ -2056,10 +2203,10 @@ TEST_P(
       useSharedDictionarySelectionPolicy(options);
       options.experimentalSharedDictionaryEncoding =
           SharedDictionaryEncodingConfig::builder()
-              .addColumnDictionary(
+              .addProvidedDictionary(
                   "nested",
                   sharedDictionaryConfig(
-                      SharedDictionaryScope::File, /*dictionaryId=*/17))
+                      SharedDictionaryScope::External, /*dictionaryId=*/17))
               .build();
       break;
   }
