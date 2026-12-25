@@ -108,7 +108,7 @@ function install_build_prerequisites {
   pip3 install regex pyyaml
 
   # Install ccache
-  curl -L https://github.com/ccache/ccache/releases/download/v"${CCACHE_VERSION}"/ccache-"${CCACHE_VERSION}"-darwin.tar.gz -o ccache.tar.gz
+  curl ${CURL_OPTIONS:+${CURL_OPTIONS}} -L https://github.com/ccache/ccache/releases/download/v"${CCACHE_VERSION}"/ccache-"${CCACHE_VERSION}"-darwin.tar.gz -o ccache.tar.gz
   tar -xf ccache.tar.gz
   $SUDO mkdir -p "$INSTALL_PREFIX"/bin
   $SUDO mv ccache-"${CCACHE_VERSION}"-darwin/ccache "$INSTALL_PREFIX"/bin

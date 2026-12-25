@@ -111,6 +111,8 @@ jobs:
         env:
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 'TRUE'
           CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+          # GitHub's macOS runners sometimes fail to resolve github.com.
+          CURL_OPTIONS: --retry 5 --retry-delay 10 --retry-all-errors
         run: |
           source scripts/setup-macos.sh
           update_brew
