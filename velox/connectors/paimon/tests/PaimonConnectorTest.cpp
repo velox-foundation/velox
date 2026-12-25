@@ -303,15 +303,15 @@ class PaimonConnectorTest : public exec::test::HiveConnectorTestBase {
 
   // Returns the field ID of a column named 'name' of a file or table.
   int32_t columnFieldId(const std::string& name) {
-    if (name == kSequenceNumberColumn) {
+    if (name == PaimonSpecialFields::kSequenceNumberColumn) {
       return PaimonSpecialFields::kSequenceNumberFieldId;
     }
-    if (name == kValueKindColumn) {
+    if (name == PaimonSpecialFields::kValueKindColumn) {
       return PaimonSpecialFields::kValueKindFieldId;
     }
-    if (name.starts_with(kKeyColumnPrefix)) {
-      return PaimonSpecialFields::keyFieldId(
-          pathFieldId(name.substr(kKeyColumnPrefix.size())));
+    if (name.starts_with(PaimonSpecialFields::kKeyColumnPrefix)) {
+      return PaimonSpecialFields::keyFieldId(pathFieldId(
+          name.substr(PaimonSpecialFields::kKeyColumnPrefix.size())));
     }
     return pathFieldId(name);
   }

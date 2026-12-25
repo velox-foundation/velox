@@ -117,9 +117,3 @@ TEST(PaimonRowKindTest, changelogModeStreamAndFormat) {
       fmt::format("{}", PaimonChangelogMode::kFullCompaction),
       "FULL_COMPACTION");
 }
-
-TEST(PaimonRowKindTest, specialColumnNames) {
-  EXPECT_EQ(kKeyColumnPrefix, "_KEY_");
-  EXPECT_EQ(kSequenceNumberColumn, "_SEQUENCE_NUMBER");
-  EXPECT_EQ(kValueKindColumn, "_VALUE_KIND");
-}

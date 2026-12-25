@@ -50,27 +50,50 @@ struct PaimonFieldId {
   static PaimonFieldId create(const folly::dynamic& obj);
 };
 
-/// Field IDs of the nodes of data file schemas, as Paimon Java's writers stamp
-/// them. Every node of a file schema but the root has an ID: the fields of
-/// rows their own, and the element of an array and the key and value of a map
-/// one that Paimon Java's SpecialFields derives from the ID of the closest
-/// field and from how many collections deep in that field the child is.
-/// Derived IDs that overflow wrap around as Java's int does.
+/// Names and field IDs of the columns that Paimon adds to the columns of a
+/// table, as Paimon Java's SpecialFields has them, and the field IDs of the
+/// nodes of data file schemas, as Paimon Java's writers stamp them.
+///
+/// Paimon primary-key data and changelog files lay out each row as
+///
+///   [_KEY_<key>..., _SEQUENCE_NUMBER, _VALUE_KIND, <table columns>...]
+///
+/// where the key columns are the primary key without the partition columns.
+/// Files written with data-file.thin-mode=true omit the _KEY_ columns, since
+/// the table columns already hold the keys. Append-only files hold only the
+/// table columns. At the file format level (Parquet, ORC, Nimble) these are
+/// regular columns — the file format has no special knowledge of them.
+///
+/// Every node of a file schema but the root has an ID: the fields of rows
+/// their own, and the element of an array and the key and value of a map one
+/// that Paimon Java's SpecialFields derives from the ID of the closest field
+/// and from how many collections deep in that field the child is. Derived IDs
+/// that overflow wrap around as Java's int does.
 class PaimonSpecialFields {
  public:
   /// Key of the schema attribute that holds the field ID of a node in ORC and
   /// Nimble files.
   static constexpr std::string_view kFieldIdAttribute{"paimon.id"};
 
+  /// BIGINT column holding the sequence number that orders the versions of a
+  /// key.
+  static constexpr std::string_view kSequenceNumberColumn{"_SEQUENCE_NUMBER"};
+
   /// Field ID of the _SEQUENCE_NUMBER column of primary-key data files, as
   /// Paimon Java's SpecialFields.SEQUENCE_NUMBER has it.
   static constexpr int32_t kSequenceNumberFieldId{
       std::numeric_limits<int32_t>::max() - 1};
 
+  /// TINYINT column holding the PaimonRowKind of each row.
+  static constexpr std::string_view kValueKindColumn{"_VALUE_KIND"};
+
   /// Field ID of the _VALUE_KIND column of primary-key data files, as Paimon
   /// Java's SpecialFields.VALUE_KIND has it.
   static constexpr int32_t kValueKindFieldId{
       std::numeric_limits<int32_t>::max() - 2};
+
+  /// Name prefix of the key columns.
+  static constexpr std::string_view kKeyColumnPrefix{"_KEY_"};
 
   /// Returns the field ID of the _KEY_<name> column of primary-key data files
   /// that copies the key column with field ID 'fieldId', as Paimon Java's

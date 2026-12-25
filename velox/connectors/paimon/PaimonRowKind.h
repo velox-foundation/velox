@@ -24,26 +24,6 @@
 
 namespace facebook::velox::connector::paimon {
 
-/// Paimon primary-key data and changelog files lay out each row as
-///
-///   [_KEY_<key>..., _SEQUENCE_NUMBER, _VALUE_KIND, <table columns>...]
-///
-/// where the key columns are the primary key without the partition columns.
-/// Files written with data-file.thin-mode=true omit the _KEY_ columns, since
-/// the table columns already hold the keys. Append-only files hold only the
-/// table columns. At the file format level (Parquet, ORC, Nimble) these are
-/// regular columns — the file format has no special knowledge of them.
-
-/// Name prefix of the key columns.
-inline constexpr std::string_view kKeyColumnPrefix = "_KEY_";
-
-/// BIGINT column holding the sequence number that orders the versions of a
-/// key.
-inline constexpr std::string_view kSequenceNumberColumn = "_SEQUENCE_NUMBER";
-
-/// TINYINT column holding the PaimonRowKind of each row.
-inline constexpr std::string_view kValueKindColumn = "_VALUE_KIND";
-
 /// Row-level change type stored in the `_VALUE_KIND` column.
 /// Values match the Paimon Java RowKind enum (0-3).
 ///

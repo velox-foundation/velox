@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "velox/common/base/BitUtil.h"
+#include "velox/connectors/paimon/PaimonSpecialFields.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -162,10 +163,10 @@ PaimonMergeLayout PaimonMergeLayout::create(
     layout.compareFlags.push_back(
         {.nullsFirst = true, .ascending = options.sequenceFieldsAscending});
   }
-  names.emplace_back(kSequenceNumberColumn);
+  names.emplace_back(PaimonSpecialFields::kSequenceNumberColumn);
   types.push_back(BIGINT());
   layout.compareFlags.push_back({.nullsFirst = true, .ascending = true});
-  names.emplace_back(kValueKindColumn);
+  names.emplace_back(PaimonSpecialFields::kValueKindColumn);
   types.push_back(TINYINT());
   for (column_index_t i = 0; i < valueColumns->size(); ++i) {
     const auto& name = valueColumns->nameOf(i);
