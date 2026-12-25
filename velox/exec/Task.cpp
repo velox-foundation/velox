@@ -3370,7 +3370,10 @@ void Task::addOperatorStats(Operator& op) {
       stats.isBlockedTiming.cpuNanos;
   if (operatorCpuNanos > 0) {
     stats.runtimeStats[std::string(OperatorStats::kDriverCpuTime)] =
-        RuntimeMetric(operatorCpuNanos, RuntimeCounter::Unit::kNanos);
+        RuntimeMetric(
+            operatorCpuNanos,
+            RuntimeCounter::Unit::kNanos,
+            RuntimeCounter::AggregationKind::kPerOperator);
   }
 
   VELOX_CHECK(

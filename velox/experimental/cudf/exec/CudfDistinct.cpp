@@ -163,7 +163,7 @@ CudfVectorPtr CudfDistinct::releaseAndResetBufferedResult() {
         RuntimeCounter(numOutputRows));
     lockedStats->addRuntimeStat(
         std::string(exec::HashAggregationStatNames::kFlushTimes),
-        RuntimeCounter(1));
+        RuntimeCounter::perOperator(1));
     lockedStats->addRuntimeStat(
         std::string(exec::HashAggregationStatNames::kPartialAggregationPct),
         RuntimeCounter(aggregationPct));

@@ -1123,12 +1123,18 @@ CudfHiveDataSource::getRuntimeStats() {
     result.emplace(
         kCudfStatsTestedStrides, RuntimeMetric(cudfStatsTestedStrides_));
   }
-  io::addIoStatsToRuntimeStats(*ioStatistics_, "", result);
+  io::addIoStatsToRuntimeStats(
+      *ioStatistics_,
+      "",
+      RuntimeCounter::AggregationKind::kPerOperator,
+      result);
   if (const auto it = result.find(std::string(io::kStorageReadBytes));
       it != result.end()) {
     // Preserve the DWIO value before a ReadFile-layer value overrides it.
     // Overread bytes are defined relative to this counter.
-    result.emplace(kDwioStorageReadBytes, it->second);
+    auto metric = it->second;
+    metric.aggregation = RuntimeCounter::AggregationKind::kPerEvent;
+    result.emplace(kDwioStorageReadBytes, metric);
   }
   // Preserve a zero-valued totalScanTime before scan timing is recorded.
   result.insert({
@@ -1145,6 +1151,8 @@ CudfHiveDataSource::getRuntimeStats() {
     // Keep the ReadFile-layer value under the established key.
     if (key == io::kStorageReadBytes) {
       result[std::string(key)] = value;
+      result[std::string(key)].aggregation =
+          RuntimeCounter::AggregationKind::kPerOperator;
     } else {
       result.emplace(key, value);
     }

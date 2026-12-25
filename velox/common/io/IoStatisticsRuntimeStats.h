@@ -48,10 +48,13 @@ inline constexpr std::string_view kReadGapBytes{"readGapBytes"};
 inline constexpr std::string_view kZeroCopySegmentBytes{"zeroCopySegmentBytes"};
 
 /// Adds IoStatistics counters and latency histograms to runtime stats.
-/// The optional prefix distinguishes data and metadata I/O.
+/// The optional prefix distinguishes data and metadata I/O. 'aggregation'
+/// applies to the latencies and to the prefetch, storage read and RAM read
+/// bytes; the other metrics are per event.
 void addIoStatsToRuntimeStats(
     IoStatistics& ioStats,
     std::string_view prefix,
+    RuntimeCounter::AggregationKind aggregation,
     std::unordered_map<std::string, RuntimeMetric>& runtimeStats);
 
 } // namespace facebook::velox::io

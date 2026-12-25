@@ -677,11 +677,13 @@ TEST_F(LocalPartitionTest, blockingOnLocalExchangeQueue) {
                         core::QueryConfig::kMaxLocalExchangeBufferSize,
                         localExchangeBufferSize)
                     .assertResults("SELECT c0, count(1) FROM tmp GROUP BY c0");
+    auto stats = exec::PlanNodeStats::extract(task->taskStats(), nodeId);
     ASSERT_EQ(
-        exec::PlanNodeStats::extract(task->taskStats(), nodeId)
-            .customStats["blockedWaitForConsumerTimes"]
-            .sum,
-        test.numBlocked);
+        stats.customStats["blockedWaitForConsumerTimes"].sum, test.numBlocked);
+    if (test.numBlocked > 0) {
+      EXPECT_TRUE(
+          stats.customStats.at("blockedWaitForConsumerTimes").isPerOperator());
+    }
   }
 }
 
