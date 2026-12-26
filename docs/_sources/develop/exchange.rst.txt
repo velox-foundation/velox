@@ -128,8 +128,10 @@ choices as two strings:
 * ``serdeKind`` selects the data encoding, by ``VectorSerde`` name; it
   defaults to ``"Presto"``.
 
-See :doc:`operators` for the other properties of ``PartitionedOutputNode``,
-``ExchangeNode`` and ``MergeExchangeNode``.
+For the other properties of these nodes, see
+:ref:`PartitionedOutputNode<PartitionedOutputNode>`,
+:ref:`ExchangeNode<ExchangeNode>` and
+:ref:`MergeExchangeNode<MergeExchangeNode>`.
 
 Execution
 ---------

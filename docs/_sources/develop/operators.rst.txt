@@ -803,6 +803,8 @@ table write operations and returns the aggregated result.
    * - outputType
      - A list of output columns containing the metadata of the written data aggregated from multiple table write operations.
 
+.. _PartitionedOutputNode:
+
 PartitionedOutputNode
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -854,6 +856,8 @@ The values operation returns specified data.
    * - repeatTimes
      - How many times each vector should be produced as input.
 
+.. _ExchangeNode:
+
 ExchangeNode
 ~~~~~~~~~~~~
 
@@ -871,6 +875,8 @@ streams are coming from remote exchange or shuffle.
      - A list of columns in the input streams.
    * - shuffleOptions
      - Transport and serialization format of the input streams. They match those of the PartitionedOutputNode that produces the streams.
+
+.. _MergeExchangeNode:
 
 MergeExchangeNode
 ~~~~~~~~~~~~~~~~~
