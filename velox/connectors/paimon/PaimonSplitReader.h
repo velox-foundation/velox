@@ -23,11 +23,16 @@
 
 namespace facebook::velox::connector::paimon {
 
+class PaimonColumnsCaster;
+
 /// Reads a Paimon data file. Binds the columns of the file to the columns of
 /// the table by their field IDs, and reads as null the rows that Paimon Java
 /// reads as null in it: rows that lack every field the scan reads from them.
 /// Every Paimon data file opens through prepareSplit(): PaimonSplitReader
 /// reads the files of a split one by one, and each merge stream reads one.
+/// Both return the columns of a file of another schema in the types of the
+/// table. prepareFileColumns() plans the casts of the columns whose types
+/// changed, and the reads cast them.
 class PaimonFileReader : public connector::FileSplitReader {
  public:
   /// @param fieldIds Field IDs of the data columns of 'tableHandle', one per
@@ -50,6 +55,15 @@ class PaimonFileReader : public connector::FileSplitReader {
 
   ~PaimonFileReader() override;
 
+  /// Prepares the read of 'dataFile' of 'table' in the types of the table.
+  /// Checks that readers can read the columns of the scan from the file, gives
+  /// the readers the types in which they read its columns, and plans the casts
+  /// of the columns whose types readers do not convert. Call it before
+  /// prepareSplit() for every file.
+  void prepareFileColumns(
+      const PaimonTableHandle& table,
+      const PaimonDataFile& dataFile);
+
   /// Opens the file of the split as FileSplitReader::prepareSplit() does, and
   /// reads as null the rows that Paimon Java reads as null in it.
   void prepareSplit(
@@ -57,6 +71,10 @@ class PaimonFileReader : public connector::FileSplitReader {
       dwio::common::RuntimeStats& runtimeStats,
       const folly::F14FastMap<std::string, std::string>& fileReadOps = {})
       override;
+
+  /// Reads the next batch as FileSplitReader::next() does, and casts the
+  /// columns whose types changed to the types of the table.
+  uint64_t next(uint64_t size, VectorPtr& output) override;
 
  protected:
   // Paimon TIMESTAMP values have no time zone, in partition values as in data
@@ -75,6 +93,21 @@ class PaimonFileReader : public connector::FileSplitReader {
   // a split with it, and the data source passes it on to the next split. A
   // stale constant would read as null a row that a later file has.
   void clearNullRowFields();
+
+  // Reads up to 'size' rows into 'output' with 'mutation' as RowReader::next()
+  // does, and casts the columns of columnsCaster_. Returns the rows read.
+  uint64_t readBatch(
+      uint64_t size,
+      VectorPtr& output,
+      const dwio::common::Mutation* mutation);
+
+  // Casts the columns of the current file that read in other types, or null if
+  // there are none. prepareSplit() reads them in those types.
+  std::unique_ptr<PaimonColumnsCaster> columnsCaster_;
+
+  // Batch of type columnsCaster_->inputType() that the row reader reads the
+  // current file into, set while columnsCaster_ is.
+  VectorPtr castInput_;
 
  private:
   const std::vector<PaimonFieldId> fieldIds_;

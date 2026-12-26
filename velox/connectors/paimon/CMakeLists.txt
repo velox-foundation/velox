@@ -239,6 +239,8 @@ velox_link_libraries(
 
 velox_add_library(
   velox_paimon_connector
+  PaimonCast.cpp
+  PaimonColumnsCaster.cpp
   PaimonConnector.cpp
   PaimonDataSink.cpp
   PaimonDataSource.cpp
@@ -251,6 +253,8 @@ velox_add_library(
   PaimonSchemaEvolution.cpp
   PaimonSplitReader.cpp
   HEADERS
+  PaimonCast.h
+  PaimonColumnsCaster.h
   PaimonConfig.h
   PaimonConnector.h
   PaimonDataSink.h

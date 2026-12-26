@@ -89,6 +89,26 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gmock
   )
 
+  add_executable(velox_paimon_cast_test PaimonCastTest.cpp)
+  add_test(velox_paimon_cast_test velox_paimon_cast_test)
+  target_link_libraries(
+    velox_paimon_cast_test
+    velox_paimon_connector
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+  )
+
+  add_executable(velox_paimon_columns_caster_test PaimonColumnsCasterTest.cpp)
+  add_test(velox_paimon_columns_caster_test velox_paimon_columns_caster_test)
+  target_link_libraries(
+    velox_paimon_columns_caster_test
+    velox_paimon_connector
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+  )
+
   add_executable(
     velox_paimon_merge_function_test
     AggregatorErrorsTest.cpp

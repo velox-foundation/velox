@@ -16,6 +16,9 @@
 #include "velox/connectors/paimon/PaimonSchemaEvolution.h"
 
 #include <folly/container/F14Map.h>
+#include <algorithm>
+
+#include "velox/connectors/paimon/PaimonCast.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -50,6 +53,18 @@ bool widens(const Type& from, const Type& to) {
   return from == *REAL() && to == *DOUBLE();
 }
 
+// Returns the type in which readers read a primitive field. 'tableType' is the
+// type of the field in the table and 'fileType' its type in the file. The
+// result is 'tableType' if the types are equal or readers convert the file
+// type to it. Otherwise it is 'fileType', and the field casts to the table
+// type after the read.
+const TypePtr& primitiveReadType(
+    const TypePtr& tableType,
+    const TypePtr& fileType) {
+  return *tableType == *fileType || widens(*fileType, *tableType) ? tableType
+                                                                  : fileType;
+}
+
 // Returns the indexes of the fields of a row by field ID, given the field IDs
 // 'fieldId' of the row.
 folly::F14FastMap<int32_t, column_index_t> fieldIndexes(
@@ -71,6 +86,15 @@ bool readsField(const common::ScanSpec* spec, const std::string& name) {
   }
   const auto* child = spec->childByName(name);
   return child != nullptr && !child->isConstant();
+}
+
+// Returns whether the scan of a row of type 'type' that 'spec' describes reads
+// any field of it.
+bool readsAnyField(const common::ScanSpec* spec, const RowType& type) {
+  return std::any_of(
+      type.names().begin(), type.names().end(), [&](const auto& name) {
+        return readsField(spec, name);
+      });
 }
 
 // Returns the ScanSpec of child 'name' of 'spec': a field of a row, the
@@ -151,7 +175,11 @@ void checkField(
         filePath);
     return;
   }
-  if (tableType == fileType || widens(fileType, tableType)) {
+  // Paimon Java also allows type changes that narrow, such as BIGINT to INT,
+  // unless the table sets 'disable-explicit-type-casting', and reads the files
+  // written before them by casting their values, as PaimonCast does.
+  if (tableType == fileType || widens(fileType, tableType) ||
+      PaimonCast::canCast(fileType, tableType)) {
     return;
   }
   VELOX_NYI(
@@ -161,6 +189,97 @@ void checkField(
       fileType.toString(),
       tableType.toString(),
       filePath);
+}
+
+// Returns the type in which readers read a field. 'tableType' is the type of
+// the field in the table and 'fileType' its type in the file. The result is
+// 'tableType', but each field in it that readers cannot convert from the file
+// type takes the file type. Such a field casts to the table type after the
+// read. Fields that 'spec' does not read keep the table type. A null 'spec'
+// reads all fields. Fields of rows match by the field IDs in 'tableId' and
+// 'fileId'. Returns nullptr for a row that reads as null.
+TypePtr readType(
+    const TypePtr& tableType,
+    const PaimonFieldId& tableId,
+    const TypePtr& fileType,
+    const PaimonFieldId& fileId,
+    const common::ScanSpec* spec) {
+  if (tableType->isRow() && fileType->isRow()) {
+    const auto& tableRow = tableType->asRow();
+    const auto fileFields = fieldIndexes(fileId);
+    std::vector<TypePtr> types;
+    types.reserve(tableRow.size());
+    bool found{false};
+    for (column_index_t i = 0; i < tableRow.size(); ++i) {
+      const auto& name = tableRow.nameOf(i);
+      // NOLINTNEXTLINE(facebook-hte-ParameterUncheckedArrayBounds)
+      const auto it = fileFields.find(tableId.children[i].id);
+      auto type = it == fileFields.end() || !readsField(spec, name)
+          ? nullptr
+          : readType(
+                tableRow.childAt(i),
+                tableId.children[i],
+                fileType->childAt(it->second),
+                // NOLINTNEXTLINE(facebook-hte-ParameterUncheckedArrayBounds)
+                fileId.children[it->second],
+                childSpec(spec, name));
+      if (type == nullptr) {
+        type = tableRow.childAt(i);
+      } else {
+        found = true;
+      }
+      types.push_back(std::move(type));
+    }
+    // Paimon Java reads the row as null if 'spec' reads fields of it but the
+    // file has none of them, or only rows that read as null.
+    if (!found && readsAnyField(spec, tableRow)) {
+      return nullptr;
+    }
+    return ROW(std::vector<std::string>(tableRow.names()), std::move(types));
+  }
+  if (tableType->isArray() && fileType->isArray()) {
+    auto elementType = readType(
+        tableType->childAt(0),
+        tableId.children[0],
+        fileType->childAt(0),
+        fileId.children[0],
+        childSpec(spec, common::ScanSpec::kArrayElementsFieldName));
+    if (elementType == nullptr) {
+      elementType = tableType->childAt(0);
+    }
+    return ARRAY(std::move(elementType));
+  }
+  if (tableType->isMap() && fileType->isMap()) {
+    // checkField() requires a map that a scan reads to keep the type of its
+    // keys. Keys of a map that no scan reads keep the type of the file, which
+    // readers check against the file.
+    const auto& tableKey = tableType->childAt(0);
+    const auto& fileKey = fileType->childAt(0);
+    auto valueType = readType(
+        tableType->childAt(1),
+        tableId.children[1],
+        fileType->childAt(1),
+        fileId.children[1],
+        childSpec(spec, common::ScanSpec::kMapValuesFieldName));
+    if (valueType == nullptr) {
+      valueType = tableType->childAt(1);
+    }
+    return MAP(
+        tableKey->isPrimitiveType() && fileKey->isPrimitiveType()
+            ? primitiveReadType(tableKey, fileKey)
+            : tableKey,
+        std::move(valueType));
+  }
+  // readType() does not check the type change. checkColumns() checks it for
+  // the fields that a scan reads. readerSchema() also calls readType() for the
+  // fields that no scan reads, and their changes must not fail the scan. Such
+  // a change can turn a row, array or map into another kind, as Paimon Java
+  // allows casts of them to strings. The field then reads in the type of the
+  // file.
+  if (!tableType->isPrimitiveType() || !fileType->isPrimitiveType()) {
+    return fileType;
+  }
+  return primitiveReadType(tableType, fileType);
 }
 
 } // namespace
@@ -208,10 +327,14 @@ void PaimonSchemaEvolution::checkColumns(
     }
     const auto& name = child->fieldName();
     const auto tableIndex = tableSchema_->rowType->getChildIdxIfExists(name);
+    // Merge reads also read _SEQUENCE_NUMBER and _VALUE_KIND. They are not
+    // table columns, and their types are the same in every file.
     if (!tableIndex.has_value()) {
       continue;
     }
     const auto fileIndex = fileColumn(*tableIndex);
+    // The file lacks the columns added after it was written. They read as
+    // null.
     if (!fileIndex.has_value()) {
       continue;
     }
@@ -224,6 +347,75 @@ void PaimonSchemaEvolution::checkColumns(
         child.get(),
         filePath_);
   }
+}
+
+std::vector<PaimonSchemaEvolution::CastColumn>
+PaimonSchemaEvolution::castColumns(const common::ScanSpec& scanSpec) const {
+  VELOX_CHECK(columnsChanged());
+  const auto& tableType = *tableSchema_->rowType;
+  std::vector<CastColumn> columns;
+  for (const auto& child : scanSpec.children()) {
+    if (child->columnType() != common::ScanSpec::ColumnType::kRegular) {
+      continue;
+    }
+    const auto& name = child->fieldName();
+    const auto tableIndex = tableType.getChildIdxIfExists(name);
+    // Columns that are not table columns, such as _SEQUENCE_NUMBER and
+    // _VALUE_KIND, have the same types in every file.
+    if (!tableIndex.has_value()) {
+      continue;
+    }
+    const auto fileIndex = fileColumn(*tableIndex);
+    // The file lacks the columns added after it was written. They read as
+    // null in their own types.
+    if (!fileIndex.has_value()) {
+      continue;
+    }
+    const auto& columnType = tableType.childAt(*tableIndex);
+    // readType() goes through the fields nested in the column.
+    auto type = readType(
+        columnType,
+        tableSchema_->fieldIds[*tableIndex],
+        fileSchema_->rowType->childAt(*fileIndex),
+        fileSchema_->fieldIds[*fileIndex],
+        child.get());
+    // A column that reads as null reads in its own type.
+    if (type != nullptr && *type != *columnType) {
+      columns.push_back(
+          {.name = name, .tableType = columnType, .readType = std::move(type)});
+    }
+  }
+  return columns;
+}
+
+RowTypePtr PaimonSchemaEvolution::readerSchema(const RowType& columns) const {
+  VELOX_CHECK(columnsChanged());
+  const auto& tableType = *tableSchema_->rowType;
+  std::vector<TypePtr> types;
+  types.reserve(columns.size());
+  for (column_index_t i = 0; i < columns.size(); ++i) {
+    // Columns that are not table columns, the _SEQUENCE_NUMBER and _VALUE_KIND
+    // columns of merge reads, and columns that the file lacks keep their types.
+    const auto tableIndex = tableType.getChildIdxIfExists(columns.nameOf(i));
+    const auto fileIndex =
+        tableIndex.has_value() ? fileColumn(*tableIndex) : std::nullopt;
+    if (!fileIndex.has_value()) {
+      types.push_back(columns.childAt(i));
+      continue;
+    }
+    const auto& columnType = tableType.childAt(*tableIndex);
+    auto type = readType(
+        columnType,
+        tableSchema_->fieldIds[*tableIndex],
+        fileSchema_->rowType->childAt(*fileIndex),
+        fileSchema_->fieldIds[*fileIndex],
+        /*spec=*/nullptr);
+    if (type == nullptr) {
+      type = columnType;
+    }
+    types.push_back(std::move(type));
+  }
+  return ROW(std::vector<std::string>(columns.names()), std::move(types));
 }
 
 std::optional<column_index_t> PaimonSchemaEvolution::fileColumn(
