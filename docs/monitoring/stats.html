@@ -452,8 +452,7 @@ merge.</p></td>
 </section>
 <section id="pythoncall">
 <h2>PythonCall<a class="headerlink" href="#pythoncall" title="Link to this heading">¶</a></h2>
-<p>These stats are reported only by PythonCall operator. The worker process’s CPU
-time and the wall time it was busy are in the operator’s background timing.</p>
+<p>These stats are reported only by PythonCall operator.</p>
 <table class="docutils align-default">
 <colgroup>
 <col style="width: 40.0%" />
@@ -480,7 +479,11 @@ the max, not the sum, is the node’s count.</p></td>
 <td><p>nanos</p></td>
 <td><p>The time the worker spent in the functions, per batch.</p></td>
 </tr>
-<tr class="row-odd"><td><p>pythonWorkerPeakMemoryBytes</p></td>
+<tr class="row-odd"><td><p>pythonWorkerCpuNanos</p></td>
+<td><p>nanos</p></td>
+<td><p>The CPU time of the worker process, user and system.</p></td>
+</tr>
+<tr class="row-even"><td><p>pythonWorkerPeakMemoryBytes</p></td>
 <td><p>bytes</p></td>
 <td><p>The peak resident memory of the worker process.</p></td>
 </tr>
