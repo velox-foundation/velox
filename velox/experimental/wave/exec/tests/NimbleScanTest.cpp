@@ -32,6 +32,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/experimental/wave/dwio/nimble/NimbleDeviceStripe.h"
 #include "velox/experimental/wave/dwio/nimble/NimbleSplitReader.h"
 #include "velox/experimental/wave/dwio/nimble/NimbleStream.h"
 #include "velox/experimental/wave/exec/ToWave.h"
@@ -40,6 +41,8 @@
 
 DECLARE_int32(wave_max_reader_batch_rows);
 DECLARE_int32(wave_reader_rows_per_tb);
+DECLARE_bool(wave_nimble_device_decompress);
+DECLARE_double(wave_nimble_compact_fraction);
 
 DEFINE_int64(
     nimble_scan_test_max_rss_mb,
@@ -1036,6 +1039,104 @@ class NimbleScanTest : public HiveConnectorTestBase {
     return stripes;
   }
 
+  // Walks the stripes of the last written file on the device and expects the
+  // trees that the walk finds, completed on the host, to be those that the
+  // host parser makes from the stream bytes with deferred decompression.
+  void expectDeviceTreesAsParsed() {
+    auto file = std::make_shared<LocalReadFile>(files_.back()->getPath());
+    auto readerBase = openReader();
+    const auto& tablet = readerBase->tablet();
+    int32_t numCompared = 0;
+    for (uint32_t stripe = 0; stripe < tablet.stripeCount(); ++stripe) {
+      const auto id = tablet.stripeIdentifier(stripe);
+      std::vector<std::string> streams;
+      std::vector<wave::DeviceStripeInput> inputs;
+      int64_t size = 0;
+      for (uint32_t streamId = 0; streamId < tablet.streamCount(id);
+           ++streamId) {
+        const auto location = tablet.streamLocation(id, streamId);
+        if (location.size == 0) {
+          continue;
+        }
+        auto& bytes = streams.emplace_back(location.size, '\0');
+        file->pread(
+            tablet.stripeOffset(stripe) + location.offset,
+            location.size,
+            bytes.data());
+        inputs.push_back({size, static_cast<int64_t>(location.size)});
+        size += static_cast<int64_t>(bits::roundUp(
+            location.size + wave::HostStripe::kStreamPadding, sizeof(int64_t)));
+      }
+      if (size == 0) {
+        continue;
+      }
+      auto pinned = wave::getTransferArena().allocate<char>(size);
+      std::memset(pinned->as<char>(), 0, size);
+      for (auto i = 0; i < streams.size(); ++i) {
+        std::memcpy(
+            pinned->as<char>() + inputs[i].offset,
+            streams[i].data(),
+            streams[i].size());
+      }
+      const auto device =
+          wave::decompressStripeOnDevice(std::move(pinned), size, inputs);
+      for (auto i = 0; i < streams.size(); ++i) {
+        SCOPED_TRACE(fmt::format("stripe {} stream {}", stripe, i));
+        wave::EncodedStream expected;
+        wave::NimbleStream::parse(
+            streams[i],
+            pool_.get(),
+            /*isNulls=*/false,
+            expected,
+            /*deferDecompression=*/true);
+        auto actual = *device.streams[i].tree;
+        wave::NimbleStream::finishDeviceTree(/*isNulls=*/false, actual);
+        expectSameTree(expected, actual);
+        ++numCompared;
+      }
+    }
+    EXPECT_GT(numCompared, 0);
+  }
+
+  static void expectSameTree(
+      const wave::EncodedStream& expected,
+      const wave::EncodedStream& actual) {
+    ASSERT_EQ(expected.nodes.size(), actual.nodes.size());
+    for (auto i = 0; i < expected.nodes.size(); ++i) {
+      EXPECT_EQ(
+          std::memcmp(
+              &expected.nodes[i], &actual.nodes[i], sizeof(wave::EncodingNode)),
+          0)
+          << "node " << i;
+    }
+    EXPECT_EQ(expected.nodeAccessors, actual.nodeAccessors);
+    EXPECT_EQ(expected.accessors, actual.accessors);
+    EXPECT_EQ(expected.prepareNodes, actual.prepareNodes);
+    ASSERT_EQ(expected.chunks.size(), actual.chunks.size());
+    for (auto i = 0; i < expected.chunks.size(); ++i) {
+      EXPECT_EQ(expected.chunks[i].firstRow, actual.chunks[i].firstRow);
+      EXPECT_EQ(expected.chunks[i].root, actual.chunks[i].root);
+      EXPECT_EQ(expected.chunks[i].shape, actual.chunks[i].shape);
+    }
+    EXPECT_EQ(expected.numRows, actual.numRows);
+    EXPECT_EQ(expected.hasNulls, actual.hasNulls);
+    EXPECT_EQ(expected.streamSize, actual.streamSize);
+  }
+
+  // Runs 'plan' on 'split' with the stripes prepared on the device and
+  // expects the results of 'sql'.
+  void assertDeviceQuery(
+      const core::PlanNodePtr& plan,
+      const std::shared_ptr<connector::ConnectorSplit>& split,
+      const std::string& sql) {
+    gflags::FlagSaver saver;
+    FLAGS_wave_nimble_device_decompress = true;
+    auto& stats = wave::deviceStripeStats();
+    const int64_t numStripes = stats.numStripes;
+    assertQuery(plan, split, sql);
+    EXPECT_GT(stats.numStripes, numStripes);
+  }
+
   // Returns a string of 'row'. Strings are up to 4 bytes, 7 to 12 bytes
   // (inline in a StringView), longer, and for a few rows over 64KB.
   static std::string stringValue(int64_t row) {
@@ -1814,6 +1915,13 @@ TEST_F(NimbleScanTest, deltaEncodings) {
       "b64",
       std::make_shared<common::BigintRange>(INT64_MIN, 99'999'999'999, false),
       "b64 < 100000000000");
+  // The device walk finds the DeltaBlock headers and the prepare ops read the
+  // blocks on the device.
+  expectDeviceTreesAsParsed();
+  assertDeviceQuery(
+      PlanBuilder(pool_.get()).tableScan(type).planNode(),
+      split,
+      "SELECT * FROM tmp");
 }
 
 // The positions of the few nulls of a SparseBool are ascending, so the writer
@@ -1888,6 +1996,11 @@ TEST_F(NimbleScanTest, deltaNullPositions) {
       "s.a",
       std::make_shared<common::BigintRange>(INT64_MIN, 99, false),
       "s.a < 100");
+  expectDeviceTreesAsParsed();
+  assertDeviceQuery(
+      PlanBuilder(pool_.get()).tableScan(type).planNode(),
+      split,
+      "SELECT * FROM tmp");
 }
 
 TEST_F(NimbleScanTest, negativeIntegerFilters) {
@@ -2295,6 +2408,93 @@ TEST_F(NimbleScanTest, compressed) {
             .planNode(),
         split,
         "SELECT * FROM tmp WHERE nulls7 > 20000 AND mostly5 = 5");
+  }
+}
+
+// Scans files whose leaves are compressed with the stripes decompressed on
+// the device. The trees that the walk on the device finds are those that the
+// host parser makes. Zstd and OpenZL payloads are decompressed on the device,
+// and so are MetaInternal payloads, which hold bare OpenZL or zstd frames. A
+// stripe with payloads of another codec, such as Lz4, is rejected. Each stripe
+// is either compacted or kept with its payloads decompressed apart, depending
+// on FLAGS_wave_nimble_compact_fraction.
+TEST_F(NimbleScanTest, deviceDecompressed) {
+  gflags::FlagSaver saver;
+  FLAGS_wave_nimble_device_decompress = true;
+  for (const double compactFraction : {0.0, 2.0}) {
+    SCOPED_TRACE(fmt::format("compactFraction {}", compactFraction));
+    FLAGS_wave_nimble_compact_fraction = compactFraction;
+    std::vector<CompressionType> compressions{
+        CompressionType::Uncompressed,
+        CompressionType::Zstd,
+        CompressionType::OpenZL,
+        CompressionType::Lz4,
+    };
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+    compressions.push_back(CompressionType::MetaInternal);
+#endif
+    for (auto compression : compressions) {
+      SCOPED_TRACE(nimble::toString(compression));
+      vectors_.clear();
+      compression_ = compression;
+      auto split = makeNullsAndRunsFile();
+      auto type = asRowType(vectors_[0]->type());
+      auto& stats = wave::deviceStripeStats();
+      stats.clear();
+      if (compression == CompressionType::Lz4) {
+        VELOX_ASSERT_THROW(
+            AssertQueryBuilder(
+                PlanBuilder(pool_.get()).tableScan(type).planNode())
+                .split(wave::test::copySplit(split))
+                .copyResults(pool_.get()),
+            "Nimble compression not decompressible on GPU");
+        continue;
+      }
+      expectDeviceTreesAsParsed();
+      assertQuery(
+          PlanBuilder(pool_.get()).tableScan(type).planNode(),
+          split,
+          "SELECT * FROM tmp");
+      assertQuery(
+          PlanBuilder(pool_.get())
+              .tableScan(type, {"nulls7 > 20000", "mostly5 = 5"})
+              .planNode(),
+          split,
+          "SELECT * FROM tmp WHERE nulls7 > 20000 AND mostly5 = 5");
+      LOG(INFO) << nimble::toString(compression) << ": " << stats.toString();
+      EXPECT_GT(stats.numStripes, 0);
+      switch (compression) { // NOLINT(clang-diagnostic-switch-enum)
+        case CompressionType::Uncompressed:
+          EXPECT_EQ(stats.numStripes, stats.numUncompressed);
+          break;
+        case CompressionType::Zstd:
+          EXPECT_GT(stats.numZstdPayloads, 0);
+          EXPECT_EQ(
+              compactFraction == 0 ? stats.numCompact : stats.numKeepCopy,
+              stats.numStripes);
+          break;
+        case CompressionType::OpenZL:
+          EXPECT_GT(stats.numOpenZlPayloads, 0);
+          EXPECT_EQ(stats.numCpuOpenZlPayloads, 0);
+          EXPECT_EQ(
+              compactFraction == 0 ? stats.numCompact : stats.numKeepCopy,
+              stats.numStripes);
+          break;
+        case CompressionType::MetaInternal:
+          // Whether managed compression stores some payloads uncompressed
+          // depends on its remote configuration.
+          EXPECT_GT(
+              stats.numOpenZlPayloads + stats.numZstdPayloads +
+                  stats.numStoredPayloads,
+              0);
+          EXPECT_EQ(
+              compactFraction == 0 ? stats.numCompact : stats.numKeepCopy,
+              stats.numStripes);
+          break;
+        default:
+          break;
+      }
+    }
   }
 }
 
@@ -2911,21 +3111,28 @@ TEST_F(NimbleScanTest, missingColumns) {
         .project(projections)
         .planNode();
   };
-  AssertQueryBuilder(scan({}))
-      .split(wave::test::copySplit(split))
-      .assertResults(expected);
-  // Filters on columns that are null in a stripe or not in the file.
-  AssertQueryBuilder(scan({"sparse > 30000"}))
-      .split(wave::test::copySplit(split))
-      .assertResults(
-          std::static_pointer_cast<RowVector>(
-              expected->slice(10'001, numRows - 10'001)));
-  AssertQueryBuilder(scan({"rn < 5000", "st.x > 10"}))
-      .split(wave::test::copySplit(split))
-      .assertEmptyResults();
-  AssertQueryBuilder(scan({"extra > 5"}))
-      .split(wave::test::copySplit(split))
-      .assertEmptyResults();
+  // On the device, the elements of 'arr' in the stripe without their stream
+  // are null without decoding the lengths on the host.
+  for (const bool device : {false, true}) {
+    SCOPED_TRACE(fmt::format("device {}", device));
+    gflags::FlagSaver saver;
+    FLAGS_wave_nimble_device_decompress = device;
+    AssertQueryBuilder(scan({}))
+        .split(wave::test::copySplit(split))
+        .assertResults(expected);
+    // Filters on columns that are null in a stripe or not in the file.
+    AssertQueryBuilder(scan({"sparse > 30000"}))
+        .split(wave::test::copySplit(split))
+        .assertResults(
+            std::static_pointer_cast<RowVector>(
+                expected->slice(10'001, numRows - 10'001)));
+    AssertQueryBuilder(scan({"rn < 5000", "st.x > 10"}))
+        .split(wave::test::copySplit(split))
+        .assertEmptyResults();
+    AssertQueryBuilder(scan({"extra > 5"}))
+        .split(wave::test::copySplit(split))
+        .assertEmptyResults();
+  }
 }
 
 // Reads whole struct columns into struct results: a struct with a nested
