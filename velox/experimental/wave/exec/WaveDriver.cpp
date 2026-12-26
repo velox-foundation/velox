@@ -341,6 +341,24 @@ bool WaveDriver::shouldYield(exec::StopReason taskStopReason) const {
        getOutputWatch_.elapsed().count() >= getOutputTimeLimitMs_);
 }
 
+exec::BlockingReason WaveDriver::isBlocked(ContinueFuture* future) {
+  if (blockingFuture_.valid()) {
+    *future = std::move(blockingFuture_);
+    return blockingReason_;
+  }
+  if (outputSink_ != nullptr && !finished_) {
+    return outputSink_->isBlocked(future);
+  }
+  return exec::BlockingReason::kNotBlocked;
+}
+
+void WaveDriver::finishSink() {
+  if (outputSink_ != nullptr && !sinkFinished_) {
+    sinkFinished_ = true;
+    outputSink_->finish();
+  }
+}
+
 RowVectorPtr WaveDriver::getOutput() {
   if (finished_) {
     return nullptr;
@@ -412,6 +430,7 @@ RowVectorPtr WaveDriver::advancePipelines() {
               break;
             } else {
               // Last finished.
+              finishSink();
               finished_ = true;
               updateStats();
               if (maybeWaitForPeers()) {
@@ -430,6 +449,7 @@ RowVectorPtr WaveDriver::advancePipelines() {
     setError();
     throw;
   }
+  finishSink();
   finished_ = true;
   updateStats();
   return nullptr;
@@ -841,6 +861,17 @@ Advance WaveDriver::advance(int pipelineIdx) {
             return Advance::kResult;
           }
           --i;
+          if (outputSink_ != nullptr) {
+            ContinueFuture sinkFuture;
+            const auto reason = outputSink_->isBlocked(&sinkFuture);
+            if (reason != exec::BlockingReason::kNotBlocked) {
+              blockingReason_ = reason;
+              blockingFuture_ = std::move(sinkFuture);
+              totalWaitLoops += waitLoops;
+              waveStats_.waitTime.micros += waitUs;
+              return Advance::kBlocked;
+            }
+          }
         }
       } else if (!isWaiting) {
         waitingSince = WaveTime::getMicro();
@@ -889,6 +920,13 @@ RowVectorPtr WaveDriver::makeResult(
     if (!isConstant[i]) {
       computed.push_back(resultOrder_[i]);
     }
+  }
+  if (outputSink_ != nullptr) {
+    VELOX_CHECK(
+        constantResults_.empty(),
+        "A Wave output sink cannot take constant result columns");
+    outputSink_->addBatch(stream.getDeviceOutput(operatorId, computed));
+    return nullptr;
   }
   std::vector<VectorPtr> computedChildren(computed.size());
   int32_t numRows = stream.getOutput(
