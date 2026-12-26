@@ -795,7 +795,9 @@ struct OverlayFunctionBase {
       int32_t pos,
       int32_t len) {
     // Calculate and append first part.
-    auto startAndLength = substring<isAscii, isVarchar>(input, 1, pos - 1);
+    const int64_t prefixLength = std::clamp<int64_t>(
+        static_cast<int64_t>(pos) - 1, INT32_MIN, INT32_MAX);
+    auto startAndLength = substring<isAscii, isVarchar>(input, 1, prefixLength);
     append<isAscii, isVarchar>(result, input, startAndLength);
 
     // Append second part.
@@ -812,7 +814,9 @@ struct OverlayFunctionBase {
         length = replace.size();
       }
     }
-    int64_t start = (int64_t)pos + (int64_t)length;
+    int64_t start = static_cast<int64_t>(pos) + static_cast<int64_t>(length);
+    start = std::clamp<int64_t>(
+        start, static_cast<int64_t>(INT32_MIN) + 1, INT32_MAX);
     startAndLength = substring<isAscii, isVarchar>(input, start, INT32_MAX);
     append<isAscii, isVarchar>(result, input, startAndLength);
   }

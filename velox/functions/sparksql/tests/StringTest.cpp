@@ -1063,6 +1063,8 @@ TEST_F(StringTest, overlayVarchar) {
   EXPECT_EQ(overlay("Spark SQL", "##", 0, 4), "##rk SQL");
   EXPECT_EQ(overlay("Spark SQL", "##", -10, -1), "##park SQL");
   EXPECT_EQ(overlay("Spark SQL", "##", -10, 4), "##rk SQL");
+  EXPECT_EQ(overlay("abc", "X", INT32_MIN, INT32_MAX), "Xc");
+  EXPECT_EQ(overlay("abc", "X", INT32_MIN, 0), "Xabc");
 }
 
 TEST_F(StringTest, overlayVarbinary) {
@@ -1093,6 +1095,8 @@ TEST_F(StringTest, overlayVarbinary) {
   EXPECT_EQ(overlay("Spark SQL", "##", 0, 4), "##rk SQL");
   EXPECT_EQ(overlay("Spark SQL", "##", -10, -1), "##park SQL");
   EXPECT_EQ(overlay("Spark SQL", "##", -10, 4), "##rk SQL");
+  EXPECT_EQ(overlay("abc", "X", INT32_MIN, INT32_MAX), "Xc");
+  EXPECT_EQ(overlay("abc", "X", INT32_MIN, 0), "Xabc");
 }
 
 TEST_F(StringTest, repeat) {
