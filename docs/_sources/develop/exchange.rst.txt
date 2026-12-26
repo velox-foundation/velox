@@ -5,8 +5,14 @@ Exchange
 Exchange, also called shuffle, redistributes rows between the stages of a
 distributed query. The producing stage's tasks split their output rows into
 partitions, and each task of the consuming stage receives one partition: the
-rows of that partition from all producing tasks. Broadcast gives every consumer
-all rows; arbitrary output gives each row to any one consumer.
+rows of that partition from all producing tasks. Other kinds of exchange:
+
+* Gather sends all rows to a single consumer. It is partitioned output with one
+  partition and no keys (``PartitionedOutputNode::single()``).
+* Broadcast gives every consumer all rows.
+* Arbitrary output delivers each row to exactly one consumer, in a
+  non-deterministic order, for example to whichever consumer asks for data
+  first.
 
 Velox defines the plan nodes, operators and interfaces of an exchange, and
 provides an in-memory implementation. An application provides the rest: how
