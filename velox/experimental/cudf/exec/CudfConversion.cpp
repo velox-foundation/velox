@@ -31,6 +31,9 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <atomic>
+#include <limits>
+
 namespace facebook::velox::cudf_velox {
 
 namespace {
@@ -57,11 +60,17 @@ RowVectorPtr mergeRowVectors(
   return copy;
 }
 
+std::atomic<int32_t>& defaultGpuBatchSizeRowsStorage() {
+  static std::atomic<int32_t> defaultRows{
+      CudfFromVelox::kDefaultGpuBatchSizeRows};
+  return defaultRows;
+}
+
 cudf::size_type preferredGpuBatchSizeRows(
     const facebook::velox::core::QueryConfig& queryConfig) {
-  constexpr cudf::size_type kDefaultGpuBatchSizeRows = 100000;
   const auto batchSize = queryConfig.get<int32_t>(
-      CudfFromVelox::kGpuBatchSizeRows, kDefaultGpuBatchSizeRows);
+      CudfFromVelox::kGpuBatchSizeRows,
+      CudfFromVelox::defaultGpuBatchSizeRows());
   VELOX_CHECK_GT(batchSize, 0, "velox.cudf.gpu_batch_size_rows must be > 0");
   VELOX_CHECK_LE(
       batchSize,
@@ -70,6 +79,19 @@ cudf::size_type preferredGpuBatchSizeRows(
   return batchSize;
 }
 } // namespace
+
+int32_t CudfFromVelox::defaultGpuBatchSizeRows() {
+  return defaultGpuBatchSizeRowsStorage().load(std::memory_order_relaxed);
+}
+
+void CudfFromVelox::setDefaultGpuBatchSizeRows(int32_t rows) {
+  VELOX_USER_CHECK_GT(rows, 0, "velox.cudf.gpu_batch_size_rows must be > 0");
+  VELOX_USER_CHECK_LE(
+      rows,
+      std::numeric_limits<vector_size_t>::max(),
+      "velox.cudf.gpu_batch_size_rows must be <= max(vector_size_t)");
+  defaultGpuBatchSizeRowsStorage().store(rows, std::memory_order_relaxed);
+}
 
 CudfFromVelox::CudfFromVelox(
     int32_t operatorId,
