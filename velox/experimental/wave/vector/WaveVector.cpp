@@ -901,7 +901,11 @@ BufferPtr WaveVector::veloxNulls(int32_t size) {
   if (!nulls_) {
     return nullptr;
   }
-  auto nulls = BufferView<NoopReleaser>::create(nulls_, size, NoopReleaser{});
+  // The view keeps the buffer of the nulls: the Velox vector can outlive
+  // 'this', e.g. a struct, whose buffer has only its nulls.
+  VELOX_CHECK_NOT_NULL(values_);
+  auto nulls = VeloxWaveBufferView::create(
+      values_, nulls_ - values_->as<uint8_t>(), size);
   toBits(
       const_cast<uint64_t*>(nulls->as<uint64_t>()),
       static_cast<int32_t>(nulls->capacity()));
