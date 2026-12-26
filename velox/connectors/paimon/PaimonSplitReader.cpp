@@ -21,10 +21,12 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/connectors/common/FileConfig.h"
 #include "velox/connectors/common/FileDataSource.h"
+#include "velox/connectors/paimon/PaimonColumnsCaster.h"
 #include "velox/connectors/paimon/PaimonSchemaEvolution.h"
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -209,6 +211,33 @@ PaimonFileReader::~PaimonFileReader() {
   clearNullRowFields();
 }
 
+void PaimonFileReader::prepareFileColumns(
+    const PaimonTableHandle& table,
+    const PaimonDataFile& dataFile) {
+  castInput_.reset();
+  columnsCaster_.reset();
+  // A nested null constant from the previous file can hide a type change.
+  clearNullRowFields();
+  const PaimonSchemaEvolution evolution(table, dataFile);
+  evolution.checkColumns(*scanSpec_);
+  // Readers of some formats check the types of a file against the file
+  // schema, so the files of other schemas take the types they read in.
+  baseReaderOpts_.setFileSchema(tableHandle_->dataColumns());
+  if (!evolution.columnsChanged()) {
+    return;
+  }
+  baseReaderOpts_.setFileSchema(
+      evolution.readerSchema(*tableHandle_->dataColumns()));
+  auto castColumns = evolution.castColumns(*scanSpec_);
+  if (castColumns.empty()) {
+    return;
+  }
+  columnsCaster_ = std::make_unique<PaimonColumnsCaster>(
+      std::move(castColumns), *scanSpec_, readerOutputType_);
+  castInput_ = BaseVector::create(
+      columnsCaster_->inputType(), 0, connectorQueryCtx_->memoryPool());
+}
+
 void PaimonFileReader::prepareSplit(
     std::shared_ptr<common::MetadataFilter> metadataFilter,
     dwio::common::RuntimeStats& runtimeStats,
@@ -219,6 +248,9 @@ void PaimonFileReader::prepareSplit(
     return;
   }
   auto rowType = getAdaptedRowType();
+  if (columnsCaster_ != nullptr) {
+    rowType = columnsCaster_->readType(rowType);
+  }
   // Stats tests skip constant columns, so the rows that read as null must be
   // set before them.
   setNullRowFields(
@@ -232,6 +264,32 @@ void PaimonFileReader::prepareSplit(
     return;
   }
   createRowReader(std::move(metadataFilter), std::move(rowType), std::nullopt);
+}
+
+uint64_t PaimonFileReader::next(uint64_t size, VectorPtr& output) {
+  dwio::common::Mutation mutation;
+  mutation.randomSkip = baseReaderOpts_.randomSkip().get();
+  return readBatch(
+      size, output, mutation.randomSkip != nullptr ? &mutation : nullptr);
+}
+
+uint64_t PaimonFileReader::readBatch(
+    uint64_t size,
+    VectorPtr& output,
+    const dwio::common::Mutation* mutation) {
+  if (columnsCaster_ == nullptr) {
+    return baseRowReader_->next(size, output, mutation);
+  }
+  // The row reader reads the cast columns in the types of the file, in which
+  // their filters cannot test values. PaimonColumnsCaster disables those
+  // filters in the ScanSpec, so the reader neither drops rows nor skips row
+  // groups by them, and cast() tests them on the cast values.
+  const auto rowsRead = baseRowReader_->next(size, castInput_, mutation);
+  if (rowsRead > 0) {
+    output = columnsCaster_->cast(
+        *castInput_->asChecked<RowVector>(), connectorQueryCtx_->memoryPool());
+  }
+  return rowsRead;
 }
 
 void PaimonFileReader::configureBaseReaderOptions() {
@@ -316,7 +374,7 @@ uint64_t PaimonSplitReader::next(uint64_t size, VectorPtr& output) {
     dwio::common::Mutation mutation;
     mutation.randomSkip = baseReaderOpts_.randomSkip().get();
     mutation.deletedRows = deletedRows(rowsToRead);
-    const auto rowsRead = baseRowReader_->next(rowsToRead, output, &mutation);
+    const auto rowsRead = readBatch(rowsToRead, output, &mutation);
     if (rowsRead > 0) {
       return rowsRead;
     }
@@ -374,11 +432,8 @@ bool PaimonSplitReader::ensureFileSplitReader() {
       configureBaseReaderOptions();
     }
 
-    // A nested null constant from the previous file can hide a type change.
-    clearNullRowFields();
-    PaimonSchemaEvolution(
-        *paimonTableHandle_, paimonSplit_->dataFiles()[currentFileIndex_])
-        .checkColumns(*scanSpec_);
+    prepareFileColumns(
+        *paimonTableHandle_, paimonSplit_->dataFiles()[currentFileIndex_]);
     PaimonFileReader::prepareSplit(metadataFilter_, *runtimeStats_);
     if (!emptySplit_) {
       maybeCreateDeletionVectorReader();
@@ -387,6 +442,8 @@ bool PaimonSplitReader::ensureFileSplitReader() {
     // Empty preparation may leave a file reader but no row reader. Reset
     // the per-file state before advancing so the next file is prepared.
     baseReader_.reset();
+    castInput_.reset();
+    columnsCaster_.reset();
     emptySplit_ = false;
     ++currentFileIndex_;
   }
@@ -444,24 +501,23 @@ PaimonSplitReader::openMergeStreams(
         /*specialColumns=*/{},
         /*disableStatsBasedFilterReorder=*/false,
         pool_);
-    PaimonSchemaEvolution(tableHandle, dataFile).checkColumns(*scanSpec);
-    std::unique_ptr<connector::FileSplitReader> reader =
-        std::make_unique<PaimonFileReader>(
-            makeFileConnectorSplit(*paimonSplit_, dataFile),
-            mergeTableHandle,
-            fieldIds,
-            partitionKeys_,
-            connectorQueryCtx_,
-            fileConfig_,
-            layout->type,
-            dataIoStats_,
-            metadataIoStats_,
-            ioStats_,
-            fileHandleFactory_,
-            ioExecutor_,
-            scanSpec);
+    auto reader = std::make_unique<PaimonFileReader>(
+        makeFileConnectorSplit(*paimonSplit_, dataFile),
+        mergeTableHandle,
+        fieldIds,
+        partitionKeys_,
+        connectorQueryCtx_,
+        fileConfig_,
+        layout->type,
+        dataIoStats_,
+        metadataIoStats_,
+        ioStats_,
+        fileHandleFactory_,
+        ioExecutor_,
+        scanSpec);
     reader->initialize(
         /*randomSkip=*/nullptr, /*remainingFilterColumns=*/{});
+    reader->prepareFileColumns(tableHandle, dataFile);
     reader->prepareSplit(/*metadataFilter=*/nullptr, mergeRuntimeStats);
     auto deletionVectorReader = dataFile.deletionFile.has_value()
         ? std::make_unique<PaimonDeletionVectorReader>(
@@ -495,6 +551,8 @@ void PaimonSplitReader::finishFileSplitReader() {
   baseReader_ = nullptr;
   baseRowReader_ = nullptr;
   deletionVectorReader_ = nullptr;
+  castInput_.reset();
+  columnsCaster_.reset();
   emptySplit_ = false;
 }
 

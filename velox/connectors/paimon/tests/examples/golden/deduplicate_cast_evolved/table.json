@@ -1,0 +1,91 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "v",
+    "type" : "int",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "w",
+    "type" : "int",
+    "fieldId" : {
+      "id" : 2
+    }
+  }, {
+    "name" : "dec",
+    "type" : "decimal(5,1)",
+    "fieldId" : {
+      "id" : 3
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "v",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "w",
+      "type" : "double",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "dec",
+      "type" : "decimal(10,2)",
+      "fieldId" : {
+        "id" : 3
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "v",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "w",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "dec",
+      "type" : "decimal(5,1)",
+      "fieldId" : {
+        "id" : 3
+      }
+    } ]
+  } ]
+}

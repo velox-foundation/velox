@@ -190,13 +190,21 @@ TEST_F(PaimonSchemaEvolutionTest, typeChanges) {
       {SMALLINT(), INTEGER(), true},
       {INTEGER(), BIGINT(), true},
       {REAL(), DOUBLE(), true},
-      {BIGINT(), INTEGER(), false},
-      {INTEGER(), DOUBLE(), false},
+      // PaimonCast casts these after the read.
+      {BIGINT(), INTEGER(), true},
+      {INTEGER(), DOUBLE(), true},
+      {DOUBLE(), REAL(), true},
+      {BOOLEAN(), INTEGER(), true},
+      {INTEGER(), BOOLEAN(), true},
+      {DOUBLE(), DECIMAL(10, 2), true},
+      {DECIMAL(10, 2), DECIMAL(12, 2), true},
+      {DECIMAL(10, 2), DECIMAL(10, 3), true},
+      {DECIMAL(38, 4), BIGINT(), true},
+      {DOUBLE(), BOOLEAN(), false},
       {INTEGER(), VARCHAR(), false},
+      {VARCHAR(), INTEGER(), false},
       {INTEGER(), DATE(), false},
       {DATE(), BIGINT(), false},
-      {DECIMAL(10, 2), DECIMAL(12, 2), false},
-      {DECIMAL(10, 2), DECIMAL(10, 3), false},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
@@ -218,6 +226,148 @@ TEST_F(PaimonSchemaEvolutionTest, typeChanges) {
               testData.to->toString()));
     }
   }
+}
+
+TEST_F(PaimonSchemaEvolutionTest, castColumns) {
+  // Schema 0 wrote the file. Schema 1 widened 'a', which readers convert,
+  // narrowed 'b', changed the types of 's.x', of the elements of 'l' and of the
+  // values of 'm', renamed 'r.x' and narrowed it, replaced the only field of
+  // 't', which then reads as null, and added 'z'.
+  const PaimonTableHandle::Schema old{
+      .rowType = ROW(
+          {{"a", INTEGER()},
+           {"b", BIGINT()},
+           {"s", ROW({{"x", DOUBLE()}, {"y", VARCHAR()}})},
+           {"l", ARRAY(DOUBLE())},
+           {"m", MAP(VARCHAR(), BIGINT())},
+           {"r", ROW("x", BIGINT())},
+           {"t", ROW("k", INTEGER())},
+           {"c", VARCHAR()}}),
+      .fieldIds = {
+          field(1),
+          field(2),
+          field(3, {field(4), field(5)}),
+          field(6, {field(-1)}),
+          field(7, {field(-1), field(-1)}),
+          field(8, {field(9)}),
+          field(10, {field(11)}),
+          field(12)}};
+  const PaimonTableHandle::Schema current{
+      .rowType = ROW(
+          {{"a", BIGINT()},
+           {"b", INTEGER()},
+           {"s", ROW({{"x", INTEGER()}, {"y", VARCHAR()}})},
+           {"l", ARRAY(DECIMAL(10, 2))},
+           {"m", MAP(VARCHAR(), INTEGER())},
+           {"r", ROW("y", TINYINT())},
+           {"t", ROW("k2", BIGINT())},
+           {"c", VARCHAR()},
+           {"z", BIGINT()}}),
+      .fieldIds = {
+          field(1),
+          field(2),
+          field(3, {field(4), field(5)}),
+          field(6, {field(-1)}),
+          field(7, {field(-1), field(-1)}),
+          field(8, {field(9)}),
+          field(10, {field(13)}),
+          field(12),
+          field(14)}};
+  const auto table = makeTable({{0, old}, {1, current}}, 1);
+  const PaimonSchemaEvolution evolution(*table, makeFile(0));
+  const auto scanSpec = readAll(current.rowType);
+  evolution.checkColumns(*scanSpec);
+
+  std::vector<std::string> names;
+  std::vector<TypePtr> tableTypes;
+  std::vector<TypePtr> readTypes;
+  for (const auto& column : evolution.castColumns(*scanSpec)) {
+    names.push_back(column.name);
+    tableTypes.push_back(column.tableType);
+    readTypes.push_back(column.readType);
+  }
+  EXPECT_THAT(names, testing::ElementsAre("b", "s", "l", "m", "r"));
+  EXPECT_EQ(
+      *ROW(names, tableTypes),
+      *ROW(
+          {{"b", INTEGER()},
+           {"s", ROW({{"x", INTEGER()}, {"y", VARCHAR()}})},
+           {"l", ARRAY(DECIMAL(10, 2))},
+           {"m", MAP(VARCHAR(), INTEGER())},
+           {"r", ROW("y", TINYINT())}}));
+  // Fields keep the names of the table.
+  EXPECT_EQ(
+      *ROW(names, readTypes),
+      *ROW(
+          {{"b", BIGINT()},
+           {"s", ROW({{"x", DOUBLE()}, {"y", VARCHAR()}})},
+           {"l", ARRAY(DOUBLE())},
+           {"m", MAP(VARCHAR(), BIGINT())},
+           {"r", ROW("y", BIGINT())}}));
+
+  // The file schema of the readers has the same types, and the types of the
+  // table for the columns that the file lacks, read as null or widen.
+  const auto readerSchema = ROW(
+      {{"a", BIGINT()},
+       {"b", BIGINT()},
+       {"s", ROW({{"x", DOUBLE()}, {"y", VARCHAR()}})},
+       {"l", ARRAY(DOUBLE())},
+       {"m", MAP(VARCHAR(), BIGINT())},
+       {"r", ROW("y", BIGINT())},
+       {"t", ROW("k2", BIGINT())},
+       {"c", VARCHAR()},
+       {"z", BIGINT()}});
+  EXPECT_EQ(*evolution.readerSchema(*current.rowType), *readerSchema);
+
+  // A scan that does not read 's.x' or 'r' reads 's' in its own type. The
+  // file schema of the readers does not depend on the scan.
+  {
+    const auto pruned = readColumns(*table, {"s", "b"});
+    pruned->childByName("s")->childByName("x")->setConstantValue(
+        BaseVector::createNullConstant(INTEGER(), 1, pool_.get()));
+    const auto columns = evolution.castColumns(*pruned);
+    ASSERT_EQ(columns.size(), 1);
+    EXPECT_EQ(columns[0].name, "b");
+    EXPECT_EQ(*evolution.readerSchema(*current.rowType), *readerSchema);
+  }
+}
+
+// Readers of some formats check every field of the file schema against the
+// file, so the fields that no scan can read take the types of the file too.
+TEST_F(PaimonSchemaEvolutionTest, readerSchema) {
+  // Schema 1 changed 'v' from VARCHAR to BIGINT, 'a' from an array to a
+  // string, as Paimon Java allows, and the keys of 'm' from VARCHAR to INTEGER,
+  // which no scan can read, and widened the values of 'm'.
+  const auto table = makeTable(
+      {{0,
+        {.rowType = ROW(
+             {{"v", VARCHAR()},
+              {"a", ARRAY(INTEGER())},
+              {"m", MAP(VARCHAR(), INTEGER())}}),
+         .fieldIds =
+             {field(1),
+              field(3, {field(-1)}),
+              field(2, {field(-1), field(-1)})}}},
+       {1,
+        {.rowType = ROW(
+             {{"v", BIGINT()},
+              {"a", VARCHAR()},
+              {"m", MAP(INTEGER(), BIGINT())}}),
+         .fieldIds = {field(1), field(3), field(2, {field(-1), field(-1)})}}}},
+      1);
+  const PaimonSchemaEvolution evolution(*table, makeFile(0));
+  // Columns that are not table columns keep their types.
+  EXPECT_EQ(
+      *evolution.readerSchema(*ROW(
+          {{"v", BIGINT()},
+           {"_SEQUENCE_NUMBER", BIGINT()},
+           {"a", VARCHAR()},
+           {"m", MAP(INTEGER(), BIGINT())}})),
+      *ROW(
+          {{"v", VARCHAR()},
+           {"_SEQUENCE_NUMBER", BIGINT()},
+           {"a", ARRAY(INTEGER())},
+           {"m", MAP(VARCHAR(), BIGINT())}}));
 }
 
 // Fields nested in rows, arrays and maps match by field ID, so renamed, moved,

@@ -38,6 +38,7 @@
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
+#include "velox/type/HugeInt.h"
 #include "velox/type/fbhive/HiveTypeParser.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -164,11 +165,31 @@ VectorPtr entryArrays(const VectorPtr& vector) {
   }
 }
 
+// Returns the unscaled value of 'json', a decimal of type 'type' as Java's
+// BigDecimal.toPlainString() writes it, with as many fractional digits as the
+// scale of 'type'.
+int128_t unscaledValue(const folly::dynamic& json, const Type& type) {
+  auto digits = json.asString();
+  const auto [_, scale] = getDecimalPrecisionScale(type);
+  const auto point = digits.find('.');
+  const auto numFractionalDigits =
+      point == std::string::npos ? 0 : digits.size() - point - 1;
+  VELOX_CHECK_EQ(
+      numFractionalDigits,
+      scale,
+      "Decimal in a golden table must have the digits of its scale: {}",
+      digits);
+  if (point != std::string::npos) {
+    digits.erase(point, 1);
+  }
+  return HugeInt::parse(digits);
+}
+
 // Returns the value of 'json', a value of expected.json, as a Variant of
 // 'type', with maps as entryArrays() returns them.
 Variant toVariant(const folly::dynamic& json, const TypePtr& type) {
   if (json.isNull()) {
-    return Variant::null(type->kind());
+    return Variant::null(entryArrays(type)->kind());
   }
   switch (type->kind()) {
     case TypeKind::BOOLEAN:
@@ -180,7 +201,13 @@ Variant toVariant(const folly::dynamic& json, const TypePtr& type) {
     case TypeKind::INTEGER:
       return Variant(static_cast<int32_t>(json.asInt()));
     case TypeKind::BIGINT:
+      if (type->isDecimal()) {
+        return Variant(static_cast<int64_t>(unscaledValue(json, *type)));
+      }
       return Variant(static_cast<int64_t>(json.asInt()));
+    case TypeKind::HUGEINT:
+      VELOX_CHECK(type->isDecimal());
+      return Variant(unscaledValue(json, *type));
     case TypeKind::REAL:
       return Variant(static_cast<float>(json.asDouble()));
     case TypeKind::DOUBLE:
@@ -446,6 +473,20 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       // in the middle and whose array rows had a field renamed between its two
       // files.
       "aggregation_nested_evolved",
+      // A raw split of append files of two schemas, between which columns and
+      // fields of a row, an array and a map changed among integer, floating
+      // point, boolean and decimal types, with overflows to null.
+      "append_only_cast_evolved",
+      // A merge split of level-0 files of two schemas, between which integer,
+      // floating point and decimal columns changed types, with an overflow to
+      // null.
+      "deduplicate_cast_evolved",
+      // A raw split of a compacted primary-key file of an older schema, since
+      // which an integer column narrowed and a decimal column lost precision.
+      "deduplicate_raw_cast_evolved",
+      // A merge split of an aggregation table whose summed integer and decimal
+      // columns changed types between its two files.
+      "aggregation_cast_evolved",
   };
   for (const auto& name : cases) {
     SCOPED_TRACE(name);
