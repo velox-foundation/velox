@@ -199,6 +199,29 @@ int32_t SerializedPage::numRows() const {
       header().rowCounter, static_cast<unsigned long long>(header().capacity)));
 }
 
+uint32_t SerializedPage::chunkFill(int32_t index) const {
+  const auto& pageHeader = header();
+  const auto current =
+      static_cast<int32_t>(pageHeader.heapWord >> kHeapChunkShift);
+  if (index < current) {
+    return pageHeader.chunkFill[index];
+  }
+  if (index > current) {
+    return 0;
+  }
+  // An append that did not fit may have reserved past the capacity.
+  return static_cast<uint32_t>(std::min<unsigned long long>(
+      pageHeader.heapWord & kHeapFillMask, pageHeader.chunkCapacity[index]));
+}
+
+int64_t SerializedPage::numBytes(const PageLayout& layout) const {
+  int64_t bytes = layout.fixedBytes() * numRows() / layout.capacity();
+  for (int32_t i = 0; i < chunks.size(); ++i) {
+    bytes += chunkFill(i);
+  }
+  return bytes;
+}
+
 int32_t SerializedPage::numSegments() const {
   return static_cast<int32_t>(std::min<unsigned long long>(
       header().segmentCounter,

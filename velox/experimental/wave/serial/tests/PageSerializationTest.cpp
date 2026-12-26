@@ -411,5 +411,104 @@ TEST_F(PageSerializationTest, rowsLargerThanChunk) {
   }
 }
 
+TEST_F(PageSerializationTest, wrappedColumns) {
+  const auto type = allTypes();
+  constexpr int32_t kNumRows = 1'000;
+  const auto input = makeInput(type, kNumRows);
+  auto batch = toWave(input);
+  Operand root{};
+  batch->toOperand(&root);
+  const auto numColumns = type->size();
+  auto columnBuffer = arena_->allocate<Operand>(numColumns);
+  auto* columns = columnBuffer->as<Operand>();
+  std::copy(root.children, root.children + numColumns, columns);
+
+  // The columns after the row number read the rows in reverse, with a null
+  // for every 13th row. The second block has no indices, so its rows are
+  // not wrapped.
+  constexpr int32_t kNumBlocks = (kNumRows + kBlockSize - 1) / kBlockSize;
+  auto indexBuffer = arena_->allocate<int32_t>(kNumBlocks * kBlockSize);
+  auto blockBuffer = arena_->allocate<int32_t*>(kNumBlocks);
+  auto* blocks = blockBuffer->as<int32_t*>();
+  auto expectedIndices = allocateIndices(kNumRows, pool());
+  auto* rawIndices = expectedIndices->asMutable<vector_size_t>();
+  auto expectedNulls = allocateNulls(kNumRows, pool());
+  auto* rawNulls = expectedNulls->asMutable<uint64_t>();
+  for (int32_t block = 0; block < kNumBlocks; ++block) {
+    blocks[block] =
+        block == 1 ? nullptr : indexBuffer->as<int32_t>() + block * kBlockSize;
+  }
+  for (int32_t row = 0; row < kNumRows; ++row) {
+    const int32_t block = row / kBlockSize;
+    if (block == 1) {
+      rawIndices[row] = row;
+      continue;
+    }
+    const bool isNull = row % 13 == 0;
+    const int32_t index = isNull ? kNullIndex : kNumRows - 1 - row;
+    blocks[block][row % kBlockSize] = index;
+    rawIndices[row] = isNull ? 0 : index;
+    bits::setNull(rawNulls, row, isNull);
+  }
+  std::vector<VectorPtr> expectedColumns{input->childAt(0)};
+  for (int32_t column = 1; column < numColumns; ++column) {
+    columns[column].indices = blocks;
+    expectedColumns.push_back(
+        BaseVector::wrapInDictionary(
+            expectedNulls, expectedIndices, kNumRows, input->childAt(column)));
+  }
+  const auto expected = makeRowVector(type->names(), expectedColumns);
+
+  std::vector<int32_t> destinations(kNumRows);
+  for (auto row = 0; row < kNumRows; ++row) {
+    destinations[row] = row % 2;
+  }
+  auto deviceDestinations = arena_->allocate<int32_t>(kNumRows);
+  std::copy(
+      destinations.begin(),
+      destinations.end(),
+      deviceDestinations->as<int32_t>());
+  PageWriter writer(type, 2, PageWriterOptions{}, *arena_);
+  writer.append(columns, kNumRows, deviceDestinations->as<int32_t>(), *stream_);
+  writer.flush();
+
+  for (int32_t destination = 0; destination < 2; ++destination) {
+    checkRows(
+        expected,
+        destinations,
+        destination,
+        read(type, writer.takePages(destination), 10'000));
+  }
+}
+
+TEST_F(PageSerializationTest, targetPageBytes) {
+  const auto type = allTypes();
+  const auto input = makeInput(type, 2'000);
+  const std::vector<int32_t> destinations(input->size(), 0);
+
+  auto writePages = [&](int64_t targetPageBytes) {
+    PageWriterOptions options;
+    options.targetPageBytes = targetPageBytes;
+    PageWriter writer(type, 1, options, *arena_);
+    for (int32_t begin = 0; begin < input->size(); begin += 50) {
+      append(writer, input, destinations, begin, begin + 50);
+    }
+    writer.flush();
+    return writer.takePages(0);
+  };
+
+  const auto unlimited = writePages(0);
+  ASSERT_EQ(unlimited.size(), 1);
+  constexpr int64_t kTargetBytes = 64 << 10;
+  const auto limited = writePages(kTargetBytes);
+  ASSERT_GT(limited.size(), 2);
+  for (int32_t i = 0; i + 1 < limited.size(); ++i) {
+    const auto& header = limited[i]->header();
+    PageLayout layout(type, header.capacity, header.maxSegments);
+    EXPECT_GE(limited[i]->numBytes(layout), kTargetBytes);
+  }
+  checkRows(input, destinations, 0, read(type, limited, 10'000));
+}
+
 } // namespace
 } // namespace facebook::velox::wave
