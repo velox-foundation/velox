@@ -222,6 +222,15 @@ class CastExpr : public SpecialForm {
       exec::EvalCtx& context,
       const TypePtr& toType);
 
+  // Casts TIME MICRO UTC to itself, or to VARCHAR, integral or decimal types
+  // when the hooks support it. Integral results hold the whole seconds after
+  // midnight, and decimal results hold the seconds rounded half up.
+  VectorPtr castFromTimeMicroUtc(
+      const SelectivityVector& rows,
+      const BaseVector& input,
+      exec::EvalCtx& context,
+      const TypePtr& toType);
+
   VectorPtr castToTime(
       const SelectivityVector& rows,
       const BaseVector& input,

@@ -193,6 +193,33 @@ Invalid examples
   SELECT cast(cast('2025-02-25 08:00:26.88' as timestamp) as smallint); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast(cast('2025-02-25 08:00:26.88' as timestamp) as tinyint); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
+From time
+^^^^^^^^^
+
+*(ANSI compliant)*
+
+Casting a time to an integral type returns the number of whole seconds after
+midnight. The fraction of a second is truncated.
+
+In ANSI mode, casting a time whose seconds exceed the range of the result type
+throws an error; otherwise, returns NULL.
+
+Valid examples
+
+::
+
+  SELECT cast(TIME '00:00:00' as bigint); -- 0
+  SELECT cast(TIME '00:02:07.5' as tinyint); -- 127
+  SELECT cast(TIME '12:34:56.123456' as integer); -- 45296
+  SELECT cast(TIME '23:59:59.999999' as bigint); -- 86399
+
+Invalid examples
+
+::
+
+  SELECT cast(TIME '00:02:08' as tinyint); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast(TIME '09:06:08' as smallint); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+
 Cast to Floating-Point Types
 ----------------------------
 
@@ -419,6 +446,23 @@ Valid examples
   SELECT cast(TIMESTAMP_NTZ '10000-02-01 16:00:00.000' as string); -- '+10000-02-01 16:00:00'
   SELECT cast(TIMESTAMP_NTZ '0384-01-01 08:00:00.000' as string); -- '0384-01-01 08:00:00'
   SELECT cast(TIMESTAMP_NTZ '-0010-02-01 10:00:00.000' as string); -- '-0010-02-01 10:00:00'
+
+From TIME
+^^^^^^^^^
+
+Casting a time to a string returns ``HH:mm:ss`` followed by the fraction of a
+second, if any. The conversion precision is microsecond, and trailing zeros are
+not appended.
+
+Valid examples
+
+::
+
+  SELECT cast(TIME '00:00:00' as string); -- '00:00:00'
+  SELECT cast(TIME '00:00:00.000001' as string); -- '00:00:00.000001'
+  SELECT cast(TIME '01:02:03.1' as string); -- '01:02:03.1'
+  SELECT cast(TIME '12:34:56.123400' as string); -- '12:34:56.1234'
+  SELECT cast(TIME '23:59:59.999999' as string); -- '23:59:59.999999'
 
 Cast to Date
 ------------
@@ -697,6 +741,34 @@ Invalid examples
 
   SELECT cast(true as decimal(1, 1)); -- NULL (ANSI OFF) / ERROR (ANSI ON) // Value too large
   SELECT cast(true as decimal(38, 38)); -- NULL (ANSI OFF) / ERROR (ANSI ON) // Value too large
+
+From time
+^^^^^^^^^
+
+*(ANSI compliant)*
+
+Casting a time to a decimal of given precision and scale returns the number of
+seconds after midnight, rounded half up to the scale.
+
+When ANSI mode is enabled, casting a value that overflows the target precision
+and scale throws an error. Otherwise, such casts return NULL.
+
+Valid examples
+
+::
+
+  SELECT cast(TIME '00:00:01.499999' as decimal(10, 0)); -- 1
+  SELECT cast(TIME '00:00:01.5' as decimal(10, 0)); -- 2
+  SELECT cast(TIME '00:00:00.0005' as decimal(12, 3)); -- 0.001
+  SELECT cast(TIME '12:34:56.123456' as decimal(12, 3)); -- 45296.123
+  SELECT cast(TIME '12:34:56.123456' as decimal(11, 6)); -- 45296.123456
+
+Invalid examples
+
+::
+
+  SELECT cast(TIME '00:16:39.995' as decimal(5, 2)); -- NULL (ANSI OFF) / ERROR (ANSI ON) // Result overflows
+  SELECT cast(TIME '12:34:56.123456' as decimal(4, 0)); -- NULL (ANSI OFF) / ERROR (ANSI ON) // Result overflows
 
 Cast to Varbinary
 -----------------

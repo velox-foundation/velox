@@ -124,6 +124,12 @@ bool SparkCastCallToSpecialForm::isAnsiSupported(
     return true;
   }
 
+  // Casts from TIME fail when the seconds do not fit in the result type.
+  if (fromType->equivalent(*TIME_MICRO_UTC()) &&
+      (toType->isIntegral() || toType->isDecimal())) {
+    return true;
+  }
+
   // Decimal-to-string casts never fail. ANSI mode differs from legacy mode by
   // producing plain strings instead of scientific notation.
   if (fromType->isDecimal() && toType->isVarchar()) {
