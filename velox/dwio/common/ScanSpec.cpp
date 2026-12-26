@@ -270,6 +270,11 @@ bool testDoubleFilter(
     return true;
   }
 
+  if (doubleStats->mayHaveNaN() &&
+      filter->testDouble(std::numeric_limits<double>::quiet_NaN())) {
+    return true;
+  }
+
   if (doubleStats->getMinimum().has_value() &&
       doubleStats->getMaximum().has_value()) {
     return filter->testDoubleRange(
