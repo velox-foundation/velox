@@ -97,7 +97,20 @@ class ParquetData : public dwio::common::FormatData {
       const common::ScanSpec& scanSpec,
       uint64_t rowsPerRowGroup,
       const dwio::common::StatsContext& writerContext,
-      FilterRowGroupsResult&) override;
+      FilterRowGroupsResult& result) override {
+    filterRowGroups(scanSpec, rowsPerRowGroup, writerContext, result, nullptr);
+  }
+
+  /// Same as above. If 'readType' is not nullptr, the column values are read
+  /// as 'readType', and the filters, which are on the values read, are
+  /// translated to the stored values that the statistics are on, see
+  /// dwio::common::storedValueTranslation().
+  void filterRowGroups(
+      const common::ScanSpec& scanSpec,
+      uint64_t rowsPerRowGroup,
+      const dwio::common::StatsContext& writerContext,
+      FilterRowGroupsResult& result,
+      const Type* readType);
 
   PageReader* reader() const {
     return reader_.get();
