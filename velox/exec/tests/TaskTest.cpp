@@ -21,6 +21,8 @@
 #include <gmock/gmock.h>
 
 #include "folly/OperationCancelled.h"
+#include "folly/ScopeGuard.h"
+#include "folly/executors/ManualExecutor.h"
 #include "folly/synchronization/Baton.h"
 #include "folly/synchronization/EventCount.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -36,6 +38,7 @@
 #include "velox/exec/DefaultOutputBufferManager.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/ExchangeTransportRegistry.h"
+#include "velox/exec/OperatorType.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Spill.h"
 #include "velox/exec/Spiller.h"
@@ -3004,6 +3007,35 @@ TEST_F(TaskTest, spillDirNotCreated) {
   ASSERT_FALSE(fs->exists(tmpDirectoryPath));
 }
 
+TEST_F(TaskTest, finishWhileDriverIsBlocked) {
+  folly::ManualExecutor executor;
+  auto data = makeRowVector({makeFlatVector<int32_t>({1})});
+  std::shared_ptr<Task> task;
+  task = Task::create(
+      "task",
+      PlanBuilder().values(data).planFragment(),
+      0,
+      core::QueryCtx::create(&executor),
+      Task::ExecutionMode::kParallel,
+      [&task](RowVectorPtr input, bool, ContinueFuture* future) {
+        if (!input) {
+          return BlockingReason::kNotBlocked;
+        }
+        // The task notifies waiters after marking drivers terminated but
+        // before closing them.
+        *future = task->taskCompletionFuture();
+        return BlockingReason::kWaitForConsumer;
+      });
+  task->start(1);
+  executor.drain();
+  task->testingFinish();
+
+  EXPECT_EQ(executor.drain(), 0);
+  auto stats = task->taskStats();
+  auto& sink = stats.pipelineStats[0].operatorStats.back();
+  EXPECT_EQ(sink.runtimeStats["blockedWaitForConsumerTimes"].sum, 1);
+}
+
 DEBUG_ONLY_TEST_F(TaskTest, resumeAfterTaskFinish) {
   auto probeVector =
       makeNamedRowVector("t_c0", makeFlatIdentityVector<int32_t>(10));
@@ -3014,7 +3046,9 @@ DEBUG_ONLY_TEST_F(TaskTest, resumeAfterTaskFinish) {
                   .values(probeVector)
                   .hashJoin(
                       "t_c0 = u_c0",
-                      builder.newPlan().values(buildVector).planNode(),
+                      builder.newPlan()
+                          .values({buildVector}, /*parallelizable=*/true)
+                          .planNode(),
                       {"t_c0", "u_c0"})
                   .planFragment();
 
@@ -3034,7 +3068,7 @@ DEBUG_ONLY_TEST_F(TaskTest, resumeAfterTaskFinish) {
       core::QueryCtx::create(driverExecutor_.get()),
       Task::ExecutionMode::kParallel,
       exec::Consumer{});
-  task->start(4, 1);
+  task->start(2, 1);
 
   // Request pause and then unblock operators to proceed.
   auto pauseWait = task->requestPause();
@@ -3042,11 +3076,58 @@ DEBUG_ONLY_TEST_F(TaskTest, resumeAfterTaskFinish) {
   valuesWait.notifyAll();
   // Wait for task pause to complete.
   pauseWait.wait();
-  // Finish the task and for a hash join, the probe operator should still be in
-  // waiting for build stage.
-  task->testingFinish();
-  // Resume the task and expect all drivers to close.
-  Task::resume(task);
+
+  // The paused drivers remain available until resume.
+  {
+    SCOPE_EXIT {
+      if (task->isRunning()) {
+        task->requestAbort();
+      }
+      Task::resume(task);
+    };
+    std::vector<const OperatorCtx*> builds;
+    const OperatorCtx* probe = nullptr;
+    task->testingVisitDrivers([&](Driver* driver) {
+      auto* op = driver->sinkOperator();
+      if (op->operatorType() == OperatorType::kHashBuild) {
+        builds.push_back(op->operatorCtx());
+      } else {
+        probe = op->operatorCtx();
+      }
+    });
+    ASSERT_THAT(builds, testing::SizeIs(2));
+    ASSERT_NE(probe, nullptr);
+
+    std::vector<ContinuePromise> promises;
+    std::vector<std::shared_ptr<Operator>> peers;
+
+    // Finishing the task must wake a waiting peer without breaking its promise.
+    auto waiting = ContinueFuture::makeEmpty();
+    EXPECT_FALSE(builds[0]->allPeersArrived(&waiting, promises, peers));
+    ASSERT_TRUE(waiting.valid());
+    EXPECT_FALSE(waiting.isReady());
+    task->testingFinish();
+    EXPECT_TRUE(waiting.isReady() && waiting.hasValue());
+
+    auto arriveLate = [&]() {
+      auto future = ContinueFuture::makeEmpty();
+      EXPECT_FALSE(builds[0]->allPeersArrived(&future, promises, peers));
+      EXPECT_TRUE(future.valid() && future.isReady() && future.hasValue());
+    };
+
+    // A single driver or the last of two builders can still finish.
+    auto last = ContinueFuture::makeEmpty();
+    EXPECT_TRUE(probe->allPeersArrived(&last, promises, peers));
+    arriveLate();
+    EXPECT_TRUE(builds[1]->allPeersArrived(&last, promises, peers));
+    ASSERT_THAT(peers, testing::SizeIs(1));
+    EXPECT_EQ(peers.front()->operatorCtx(), builds[0]);
+    EXPECT_THAT(promises, testing::IsEmpty());
+
+    // Leave the next round incomplete. It must not keep the task alive.
+    EXPECT_FALSE(probe->allPeersArrived(nullptr, promises, peers));
+    arriveLate();
+  }
   ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
   task.reset();
   TaskMonitor::waitForAllTasksDeleted();
