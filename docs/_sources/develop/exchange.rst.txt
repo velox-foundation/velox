@@ -27,34 +27,16 @@ directed edge that connects two of them. The edge points the way data moves:
 it starts at the ``PartitionedOutputNode`` that ends the producing fragment
 and ends at the ``ExchangeNode`` that starts the consuming fragment:
 
-.. code-block:: text
-
-   ... --> PartitionedOutputNode -------> ExchangeNode --> ...
+.. image:: images/exchange-plan-edge.svg
+    :align: center
 
 For example, a join of ``t`` and ``u`` on ``k`` runs as three fragments
 connected by two exchanges. Fragments 1 and 2 scan the tables and partition
 the rows by the join key, so that rows with equal keys reach the same task of
 fragment 3:
 
-.. code-block:: text
-
-   +- fragment 3 -----------------------------------------------+
-   |                                                            |
-   |   HashJoin (t.k = u.k) <---------------------.             |
-   |             ^                                |             |
-   |             |  probe                  build  |             |
-   |         Exchange                         Exchange          |
-   +-------------^--------------------------------^-------------+
-                 |                                |
-      exchange 1 |                                | exchange 2
-                 |                                |
-   +- fragment 1 ^-------------+    +- fragment 2 ^-------------+
-   |                           |    |                           |
-   |     PartitionedOutput     |    |     PartitionedOutput     |
-   |         (by t.k)          |    |         (by u.k)          |
-   |             ^             |    |             ^             |
-   |        TableScan t        |    |        TableScan u        |
-   +---------------------------+    +---------------------------+
+.. image:: images/exchange-join-fragments.svg
+    :align: center
 
 Each fragment runs as a set of tasks, so an exchange connects two sets of
 tasks:
@@ -65,33 +47,8 @@ tasks:
   ``MergeExchangeNode``), which yields the rows of the task's partition from
   all producing tasks.
 
-.. code-block:: text
-
-           consumer 0 (final agg)    consumer 1 (final agg)
-                     ...                       ...
-                      ^                         ^
-                  Exchange                  Exchange
-                      ^                         ^
-                      |                         |
-             +--------+--------+       +--------+--------+
-             |   partition 0   |       |   partition 1   |
-             |   A    |    B   |       |   A    |    B   |
-             +--------+--------+       +--------+--------+
-                  ^        ^               ^        ^
-                  |        |               |        |
-                  |        '----.     .----'        |
-                  |              \   /              |
-                  |               \ /               |
-                  |                X                |
-                  |               / \               |
-                  |              /   \              |
-                  |   .---------'     '---------.   |
-                  |  /                           \  |
-                  | /                             \ |
-           PartitionedOutput               PartitionedOutput
-                   ^                               ^
-                  ...                             ...
-       producer A (partial agg)        producer B (partial agg)
+.. image:: images/exchange-aggregation-partitions.svg
+    :align: center
 
 A distributed aggregation may look like this: producers compute partial
 aggregates and split them by grouping keys into partitions 0 and 1. Consumer 0
@@ -147,17 +104,8 @@ Producer side, for a ``PartitionedOutputNode``:
 * Output operator: one per driver. It splits its input rows into partitions
   and enqueues them in the manager.
 
-.. code-block:: text
-
-                              +--------------------------------------+
-                              |         OutputBufferManager          |
-                              +--------------------------------------+
-                                       ^                    ^
-                                       |                    |
-   PartitionedOutputNode  ==>  PartitionedOutput    PartitionedOutput
-             ^                         ^                    ^
-            ...                       ...                  ...
-                                   driver 0             driver 1
+.. image:: images/exchange-execution-output.svg
+    :align: center
 
 Consumer side, for an ``ExchangeNode``:
 
@@ -167,17 +115,8 @@ Consumer side, for an ``ExchangeNode``:
 * Exchange operator: one per driver. All operators of the node read from its
   client.
 
-.. code-block:: text
-
-                       driver 0       driver 1
-        ...               ...            ...
-         ^                 ^              ^
-   ExchangeNode  ==>   Exchange       Exchange
-                           ^              ^
-                           |              |
-                     +--------------------------+
-                     |     ExchangeClient       |
-                     +--------------------------+
+.. image:: images/exchange-execution-input.svg
+    :align: center
 
 ``Task`` sets up the shared objects and ``LocalPlanner`` builds the operators:
 
@@ -260,8 +199,8 @@ of shuffle built this way.
 Example: Presto All-to-All Shuffle
 ----------------------------------
 
-The diagrams in this and the next example show data flowing up; ``{...}``
-marks the pieces an application provides.
+The diagrams in this and the next example show data flowing up; dashed boxes
+mark the pieces an application provides.
 
 Presto's native worker runs a streaming shuffle over the in-memory transport
 (``kInMemory``).
@@ -283,26 +222,8 @@ Consumer:
 * ``PrestoExchangeSource`` takes the worker's address and the path from that
   URI and pulls pages with HTTP GET ``{path}/{token}``.
 
-.. code-block:: text
-
-                            consumer task
-           Exchange                         Exchange
-          (driver 0)                       (driver 1)
-              ^                                ^
-        +----------------------------------------------+
-        |            InMemoryExchangeClient            |
-        +----------------------------------------------+
-              ^                                ^
-     {PrestoExchangeSource}           {PrestoExchangeSource}
-              ^                                ^
-    - - - - - | - - - - - - - HTTP - - - - - - | - - - - - -
-              |                                |
-        {TaskResource}                   {TaskResource}
-              ^                                ^
-   DefaultOutputBufferManager       DefaultOutputBufferManager
-              ^                                ^
-      PartitionedOutput                PartitionedOutput
-          producer A                       producer B
+.. image:: images/exchange-presto-shuffle.svg
+    :align: center
 
 Example: Durable Shuffle
 ------------------------
@@ -345,28 +266,8 @@ concurrently. All ``Exchange`` operators pull pages from the client's shared
 queue, so several drivers can, for example, probe one hash table at once. A
 single source limits only how fast pages arrive.
 
-.. code-block:: text
-
-                      consumer task (partition 0)
-           Exchange                         Exchange
-          (driver 0)                       (driver 1)
-              ^                                ^
-        +----------------------------------------------+
-        |            InMemoryExchangeClient            |
-        +----------------------------------------------+
-                               ^
-                       {ExchangeSource}
-                               ^
-        +----------------------------------------------+
-        |                   {Cosco}                    |
-        +----------------------------------------------+
-              ^                                ^
-        {ExchangeSink}                   {ExchangeSink}
-              ^                                ^
-   MaterializedOutputBufferManager  MaterializedOutputBufferManager
-              ^                                ^
-   MaterializedPartitionedOutput    MaterializedPartitionedOutput
-          producer A                       producer B
+.. image:: images/exchange-durable-shuffle.svg
+    :align: center
 
 Sorted Exchange
 ---------------
