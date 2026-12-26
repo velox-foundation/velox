@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <limits>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/RowContainer.h"
@@ -32,6 +34,91 @@ class MinMaxByAggregateTest : public AggregationTestBase {
   void SetUp() override {
     AggregationTestBase::SetUp();
     registerAggregateFunctions("spark_");
+  }
+
+  // Spark orders NaN above all other values, including infinity, and treats
+  // all NaNs as equal. It also treats -0.0 and 0.0 as equal. The later row
+  // wins a tie.
+  template <typename T>
+  void testNaN() {
+    const auto nan = std::numeric_limits<T>::quiet_NaN();
+    const auto inf = std::numeric_limits<T>::infinity();
+    auto data = makeRowVector({
+        makeFlatVector<int32_t>({0, 1, 2}),
+        makeFlatVector<T>({1, nan, inf}),
+        makeFlatVector<T>({nan, 3, 2}),
+        makeFlatVector<T>({nan, nan, nan}),
+        makeFlatVector<T>({0.0, -0.0, 0.0}),
+        makeFlatVector<T>({-1, 0.0, -0.0}),
+        makeFlatVector<T>({nan, inf, nan}),
+        makeFlatVector<int32_t>({0, 0, 0}),
+    });
+    const std::vector<std::string> aggregates{
+        "spark_max_by(c0, c1)",
+        "spark_min_by(c0, c1)",
+        "spark_max_by(c0, c2)",
+        "spark_min_by(c0, c2)",
+        "spark_max_by(c0, c3)",
+        "spark_min_by(c0, c3)",
+        "spark_max_by(c0, c4)",
+        "spark_min_by(c0, c4)",
+        "spark_max_by(c0, c5)",
+        "spark_min_by(c0, c5)",
+        "spark_max_by(c0, c6)",
+        "spark_min_by(c0, c6)",
+    };
+
+    AggregationTester(*this)
+        .inputs(data)
+        .aggregates(aggregates)
+        .assertResults(makeResult({1, 0, 0, 2, 2, 2, 2, 2, 2, 0, 2, 1}));
+
+    // With one row in each batch, the plan that abandons partial aggregation
+    // gives the final step one intermediate result for each row to merge.
+    // AggregationTester keeps the batch order for order-sensitive functions
+    // such as these, so the later row wins a tie here too.
+    AggregationTester(*this)
+        .inputs(split(data, 3))
+        .groupBy({"c7"})
+        .aggregates(aggregates)
+        .assertResults(makeResult({0, 1, 0, 0, 2, 2, 2, 2, 2, 2, 0, 2, 1}));
+
+    // A final aggregation merges these intermediate results in order, so the
+    // later result wins a tie.
+    auto intermediate = makeRowVector({
+        makeRowVector({
+            makeFlatVector<int32_t>({0, 1, 2}),
+            makeFlatVector<T>({-1, 0.0, -0.0}),
+        }),
+        makeRowVector({
+            makeFlatVector<int32_t>({0, 1, 2}),
+            makeFlatVector<T>({nan, inf, nan}),
+        }),
+    });
+    const std::vector<TypePtr> rawInputTypes{INTEGER(), CppToType<T>::create()};
+    auto plan =
+        exec::test::PlanBuilder()
+            .values({intermediate})
+            .finalAggregation(
+                {},
+                {"spark_max_by(c0)",
+                 "spark_min_by(c0)",
+                 "spark_max_by(c1)",
+                 "spark_min_by(c1)"},
+                {rawInputTypes, rawInputTypes, rawInputTypes, rawInputTypes})
+            .planNode();
+    exec::test::AssertQueryBuilder(plan).assertResults(
+        makeResult({2, 0, 2, 1}));
+  }
+
+  // Returns a row with one INTEGER column for each of 'values'.
+  RowVectorPtr makeResult(const std::vector<int32_t>& values) {
+    std::vector<VectorPtr> columns;
+    columns.reserve(values.size());
+    for (auto value : values) {
+      columns.push_back(makeFlatVector<int32_t>(std::vector<int32_t>{value}));
+    }
+    return makeRowVector(columns);
   }
 };
 
@@ -65,6 +152,11 @@ TEST_F(MinMaxByAggregateTest, minBy) {
       .inputs(vectors)
       .aggregates({"spark_min_by(c0, c1)"})
       .assertResults(expected);
+}
+
+TEST_F(MinMaxByAggregateTest, nan) {
+  testNaN<double>();
+  testNaN<float>();
 }
 
 TEST_F(MinMaxByAggregateTest, arrayCompare) {

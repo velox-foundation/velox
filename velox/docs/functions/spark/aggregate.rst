@@ -229,6 +229,8 @@ General Aggregate Functions
 
     Returns the value of `x` associated with the maximum value of `y`.
     Note: Spark provides a non-strictly comparator which is greater than or equals to.
+    When `y` is REAL or DOUBLE, NaN is greater than any other value, and NaN
+    equals NaN.
 
     Example::
 
@@ -265,6 +267,8 @@ General Aggregate Functions
 
     Returns the value of `x` associated with the minimum value of `y`.
     Note: Spark provides a non-strictly comparator which is less than or equals to.
+    When `y` is REAL or DOUBLE, NaN is greater than any other value, and NaN
+    equals NaN.
 
     Example::
 
