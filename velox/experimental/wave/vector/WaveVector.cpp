@@ -16,6 +16,10 @@
 
 #include "velox/experimental/wave/vector/WaveVector.h"
 
+#include <map>
+
+#include <folly/Synchronized.h>
+
 #include <gflags/gflags.h>
 
 #include <atomic>
@@ -117,6 +121,25 @@ void WaveVector::resize(
 }
 
 void WaveVector::toOperand(Operand* operand) const {
+  toOperand(operand, nullptr, 0);
+}
+
+// static
+int32_t WaveVector::numChildOperands(const Type& type) {
+  if (!type.isRow() && !type.isArray() && !type.isMap()) {
+    return 0;
+  }
+  int32_t count = 0;
+  for (auto i = 0; i < type.size(); ++i) {
+    count += 1 + numChildOperands(*type.childAt(i));
+  }
+  return count;
+}
+
+void WaveVector::toOperand(
+    Operand* operand,
+    Operand** children,
+    int64_t deviceOffset) const {
   operand->size = size_;
   operand->nulls = nulls_;
   if (encoding_ == VectorEncoding::Simple::CONSTANT) {
@@ -130,7 +153,7 @@ void WaveVector::toOperand(Operand* operand) const {
   operand->sizes = nullptr;
   operand->childOverride = overrides_ ? overrides_->as<Operand*>() : nullptr;
   operand->children = nullptr;
-  operand->varlen = varlen();
+  operand->varlen = varlenDevice();
   if (encoding_ == VectorEncoding::Simple::FLAT) {
     // A child vector with no rows, e.g. the elements of an all null or empty
     // column, has no values.
@@ -141,16 +164,27 @@ void WaveVector::toOperand(Operand* operand) const {
   if ((kind_ == TypeKind::ARRAY || kind_ == TypeKind::MAP) && values_) {
     operand->sizes = values_->as<int32_t>() + bits::roundUp(size_, kBlockSize);
   }
-  if (!children_.empty()) {
+  if (children_.empty()) {
+    return;
+  }
+  Operand* childOps;
+  if (children != nullptr) {
+    // The Operands of the children are next to each other, followed by those
+    // of their children.
+    childOps = *children;
+    *children += children_.size();
+    operand->children = reinterpret_cast<Operand*>(
+        reinterpret_cast<char*>(childOps) + deviceOffset);
+  } else {
     auto bytes = sizeof(Operand) * children_.size();
     if (!childOperands_ || childOperands_->capacity() < bytes) {
       childOperands_ = arena_->allocateBytes(bytes);
     }
-    auto* childOps = childOperands_->as<Operand>();
-    for (auto i = 0; i < children_.size(); ++i) {
-      children_[i]->toOperand(&childOps[i]);
-    }
+    childOps = childOperands_->as<Operand>();
     operand->children = childOps;
+  }
+  for (auto i = 0; i < children_.size(); ++i) {
+    children_[i]->toOperand(&childOps[i], children, deviceOffset);
   }
 }
 
@@ -207,12 +241,30 @@ VarlenAllocator* FOLLY_NULLABLE WaveVector::varlen(int32_t level) const {
   if (level >= varlenLevels_.size()) {
     return nullptr;
   }
-  return varlenLevels_[level].allocator->as<VarlenAllocator>();
+  return varlenLevels_[level].host;
+}
+
+VarlenAllocator* FOLLY_NULLABLE WaveVector::varlenDevice() const {
+  return varlenLevels_.empty() ? nullptr : varlenLevels_[0].device;
+}
+
+// static
+int32_t WaveVector::numVarlenHeaders(
+    int32_t numLevels,
+    const std::vector<BodySite>& body) {
+  int32_t total = numLevels;
+  for (const auto& site : body) {
+    total += site.levels;
+  }
+  return total;
 }
 
 void WaveVector::countVarlenUnits() {
   for (auto& level : varlenLevels_) {
-    auto* allocator = level.allocator->as<VarlenAllocator>();
+    auto* allocator = level.host;
+    if (allocator == nullptr) {
+      continue;
+    }
     // 'fill' includes the attempts that did not fit, 'unitsNeeded' is their
     // sum. 'unitsWasted' fit but are unused because another level of the row
     // did not fit.
@@ -225,7 +277,7 @@ void WaveVector::countVarlenUnits() {
 
 void WaveVector::clearVarlenOutcome() {
   for (auto& level : varlenLevels_) {
-    auto* allocator = level.allocator->as<VarlenAllocator>();
+    auto* allocator = level.host;
     allocator->unitsNeeded = 0;
     allocator->giveUpElements = 0;
     allocator->numNoSpace = 0;
@@ -233,28 +285,32 @@ void WaveVector::clearVarlenOutcome() {
   }
 }
 
-void WaveVector::setupVarlenLevels(
+bool WaveVector::setupVarlenLevels(
     int32_t numLevels,
     const std::vector<BodySite>& body) {
   const auto numRows = bits::roundUp(size_, kBlockSize);
-  int32_t totalLevels = numLevels;
-  for (auto& site : body) {
-    totalLevels += site.levels;
-  }
+  const int32_t totalLevels = numVarlenHeaders(numLevels, body);
   if (varlenLevels_.size() == totalLevels && varlenRows_ >= numRows &&
       varlenBody_ == body) {
-    return;
+    return true;
   }
   varlenLevels_.clear();
   varlenRows_ = numRows;
   varlenBody_ = body;
+  varlenRowBuffer_.reset();
+  if (totalLevels > 0) {
+    // Row states, give up rows and their work, for level 0.
+    varlenRowBuffer_ = arena_->allocateBytes(
+        bits::roundUp(numRows, 8) + 2 * sizeof(int32_t) * numRows);
+  }
   // Adds 'count' levels for 'top' and its elements. The first is linked from
-  // 'link', the others from the 'next' of the level before.
+  // the 'body' of level 'linkLevel', the others from the 'next' of the level
+  // before.
   auto addLevels = [&](const Type* top,
                        int32_t count,
                        bool isBody,
                        int64_t unitsPerRow,
-                       VarlenAllocator** link) {
+                       int32_t linkLevel) {
     const Type* type = top;
     for (auto i = 0; i < count; ++i) {
       VELOX_CHECK(
@@ -263,27 +319,17 @@ void WaveVector::setupVarlenLevels(
           i,
           top->toString());
       const bool isFirst = varlenLevels_.empty();
+      const auto index = static_cast<int32_t>(varlenLevels_.size());
       VarlenLevel level;
       level.type = type;
       level.isBody = isBody;
       level.unitsPerRow = unitsPerRow;
-      // Row states, give up rows and their work are for level 0.
-      auto bytes = sizeof(VarlenAllocator);
-      if (isFirst) {
-        bytes += bits::roundUp(numRows, 8) + 2 * sizeof(int32_t) * numRows;
-      }
-      level.allocator = arena_->allocateBytes(bytes);
-      auto* allocator = level.allocator->as<VarlenAllocator>();
-      memset(allocator, 0, sizeof(VarlenAllocator));
-      if (isFirst) {
-        allocator->rowState = reinterpret_cast<uint8_t*>(allocator + 1);
-        allocator->giveUpRows = reinterpret_cast<int32_t*>(
-            allocator->rowState + bits::roundUp(numRows, 8));
-        allocator->giveUpWork = allocator->giveUpRows + numRows;
-      } else if (i == 0) {
-        *link = allocator;
-      } else {
-        varlenLevels_.back().allocator->as<VarlenAllocator>()->next = allocator;
+      if (!isFirst) {
+        if (i == 0) {
+          varlenLevels_[linkLevel].bodyLevel = index;
+        } else {
+          varlenLevels_.back().nextLevel = index;
+        }
       }
       varlenLevels_.push_back(std::move(level));
       if (type->isArray() || type->isMap()) {
@@ -291,31 +337,114 @@ void WaveVector::setupVarlenLevels(
       }
     }
   };
-  addLevels(type_.get(), numLevels, false, 0, nullptr);
-  VarlenAllocator** link = &varlen(0)->body;
+  addLevels(type_.get(), numLevels, false, 0, -1);
+  int32_t link = 0;
   for (auto& site : body) {
+    const auto first = static_cast<int32_t>(varlenLevels_.size());
     addLevels(site.type, site.levels, true, site.unitsPerRow, link);
-    link = &varlenLevels_[varlenLevels_.size() - site.levels]
-                .allocator->as<VarlenAllocator>()
-                ->body;
+    link = first;
   }
+  return false;
+}
+
+namespace {
+// True if 'operands' is in an installment slot of 'header'.
+bool isInSlots(const VarlenLevelHeader& header, const Operand* operands) {
+  const auto* begin = &header.installments[0][0];
+  return operands >= begin &&
+      operands < begin +
+          VarlenLevelHeader::kInstallmentSlots *
+              VarlenLevelHeader::kInstallmentOperands;
+}
+} // namespace
+
+void WaveVector::bindVarlenHeaders(const VarlenHeaders* headers, bool keep) {
+  const auto numLevels = varlenLevels_.size();
+  if (numLevels == 0) {
+    varlenHeaderBlock_.reset();
+    return;
+  }
+  VarlenLevelHeader* host;
+  int64_t deviceOffset = 0;
+  WaveBufferPtr block;
+  if (headers != nullptr) {
+    host = headers->host;
+    deviceOffset = headers->deviceOffset;
+    block = headers->block;
+  } else {
+    const auto bytes = sizeof(VarlenLevelHeader) * numLevels;
+    if (!ownHeaders_ || ownHeaders_->capacity() < bytes ||
+        varlenHeaderBlock_ != ownHeaders_) {
+      ownHeaders_ = arena_->allocateBytes(bytes);
+    }
+    host = ownHeaders_->as<VarlenLevelHeader>();
+    block = ownHeaders_;
+  }
+  for (auto i = 0; i < numLevels; ++i) {
+    auto& level = varlenLevels_[i];
+    auto* target = host + i;
+    if (!keep || level.host == nullptr) {
+      memset(target, 0, sizeof(VarlenLevelHeader));
+      level.installmentHost = nullptr;
+    } else if (target != level.header) {
+      // The installment and the counters of the previous launch. Operands
+      // of a kept installment that are in a slot of the previous header go
+      // to the first slot of this one. Rows of the previous launch keep
+      // pointing at the previous header, which stays live for them.
+      target->allocator = *level.host;
+      if (level.header != nullptr && level.installmentHost != nullptr &&
+          isInSlots(*level.header, level.installmentHost)) {
+        memcpy(
+            target->installments[0],
+            level.installmentHost,
+            sizeof(target->installments[0]));
+        level.installmentHost = target->installments[0];
+        target->allocator.installment = reinterpret_cast<Operand*>(
+            reinterpret_cast<char*>(level.installmentHost) + deviceOffset);
+      }
+    }
+    level.header = target;
+    level.slotsUsed = level.installmentHost != nullptr &&
+            isInSlots(*target, level.installmentHost)
+        ? 1
+        : 0;
+    level.host = &target->allocator;
+    level.device = reinterpret_cast<VarlenAllocator*>(
+        reinterpret_cast<char*>(level.host) + deviceOffset);
+  }
+  varlenDeviceOffset_ = deviceOffset;
+  for (auto& level : varlenLevels_) {
+    level.host->next =
+        level.nextLevel >= 0 ? varlenLevels_[level.nextLevel].device : nullptr;
+    level.host->body =
+        level.bodyLevel >= 0 ? varlenLevels_[level.bodyLevel].device : nullptr;
+  }
+  auto* first = varlenLevels_[0].host;
+  first->rowState = varlenRowBuffer_->as<uint8_t>();
+  first->giveUpRows = reinterpret_cast<int32_t*>(
+      first->rowState + bits::roundUp(varlenRows_, 8));
+  first->giveUpWork = first->giveUpRows + varlenRows_;
+  varlenHeaderBlock_ = std::move(block);
 }
 
 void WaveVector::prepareVarlen(
     int64_t unitsPerRow,
     bool isRetry,
     int32_t numLevels,
-    const std::vector<BodySite>& body) {
+    const std::vector<BodySite>& body,
+    const VarlenHeaders* headers) {
   if (isRetry && !varlenLevels_.empty()) {
+    // A retry runs with the headers of the launch it retries.
     return;
   }
   // The allocators may be replaced below and their fill is reset.
   countVarlenUnits();
-  setupVarlenLevels(numLevels, body);
+  const bool keep = setupVarlenLevels(numLevels, body);
+  bindVarlenHeaders(headers, keep);
   clearVarlenOutcome();
   for (auto i = 0; i < varlenLevels_.size(); ++i) {
     auto& level = varlenLevels_[i];
-    auto* allocator = level.allocator->as<VarlenAllocator>();
+    auto* allocator = level.host;
     level.unitsCounted = 0;
     if (allocator->fill > 0 && size_ > 0) {
       level.lastUnitsPerRow = static_cast<double>(allocator->fill) / size_;
@@ -341,6 +470,7 @@ void WaveVector::prepareVarlen(
       continue;
     }
     level.installments.clear();
+    level.slotsUsed = 0;
     addInstallment(i, units);
   }
 }
@@ -386,7 +516,7 @@ bool WaveVector::growVarlen() {
 void WaveVector::addInstallment(int32_t levelIdx, int64_t units) {
   countVarlenUnits();
   auto& level = varlenLevels_[levelIdx];
-  auto* allocator = level.allocator->as<VarlenAllocator>();
+  auto* allocator = level.host;
   allocator->fill = 0;
   allocator->unitsWasted = 0;
   level.unitsCounted = 0;
@@ -403,13 +533,27 @@ void WaveVector::addInstallment(int32_t levelIdx, int64_t units) {
   }
   VELOX_CHECK(type.isArray() || type.isMap());
   const auto numChildren = static_cast<int32_t>(type.size());
-  auto operands = arena_->allocateBytes(sizeof(Operand) * numChildren);
-  auto* childOps = operands->as<Operand>();
-  level.installments.push_back(std::move(operands));
+  VELOX_CHECK_LE(numChildren, VarlenLevelHeader::kInstallmentOperands);
+  // The element Operands go to a slot of the level's header, which travels
+  // with the launch's control block, else to an installment buffer.
+  Operand* childOps;
+  Operand* deviceOps;
+  if (level.header != nullptr &&
+      level.slotsUsed < VarlenLevelHeader::kInstallmentSlots) {
+    childOps = level.header->installments[level.slotsUsed++];
+    deviceOps = reinterpret_cast<Operand*>(
+        reinterpret_cast<char*>(childOps) + varlenDeviceOffset_);
+  } else {
+    auto operands = arena_->allocateBytes(sizeof(Operand) * numChildren);
+    childOps = operands->as<Operand>();
+    deviceOps = childOps;
+    level.installments.push_back(std::move(operands));
+  }
   for (auto i = 0; i < numChildren; ++i) {
     allocateElements(*type.childAt(i), units, childOps[i], level.installments);
   }
-  allocator->installment = childOps;
+  level.installmentHost = childOps;
+  allocator->installment = deviceOps;
   allocator->bytes = nullptr;
 }
 
@@ -512,6 +656,60 @@ bool isDenselyFilled(const BlockStatus* status, int32_t numBlocks) {
 } // namespace
 
 namespace {
+struct HostImage {
+  uintptr_t end;
+  uintptr_t host;
+};
+
+folly::Synchronized<std::map<uintptr_t, HostImage>>& hostImages() {
+  static auto* images =
+      new folly::Synchronized<std::map<uintptr_t, HostImage>>();
+  return *images;
+}
+} // namespace
+
+OperandBlock::OperandBlock(
+    WaveBufferPtr device,
+    WaveBufferPtr host,
+    std::shared_ptr<GpuArena> arena)
+    : arena_(std::move(arena)),
+      device_(std::move(device)),
+      host_(std::move(host)) {
+  if (host_ == nullptr) {
+    return;
+  }
+  const auto start = reinterpret_cast<uintptr_t>(device_->as<char>());
+  (*hostImages().wlock())[start] = {
+      start + device_->size(), reinterpret_cast<uintptr_t>(host_->as<char>())};
+}
+
+OperandBlock::~OperandBlock() {
+  if (host_ != nullptr) {
+    hostImages().wlock()->erase(
+        reinterpret_cast<uintptr_t>(device_->as<char>()));
+  }
+}
+
+const void* hostImageOf(const void* pointer) {
+  const auto address = reinterpret_cast<uintptr_t>(pointer);
+  auto images = hostImages().rlock();
+  auto it = images->upper_bound(address);
+  if (it == images->begin()) {
+    return pointer;
+  }
+  --it;
+  if (address >= it->second.end) {
+    return pointer;
+  }
+  return reinterpret_cast<const void*>(it->second.host + (address - it->first));
+}
+
+namespace {
+// The host copy of 'op', which a result may reference in device memory.
+const Operand* hostOperand(const Operand* op) {
+  return op == nullptr ? nullptr : static_cast<const Operand*>(hostImageOf(op));
+}
+
 // A value to copy to host: row 'row' of 'operand'.
 struct OperandRow {
   const Operand* operand;
@@ -539,9 +737,9 @@ void copyScalars(const std::vector<OperandRow>& items, BaseVector& result) {
 
 const Operand* elementsOf(const Operand* op, int32_t row) {
   if (op->childOverride && op->childOverride[row]) {
-    return op->childOverride[row];
+    return hostOperand(op->childOverride[row]);
   }
-  return op->children;
+  return hostOperand(op->children);
 }
 
 // Returns a flat Velox vector with one row for each element of 'items'. The
@@ -621,7 +819,8 @@ VectorPtr copyRows(
             fieldItems.push_back({nullptr, 0});
           } else {
             fieldItems.push_back(
-                {&items[i].operand->children[field], items[i].row});
+                {&hostOperand(items[i].operand->children)[field],
+                 items[i].row});
           }
         }
         row->childAt(field) = copyRows(type->childAt(field), fieldItems, pool);
@@ -702,7 +901,11 @@ BufferPtr WaveVector::veloxNulls(int32_t size) {
   if (!nulls_) {
     return nullptr;
   }
-  auto nulls = BufferView<NoopReleaser>::create(nulls_, size, NoopReleaser{});
+  // The view keeps the buffer of the nulls: the Velox vector can outlive
+  // 'this', e.g. a struct, whose buffer has only its nulls.
+  VELOX_CHECK_NOT_NULL(values_);
+  auto nulls = VeloxWaveBufferView::create(
+      values_, nulls_ - values_->as<uint8_t>(), size);
   toBits(
       const_cast<uint64_t*>(nulls->as<uint64_t>()),
       static_cast<int32_t>(nulls->capacity()));

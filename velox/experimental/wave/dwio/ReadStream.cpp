@@ -807,6 +807,32 @@ void ReadStream::addNestedOps(NestedOp op, std::vector<NestedOp>& arrays) {
   }
 }
 
+void ReadStream::fillNullElements(const NestedOp& op, bool isLengths) {
+  if (op.numRows == 0) {
+    // A vector of no rows has no nulls.
+    return;
+  }
+  const auto numRows = static_cast<size_t>(op.numRows);
+  VELOX_CHECK_NOT_NULL(op.vector->nulls());
+  pendingFills_.push_back({op.vector->nulls(), kNull, numRows});
+  if (!isLengths) {
+    return;
+  }
+  pendingFills_.push_back({op.vector->offsets(), 0, numRows * sizeof(int32_t)});
+  pendingFills_.push_back({op.vector->sizes(), 0, numRows * sizeof(int32_t)});
+  // The totals are in host memory that the device writes.
+  const int32_t numBlocks =
+      bits::divRoundUp(op.numRows, FLAGS_wave_reader_rows_per_tb);
+  std::fill(op.totals, op.totals + numBlocks, 0);
+}
+
+void ReadStream::flushFills(Stream& stream) {
+  for (const auto& fill : pendingFills_) {
+    stream.memset(fill.address, fill.value, fill.bytes);
+  }
+  pendingFills_.clear();
+}
+
 void ReadStream::launchNested(Stream* stream) {
   WaveStats& stats = waveStream->stats();
   recordBytesToDevice();
@@ -915,6 +941,7 @@ void ReadStream::readNested(Stream* stream) {
     for (auto& element : elements) {
       addNestedOps(std::move(element), arrays);
     }
+    flushFills(*stream);
     if (!programs_.programs.empty()) {
       launchNested(stream);
     }
@@ -944,11 +971,31 @@ void ReadStream::refreshNestedOperands(Stream& stream) {
     auto& host = operands[firstOutputOperandIdx + i];
     // The wrap of a later filter is the executable's, not the vector's.
     auto* indices = host.indices;
-    vector->toOperand(&host);
+    // The Operands of the children are in the control block after the
+    // Operands, sized for the type.
+    Operand* childBegin =
+        i < outputChildren.size() ? outputChildren[i] : nullptr;
+    Operand* childEnd = childBegin;
+    if (childBegin != nullptr) {
+      vector->toOperand(&host, &childEnd, operandDeviceOffset);
+      VELOX_CHECK(
+          i + 1 >= outputChildren.size() || childEnd <= outputChildren[i + 1],
+          "Child Operands of output {} ({}) overrun the next output's",
+          i,
+          vector->type()->toString());
+    } else {
+      vector->toOperand(&host);
+    }
     host.indices = indices;
     if (deviceOperands != operands) {
       stream.hostToDeviceAsync(
           &deviceOperands[firstOutputOperandIdx + i], &host, sizeof(Operand));
+      if (childEnd > childBegin) {
+        stream.hostToDeviceAsync(
+            reinterpret_cast<char*>(childBegin) + operandDeviceOffset,
+            childBegin,
+            (childEnd - childBegin) * sizeof(Operand));
+      }
     }
   }
 }
@@ -965,7 +1012,7 @@ void ReadStream::makeControl() {
   statusBytes_ = bits::roundUp(sizeof(BlockStatus) * numBlocks_, 8);
   auto deviceBytes = statusBytes_ + instructionBytes + info.totalBytes;
   auto control = std::make_unique<LaunchControl>(0, numRows);
-  control->allocate(deviceBytes, waveStream->deviceArena());
+  control->allocate(deviceBytes, waveStream->deviceArenaShared());
   control->params.status = control->deviceData->as<BlockStatus>();
   // The WaveStream may have read another stripe where the nulls differ.
   for (auto* reader : leaves_) {
