@@ -34,6 +34,9 @@ template <typename HashClass, TypeKind kind>
 class PrimitiveVectorHasher;
 
 template <typename HashClass>
+class TimeVectorHasher;
+
+template <typename HashClass>
 class ArrayVectorHasher;
 
 template <typename HashClass>
@@ -84,6 +87,9 @@ std::shared_ptr<SparkVectorHasher<HashClass>> createPrimitiveVectorHasher(
 template <typename HashClass>
 std::shared_ptr<SparkVectorHasher<HashClass>> createVectorHasher(
     DecodedVector& decoded) {
+  if (decoded.base()->type()->equivalent(*TIME_MICRO_UTC())) {
+    return std::make_shared<TimeVectorHasher<HashClass>>(decoded);
+  }
   switch (decoded.base()->typeKind()) {
     case TypeKind::ARRAY:
       return std::make_shared<ArrayVectorHasher<HashClass>>(decoded);
@@ -118,6 +124,25 @@ class PrimitiveVectorHasher : public SparkVectorHasher<HashClass> {
     return hashOne<HashClass>(
         this->decoded_.template valueAt<typename TypeTraits<kind>::NativeType>(
             index),
+        seed);
+  }
+};
+
+// Hashes TIME values, which hold microseconds after midnight, as the BIGINT
+// number of nanoseconds after midnight.
+template <typename HashClass>
+class TimeVectorHasher : public SparkVectorHasher<HashClass> {
+ public:
+  using SeedType = typename HashClass::SeedType;
+  using ReturnType = typename HashClass::ReturnType;
+
+  explicit TimeVectorHasher(DecodedVector& decoded)
+      : SparkVectorHasher<HashClass>(decoded) {}
+
+  ReturnType hashNotNullAt(vector_size_t index, SeedType seed) override {
+    return hashOne<HashClass>(
+        this->decoded_.template valueAt<int64_t>(index) *
+            Timestamp::kNanosecondsInMicrosecond,
         seed);
   }
 };
@@ -369,13 +394,15 @@ void applyWithType(
     }
 
     auto kind = args[i]->typeKind();
+    // TIME values use the vector hasher, which converts them to nanoseconds.
     if ((kind == TypeKind::TINYINT || kind == TypeKind::SMALLINT ||
          kind == TypeKind::INTEGER || kind == TypeKind::BIGINT ||
          kind == TypeKind::REAL || kind == TypeKind::DOUBLE ||
          kind == TypeKind::TIMESTAMP || kind == TypeKind::VARCHAR ||
          kind == TypeKind::VARBINARY || kind == TypeKind::HUGEINT ||
          kind == TypeKind::UNKNOWN) &&
-        args[i]->isFlatEncoding()) {
+        args[i]->isFlatEncoding() &&
+        !args[i]->type()->equivalent(*TIME_MICRO_UTC())) {
       hashSimd<HashClass, ReturnType>(selected, args, result, i);
       continue;
     }

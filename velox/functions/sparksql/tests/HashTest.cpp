@@ -141,6 +141,52 @@ TEST_F(HashTest, timestamp) {
   EXPECT_EQ(hash<Timestamp>(Timestamp::fromMicros(12345678)), 1402875301);
 }
 
+// A TIME value hashes as the BIGINT number of nanoseconds after midnight.
+// For example, hash(TIME '00:00:00.000001') equals hash(1000L).
+TEST_F(HashTest, time) {
+  const auto times = makeNullableFlatVector<int64_t>(
+      {0, 1, 45'296'123'456, 86'399'999'999, std::nullopt}, TIME_MICRO_UTC());
+  assertEqualVectors(
+      makeFlatVector<int32_t>(
+          {-1'670'924'195, -803'323'719, 966'672'806, -2'014'333'803, 42}),
+      hash(times));
+
+  assertEqualVectors(
+      makeFlatVector<int32_t>(
+          {1'972'096'366, 1'337'577'546, 485'137'252, 2'007'441'793, 42}),
+      hash(
+          makeNullableArrayVector<int64_t>(
+              {
+                  {0, 0},
+                  {1, 1},
+                  {45'296'123'456, 45'296'123'456},
+                  {86'399'999'999, 86'399'999'999},
+                  {std::nullopt, std::nullopt},
+              },
+              ARRAY(TIME_MICRO_UTC()))));
+
+  assertEqualVectors(
+      makeFlatVector<int32_t>({-1'680'951'750, -1'670'924'195, 1'886'233'860}),
+      hash(
+          makeMapVector<int64_t, int64_t>(
+              {
+                  {{1, 45'296'123'456}},
+                  {{0, std::nullopt}},
+                  {{86'399'999'999, 0}, {45'296'123'456, 1}},
+              },
+              MAP(TIME_MICRO_UTC(), TIME_MICRO_UTC()))));
+
+  assertEqualVectors(
+      makeFlatVector<int32_t>({
+          352'697'503,
+          1'560'710'204,
+          -497'414'931,
+          -477'508'222,
+          -559'580'957,
+      }),
+      hash(makeRowVector({times, makeConstant<int32_t>(1, times->size())})));
+}
+
 TEST_F(HashTest, int64) {
   EXPECT_EQ(hash<int64_t>(0xcafecafedeadbeef), -256235155);
   EXPECT_EQ(hash<int64_t>(0xdeadbeefcafecafe), 673261790);

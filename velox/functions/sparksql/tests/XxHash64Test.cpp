@@ -103,6 +103,42 @@ TEST_F(XxHash64Test, timestamp) {
       xxhash64<Timestamp>(Timestamp::fromMicros(12345678)), 782671362992292307);
 }
 
+// A TIME value hashes as the BIGINT number of nanoseconds after midnight.
+// For example, xxhash64(TIME '00:00:00.000001') equals xxhash64(1000L).
+TEST_F(XxHash64Test, time) {
+  assertEqualVectors(
+      makeFlatVector<int64_t>({
+          -5'252'525'462'095'825'812,
+          8'100'717'271'416'668'839,
+          -2'336'691'883'376'898'889,
+          -6'669'239'235'811'732'140,
+          42,
+      }),
+      xxhash64(
+          makeNullableFlatVector<int64_t>(
+              {0, 1, 45'296'123'456, 86'399'999'999, std::nullopt},
+              TIME_MICRO_UTC())));
+
+  assertEqualVectors(
+      makeFlatVector<int64_t>({
+          -9'199'931'545'335'556'226,
+          8'774'225'172'799'402'210,
+          -5'740'531'284'882'176'331,
+          -3'008'512'330'537'546'269,
+          42,
+      }),
+      xxhash64(
+          makeNullableArrayVector<int64_t>(
+              {
+                  {0, 0},
+                  {1, 1},
+                  {45'296'123'456, 45'296'123'456},
+                  {86'399'999'999, 86'399'999'999},
+                  {std::nullopt, std::nullopt},
+              },
+              ARRAY(TIME_MICRO_UTC()))));
+}
+
 TEST_F(XxHash64Test, int64) {
   EXPECT_EQ(xxhash64<int64_t>(0xcafecafedeadbeef), -6259772178006417012);
   EXPECT_EQ(xxhash64<int64_t>(0xdeadbeefcafecafe), -1700188678616701932);
