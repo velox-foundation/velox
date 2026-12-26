@@ -67,6 +67,8 @@ struct CudfConfig {
       "cudf.partitioned_output_batch_rows"};
   /// Query session configs for the cuDF Operators.
   static constexpr const char* kCudfTopNBatchSize{"cudf.topk_batch_size"};
+  static constexpr const char* kCudfPrestoOutputEnabled{
+      "cudf.presto_output_enabled"};
 
   /// Singleton CudfConfig instance.
   /// Clients must set the configs below before invoking registerCudf().
@@ -123,6 +125,13 @@ struct CudfConfig {
   /// is reached, avoiding pathologically small exchange chunks. Set to 0 to
   /// disable accumulation.
   int64_t partitionedOutputBatchRows{10'000};
+
+  /// Serialize a single-destination task output into Presto pages on the GPU
+  /// with CudfPrestoOutput instead of CudfToVelox + PartitionedOutput. Also a
+  /// query config key.
+  // TODO: Enable by default once the Presto integration tests pass with it on
+  // GPU workers.
+  bool prestoOutputEnabled{false};
 
   /// Memory resource for cuDF.
   /// Possible values are (cuda, pool, async, arena, managed, managed_pool).

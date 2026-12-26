@@ -171,9 +171,7 @@ Generic Configuration
    * - max_page_partitioning_buffer_size
      - integer
      - 32MB
-     - The maximum size in bytes for the task's buffered output when output is partitioned using hash of partitioning keys. See PartitionedOutputNode::Kind::kPartitioned.
-       The producer Drivers are blocked when the buffered size exceeds this.
-       The Drivers are resumed when the buffered size goes below OutputBufferManager::kContinuePct (90)% of this.
+     - Buffer budget per PartitionedOutput operator. The page size target is the budget divided by the number of destinations, bounded between 60 KiB and 1 MiB.
    * - partitioned_output_eager_flush
      - bool
      - false
@@ -1797,6 +1795,11 @@ Note: These configurations are experimental and subject to change.
      - string
      - ns
      - Timestamp precision unit for cuDF timestamp types. Valid values are: "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns" (nanoseconds). This controls the precision of timestamp data when converting between Velox and cuDF formats.
+   * - cudf.presto_output_enabled
+     - bool
+     - false
+     - Serialize uncompressed, single-destination Presto output on the GPU when the input is on the GPU and all output columns have flat Presto encodings.
+       A non-Presto output stream listener keeps serialization on the CPU. Both paths use max_page_partitioning_buffer_size to set the page size target. Also a query config key.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------

@@ -33,6 +33,7 @@
 #include "velox/experimental/cudf/exec/CudfMarkDistinct.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
+#include "velox/experimental/cudf/exec/CudfPrestoOutput.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
 #include "velox/experimental/cudf/exec/CudfRowNumber.h"
 #include "velox/experimental/cudf/exec/CudfTopN.h"
@@ -1398,7 +1399,12 @@ class LocalMergeAdapter : public OperatorAdapter {
   }
 };
 
-/// PartitionedOutputAdapter - Keeps original operator (CPU sink for shuffle)
+/// PartitionedOutputAdapter - Replaces a single-destination PartitionedOutput
+/// whose input is on the GPU with CudfPrestoOutput, which serializes Presto
+/// pages from the GPU table. Declines, which keeps the CPU operator behind a
+/// CudfToVelox, for partitioned, compressed and non-Presto outputs, for
+/// output columns without a flat Presto encoding and for an output stream
+/// listener other than the Presto one.
 class PartitionedOutputAdapter : public OperatorAdapter {
  public:
   PartitionedOutputAdapter() : OperatorAdapter("PartitionedOutput") {}
@@ -1408,29 +1414,59 @@ class PartitionedOutputAdapter : public OperatorAdapter {
   }
 
   bool canRunOnGPU(
-      const exec::Operator* /*op*/,
-      const core::PlanNodePtr& /*planNode*/,
-      exec::DriverCtx* /*ctx*/) const override {
-    return false;
+      const exec::Operator* op,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx) const override {
+    auto node =
+        std::dynamic_pointer_cast<const core::PartitionedOutputNode>(planNode);
+    if (!node) {
+      return false;
+    }
+    const auto bufferManager =
+        op->as<exec::PartitionedOutput>()->bufferManager().lock();
+    if (bufferManager == nullptr) {
+      return false;
+    }
+    return CudfPrestoOutput::canRunOnGPU(
+        *node, *ctx->task->queryCtx(), *bufferManager);
   }
 
   bool acceptsGpuInput() const override {
-    return false;
+    return true;
+  }
+
+  /// Serializing CPU batches on the GPU would only add their conversion to
+  /// the GPU and the copy of the pages back.
+  bool requiresGpuInput() const override {
+    return true;
   }
 
   bool producesGpuOutput() const override {
+    // Terminal operator: getOutput() always returns nullptr, so no conversion
+    // operator may be appended after it.
     return false;
   }
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
-      const exec::Operator* /*op*/,
-      const core::PlanNodePtr& /*planNode*/,
-      exec::DriverCtx* /*ctx*/,
-      int32_t /*operatorId*/) const override {
-    return {}; // Keep original operator
+      const exec::Operator* op,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto node =
+        std::dynamic_pointer_cast<const core::PartitionedOutputNode>(planNode);
+    const auto* output = op->as<exec::PartitionedOutput>();
+    VELOX_CHECK_NOT_NULL(output);
+    const auto bufferManager = output->bufferManager().lock();
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(
+        std::make_unique<CudfPrestoOutput>(
+            operatorId, ctx, node, output->eagerFlush(), bufferManager));
+    return result;
   }
 
-  bool keepOperator() const override {
+  /// A partitioned, compressed or non-Presto output has no GPU form, so the
+  /// CPU operator is not a failed replacement.
+  bool allowsCpuOperator() const override {
     return true;
   }
 };
