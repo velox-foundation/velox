@@ -337,13 +337,12 @@ class NotEqualConstrainedGenerator : public AbstractInputGenerator {
 
 class SetConstrainedGenerator : public AbstractInputGenerator {
  public:
-  // nullRatio doesn't affect the data generation because only variants in 'set'
-  // can be generated.
   SetConstrainedGenerator(
       size_t seed,
       const TypePtr& type,
-      const std::vector<variant>& set)
-      : AbstractInputGenerator(seed, type, nullptr, 0.0), set_{set} {}
+      const std::vector<variant>& set,
+      double nullRatio = 0.0)
+      : AbstractInputGenerator(seed, type, nullptr, nullRatio), set_{set} {}
 
   ~SetConstrainedGenerator() override = default;
 

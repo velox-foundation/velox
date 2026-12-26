@@ -13,14 +13,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
 #include <functional>
 #include <optional>
+#include <unordered_set>
 
 #include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/core/Expressions.h"
+#include "velox/expression/fuzzer/ArgValuesGenerators.h"
 #include "velox/functions/lib/Re2Functions.h"
 #include "velox/functions/sparksql/RegexFunctions.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
@@ -637,6 +641,140 @@ TEST_F(RegexFunctionsTest, regexpReplaceMassiveVectors) {
   assertEqualVectors(result, output);
 }
 
+TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
+  VectorFuzzer::Options options;
+  options.nullRatio = 0;
+  constexpr vector_size_t kSize = 32;
+  options.vectorSize = kSize;
+  VectorFuzzer vectors(options, pool());
+  FuzzerGenerator rng{0};
+  velox::fuzzer::ExpressionFuzzerState state(rng, 5);
+
+  // Reverse all base rows, repeat the first one and append a null.
+  const auto indices = makeIndices(
+      kSize + 2, [](auto row) { return row < kSize ? kSize - 1 - row : 0; });
+  const auto nulls =
+      makeNulls(kSize + 2, [](auto row) { return row == kSize + 1; });
+  const auto wrap = [&](const VectorPtr& values) {
+    return BaseVector::wrapInDictionary(nulls, indices, kSize + 2, values);
+  };
+
+  for (const auto& signature : std::vector<velox::fuzzer::CallableSignature>{
+           {.name = "regexp_instr",
+            .args = {VARCHAR(), VARCHAR()},
+            .returnType = INTEGER(),
+            .constantArgs = {false, false}},
+           {.name = "regexp_replace",
+            .args = {VARCHAR(), VARCHAR(), VARCHAR()},
+            .returnType = VARCHAR(),
+            .constantArgs = {false, false, false}},
+           {.name = "regexp_replace",
+            .args = {VARCHAR(), VARCHAR(), VARCHAR(), INTEGER()},
+            .returnType = VARCHAR(),
+            .constantArgs = {false, false, false, false}}}) {
+    SCOPED_TRACE(signature.toString());
+    for (auto limit : std::vector<uint64_t>{
+             4, core::QueryConfig({}).exprMaxCompiledRegexes()}) {
+      SCOPED_TRACE(limit);
+      setQueryConfig(
+          core::QueryConfig::kExprMaxCompiledRegexes, std::to_string(limit));
+      velox::fuzzer::RegexArgValuesGenerator generator(
+          queryCtx_->queryConfig().exprMaxCompiledRegexes());
+      // Exercise the dynamic pool at the minimum and default cache limits.
+      std::vector<core::TypedExprPtr> args;
+      for (int attempt = 0; attempt < 20; ++attempt) {
+        state.reset();
+        state.inputRowNames_.push_back("c0");
+        state.inputRowTypes_.push_back(VARCHAR());
+        state.customInputGenerators_.push_back(nullptr);
+        args = generator.generate(signature, options, rng, state);
+        ASSERT_EQ(args.size(), signature.args.size());
+        ASSERT_NE(args[1], nullptr);
+        if (args[1]->isFieldAccessKind()) {
+          break;
+        }
+      }
+      ASSERT_TRUE(args[1]->isFieldAccessKind());
+      // Isolate cache behavior from subject, position and replacement errors.
+      args[0] = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "c0");
+      if (args.size() >= 3) {
+        args[2] =
+            std::make_shared<core::ConstantTypedExpr>(VARCHAR(), variant("X"));
+      }
+      if (args.size() == 4) {
+        args[3] =
+            std::make_shared<core::ConstantTypedExpr>(INTEGER(), variant(1));
+      }
+      const auto field =
+          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(args[1]);
+      ASSERT_NE(field, nullptr);
+      const auto patternColumn = ROW(state.inputRowNames_, state.inputRowTypes_)
+                                     ->getChildIdx(field->name());
+      const auto call = std::make_shared<core::CallTypedExpr>(
+          signature.returnType, std::move(args), signature.name);
+      const auto tryCall = std::make_shared<core::CallTypedExpr>(
+          call->type(), std::vector<core::TypedExprPtr>{call}, "try");
+      exec::ExprSet common({tryCall}, &execCtx_);
+      exec::ExprSetSimplified simplified({tryCall}, &execCtx_);
+
+      exec::ExprSet unguarded({call}, &execCtx_);
+      std::unordered_set<std::string> keys;
+
+      // Keep the caches alive across both batches. Even if each batch fits,
+      // a new pool in the second batch could overflow the cache.
+      for (int batch = 0; batch < 2; ++batch) {
+        std::vector<VectorPtr> base;
+        std::vector<VectorPtr> encoded;
+        for (size_t i = 0; i < state.inputRowTypes_.size(); ++i) {
+          base.push_back(vectors.fuzzFlat(
+              state.inputRowTypes_[i], state.customInputGenerators_.at(i)));
+          if (i == 0) {
+            base.back() = makeFlatVector<StringView>(
+                kSize, [](auto) { return "abc"_sv; });
+          }
+          if (i == patternColumn) {
+            // Mask a pattern independently of the common dictionary nulls.
+            base.back()->setNull(kSize - 1, true);
+          }
+          encoded.push_back(wrap(base.back()));
+        }
+        auto* patterns = base.at(patternColumn)->as<FlatVector<StringView>>();
+        ASSERT_NE(patterns, nullptr);
+        for (vector_size_t row = 0; row < kSize - 1; ++row) {
+          // Keep this two-batch control valid even for an error-injection
+          // pool.
+          if (patterns->valueAt(row).str() == "[") {
+            patterns->set(row, StringView("z"));
+          }
+          keys.insert(prepareRegexpReplacePattern(patterns->valueAt(row)));
+        }
+        // The reference call has a fresh cache and no TRY. Any error masked
+        // by TRY in a later batch would produce an unexpected null.
+        const auto expected =
+            wrap(evaluate(call, makeRowVector(state.inputRowNames_, base)));
+        ASSERT_TRUE(expected->isNullAt(0));
+        const auto input = makeRowVector(state.inputRowNames_, encoded);
+        const auto flat =
+            std::static_pointer_cast<RowVector>(BaseVector::copy(*input));
+        assertEqualVectors(expected, evaluate(unguarded, input));
+        assertEqualVectors(expected, evaluate(common, input));
+        assertEqualVectors(expected, evaluate(simplified, flat));
+
+        encoded[patternColumn] = wrapInLazyDictionary(encoded[patternColumn]);
+        assertEqualVectors(
+            expected,
+            evaluate(common, makeRowVector(state.inputRowNames_, encoded)));
+        base[patternColumn] =
+            BaseVector::wrapInConstant(kSize, 0, base[patternColumn]);
+        const auto constant = makeRowVector(state.inputRowNames_, base);
+        assertEqualVectors(
+            evaluate(unguarded, constant), evaluate(simplified, constant));
+      }
+      EXPECT_EQ(keys.size(), 4);
+    }
+  }
+}
+
 TEST_F(RegexFunctionsTest, regexpReplaceCacheLimitTest) {
   std::vector<std::string> patterns;
   std::vector<std::string> strings;
@@ -782,8 +920,23 @@ TEST_F(RegexFunctionsTest, regexpInstrInvalidPattern) {
       "invalid regular expression");
 }
 
+TEST_F(RegexFunctionsTest, regexRowErrorsUnderTry) {
+  const auto input = makeRowVector(
+      {makeFlatVector({"abc"_sv, "abc"_sv, "abc"_sv}),
+       makeFlatVector({"a"_sv, "["_sv, "a"_sv}),
+       makeFlatVector<int32_t>({1, 1, 0})});
+  assertEqualVectors(
+      makeNullableFlatVector<int32_t>({1, std::nullopt, 1}),
+      evaluate("try(regexp_instr(c0, c1))", input));
+  assertEqualVectors(
+      makeNullableFlatVector<StringView>(
+          {"Xbc"_sv, std::nullopt, std::nullopt}),
+      evaluate("try(regexp_replace(c0, c1, 'X', c2))", input));
+}
+
 TEST_F(RegexFunctionsTest, regexpInstrNullPattern) {
-  // NULL pattern should return NULL.
+  // With no cache slots any lookup would throw, even for one key.
+  setQueryConfig(core::QueryConfig::kExprMaxCompiledRegexes, "0");
   auto strings = makeFlatVector({"hello"_sv, "world"_sv});
   auto patterns =
       makeNullableFlatVector<StringView>({std::nullopt, std::nullopt});
@@ -791,6 +944,11 @@ TEST_F(RegexFunctionsTest, regexpInstrNullPattern) {
       evaluate("regexp_instr(c0, c1)", makeRowVector({strings, patterns}));
   auto expected = makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt});
   velox::test::assertEqualVectors(expected, result);
+
+  auto nonNull = makeFlatVector({"a"_sv, "a"_sv});
+  VELOX_ASSERT_THROW(
+      evaluate("regexp_instr(c0, c1)", makeRowVector({strings, nonNull})),
+      "Max number of regex reached");
 }
 
 TEST_F(RegexFunctionsTest, regexpInstrMultipleMatches) {

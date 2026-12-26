@@ -52,6 +52,12 @@ The developer can implement a custom input generator class by
 inheriting from ``ArgValuesGenerator`` and overriding the ``generate()``
 method. An example is the `JsonParseArgValuesGenerator`_ class.
 
+For a lambda body, the fuzzer uses the lambda parameters directly and skips
+``generate()``. If a constraint must also hold in lambda bodies, override
+``constrainLambdaArguments()``. For example, ``RegexArgValuesGenerator``
+replaces the pattern parameter with a literal and leaves the other parameters
+unchanged.
+
 .. _JsonParseArgValuesGenerator: https://github.com/facebookincubator/velox/blob/d25685bb6fddb76e467ee740d221455b1fac8f96/velox/expression/fuzzer/ArgValuesGenerators.h#L22
 
 .. code-block:: c++

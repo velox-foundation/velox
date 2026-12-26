@@ -42,3 +42,9 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main
 )
+
+add_test(
+  NAME velox_expression_fuzzer_unit_test
+  COMMAND velox_expression_fuzzer_unit_test
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
