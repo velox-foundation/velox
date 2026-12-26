@@ -18,6 +18,7 @@
 
 #include "velox/core/PlanNode.h"
 #include "velox/exec/Operator.h"
+#include "velox/exec/OperatorType.h"
 #include "velox/exec/VectorSearchJoinTable.h"
 #include "velox/vector/FlatVector.h"
 
@@ -57,7 +58,8 @@ class BaseVectorSearchJoinProbe : public Operator {
   BaseVectorSearchJoinProbe(
       int32_t operatorId,
       DriverCtx* driverCtx,
-      const core::VectorSearchJoinNodePtr& joinNode);
+      const core::VectorSearchJoinNodePtr& joinNode,
+      std::string_view operatorType = OperatorType::kVectorSearchJoinProbe);
 
   /// Marks no row.
   static constexpr vector_size_t kNoRow = -1;
@@ -205,7 +207,8 @@ class VectorSearchJoinQueryProbe : public BaseVectorSearchJoinProbe {
   VectorSearchJoinQueryProbe(
       int32_t operatorId,
       DriverCtx* driverCtx,
-      const core::VectorSearchJoinNodePtr& joinNode);
+      const core::VectorSearchJoinNodePtr& joinNode,
+      std::string_view operatorType = OperatorType::kVectorSearchJoinProbe);
 
   void addInput(RowVectorPtr input) override;
 
