@@ -35,6 +35,9 @@ variant NotEqualConstrainedGenerator::generate() {
 
 // SetConstrainedGenerator
 variant SetConstrainedGenerator::generate() {
+  if (nullRatio_ > 0 && coinToss(rng_, nullRatio_)) {
+    return variant::null(type_->kind());
+  }
   const auto index =
       boost::random::uniform_int_distribution<size_t>(0, set_.size() - 1)(rng_);
   return set_[index];

@@ -69,6 +69,7 @@ DEFINE_uint32(
     "such as Presto. Example: --req_timeout_ms=2000");
 
 using namespace facebook::velox::exec::test;
+using facebook::velox::core::QueryConfig;
 using facebook::velox::exec::test::PrestoQueryRunner;
 using facebook::velox::fuzzer::ArgTypesGenerator;
 using facebook::velox::fuzzer::ArgValuesGenerator;
@@ -79,6 +80,7 @@ using facebook::velox::fuzzer::FuzzerRunner;
 using facebook::velox::fuzzer::InverseFCdfArgValuesGenerator;
 using facebook::velox::fuzzer::JsonExtractArgValuesGenerator;
 using facebook::velox::fuzzer::JsonParseArgValuesGenerator;
+using facebook::velox::fuzzer::LikeArgValuesGenerator;
 using facebook::velox::fuzzer::prestoSkippedFunctions;
 using facebook::velox::fuzzer::prestoSkippedFunctionsSOT;
 using facebook::velox::fuzzer::QDigestArgValuesGenerator;
@@ -226,15 +228,20 @@ int main(int argc, char** argv) {
     LOG(INFO) << "Using LocalQueryRunner as the reference engine.";
 #endif
   }
+  const std::unordered_map<std::string, std::string> queryConfigs{
+      {QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+      {QueryConfig::kAdjustTimestampToTimezone,
+       shouldAdjustTimestampToSessionTimezone},
+      {QueryConfig::kMinRowsForPeeling, "50"}};
+  argValuesGenerators.emplace(
+      "like",
+      std::make_shared<LikeArgValuesGenerator>(
+          QueryConfig(queryConfigs).exprMaxCompiledRegexes()));
   FuzzerRunner::runFromGtest(
       initialSeed,
       skipFunctions,
       exprTransformers,
-      {{facebook::velox::core::QueryConfig::kSessionTimezone,
-        "America/Los_Angeles"},
-       {facebook::velox::core::QueryConfig::kAdjustTimestampToTimezone,
-        shouldAdjustTimestampToSessionTimezone},
-       {facebook::velox::core::QueryConfig::kMinRowsForPeeling, "50"}},
+      queryConfigs,
       argTypesGenerators,
       argValuesGenerators,
       referenceQueryRunner,

@@ -247,6 +247,13 @@ class ArgValuesGenerator {
       FuzzerGenerator& rng,
       ExpressionFuzzerState& state) = 0;
 
+  /// Lambda calls receive their arguments from the enclosing container.
+  /// Override to constrain them without adding top-level input columns.
+  virtual void constrainLambdaArguments(
+      std::vector<core::TypedExprPtr>& /*inputs*/,
+      FuzzerGenerator& /*rng*/,
+      double /*nullRatio*/) const {}
+
  protected:
   void populateInputTypesAndNames(
       const CallableSignature& signature,
