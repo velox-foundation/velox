@@ -19,6 +19,7 @@
 #include "velox/functions/lib/Utf8Utils.h"
 #include "velox/functions/lib/string/StringCore.h"
 
+#include <algorithm>
 #include <array>
 #include <cinttypes>
 #include <cstdio>
@@ -187,9 +188,51 @@ struct FormatPart {
   // Expands the conversion suffix to the platform's 64-bit printf suffix.
   std::string printfSpecifier;
 
-  // Retains only width and left alignment for Java-compatible null formatting.
+  // Retains width and left alignment for null arguments to numeric conversions.
   std::string nullSpecifier;
+
+  // Width is measured in UTF-16 code units for string conversions.
+  size_t width{0};
+
+  // Pads after the value instead of before it.
+  bool leftAlign{false};
 };
+
+size_t utf16LengthUpTo(std::string_view value, size_t limit) {
+  size_t length{0};
+  size_t position{0};
+  while (position < value.size() && length < limit) {
+    int32_t codePoint;
+    const auto bytesRead = decodeUtf8CodePointOrReplacement(
+        value.data() + position,
+        static_cast<int64_t>(value.size() - position),
+        codePoint);
+    length += codePoint > 0xFFFF ? 2 : 1;
+    position += static_cast<size_t>(bytesRead);
+  }
+  return std::min(length, limit);
+}
+
+void appendPaddedString(
+    std::string& output,
+    std::string_view value,
+    size_t valueLengthInUtf16,
+    size_t width,
+    bool leftAlign) {
+  if (width <= valueLengthInUtf16) {
+    output.append(value);
+    return;
+  }
+
+  const auto padding = width - valueLengthInUtf16;
+  if (!leftAlign) {
+    output.append(padding, ' ');
+  }
+  output.append(value);
+  if (leftAlign) {
+    output.append(padding, ' ');
+  }
+}
 
 // Formats one argument using the supported Java Formatter subset.
 void formatOneValue(
@@ -205,27 +248,46 @@ void formatOneValue(
   // applying string width from the specifier. Uppercase conversions
   // uppercase the null representation.
   if (decoded.isNullAt(row)) {
-    const char* nullValue = conversion == 'X' ? "NULL" : "null";
-    if (part.nullSpecifier == "%s") {
+    const std::string_view nullValue = conversion == 'X' ? "NULL" : "null";
+    if (conversion == 's') {
+      appendPaddedString(
+          output, nullValue, nullValue.size(), part.width, part.leftAlign);
+    } else if (part.nullSpecifier == "%s") {
       output += nullValue;
     } else {
-      snprintfAppend(output, part.nullSpecifier.c_str(), nullValue);
+      snprintfAppend(output, part.nullSpecifier.c_str(), nullValue.data());
     }
     return;
   }
 
   switch (conversion) {
     case 's': {
-      VELOX_DCHECK_EQ(specifier, "%s");
       if (argumentType->isVarchar()) {
         auto value = decoded.valueAt<StringView>(row);
         if (stringCore::isAscii(value.data(), value.size())) {
-          output.append(value.data(), value.size());
+          appendPaddedString(
+              output,
+              std::string_view(value.data(), value.size()),
+              value.size(),
+              part.width,
+              part.leftAlign);
         } else {
-          output += normalizeUtf8(value);
+          const auto normalized = normalizeUtf8(value);
+          if (part.width == 0) {
+            output += normalized;
+          } else {
+            appendPaddedString(
+                output,
+                normalized,
+                utf16LengthUpTo(normalized, part.width),
+                part.width,
+                part.leftAlign);
+          }
         }
       } else {
-        output += valueToString(decoded, row, argumentType);
+        const auto value = valueToString(decoded, row, argumentType);
+        appendPaddedString(
+            output, value, value.size(), part.width, part.leftAlign);
       }
       break;
     }
@@ -278,7 +340,7 @@ parseFlags(std::string_view pattern, size_t& position, std::string& specifier) {
   return flags;
 }
 
-void parseBoundedDigits(
+size_t parseBoundedDigits(
     std::string_view pattern,
     size_t& position,
     std::string& specifier,
@@ -294,6 +356,7 @@ void parseBoundedDigits(
     value = value * 10 + digit;
     specifier += pattern[position++];
   }
+  return value;
 }
 
 void validateSpecifier(
@@ -319,8 +382,8 @@ void validateSpecifier(
   switch (conversion) {
     case 's':
       VELOX_USER_CHECK(
-          flags.empty() && !hasWidth && !hasPrecision,
-          "format_string supports only bare %s");
+          (flags.empty() || (flags == "-" && hasWidth)) && !hasPrecision,
+          "format_string %s supports only width and the '-' flag");
       return;
     case 'd':
       VELOX_USER_CHECK(
@@ -344,9 +407,17 @@ void appendFormatPart(
     std::vector<FormatPart>& parts,
     std::string specifier,
     size_t argumentIndex,
+    size_t width,
+    bool leftAlign,
     char conversion) {
   parts.emplace_back(std::move(specifier), argumentIndex);
   auto& part{parts.back()};
+  if (conversion == 's') {
+    part.width = width;
+    part.leftAlign = leftAlign;
+    return;
+  }
+
   part.nullSpecifier = makeNullSpecifier(part.formatText);
   switch (conversion) {
     case 'd':
@@ -364,8 +435,6 @@ void appendFormatPart(
     case 'X':
       part.printfSpecifier =
           part.formatText.substr(0, part.formatText.size() - 1) + PRIX64;
-      return;
-    case 's':
       return;
     default:
       VELOX_UNREACHABLE();
@@ -406,7 +475,7 @@ void parsePattern(
 
     const auto flags{parseFlags(pattern, position, specifier)};
     const auto widthStart{position};
-    parseBoundedDigits(pattern, position, specifier, "width");
+    const auto width{parseBoundedDigits(pattern, position, specifier, "width")};
     const bool hasWidth{position > widthStart};
 
     bool hasPrecision{false};
@@ -434,7 +503,13 @@ void parsePattern(
         numArguments,
         "Not enough arguments for format_string: specifier '{}'",
         specifier);
-    appendFormatPart(parts, std::move(specifier), argumentIndex++, conversion);
+    appendFormatPart(
+        parts,
+        std::move(specifier),
+        argumentIndex++,
+        width,
+        flags == "-",
+        conversion);
   }
 
   flushLiteral();

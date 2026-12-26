@@ -37,8 +37,49 @@ TEST_F(FormatStringTest, stringsAndSequentialArguments) {
 TEST_F(FormatStringTest, booleanStringFormatting) {
   auto booleans = makeNullableFlatVector<bool>({true, false, std::nullopt});
   auto result = evaluate<SimpleVector<StringView>>(
-      "format_string('%s', c0)", makeRowVector({booleans}));
-  auto expected = makeFlatVector<StringView>({"true", "false", "null"});
+      "format_string('%6s', c0)", makeRowVector({booleans}));
+  auto expected = makeFlatVector<StringView>({"  true", " false", "  null"});
+  velox::test::assertEqualVectors(expected, result);
+}
+
+TEST_F(FormatStringTest, stringWidth) {
+  const std::string malformed{"x\xFF", 2};
+  const std::string longMalformed{"abcd\xf0\x9f\x98\x80\xff"};
+  const std::string embeddedNull{"a\0b", 3};
+  auto strings = makeNullableFlatVector<StringView>(
+      {"abc",
+       "longer",
+       "😀",
+       std::nullopt,
+       StringView(malformed),
+       StringView(longMalformed),
+       StringView(embeddedNull)});
+  auto result = evaluate<SimpleVector<StringView>>(
+      "format_string('%5s|%-5s', c0, c0)", makeRowVector({strings}));
+  const std::string replacement("\xef\xbf\xbd", 3);
+  const std::string malformedExpected =
+      "   x" + replacement + "|x" + replacement + "   ";
+  const std::string longMalformedExpected =
+      "abcd😀" + replacement + "|abcd😀" + replacement;
+  const std::string embeddedNullExpected{"  a\0b|a\0b  ", 11};
+  auto expected = makeFlatVector<StringView>(
+      {"  abc|abc  ",
+       "longer|longer",
+       "   😀|😀   ",
+       " null|null ",
+       StringView(malformedExpected),
+       StringView(longMalformedExpected),
+       StringView(embeddedNullExpected)});
+  velox::test::assertEqualVectors(expected, result);
+}
+
+TEST_F(FormatStringTest, rowStringWidth) {
+  auto formats = makeFlatVector<StringView>({"%5s", "%-5s", "%-s", "%05s"});
+  auto strings = makeFlatVector<StringView>({"abc", "abc", "abc", "abc"});
+  auto result = evaluate<SimpleVector<StringView>>(
+      "try(format_string(c0, c1))", makeRowVector({formats, strings}));
+  auto expected = makeNullableFlatVector<StringView>(
+      {"  abc", "abc  ", std::nullopt, std::nullopt});
   velox::test::assertEqualVectors(expected, result);
 }
 
@@ -242,6 +283,11 @@ TEST_F(FormatStringTest, printfAlias) {
       "printf('id=%04d', c0)", makeRowVector({integers}));
   auto expected = makeFlatVector<StringView>({"id=0001", "id=0042"});
   velox::test::assertEqualVectors(expected, result);
+
+  auto padded = evaluate<SimpleVector<StringView>>(
+      "printf('%5s', c0)", makeRowVector({integers}));
+  velox::test::assertEqualVectors(
+      makeFlatVector<StringView>({"    1", "   42"}), padded);
 }
 
 TEST_F(FormatStringTest, signatures) {
@@ -310,10 +356,18 @@ TEST_F(FormatStringTest, rejectsUnsupportedConversionsAndOptions) {
       evaluate<SimpleVector<StringView>>(
           "format_string('%g', c0)", makeRowVector({doubles})),
       "Unsupported format conversion character: 'g'");
+  auto stringWidth = evaluate<SimpleVector<StringView>>(
+      "format_string('%10s', c0)", makeRowVector({strings}));
+  velox::test::assertEqualVectors(
+      makeFlatVector<StringView>({"     value"}), stringWidth);
   VELOX_ASSERT_USER_THROW(
       evaluate<SimpleVector<StringView>>(
-          "format_string('%10s', c0)", makeRowVector({strings})),
-      "format_string supports only bare %s");
+          "format_string('%+5s', c0)", makeRowVector({strings})),
+      "format_string %s supports only width and the '-' flag");
+  VELOX_ASSERT_USER_THROW(
+      evaluate<SimpleVector<StringView>>(
+          "format_string('%.2s', c0)", makeRowVector({strings})),
+      "format_string %s supports only width and the '-' flag");
   VELOX_ASSERT_USER_THROW(
       evaluate<SimpleVector<StringView>>(
           "format_string('%s', c0)", makeRowVector({doubles})),
