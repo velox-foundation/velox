@@ -148,6 +148,7 @@ target_link_libraries(
   velox_vector_test_lib
   GTest::gtest
   GTest::gtest_main
+  GTest::gmock
 )
 
 add_executable(velox_expression_runner_unit_test ExpressionRunnerUnitTest.cpp)

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <fstream>
 
@@ -59,6 +60,49 @@ struct ThrowsRuntimeErrorOnEvenInputFunction {
       VELOX_FAIL("expected");
     }
   }
+};
+
+template <typename T>
+struct FirstArgumentFunction {
+  template <typename TResult, typename TInput>
+  FOLLY_ALWAYS_INLINE void
+  call(TResult& result, const TInput& first, const TInput& /*second*/) {
+    result = first;
+  }
+};
+
+// Reference runner whose queries always fail. Reports 'runnerType' so tests can
+// check behavior that depends on the reference database.
+class FailingReferenceQueryRunner : public exec::test::ReferenceQueryRunner {
+ public:
+  FailingReferenceQueryRunner(
+      memory::MemoryPool* aggregatePool,
+      RunnerType runnerType)
+      : ReferenceQueryRunner(aggregatePool), runnerType_(runnerType) {}
+
+  RunnerType runnerType() const override {
+    return runnerType_;
+  }
+
+  const std::unordered_map<std::string, exec::test::DataSpec>&
+  aggregationFunctionDataSpecs() const override {
+    static const std::unordered_map<std::string, exec::test::DataSpec> kSpecs;
+    return kSpecs;
+  }
+
+  std::optional<std::string> toSql(const core::PlanNodePtr& /*plan*/) override {
+    return "SELECT 1";
+  }
+
+  std::pair<
+      std::optional<std::multiset<std::vector<velox::variant>>>,
+      exec::test::ReferenceQueryErrorCode>
+  execute(const core::PlanNodePtr& /*plan*/) override {
+    return {std::nullopt, exec::test::kReferenceQueryFail};
+  }
+
+ private:
+  const RunnerType runnerType_;
 };
 
 void removeDirecrtoryIfExist(
@@ -181,6 +225,50 @@ TEST_F(ExpressionVerifierUnitTest, emptyActiveRowsWithReferenceRunner) {
   EXPECT_EQ(
       states[0],
       ExpressionVerifier::VerificationState::kVerifiedAgainstReference);
+}
+
+TEST_F(ExpressionVerifierUnitTest, defaultNullReferenceError) {
+  // Velox skips throws_user_error(c1) on rows where c0 is NULL, so only the
+  // reference database fails. The verifier accepts this from reference
+  // databases that evaluate every argument: Presto and Spark.
+  registerFunction<AlwaysThrowsUserErrorFunction, int32_t, int32_t>(
+      {"throws_user_error"});
+  registerFunction<FirstArgumentFunction, int32_t, int32_t, int32_t>(
+      {"first_argument"});
+  auto data = makeRowVector({
+      makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt}),
+      makeFlatVector<int32_t>({1, 2}),
+  });
+  auto plan = parseExpression(
+      "first_argument(c0, throws_user_error(c1))", asRowType(data->type()));
+
+  using RunnerType = exec::test::ReferenceQueryRunner::RunnerType;
+  auto verify = [&](RunnerType runnerType) {
+    ExpressionVerifier verifier{
+        &execCtx_,
+        ExpressionVerifierOptions{},
+        std::make_shared<FailingReferenceQueryRunner>(pool_.get(), runnerType)};
+    return verifier
+        .verify(
+            {plan},
+            {{data, SelectivityVector(data->size())}},
+            nullptr,
+            /*canThrow=*/false)
+        .second;
+  };
+
+  for (auto runnerType :
+       {RunnerType::kPrestoQueryRunner, RunnerType::kSparkQueryRunner}) {
+    SCOPED_TRACE(static_cast<int>(runnerType));
+    EXPECT_THAT(
+        verify(runnerType),
+        testing::ElementsAre(
+            ExpressionVerifier::VerificationState::kReferencePathUnsupported));
+  }
+
+  VELOX_ASSERT_THROW(
+      verify(RunnerType::kDuckQueryRunner),
+      "Reference path throws for query: SELECT 1");
 }
 
 } // namespace facebook::velox::test
