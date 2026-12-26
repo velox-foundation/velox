@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <optional>
 
+#include <folly/Conv.h>
+
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/experimental/wave/dwio/StructColumnReader.h"
@@ -198,11 +200,14 @@ std::unique_ptr<FormatSlot> NimbleFormatParams::makeSlot(
   }
   const auto* filter = scanSpec.filter();
   if (slot->isNested) {
-    // Keys of maps are not null. Other filters below arrays and maps are not
-    // supported.
+    // Keys of maps are not null. A filter on the keys of a map removes the
+    // entries after the map is read (ReadStream::filterMapKeys()). Other
+    // filters below arrays and maps are not supported.
     VELOX_CHECK(
-        !filter || filter->kind() == common::FilterKind::kIsNotNull,
-        "Filters below arrays and maps are not supported in the Wave Nimble reader");
+        !filter || filter->kind() == common::FilterKind::kIsNotNull ||
+            scanSpec.fieldName() == common::ScanSpec::kMapKeysFieldName,
+        "Filters below arrays and maps are not supported in the Wave Nimble reader: {}",
+        filter ? filter->toString() : "");
     filter = nullptr;
   }
   slot->kind = static_cast<WaveTypeKind>(kind);
@@ -330,7 +335,13 @@ class NimbleStructColumnReader : public StructColumnReader {
       const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
       Path& path,
       const DefinesMap& defines) override {
-    return NimbleFormatReader::build(
+    // The fields of a top level column with null padding pad their nulls.
+    const bool padNulls =
+        isRoot_ && params_.padNullColumns().contains(childSpec.fieldName());
+    if (padNulls) {
+      params_.setPadNulls(true);
+    }
+    auto reader = NimbleFormatReader::build(
         requestedType,
         fileType,
         fileChildIdx < 0
@@ -340,6 +351,10 @@ class NimbleStructColumnReader : public StructColumnReader {
         childSpec,
         path,
         defines);
+    if (padNulls) {
+      params_.setPadNulls(false);
+    }
+    return reader;
   }
 
  private:
@@ -581,6 +596,186 @@ class NimbleRepeatedColumnReader : public RepeatedColumnReader {
   NimbleFormatParams& params_;
 };
 
+// Reads the keys and values of a map that is not a flat map into the map
+// vector of the ReadStream, for the fields of the map read as a struct. See
+// NimbleMapAsStructColumnReader.
+class NimbleMapReader : public RepeatedColumnReader {
+ public:
+  NimbleMapReader(
+      const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+      const nimble::Type& nimbleType,
+      NimbleFormatParams& params,
+      common::ScanSpec& scanSpec,
+      Path& path,
+      const DefinesMap& defines)
+      : RepeatedColumnReader(
+            fileType->type(),
+            fileType,
+            nullptr,
+            params,
+            scanSpec),
+        nimbleType_(nimbleType),
+        params_(params) {
+    addElements(params, scanSpec, path, defines);
+  }
+
+  const std::vector<MapStructField>* mapStructFields() const override {
+    return &fields_;
+  }
+
+  void setFields(std::vector<MapStructField> fields) {
+    fields_ = std::move(fields);
+  }
+
+ protected:
+  std::unique_ptr<ColumnReader> makeChild(
+      common::ScanSpec& childSpec,
+      int32_t fileChildIdx,
+      const TypePtr& requestedType,
+      const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+      Path& path,
+      const DefinesMap& defines) override {
+    const auto& map = nimbleType_.asMap();
+    return NimbleFormatReader::build(
+        requestedType,
+        fileType,
+        fileChildIdx == 0 ? map.keys().get() : map.values().get(),
+        params_,
+        childSpec,
+        path,
+        defines);
+  }
+
+ private:
+  const nimble::Type& nimbleType_;
+  NimbleFormatParams& params_;
+  std::vector<MapStructField> fields_;
+};
+
+// Reads a map that is not a flat map as the struct of some of its keys, like
+// a flat map as struct. A NimbleMapReader child reads the whole map. Each
+// field has the reader of a column that is not in the file, which makes the
+// operand of the field and decodes nulls. After the map is read, each field
+// gets the value of its key, see ReadStream::fillMapStructs(). The struct has
+// no nulls of its own: a field of a null map is null.
+class NimbleMapAsStructColumnReader : public StructColumnReader {
+ public:
+  NimbleMapAsStructColumnReader(
+      const TypePtr& requestedType,
+      const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+      const nimble::Type& nimbleType,
+      NimbleFormatParams& params,
+      common::ScanSpec& scanSpec,
+      Path& path,
+      const DefinesMap& defines)
+      : StructColumnReader(
+            requestedType,
+            fileType,
+            noWholeStruct(defines, path, params),
+            withoutNulls(params),
+            scanSpec,
+            false),
+        mapSpec_(makeMapSpec(*fileType->type())) {
+    params.setInMapStream(NimbleFormatParams::kNoInMap);
+    VELOX_CHECK(
+        scanSpec.isFlatMapAsStruct(),
+        "A map read as a struct must be a flat map as struct");
+    const auto& mapType = fileType->type()->asMap();
+    VELOX_CHECK(
+        mapType.keyType()->isTinyint() || mapType.keyType()->isSmallint() ||
+            mapType.keyType()->isInteger() || mapType.keyType()->isBigint(),
+        "A map read as a struct must have integer keys in the Wave Nimble reader: {}",
+        mapType.toString());
+    auto map = std::make_unique<NimbleMapReader>(
+        fileType, nimbleType, params, *mapSpec_, path, defines);
+    auto* mapReader = map.get();
+    addChild(std::move(map));
+    std::vector<MapStructField> fields;
+    const auto& requestedRow = requestedType->asRow();
+    const auto stableChildren = scanSpec.stableChildren();
+    for (const auto& childSpec : *stableChildren) {
+      const auto& name = childSpec->fieldName();
+      const auto childIdx = requestedRow.getChildIdxIfExists(name);
+      VELOX_CHECK(childIdx.has_value(), "No field {} in map as struct", name);
+      // The fields get their values after the filters have run.
+      if (childSpec->hasFilter()) {
+        VELOX_NYI(
+            "A filter on a field of a map read as a struct is not supported in the Wave Nimble reader: {}",
+            name);
+      }
+      const auto& fieldType = requestedRow.childAt(childIdx.value());
+      checkFieldType(*fieldType, *mapType.valueType());
+      const auto key = folly::tryTo<int64_t>(name);
+      VELOX_USER_CHECK(
+          key.hasValue(),
+          "A field of a map read as a struct must be an integer key: {}",
+          name);
+      path.push_back(std::make_unique<Subfield::NestedField>(name));
+      auto reader = NimbleFormatReader::build(
+          fieldType,
+          fileType->childAt(1),
+          nullptr,
+          params,
+          *childSpec,
+          path,
+          defines);
+      path.pop_back();
+      fields.push_back({key.value(), reader.get()});
+      addChild(std::move(reader));
+      childSpec->setSubscript(static_cast<int64_t>(children_.size()) - 1);
+    }
+    mapReader->setFields(std::move(fields));
+  }
+
+ private:
+  static AbstractOperand* noWholeStruct(
+      const DefinesMap& defines,
+      Path& path,
+      const NimbleFormatParams& params) {
+    if (structOperand(defines, path, false, params.isNested()) != nullptr) {
+      VELOX_NYI(
+          "Reading a map as a whole struct is not supported in the Wave Nimble reader");
+    }
+    return nullptr;
+  }
+
+  // The struct gets a slot without a stream: it has no nulls.
+  static NimbleFormatParams& withoutNulls(NimbleFormatParams& params) {
+    params.setInMapStream(NimbleFormatParams::kMissingKey);
+    return params;
+  }
+
+  static std::unique_ptr<common::ScanSpec> makeMapSpec(const Type& mapType) {
+    auto spec = std::make_unique<common::ScanSpec>("map");
+    spec->addFieldRecursively(
+        common::ScanSpec::kMapKeysFieldName, *mapType.childAt(0), 0);
+    spec->addFieldRecursively(
+        common::ScanSpec::kMapValuesFieldName, *mapType.childAt(1), 1);
+    return spec;
+  }
+
+  // Fields are copied from the values of the map, or for arrays and maps,
+  // refer to the elements of the values.
+  static void checkFieldType(const Type& fieldType, const Type& valueType) {
+    VELOX_CHECK(
+        fieldType.equivalent(valueType),
+        "A field of a map read as a struct must have the type of the values in the Wave Nimble reader: {} vs {}",
+        fieldType.toString(),
+        valueType.toString());
+    const bool supported = fieldType.isArray() || fieldType.isMap() ||
+        (fieldType.isPrimitiveType() && fieldType.isFixedWidth());
+    if (!supported) {
+      VELOX_NYI(
+          "Maps of {} read as structs are not supported in the Wave Nimble reader",
+          fieldType.toString());
+    }
+  }
+
+  // ScanSpec of the keys and values of the map, which the flat map as struct
+  // ScanSpec of the struct does not have.
+  std::unique_ptr<common::ScanSpec> mapSpec_;
+};
+
 } // namespace
 
 // static
@@ -633,10 +828,25 @@ std::unique_ptr<ColumnReader> NimbleFormatReader::build(
           defines,
           isRoot);
     case TypeKind::MAP:
+      if (nimbleType && nimbleType->isMap() && requestedType->isRow()) {
+        VELOX_CHECK(
+            !params.isNested(),
+            "Maps read as structs below arrays and maps are not supported in the Wave Nimble reader: {}",
+            scanSpec.fieldName());
+        return std::make_unique<NimbleMapAsStructColumnReader>(
+            requestedType,
+            fileType,
+            *nimbleType,
+            params,
+            scanSpec,
+            path,
+            defines);
+      }
       if (!nimbleType || nimbleType->isMap()) {
         VELOX_CHECK(
             requestedType->isMap(),
-            "Maps read as structs must be flat maps in the Wave Nimble reader");
+            "Maps read as structs must be flat maps in the Wave Nimble reader: {}",
+            scanSpec.fieldName());
         return std::make_unique<NimbleRepeatedColumnReader>(
             requestedType,
             fileType,

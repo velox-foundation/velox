@@ -91,6 +91,14 @@ const char* stepName(DecodeStep step) {
       return "kStructNullFilter";
     case DecodeStep::kStructNulls:
       return "kStructNulls";
+    case DecodeStep::kMapToStruct:
+      return "kMapToStruct";
+    case DecodeStep::kPadNulls:
+      return "kPadNulls";
+    case DecodeStep::kFilterMapKeys:
+      return "kFilterMapKeys";
+    case DecodeStep::kCompactMapKeys:
+      return "kCompactMapKeys";
     default:
       VELOX_FAIL(
           "DecodeStep has no compiled reader implementation: {}",
@@ -430,6 +438,10 @@ DecodeSignature decodeSignature(const GpuDecode& op) {
       break;
     case DecodeStep::kNested:
     case DecodeStep::kExpandLengths:
+    case DecodeStep::kMapToStruct:
+    case DecodeStep::kPadNulls:
+    case DecodeStep::kFilterMapKeys:
+    case DecodeStep::kCompactMapKeys:
     case DecodeStep::kSparseBool:
     case DecodeStep::kRleTotalLength:
     case DecodeStep::kMakeScatterIndices:
@@ -787,6 +799,14 @@ std::string DecodeSignature::call(int32_t blockSize) const {
           nullMode == NullMode::kSparseNonNull ? "true" : "false");
     case DecodeStep::kExpandLengths:
       return fmt::format("detail::expandLengths<{}>(&op);", blockSize);
+    case DecodeStep::kMapToStruct:
+      return fmt::format("detail::mapToStruct<{}>(&op);", blockSize);
+    case DecodeStep::kPadNulls:
+      return fmt::format("detail::padNulls<{}>(&op);", blockSize);
+    case DecodeStep::kFilterMapKeys:
+      return fmt::format("detail::filterMapKeys<{}>(&op);", blockSize);
+    case DecodeStep::kCompactMapKeys:
+      return fmt::format("detail::compactMapKeys<{}>(&op);", blockSize);
     case DecodeStep::kMainlyConstant:
       return fmt::format(
           "detail::decodeMainlyConstant<{}, {}>(op.data.mainlyConstant);",

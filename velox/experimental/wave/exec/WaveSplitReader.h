@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/container/F14Set.h>
+
 #include "velox/common/file/File.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/time/Timer.h"
@@ -44,6 +46,9 @@ struct SplitReaderParams {
   std::shared_ptr<connector::hive::HiveConfig> hiveConfig;
   std::shared_ptr<io::IoStatistics> ioStatistics;
   std::shared_ptr<IoStats> ioStats;
+  /// The top level columns whose nulls are padded to the default of their
+  /// type (ColumnTransform::kPadNullsToDefault).
+  folly::F14FastSet<std::string> padNullColumns;
 };
 
 /// State that the split readers of all drivers of a scan in a task share,

@@ -466,6 +466,203 @@ __device__ void nestedRows(GpuDecode* op) {
   __syncthreads();
 }
 
+inline __device__ int64_t mapKeyAt(const void* keys, int32_t width, int32_t i) {
+  switch (width) {
+    case 1:
+      return reinterpret_cast<const int8_t*>(keys)[i];
+    case 2:
+      return reinterpret_cast<const int16_t*>(keys)[i];
+    case 4:
+      return reinterpret_cast<const int32_t*>(keys)[i];
+    default:
+      return reinterpret_cast<const int64_t*>(keys)[i];
+  }
+}
+
+inline __device__ void copyValue(
+    void* to,
+    int32_t toIdx,
+    const void* from,
+    int32_t fromIdx,
+    int32_t width) {
+  switch (width) {
+    case 1:
+      reinterpret_cast<int8_t*>(to)[toIdx] =
+          reinterpret_cast<const int8_t*>(from)[fromIdx];
+      break;
+    case 2:
+      reinterpret_cast<int16_t*>(to)[toIdx] =
+          reinterpret_cast<const int16_t*>(from)[fromIdx];
+      break;
+    case 4:
+      reinterpret_cast<int32_t*>(to)[toIdx] =
+          reinterpret_cast<const int32_t*>(from)[fromIdx];
+      break;
+    case 8:
+      reinterpret_cast<int64_t*>(to)[toIdx] =
+          reinterpret_cast<const int64_t*>(from)[fromIdx];
+      break;
+    default:
+      for (int32_t i = 0; i < width; ++i) {
+        reinterpret_cast<char*>(to)[toIdx * width + i] =
+            reinterpret_cast<const char*>(from)[fromIdx * width + i];
+      }
+  }
+}
+
+/// Writes the field of one key of a map read as a struct. Each thread finds
+/// the key in the elements of a row. A value that is an array or map is its
+/// element range in the elements of the values.
+template <int32_t kBlockSize>
+__device__ void mapToStruct(GpuDecode* op) {
+  const auto& map = op->data.mapToStruct;
+  for (auto row = threadIdx.x; row < map.numRows; row += kBlockSize) {
+    int32_t found = -1;
+    if (map.mapNulls == nullptr || map.mapNulls[row] != kNull) {
+      const int32_t begin = map.mapOffsets[row];
+      const int32_t end = begin + map.mapSizes[row];
+      for (int32_t i = begin; i < end; ++i) {
+        if (mapKeyAt(map.keys, map.keyWidth, i) == map.key) {
+          found = i;
+          break;
+        }
+      }
+    }
+    const bool isNull = found < 0 ||
+        (map.valueNulls != nullptr && map.valueNulls[found] == kNull);
+    map.resultNulls[row] = isNull ? kNull : kNotNull;
+    if (map.valueWidth == 0) {
+      map.resultOffsets[row] = isNull ? 0 : map.valueOffsets[found];
+      map.resultSizes[row] = isNull ? 0 : map.valueSizes[found];
+    } else if (!isNull) {
+      copyValue(map.result, row, map.values, found, map.valueWidth);
+    }
+  }
+  __syncthreads();
+}
+
+/// Makes the null rows of a vector not null with the default of its type.
+template <int32_t kBlockSize>
+__device__ void padNulls(GpuDecode* op) {
+  const auto& pad = op->data.padNulls;
+  for (auto row = threadIdx.x; row < pad.numRows; row += kBlockSize) {
+    if (pad.nulls[row] != kNull) {
+      continue;
+    }
+    pad.nulls[row] = kNotNull;
+    if (pad.valueWidth == 0) {
+      pad.offsets[row] = 0;
+      pad.sizes[row] = 0;
+    } else {
+      auto* bytes = reinterpret_cast<char*>(pad.values) +
+          static_cast<int64_t>(row) * pad.valueWidth;
+      for (int32_t i = 0; i < pad.valueWidth; ++i) {
+        bytes[i] = 0;
+      }
+    }
+  }
+  __syncthreads();
+}
+
+// Returns the integer map key 'index' of 'width' bytes.
+inline __device__ int64_t
+mapKeyAt(const char* keys, int32_t width, int32_t index) {
+  switch (width) {
+    case 1:
+      return reinterpret_cast<const int8_t*>(keys)[index];
+    case 2:
+      return reinterpret_cast<const int16_t*>(keys)[index];
+    case 4:
+      return reinterpret_cast<const int32_t*>(keys)[index];
+    default:
+      return reinterpret_cast<const int64_t*>(keys)[index];
+  }
+}
+
+// Returns true if the integer 'key' passes the filter of 'op'.
+inline __device__ bool testMapKey(const GpuDecode* op, int64_t key) {
+  switch (op->filterKind) {
+    case WaveFilterKind::kBigintRange:
+      return testFilter<int64_t, WaveFilterKind::kBigintRange>(op, key);
+    case WaveFilterKind::kNegatedBigintRange:
+      return testFilter<int64_t, WaveFilterKind::kNegatedBigintRange>(op, key);
+    case WaveFilterKind::kBigintBitmap:
+      return testFilter<int64_t, WaveFilterKind::kBigintBitmap>(op, key);
+    case WaveFilterKind::kNegatedBigintBitmap:
+      return testFilter<int64_t, WaveFilterKind::kNegatedBigintBitmap>(op, key);
+    case WaveFilterKind::kBigintHash:
+      return testFilter<int64_t, WaveFilterKind::kBigintHash>(op, key);
+    case WaveFilterKind::kNegatedBigintHash:
+      return testFilter<int64_t, WaveFilterKind::kNegatedBigintHash>(op, key);
+    default:
+      return true;
+  }
+}
+
+/// Counts the entries of each map row whose keys pass the filter of 'op'.
+template <int32_t kBlockSize>
+__device__ void filterMapKeys(GpuDecode* op) {
+  const auto& filter = op->data.filterMapKeys;
+  __shared__ int32_t total;
+  if (threadIdx.x == 0) {
+    total = 0;
+  }
+  __syncthreads();
+  int32_t threadTotal = 0;
+  for (auto row = threadIdx.x; row < filter.numRows; row += kBlockSize) {
+    const int32_t begin = filter.offsets[row];
+    const int32_t end = begin + filter.sizes[row];
+    int32_t kept = 0;
+    for (int32_t i = begin; i < end; ++i) {
+      kept += testMapKey(op, mapKeyAt(filter.keys, filter.keyWidth, i));
+    }
+    filter.keptSizes[row] = kept;
+    threadTotal += kept;
+  }
+  atomicAdd(&total, threadTotal);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    *filter.total = total;
+  }
+}
+
+/// Writes the passing keys of the map rows of 'op' and the element stream
+/// rows of their values from 'base' and sets the offsets and sizes of the
+/// rows to their place.
+template <int32_t kBlockSize>
+__device__ void compactMapKeys(GpuDecode* op) {
+  const auto& filter = op->data.filterMapKeys;
+  __shared__ int32_t loopTotal;
+  int32_t base = filter.base;
+  for (int32_t first = 0; first < filter.numRows; first += kBlockSize) {
+    const auto idx = first + static_cast<int32_t>(threadIdx.x);
+    const int32_t kept = idx < filter.numRows ? filter.keptSizes[idx] : 0;
+    const int32_t offset =
+        exclusiveSum<int32_t, kBlockSize>(kept, &loopTotal, op->temp);
+    if (idx < filter.numRows) {
+      const int32_t begin = filter.offsets[idx];
+      const int32_t end = begin + filter.sizes[idx];
+      int32_t fill = base + offset;
+      filter.offsets[idx] = fill;
+      filter.sizes[idx] = kept;
+      for (int32_t i = begin; i < end; ++i) {
+        if (!testMapKey(op, mapKeyAt(filter.keys, filter.keyWidth, i))) {
+          continue;
+        }
+        memcpy(
+            filter.newKeys + static_cast<int64_t>(fill) * filter.keyWidth,
+            filter.keys + static_cast<int64_t>(i) * filter.keyWidth,
+            filter.keyWidth);
+        filter.newRows[fill] = filter.rows[i];
+        ++fill;
+      }
+    }
+    __syncthreads();
+    base += loopTotal;
+    __syncthreads();
+  }
+}
+
 /// Replaces the element starts in 'offsets' with offsets in the element
 /// vector from 'base' and writes the element column row of each element.
 /// The threads of the TB write consecutive elements, each finding its array

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <folly/Range.h>
+#include <folly/container/F14Set.h>
 #include "velox/common/base/Semaphore.h"
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/file/Region.h"
@@ -727,6 +728,25 @@ class FormatParams {
     return !nestedLengths_.empty();
   }
 
+  /// True while the readers of a column whose nulls are padded to the
+  /// default of their type are made. See ColumnReader::padNulls().
+  bool padNulls() const {
+    return padNulls_;
+  }
+
+  void setPadNulls(bool padNulls) {
+    padNulls_ = padNulls;
+  }
+
+  /// The top level columns whose nulls are padded.
+  const folly::F14FastSet<std::string>& padNullColumns() const {
+    return padNullColumns_;
+  }
+
+  void setPadNullColumns(folly::F14FastSet<std::string> columns) {
+    padNullColumns_ = std::move(columns);
+  }
+
  protected:
   /// Makes the format specific slot of the column given by 'type' for
   /// addSlot(). addSlot() sets the fields of FormatSlot.
@@ -744,6 +764,8 @@ class FormatParams {
   std::vector<std::vector<LevelSlot>> nestedLevels_;
   // The slot of the lengths of each enclosing array or map.
   std::vector<int32_t> nestedLengths_;
+  bool padNulls_{false};
+  folly::F14FastSet<std::string> padNullColumns_;
 };
 
 }; // namespace facebook::velox::wave

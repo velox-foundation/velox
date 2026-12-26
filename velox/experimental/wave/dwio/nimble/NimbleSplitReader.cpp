@@ -356,6 +356,7 @@ std::string NimbleSplitReader::treeKey() {
 
 std::shared_ptr<const ReaderTree> NimbleSplitReader::makeTree() {
   NimbleFormatParams formatParams(*pool_, readerStats_);
+  formatParams.setPadNullColumns(params_.padNullColumns);
   std::vector<std::unique_ptr<Subfield::PathElement>> path;
   auto root = NimbleFormatReader::build(
       params_.readerOutputType,

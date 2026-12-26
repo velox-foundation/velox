@@ -164,6 +164,10 @@ class WaveVector {
     return std::exchange(children_, {});
   }
 
+  /// Returns a vector with the size, buffers and nulls of 'this' and the
+  /// children of 'this' made the same way. Writing one writes the other.
+  std::unique_ptr<WaveVector> alias() const;
+
   /// Sets the elements of an array, the keys and values of a map or the
   /// fields of a struct.
   void setChildren(std::vector<std::unique_ptr<WaveVector>> children) {

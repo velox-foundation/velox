@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <bit>
+#include <cctype>
 #include "velox/experimental/wave/exec/AggregateGen.h"
 #include "velox/experimental/wave/exec/Project.h"
 #include "velox/experimental/wave/exec/TableScan.h"
@@ -1719,7 +1721,14 @@ ProgramKey CompileState::makeLevelText(
   lastPlacedWrap_ = findLastWrap(*currentCandidate_, kernelSeq);
 
   std::stringstream head;
-  auto kernelName = fmt::format("wavegen{}_{}", startNodeId_, ++kernelCounter_);
+  // Plan node ids can have characters that are not in identifiers, e.g. -.
+  std::string nodeId = startNodeId_;
+  std::replace_if(
+      nodeId.begin(),
+      nodeId.end(),
+      [](char c) { return !std::isalnum(static_cast<unsigned char>(c)); },
+      '_');
+  auto kernelName = fmt::format("wavegen{}_{}", nodeId, ++kernelCounter_);
   kernelEntryPoints_ = {fmt::format("facebook::velox::wave::{}", kernelName)};
   generated_ << "  GENERATED_PREAMBLE(0);\n";
   auto& params = currentCandidate_->levelParams[kernelSeq_];

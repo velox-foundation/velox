@@ -352,6 +352,26 @@ TEST_F(FilterProjectTest, filterProject) {
       vectors);
 }
 
+TEST_F(FilterProjectTest, renamedComputedColumn) {
+  // 's' is computed by the first project, passed through by the second,
+  // renamed by the third and used by the fourth.
+  std::vector<RowVectorPtr> vectors;
+  auto vector = std::dynamic_pointer_cast<RowVector>(
+      BatchMaker::createBatch(rowType_, 100, *pool_));
+  makeNotNull(vector, 1'000'000);
+  vectors.push_back(vector);
+  createDuckDbTable(vectors);
+
+  auto plan = PlanBuilder()
+                  .values(vectors)
+                  .project({"c0 + c1 as s", "c2"})
+                  .project({"s", "c2"})
+                  .project({"s as t", "c2"})
+                  .project({"t * 2 as u", "c2"})
+                  .planNode();
+  assertQuery(plan, "SELECT (c0 + c1) * 2, c2 FROM tmp");
+}
+
 TEST_F(FilterProjectTest, strings) {
   // Short (inline), long and multibyte strings, with nulls.
   std::vector<std::string> words = {
