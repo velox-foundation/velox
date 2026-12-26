@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include "velox/functions/sparksql/Hash.h"
 #include "velox/common/testutil/OptionalEmpty.h"
+#include "velox/functions/sparksql/Murmur3Hash.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/vector/FlatMapVector.h"
 
@@ -29,7 +31,15 @@ class HashTest : public SparkFunctionBaseTest {
  protected:
   template <typename T>
   std::optional<int32_t> hash(std::optional<T> arg) {
-    return evaluateOnce<int32_t>("hash(c0)", arg);
+    auto result = evaluateOnce<int32_t>("hash(c0)", arg);
+    if (arg.has_value()) {
+      if constexpr (std::is_same_v<T, std::string>) {
+        EXPECT_EQ(result, hashOne<Murmur3Hash>(StringView(*arg), 42));
+      } else {
+        EXPECT_EQ(result, hashOne<Murmur3Hash>(*arg, 42));
+      }
+    }
+    return result;
   }
 
   VectorPtr hash(VectorPtr vector) {
@@ -96,6 +106,7 @@ TEST_F(HashTest, stringHighBytes) {
   };
   for (const auto& [input, expected] : highBitByteCases) {
     SCOPED_TRACE(testing::PrintToString(input));
+    EXPECT_EQ(hashOne<Murmur3Hash>(StringView(input), 42), expected);
     for (const std::string expression :
          {"hash(c0)", "hash(cast(c0 as varbinary))"}) {
       SCOPED_TRACE(expression);
@@ -190,6 +201,11 @@ TEST_F(HashTest, stringInt32) {
   EXPECT_EQ(hash("", std::nullopt), 142593372);
   EXPECT_EQ(hash(std::nullopt, 0), 933211791);
   EXPECT_EQ(hash("", 0), 1143746540);
+
+  EXPECT_EQ(
+      hashOne<Murmur3Hash>(
+          StringView("\x80"), hashOne<Murmur3Hash>(int32_t{1}, 42)),
+      -1'469'297'464);
 }
 
 TEST_F(HashTest, double) {
