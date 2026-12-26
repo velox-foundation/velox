@@ -2966,6 +2966,53 @@ TEST_F(TestReader, readFlatMapsAsFlatMaps) {
            {{0, 12}, {1, 13}, {2, 14}, {3, 15}}}));
 }
 
+TEST_F(TestReader, flatMapNullRowCollections) {
+  auto rowValues = makeRowVector(
+      {
+          makeArrayVectorFromJson<int64_t>({"[10, 11]", "[]", "[]", "[30]"}),
+          makeRowVector({makeMapVectorFromJson<int64_t, int64_t>(
+              {R"({"1": 10})", "{}", "{}", R"({"3": 30})"})}),
+      },
+      [](vector_size_t row) { return row == 1 || row == 2; });
+
+  auto config = std::make_shared<dwrf::Config>();
+  config->set(dwrf::Config::FLATTEN_MAP, true);
+  config->set(dwrf::Config::MAP_FLAT_COLS, {0});
+
+  const auto roundTrip = [&](const VectorPtr& values) {
+    std::vector<vector_size_t> offsets(values->size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    auto input = makeRowVector({makeMapVector(
+        offsets,
+        makeFlatVector<int64_t>(values->size(), [](auto) { return 7; }),
+        values)});
+    // Omit the ScanSpec so the reader uses the non-selective flat-map path.
+    auto [writer, reader] = createWriterReader(
+        {input}, nullptr, pool(), dataIoStats_, metadataIoStats_, config);
+
+    RowReaderOptions rowReaderOptions;
+    rowReaderOptions.setReturnFlatVector(true);
+    auto rowReader = reader->createRowReader(rowReaderOptions);
+    VectorPtr result = BaseVector::create(input->type(), 0, pool());
+
+    ASSERT_EQ(rowReader->next(input->size(), result), input->size());
+    const auto* map = result->as<RowVector>()->childAt(0)->as<MapVector>();
+    ASSERT_NE(map, nullptr);
+    ASSERT_EQ(map->mapValues()->encoding(), values->encoding());
+    assertEqualVectors(input, result);
+    result->validate();
+  };
+
+  {
+    SCOPED_TRACE("Copy ROW values one at a time");
+    roundTrip(rowValues);
+  }
+  {
+    SCOPED_TRACE("Bulk copy the two null ROWs in the middle ARRAY");
+    roundTrip(makeArrayVector({0, 1, 3}, rowValues));
+  }
+}
+
 TEST_F(TestReader, readFlatMapsAsFlatMapsWithKeyFilter) {
   // Reading a flat map with preserveFlatMapsInMemory=true must honor a
   // requested-key filter and project only the selected keys into the output

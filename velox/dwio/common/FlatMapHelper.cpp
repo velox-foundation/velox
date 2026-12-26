@@ -15,6 +15,9 @@
  */
 
 #include "velox/dwio/common/FlatMapHelper.h"
+
+#include <algorithm>
+
 #include "velox/dwio/common/exception/Exceptions.h"
 #include "velox/vector/DictionaryVector.h"
 
@@ -489,6 +492,48 @@ vector_size_t nextChildOffset(T& target, vector_size_t index) {
   return target.rawOffsets()[index] + target.rawSizes()[index];
 }
 
+namespace {
+
+void initializeEmptyOffsets(
+    ArrayVectorBase& target,
+    vector_size_t index,
+    vector_size_t count) {
+  // Keep the child position available to the next append across null rows.
+  const auto childOffset = nextChildOffset(target, index);
+  std::fill_n(
+      const_cast<vector_size_t*>(target.rawOffsets()) + index,
+      count,
+      childOffset);
+  std::fill_n(const_cast<vector_size_t*>(target.rawSizes()) + index, count, 0);
+}
+
+void initializeNullRowChildren(
+    RowVector& target,
+    vector_size_t index,
+    vector_size_t count) {
+  const auto end = index + count;
+  for (const auto& child : target.children()) {
+    child->BaseVector::resize(end, false);
+    bits::fillBits(child->mutableRawNulls(), index, end, bits::kNull);
+    child->resetDataDependentFlags(nullptr);
+    switch (child->typeKind()) {
+      case TypeKind::ARRAY:
+      case TypeKind::MAP:
+        initializeEmptyOffsets(
+            static_cast<ArrayVectorBase&>(*child), index, count);
+        break;
+      case TypeKind::ROW:
+        initializeNullRowChildren(
+            static_cast<RowVector&>(*child), index, count);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+} // namespace
+
 // copy offsets/lengths from source vector to target
 template <typename T>
 vector_size_t copyOffsets(
@@ -688,6 +733,9 @@ void copyImpl<TypeKind::ROW>(
           sourceIndex,
           count);
     }
+  } else if (count > 0) {
+    initializeNullRowChildren(
+        static_cast<RowVector&>(target), targetIndex, count);
   }
 }
 
@@ -939,19 +987,21 @@ void copyOneImpl<TypeKind::ROW>(
     vector_size_t targetIndex,
     const BaseVector& source,
     vector_size_t sourceIndex) {
-  // copy value if not null
-  if (!copyNull(target, targetIndex, source, sourceIndex)) {
-    auto& src = static_cast<const RowVector&>(source);
-    auto& tgt = static_cast<RowVector&>(target);
-    auto& rowType = static_cast<const RowType&>(*type);
-    for (size_t i = 0; i < src.childrenSize(); ++i) {
-      copyOne(
-          rowType.childAt(i),
-          *tgt.childAt(i),
-          targetIndex,
-          *src.childAt(i),
-          sourceIndex);
-    }
+  if (copyNull(target, targetIndex, source, sourceIndex)) {
+    initializeNullRowChildren(static_cast<RowVector&>(target), targetIndex, 1);
+    return;
+  }
+
+  const auto& sourceRow = static_cast<const RowVector&>(source);
+  auto& targetRow = static_cast<RowVector&>(target);
+  const auto& rowType = type->asRow();
+  for (size_t i = 0; i < sourceRow.childrenSize(); ++i) {
+    copyOne(
+        rowType.childAt(i),
+        *targetRow.childAt(i),
+        targetIndex,
+        *sourceRow.childAt(i),
+        sourceIndex);
   }
 }
 
