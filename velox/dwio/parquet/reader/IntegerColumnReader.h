@@ -36,7 +36,12 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
             requestedType,
             params,
             scanSpec,
-            std::move(fileType)) {}
+            std::move(fileType)) {
+    if (!requestedType->isDecimal()) {
+      formatData_->as<ParquetData>().setRequestedIntegerKind(
+          requestedType->kind());
+    }
+  }
 
   bool hasBulkPath() const override {
     if (formatData_->as<ParquetData>().isDeltaBinaryPacked()) {
