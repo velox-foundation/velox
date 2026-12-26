@@ -25,6 +25,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
@@ -202,6 +203,55 @@ TEST_F(GpuResourcesTest, allocatedBytesIncludesSeparateOutputResource) {
 
   assertTracksAllocations(
       {cudf::get_current_device_resource_ref(), get_output_mr()});
+}
+
+TEST_F(GpuResourcesTest, unregisterRestoresPriorDeviceResource) {
+  // registerCudf() installs its resource as cuDF's current device resource;
+  // unregisterCudf() must reinstate the one it replaced, so that no pool
+  // registerCudf() created outlives unregistration.
+  CudfConfig::getInstance().memoryResource = "pool";
+  rmm::mr::cuda_memory_resource priorResource;
+  auto replaced = cudf::set_current_device_resource(priorResource);
+  const rmm::device_async_resource_ref prior{priorResource};
+
+  registerCudf();
+  EXPECT_FALSE(cudf::get_current_device_resource_ref() == prior);
+  unregisterCudf();
+  EXPECT_TRUE(cudf::get_current_device_resource_ref() == prior);
+
+  // Registering again after unregistration installs a new resource and
+  // restores 'prior' again.
+  registerCudf();
+  EXPECT_FALSE(cudf::get_current_device_resource_ref() == prior);
+  unregisterCudf();
+  EXPECT_TRUE(cudf::get_current_device_resource_ref() == prior);
+
+  cudf::set_current_device_resource(replaced);
+}
+
+TEST_F(GpuResourcesTest, failedRegistrationRestoresPriorDeviceResource) {
+  // A registerCudf() that fails after installing its resource must leave cuDF
+  // unregistered with the prior resource current, and must not block a later
+  // registration.
+  auto& config = CudfConfig::getInstance();
+  config.memoryResource = "pool";
+  config.outputMemoryResource = "invalid";
+  rmm::mr::cuda_memory_resource priorResource;
+  auto replaced = cudf::set_current_device_resource(priorResource);
+  const rmm::device_async_resource_ref prior{priorResource};
+
+  EXPECT_ANY_THROW(registerCudf());
+  EXPECT_FALSE(cudfIsRegistered());
+  EXPECT_TRUE(cudf::get_current_device_resource_ref() == prior);
+  EXPECT_EQ(cudfAllocatedBytes(), -1);
+
+  config.outputMemoryResource = "cuda";
+  registerCudf();
+  EXPECT_TRUE(cudfIsRegistered());
+  unregisterCudf();
+  EXPECT_TRUE(cudf::get_current_device_resource_ref() == prior);
+
+  cudf::set_current_device_resource(replaced);
 }
 
 } // namespace
