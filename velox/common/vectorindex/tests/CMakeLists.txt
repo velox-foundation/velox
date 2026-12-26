@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_executable(velox_vector_index_test FaissLocalVectorIndexTest.cpp FaissThreadsTest.cpp)
+add_executable(
+  velox_vector_index_test
+  FaissLocalVectorIndexTest.cpp
+  FaissThreadsTest.cpp
+  TrainCentroidsTest.cpp
+)
 add_test(velox_vector_index_test velox_vector_index_test)
 target_link_libraries(
   velox_vector_index_test
@@ -24,3 +29,21 @@ target_link_libraries(
     GTest::gtest
     GTest::gtest_main
 )
+
+if(VELOX_ENABLE_FAISS_GPU)
+  add_executable(velox_vector_index_gpu_test GpuLocalVectorIndexTest.cpp TrainCentroidsTest.cpp)
+  target_compile_definitions(velox_vector_index_gpu_test PRIVATE VELOX_TEST_GPU_TRAINING)
+  add_test(velox_vector_index_gpu_test velox_vector_index_gpu_test)
+  target_link_libraries(
+    velox_vector_index_gpu_test
+    PRIVATE
+      velox_vector_index_gpu
+      velox_faiss_gpu
+      velox_vector_index
+      velox_exception
+      FAISS::faiss
+      GTest::gmock
+      GTest::gtest
+      GTest::gtest_main
+  )
+endif()

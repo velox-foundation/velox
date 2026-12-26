@@ -22,6 +22,7 @@
 #include "velox/expression/FunctionSignature.h"
 #include "velox/functions/prestosql/aggregates/EmbeddingGroup.h"
 #include "velox/functions/prestosql/aggregates/VectorIndexOptionsArgument.h"
+#include "velox/functions/prestosql/aggregates/VectorIndexQueryAccelerator.h"
 
 namespace facebook::velox::aggregate::prestosql {
 namespace {
@@ -247,7 +248,8 @@ class VectorIndexBuildAggregate {
           finalSettings.options,
           embeddings,
           contents.ids,
-          [&](std::string_view chunk) { out.append(chunk); });
+          [&](std::string_view chunk) { out.append(chunk); },
+          queryAccelerator().get());
     }
 
    private:
