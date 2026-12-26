@@ -181,7 +181,9 @@ Array Functions
 .. spark:function:: array_sort(array(E)) -> array(E)
 
     Returns an array which has the sorted order of the input array(E). The elements of array(E) must
-    be orderable. NULL and NaN elements will be placed at the end of the returned array, with NaN elements appearing before NULL elements for floating-point types. ::
+    be orderable. Top-level NULL elements sort last, after NaN elements for
+    floating-point types. When comparing non-null array or row elements, nested
+    NULLs compare smaller than non-null values. ::
 
         SELECT array_sort(array(1, 2, 3)); -- [1, 2, 3]
         SELECT array_sort(array(3, 2, 1)); -- [1, 2, 3]
@@ -398,7 +400,9 @@ Array Functions
 
     Returns an array which has the sorted order of the input array. The elements of array must
     be orderable. Null elements will be placed at the beginning of the returned array in ascending
-    order or at the end of the returned array in descending order. ::
+    order or at the end of the returned array in descending order. Nested NULLs
+    in array or row elements also sort before non-null values in ascending
+    order and after them in descending order. ::
 
         SELECT sort_array(array(3, 2, 1), true); -- [1, 2, 3]
         SELECT sort_array(array(2, 1, NULL, true); -- [NULL, 1, 2]
