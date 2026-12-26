@@ -4927,7 +4927,15 @@ DEBUG_ONLY_TEST_P(HashJoinTest, probeSpillOnWaitForPeers) {
   folly::EventCount startWait;
   folly::Synchronized<std::string> testerOpName;
   std::atomic_bool injectedSpillOnce{false};
+  const auto isTesterProbe = [&](Operator* op) {
+    return isHashProbeMemoryPool(*op->pool()) &&
+        op->pool()->name() == *testerOpName.rlock();
+  };
 
+  // The probe side spills only if every probe operator has the hash table. The
+  // other probe operator has it once it blocks in the getOutput hook.
+  folly::EventCount otherProbeBlockedWait;
+  std::atomic_bool otherProbeBlocked{false};
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::getOutput",
       std::function<void(Operator*)>([&](Operator* op) {
@@ -4943,6 +4951,8 @@ DEBUG_ONLY_TEST_P(HashJoinTest, probeSpillOnWaitForPeers) {
           // Do not block tester thread.
           return;
         }
+        otherProbeBlocked = true;
+        otherProbeBlockedWait.notifyAll();
         startWait.await([&]() { return injectedSpillOnce.load(); });
       }));
 
@@ -4952,16 +4962,17 @@ DEBUG_ONLY_TEST_P(HashJoinTest, probeSpillOnWaitForPeers) {
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::noMoreInput",
       std::function<void(Operator*)>([&](Operator* op) {
-        if (!isHashProbeMemoryPool(*op->pool())) {
+        if (!isTesterProbe(op)) {
           return;
         }
+        otherProbeBlockedWait.await([&]() { return otherProbeBlocked.load(); });
         noMoreInputCalled = true;
       }));
 
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::isBlocked",
       std::function<void(Operator*)>([&](Operator* op) {
-        if (!isHashProbeMemoryPool(*op->pool())) {
+        if (!isTesterProbe(op)) {
           return;
         }
         if (injectedSpillOnce || !noMoreInputCalled) {
