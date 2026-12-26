@@ -699,13 +699,13 @@ std::vector<std::shared_ptr<exec::FunctionSignature>>
 arrayIntersectSignatures() {
   return std::vector<std::shared_ptr<exec::FunctionSignature>>{
       exec::FunctionSignatureBuilder()
-          .typeVariable("T")
+          .comparableTypeVariable("T")
           .returnType("array(T)")
           .argumentType("array(T)")
           .argumentType("array(T)")
           .build(),
       exec::FunctionSignatureBuilder()
-          .typeVariable("T")
+          .comparableTypeVariable("T")
           .returnType("array(T)")
           .argumentType("array(array(T))")
           .build()};
@@ -715,7 +715,7 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> signatures(
     const std::string& returnType) {
   return std::vector<std::shared_ptr<exec::FunctionSignature>>{
       exec::FunctionSignatureBuilder()
-          .typeVariable("T")
+          .comparableTypeVariable("T")
           .returnType(returnType)
           .argumentType("array(T)")
           .argumentType("array(T)")

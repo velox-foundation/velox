@@ -321,7 +321,7 @@ void registerArrayFunctions(
   registerArrayRemoveFunctions<Timestamp>(prefix, defaultOwner);
   registerArrayRemoveFunctions<Date>(prefix, defaultOwner);
   registerArrayRemoveFunctions<Varbinary>(prefix, defaultOwner);
-  registerArrayRemoveFunctions<Generic<T1>>(prefix, defaultOwner);
+  registerArrayRemoveFunctions<Comparable<T1>>(prefix, defaultOwner);
   registerFunction<
       ArrayRemoveFunctionString,
       Array<Varchar>,
@@ -387,7 +387,7 @@ void registerArrayFunctions(
   registerArrayUnionFunctions<Timestamp>(prefix, defaultOwner);
   registerArrayUnionFunctions<Date>(prefix, defaultOwner);
   registerArrayUnionFunctions<Varbinary>(prefix, defaultOwner);
-  registerArrayUnionFunctions<Generic<T1>>(prefix, defaultOwner);
+  registerArrayUnionFunctions<Comparable<T1>>(prefix, defaultOwner);
 
   registerArrayCombinationsFunctions<int8_t>(prefix, defaultOwner);
   registerArrayCombinationsFunctions<int16_t>(prefix, defaultOwner);
