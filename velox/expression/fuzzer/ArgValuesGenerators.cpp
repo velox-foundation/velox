@@ -16,6 +16,7 @@
 
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
 
+#include <climits>
 #include <cmath>
 
 #include "velox/common/fuzzer/ConstrainedGenerators.h"
@@ -780,6 +781,56 @@ std::vector<core::TypedExprPtr> LevenshteinArgValuesGenerator::generate(
     inputExpressions.emplace_back(column(2));
   }
   return inputExpressions;
+}
+
+std::vector<core::TypedExprPtr> BitGetArgValuesGenerator::generate(
+    const CallableSignature& signature,
+    const VectorFuzzer::Options& options,
+    FuzzerGenerator& rng,
+    ExpressionFuzzerState& state) {
+  VELOX_CHECK_EQ(signature.args.size(), 2);
+  const auto& positionType = signature.args[1];
+  VELOX_CHECK_EQ(positionType->kind(), TypeKind::INTEGER);
+  const auto width =
+      static_cast<int32_t>(signature.args[0]->cppSizeInBytes() * CHAR_BIT);
+
+  int32_t minPosition = 0;
+  int32_t maxPosition = width - 1;
+  // Keep most expressions entirely valid for Spark comparisons. In the
+  // error modes, mix in the adjacent valid position for TRY re-verification.
+  switch (rand<int32_t>(rng, 0, 19)) {
+    case 0:
+      minPosition = -1;
+      maxPosition = 0;
+      break;
+    case 1:
+      minPosition = width - 1;
+      maxPosition = width;
+      break;
+    case 2:
+      maxPosition = 0;
+      break;
+    case 3:
+      minPosition = width - 1;
+      break;
+    default:
+      break;
+  }
+
+  state.inputRowNames_.emplace_back(
+      fmt::format("c{}", state.inputRowTypes_.size()));
+  state.inputRowTypes_.push_back(positionType);
+  state.customInputGenerators_.emplace_back(
+      std::make_shared<RangeConstrainedGenerator<int32_t>>(
+          rand<uint32_t>(rng),
+          positionType,
+          options.nullRatio,
+          minPosition,
+          maxPosition));
+  return {
+      nullptr,
+      std::make_shared<core::FieldAccessTypedExpr>(
+          positionType, state.inputRowNames_.back())};
 }
 
 } // namespace facebook::velox::fuzzer
