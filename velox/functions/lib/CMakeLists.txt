@@ -88,6 +88,7 @@ velox_add_library(
   MapConcat.h
   MapFromEntries.h
   MapZipWith.h
+  MatchFunction.h
   Re2Functions.h
   RegistrationHelpers.h
   Repeat.h

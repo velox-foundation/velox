@@ -49,6 +49,7 @@ velox_add_library(
   DecimalCompare.cpp
   Elt.cpp
   EncodeFunction.cpp
+  Exists.cpp
   FilterFunction.cpp
   FormatNumber.cpp
   FormatString.cpp
@@ -100,6 +101,7 @@ velox_add_library(
   Elt.h
   EncodeCharsets.h
   EncodeFunction.h
+  Exists.h
   Factorial.h
   FormatNumber.h
   FormatString.h

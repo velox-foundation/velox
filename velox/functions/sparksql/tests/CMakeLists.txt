@@ -46,6 +46,7 @@ add_executable(
   DecimalUtilTest.cpp
   ElementAtTest.cpp
   EncodeTest.cpp
+  ExistsTest.cpp
   FactorialTest.cpp
   FilterTest.cpp
   FormatNumberTest.cpp
