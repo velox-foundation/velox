@@ -45,6 +45,7 @@ struct FaultFileOperation : public BaseFaultOperation {
     kReadv,
     kWrite,
     kAppend,
+    kFlush,
     /// TODO: add to support fault injections for the other file operation
     /// types.
   };
@@ -58,6 +59,8 @@ struct FaultFileOperation : public BaseFaultOperation {
         return "WRITE";
       case FaultFileOperation::Type::kAppend:
         return "APPEND";
+      case FaultFileOperation::Type::kFlush:
+        return "FLUSH";
       default:
         VELOX_UNSUPPORTED(
             "Unknown file operation type: {}", static_cast<int>(type));
