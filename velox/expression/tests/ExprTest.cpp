@@ -2347,6 +2347,20 @@ TEST_P(ParameterizedExprTest, ifWithUnprojectedRowChild) {
           makeFlatVector<int64_t>({1, 5, 30}),
           makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 60}),
       }));
+  // The function writes rows before the copy of a branch that does not
+  // project the second child.
+  check(
+      "if(c0, test_row_writer(c2), c1)",
+      makeRowVector({
+          makeFlatVector<bool>({true, false, true}),
+          makeRow(
+              ROW({BIGINT(), BIGINT()}), makeFlatVector<int64_t>({1, 2, 3})),
+          makeFlatVector<int64_t>({10, 20, 30}),
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({10, 2, 30}),
+          makeNullableFlatVector<int64_t>({20, std::nullopt, 60}),
+      }));
 
   // Same with a function that writes rows through a generic writer.
   registerFunction<TestGenericCopyFunction, Generic<T1>, Generic<T1>>(
@@ -2379,6 +2393,17 @@ TEST_P(ParameterizedExprTest, ifWithUnprojectedRowChild) {
       makeRowVector({
           makeFlatVector<int64_t>({1, 5, 30}),
           makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 60}),
+      }));
+  check(
+      "if(c0, test_generic_copy(c2), c1)",
+      makeRowVector({
+          makeFlatVector<bool>({true, false, true}),
+          makeRow(rowType, makeFlatVector<int64_t>({1, 2, 3})),
+          projected,
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({10, 2, 30}),
+          makeNullableFlatVector<int64_t>({40, std::nullopt, 60}),
       }));
 }
 

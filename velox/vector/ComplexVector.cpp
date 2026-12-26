@@ -192,17 +192,27 @@ bool hasRowOutsideRanges(
         [&](int32_t index, uint64_t mask) { return (word(index) & mask) == 0; },
         [&](int32_t index) { return word(index) == 0; });
   };
+  vector_size_t rangesEnd = 0;
+  for (const auto& range : sortedRanges) {
+    rangesEnd = std::max(rangesEnd, range.targetIndex + range.count);
+  }
+  rangesEnd = std::min(rangesEnd, size);
+  // A copy that fills a vector one range at a time in row order finds such a
+  // row right after the ranges or at the start. So check the rest of the word
+  // that holds the first row after the ranges, then the rows before the ranges,
+  // then the other rows.
+  const auto wordEnd = std::min(bits::roundUp(rangesEnd + 1, 64), size);
+  if (hasRow(rangesEnd, wordEnd)) {
+    return true;
+  }
   vector_size_t begin = 0;
   for (const auto& range : sortedRanges) {
-    if (begin >= size) {
-      return false;
-    }
-    if (hasRow(begin, std::min(range.targetIndex, size))) {
+    if (hasRow(begin, std::min(range.targetIndex, rangesEnd))) {
       return true;
     }
     begin = std::max(begin, range.targetIndex + range.count);
   }
-  return hasRow(begin, size);
+  return hasRow(wordEnd, size);
 }
 
 // Prepares 'child' of 'parent' for a copy into 'rows'. 'nonNullRows' are the
@@ -222,7 +232,7 @@ bool prepareChildForCopy(
     }
     // The source did not project this field, so 'nonNullRows' get nulls. Drop
     // the child if no kept row has a non-null child value. This loads a lazy
-    // child.
+    // child only if a kept row exists.
     auto valueRows =
         keptRows(parent, rows, std::min(parent.size(), child->size()));
     if (valueRows.hasSelections()) {
@@ -361,7 +371,11 @@ void RowVector::copy(
       }
     }
   }
-  invalidateContainsLazyNotLoaded();
+  // A copy loads or drops a lazy child but never adds one, so only a flag of 1
+  // can change. A flag of 0 stays resolved (see 'containsLazyNotLoaded_').
+  if (containsLazyNotLoaded_ > 0) {
+    computeContainsLazyNotLoaded();
+  }
 
   if (nulls_) {
     nonNullRows.clearNulls(nulls_);
@@ -523,21 +537,22 @@ void RowVector::copyChildRanges(
       continue;
     }
 
+    // The copied rows are all null, so the child keeps its values, as in
+    // copy().
+    if (!copiesNonNullRow()) {
+      continue;
+    }
     bool newChild = false;
     if (child == nullptr) {
       // The target did not project this field. Create the child only if a
       // copied row is not null. The other rows get nulls.
-      if (!copiesNonNullRow()) {
-        continue;
-      }
       child = BaseVector::create(
           type()->asRow().childAt(i), std::max(size(), maxTargetIndex), pool());
       bits::fillBits(child->mutableRawNulls(), 0, child->size(), bits::kNull);
       newChild = true;
     } else {
       ensureChildWritable(i);
-      if (rawNulls_ != nullptr && child->type()->isRow() &&
-          copiesNonNullRow()) {
+      if (rawNulls_ != nullptr && child->type()->isRow()) {
         // The copy into a row child uses the nulls of that child to drop its
         // own children. Set nulls at the rows where this vector is null.
         const auto* rowChild = child->as<RowVector>();
@@ -560,7 +575,11 @@ void RowVector::copyChildRanges(
       child->resetDataDependentFlags(nullptr);
     }
   }
-  invalidateContainsLazyNotLoaded();
+  // A copy loads or drops a lazy child but never adds one, so only a flag of 1
+  // can change. A flag of 0 stays resolved (see 'containsLazyNotLoaded_').
+  if (containsLazyNotLoaded_ > 0) {
+    computeContainsLazyNotLoaded();
+  }
 }
 
 void RowVector::copyRanges(

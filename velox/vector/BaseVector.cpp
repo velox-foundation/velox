@@ -781,8 +781,15 @@ namespace {
 // Recurses into the row children that both vectors project.
 void resetUnprojectedChildren(BaseVector& target, const BaseVector& source) {
   auto* targetRow = target.as<RowVector>();
-  const auto* sourceRow = source.wrappedVector()->as<RowVector>();
-  if (!targetRow || !sourceRow) {
+  if (!targetRow) {
+    return;
+  }
+  // loadedVector() loads only the rows that a wrapper references and
+  // initializes the wrapper. wrappedVector() alone would load all rows of a
+  // lazy base and leave the wrapper uninitialized.
+  const auto* sourceRow =
+      source.loadedVector()->wrappedVector()->as<RowVector>();
+  if (!sourceRow) {
     return;
   }
   const auto size =

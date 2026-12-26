@@ -1429,15 +1429,53 @@ TEST_P(EncodedVectorCopyTest, rowWithUnprojectedChild) {
     EXPECT_EQ(target->asChecked<RowVector>()->childAt(1), nullptr);
   }
 
-  {
-    SCOPED_TRACE("Projection mismatch");
-    BaseVector::CopyRange range = {0, 2, 2};
-    VectorPtr target = makeRowVector(
-        {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({1, 2})});
-    VELOX_ASSERT_THROW(
-        encodedVectorCopy(options, source, folly::Range(&range, 1), target),
-        "Source and target must project the same row children");
-  }
+  // A column that only one side projects gets nulls at the rows of the other
+  // side.
+  const auto projectedSource = makeRowVector(
+      {makeFlatVector<int64_t>({4, 5}), makeFlatVector<int64_t>({6, 7})});
+  auto testMixedProjection = [&](const std::string& name,
+                                 const VectorPtr& mixedSource,
+                                 const std::function<VectorPtr()>& makeTarget,
+                                 vector_size_t targetIndex,
+                                 const VectorPtr& mixedExpected) {
+    BaseVector::CopyRange range = {0, targetIndex, 2};
+    for (bool targetMutable : {true, false}) {
+      SCOPED_TRACE(fmt::format("{}, mutable: {}", name, targetMutable));
+      VectorPtr target = makeTarget();
+      const auto otherReference = targetMutable ? nullptr : target;
+      encodedVectorCopy(options, mixedSource, folly::Range(&range, 1), target);
+      target->validate({});
+      ASSERT_NE(target->asChecked<RowVector>()->childAt(1), nullptr);
+      test::assertEqualVectors(mixedExpected, target);
+    }
+  };
+  testMixedProjection(
+      "Unprojected source",
+      source,
+      [&] {
+        return makeRowVector(
+            {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({1, 2})});
+      },
+      2,
+      makeRowVector({
+          makeFlatVector<int64_t>({1, 2, 4, 5}),
+          makeNullableFlatVector<int64_t>({1, 2, std::nullopt, std::nullopt}),
+      }));
+  testMixedProjection(
+      "Unprojected target",
+      projectedSource,
+      [&] { return makeRow({1, 2}); },
+      2,
+      makeRowVector({
+          makeFlatVector<int64_t>({1, 2, 4, 5}),
+          makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 6, 7}),
+      }));
+  testMixedProjection(
+      "Empty unprojected target",
+      projectedSource,
+      [&] { return makeRow({}); },
+      0,
+      projectedSource);
 }
 
 TEST_P(EncodedVectorCopyTest, lazyFlatMapIntoFlatMap) {

@@ -204,6 +204,42 @@ TEST_F(LazyVectorTest, dictionaryOverRowVectorWithLazyChild) {
   EXPECT_NO_THROW(dict->mayHaveNullsRecursive());
 }
 
+TEST_F(LazyVectorTest, rowVectorWithNullChild) {
+  // A null child is a field that was not projected. Loading the row loads the
+  // lazy child and keeps the null child.
+  constexpr vector_size_t size = 10;
+  auto makeRow = [&]() {
+    return std::make_shared<RowVector>(
+        pool(),
+        ROW({"a", "b"}, {BIGINT(), BIGINT()}),
+        nullptr,
+        size,
+        std::vector<VectorPtr>{
+            vectorMaker_.lazyFlatVector<int64_t>(
+                size, [](vector_size_t i) { return i; }),
+            nullptr});
+  };
+  auto expected = makeFlatVector<int64_t>(size, [](auto i) { return i; });
+
+  auto row = makeRow();
+  VectorPtr vector = row;
+  LazyVector::ensureLoadedRows(vector, SelectivityVector(size));
+  EXPECT_FALSE(isLazyNotLoaded(*vector));
+  EXPECT_EQ(row->childAt(1), nullptr);
+  assertEqualVectors(expected, row->childAt(0));
+
+  row = makeRow();
+  vector = BaseVector::wrapInDictionary(
+      nullptr,
+      makeIndices(size, [](auto i) { return size - 1 - i; }),
+      size,
+      row);
+  LazyVector::ensureLoadedRows(vector, SelectivityVector(size));
+  EXPECT_FALSE(isLazyNotLoaded(*vector));
+  EXPECT_EQ(row->childAt(1), nullptr);
+  assertEqualVectors(expected, row->childAt(0));
+}
+
 TEST_F(LazyVectorTest, selectiveRowVectorWithLazyChild) {
   constexpr vector_size_t size = 1000;
   auto columnType = ROW({"a", "b"}, {INTEGER(), INTEGER()});
