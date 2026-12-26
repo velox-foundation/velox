@@ -313,7 +313,7 @@ WaveDriver::WaveDriver(
       operands_(runtime_->operands),
       states_(runtime_->states) {
   VELOX_CHECK(!waveOperators.empty());
-  deviceArena_ = std::make_unique<GpuArena>(
+  deviceArena_ = std::make_shared<GpuArena>(
       100000000, getDeviceAllocator(getDevice()), 400000000);
   pipelines_.emplace_back();
   for (auto& op : waveOperators) {
@@ -824,6 +824,8 @@ Advance WaveDriver::advance(int pipelineIdx) {
         arrived->throwIfError(interpretError);
         TR(pipeline.running[i], "arrived");
         moveTo(pipeline.running, i, pipeline.arrived);
+        // The varlen state of the launches comes back with their statuses.
+        arrived->refreshHostControls();
         bool anyRetry = false;
         for (auto& pipelineOp : pipeline.operators) {
           anyRetry |= pipelineOp->needsRetry(*arrived);
@@ -857,7 +859,7 @@ Advance WaveDriver::advance(int pipelineIdx) {
           (FLAGS_max_streams_per_driver * operatorCtx_->driverCtx()->driverId);
       auto stream = std::make_unique<WaveStream>(
           arena_,
-          *deviceArena_,
+          deviceArena_,
           &operands(),
           &barrier_->stateMap(),
           &driverStateMap_,
