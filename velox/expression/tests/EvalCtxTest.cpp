@@ -160,6 +160,47 @@ TEST_F(EvalCtxTest, setErrors) {
   }
 }
 
+TEST_F(EvalCtxTest, setStatusFromReturnMacro) {
+  const auto status = []() -> Status {
+    VELOX_USER_RETURN_GT(2, 1, "Too big.");
+    return Status::OK();
+  }();
+
+  auto verify = [](const VeloxUserError& e) {
+    ASSERT_EQ("(2 vs. 1) Too big.", e.message());
+    ASSERT_EQ("2 > 1", e.failingExpression());
+    const std::string what = e.what();
+    ASSERT_NE(what.find("\nReason: (2 vs. 1) Too big.\n"), std::string::npos)
+        << what;
+    ASSERT_EQ(what.find("Reason: Reason:"), std::string::npos) << what;
+    ASSERT_NE(what.find("\nExpression: 2 > 1\n"), std::string::npos) << what;
+  };
+
+  {
+    EvalCtx context(&execCtx_);
+    try {
+      context.setStatus(0, status);
+      FAIL() << "Expected VeloxUserError";
+    } catch (const VeloxUserError& e) {
+      verify(e);
+    }
+  }
+
+  {
+    EvalCtx context(&execCtx_);
+    *context.mutableThrowOnError() = false;
+    context.setStatus(0, status);
+    auto error = context.errors()->errorAt(0);
+    ASSERT_TRUE(error.has_value());
+    ASSERT_NE(nullptr, error.value());
+    try {
+      std::rethrow_exception(*error.value());
+    } catch (const VeloxUserError& e) {
+      verify(e);
+    }
+  }
+}
+
 TEST_F(EvalCtxTest, addErrorsPreserveOldErrors) {
   // Add two invalid_argument to context.errors().
   EvalCtx context(&execCtx_);

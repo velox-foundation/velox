@@ -409,12 +409,26 @@ class [[nodiscard]] Status {
   ///       .withErrorCode("SPARK:DIVIDE_BY_ZERO");
   Status withErrorCode(std::string errorCode) &&;
 
+  /// Return the text of the expression attached with withFailingExpression(),
+  /// or an empty string if none was attached. The VELOX_USER_RETURN* macros
+  /// attach the condition that produced the error, for example "2 > 1",
+  /// unless error details are skipped.
+  const std::string& failingExpression() const {
+    static const std::string kNoFailingExpression;
+    return ok() ? kNoFailingExpression : state_->failingExpression;
+  }
+
+  /// Return this status with the text of the expression that produced the
+  /// error attached. The status must not be OK.
+  Status withFailingExpression(std::string failingExpression) &&;
+
   /// Return a new Status with changed message, copying the existing status
-  /// code and error code.
+  /// code, error code and failing expression.
   template <typename... Args>
   Status withMessage(Args&&... args) const {
     auto status = fromArgs(code(), std::forward<Args>(args)...);
     status.state_->errorCode = errorCode();
+    status.state_->failingExpression = failingExpression();
     return status;
   }
 
@@ -447,6 +461,7 @@ class [[nodiscard]] Status {
     StatusCode code;
     std::string msg;
     std::string errorCode;
+    std::string failingExpression;
   };
 
   // OK status has a `nullptr` state_.  Otherwise, `state_` points to
@@ -486,7 +501,8 @@ inline bool Status::operator==(const Status& other) const noexcept {
     return false;
   }
   return (code() == other.code()) && (message() == other.message()) &&
-      (errorCode() == other.errorCode());
+      (errorCode() == other.errorCode()) &&
+      (failingExpression() == other.failingExpression());
 }
 
 Status Status::operator&(const Status& s) const noexcept {
@@ -545,16 +561,17 @@ void Status::moveFrom(Status& s) {
     VELOX_RETURN_IF(!__s.ok(), __s);                          \
   } while (false)
 
-#define _VELOX_RETURN_IMPL(expr, exprStr, error, ...)                    \
-  do {                                                                   \
-    if (expr) [[unlikely]] {                                             \
-      if (::facebook::velox::threadSkipErrorDetails()) {                 \
-        return error();                                                  \
-      }                                                                  \
-      auto message = ::facebook::velox::errorMessage(__VA_ARGS__);       \
-      return error(                                                      \
-          ::facebook::velox::internal::generateError(message, exprStr)); \
-    }                                                                    \
+#define _VELOX_RETURN_IMPL(expr, exprStr, error, ...)                       \
+  do {                                                                      \
+    if (expr) [[unlikely]] {                                                \
+      if (::facebook::velox::threadSkipErrorDetails()) {                    \
+        return error();                                                     \
+      }                                                                     \
+      return error(                                                         \
+                 "{}",                                                      \
+                 std::string(::facebook::velox::errorMessage(__VA_ARGS__))) \
+          .withFailingExpression(exprStr);                                  \
+    }                                                                       \
   } while (0)
 
 /// If the caller passes a custom message (4 *or more* arguments), we
@@ -629,8 +646,6 @@ inline const Status& genericToStatus(const Status& st) {
 inline Status genericToStatus(Status&& st) {
   return std::move(st);
 }
-
-std::string generateError(std::string message, std::string exprStr);
 
 } // namespace internal
 

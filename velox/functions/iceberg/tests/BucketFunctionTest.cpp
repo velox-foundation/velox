@@ -72,12 +72,14 @@ TEST_F(BucketFunctionTest, integerTypes) {
   EXPECT_EQ(bucket<int64_t>(10, 42), 6);
   EXPECT_EQ(bucket<int64_t>(100, -34), 97);
   EXPECT_EQ(bucket<int64_t>(2, -1), 0);
-  VELOX_ASSERT_THROW(
-      bucket<int64_t>(0, 34),
-      "Reason: (0 vs. 0) Invalid number of buckets.\nExpression: numBuckets <= 0\n");
-  VELOX_ASSERT_THROW(
-      bucket<int64_t>(-3, 34),
-      "Reason: (-3 vs. 0) Invalid number of buckets.\nExpression: numBuckets <= 0\n");
+  assertUserError(
+      [&] { bucket<int64_t>(0, 34); },
+      "(0 vs. 0) Invalid number of buckets.",
+      "numBuckets <= 0");
+  assertUserError(
+      [&] { bucket<int64_t>(-3, 34); },
+      "(-3 vs. 0) Invalid number of buckets.",
+      "numBuckets <= 0");
 }
 
 TEST_F(BucketFunctionTest, string) {
@@ -90,12 +92,14 @@ TEST_F(BucketFunctionTest, string) {
   EXPECT_EQ(bucket<std::string>(16, ""), 0);
   EXPECT_EQ(bucket<std::string>(16, "Товары"), 10);
   EXPECT_EQ(bucket<std::string>(120, "😀"), 58);
-  VELOX_ASSERT_THROW(
-      bucket<std::string>(0, "abc"),
-      "Reason: (0 vs. 0) Invalid number of buckets.\nExpression: numBuckets <= 0\n");
-  VELOX_ASSERT_THROW(
-      bucket<std::string>(-3, "abc"),
-      "Reason: (-3 vs. 0) Invalid number of buckets.\nExpression: numBuckets <= 0\n");
+  assertUserError(
+      [&] { bucket<std::string>(0, "abc"); },
+      "(0 vs. 0) Invalid number of buckets.",
+      "numBuckets <= 0");
+  assertUserError(
+      [&] { bucket<std::string>(-3, "abc"); },
+      "(-3 vs. 0) Invalid number of buckets.",
+      "numBuckets <= 0");
 }
 
 TEST_F(BucketFunctionTest, binary) {
@@ -107,12 +111,14 @@ TEST_F(BucketFunctionTest, timestamp) {
   EXPECT_EQ(bucket<Timestamp>(20, Timestamp(1633046400, 0)), 17);
   EXPECT_EQ(bucket<Timestamp>(20, Timestamp(0, 123456789)), 0);
   EXPECT_EQ(bucket<Timestamp>(20, Timestamp(-62167219200, 0)), 5);
-  VELOX_ASSERT_THROW(
-      bucket<Timestamp>(0, Timestamp(-62167219200, 0)),
-      "Reason: (0 vs. 0) Invalid number of buckets.\nExpression: numBuckets <= 0\n");
-  VELOX_ASSERT_THROW(
-      bucket<Timestamp>(-3, Timestamp(-62167219200, 0)),
-      "Reason: (-3 vs. 0) Invalid number of buckets.\nExpression: numBuckets <= 0\n");
+  assertUserError(
+      [&] { bucket<Timestamp>(0, Timestamp(-62167219200, 0)); },
+      "(0 vs. 0) Invalid number of buckets.",
+      "numBuckets <= 0");
+  assertUserError(
+      [&] { bucket<Timestamp>(-3, Timestamp(-62167219200, 0)); },
+      "(-3 vs. 0) Invalid number of buckets.",
+      "numBuckets <= 0");
 }
 
 TEST_F(BucketFunctionTest, date) {

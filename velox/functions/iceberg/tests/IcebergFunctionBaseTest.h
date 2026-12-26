@@ -32,6 +32,22 @@ class IcebergFunctionBaseTest
   void SetUp() override {
     options_.parseDecimalAsDouble = false;
   }
+
+  /// Asserts that 'func' throws a VeloxUserError with 'message' and
+  /// 'failingExpression'.
+  template <typename TFunc>
+  static void assertUserError(
+      TFunc&& func,
+      const std::string& message,
+      const std::string& failingExpression) {
+    try {
+      func();
+      FAIL() << "Expected VeloxUserError";
+    } catch (const VeloxUserError& e) {
+      ASSERT_EQ(message, e.message());
+      ASSERT_EQ(failingExpression, e.failingExpression());
+    }
+  }
 };
 
 } // namespace facebook::velox::functions::iceberg::test
