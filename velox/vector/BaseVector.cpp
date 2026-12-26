@@ -80,7 +80,25 @@ Variant arrayVariantAt(const BaseVector* vector, vector_size_t row) {
 }
 
 Variant mapVariantAt(const BaseVector* vector, vector_size_t row) {
-  auto mapVector = vector->wrappedVector()->as<MapVector>();
+  const auto* wrappedVector = vector->wrappedVector();
+  auto* mapVector = wrappedVector->as<MapVector>();
+  if (mapVector == nullptr) {
+    auto* flatMapVector = wrappedVector->as<FlatMapVector>();
+    VELOX_CHECK_NOT_NULL(flatMapVector);
+    const auto wrappedRow = vector->wrappedIndex(row);
+    std::map<Variant, Variant> map;
+    for (column_index_t channel = 0; channel < flatMapVector->numDistinctKeys();
+         ++channel) {
+      if (!flatMapVector->isInMap(channel, wrappedRow)) {
+        continue;
+      }
+      map.insert({
+          flatMapVector->distinctKeys()->variantAt(channel),
+          flatMapVector->mapValuesAt(channel)->variantAt(wrappedRow),
+      });
+    }
+    return Variant::map(map);
+  }
   auto& mapKeys = mapVector->mapKeys();
   auto& mapValues = mapVector->mapValues();
 

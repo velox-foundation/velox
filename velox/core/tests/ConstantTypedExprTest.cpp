@@ -24,6 +24,7 @@
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/Variant.h"
 #include "velox/vector/BaseVector.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox::core::test {
@@ -254,6 +255,47 @@ TEST_F(ConstantTypedExprTest, null) {
   EXPECT_FALSE(
       *makeConstantNullExpr(ROW({"a", "b"}, {INTEGER(), REAL()})) ==
       *makeConstantNullExpr(ROW({"x", "y"}, {INTEGER(), REAL()})));
+}
+
+TEST_F(ConstantTypedExprTest, toVariant) {
+  for (const auto kind : scalarTypes_) {
+    const auto type = createScalarType(kind);
+    auto values = getTestValues(kind);
+    values.nonNullValues.push_back(values.nullValue);
+    for (const auto& value : values.nonNullValues) {
+      SCOPED_TRACE(type->toString());
+      EXPECT_EQ(makeConstantExpr(type, value)->toVariant(), value);
+      auto vector = BaseVector::createConstant(type, value, 1, pool());
+      EXPECT_EQ(makeConstantExpr(vector)->toVariant(), value);
+    }
+  }
+
+  std::vector<VectorPtr> values{
+      makeArrayVector<int64_t>({{1, 2}, {3}}),
+      makeMapVector<int64_t, int64_t>({{{1, 2}}, {{3, 4}}}),
+      makeRowVector({makeFlatVector<int64_t>({1, 2})}),
+      makeFlatVector<StringView>({"other", StringView("a\0b", 3)}),
+  };
+  for (const auto& value : values) {
+    auto constant = BaseVector::wrapInConstant(1, 1, value);
+    EXPECT_EQ(makeConstantExpr(constant)->toVariant(), value->variantAt(1));
+    const auto nullValue = Variant::null(value->typeKind());
+    EXPECT_EQ(makeConstantNullExpr(value->type())->toVariant(), nullValue);
+    EXPECT_EQ(
+        makeConstantNullVectorExpr(value->type())->toVariant(), nullValue);
+  }
+
+  auto map = makeMapVector<int64_t, int64_t>({{{1, 2}}, {{3, 4}}});
+  auto flatMap = FlatMapVector::fromMapVector(*map);
+  auto constant = BaseVector::wrapInConstant(1, 1, flatMap);
+  EXPECT_EQ(makeConstantExpr(constant)->toVariant(), map->variantAt(1));
+
+  auto sparseMap = makeMapVector<int64_t, int64_t>(
+      {{{1, 10}}, {{2, std::nullopt}}, {{3, 30}}});
+  auto sparseFlatMap = FlatMapVector::fromMapVector(*sparseMap);
+  auto sparseConstant = BaseVector::wrapInConstant(1, 1, sparseFlatMap);
+  EXPECT_EQ(
+      makeConstantExpr(sparseConstant)->toVariant(), sparseMap->variantAt(1));
 }
 
 TEST_F(ConstantTypedExprTest, hashScalarTypes) {

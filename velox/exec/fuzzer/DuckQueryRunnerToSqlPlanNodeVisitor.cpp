@@ -48,6 +48,18 @@ bool isSupportedType(const TypePtr& type) {
   return true;
 }
 
+bool containsConstant(const core::TypedExprPtr& expression) {
+  if (std::dynamic_pointer_cast<const core::ConstantTypedExpr>(expression)) {
+    return true;
+  }
+  for (const auto& input : expression->inputs()) {
+    if (containsConstant(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Appends 'sourceSql' as the operand of a FROM clause. A Values or TableScan
 // source renders as a table name, which DuckDB rejects in parentheses; every
 // other source renders as a SELECT statement, which DuckDB rejects without
@@ -86,6 +98,12 @@ void DuckQueryRunnerToSqlPlanNodeVisitor::visit(
     if (aggregateFunctionNames_.count(agg.call->name()) == 0) {
       visitorContext.sql = std::nullopt;
       return;
+    }
+    for (const auto& input : agg.call->inputs()) {
+      if (containsConstant(input)) {
+        visitorContext.sql = std::nullopt;
+        return;
+      }
     }
   }
 

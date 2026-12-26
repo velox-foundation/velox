@@ -22,9 +22,9 @@ class QueryRunnerContext;
 
 class PrestoQueryRunnerToSqlPlanNodeVisitor : public PrestoSqlPlanNodeVisitor {
  public:
-  PrestoQueryRunnerToSqlPlanNodeVisitor(
-      const std::shared_ptr<QueryRunnerContext>& queryRunnerContext_)
-      : PrestoSqlPlanNodeVisitor(), queryRunnerContext_(queryRunnerContext_) {}
+  explicit PrestoQueryRunnerToSqlPlanNodeVisitor(
+      const std::shared_ptr<QueryRunnerContext>& queryRunnerContext)
+      : PrestoSqlPlanNodeVisitor(), queryRunnerContext_(queryRunnerContext) {}
 
   void visit(
       const core::AggregationNode& node,

@@ -136,6 +136,7 @@ target_link_libraries(
 )
 
 add_executable(velox_expression_verifier_unit_test ExpressionVerifierUnitTest.cpp)
+add_test(NAME velox_expression_verifier_unit_test COMMAND velox_expression_verifier_unit_test)
 target_link_libraries(
   velox_expression_verifier_unit_test
   velox_expression_verifier

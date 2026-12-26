@@ -36,6 +36,18 @@ std::string toWindowCallSql(
   return sql.str();
 }
 
+bool areConstantInputsSupported(const core::TypedExprPtr& expression) {
+  if (expression->isConstantKind()) {
+    return PrestoQueryRunner::isSupportedConstantType(expression->type());
+  }
+  for (const auto& input : expression->inputs()) {
+    if (!areConstantInputsSupported(input)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 void PrestoQueryRunnerToSqlPlanNodeVisitor::visit(
@@ -51,6 +63,15 @@ void PrestoQueryRunnerToSqlPlanNodeVisitor::visit(
           node.sources()[0]->outputType())) {
     visitorContext.sql = std::nullopt;
     return;
+  }
+
+  for (const auto& aggregate : node.aggregates()) {
+    for (const auto& input : aggregate.call->inputs()) {
+      if (!areConstantInputsSupported(input)) {
+        visitorContext.sql = std::nullopt;
+        return;
+      }
+    }
   }
 
   std::vector<std::string> groupingKeys;

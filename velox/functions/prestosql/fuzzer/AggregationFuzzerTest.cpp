@@ -166,14 +166,14 @@ int main(int argc, char** argv) {
       "noisy_approx_set_sfm",
       "noisy_approx_distinct_sfm",
       "noisy_approx_set_sfm_from_index_and_zeros",
-      // Requires constant index_type, metric and options arguments, which the
-      // fuzzer does not generate.
+      // Requires valid constant index_type, metric and options values from a
+      // custom InputGenerator.
       "vector_index_build",
-      // Requires constant num_clusters and metric arguments, which the fuzzer
-      // does not generate.
+      // Requires valid constant num_clusters and metric values from a custom
+      // InputGenerator.
       "vector_index_train",
       // Requires constant metric, num_clusters and dimension arguments,
-      // and cluster ids 0 to n - 1, which the fuzzer does not generate.
+      // and cluster ids 0 to n - 1, from a custom InputGenerator.
       "vector_index_pack",
       "reservoir_sample",
       // https://github.com/facebookincubator/velox/issues/13547
