@@ -1782,6 +1782,21 @@ class PlanBuilder {
       const std::optional<std::string>& ordinalColumn = std::nullopt,
       const std::optional<std::string>& markerName = std::nullopt);
 
+  /// Adds a ParDoNode that runs ParDo function 'functionName' (see
+  /// exec::registerParDoFunction) and emits zero or more rows per input row.
+  ///
+  /// @param inputs Function arguments as SQL expressions; each must be an
+  /// input column or a constant.
+  /// @param replicateColumns Input columns to copy to every output row of
+  /// their input row.
+  /// @param outputNames Names of the columns the function emits. Their types
+  /// come from the function.
+  PlanBuilder& parDo(
+      const std::string& functionName,
+      const std::vector<std::string>& inputs,
+      const std::vector<std::string>& replicateColumns,
+      const std::vector<std::string>& outputNames);
+
   /// Add a WindowNode to compute one or more windowFunctions.
   /// @param windowFunctions A list of one or more window function SQL like
   /// strings to be computed by this windowNode.

@@ -5378,6 +5378,74 @@ class UnnestNode : public PlanNode {
   RowTypePtr outputType_;
 };
 
+/// Runs a registered ParDo function over each input row. A ParDo function
+/// turns one input row into zero or more output rows, possibly incrementally,
+/// so output is produced in bounded batches rather than one complete array
+/// per input row. Output is the 'replicateVariables' of the source followed by
+/// the function's output columns. Typical plan: a ParDo function registered
+/// for an array-of-rows scalar function replaces "project(f(...)) + unnest".
+class ParDoNode : public PlanNode {
+ public:
+  /// @param functionName Name the ParDo function is registered under.
+  /// @param inputs Function arguments: source columns or constants.
+  /// @param replicateVariables Source columns repeated for each output row.
+  /// @param functionOutputType Columns the function emits per output row.
+  ParDoNode(
+      const PlanNodeId& id,
+      std::string functionName,
+      std::vector<TypedExprPtr> inputs,
+      std::vector<FieldAccessTypedExprPtr> replicateVariables,
+      RowTypePtr functionOutputType,
+      PlanNodePtr source);
+
+  const RowTypePtr& outputType() const override {
+    return outputType_;
+  }
+
+  const std::vector<PlanNodePtr>& sources() const override {
+    return sources_;
+  }
+
+  void accept(const PlanNodeVisitor& visitor, PlanNodeVisitorContext& context)
+      const override;
+
+  std::string_view name() const override {
+    return "ParDo";
+  }
+
+  const std::string& functionName() const {
+    return functionName_;
+  }
+
+  const std::vector<TypedExprPtr>& inputs() const {
+    return inputs_;
+  }
+
+  const std::vector<FieldAccessTypedExprPtr>& replicateVariables() const {
+    return replicateVariables_;
+  }
+
+  const RowTypePtr& functionOutputType() const {
+    return functionOutputType_;
+  }
+
+  folly::dynamic serialize() const override;
+
+  static PlanNodePtr create(const folly::dynamic& obj, void* context);
+
+ private:
+  void addDetails(std::stringstream& stream) const override;
+
+  const std::string functionName_;
+  const std::vector<TypedExprPtr> inputs_;
+  const std::vector<FieldAccessTypedExprPtr> replicateVariables_;
+  const RowTypePtr functionOutputType_;
+  const std::vector<PlanNodePtr> sources_;
+  const RowTypePtr outputType_;
+};
+
+using ParDoNodePtr = std::shared_ptr<const ParDoNode>;
+
 using UnnestNodePtr = std::shared_ptr<const UnnestNode>;
 
 /// Checks that input contains at most one row. Return that row as is. If
@@ -6864,6 +6932,12 @@ class PlanNodeVisitor {
 
   virtual void visit(const UnnestNode& node, PlanNodeVisitorContext& ctx)
       const = 0;
+
+  /// Defaults to the generic PlanNode visit so that visitors outside Velox
+  /// keep working; override to handle ParDo specifically.
+  virtual void visit(const ParDoNode& node, PlanNodeVisitorContext& ctx) const {
+    visit(static_cast<const PlanNode&>(node), ctx);
+  }
 
   virtual void visit(const ValuesNode& node, PlanNodeVisitorContext& ctx)
       const = 0;
