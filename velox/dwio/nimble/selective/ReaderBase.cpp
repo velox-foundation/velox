@@ -477,7 +477,7 @@ void LazyInput::load() {
   }
 }
 
-LazyInput* StripeStreams::createLazyInput() {
+LazyInput* FileStripeStreams::createLazyInput() {
   NIMBLE_CHECK_NULL(lazyInput_);
   lazyInput_ = std::make_unique<LazyInput>(readerBase_->input().clone());
   return lazyInput_.get();
@@ -722,7 +722,7 @@ PrefetchedStripe::takeDictionaryStream(uint32_t valueStreamId, uint64_t& size) {
   return copyStream(*stream, size, *pool_);
 }
 
-std::optional<common::Region> StripeStreams::streamRegion(
+std::optional<common::Region> FileStripeStreams::streamRegion(
     uint32_t streamId) const {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
   return nimble::streamRegion(
@@ -732,7 +732,7 @@ std::optional<common::Region> StripeStreams::streamRegion(
       streamId);
 }
 
-void StripeStreams::setPrefetchedStripe(
+void FileStripeStreams::setPrefetchedStripe(
     std::shared_ptr<PrefetchedStripe> prefetchedStripe) {
   NIMBLE_CHECK_NOT_NULL(prefetchedStripe);
   NIMBLE_CHECK_EQ(
@@ -745,7 +745,7 @@ void StripeStreams::setPrefetchedStripe(
   prefetchedStripe_ = std::move(prefetchedStripe);
 }
 
-std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
+std::unique_ptr<dwio::common::SeekableInputStream> FileStripeStreams::enqueue(
     uint32_t streamId,
     bool lazyColumnIo) {
   if (!lazyColumnIo) {
@@ -773,7 +773,7 @@ std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
   return valueInput;
 }
 
-void StripeStreams::enqueueDictionary(
+void FileStripeStreams::enqueueDictionary(
     uint32_t valueStreamId,
     dwio::common::BufferedInput& input) {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
@@ -799,7 +799,7 @@ void StripeStreams::enqueueDictionary(
           dictionary->second.length});
 }
 
-bool StripeStreams::takePrefetchedDictionary(uint32_t valueStreamId) {
+bool FileStripeStreams::takePrefetchedDictionary(uint32_t valueStreamId) {
   uint64_t size{0};
   auto input = prefetchedStripe_->takeDictionaryStream(valueStreamId, size);
   if (input == nullptr) {
@@ -813,7 +813,7 @@ bool StripeStreams::takePrefetchedDictionary(uint32_t valueStreamId) {
   return true;
 }
 
-DictionaryAlphabetLoader StripeStreams::dictionaryAlphabetLoader(
+DictionaryAlphabetLoader FileStripeStreams::dictionaryAlphabetLoader(
     uint32_t valueStreamId) {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
   auto inputIt = dictionaryInputs_.find(valueStreamId);
@@ -843,7 +843,7 @@ DictionaryAlphabetLoader StripeStreams::dictionaryAlphabetLoader(
   };
 }
 
-std::vector<std::optional<StreamLocation>> StripeStreams::locateStreams(
+std::vector<std::optional<StreamLocation>> FileStripeStreams::locateStreams(
     std::span<const uint32_t> streamIds) const {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
 
@@ -867,7 +867,7 @@ std::vector<std::optional<StreamLocation>> StripeStreams::locateStreams(
   return fileLocations;
 }
 
-std::shared_ptr<index::StreamIndex> StripeStreams::streamIndex(
+std::shared_ptr<index::StreamIndex> FileStripeStreams::streamIndex(
     uint32_t streamId) const {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
 

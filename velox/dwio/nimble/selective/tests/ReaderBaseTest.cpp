@@ -901,7 +901,7 @@ TEST_P(ReaderBaseTest, fileStatsAbsent) {
 
 TEST_P(ReaderBaseTest, locateStreams) {
   auto reader = createReaderBase();
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   streams.setStripe(0);
 
   const auto numStreams = reader->nimbleSchema()->asRow().childrenCount() + 1;
@@ -956,7 +956,7 @@ TEST_P(ReaderBaseTest, locateStreams) {
 TEST_P(ReaderBaseTest, fileDictionaryAlphabetLoader) {
   const auto fileData = writeSharedDictionaryFile(SharedDictionaryScope::File);
   auto reader = createReaderBase(fileData);
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   streams.setStripe(0);
 
   const auto& row = reader->nimbleSchema()->asRow();
@@ -988,7 +988,7 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   const auto fileData =
       writeSharedDictionaryFile(SharedDictionaryScope::Stripe);
   auto reader = createReaderBase(fileData);
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   streams.setStripe(0);
 
   const auto& row = reader->nimbleSchema()->asRow();
@@ -1002,7 +1002,7 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   ASSERT_TRUE(stripeDictionaryStreamId.has_value());
   ASSERT_TRUE(streams.hasStream(stripeDictionaryStreamId.value()));
 
-  auto valueInput = streams.enqueue(sharedStreamId);
+  auto valueInput = streams.enqueue(sharedStreamId, /*lazyColumnIo=*/false);
   ASSERT_NE(valueInput, nullptr);
   streams.load();
 
@@ -1039,10 +1039,10 @@ TEST_P(ReaderBaseTest, prefetchedStripeDictionaryAlphabetLoader) {
     auto prefetchedStripe = PrefetchedStripe::load(
         reader, reader->tablet().stripeIdentifier(0), streamIds);
     weakPrefetchedStripe = prefetchedStripe;
-    StripeStreams streams(reader);
+    FileStripeStreams streams(reader);
     streams.setStripe(0);
     streams.setPrefetchedStripe(std::move(prefetchedStripe));
-    auto valueInput = streams.enqueue(sharedStreamId);
+    auto valueInput = streams.enqueue(sharedStreamId, /*lazyColumnIo=*/false);
     ASSERT_NE(valueInput, nullptr);
     // The value and dictionary streams came from the prefetched stripe.
     EXPECT_EQ(reader->input().nextFetchSize(), 0);
@@ -1199,12 +1199,12 @@ class StripeStreamsMultiStripeTest
             std::make_shared<velox::InMemoryReadFile>(fileData_),
             /*directInput=*/false),
         makeReaderOptionsNoPreload());
-    StripeStreams streams(reader);
+    FileStripeStreams streams(reader);
     streams.setStripe(stripe);
     std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>>
         inputs;
     for (const auto streamId : streamIds) {
-      inputs.push_back(streams.enqueue(streamId));
+      inputs.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
     }
     streams.load();
     std::vector<std::string> bytes;
@@ -1237,7 +1237,7 @@ TEST_P(StripeStreamsMultiStripeTest, locateStreams) {
   const auto layout = FileLayout::create(readFile, pool_.get());
   ASSERT_EQ(layout.stripesInfo.size(), 3);
 
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   std::vector<uint32_t> streamIds = {1, 2};
 
   for (uint32_t stripe = 0; stripe < 3; ++stripe) {
@@ -1303,7 +1303,7 @@ TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
           reader->input().getInputStream()->fileIoContext().ioStats, nullptr);
     }
 
-    StripeStreams streams(reader);
+    FileStripeStreams streams(reader);
     const auto numStreams = reader->nimbleSchema()->asRow().childrenCount() + 1;
     for (uint32_t stripe = 0; stripe < kStripeCount; ++stripe) {
       streams.setStripe(stripe);
@@ -1311,7 +1311,7 @@ TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
           enqueued;
       for (uint32_t streamId = 0; streamId < numStreams; ++streamId) {
         if (streams.hasStream(streamId)) {
-          enqueued.push_back(streams.enqueue(streamId));
+          enqueued.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
         }
       }
       streams.load();
@@ -1330,11 +1330,11 @@ TEST_P(StripeStreamsMultiStripeTest, enqueuedStreamIdsSkipLazyStreams) {
       velox::FileIoContext{.pool = pool_.get()});
   auto reader =
       ReaderBase::create(std::move(input), makeReaderOptionsNoPreload());
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
 
   streams.setStripe(0);
   streams.createLazyInput();
-  auto eagerInput = streams.enqueue(1);
+  auto eagerInput = streams.enqueue(1, /*lazyColumnIo=*/false);
   auto lazyInput = streams.enqueue(2, /*lazyColumnIo=*/true);
   EXPECT_THAT(streams.enqueuedStreamIds(), testing::ElementsAre(1));
 
@@ -1363,13 +1363,13 @@ TEST_P(
     const std::weak_ptr<PrefetchedStripe> weakPrefetchedStripe =
         prefetchedStripe;
     const auto numReadsAfterPrefetch = countingFile->numReads();
-    StripeStreams streams(reader);
+    FileStripeStreams streams(reader);
     streams.setStripe(kStripe);
     streams.setPrefetchedStripe(std::move(prefetchedStripe));
     std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>>
         inputs;
     for (const auto streamId : streamIds) {
-      inputs.push_back(streams.enqueue(streamId));
+      inputs.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
     }
     // Nothing fell back to the reader's input.
     EXPECT_EQ(reader->input().nextFetchSize(), 0);
@@ -1413,14 +1413,14 @@ TEST_P(StripeStreamsMultiStripeTest, prefetchedStripeLongStreamsSmallQuantum) {
           /*directInput=*/true,
           kLoadQuantum),
       makeReaderOptionsNoPreload());
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   streams.setStripe(kStripe);
   streams.setPrefetchedStripe(
       PrefetchedStripe::load(
           reader, reader->tablet().stripeIdentifier(kStripe), streamIds));
   std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>> inputs;
   for (const auto streamId : streamIds) {
-    inputs.push_back(streams.enqueue(streamId));
+    inputs.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
   }
   EXPECT_EQ(reader->input().nextFetchSize(), 0);
   streams.load();
@@ -1441,16 +1441,16 @@ TEST_P(StripeStreamsMultiStripeTest, prefetchedStripeMissingStreamFallsBack) {
           /*directInput=*/false),
       makeReaderOptionsNoPreload());
 
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   streams.setStripe(kStripe);
   streams.setPrefetchedStripe(
       PrefetchedStripe::load(
           reader,
           reader->tablet().stripeIdentifier(kStripe),
           std::vector<uint32_t>{1}));
-  auto prefetchedInput = streams.enqueue(1);
+  auto prefetchedInput = streams.enqueue(1, /*lazyColumnIo=*/false);
   EXPECT_EQ(reader->input().nextFetchSize(), 0);
-  auto fallbackInput = streams.enqueue(2);
+  auto fallbackInput = streams.enqueue(2, /*lazyColumnIo=*/false);
   EXPECT_GT(reader->input().nextFetchSize(), 0);
   streams.load();
 
@@ -1465,7 +1465,7 @@ TEST_P(StripeStreamsMultiStripeTest, setPrefetchedStripeChecks) {
           /*directInput=*/false),
       makeReaderOptionsNoPreload());
   const std::vector<uint32_t> streamIds{1};
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   {
     streams.setStripe(0);
     NIMBLE_ASSERT_THROW(
@@ -1476,7 +1476,7 @@ TEST_P(StripeStreamsMultiStripeTest, setPrefetchedStripeChecks) {
   }
   {
     streams.setStripe(0);
-    auto input = streams.enqueue(1);
+    auto input = streams.enqueue(1, /*lazyColumnIo=*/false);
     NIMBLE_ASSERT_THROW(
         streams.setPrefetchedStripe(
             PrefetchedStripe::load(

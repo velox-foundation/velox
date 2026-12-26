@@ -263,7 +263,7 @@ TEST_F(NimbleDataTest, rebindNullsDecoder) {
     const auto& rowType = readerBase->nimbleSchema()->asRow().childAt(0);
     const auto nullsStream = rowType->asRow().nullsDescriptor().offset();
     const EncodingFactory encodingFactory;
-    StripeStreams streams(readerBase);
+    FileStripeStreams streams(readerBase);
     streams.setStripe(0);
     NimbleData nimbleData(
         rowType, streams, *pool(), /*inMapDecoder=*/nullptr, encodingFactory);
@@ -317,7 +317,7 @@ TEST_F(NimbleDataTest, readSkippedNulls) {
   const auto readerBase = makeReaderBase(file);
   const auto& schema = readerBase->nimbleSchema()->asRow();
   const EncodingFactory encodingFactory;
-  StripeStreams streams(readerBase);
+  FileStripeStreams streams(readerBase);
   streams.setStripe(0);
   NimbleData arrayData(
       schema.childAt(0),
@@ -374,7 +374,7 @@ TEST_F(NimbleDataTest, rebindScalarDecoder) {
   const auto elementsStream =
       elementsType->asScalar().scalarDescriptor().offset();
   const EncodingFactory encodingFactory;
-  StripeStreams streams(readerBase);
+  FileStripeStreams streams(readerBase);
   streams.setStripe(0);
   NimbleData nimbleData(
       elementsType,
@@ -454,10 +454,10 @@ TEST_F(NimbleDataTest, setInMapDecoder) {
   velox::common::ScanSpec isNullSpec{"1"};
   isNullSpec.setFilter(std::make_unique<velox::common::IsNull>());
   const EncodingFactory encodingFactory;
-  StripeStreams streams(readerBase);
+  FileStripeStreams streams(readerBase);
   streams.setStripe(0);
   ChunkedDecoder inMapDecoder(
-      streams.enqueue(inMapStream),
+      streams.enqueue(inMapStream, /*lazyColumnIo=*/false),
       /*streamIndex=*/nullptr,
       /*decodeValuesWithNulls=*/false,
       &encodingFactory,
@@ -482,7 +482,7 @@ TEST_F(NimbleDataTest, setInMapDecoder) {
       streams.setStripe(stripe);
       if (hasInMap) {
         inMapDecoder.rebindStream(
-            streams.enqueue(inMapStream),
+            streams.enqueue(inMapStream, /*lazyColumnIo=*/false),
             /*streamIndex=*/nullptr,
             /*dictionaryAlphabetLoader=*/nullptr);
       }
@@ -525,7 +525,7 @@ TEST_F(NimbleDataTest, paramsReferToSchemaTypes) {
   const auto arrayUseCount = arrayType.use_count();
   const auto elementsUseCount = elementsType.use_count();
   const EncodingFactory encodingFactory;
-  StripeStreams streams(readerBase);
+  FileStripeStreams streams(readerBase);
   streams.setStripe(0);
   dwio::common::SplitStats splitStats{dwio::common::FileFormat::NIMBLE};
   NimbleParams params(

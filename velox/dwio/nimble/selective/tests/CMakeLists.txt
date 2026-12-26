@@ -15,6 +15,7 @@ add_executable(
   nimble_velox_selective_tests
   ../../../../expression/tests/Main.cpp
   ChunkedDecoderTest.cpp
+  ChunkPrunerTest.cpp
   ColumnReaderTest.cpp
   CustomColumnDecoderTest.cpp
   EncodedColumnReaderTest.cpp
@@ -30,6 +31,7 @@ add_executable(
   FlatMapKeyNodeTest.cpp
   FloatingPointColumnReaderTest.cpp
   HybridFlatMapColumnReaderTest.cpp
+  LoadedStripeStreamsTest.cpp
   NimbleDataTest.cpp
   NullColumnReaderTest.cpp
   ReadWithVisitorTest.cpp

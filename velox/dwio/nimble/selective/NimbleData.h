@@ -98,9 +98,9 @@ class NimbleData : public velox::dwio::common::FormatData {
   /// earlier stripe had it, as a column made for the new stripe would. Scalar
   /// columns decode their nulls with their values and own no such decoder. The
   /// columns of a reader tree share one StripeStreams. The caller moves it to
-  /// the new stripe once for all of them with StripeStreams::setStripe()
+  /// the new stripe once for all of them with FileStripeStreams::setStripe()
   /// before this call, and loads the streams enqueued with
-  /// StripeStreams::load() after it (see rebindColumnReader()).
+  /// FileStripeStreams::load() after it (see rebindColumnReader()).
   void rebindNullsDecoder();
 
   /// Drops the stream of the decoder that rebindNullsDecoder() rebinds, and
@@ -110,7 +110,7 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   /// Points 'decoder', which makeScalarDecoder() made for an earlier stripe, at
   /// this column's scalar stream in the current stripe. Call it between
-  /// StripeStreams::setStripe() and StripeStreams::load(), like
+  /// FileStripeStreams::setStripe() and FileStripeStreams::load(), like
   /// rebindNullsDecoder(). Returns false, having enqueued no stream, if the
   /// current stripe has no such stream.
   bool rebindScalarDecoder(ChunkedDecoder& decoder);

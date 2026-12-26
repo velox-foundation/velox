@@ -352,7 +352,7 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   const ClusterIndexBase* const clusterIndex_;
   const int32_t numStripes_;
 
-  StripeStreams streams_;
+  FileStripeStreams streams_;
 
   std::unique_ptr<velox::serializer::KeyEncoder> keyEncoder_;
 
