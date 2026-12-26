@@ -1087,18 +1087,48 @@ jobs:
           chmod +x spark_aggregation_fuzzer_test
           random_seed=${RANDOM}
           echo "Random seed: ${random_seed}"
-          echo "Biased functions: $(< /tmp/signatures/spark_aggregate_bias_functions)"
+          biased_functions=$(cat /tmp/signatures/spark_aggregate_bias_functions)
+          if [ -z "$biased_functions" ]; then
+            echo "::error::Spark aggregate bias selection is empty."
+            exit 1
+          fi
+          echo "Biased functions: ${biased_functions}"
+          fuzzer_args=(
+            --duration_sec "$DURATION"
+            --enable_sorted_aggregations=false
+            --enable_streaming_aggregations=false
+            --minloglevel=0
+            --stderrthreshold=2
+          )
+          status=0
           ./spark_aggregation_fuzzer_test \
-                --seed ${random_seed} \
-                --duration_sec $DURATION \
-                --enable_sorted_aggregations=false \
-                --enable_streaming_aggregations=false \
-                --minloglevel=0 \
-                --stderrthreshold=2 \
+                --seed "$random_seed" \
+                "${fuzzer_args[@]}" \
                 --log_dir=/tmp/spark_bias_aggregate_fuzzer_repro/logs \
-                --only=$(< /tmp/signatures/spark_aggregate_bias_functions) \
+                --only="$biased_functions" \
                 --repro_persist_path=/tmp/spark_bias_aggregate_fuzzer_repro \
-            && echo -e "\n\nSpark Aggregate Fuzzer run finished successfully."
+            || status=$?
+          # AggregationFuzzerRunner returns 77 for an explicitly excluded campaign.
+          if [ "$status" -eq 77 ]; then
+            echo "::notice::All requested Spark aggregates are excluded; falling back to regular aggregation fuzzing."
+            {
+              echo "### Spark bias aggregate campaign skipped"
+              echo "No Spark reference queries ran in the biased campaign because all requested functions are excluded."
+              echo "Falling back to regular Spark aggregation fuzzing with the existing exclusions."
+            } >> "$GITHUB_STEP_SUMMARY"
+            chmod +x run-fuzzer-parallel.sh
+            ./run-fuzzer-parallel.sh "$NUM_FUZZER_INSTANCES" /tmp/spark_bias_aggregate_fuzzer_repro/fallback \
+              ./spark_aggregation_fuzzer_test \
+                --seed __SEED__ \
+                "${fuzzer_args[@]}" \
+                --log_dir=__LOG_DIR__ \
+                --repro_persist_path=__REPRO_DIR__ \
+                --table_name_prefix=i__INSTANCE_ID__
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          else
+            echo -e "\n\nSpark Aggregate Fuzzer run finished successfully."
+          fi
 
       - name: Archive Spark bias aggregate production artifacts
         if: ${{ always() }}
@@ -1834,10 +1864,16 @@ jobs:
           chmod +x velox_aggregation_fuzzer_test
           echo "signatures folder"
           ls /tmp/signatures/
-          echo "Biased functions: $(< /tmp/signatures/presto_aggregate_bias_functions)"
+          biased_functions=$(cat /tmp/signatures/presto_aggregate_bias_functions)
+          if [ -z "$biased_functions" ]; then
+            echo "::error::Presto aggregate bias selection is empty."
+            exit 1
+          fi
+          echo "Biased functions: ${biased_functions}"
           random_seed=${RANDOM}
           echo "Random seed: ${random_seed}"
           echo "Running Fuzzer for $DURATION"
+          status=0
           ./velox_aggregation_fuzzer_test \
                 --seed ${random_seed} \
                 --duration_sec $DURATION \
@@ -1846,9 +1882,21 @@ jobs:
                 --log_dir=/tmp/aggregate_fuzzer_repro/logs \
                 --repro_persist_path=/tmp/aggregate_fuzzer_repro \
                 --enable_sorted_aggregations=true \
-                --only=$(< /tmp/signatures/presto_aggregate_bias_functions) \
+                --only="$biased_functions" \
                 --presto_url=http://127.0.0.1:8080 \
-          && echo -e "\n\nAggregation fuzzer run finished successfully."
+            || status=$?
+          # AggregationFuzzerRunner returns 77 for an explicitly excluded campaign.
+          if [ "$status" -eq 77 ]; then
+            echo "::notice::Presto bias aggregate campaign skipped: all requested functions are excluded."
+            {
+              echo "### Presto bias aggregate campaign skipped"
+              echo "No Presto reference queries ran because all requested functions are explicitly excluded."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          else
+            echo -e "\n\nAggregation fuzzer run finished successfully."
+          fi
 
       - name: Archive bias aggregate production artifacts
         if: ${{ always() }}

@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 #include "velox/expression/fuzzer/FuzzerToolkit.h"
+
+#include <folly/String.h>
+
 #include "velox/vector/VectorSaver.h"
 
 namespace facebook::velox::fuzzer {
@@ -36,6 +39,23 @@ std::vector<T> restoreStdVector(std::istream& in) {
   return vec;
 }
 } // namespace
+
+std::unordered_set<std::string> parseFunctionNames(
+    std::string_view functionNames) {
+  if (functionNames.empty()) {
+    return {};
+  }
+
+  std::vector<std::string_view> names;
+  folly::split(',', functionNames, names);
+  std::unordered_set<std::string> result;
+  for (const auto& name : names) {
+    auto normalizedName = std::string(folly::trimWhitespace(name));
+    folly::toLowerAscii(normalizedName);
+    result.insert(std::move(normalizedName));
+  }
+  return result;
+}
 
 std::string CallableSignature::toString() const {
   std::string buf = name;
