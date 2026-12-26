@@ -63,12 +63,32 @@ describes the pieces and how they fit.</p>
 directed edge that connects two of them. The edge points the way data moves:
 it starts at the <code class="docutils literal notranslate"><span class="pre">PartitionedOutputNode</span></code> that ends the producing fragment
 and ends at the <code class="docutils literal notranslate"><span class="pre">ExchangeNode</span></code> that starts the consuming fragment:</p>
-<img alt="../_images/exchange-plan-edge.svg" class="align-center" src="../_images/exchange-plan-edge.svg" />
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>... --&gt; PartitionedOutputNode -------&gt; ExchangeNode --&gt; ...
+</pre></div>
+</div>
 <p>For example, a join of <code class="docutils literal notranslate"><span class="pre">t</span></code> and <code class="docutils literal notranslate"><span class="pre">u</span></code> on <code class="docutils literal notranslate"><span class="pre">k</span></code> runs as three fragments
 connected by two exchanges. Fragments 1 and 2 scan the tables and partition
 the rows by the join key, so that rows with equal keys reach the same task of
 fragment 3:</p>
-<img alt="../_images/exchange-join-fragments.svg" class="align-center" src="../_images/exchange-join-fragments.svg" />
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>+- fragment 3 -----------------------------------------------+
+|                                                            |
+|   HashJoin (t.k = u.k) &lt;---------------------.             |
+|             ^                                |             |
+|             |  probe                  build  |             |
+|         Exchange                         Exchange          |
++-------------^--------------------------------^-------------+
+              |                                |
+   exchange 1 |                                | exchange 2
+              |                                |
++- fragment 1 ^-------------+    +- fragment 2 ^-------------+
+|                           |    |                           |
+|     PartitionedOutput     |    |     PartitionedOutput     |
+|         (by t.k)          |    |         (by u.k)          |
+|             ^             |    |             ^             |
+|        TableScan t        |    |        TableScan u        |
++---------------------------+    +---------------------------+
+</pre></div>
+</div>
 <p>Each fragment runs as a set of tasks, so an exchange connects two sets of
 tasks:</p>
 <ul class="simple">
@@ -78,7 +98,33 @@ which splits their output rows into partitions.</p></li>
 <code class="docutils literal notranslate"><span class="pre">MergeExchangeNode</span></code>), which yields the rows of the task’s partition from
 all producing tasks.</p></li>
 </ul>
-<img alt="../_images/exchange-aggregation-partitions.svg" class="align-center" src="../_images/exchange-aggregation-partitions.svg" />
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>    consumer 0 (final agg)    consumer 1 (final agg)
+              ...                       ...
+               ^                         ^
+           Exchange                  Exchange
+               ^                         ^
+               |                         |
+      +--------+--------+       +--------+--------+
+      |   partition 0   |       |   partition 1   |
+      |   A    |    B   |       |   A    |    B   |
+      +--------+--------+       +--------+--------+
+           ^        ^               ^        ^
+           |        |               |        |
+           |        '----.     .----'        |
+           |              \   /              |
+           |               \ /               |
+           |                X                |
+           |               / \               |
+           |              /   \              |
+           |   .---------'     '---------.   |
+           |  /                           \  |
+           | /                             \ |
+    PartitionedOutput               PartitionedOutput
+            ^                               ^
+           ...                             ...
+producer A (partial agg)        producer B (partial agg)
+</pre></div>
+</div>
 <p>A distributed aggregation may look like this: producers compute partial
 aggregates and split them by grouping keys into partitions 0 and 1. Consumer 0
 receives partition 0, which holds rows from both producers, and computes final
@@ -130,7 +176,17 @@ tasks. It holds each task’s output, by partition, until consumers fetch it.</p
 <li><p>Output operator: one per driver. It splits its input rows into partitions
 and enqueues them in the manager.</p></li>
 </ul>
-<img alt="../_images/exchange-execution-output.svg" class="align-center" src="../_images/exchange-execution-output.svg" />
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>                           +--------------------------------------+
+                           |         OutputBufferManager          |
+                           +--------------------------------------+
+                                    ^                    ^
+                                    |                    |
+PartitionedOutputNode  ==&gt;  PartitionedOutput    PartitionedOutput
+          ^                         ^                    ^
+         ...                       ...                  ...
+                                driver 0             driver 1
+</pre></div>
+</div>
 <p>Consumer side, for an <code class="docutils literal notranslate"><span class="pre">ExchangeNode</span></code>:</p>
 <ul class="simple">
 <li><p>Exchange client (<code class="docutils literal notranslate"><span class="pre">ExchangeClient</span></code>): one per <code class="docutils literal notranslate"><span class="pre">ExchangeNode</span></code> in a task. It
@@ -139,7 +195,17 @@ holds the input queue that the task’s drivers share.</p></li>
 <li><p>Exchange operator: one per driver. All operators of the node read from its
 client.</p></li>
 </ul>
-<img alt="../_images/exchange-execution-input.svg" class="align-center" src="../_images/exchange-execution-input.svg" />
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>                    driver 0       driver 1
+     ...               ...            ...
+      ^                 ^              ^
+ExchangeNode  ==&gt;   Exchange       Exchange
+                        ^              ^
+                        |              |
+                  +--------------------------+
+                  |     ExchangeClient       |
+                  +--------------------------+
+</pre></div>
+</div>
 <p><code class="docutils literal notranslate"><span class="pre">Task</span></code> sets up the shared objects and <code class="docutils literal notranslate"><span class="pre">LocalPlanner</span></code> builds the operators:</p>
 <ul class="simple">
 <li><p>Producer side: the output buffer manager comes with its transport’s registry
@@ -213,8 +279,8 @@ of shuffle built this way.</p>
 </section>
 <section id="example-presto-all-to-all-shuffle">
 <h2>Example: Presto All-to-All Shuffle<a class="headerlink" href="#example-presto-all-to-all-shuffle" title="Link to this heading">¶</a></h2>
-<p>The diagrams in this and the next example show data flowing up; dashed boxes
-mark the pieces an application provides.</p>
+<p>The diagrams in this and the next example show data flowing up; <code class="docutils literal notranslate"><span class="pre">{...}</span></code>
+marks the pieces an application provides.</p>
 <p>Presto’s native worker runs a streaming shuffle over the in-memory transport
 (<code class="docutils literal notranslate"><span class="pre">kInMemory</span></code>).</p>
 <p>Producer:</p>
@@ -234,7 +300,26 @@ the URI of the producing task’s output buffer,
 <li><p><code class="docutils literal notranslate"><span class="pre">PrestoExchangeSource</span></code> takes the worker’s address and the path from that
 URI and pulls pages with HTTP GET <code class="docutils literal notranslate"><span class="pre">{path}/{token}</span></code>.</p></li>
 </ul>
-<img alt="../_images/exchange-presto-shuffle.svg" class="align-center" src="../_images/exchange-presto-shuffle.svg" />
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>                         consumer task
+        Exchange                         Exchange
+       (driver 0)                       (driver 1)
+           ^                                ^
+     +----------------------------------------------+
+     |            InMemoryExchangeClient            |
+     +----------------------------------------------+
+           ^                                ^
+  {PrestoExchangeSource}           {PrestoExchangeSource}
+           ^                                ^
+ - - - - - | - - - - - - - HTTP - - - - - - | - - - - - -
+           |                                |
+     {TaskResource}                   {TaskResource}
+           ^                                ^
+DefaultOutputBufferManager       DefaultOutputBufferManager
+           ^                                ^
+   PartitionedOutput                PartitionedOutput
+       producer A                       producer B
+</pre></div>
+</div>
 </section>
 <section id="example-durable-shuffle">
 <h2>Example: Durable Shuffle<a class="headerlink" href="#example-durable-shuffle" title="Link to this heading">¶</a></h2>
@@ -274,7 +359,28 @@ concurrently. Even with one split, the task processes the partition
 concurrently. All <code class="docutils literal notranslate"><span class="pre">Exchange</span></code> operators pull pages from the client’s shared
 queue, so several drivers can, for example, probe one hash table at once. A
 single source limits only how fast pages arrive.</p>
-<img alt="../_images/exchange-durable-shuffle.svg" class="align-center" src="../_images/exchange-durable-shuffle.svg" />
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>                   consumer task (partition 0)
+        Exchange                         Exchange
+       (driver 0)                       (driver 1)
+           ^                                ^
+     +----------------------------------------------+
+     |            InMemoryExchangeClient            |
+     +----------------------------------------------+
+                            ^
+                    {ExchangeSource}
+                            ^
+     +----------------------------------------------+
+     |                   {Cosco}                    |
+     +----------------------------------------------+
+           ^                                ^
+     {ExchangeSink}                   {ExchangeSink}
+           ^                                ^
+MaterializedOutputBufferManager  MaterializedOutputBufferManager
+           ^                                ^
+MaterializedPartitionedOutput    MaterializedPartitionedOutput
+       producer A                       producer B
+</pre></div>
+</div>
 </section>
 <section id="sorted-exchange">
 <h2>Sorted Exchange<a class="headerlink" href="#sorted-exchange" title="Link to this heading">¶</a></h2>
