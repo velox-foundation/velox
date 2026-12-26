@@ -13,7 +13,7 @@
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="Task Barrier" href="task-barrier.html" />
+    <link rel="next" title="Exchange" href="exchange.html" />
     <link rel="prev" title="Plan Nodes and Operators" href="operators.html" /> 
   </head><body>
     <div class="related" role="navigation" aria-label="Related">
@@ -23,7 +23,7 @@
           <a href="../genindex.html" title="General Index"
              accesskey="I">index</a></li>
         <li class="right" >
-          <a href="task-barrier.html" title="Task Barrier"
+          <a href="exchange.html" title="Exchange"
              accesskey="N">next</a> |</li>
         <li class="right" >
           <a href="operators.html" title="Plan Nodes and Operators"
@@ -167,39 +167,8 @@ build-side rows with no match after all probe rows have been processed.</p>
 </section>
 <section id="exchange-clients">
 <h2>Exchange Clients<a class="headerlink" href="#exchange-clients" title="Link to this heading">¶</a></h2>
-<p>Exchange operator is designed to fetch a single partition of data from multiple
-remote workers. The exact mechanism of how to fetch the data is not included in
-the Velox library and expected to be provided by the application. The
-application implements an ExchangeSource and an ExchangeSource::Factory. The
-factory takes a string identifying the remote worker, a partition number, an
-instance of the ExchangeQueue and returns an instance of ExchangeSource that
-can fetch partition data from the remote workers and put that data into the
-provided queue.</p>
-<p>ExchangeClient is responsible for creating ExchangeSources and maintaining the
-queue of incoming data. Multiple Exchange operators are pulling data from a
-shared ExchangeClient, each operator receiving some subset of the data.</p>
-<p>A single Exchange operator (with driverId == 0) is responsible for fetching
-splits from the Task and initializing the shared ExchangeClient using task ID
-information found in the splits.</p>
-<p>Task is responsible for creating and storing shared ExchangeClient instances,
-one per ExchangeNode. Task is passing the reference to the shared
-ExchangeClient for the corresponding ExchangeNode when creating Exchange
-operators.</p>
-<p>The following diagram shows the first Exchange operator (driverId == 0) fetching
-splits from the Task and initializing ExchangeClient, then all Exchange
-operators fetching data from the shared ExchangeClient. For each split,
-ExchangeClient creates an ExchangeSource which pulls data for a single
-partition (#15 in the diagram) from a single upstream task. All ExchangeSources
-pull data for the same partition, but from different upstream tasks. The queue
-in ExchangeClient is used to accumulate the data for partition #15 from all the
-upstream tasks and distribute it among multiple Exchange operators allowing for
-parallel processing.</p>
-<a class="reference internal image-reference" href="../_images/task-exchange.png"><img alt="../_images/task-exchange.png" class="align-center" src="../_images/task-exchange.png" style="width: 400px;" />
-</a>
-<p>MergeExchange operator is similar to Exchange operator, but it receives sorted
-data from multiple workers and must merge the data to preserve sortedness. This
-operator must run single-threaded and therefore doesn’t require any shared
-state to be maintained in the task.</p>
+<p>Exchange operators running in parallel pull data from a shared exchange client,
+which Task creates and stores, one per ExchangeNode. See <a class="reference internal" href="exchange.html"><span class="doc">Exchange</span></a>.</p>
 </section>
 <section id="local-exchange-queues">
 <h2>Local Exchange Queues<a class="headerlink" href="#local-exchange-queues" title="Link to this heading">¶</a></h2>
@@ -296,8 +265,8 @@ operators.</p>
   </div>
   <div>
     <h4>Next topic</h4>
-    <p class="topless"><a href="task-barrier.html"
-                          title="next chapter">Task Barrier</a></p>
+    <p class="topless"><a href="exchange.html"
+                          title="next chapter">Exchange</a></p>
   </div>
   <div role="note" aria-label="source link">
     <h3>This Page</h3>
@@ -327,7 +296,7 @@ operators.</p>
           <a href="../genindex.html" title="General Index"
              >index</a></li>
         <li class="right" >
-          <a href="task-barrier.html" title="Task Barrier"
+          <a href="exchange.html" title="Exchange"
              >next</a> |</li>
         <li class="right" >
           <a href="operators.html" title="Plan Nodes and Operators"
