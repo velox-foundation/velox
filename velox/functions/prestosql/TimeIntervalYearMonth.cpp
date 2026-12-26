@@ -17,7 +17,6 @@
 
 #include "velox/expression/VectorFunction.h"
 #include "velox/vector/BaseVector.h"
-#include "velox/vector/ConstantVector.h"
 #include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::functions {
@@ -40,17 +39,9 @@ class TimeIntervalYearMonthVectorFunction : public exec::VectorFunction {
     VELOX_DCHECK(timeVector->type()->equivalent(*TIME()));
 
     // Constant vector case
-    // If time input is constant, create constant result - no iteration!
+    // Reuse the constant input. Copy only if 'result' has other rows to keep.
     if (timeVector->isConstantEncoding()) {
-      auto constantTime = timeVector->as<ConstantVector<int64_t>>();
-      if (constantTime->isNullAt(0)) {
-        result = BaseVector::createNullConstant(
-            outputType, rows.size(), context.pool());
-      } else {
-        auto value = constantTime->valueAt(0);
-        result = BaseVector::createConstant(
-            outputType, value, rows.size(), context.pool());
-      }
+      context.moveOrCopyResult(timeVector, rows, result);
       return;
     }
 
