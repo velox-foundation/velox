@@ -178,22 +178,24 @@ AbstractOperand* CompileState::fieldToOperand(Subfield& field, Scope* scope) {
     return markUse(op);
   }
 
+  // Walks down the projections. 'current' is the name of the column at the
+  // output of level 'i', after the renames of the levels above it.
   auto* name = &field.baseName();
+  Subfield* current = &field;
   VELOX_CHECK_EQ(topScopes_.size(), renames_.size());
   for (int32_t i = renames_.size() - 1; i >= 0; --i) {
-    auto* op = topScopes_[i].findValue(Value(&field));
-    if (op) {
-      return markUse(op);
+    auto* def = topScopes_[i].findValue(Value(current));
+    if (def) {
+      return markUse(def);
     }
     auto it = renames_[i].find(*name);
     if (it == renames_[i].end()) {
       VELOX_FAIL("Can't resolve {}", *name);
     }
     name = &it->second;
-    auto* temp = toSubfield(*name);
-    auto* def = topScopes_[i].findValue(Value(temp));
-    if (def) {
-      return markUse(def);
+    current = toSubfield(*name);
+    if (auto* renamed = topScopes_[i].findValue(Value(current))) {
+      return markUse(renamed);
     }
   }
   VELOX_FAIL("Unresolved {}", *name);
@@ -948,8 +950,31 @@ bool CompileState::tryPlanOperator(
     int32_t& nodeIndex,
     RowTypePtr& outputType) {
   auto& name = op->operatorType();
-  if (name == "Values" || name == "TableScan") {
+  if (auto* provider = dynamic_cast<WaveSourceProvider*>(op)) {
+    // A source whose batches come to the device, e.g. an exchange.
+    if (!segments_.empty()) {
+      return false;
+    }
+    outputType = driverFactory_.planNodes[nodeIndex]->outputType();
+    addSegment(BoundaryType::kSource, nullptr, outputType);
+    auto step = makeStep<ValuesStep>();
+    step->node = nullptr;
+    step->provider = provider;
+    step->providerNodeId = op->planNodeId();
+    step->providerType = outputType;
+    step->results = rowTypeToOperands(outputType);
+    segments_.back().steps.push_back(step);
+  } else if (name == "Values" || name == "TableScan") {
     auto node = driverFactory_.planNodes[nodeIndex];
+    // A scan column whose post processor Wave does not know stays on the
+    // CPU with its scan.
+    if (auto* scan = dynamic_cast<const core::TableScanNode*>(node.get())) {
+      for (const auto& [columnName, handle] : scan->assignments()) {
+        if (!columnTransform(*handle).has_value()) {
+          return false;
+        }
+      }
+    }
     outputType = driverFactory_.planNodes[nodeIndex]->outputType();
     addSegment(BoundaryType::kSource, node.get(), outputType);
     if (name == "TableScan") {
@@ -1945,7 +1970,10 @@ void CompileState::planSegment(
       if (dynamic_cast<const core::TableScanNode*>(node)) {
         candidate.currentBox->steps.push_back(segment.steps[0]);
         needNewKernel = true;
-      } else if (dynamic_cast<const core::ValuesNode*>(node)) {
+      } else if (
+          dynamic_cast<const core::ValuesNode*>(node) ||
+          (node == nullptr && !segment.steps.empty() &&
+           segment.steps[0]->kind() == StepKind::kValues)) {
         candidate.currentBox->steps.push_back(segment.steps[0]);
         needNewKernel = true;
       } else if (dynamic_cast<const core::AggregationNode*>(node)) {

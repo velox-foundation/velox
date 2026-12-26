@@ -46,6 +46,10 @@ class WaveHiveDataSource : public WaveDataSource {
 
   void setFromDataSource(std::shared_ptr<WaveDataSource> dataSource) override;
 
+  void setPadNullColumns(folly::F14FastSet<std::string> columns) override {
+    params_.padNullColumns = std::move(columns);
+  }
+
   int32_t canAdvance(WaveStream& stream) override;
 
   void schedule(WaveStream& stream, int32_t maxRows) override;

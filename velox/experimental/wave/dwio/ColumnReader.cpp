@@ -31,6 +31,8 @@ void ColumnReader::makeOp(
   // A column that is only filtered on has no operand and produces no values.
   if (hasOperand()) {
     op.waveVector = readStream->operandVector(operandId_, requestedType_);
+  } else if (mapStructFields() != nullptr) {
+    op.waveVector = readStream->mapVector(*this);
   }
 };
 

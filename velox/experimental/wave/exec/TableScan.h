@@ -57,6 +57,16 @@ class TableScan : public WaveSourceOperator {
         connector::ConnectorRegistry::tryGet(tableHandle_->connectorId());
     sharedState_ =
         SharedScanState::get(driverCtx_->task->taskId(), planNodeId_);
+    for (const auto& [name, handle] : columnHandles_) {
+      const auto transform = columnTransform(*handle);
+      VELOX_CHECK(
+          transform.has_value(),
+          "Unknown post processor of a scan column in Wave: {}",
+          name);
+      if (transform == ColumnTransform::kPadNullsToDefault) {
+        padNullColumns_.insert(handle->name());
+      }
+    }
   }
 
   std::vector<AdvanceResult> canAdvance(WaveStream& stream) override;
@@ -127,6 +137,9 @@ class TableScan : public WaveSourceOperator {
 
   // Shared with the TableScans of the other drivers of the scan.
   std::shared_ptr<SharedScanState> sharedState_;
+
+  // The columns with ColumnTransform::kPadNullsToDefault, by file column name.
+  folly::F14FastSet<std::string> padNullColumns_;
 
   int32_t maxPreloadedSplits_{0};
 

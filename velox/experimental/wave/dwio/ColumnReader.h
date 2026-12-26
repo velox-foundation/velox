@@ -17,6 +17,7 @@
 #pragma once
 
 #include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/TypeWithId.h"
@@ -27,6 +28,13 @@ namespace facebook::velox::wave {
 
 class ReadStream;
 class StructColumnReader;
+
+/// A key of a map that is read as a struct and the reader of the field of
+/// the key.
+struct MapStructField {
+  int64_t key;
+  const ColumnReader* reader;
+};
 
 /// dwio::SelectiveColumnReader for Wave. The readers of a tree depend on the
 /// file schema and the ScanSpec, not on the stripe. The data of a stripe is
@@ -44,6 +52,8 @@ class ColumnReader {
         fileType_(fileType),
         operandId_(operand ? operand->id : kNoOperand),
         formatIndex_(params.addSlot(fileType_, scanSpec, operandId_)),
+        padNulls_(
+            params.padNulls() && operand != nullptr && !params.isNested()),
         scanSpec_(&scanSpec) {}
 
   virtual ~ColumnReader() = default;
@@ -72,6 +82,21 @@ class ColumnReader {
   }
 
   bool hasNonNullFilter() const;
+
+  /// True if the nulls of the operand of 'this' are replaced by the default of
+  /// its type after the read: 0 or false, an empty array or map. The fields
+  /// of a struct encoded feature map get this, the null padding of a
+  /// ColumnTransform::kPadNullsToDefault column.
+  bool padNulls() const {
+    return padNulls_;
+  }
+
+  /// The fields of a map that is read as a struct if 'this' reads the map:
+  /// the map is read into a vector of the ReadStream, from which each field
+  /// gets the value of its key after the map is read. nullptr otherwise.
+  virtual const std::vector<MapStructField>* mapStructFields() const {
+    return nullptr;
+  }
 
   /// Id of the operand that 'this' produces, kNoOperand if none. The drivers
   /// of a scan give the operands of a column the same id, so that the drivers
@@ -103,6 +128,7 @@ class ColumnReader {
   std::shared_ptr<const dwio::common::TypeWithId> fileType_;
   const OperandId operandId_;
   const int32_t formatIndex_;
+  const bool padNulls_;
   // Specification of filters, value extraction, pruning etc. The
   // spec is assigned at construction and the contents may change at
   // run time based on adaptation. Owned by caller.
@@ -284,6 +310,16 @@ class ReadStream : public Executable {
   /// launch of 'this'.
   int32_t* allocateTotals(int32_t count);
 
+  /// Makes the elements of 'op' null without decoding them, for a column
+  /// with FormatData::nullBelowArray(). If 'isLengths', the arrays or maps
+  /// of 'op' are also empty. The fills run on the device before the next
+  /// nested launch.
+  void fillNullElements(const NestedOp& op, bool isLengths);
+
+  /// Returns the vector that 'reader', which reads a map that is read as a
+  /// struct, reads the map into. See ColumnReader::mapStructFields().
+  WaveVector* mapVector(const ColumnReader& reader);
+
   /// Returns 'bytes' of device memory for the prepare ops of the griddize of
   /// the stripe. The memory is in one buffer per stripe, sized by the
   /// auxBytes() of all FormatData, and lives as long as the stripe's
@@ -358,6 +394,46 @@ class ReadStream : public Executable {
   // Reads the elements of the arrays and maps that are not below an array or
   // map, level by level.
   void readNested(Stream* stream);
+
+  // Sizes the vectors of mapVector() for the rows of the batch. Call before
+  // anything writes them.
+  void sizeMapVectors();
+
+  // Replaces the nulls of the operands of the readers with padNulls() by the
+  // defaults of their types. Runs after the nested reads, on the rows that
+  // passed the filters.
+  void padNulls(Stream* stream);
+
+  // Writes the fields of the maps that are read as structs from the map
+  // vectors, after readNested() read the maps.
+  void fillMapStructs(Stream* stream);
+
+  // A map of a nesting level whose keys have a filter. The keys of all
+  // entries are read first, then the values of the passing entries.
+  struct FilteredMap {
+    const ColumnReader* reader;
+    WaveVector* map;
+    int32_t numRows;
+    // Element stream rows of all entries.
+    const int32_t* rows;
+    std::unique_ptr<WaveVector> allKeys;
+    int32_t* totals{nullptr};
+    int32_t* keptSizes{nullptr};
+    // The filter on the keys in the form of GpuDecode.
+    WaveFilterKind filterKind{WaveFilterKind::kAlwaysTrue};
+    WaveFilterBase filter{};
+  };
+
+  // Selects the entries of 'maps' whose keys pass the filters and adds the
+  // reads of their values to 'arrays' and 'programs_'.
+  void filterMapKeys(
+      std::vector<FilteredMap>& maps,
+      std::vector<NestedOp>& arrays,
+      Stream* stream);
+
+  // Sets the filter of 'step' to the filter on the keys of 'map'.
+  void
+  setMapKeyFilter(const ColumnReader& map, GpuDecode& step, Stream& stream);
 
   // Updates the device operands of the arrays and maps among the outputs
   // with their element vectors, which readNested() makes after makeControl()
@@ -447,6 +523,28 @@ class ReadStream : public Executable {
   // Element rows of arrays and maps. Live until the kernels that read them
   // complete.
   std::vector<WaveBufferPtr> nestedBuffers_;
+  // A fill of 'bytes' bytes at 'address' with 'value'.
+  struct Fill {
+    void* address;
+    int32_t value;
+    size_t bytes;
+  };
+  // Fills from fillNullElements() not yet enqueued.
+  std::vector<Fill> pendingFills_;
+  // Enqueues 'pendingFills_' on 'stream'.
+  void flushFills(Stream& stream);
+  // Keys of all entries of maps with filtered keys. Kept for the batch like
+  // 'nestedBuffers_'.
+  std::vector<std::unique_ptr<WaveVector>> filteredKeys_;
+
+  // The vectors of mapVector().
+  folly::F14FastMap<const ColumnReader*, std::unique_ptr<WaveVector>>
+      mapVectors_;
+
+  // Indices in 'output' of the fields of maps read as structs.
+  // fillMapStructs() may give them nulls, so their operands are refreshed
+  // with the nested ones.
+  folly::F14FastSet<int32_t> mapStructOutputs_;
 
   // Memory for allocateTotals(). Reused by each launch.
   std::vector<WaveBufferPtr> totalsBuffers_;

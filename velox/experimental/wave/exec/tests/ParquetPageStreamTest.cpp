@@ -14,14 +14,18 @@
  * limitations under the License.
  */
 
+#include <cuda_runtime.h> // @manual
 #include <folly/Varint.h>
 #include <folly/io/IOBufQueue.h>
 #include <gtest/gtest.h>
+#include <cstring>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
+#include "velox/experimental/wave/dwio/HostStripe.h"
+#include "velox/experimental/wave/dwio/parquet/ParquetDeviceRowGroup.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetFormatReader.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetPageStream.h"
 #include "velox/type/Filter.h"
@@ -427,6 +431,173 @@ TEST(ParquetPageStreamTest, truncatedLevels) {
       leaf, page, 2, common::CompressionKind_NONE, !kReadValues, *pool);
   VELOX_ASSERT_USER_THROW(
       makeDeviceLengths(array, leaf, chunk, 1), "Truncated Parquet levels");
+}
+
+bool hasCuda() {
+  int device;
+  return cudaGetDevice(&device) == cudaSuccess;
+}
+
+// Prepares 'chunk', the column chunk of 'column' with 'numEntries' entries
+// compressed with 'codec', as a row group on the device.
+ParquetDeviceRowGroup prepareChunkOnDevice(
+    const ParquetColumn& column,
+    const std::string& chunk,
+    int64_t numEntries,
+    bool readValues,
+    common::CompressionKind codec = common::CompressionKind_NONE) {
+  const auto size =
+      static_cast<int64_t>(chunk.size() + HostStripe::kStreamPadding);
+  auto pinned = getTransferArena().allocate<char>(size);
+  std::memset(pinned->as<char>(), 0, size);
+  std::memcpy(pinned->as<char>(), chunk.data(), chunk.size());
+  return prepareRowGroupOnDevice(
+      std::move(pinned),
+      size,
+      {{&column,
+        0,
+        static_cast<int64_t>(chunk.size()),
+        numEntries,
+        codec,
+        readValues}});
+}
+
+// The device finds the levels of a page v1 after their lengths and counts the
+// values. The lengths of the array above are made from the levels without
+// reading them on the host.
+TEST(ParquetPageStreamTest, deviceFindsLevelsOfPageV1) {
+  if (!hasCuda()) {
+    GTEST_SKIP() << "No CUDA detected";
+  }
+  const auto type = makeElementType(VARCHAR(), thrift::Type::BYTE_ARRAY);
+  ParquetColumn leaf;
+  leaf.type = &type;
+  const std::string values{"\x01\0\0\0a\x01\0\0\0b", 10};
+  const auto page = makeArrayPage(thrift::Encoding::PLAIN, values);
+  // The body has the u32 length and 2 bytes of each level run, then the
+  // values.
+  const int64_t body = static_cast<int64_t>(page.size()) - 12 - 10;
+  const auto device = prepareChunkOnDevice(leaf, page, 2, kReadValues);
+  ASSERT_EQ(device.policy, DeviceStripePolicy::kUncompressed);
+  ASSERT_EQ(device.chunks.size(), 1);
+  const auto& pages = device.chunks[0].pages;
+  ASSERT_EQ(pages.size(), 1);
+  EXPECT_FALSE(pages[0].levelsInBody);
+  EXPECT_EQ(pages[0].header.bodyOffset, body);
+  EXPECT_EQ(pages[0].repetitionBegin, body + 4);
+  EXPECT_EQ(pages[0].repetitionEnd, body + 6);
+  EXPECT_EQ(pages[0].definitionBegin, body + 10);
+  EXPECT_EQ(pages[0].definitionEnd, body + 12);
+  EXPECT_EQ(pages[0].valuesOffset, body + 12);
+  EXPECT_EQ(pages[0].pageEnd, static_cast<int64_t>(page.size()));
+  EXPECT_EQ(pages[0].numNonNulls, 2);
+
+  const auto chunk = makeCheckedDeviceChunk(
+      leaf, pages, device.chunks[0].size, 2, kReadValues);
+  EXPECT_TRUE(chunk.source.empty());
+  ASSERT_EQ(chunk.levels.size(), 1);
+  EXPECT_FALSE(chunk.levels[0].lengthPrefix);
+  ParquetColumn array;
+  array.elementDefine = 1;
+  array.elementRepeat = 1;
+  const auto lengths = makeDeviceLengths(array, leaf, chunk, 1);
+  EXPECT_TRUE(lengths.levelsOfLeaf);
+  EXPECT_TRUE(lengths.appended.empty());
+}
+
+TEST(ParquetPageStreamTest, deviceCountsNonNulls) {
+  if (!hasCuda()) {
+    GTEST_SKIP() << "No CUDA detected";
+  }
+  const auto type = makeLeafType(VARCHAR(), thrift::Type::BYTE_ARRAY, true);
+  ParquetColumn column;
+  column.type = &type;
+  // The first row is defined and the second is null.
+  const std::string levels{"\x03\x01", 2};
+  const std::string values{"\x01\0\0\0a", 5};
+  const std::string levelSize{"\x02\0\0\0", 4};
+  const auto page =
+      makeDataPage(thrift::Encoding::PLAIN, 2, levelSize + levels + values);
+  const auto device = prepareChunkOnDevice(column, page, 2, kReadValues);
+  EXPECT_EQ(device.chunks[0].pages[0].numNonNulls, 1);
+  EXPECT_NO_THROW(makeCheckedDeviceChunk(
+      column, device.chunks[0].pages, device.chunks[0].size, 2, kReadValues));
+}
+
+// Invalid pages and codecs that the device does not decompress reject the
+// row group. The host has no copy of it to read instead.
+TEST(ParquetPageStreamTest, deviceInvalidPages) {
+  if (!hasCuda()) {
+    GTEST_SKIP() << "No CUDA detected";
+  }
+  {
+    const auto type = makeLeafType(VARCHAR(), thrift::Type::BYTE_ARRAY);
+    ParquetColumn column;
+    column.type = &type;
+    const std::string body{"\x01\0\0\0ab", 6};
+    const auto page = makeDataPage(thrift::Encoding::PLAIN, 1, body);
+    VELOX_ASSERT_USER_THROW(
+        prepareChunkOnDevice(column, page, 1, kReadValues),
+        "Truncated or invalid Parquet values in column");
+    VELOX_ASSERT_THROW(
+        prepareChunkOnDevice(
+            column, page, 1, kReadValues, common::CompressionKind_SNAPPY),
+        "Parquet compression not decompressible on GPU: snappy");
+  }
+  {
+    const auto type = makeLeafType(INTEGER(), thrift::Type::INT32);
+    ParquetColumn column;
+    column.type = &type;
+    VELOX_ASSERT_USER_THROW(
+        prepareChunkOnDevice(column, makeDeltaPage(128, 2, 1), 1, kReadValues),
+        "Truncated or invalid Parquet values in column");
+    VELOX_ASSERT_USER_THROW(
+        prepareChunkOnDevice(column, std::string(32, '\xff'), 1, kReadValues),
+        "Invalid Parquet page header in column");
+  }
+  {
+    const auto type = makeElementType(INTEGER(), thrift::Type::INT32);
+    ParquetColumn leaf;
+    leaf.type = &type;
+    // The definition levels claim 3 bytes and the page has 2.
+    const std::string levelSize{"\x02\0\0\0", 4};
+    const std::string longLevelSize{"\x03\0\0\0", 4};
+    const auto page = makeDataPage(
+        thrift::Encoding::PLAIN,
+        2,
+        levelSize + "\x03\x02" + longLevelSize + "\x03\x03");
+    VELOX_ASSERT_USER_THROW(
+        prepareChunkOnDevice(leaf, page, 2, !kReadValues),
+        "Truncated or invalid Parquet levels in column");
+  }
+}
+
+// A chunk with more pages than the walk has room for is walked again.
+TEST(ParquetPageStreamTest, deviceWalkRetries) {
+  if (!hasCuda()) {
+    GTEST_SKIP() << "No CUDA detected";
+  }
+  const auto type = makeLeafType(INTEGER(), thrift::Type::INT32);
+  ParquetColumn column;
+  column.type = &type;
+  constexpr int32_t kNumPages = 100;
+  std::string chunk;
+  for (auto i = 0; i < kNumPages; ++i) {
+    chunk += makeDeltaPage(128, 1, 1);
+  }
+  auto& stats = parquetDeviceStats();
+  const int64_t retries = stats.numRetries;
+  const auto device =
+      prepareChunkOnDevice(column, chunk, kNumPages, kReadValues);
+  EXPECT_EQ(device.chunks[0].pages.size(), kNumPages);
+  EXPECT_EQ(stats.numRetries - retries, 1);
+  const auto deviceChunk = makeCheckedDeviceChunk(
+      column,
+      device.chunks[0].pages,
+      device.chunks[0].size,
+      kNumPages,
+      kReadValues);
+  EXPECT_EQ(deviceChunk.stream->chunks.size(), kNumPages);
 }
 } // namespace
 } // namespace facebook::velox::wave

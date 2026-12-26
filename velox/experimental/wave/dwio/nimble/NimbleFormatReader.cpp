@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <optional>
 
+#include <folly/Conv.h>
+
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/experimental/wave/dwio/StructColumnReader.h"
@@ -51,13 +53,26 @@ void NimbleFormatData::clear() {
 }
 
 void NimbleFormatData::encode(memory::MemoryPool& pool) {
+  if (data_->deviceRanges != nullptr) {
+    // The walk of the stripe on the device found the nodes. The stream has no
+    // bytes in host memory.
+    VELOX_CHECK_NOT_NULL(data_->encoded);
+    stream_ = *data_->encoded;
+    NimbleStream::finishDeviceTree(role_ == ColumnRole::kStructNulls, stream_);
+    relocateToDevice();
+    return;
+  }
   if (data_->encoded != nullptr) {
     // A stream made on the host for a column without a stream in the stripe.
     EncodedFormatData::encode(pool);
     return;
   }
   NimbleStream::parse(
-      data_->data, &pool, role_ == ColumnRole::kStructNulls, stream_);
+      data_->data,
+      &pool,
+      role_ == ColumnRole::kStructNulls,
+      stream_,
+      /*deferDecompression=*/false);
   if (stream_.decompressed.empty()) {
     return;
   }
@@ -78,56 +93,55 @@ void NimbleFormatData::encode(memory::MemoryPool& pool) {
                   0, withDecompressed_.size() - HostStripe::kStreamPadding)};
 }
 
-int64_t NimbleFormatData::sumOfLengths(memory::MemoryPool& pool) const {
-  VELOX_CHECK(role_ == ColumnRole::kLengths);
-  if (arrayLengths_ != nullptr) {
-    return static_cast<const NimbleFormatData&>(*arrayLengths_)
-        .sumOfLengths(pool);
-  }
-  if (!data_) {
-    return 0;
-  }
-  const std::string_view stream(data_->data.data(), stream_.streamSize);
-  nimble::EncodingFactory factory;
-  std::vector<uint32_t> lengths;
-  int64_t sum = 0;
-  int64_t offset = 0;
-  while (offset < stream.size()) {
-    const char* pos = stream.data() + offset;
-    const auto header = nimble::readChunkHeader(pos);
-    offset += nimble::kChunkHeaderSize;
-    auto encoding =
-        factory.create(pool, stream.substr(offset, header.length), nullptr);
-    lengths.resize(encoding->rowCount());
-    encoding->materialize(
-        static_cast<uint32_t>(lengths.size()), lengths.data());
-    for (auto length : lengths) {
-      sum += length;
+void NimbleFormatData::relocateToDevice() {
+  VELOX_CHECK(
+      stream_.decompressed.empty(),
+      "A stream decompressed on the device must have no host decompressed area");
+  const auto& ranges = *data_->deviceRanges;
+  VELOX_CHECK(!ranges.empty());
+  const auto base = reinterpret_cast<intptr_t>(
+      data_->stripeBuffers->deviceAddress(0) + data_->stripeOffset);
+  // An empty payload, e.g. of block metadata of one row, may end where a
+  // compressed payload starts and has its offset. It reads nothing.
+  std::vector<bool> referenced(ranges.size(), false);
+  for (auto& node : stream_.nodes) {
+    // The range that contains the offset. An offset at the end of the stream,
+    // e.g. of an empty payload, is in the last range.
+    auto it = std::upper_bound(
+        ranges.begin(),
+        ranges.end(),
+        node.dataOffset,
+        [](int64_t offset, const DeviceRange& range) {
+          return offset < range.streamOffset;
+        });
+    VELOX_CHECK(it != ranges.begin());
+    const auto index = it - ranges.begin() - 1;
+    const auto& range = ranges[index];
+    if (range.compressed) {
+      VELOX_CHECK_EQ(
+          node.dataOffset,
+          range.streamOffset,
+          "A node must refer to the start of a compressed payload");
+      referenced[index] = true;
     }
-    offset += header.length;
+    node.dataOffset = reinterpret_cast<intptr_t>(range.device) +
+        (node.dataOffset - range.streamOffset) - base;
   }
-  return sum;
-}
-
-int32_t NimbleFormatParams::rowBound(const FormatData* nestedLengths) {
-  if (!nestedLengths) {
-    return stripe_->numRows;
+  for (auto i = 0; i < ranges.size(); ++i) {
+    if (ranges[i].compressed) {
+      VELOX_CHECK(
+          referenced[i],
+          "A compressed payload found on the device has no node: {}",
+          ranges[i].streamOffset);
+    }
   }
-  auto [it, isNew] = numElements_.emplace(nestedLengths, 0);
-  if (isNew) {
-    it->second = static_cast<const NimbleFormatData*>(nestedLengths)
-                     ->sumOfLengths(pool());
-  }
-  VELOX_CHECK_LE(it->second, std::numeric_limits<int32_t>::max());
-  return static_cast<int32_t>(it->second);
 }
 
 StreamBytes NimbleFormatParams::nullStream(
     WaveDataType dataType,
-    bool isNulls,
-    const FormatData* nestedLengths) {
+    bool isNulls) {
   // A stream of 0 rows has no chunks. 1 row makes a chunk that is never read.
-  const int32_t numRows = std::max<int32_t>(1, rowBound(nestedLengths));
+  const int32_t numRows = std::max<int32_t>(1, stripe_->numRows);
   // The nodes read no bytes. The padding is readable.
   const auto& bytes = stripe_->nullStreams.emplace_back(
       static_cast<size_t>(HostStripe::kStreamPadding), '\0');
@@ -186,11 +200,14 @@ std::unique_ptr<FormatSlot> NimbleFormatParams::makeSlot(
   }
   const auto* filter = scanSpec.filter();
   if (slot->isNested) {
-    // Keys of maps are not null. Other filters below arrays and maps are not
-    // supported.
+    // Keys of maps are not null. A filter on the keys of a map removes the
+    // entries after the map is read (ReadStream::filterMapKeys()). Other
+    // filters below arrays and maps are not supported.
     VELOX_CHECK(
-        !filter || filter->kind() == common::FilterKind::kIsNotNull,
-        "Filters below arrays and maps are not supported in the Wave Nimble reader");
+        !filter || filter->kind() == common::FilterKind::kIsNotNull ||
+            scanSpec.fieldName() == common::ScanSpec::kMapKeysFieldName,
+        "Filters below arrays and maps are not supported in the Wave Nimble reader: {}",
+        filter ? filter->toString() : "");
     filter = nullptr;
   }
   slot->kind = static_cast<WaveTypeKind>(kind);
@@ -205,26 +222,27 @@ std::unique_ptr<FormatSlot> NimbleFormatParams::makeSlot(
 
 std::optional<StreamBytes> NimbleFormatParams::stripeStream(
     const NimbleSlot& slot,
-    const FormatData* nestedLengths) {
+    bool isNested) {
   std::optional<StreamBytes> stream;
   if (slot.streamId.has_value()) {
     stream = stripe_->stream(*slot.streamId);
   }
-  if (stream) {
+  if (stream || isNested) {
+    // A column below an array or map without a stream is null without a
+    // stream. See FormatData::nullBelowArray().
     return stream;
   }
   switch (slot.missing) {
     case NimbleSlot::Missing::kNoStream:
       return std::nullopt;
     case NimbleSlot::Missing::kNullStruct:
-      return nullStream(WaveDataType::kBool, true, nestedLengths);
+      return nullStream(WaveDataType::kBool, true);
     case NimbleSlot::Missing::kNullValues:
       return nullStream(
           slot.role == ColumnRole::kLengths
               ? WaveDataType::kUint32
               : EncodedStream::nullDataType(static_cast<TypeKind>(slot.kind)),
-          false,
-          nestedLengths);
+          false);
   }
   VELOX_UNREACHABLE();
 }
@@ -249,12 +267,20 @@ void NimbleFormatParams::bindSlot(
     arrayLengths = stripe_->stream(*nimbleSlot.arrayLengthsStreamId);
   }
   VELOX_CHECK_NOT_NULL(data);
-  static_cast<NimbleFormatData&>(*data).bind(
+  const bool isNested = nestedLengths != nullptr;
+  auto stream = stripeStream(nimbleSlot, isNested);
+  const bool nullBelowArray = isNested && !stream.has_value() &&
+      nimbleSlot.missing != NimbleSlot::Missing::kNoStream;
+  auto& nimbleData = static_cast<NimbleFormatData&>(*data);
+  nimbleData.bind(
       stripe_->numRows,
-      stripeStream(nimbleSlot, nestedLengths),
+      std::move(stream),
       std::move(levels),
       std::move(arrayLengths),
       pool());
+  if (nullBelowArray) {
+    nimbleData.setNullBelowArray();
+  }
 }
 
 namespace {
@@ -309,7 +335,13 @@ class NimbleStructColumnReader : public StructColumnReader {
       const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
       Path& path,
       const DefinesMap& defines) override {
-    return NimbleFormatReader::build(
+    // The fields of a top level column with null padding pad their nulls.
+    const bool padNulls =
+        isRoot_ && params_.padNullColumns().contains(childSpec.fieldName());
+    if (padNulls) {
+      params_.setPadNulls(true);
+    }
+    auto reader = NimbleFormatReader::build(
         requestedType,
         fileType,
         fileChildIdx < 0
@@ -319,6 +351,10 @@ class NimbleStructColumnReader : public StructColumnReader {
         childSpec,
         path,
         defines);
+    if (padNulls) {
+      params_.setPadNulls(false);
+    }
+    return reader;
   }
 
  private:
@@ -560,6 +596,186 @@ class NimbleRepeatedColumnReader : public RepeatedColumnReader {
   NimbleFormatParams& params_;
 };
 
+// Reads the keys and values of a map that is not a flat map into the map
+// vector of the ReadStream, for the fields of the map read as a struct. See
+// NimbleMapAsStructColumnReader.
+class NimbleMapReader : public RepeatedColumnReader {
+ public:
+  NimbleMapReader(
+      const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+      const nimble::Type& nimbleType,
+      NimbleFormatParams& params,
+      common::ScanSpec& scanSpec,
+      Path& path,
+      const DefinesMap& defines)
+      : RepeatedColumnReader(
+            fileType->type(),
+            fileType,
+            nullptr,
+            params,
+            scanSpec),
+        nimbleType_(nimbleType),
+        params_(params) {
+    addElements(params, scanSpec, path, defines);
+  }
+
+  const std::vector<MapStructField>* mapStructFields() const override {
+    return &fields_;
+  }
+
+  void setFields(std::vector<MapStructField> fields) {
+    fields_ = std::move(fields);
+  }
+
+ protected:
+  std::unique_ptr<ColumnReader> makeChild(
+      common::ScanSpec& childSpec,
+      int32_t fileChildIdx,
+      const TypePtr& requestedType,
+      const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+      Path& path,
+      const DefinesMap& defines) override {
+    const auto& map = nimbleType_.asMap();
+    return NimbleFormatReader::build(
+        requestedType,
+        fileType,
+        fileChildIdx == 0 ? map.keys().get() : map.values().get(),
+        params_,
+        childSpec,
+        path,
+        defines);
+  }
+
+ private:
+  const nimble::Type& nimbleType_;
+  NimbleFormatParams& params_;
+  std::vector<MapStructField> fields_;
+};
+
+// Reads a map that is not a flat map as the struct of some of its keys, like
+// a flat map as struct. A NimbleMapReader child reads the whole map. Each
+// field has the reader of a column that is not in the file, which makes the
+// operand of the field and decodes nulls. After the map is read, each field
+// gets the value of its key, see ReadStream::fillMapStructs(). The struct has
+// no nulls of its own: a field of a null map is null.
+class NimbleMapAsStructColumnReader : public StructColumnReader {
+ public:
+  NimbleMapAsStructColumnReader(
+      const TypePtr& requestedType,
+      const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+      const nimble::Type& nimbleType,
+      NimbleFormatParams& params,
+      common::ScanSpec& scanSpec,
+      Path& path,
+      const DefinesMap& defines)
+      : StructColumnReader(
+            requestedType,
+            fileType,
+            noWholeStruct(defines, path, params),
+            withoutNulls(params),
+            scanSpec,
+            false),
+        mapSpec_(makeMapSpec(*fileType->type())) {
+    params.setInMapStream(NimbleFormatParams::kNoInMap);
+    VELOX_CHECK(
+        scanSpec.isFlatMapAsStruct(),
+        "A map read as a struct must be a flat map as struct");
+    const auto& mapType = fileType->type()->asMap();
+    VELOX_CHECK(
+        mapType.keyType()->isTinyint() || mapType.keyType()->isSmallint() ||
+            mapType.keyType()->isInteger() || mapType.keyType()->isBigint(),
+        "A map read as a struct must have integer keys in the Wave Nimble reader: {}",
+        mapType.toString());
+    auto map = std::make_unique<NimbleMapReader>(
+        fileType, nimbleType, params, *mapSpec_, path, defines);
+    auto* mapReader = map.get();
+    addChild(std::move(map));
+    std::vector<MapStructField> fields;
+    const auto& requestedRow = requestedType->asRow();
+    const auto stableChildren = scanSpec.stableChildren();
+    for (const auto& childSpec : *stableChildren) {
+      const auto& name = childSpec->fieldName();
+      const auto childIdx = requestedRow.getChildIdxIfExists(name);
+      VELOX_CHECK(childIdx.has_value(), "No field {} in map as struct", name);
+      // The fields get their values after the filters have run.
+      if (childSpec->hasFilter()) {
+        VELOX_NYI(
+            "A filter on a field of a map read as a struct is not supported in the Wave Nimble reader: {}",
+            name);
+      }
+      const auto& fieldType = requestedRow.childAt(childIdx.value());
+      checkFieldType(*fieldType, *mapType.valueType());
+      const auto key = folly::tryTo<int64_t>(name);
+      VELOX_USER_CHECK(
+          key.hasValue(),
+          "A field of a map read as a struct must be an integer key: {}",
+          name);
+      path.push_back(std::make_unique<Subfield::NestedField>(name));
+      auto reader = NimbleFormatReader::build(
+          fieldType,
+          fileType->childAt(1),
+          nullptr,
+          params,
+          *childSpec,
+          path,
+          defines);
+      path.pop_back();
+      fields.push_back({key.value(), reader.get()});
+      addChild(std::move(reader));
+      childSpec->setSubscript(static_cast<int64_t>(children_.size()) - 1);
+    }
+    mapReader->setFields(std::move(fields));
+  }
+
+ private:
+  static AbstractOperand* noWholeStruct(
+      const DefinesMap& defines,
+      Path& path,
+      const NimbleFormatParams& params) {
+    if (structOperand(defines, path, false, params.isNested()) != nullptr) {
+      VELOX_NYI(
+          "Reading a map as a whole struct is not supported in the Wave Nimble reader");
+    }
+    return nullptr;
+  }
+
+  // The struct gets a slot without a stream: it has no nulls.
+  static NimbleFormatParams& withoutNulls(NimbleFormatParams& params) {
+    params.setInMapStream(NimbleFormatParams::kMissingKey);
+    return params;
+  }
+
+  static std::unique_ptr<common::ScanSpec> makeMapSpec(const Type& mapType) {
+    auto spec = std::make_unique<common::ScanSpec>("map");
+    spec->addFieldRecursively(
+        common::ScanSpec::kMapKeysFieldName, *mapType.childAt(0), 0);
+    spec->addFieldRecursively(
+        common::ScanSpec::kMapValuesFieldName, *mapType.childAt(1), 1);
+    return spec;
+  }
+
+  // Fields are copied from the values of the map, or for arrays and maps,
+  // refer to the elements of the values.
+  static void checkFieldType(const Type& fieldType, const Type& valueType) {
+    VELOX_CHECK(
+        fieldType.equivalent(valueType),
+        "A field of a map read as a struct must have the type of the values in the Wave Nimble reader: {} vs {}",
+        fieldType.toString(),
+        valueType.toString());
+    const bool supported = fieldType.isArray() || fieldType.isMap() ||
+        (fieldType.isPrimitiveType() && fieldType.isFixedWidth());
+    if (!supported) {
+      VELOX_NYI(
+          "Maps of {} read as structs are not supported in the Wave Nimble reader",
+          fieldType.toString());
+    }
+  }
+
+  // ScanSpec of the keys and values of the map, which the flat map as struct
+  // ScanSpec of the struct does not have.
+  std::unique_ptr<common::ScanSpec> mapSpec_;
+};
+
 } // namespace
 
 // static
@@ -612,10 +828,25 @@ std::unique_ptr<ColumnReader> NimbleFormatReader::build(
           defines,
           isRoot);
     case TypeKind::MAP:
+      if (nimbleType && nimbleType->isMap() && requestedType->isRow()) {
+        VELOX_CHECK(
+            !params.isNested(),
+            "Maps read as structs below arrays and maps are not supported in the Wave Nimble reader: {}",
+            scanSpec.fieldName());
+        return std::make_unique<NimbleMapAsStructColumnReader>(
+            requestedType,
+            fileType,
+            *nimbleType,
+            params,
+            scanSpec,
+            path,
+            defines);
+      }
       if (!nimbleType || nimbleType->isMap()) {
         VELOX_CHECK(
             requestedType->isMap(),
-            "Maps read as structs must be flat maps in the Wave Nimble reader");
+            "Maps read as structs must be flat maps in the Wave Nimble reader: {}",
+            scanSpec.fieldName());
         return std::make_unique<NimbleRepeatedColumnReader>(
             requestedType,
             fileType,
