@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <folly/Conv.h>
 #include <folly/Likely.h>
 #include <cmath>
 #include <cstddef>
@@ -43,6 +44,11 @@ namespace detail {
 //    - Empty path or path not starting with '$'.
 //    - Space between ($ or ]) and dot (e.g., "$ .a").
 //    - Space between [ and field name (e.g., "$[' a']").
+//    - Single-quoted field name in square brackets that is empty or contains
+//      a single quote (e.g., "$['']").
+//    - Unquoted square brackets that hold anything but digits, or an index
+//      that does not fit in int64_t (e.g., "$[]", "$[a]",
+//      "$[18446744073709551616]").
 //    - Consecutive dots (e.g., "$..a").
 //    - Dot at the end (e.g., "$.a. ").
 class JsonPathNormalizer {
@@ -121,20 +127,39 @@ class JsonPathNormalizer {
 
  private:
   // Spark's json path requires field name surrounded by single quotes if it is
-  // specified in "[]". But simdjson lib requires not. This method just removes
-  // such single quotes to adapt to simdjson lib, e.g., converts "['a']['b']" to
-  // "[a][b]".
+  // specified in "[]". But simdjson lib requires not. This method removes such
+  // single quotes to adapt to simdjson lib, e.g., converts "['a']['b']" to
+  // "[a][b]". It also validates every pair of square brackets as Spark does,
+  // and returns "-1" if a pair is not closed or holds an invalid name or index.
   std::string removeSingleQuotes(StringView jsonPath) {
     std::string result(jsonPath.data(), jsonPath.size());
     size_t pairEnd = 0;
     while (true) {
-      auto pairBegin = result.find("['", pairEnd);
+      auto pairBegin = result.find('[', pairEnd);
       if (pairBegin == std::string::npos) {
         break;
       }
       pairEnd = result.find(']', pairBegin);
-      // If expected pattern, like ['a'], is not found.
-      if (pairEnd == std::string::npos || result[pairEnd - 1] != '\'') {
+      if (pairEnd == std::string::npos) {
+        return "-1";
+      }
+      // As in Spark, a name in square brackets without quotes must be an array
+      // index that fits in a Long. simdjson wraps an index of 2^64 or more
+      // around to a valid array element.
+      if (result[pairBegin + 1] != '\'') {
+        const std::string_view index(
+            result.data() + pairBegin + 1, pairEnd - pairBegin - 1);
+        if (index.empty() ||
+            index.find_first_not_of("0123456789") != std::string_view::npos ||
+            folly::tryTo<int64_t>(index).hasError()) {
+          return "-1";
+        }
+        continue;
+      }
+      // If expected pattern, like ['a'], is not found. As in Spark, the name
+      // between the quotes must not be empty or contain a single quote.
+      if (pairEnd < pairBegin + 4 || result[pairEnd - 1] != '\'' ||
+          result.find('\'', pairBegin + 2) < pairEnd - 1) {
         return "-1";
       }
       result.erase(pairEnd - 1, 1);
