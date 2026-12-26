@@ -2909,6 +2909,48 @@ TEST_F(TestReader, readFlatMapsWithNullMaps) {
   }
 }
 
+TEST_F(TestReader, readFlatMapWithNullRowValues) {
+  const auto values = makeRowVector(
+      {
+          makeArrayVectorFromJson<int64_t>({"[10, 11]", "[]", "[20]", "[]"}),
+          makeMapVectorFromJson<int64_t, int64_t>(
+              {R"({"1": 10})", "{}", R"({"2": 20})", "{}"}),
+      },
+      [](auto row) { return row == 1 || row == 3; });
+  const auto input = makeNamedRowVector(
+      "a",
+      makeMapVector(
+          {0, 1, 2, 3}, makeFlatVector<int64_t>({1, 1, 1, 1}), values));
+
+  auto config = std::make_shared<dwrf::Config>();
+  config->set(dwrf::Config::FLATTEN_MAP, true);
+  config->set(dwrf::Config::MAP_FLAT_COLS, {0});
+  // A scan spec would select the selective reader instead.
+  auto [writer, reader] = createWriterReader(
+      {input}, nullptr, pool(), dataIoStats_, metadataIoStats_, config);
+  RowReaderOptions options;
+  options.setReturnFlatVector(true);
+  auto rowReader = reader->createRowReader(options);
+
+  VectorPtr result;
+  ASSERT_EQ(rowReader->next(input->size(), result), input->size());
+  const auto* maps = result->as<RowVector>()->childAt(0)->as<MapVector>();
+  ASSERT_NE(maps, nullptr);
+  const auto* resultValues = maps->mapValues()->as<RowVector>();
+  ASSERT_NE(resultValues, nullptr);
+  ASSERT_EQ(resultValues->size(), values->size());
+  const auto* arrays = resultValues->childAt(0)->as<ArrayVector>();
+  const auto* nestedMaps = resultValues->childAt(1)->as<MapVector>();
+  ASSERT_NE(arrays, nullptr);
+  ASSERT_NE(nestedMaps, nullptr);
+  ASSERT_EQ(arrays->size(), values->size());
+  ASSERT_EQ(nestedMaps->size(), values->size());
+  EXPECT_EQ(arrays->offsetAt(2), 2);
+  EXPECT_EQ(nestedMaps->offsetAt(2), 1);
+  assertEqualVectors(input, result);
+  result->validate();
+}
+
 TEST_F(TestReader, readFlatMapsAsFlatMaps) {
   auto testRoundTrip = [&](const FlatMapVectorPtr& flatMap) {
     auto input = makeRowVector({flatMap->toMapVector()});

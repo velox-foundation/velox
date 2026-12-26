@@ -675,19 +675,22 @@ void copyImpl<TypeKind::ROW>(
     const BaseVector& source,
     vector_size_t sourceIndex,
     vector_size_t count) {
-  if (copyNulls(target, targetIndex, source, sourceIndex, count) != count) {
-    auto& src = static_cast<const RowVector&>(source);
-    auto& tgt = static_cast<RowVector&>(target);
-    auto& rowType = static_cast<const RowType&>(*type);
-    for (size_t i = 0; i < src.childrenSize(); ++i) {
-      copy(
-          rowType.childAt(i),
-          *tgt.childAt(i),
-          targetIndex,
-          *src.childAt(i),
-          sourceIndex,
-          count);
-    }
+  copyNulls(target, targetIndex, source, sourceIndex, count);
+  if (count == 0) {
+    return;
+  }
+  const auto& sourceRow = static_cast<const RowVector&>(source);
+  auto& targetRow = static_cast<RowVector&>(target);
+  const auto& rowType = type->asRow();
+  // Even for null rows, later appends depend on the nested ARRAY/MAP offsets.
+  for (size_t i = 0; i < sourceRow.childrenSize(); ++i) {
+    copy(
+        rowType.childAt(i),
+        *targetRow.childAt(i),
+        targetIndex,
+        *sourceRow.childAt(i),
+        sourceIndex,
+        count);
   }
 }
 
@@ -939,19 +942,18 @@ void copyOneImpl<TypeKind::ROW>(
     vector_size_t targetIndex,
     const BaseVector& source,
     vector_size_t sourceIndex) {
-  // copy value if not null
-  if (!copyNull(target, targetIndex, source, sourceIndex)) {
-    auto& src = static_cast<const RowVector&>(source);
-    auto& tgt = static_cast<RowVector&>(target);
-    auto& rowType = static_cast<const RowType&>(*type);
-    for (size_t i = 0; i < src.childrenSize(); ++i) {
-      copyOne(
-          rowType.childAt(i),
-          *tgt.childAt(i),
-          targetIndex,
-          *src.childAt(i),
-          sourceIndex);
-    }
+  copyNull(target, targetIndex, source, sourceIndex);
+  const auto& sourceRow = static_cast<const RowVector&>(source);
+  auto& targetRow = static_cast<RowVector&>(target);
+  const auto& rowType = type->asRow();
+  // Even for null rows, later appends depend on the nested ARRAY/MAP offsets.
+  for (size_t i = 0; i < sourceRow.childrenSize(); ++i) {
+    copyOne(
+        rowType.childAt(i),
+        *targetRow.childAt(i),
+        targetIndex,
+        *sourceRow.childAt(i),
+        sourceIndex);
   }
 }
 
