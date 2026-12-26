@@ -16,6 +16,9 @@
 
 #include "velox/expression/fuzzer/FuzzerRunner.h"
 
+#include <folly/String.h>
+
+#include "velox/common/fuzzer/Utils.h"
 #include "velox/expression/fuzzer/ExpressionFuzzer.h"
 
 DEFINE_int32(steps, 10, "Number of expressions to generate and execute.");
@@ -81,6 +84,13 @@ DEFINE_bool(
     "leaving random gaps of unreferenced elements between containers, so that "
     "expressions which ignore offsets/sizes and read the raw elements buffer "
     "are caught.");
+
+DEFINE_string(
+    velox_fuzzer_string_encodings,
+    "ASCII",
+    "Comma-separated list of character encodings for generated strings. "
+    "Supported values: ASCII, UNICODE_CASE_SENSITIVE, EXTENDED_UNICODE, "
+    "MATHEMATICAL_SYMBOLS, ALPHABETIC, NUMERIC.");
 
 DEFINE_int32(
     max_expression_trees_per_step,
@@ -173,11 +183,40 @@ DEFINE_string(
 namespace facebook::velox::fuzzer {
 
 namespace {
+std::vector<UTF8CharList> getStringEncodings() {
+  static const std::unordered_map<std::string, UTF8CharList> kEncodings = {
+      {"ASCII", ASCII},
+      {"UNICODE_CASE_SENSITIVE", UNICODE_CASE_SENSITIVE},
+      {"EXTENDED_UNICODE", EXTENDED_UNICODE},
+      {"MATHEMATICAL_SYMBOLS", MATHEMATICAL_SYMBOLS},
+      {"ALPHABETIC", ALPHABETIC},
+      {"NUMERIC", NUMERIC}};
+
+  std::vector<std::string> encodingNames;
+  folly::split(',', FLAGS_velox_fuzzer_string_encodings, encodingNames);
+
+  std::vector<UTF8CharList> encodings;
+  encodings.reserve(encodingNames.size());
+  for (const auto& encodingName : encodingNames) {
+    const auto name = folly::trimWhitespace(encodingName).str();
+    const auto it = kEncodings.find(name);
+    VELOX_USER_CHECK(
+        it != kEncodings.end(),
+        "Unknown string encoding '{}'. Supported values are ASCII, "
+        "UNICODE_CASE_SENSITIVE, EXTENDED_UNICODE, MATHEMATICAL_SYMBOLS, "
+        "ALPHABETIC, and NUMERIC.",
+        name);
+    encodings.push_back(it->second);
+  }
+  return encodings;
+}
+
 VectorFuzzer::Options getVectorFuzzerOptions() {
   VectorFuzzer::Options opts;
   opts.vectorSize = FLAGS_batch_size;
   opts.stringVariableLength = true;
   opts.stringLength = 100;
+  opts.charEncodings = getStringEncodings();
   opts.nullRatio = FLAGS_null_ratio;
   opts.useRandomNullPattern = true;
   opts.fuzzNonContiguousElements = FLAGS_velox_fuzzer_non_contiguous_elements;

@@ -156,6 +156,8 @@ Expression Fuzzer supports a number of powerful command line arguments.
 
 * ``--velox_fuzzer_non_contiguous_elements``: Lay out array/map elements non-contiguously, leaving random gaps of unreferenced elements between containers, so that expressions/UDFs which ignore offsets/sizes and read the raw elements buffer are caught. Default is false.
 
+* ``--velox_fuzzer_string_encodings``: Comma-separated list of character encodings to use for generated strings. Supported values are ``ASCII``, ``UNICODE_CASE_SENSITIVE``, ``EXTENDED_UNICODE``, ``MATHEMATICAL_SYMBOLS``, ``ALPHABETIC``, and ``NUMERIC``. The default is ``ASCII``. For example, ``--velox_fuzzer_string_encodings=ASCII,UNICODE_CASE_SENSITIVE,EXTENDED_UNICODE,MATHEMATICAL_SYMBOLS`` enables the same encoding mix as the previous Unicode-string option.
+
 * ``--max_num_varargs``: The maximum number of variadic arguments fuzzer will generate for functions that accept variadic arguments. Fuzzer will generate up to max_num_varargs arguments for the variadic list in addition to the required arguments by the function. Default is 10.
 
 * ``--retry_with_try``: Retry failed expressions by wrapping it using a try() statement. Default is false.
