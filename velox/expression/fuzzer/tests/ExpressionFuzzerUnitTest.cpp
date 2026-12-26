@@ -16,6 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/core/Expressions.h"
+#include "velox/expression/FunctionSignature.h"
+#include "velox/expression/fuzzer/ArgValuesGenerators.h"
 #include "velox/expression/fuzzer/ExpressionFuzzer.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/types/QDigestRegistration.h"
@@ -145,6 +148,58 @@ TEST_F(ExpressionFuzzerUnitTest, reproduceExpressionWithSeed) {
   for (auto i = 0; i < 10; ++i) {
     VELOX_CHECK_EQ(firstGeneration[i], secondGeneration[i]);
   }
+}
+
+TEST_F(ExpressionFuzzerUnitTest, roundInLambda) {
+  // Use a distinct return type to select the lambda-taking call at the root.
+  const auto lambdaCallSignature =
+      exec::FunctionSignatureBuilder()
+          .returnType("boolean")
+          .argumentType("function(double, integer, double)")
+          .build();
+  const auto roundSignature = exec::FunctionSignatureBuilder()
+                                  .returnType("double")
+                                  .argumentType("double")
+                                  .argumentType("integer")
+                                  .build();
+  ExpressionFuzzer::Options options;
+  options.enableComplexTypes = true;
+  auto inputOptions = vectorfuzzer->getOptions();
+  inputOptions.nullRatio = 0;
+  vectorfuzzer->setOptions(inputOptions);
+  ExpressionFuzzer fuzzer{
+      {{"apply_lambda", {lambdaCallSignature.get()}},
+       {"round", {roundSignature.get()}}},
+      0,
+      vectorfuzzer,
+      options,
+      {},
+      {{"round", std::make_shared<RoundArgValuesGenerator>()}}};
+
+  const auto result = fuzzer.fuzzExpressions(ROW("result", BOOLEAN()));
+  ASSERT_EQ(result.expressions.size(), 1);
+  const auto& call = result.expressions.front();
+  ASSERT_EQ(call->inputs().size(), 1);
+  const auto lambda =
+      std::dynamic_pointer_cast<const core::LambdaTypedExpr>(call->inputs()[0]);
+  ASSERT_NE(lambda, nullptr);
+  ASSERT_EQ(lambda->signature()->size(), 2);
+  const auto round =
+      std::dynamic_pointer_cast<const core::CallTypedExpr>(lambda->body());
+  ASSERT_NE(round, nullptr);
+  EXPECT_EQ(round->name(), "round");
+  ASSERT_EQ(round->inputs().size(), 2);
+  const auto value =
+      std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(
+          round->inputs()[0]);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value->name(), lambda->signature()->nameOf(0));
+  const auto scale = std::dynamic_pointer_cast<const core::ConstantTypedExpr>(
+      round->inputs()[1]);
+  ASSERT_NE(scale, nullptr);
+  ASSERT_EQ(scale->type()->kind(), TypeKind::INTEGER);
+  ASSERT_FALSE(scale->value().isNull());
+  EXPECT_EQ(result.inputType->size(), 0);
 }
 
 TEST_F(ExpressionFuzzerUnitTest, exprBank) {
