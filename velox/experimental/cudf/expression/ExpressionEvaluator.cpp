@@ -22,6 +22,7 @@
 #include "velox/experimental/cudf/expression/DecimalExpressionKernels.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
+#include "velox/experimental/cudf/expression/InListFunction.h"
 #include "velox/experimental/cudf/expression/NullMask.h"
 
 #include "velox/common/base/Exceptions.h"
@@ -2974,6 +2975,11 @@ std::shared_ptr<CudfFunction> createCudfFunction(
   return nullptr;
 }
 
+bool useInListFunction(const core::CallTypedExpr& call) {
+  return getCudfFunctionRegistry().contains(call.name()) &&
+      InListFunction::canEvaluate(call);
+}
+
 bool registerBuiltinFunctions(const std::string& prefix) {
   using exec::FunctionSignatureBuilder;
 
@@ -2989,6 +2995,25 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .returnType("integer")
            .argumentType("array(any)")
            .build()});
+
+  // IN can be an unprefixed special form or a dialect function.
+  std::vector<std::string> inNames{"in"};
+  if (!prefix.empty()) {
+    inNames.push_back(prefix + "in");
+  }
+  registerCudfFunctions(
+      inNames,
+      [](const std::string&,
+         const core::TypedExprPtr& expr,
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
+        return std::make_shared<InListFunction>(expr, pool);
+      },
+      {},
+      /*overwrite=*/true,
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+        return InListFunction::canEvaluate(*expr);
+      });
 
   // Coalesce is special form and doesn't have a prefix in its name.
   registerCudfFunction(
