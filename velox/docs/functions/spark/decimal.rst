@@ -286,8 +286,9 @@ Decimal Special Forms
     The result precision and scale are decided with the precision and scale of input ``decimal`` and ``scale``.
     After rounding we may need one more digit in the integral part.
     If a negative scale causes the rounded value to exceed decimal precision
-    38, evaluation raises a user error regardless of ANSI mode. ``try`` catches
-    that error per row.
+    38, evaluation raises a user error with the error code
+    ``SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION`` regardless of ANSI
+    mode. ``try`` catches that error per row.
     A scale at or above the input scale returns the value unchanged. If the
     input scale minus the target scale is greater than 38, every non-null input
     rounds to zero. Dropping exactly 38 digits can still round away from zero

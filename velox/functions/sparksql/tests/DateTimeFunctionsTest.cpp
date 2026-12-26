@@ -932,11 +932,13 @@ TEST_F(DateTimeFunctionsTest, addMonths) {
   EXPECT_EQ(addMonths("2015-01-30", -2), parseDate("2014-11-30"));
   EXPECT_EQ(addMonths("2015-04-20", -24), parseDate("2013-04-20"));
 
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       addMonths("2023-07-10", kMin),
+      spark_error_code::kArithmeticOverflow,
       fmt::format("Integer overflow in add_months(2023-07-10, {})", kMin));
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       addMonths("2023-07-10", kMax),
+      spark_error_code::kArithmeticOverflow,
       fmt::format("Integer overflow in add_months(2023-07-10, {})", kMax));
 }
 

@@ -17,6 +17,7 @@
 #include "velox/functions/sparksql/specialforms/DecimalRound.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/HugeInt.h"
@@ -286,8 +287,9 @@ TEST_F(DecimalRoundTest, sharedExtremeScaleAndErrors) {
         {input},
         makeNullableFlatVector<int128_t>(test.expected, DECIMAL(38, 0)));
     if (test.overflows) {
-      VELOX_ASSERT_USER_THROW(
+      VELOX_ASSERT_USER_THROW_CODE(
           evaluate(call, makeRowVector({input})),
+          spark_error_code::kNumericValueOutOfRangeWithoutSuggestion,
           fmt::format("Decimal overflow in {}.", test.name));
     }
   }
@@ -389,10 +391,11 @@ TEST_F(DecimalRoundTest, directionalOverflowIsUserError) {
     const auto value = name == kCeilDecimal ? DecimalUtil::kLongDecimalMax
                                             : DecimalUtil::kLongDecimalMin;
     const auto input = makeRowVector({makeFlatVector<int128_t>({value}, type)});
-    VELOX_ASSERT_USER_THROW(
+    VELOX_ASSERT_USER_THROW_CODE(
         evaluate(
             createDecimalRounding(type, DECIMAL(38, 0), -1, false, name),
             input),
+        spark_error_code::kNumericValueOutOfRangeWithoutSuggestion,
         fmt::format("Decimal overflow in {}.", name));
   }
 }
@@ -415,8 +418,10 @@ TEST_F(DecimalRoundTest, roundNegativeScaleOverflow) {
       makeRowVector({makeFlatVector<int128_t>({maximum}, DECIMAL(38, 0))});
   const auto call =
       createDecimalRound(DECIMAL(38, 0), DECIMAL(38, 0), -1, false);
-  VELOX_ASSERT_USER_THROW(
-      evaluate(call, input), "Decimal overflow in decimal_round.");
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate(call, input),
+      spark_error_code::kNumericValueOutOfRangeWithoutSuggestion,
+      "Decimal overflow in decimal_round.");
 }
 
 TEST_F(DecimalRoundTest, roundMixedErrorsAndCoarseBoundary) {
