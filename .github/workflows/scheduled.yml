@@ -1204,7 +1204,7 @@ jobs:
                 --retry_with_try \
                 --enable_dereference \
                 --velox_fuzzer_enable_decimal_type \
-                --special_forms="and,or,cast,coalesce" \
+                --special_forms="and,or,cast,coalesce,concat_ws" \
                 --duration_sec $DURATION \
                 --minloglevel=0 \
                 --stderrthreshold=2 \
