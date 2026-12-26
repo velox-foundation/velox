@@ -87,11 +87,27 @@ class CaseExprBase : public SpecialForm {
   const bool hasElseClause_;
 
  private:
+  // True if a null subject cannot match any WHEN value.
+  virtual bool nullSubjectCannotMatch() const {
+    return false;
+  }
+
   size_t firstCaseInput() const {
     return hasSubject_ ? 1 : 0;
   }
 
   void computePropagatesNulls() override;
+
+  // Suppresses a subject error when all result clauses produce the same value.
+  void resolveSubjectErrors(
+      const EvalErrorsPtr& errors,
+      SelectivityVector& rows,
+      EvalCtx& context,
+      VectorPtr& result);
+
+  // Evaluates all result clauses for rows whose subject failed and removes
+  // rows whose possible values differ.
+  VectorPtr evalCommonValue(SelectivityVector& rows, EvalCtx& context);
 
   // Scratch buffer reused across calls by getFlatBool.
   BufferPtr tempValues_;

@@ -13,9 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/expression/CaseExprBase.h"
+#include <algorithm>
+
 #include "velox/expression/BooleanMix.h"
+#include "velox/expression/CaseExprBase.h"
 #include "velox/expression/FieldReference.h"
+#include "velox/expression/ScopedVarSetter.h"
 
 namespace facebook::velox::exec {
 namespace {
@@ -23,6 +26,15 @@ namespace {
 // Returns the number of WHEN, THEN and ELSE clauses.
 size_t numClauses(const std::vector<ExprPtr>& inputs, bool hasSubject) {
   return inputs.size() - (hasSubject ? 1 : 0);
+}
+
+template <typename TEval>
+EvalErrorsPtr
+evalCollectingErrors(EvalCtx& context, VectorPtr& result, TEval&& eval) {
+  ScopedVarSetter<EvalErrorsPtr> errorsSetter(context.errorsPtr(), nullptr);
+  ScopedVarSetter throwOnError(context.mutableThrowOnError(), false);
+  eval(result);
+  return std::move(*context.errorsPtr());
 }
 
 } // namespace
@@ -53,36 +65,63 @@ void CaseExprBase::evalSpecialForm(
   VectorPtr localResult;
   LocalSelectivityVector remainingRows(context, rows);
   LocalSelectivityVector thenRows(context);
+  LocalSelectivityVector nullSubjectRows(context);
 
   // Fix finalSelection at 'rows' unless already fixed by an outer expression.
   ScopedFinalSelectionSetter scopedFinalSelectionSetter(context, &rows);
 
   if (propagatesNulls_) {
-    // Rows where any field is null return null. Set these rows to null and
-    // deselect them before evaluating the conditions, so that the conditions
-    // can't fail on these rows. Null propagation is on only if all THEN and
-    // ELSE clauses access the same vectors, so loading lazy vectors here
-    // doesn't load extra vectors.
+    // Set rows with a null input field to null. Pruning is safe only when
+    // those rows are known to return null without a condition error.
+    // All result clauses use the same fields, so this doesn't load additional
+    // lazy fields.
     auto& remaining = *remainingRows.get();
     for (auto* field : distinctFields_) {
       context.ensureFieldLoaded(field->index(context), remaining);
       const auto& vector = context.getField(field->index(context));
       if (vector->mayHaveNulls()) {
         LocalDecodedVector decoded(context, *vector, remaining);
-        addNulls(remaining, decoded->nulls(&remaining), context, localResult);
-        remaining.deselectNulls(
-            decoded->nulls(&remaining), remaining.begin(), remaining.end());
+        if (const auto* nulls = decoded->nulls(&remaining)) {
+          addNulls(remaining, nulls, context, localResult);
+          remaining.deselectNulls(nulls, remaining.begin(), remaining.end());
+          remaining.updateBounds();
+          if (!remaining.hasSelections()) {
+            break;
+          }
+        }
       }
     }
   }
 
   VectorPtr subjectVector;
-  if (hasSubject_) {
-    subject()->eval(rows, context, subjectVector);
+  if (hasSubject_ && remainingRows->hasSelections()) {
+    auto subjectErrors =
+        evalCollectingErrors(context, subjectVector, [&](VectorPtr& result) {
+          subject()->eval(*remainingRows, context, result);
+        });
 
-    // Rows where the subject failed don't match any case.
     if (context.errors()) {
       context.deselectErrors(*remainingRows);
+      remainingRows->updateBounds();
+    }
+
+    if (subjectErrors) {
+      resolveSubjectErrors(subjectErrors, *remainingRows, context, localResult);
+    }
+
+    // Route null subjects straight to ELSE when equality propagates nulls.
+    if (remainingRows->hasSelections() && subjectVector->mayHaveNulls() &&
+        nullSubjectCannotMatch()) {
+      LocalDecodedVector decoded(context, *subjectVector, *remainingRows);
+      if (const auto* nulls = decoded->nulls(remainingRows.get())) {
+        auto* skippedRows = nullSubjectRows.get(*remainingRows);
+        skippedRows->deselectNonNulls(
+            nulls, skippedRows->begin(), skippedRows->end());
+        skippedRows->updateBounds();
+        if (skippedRows->hasSelections()) {
+          remainingRows->deselect(*skippedRows);
+        }
+      }
     }
   }
 
@@ -142,6 +181,10 @@ void CaseExprBase::evalSpecialForm(
   }
 
   // Evaluate the ELSE clause on rows that match no case.
+  if (const auto* skippedRows = nullSubjectRows.get();
+      skippedRows && skippedRows->hasSelections()) {
+    remainingRows->select(*skippedRows);
+  }
   if (remainingRows->hasSelections()) {
     if (hasElseClause_) {
       elseClause()->eval(*remainingRows, context, localResult);
@@ -172,13 +215,101 @@ void CaseExprBase::evalSpecialForm(
   context.moveOrCopyResult(localResult, rows, finalResult);
 }
 
+void CaseExprBase::resolveSubjectErrors(
+    const EvalErrorsPtr& errors,
+    SelectivityVector& rows,
+    EvalCtx& context,
+    VectorPtr& result) {
+  const auto end = std::min(errors->size(), rows.end());
+  if (rows.begin() >= end) {
+    return;
+  }
+  LocalSelectivityVector errorRows(context);
+  errorRows.get(rows.end(), false);
+  bits::andBits(
+      errorRows->asMutableRange().bits(),
+      rows.asRange().bits(),
+      errors->errorFlags(),
+      rows.begin(),
+      end);
+  errorRows->updateBounds();
+  if (!errorRows->hasSelections()) {
+    return;
+  }
+  rows.deselect(*errorRows);
+
+  if (type()->isComparable()) {
+    LocalSelectivityVector agreedRows(context, *errorRows);
+    auto value = evalCommonValue(*agreedRows, context);
+    if (agreedRows->hasSelections()) {
+      context.moveOrCopyResult(value, *agreedRows, result);
+      errorRows->deselect(*agreedRows);
+      if (!errorRows->hasSelections()) {
+        return;
+      }
+    }
+  }
+
+  if (context.throwOnError()) {
+    errors->throwFirstError(*errorRows);
+  }
+  context.addErrors(*errorRows, errors, *context.errorsPtr());
+}
+
+VectorPtr CaseExprBase::evalCommonValue(
+    SelectivityVector& rows,
+    EvalCtx& context) {
+  ScopedVarSetter throwOnError(context.mutableThrowOnError(), false);
+  ScopedVarSetter captureErrorDetails(
+      context.mutableCaptureErrorDetails(), false);
+  ScopedThreadSkipErrorDetails skipErrorDetails(true);
+  ScopedVarSetter<EvalErrorsPtr> errorsSetter(context.errorsPtr(), nullptr);
+
+  auto evalValue =
+      [&](size_t index, const SelectivityVector& valueRows, VectorPtr& result) {
+        context.errorsPtr()->reset();
+        if (index < numCases_) {
+          thenClause(index)->eval(valueRows, context, result);
+        } else if (hasElseClause_) {
+          elseClause()->eval(valueRows, context, result);
+        } else {
+          result = BaseVector::createNullConstant(
+              type(), valueRows.end(), context.pool());
+        }
+      };
+
+  VectorPtr value;
+  evalValue(0, rows, value);
+  context.deselectErrors(rows);
+  if (value == nullptr) {
+    rows.clearAll();
+  }
+
+  LocalSelectivityVector compareRows(context);
+  for (size_t i = 1; i <= numCases_ && rows.hasSelections(); ++i) {
+    compareRows.get(rows);
+    VectorPtr other;
+    evalValue(i, *compareRows, other);
+    const auto* errors = context.errors();
+    compareRows->applyToSelected([&](auto row) {
+      if (other == nullptr || (errors && errors->hasErrorAt(row)) ||
+          !value->equalValueAt(other.get(), row, row)) {
+        rows.setValid(row, false);
+      }
+    });
+    rows.updateBounds();
+  }
+  return value;
+}
+
 void CaseExprBase::computePropagatesNulls() {
   // Propagates nulls when all of the following conditions are met:
   // - All THEN clauses and the optional ELSE clause propagate nulls.
   // - All THEN clauses and the optional ELSE clause use the same fields.
-  // - The subject and all WHEN clauses use a subset of these fields.
-  // A null in any of these fields then makes every THEN and ELSE clause
-  // return null, whichever case the row matches.
+  // - The subject and all WHEN clauses are literal constants or propagate
+  //   nulls from the same fields, unless a simple CASE subject propagates
+  //   nulls from those fields and all WHEN clauses use only those fields.
+  //   A null subject skips WHEN-value evaluation.
   propagatesNulls_ = false;
 
   const auto& fields = thenClause(0)->distinctFields();
@@ -186,20 +317,26 @@ void CaseExprBase::computePropagatesNulls() {
     return clause->propagatesNulls() &&
         Expr::isSameFields(fields, clause->distinctFields());
   };
+  // Subset-field conditions may still fail when an unrelated result field is
+  // null. Without no-throw metadata, conservatively keep null pruning off.
+  auto canPruneForCondition = [&](const ExprPtr& clause) {
+    return clause->isConstant() || propagatesNullsOfFields(clause);
+  };
+  if (hasSubject_ && !canPruneForCondition(subject())) {
+    return;
+  }
 
+  const bool nullSubjectSkipsConditions = hasSubject_ &&
+      nullSubjectCannotMatch() && propagatesNullsOfFields(subject()) &&
+      Expr::isSameFields(fields, distinctFields_);
   for (size_t i = 0; i < numCases_; ++i) {
     if (!propagatesNullsOfFields(thenClause(i)) ||
-        !Expr::isSubsetOfFields(whenClause(i)->distinctFields(), fields)) {
+        (!nullSubjectSkipsConditions && !canPruneForCondition(whenClause(i)))) {
       return;
     }
   }
 
   if (hasElseClause_ && !propagatesNullsOfFields(elseClause())) {
-    return;
-  }
-
-  if (hasSubject_ &&
-      !Expr::isSubsetOfFields(subject()->distinctFields(), fields)) {
     return;
   }
 

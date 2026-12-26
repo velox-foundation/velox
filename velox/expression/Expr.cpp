@@ -194,18 +194,6 @@ bool Expr::isSameFields(
       });
 }
 
-bool Expr::isSubsetOfFields(
-    const std::vector<FieldReference*>& subset,
-    const std::vector<FieldReference*>& superset) {
-  if (subset.size() > superset.size()) {
-    return false;
-  }
-  return std::all_of(
-      subset.begin(), subset.end(), [&superset](const auto& field) {
-        return isMember(superset, *field);
-      });
-}
-
 // static
 bool Expr::allSupportFlatNoNullsFastPath(
     const std::vector<std::shared_ptr<Expr>>& exprs) {
