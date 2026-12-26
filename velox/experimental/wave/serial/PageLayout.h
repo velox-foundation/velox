@@ -103,6 +103,11 @@ struct SerializedPage {
   }
 
   int32_t numRows() const;
+  /// Bytes of the rows of the page with 'layout': the fixed part's share of
+  /// the rows plus the used bytes of the heap chunks.
+  int64_t numBytes(const PageLayout& layout) const;
+  /// Used bytes of heap chunk 'index'.
+  uint32_t chunkFill(int32_t index) const;
 
   /// Number of entries in the segment table, including unused ones with 0
   /// rows.

@@ -159,6 +159,11 @@ class WaveVector {
     return static_cast<int32_t>(children_.size());
   }
 
+  /// Returns the children and leaves 'this' without children.
+  std::vector<std::unique_ptr<WaveVector>> takeChildren() {
+    return std::exchange(children_, {});
+  }
+
   /// Sets the elements of an array, the keys and values of a map or the
   /// fields of a struct.
   void setChildren(std::vector<std::unique_ptr<WaveVector>> children) {
