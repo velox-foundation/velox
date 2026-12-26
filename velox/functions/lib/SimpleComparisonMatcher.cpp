@@ -15,13 +15,104 @@
  */
 
 #include "velox/functions/lib/SimpleComparisonMatcher.h"
+
 #include "velox/expression/ExprConstants.h"
+#include "velox/functions/FunctionRegistry.h"
 
 namespace facebook::velox::functions {
+namespace {
+
+bool findComparatorInput(
+    const core::TypedExprPtr& expr,
+    const std::string& leftName,
+    const std::string& rightName,
+    core::FieldAccessTypedExprPtr& input) {
+  if (const auto* lambda =
+          dynamic_cast<const core::LambdaTypedExpr*>(expr.get())) {
+    // Renaming a comparator parameter must not bind it to a nested lambda.
+    for (const auto& name : lambda->signature()->names()) {
+      if (name == leftName || name == rightName) {
+        return false;
+      }
+    }
+    return findComparatorInput(lambda->body(), leftName, rightName, input);
+  }
+
+  if (const auto field =
+          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(expr);
+      field && field->isInputColumn()) {
+    if (field->name() == leftName || field->name() == rightName) {
+      if (input && input->name() != field->name()) {
+        return false;
+      }
+      input = field;
+    }
+    return true;
+  }
+
+  for (const auto& child : expr->inputs()) {
+    if (!findComparatorInput(child, leftName, rightName, input)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool isDeterministicTransform(const core::TypedExprPtr& expr) {
+  if (const auto* lambda =
+          dynamic_cast<const core::LambdaTypedExpr*>(expr.get())) {
+    return isDeterministicTransform(lambda->body());
+  }
+  if (const auto* call = dynamic_cast<const core::CallTypedExpr*>(expr.get());
+      call && !velox::isDeterministic(call->name()).value_or(false)) {
+    return false;
+  }
+  for (const auto& child : expr->inputs()) {
+    if (!isDeterministicTransform(child)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Matches an operand that uses one comparator parameter and may use captures.
+class ComparatorOperandMatcher : public Matcher {
+ public:
+  ComparatorOperandMatcher(
+      const std::string& leftName,
+      const std::string& rightName,
+      core::TypedExprPtr& operand,
+      core::FieldAccessTypedExprPtr& input)
+      : leftName_{leftName},
+        rightName_{rightName},
+        operand_{operand},
+        input_{input} {}
+
+  bool match(const core::TypedExprPtr& expr) override {
+    core::FieldAccessTypedExprPtr input;
+    if (!findComparatorInput(expr, leftName_, rightName_, input) || !input) {
+      return false;
+    }
+    operand_ = expr;
+    input_ = std::move(input);
+    return true;
+  }
+
+ private:
+  const std::string& leftName_;
+  const std::string& rightName_;
+  core::TypedExprPtr& operand_;
+  core::FieldAccessTypedExprPtr& input_;
+};
+
+} // namespace
 
 bool Matcher::allMatch(
     const std::vector<core::TypedExprPtr>& exprs,
     std::vector<std::shared_ptr<Matcher>>& matchers) {
+  if (exprs.size() != matchers.size()) {
+    return false;
+  }
   for (auto i = 0; i < exprs.size(); ++i) {
     if (!matchers[i]->match(exprs[i])) {
       return false;
@@ -51,36 +142,6 @@ bool ComparisonMatcher::match(const core::TypedExprPtr& expr) {
     }
   }
   return false;
-}
-
-bool AnySingleInputMatcher::match(const core::TypedExprPtr& expr) {
-  // Check if 'expr' depends on a single column.
-  std::unordered_set<core::FieldAccessTypedExprPtr> inputs;
-  collectInputs(expr, inputs);
-
-  if (inputs.size() == 1) {
-    *expr_ = expr;
-    *input_ = *inputs.begin();
-    return true;
-  }
-
-  return false;
-}
-
-void AnySingleInputMatcher::collectInputs(
-    const core::TypedExprPtr& expr,
-    std::unordered_set<core::FieldAccessTypedExprPtr>& inputs) {
-  if (auto field =
-          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(expr)) {
-    if (field->isInputColumn()) {
-      inputs.insert(field);
-      return;
-    }
-  }
-
-  for (const auto& input : expr->inputs()) {
-    collectInputs(input, inputs);
-  }
 }
 
 bool ComparisonConstantMatcher::match(const core::TypedExprPtr& expr) {
@@ -139,6 +200,20 @@ bool SimpleComparisonChecker::isLessThen(
 std::optional<SimpleComparison> SimpleComparisonChecker::isSimpleComparison(
     const std::string& prefix,
     const core::LambdaTypedExpr& expr) {
+  if (expr.signature()->size() != 2) {
+    return std::nullopt;
+  }
+  const auto& leftName = expr.signature()->nameOf(0);
+  const auto& rightName = expr.signature()->nameOf(1);
+  if (leftName == rightName) {
+    return std::nullopt;
+  }
+  const auto operandMatcher = [&](core::TypedExprPtr& operand,
+                                  core::FieldAccessTypedExprPtr& input) {
+    return std::make_shared<ComparatorOperandMatcher>(
+        leftName, rightName, operand, input);
+  };
+
   // First, check the shape of the expression.
   // if (x(a) < y(b), c1, if (u(c) > v(d), c2, c3))
   core::FieldAccessTypedExprPtr a, b, c, d;
@@ -147,11 +222,10 @@ std::optional<SimpleComparison> SimpleComparisonChecker::isSimpleComparison(
   int64_t c1, c2, c3;
 
   auto matcher = ifelse(
-      comparison(prefix, anySingleInput(&x, &a), anySingleInput(&y, &b), &op1),
+      comparison(prefix, operandMatcher(x, a), operandMatcher(y, b), &op1),
       comparisonConstant(&c1),
       ifelse(
-          comparison(
-              prefix, anySingleInput(&u, &c), anySingleInput(&v, &d), &op2),
+          comparison(prefix, operandMatcher(u, c), operandMatcher(v, d), &op2),
           comparisonConstant(&c2),
           comparisonConstant(&c3)));
 
@@ -159,8 +233,7 @@ std::optional<SimpleComparison> SimpleComparisonChecker::isSimpleComparison(
     return std::nullopt;
   }
 
-  // Verify that a != b, c != d.
-  if (a == b || c == d) {
+  if (a->name() == b->name() || c->name() == d->name()) {
     return std::nullopt;
   }
 
@@ -195,22 +268,23 @@ std::optional<SimpleComparison> SimpleComparisonChecker::isSimpleComparison(
     return std::nullopt;
   }
 
-  const auto left = expr.signature()->nameOf(0);
-
-  const auto transform = a->name() == left ? x : y;
+  const auto& transform = a->name() == leftName ? x : y;
+  if (!isDeterministicTransform(transform)) {
+    return std::nullopt;
+  }
 
   if (op1 == eq) {
     // if (x(a) = y(b), 0,...)
-    return {{transform, isLessThen(prefix, op2, c, c2, left)}};
+    return {{transform, isLessThen(prefix, op2, c, c2, leftName)}};
   }
 
   if (op2 == eq) {
-    return {{transform, isLessThen(prefix, op1, a, c1, left)}};
+    return {{transform, isLessThen(prefix, op1, a, c1, leftName)}};
   }
 
   // Make sure op1 and op2 are aligned.
-  auto b1 = isLessThen(prefix, op1, a, c1, left);
-  auto b2 = isLessThen(prefix, op2, c, c2, left);
+  auto b1 = isLessThen(prefix, op1, a, c1, leftName);
+  auto b2 = isLessThen(prefix, op2, c, c2, leftName);
   if (b1 != b2) {
     return std::nullopt;
   }

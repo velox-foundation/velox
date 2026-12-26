@@ -612,6 +612,20 @@ TEST_F(ArraySortTest, unsupporteLambda) {
       "array_sort with comparator lambda that cannot be rewritten into a transform is not supported");
 }
 
+TEST_F(ArraySortTest, capturedComparator) {
+  const auto input = makeRowVector({
+      makeArrayVector<int32_t>({{3, 1, 2}, {3, 1, 2}}),
+      makeArrayVector<int32_t>({{1}, {-1}}),
+  });
+  const auto expected = makeArrayVector<int32_t>({{1, 2, 3}, {3, 2, 1}});
+  const auto comparator = fmt::format(
+      "array_sort(c0, (x, y) -> if({0} < {1}, -1, if({0} > {1}, 1, 0)))",
+      "element_at(transform(c1, w -> w * x), 1)",
+      "element_at(transform(c1, w -> w * y), 1)");
+
+  assertEqualVectors(expected, evaluate(comparator, input));
+}
+
 TEST_F(ArraySortTest, failOnMapTypeSort) {
   static const std::string kErrorMessage =
       "Scalar function signature is not supported";

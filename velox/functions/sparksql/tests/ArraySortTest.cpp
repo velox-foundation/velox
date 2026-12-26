@@ -213,6 +213,21 @@ TEST_F(ArraySortTest, lambda) {
       sortedDesc);
 }
 
+TEST_F(ArraySortTest, capturedComparator) {
+  const auto input = makeRowVector({
+      makeArrayVector<int32_t>({{3, 1, 2}, {3, 1, 2}}),
+      makeFlatVector<int32_t>({1, -1}),
+  });
+  const auto expected = makeArrayVector<int32_t>({{1, 2, 3}, {3, 2, 1}});
+  const auto comparator = fmt::format(
+      "array_sort(c0, (x, y) -> if(lessthan({0}, {1}), -1, "
+      "if(greaterthan({0}, {1}), 1, 0)))",
+      "multiply(x, c1)",
+      "multiply(y, c1)");
+
+  assertEqualVectors(expected, evaluate(comparator, input));
+}
+
 TEST_F(ArraySortTest, unsupporteLambda) {
   auto data = makeRowVector({
       makeNullableArrayVector(intInput<int32_t>()),

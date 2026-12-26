@@ -143,5 +143,45 @@ TEST_F(SimpleComparisonMatcherTest, basic) {
   testMatcher("x.f + y.f", std::nullopt);
 }
 
+TEST_F(SimpleComparisonMatcherTest, transformSafety) {
+  const auto inputType = ROW({
+      {"a", ARRAY(INTEGER())},
+      {"scale", INTEGER()},
+      {"other_scale", INTEGER()},
+      {"weights", ARRAY(INTEGER())},
+  });
+  SimpleComparisonChecker checker;
+  const auto matches = [&](const std::string& comparator) {
+    auto parsed = parseExpression(
+        fmt::format("array_sort(a, (x, y) -> {})", comparator), inputType);
+    const auto* lambda =
+        parsed->inputs()[1]->asUnchecked<core::LambdaTypedExpr>();
+    return checker.isSimpleComparison(prefix_, *lambda).has_value();
+  };
+  const auto checkTransforms =
+      [&](const std::string& left, const std::string& right, bool expected) {
+        SCOPED_TRACE(fmt::format("{} versus {}", left, right));
+        EXPECT_EQ(
+            expected,
+            matches(
+                fmt::format(
+                    "if({0} < {1}, -1, if({0} > {1}, 1, 0))", left, right)));
+      };
+
+  checkTransforms("x * scale", "y * scale", true);
+  checkTransforms("x * scale", "y * other_scale", false);
+  checkTransforms("x + y", "y + x", false);
+  checkTransforms("scale", "other_scale", false);
+  checkTransforms("x + random()", "y + random()", false);
+  checkTransforms(
+      "element_at(transform(weights, w -> w * x), 1)",
+      "element_at(transform(weights, w -> w * y), 1)",
+      true);
+  checkTransforms(
+      "x + element_at(transform(weights, y -> y), 1)",
+      "y + element_at(transform(weights, y -> y), 1)",
+      false);
+}
+
 } // namespace
 } // namespace facebook::velox::functions::prestosql
