@@ -307,7 +307,8 @@ These stats are reported only by Merge operator
 
 PythonCall
 ----------
-These stats are reported only by PythonCall operator.
+These stats are reported only by PythonCall operator. The worker process's CPU
+time and the wall time it was busy are in the operator's background timing.
 
 .. list-table::
    :widths: 50 25 50
@@ -326,9 +327,6 @@ These stats are reported only by PythonCall operator.
    * - pythonFunctionWallNanos
      - nanos
      - The time the worker spent in the functions, per batch.
-   * - pythonWorkerCpuNanos
-     - nanos
-     - The CPU time of the worker process, user and system.
    * - pythonWorkerPeakMemoryBytes
      - bytes
      - The peak resident memory of the worker process.
