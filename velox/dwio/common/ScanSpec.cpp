@@ -666,6 +666,9 @@ void ScanSpec::applyFilter(
   if (vector.encoding() == VectorEncoding::Simple::ROW) {
     auto rowVector = vector.asUnchecked<RowVector>();
     for (int i = 0; i < rowType.size(); ++i) {
+      if (rowVector->childAt(i) == nullptr) {
+        continue;
+      }
       if (auto* child = childByName(rowType.nameOf(i))) {
         child->applyFilter(*rowVector->childAt(i), size, result);
       }
@@ -675,6 +678,9 @@ void ScanSpec::applyFilter(
     auto rowVector = decoded.base()->asUnchecked<RowVector>();
 
     for (int i = 0; i < rowType.size(); ++i) {
+      if (rowVector->childAt(i) == nullptr) {
+        continue;
+      }
       if (auto* child = childByName(rowType.nameOf(i))) {
         child->applyFilter(
             *(decoded.wrap(

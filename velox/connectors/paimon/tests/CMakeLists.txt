@@ -193,7 +193,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
       velox_paimon_connector
       velox_hive_connector
       velox_exec_test_lib
-      nimble_velox_selective
+      nimble_velox_reader_factory
       velox_dwio_orc_reader
       velox_type_fbhive
       velox_encode

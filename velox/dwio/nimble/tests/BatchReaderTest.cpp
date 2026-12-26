@@ -68,6 +68,7 @@
 #include "velox/dwio/nimble/tests/SharedDictionaryTestUtils.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/type/CppToType.h"
+#include "velox/type/Filter.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
@@ -75,6 +76,7 @@
 #include "velox/vector/NullsBuilder.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
+#include "velox/vector/tests/utils/VectorTestBase.h"
 
 using namespace facebook;
 
@@ -9546,6 +9548,306 @@ TEST_P(BatchReaderTest, requireFieldIds) {
         "File schema must match the table schema by field ID: "
         "<InMemoryReadFile>");
   }
+}
+
+namespace {
+
+std::unique_ptr<velox::dwio::common::Reader> createNameMappingReader(
+    const std::shared_ptr<velox::ReadFile>& file,
+    const velox::RowTypePtr& requestedType,
+    const std::shared_ptr<velox::common::ScanSpec>& scanSpec,
+    velox::memory::MemoryPool& pool) {
+  velox::dwio::common::ReaderOptions options(&pool, scanSpec);
+  options.setFileSchema(requestedType);
+  options.setColumnMappingMode(velox::dwio::common::ColumnMappingMode::kName);
+  return velox::nimble::detail::createBatchReader(options, file, {});
+}
+
+} // namespace
+
+TEST_P(BatchReaderTest, nameMapping) {
+  facebook::velox::test::VectorMaker vectorMaker(leafPool_.get());
+  const auto structs = vectorMaker.rowVector(
+      {"x", "y", "nested"},
+      {vectorMaker.flatVector<int64_t>({3, 4}),
+       vectorMaker.flatVector<int64_t>({5, 6}),
+       vectorMaker.rowVector(
+           {"a", "b"},
+           {vectorMaker.flatVector<int64_t>({31, 32}),
+            vectorMaker.flatVector<int64_t>({41, 42})})});
+  structs->setNull(1, true);
+  const auto file = std::make_shared<
+      velox::InMemoryReadFile>(nimble::test::createNimbleFile(
+      *rootPool_,
+      vectorMaker.rowVector(
+          {"_KEY_id", "_SEQUENCE_NUMBER", "_VALUE_KIND", "id", "s", "value"},
+          {vectorMaker.flatVector<int64_t>({11, 12}),
+           vectorMaker.flatVector<int64_t>({21, 22}),
+           vectorMaker.flatVector<int8_t>({0, 3}),
+           vectorMaker.flatVector<int64_t>({1, 2}),
+           structs,
+           vectorMaker.flatVector<int32_t>({7, 8})})));
+  const auto requestedType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"_SEQUENCE_NUMBER", velox::BIGINT()},
+      {"_VALUE_KIND", velox::TINYINT()},
+      {"value", velox::BIGINT()},
+      {"s",
+       velox::ROW({
+           {"y", velox::BIGINT()},
+           {"nested", velox::ROW({"b", "a"}, velox::BIGINT())},
+           {"z", velox::BIGINT()},
+           {"x", velox::BIGINT()},
+       })},
+      {"added", velox::BIGINT()},
+  });
+  const auto expectedStructs = vectorMaker.rowVector(
+      {"y", "nested", "z", "x"},
+      {vectorMaker.flatVector<int64_t>({5, 6}),
+       vectorMaker.rowVector(
+           {"b", "a"},
+           {vectorMaker.flatVector<int64_t>({41, 42}),
+            vectorMaker.flatVector<int64_t>({31, 32})}),
+       vectorMaker.flatVectorNullable<int64_t>({std::nullopt, std::nullopt}),
+       vectorMaker.flatVector<int64_t>({3, 4})});
+  expectedStructs->setNull(1, true);
+  const auto expected = vectorMaker.rowVector(
+      requestedType->names(),
+      {vectorMaker.flatVector<int64_t>({1, 2}),
+       vectorMaker.flatVector<int64_t>({21, 22}),
+       vectorMaker.flatVector<int8_t>({0, 3}),
+       vectorMaker.flatVector<int64_t>({7, 8}),
+       expectedStructs,
+       vectorMaker.flatVectorNullable<int64_t>({std::nullopt, std::nullopt})});
+  const auto wholeColumns = std::make_shared<velox::common::ScanSpec>("root");
+  for (size_t i = 0; i < requestedType->size(); ++i) {
+    wholeColumns->addField(requestedType->nameOf(i), i);
+  }
+  for (const auto& scanSpec :
+       {velox::common::ScanSpec::allFieldsRoot(*requestedType), wholeColumns}) {
+    SCOPED_TRACE(scanSpec->toString());
+    scanSpec->childByName("added")->setConstantValue(
+        velox::BaseVector::createNullConstant(
+            velox::BIGINT(), 1, leafPool_.get()));
+    auto reader =
+        createNameMappingReader(file, requestedType, scanSpec, *leafPool_);
+    EXPECT_EQ(
+        reader->rowType()->toString(),
+        "ROW<_KEY_id:BIGINT,_SEQUENCE_NUMBER:BIGINT,_VALUE_KIND:TINYINT,"
+        "id:BIGINT,s:ROW<x:BIGINT,y:BIGINT,nested:ROW<a:BIGINT,b:BIGINT>,"
+        "z:BIGINT>,value:BIGINT>");
+    auto rowReader = reader->createRowReader();
+    velox::VectorPtr result;
+    ASSERT_EQ(rowReader->next(10, result), 2);
+    velox::test::assertEqualVectors(expected, result);
+  }
+}
+
+TEST_P(BatchReaderTest, nameMappingSelector) {
+  facebook::velox::test::VectorMaker vectorMaker(leafPool_.get());
+  const auto ids = vectorMaker.flatVector<int64_t>({1});
+  nimble::WriterOptions writerOptions;
+  writerOptions.flatMapColumns["map"];
+  const auto file =
+      std::make_shared<velox::InMemoryReadFile>(nimble::test::createNimbleFile(
+          *rootPool_,
+          vectorMaker.rowVector(
+              {"id", "s", "map"},
+              {ids,
+               vectorMaker.rowVector(
+                   {"x", "y"}, {ids, vectorMaker.flatVector<int64_t>({5})}),
+               vectorMaker.mapVector(
+                   {0},
+                   vectorMaker.flatVector<int64_t>({2, 3}),
+                   vectorMaker.flatVector<int64_t>({20, 30}))}),
+          writerOptions));
+  const auto requestedType = velox::ROW({
+      {"map", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+      {"s", velox::ROW({"y", "x"}, velox::BIGINT())},
+      {"id", velox::BIGINT()},
+  });
+  velox::dwio::common::RowReaderOptions rowOptions;
+  rowOptions.select(
+      std::make_shared<velox::dwio::common::ColumnSelector>(
+          requestedType, std::vector<std::string>{"map#[3]", "s.x", "id"}));
+  for (const auto& fileSchema : {requestedType, velox::RowTypePtr{}}) {
+    SCOPED_TRACE(fileSchema == nullptr ? "no file schema" : "file schema");
+    auto reader = createNameMappingReader(
+        file,
+        fileSchema,
+        velox::common::ScanSpec::allFieldsRoot(*requestedType),
+        *leafPool_);
+    auto rowReader = reader->createRowReader(rowOptions);
+    velox::VectorPtr result;
+    ASSERT_EQ(rowReader->next(10, result), 1);
+    EXPECT_EQ(result->type()->toString(), requestedType->toString());
+    const auto* row = result->as<velox::RowVector>();
+    velox::test::assertEqualVectors(
+        vectorMaker.mapVector(
+            {0},
+            vectorMaker.flatVector<int64_t>({3}),
+            vectorMaker.flatVector<int64_t>({30})),
+        row->childAt(0));
+    const auto* structs = row->childAt(1)->as<velox::RowVector>();
+    EXPECT_EQ(structs->childAt(0), nullptr);
+    velox::test::assertEqualVectors(ids, structs->childAt(1));
+    velox::test::assertEqualVectors(ids, row->childAt(2));
+
+    velox::dwio::common::RowReaderOptions rowOptionsWithoutSchema;
+    rowOptionsWithoutSchema.select(
+        std::make_shared<velox::dwio::common::ColumnSelector>(
+            velox::dwio::common::ColumnFilter{}));
+    NIMBLE_ASSERT_USER_THROW(
+        reader->createRowReader(rowOptionsWithoutSchema),
+        "Column selector must have a schema: <InMemoryReadFile>");
+  }
+}
+
+TEST_P(BatchReaderTest, unprojectedFieldFilter) {
+  facebook::velox::test::VectorMaker vectorMaker(leafPool_.get());
+  const auto input = vectorMaker.rowVector(
+      {"s"},
+      {vectorMaker.rowVector(
+          {"x", "y"},
+          {vectorMaker.flatVector<int64_t>({10, 20, 30}),
+           vectorMaker.flatVector<int64_t>({0, 1, 1})})});
+  const auto file =
+      std::make_shared<velox::InMemoryReadFile>(nimble::test::createNimbleFile(
+          *rootPool_,
+          input,
+          {.schemaAttributes = {
+               {1, {{"iceberg.id", "1"}}},
+               {2, {{"iceberg.id", "2"}}},
+               {3, {{"iceberg.id", "3"}}},
+           }}));
+  const auto scanSpec = std::make_shared<velox::common::ScanSpec>("root");
+  auto* structSpec = scanSpec->addField("s", 0);
+  structSpec->addField("x", 0);
+  structSpec->getOrCreateChild("y")->setFilter(
+      std::make_shared<velox::common::BigintRange>(1, 1, false));
+  auto* missingSpec = structSpec->getOrCreateChild("z");
+  velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
+  options.setFileSchema(
+      velox::ROW("s", velox::ROW({"x", "y", "z"}, velox::BIGINT())));
+  options.setFieldIds({{1, {{2, {}}, {3, {}}, {4, {}}}}});
+  options.setFieldIdAttributeKey("iceberg.id");
+  const uint64_t deletedRows{0b100};
+  velox::dwio::common::Mutation mutation;
+  mutation.deletedRows = &deletedRows;
+  for (const auto mode :
+       {velox::dwio::common::ColumnMappingMode::kName,
+        velox::dwio::common::ColumnMappingMode::kFieldId}) {
+    SCOPED_TRACE(velox::dwio::common::ColumnMappingModeName::toName(mode));
+    options.setColumnMappingMode(mode);
+    auto reader = velox::nimble::detail::createBatchReader(options, file, {});
+    missingSpec->setFilter(std::make_shared<velox::common::IsNotNull>());
+    auto rowReader = reader->createRowReader();
+    velox::VectorPtr result;
+    ASSERT_EQ(rowReader->next(10, result, &mutation), 3);
+    EXPECT_EQ(result->size(), 0);
+
+    missingSpec->setFilter(std::make_shared<velox::common::IsNull>());
+    rowReader = reader->createRowReader();
+    result = nullptr;
+    ASSERT_EQ(rowReader->next(10, result, &mutation), 3);
+    velox::test::assertEqualVectors(
+        vectorMaker.rowVector(
+            {"s"},
+            {vectorMaker.rowVector(
+                {"x"}, {vectorMaker.flatVector<int64_t>({20})})}),
+        result);
+  }
+}
+
+TEST_P(BatchReaderTest, nameMappingCollections) {
+  facebook::velox::test::VectorMaker vectorMaker(leafPool_.get());
+  const auto structs = vectorMaker.rowVector(
+      {"x", "y"},
+      {vectorMaker.flatVector<int64_t>({1}),
+       vectorMaker.flatVector<int64_t>({2})});
+  const auto keys = vectorMaker.flatVector<int64_t>({3});
+  const auto ids = vectorMaker.flatVector<int64_t>({4});
+  const auto arrays = vectorMaker.arrayVector({0}, structs);
+  nimble::WriterOptions writerOptions;
+  writerOptions.flatMapColumns["flat_map"];
+  const auto file =
+      std::make_shared<velox::InMemoryReadFile>(nimble::test::createNimbleFile(
+          *rootPool_,
+          vectorMaker.rowVector(
+              {"array", "map", "flat_map", "s", "id"},
+              {arrays,
+               vectorMaker.mapVector({0}, keys, structs),
+               vectorMaker.mapVector({0}, keys, structs),
+               vectorMaker.rowVector({"items", "id"}, {arrays, ids}),
+               ids}),
+          writerOptions));
+  const auto structType = velox::ROW({"y", "x"}, velox::BIGINT());
+  const auto arrayType = velox::ARRAY(structType);
+  const auto requestedType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"array", arrayType},
+      {"map", velox::MAP(velox::BIGINT(), structType)},
+      {"flat_map", velox::MAP(velox::BIGINT(), structType)},
+      {"s", velox::ROW({{"id", velox::BIGINT()}, {"items", arrayType}})},
+  });
+  auto makeScanSpec = [&](const std::string& column) {
+    return velox::common::ScanSpec::allFieldsRoot(
+        *velox::ROW(column, requestedType->findChild(column)));
+  };
+  for (const auto* column : {"array", "map", "flat_map", "s"}) {
+    for (const bool leftoverConstant : {false, true}) {
+      SCOPED_TRACE(fmt::format("{}, constant {}", column, leftoverConstant));
+      const auto scanSpec = makeScanSpec(column);
+      if (leftoverConstant) {
+        scanSpec->childByName(column)->setConstantValue(
+            velox::BaseVector::createNullConstant(
+                requestedType->findChild(column), 1, leafPool_.get()));
+      }
+      NIMBLE_ASSERT_THROW(
+          createNameMappingReader(file, requestedType, scanSpec, *leafPool_),
+          "Struct fields inside an array or map must be in file order for the "
+          "batch Nimble reader: requested y, file x in <InMemoryReadFile>");
+    }
+  }
+
+  const auto nullItems =
+      velox::BaseVector::createNullConstant(arrayType, 1, leafPool_.get());
+  const auto prunedSpec = makeScanSpec("s");
+  prunedSpec->childByName("s")->childByName("items")->setConstantValue(
+      nullItems);
+  auto assertRead = [&](const velox::RowTypePtr& type,
+                        const std::shared_ptr<velox::common::ScanSpec>& spec,
+                        const velox::RowVectorPtr& expected) {
+    auto reader = createNameMappingReader(file, type, spec, *leafPool_);
+    auto rowReader = reader->createRowReader();
+    velox::VectorPtr result;
+    ASSERT_EQ(rowReader->next(10, result), 1);
+    velox::test::assertEqualVectors(expected, result);
+  };
+  assertRead(
+      requestedType, makeScanSpec("id"), vectorMaker.rowVector({"id"}, {ids}));
+  assertRead(
+      requestedType,
+      prunedSpec,
+      vectorMaker.rowVector(
+          {"s"}, {vectorMaker.rowVector({"id", "items"}, {ids, nullItems})}));
+
+  const auto inFileOrder = vectorMaker.rowVector(
+      {"map", "array"},
+      {vectorMaker.mapVector(
+           {0}, keys, vectorMaker.rowVector({"x"}, {structs->childAt(0)})),
+       vectorMaker.arrayVector(
+           {0},
+           vectorMaker.rowVector(
+               {"x", "y", "z"},
+               {structs->childAt(0),
+                structs->childAt(1),
+                vectorMaker.flatVectorNullable<int64_t>({std::nullopt})}))});
+  const auto inFileOrderType = velox::asRowType(inFileOrder->type());
+  assertRead(
+      inFileOrderType,
+      velox::common::ScanSpec::allFieldsRoot(*inFileOrderType),
+      inFileOrder);
 }
 
 INSTANTIATE_TEST_SUITE_P(

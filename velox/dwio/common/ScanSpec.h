@@ -404,7 +404,8 @@ class ScanSpec {
   /// Apply filter to the first `size' rows of input `vector' and set the passed
   /// bits in `result'.  `size' is usually the size of top most RowVector, since
   /// the child could be larger in some suboptimal/corrupted cases and we do not
-  /// want to crash the process for it.
+  /// want to crash the process for it.  Skips struct fields that were not read,
+  /// which have null child vectors.
   ///
   /// This method is used by non-selective reader and delta update, so it
   /// ignores the filterDisabled_ state.

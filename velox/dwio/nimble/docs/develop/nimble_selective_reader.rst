@@ -60,6 +60,15 @@ selective_nimble_reader_enabled = false
                   │     ├── FieldReader tree
                   │     └── TabletReader
 
+In ``ColumnMappingMode::kName``, the batch reader matches columns and the fields
+of structs nested in structs by name. It decodes them in file order and then
+projects them to the requested order. The connector fills missing top-level
+columns, and missing struct fields read as nulls.
+
+Fields of a struct inside an array or map must be in file order. The file may
+have more fields after the requested ones, and requested fields past the file's
+last field read as nulls. Any other difference fails the read.
+
 ⓘ
 
 NimbleReaderFactory::createReader()

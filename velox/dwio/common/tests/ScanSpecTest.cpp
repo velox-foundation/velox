@@ -52,6 +52,14 @@ TEST_F(ScanSpecTest, applyFilter) {
   scanSpec.childByName("c1")->applyFilter(
       *rowVector->childAt("c1"), rowVector->size(), &result);
   ASSERT_EQ(result, 1ull << 63);
+  rowVector->childAt(0) = nullptr;
+  result = -1ll;
+  scanSpec.applyFilter(*rowVector, rowVector->size(), &result);
+  ASSERT_EQ(result, 1ull << 63);
+  const auto reversed = wrapInDictionary(makeIndicesInReverse(64), rowVector);
+  result = -1ll;
+  scanSpec.applyFilter(*reversed, reversed->size(), &result);
+  ASSERT_EQ(result, 1ull);
   rowVector = makeRowVector({
       makeFlatIdentityVector<int64_t>(128),
       makeFlatIdentityVector<int64_t>(64),
