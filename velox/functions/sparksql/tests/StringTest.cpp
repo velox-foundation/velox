@@ -1201,6 +1201,24 @@ TEST_F(StringTest, rpad) {
   testPadWithoutPadding("rpad");
 }
 
+TEST_F(StringTest, padSizeLimit) {
+  constexpr int32_t kPadLimit = 1024 * 1024;
+  const std::string shortInput(kPadLimit - 1, 'a');
+  const std::string truncated(kPadLimit + 1, 'a');
+  const std::string longInput = truncated + 'b';
+  const auto pad = [&](const std::string& name,
+                       const std::optional<std::string>& input,
+                       const std::optional<int32_t>& size) {
+    return evaluateOnce<std::string>(
+        name + "(c0, c1, c2)", input, size, std::optional<std::string>("x"));
+  };
+
+  EXPECT_EQ("x" + shortInput, pad("lpad", shortInput, kPadLimit));
+  EXPECT_EQ(shortInput + "x", pad("rpad", shortInput, kPadLimit));
+  EXPECT_EQ(truncated, pad("lpad", longInput, kPadLimit + 1));
+  EXPECT_EQ(truncated, pad("rpad", longInput, kPadLimit + 1));
+}
+
 TEST_F(StringTest, rtrim) {
   const auto rtrim = [&](const std::optional<std::string>& srcStr) {
     return evaluateOnce<std::string>("rtrim(c0)", srcStr);
