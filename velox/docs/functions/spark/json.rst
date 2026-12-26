@@ -128,8 +128,8 @@ JSON Functions
     Converts a JSON object (ROW, ARRAY, or MAP) into a JSON string.
 
     Supported primitive types are: BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT,
-    REAL, DOUBLE, DECIMAL, DATE, TIMESTAMP, TIMESTAMP_UTC, VARCHAR, and VARBINARY.
-    ROW, ARRAY, and MAP can be nested. ::
+    REAL, DOUBLE, DECIMAL, DATE, TIMESTAMP, TIMESTAMP_UTC, TIME_MICRO_UTC,
+    VARCHAR, and VARBINARY. ROW, ARRAY, and MAP can be nested. ::
 
         SELECT to_json(named_struct('c0', 1, 'c1', 'a')); -- {"c0":1,"c1":"a"}
         SELECT to_json(ARRAY(1, 2, 3)); -- [1,2,3]
@@ -138,6 +138,14 @@ JSON Functions
     TIMESTAMP_UTC (Spark's TIMESTAMP_NTZ) values retain their local date and
     time, using the format ``yyyy-MM-dd'T'HH:mm:ss.SSS`` without a timezone
     offset. Session and function timezone settings do not affect these values.
+
+    TIME_MICRO_UTC (Spark's TIME) values use the format ``HH:mm:ss`` followed by
+    the fraction of a second without trailing zeros. A TIME_MICRO_UTC map key is
+    written as the number of nanoseconds after midnight. Spark 4.1 raises an
+    error for TIME values other than map keys. ::
+
+        SELECT to_json(ARRAY(TIME '12:34:56.1234', TIME '00:00:00')); -- ["12:34:56.1234","00:00:00"]
+        SELECT to_json(MAP(TIME '00:00:00.000001', 1)); -- {"1000":1}
 
     The current implementation has following limitations.
 
