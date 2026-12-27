@@ -1529,7 +1529,17 @@ struct ExtractJsonTypeImpl {
         if (timestampUtc) {
           return simdjson::INCORRECT_TYPE;
         }
-        SIMDJSON_ASSIGN_OR_RAISE(auto num, value.get_number());
+        const auto numberResult = value.get_number();
+        if (numberResult.error() != simdjson::SUCCESS) {
+          const auto token = trimToken(value.raw_json());
+          if (isSparkSpecialNumber(token)) {
+            return simdjson::INCORRECT_TYPE;
+          }
+          return detail::isValidJsonNumber(token)
+              ? simdjson::NUMBER_OUT_OF_RANGE
+              : numberResult.error();
+        }
+        const auto num = numberResult.value_unsafe();
         if (num.get_number_type() !=
             simdjson::ondemand::number_type::signed_integer) {
           return simdjson::INCORRECT_TYPE;

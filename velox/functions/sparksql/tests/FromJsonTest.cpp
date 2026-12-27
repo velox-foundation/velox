@@ -1616,6 +1616,33 @@ TEST_F(FromJsonTest, timestampGmtFallback) {
               {std::nullopt, std::nullopt, std::nullopt}, TIMESTAMP_UTC())));
 }
 
+TEST_F(FromJsonTest, timestampInvalidNumbers) {
+  const std::vector<std::string> tokens = {
+      "-Infinity",
+      "-INF",
+      "Infinity",
+      "+Infinity",
+      "+INF",
+      "NaN",
+      "9223372036854775808",
+      "18446744073709551616",
+      "-9223372036854775809",
+      "1e400",
+      "1.5"};
+  std::vector<std::string> input;
+  for (const auto& token : tokens) {
+    input.push_back(R"({"before":7,"a":)" + token + R"(,"after":9})");
+  }
+  testFromJson(
+      makeFlatVector<std::string>(input),
+      makeRowVector(
+          {"before", "a", "after"},
+          {makeFlatVector<int32_t>(std::vector<int32_t>(input.size(), 7)),
+           makeNullableFlatVector<Timestamp>(
+               std::vector<std::optional<Timestamp>>(input.size())),
+           makeFlatVector<int32_t>(std::vector<int32_t>(input.size(), 9))}));
+}
+
 TEST_F(FromJsonTest, timestampIntegerOverflow) {
   auto expected = makeNullableFlatVector<Timestamp>(
       {Timestamp(9'223'372'036'854, 0),
@@ -1651,6 +1678,28 @@ TEST_F(FromJsonTest, nestedTimestamp) {
        R"({"a": [], "b": {"c": "invalid"}})",
        R"({"a": [0], "b": {"c": "2021-07-01T10:20:30Z"}})"});
   testFromJson(input, expected);
+}
+
+TEST_F(FromJsonTest, nestedTimestampTimeZone) {
+  setTimezone("America/Los_Angeles");
+  auto values = makeFlatVector<Timestamp>(
+      {Timestamp(1'625'160'030, 0),
+       Timestamp(1'625'127'630, 0),
+       Timestamp(1'625'134'830, 0)});
+  auto input = makeFlatVector<std::string>(
+      {R"({"a":["2021-07-01T10:20:30"],"b":{"c":"2021-07-01T10:20:30"},"m":{"k":"2021-07-01T10:20:30"}})",
+       R"({"a":["2021-07-01T10:20:30+02:00"],"b":{"c":"2021-07-01T10:20:30+02:00"},"m":{"k":"2021-07-01T10:20:30+02:00"}})",
+       R"({"a":[1625134830],"b":{"c":1625134830},"m":{"k":1625134830}})"});
+  testFromJson(
+      input,
+      makeRowVector(
+          {"a", "b", "m"},
+          {makeArrayVector({0, 1, 2}, values),
+           makeNamedRowVector("c", values),
+           makeMapVector(
+               {0, 1, 2},
+               makeFlatVector<StringView>({"k", "k", "k"}),
+               values)}));
 }
 
 TEST_F(FromJsonTest, basicShortDecimal) {
