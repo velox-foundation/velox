@@ -566,6 +566,12 @@ class SchemaBuilder {
   /// Creates a stripe dictionary stream associated with a value stream.
   offset_size createSharedDictionaryStream(offset_size valueStreamOffset);
 
+  /// Associates a value stream with the stripe dictionary stream that another
+  /// value stream created, when several value streams share one dictionary.
+  void bindSharedDictionaryStream(
+      offset_size valueStreamOffset,
+      offset_size dictionaryStreamOffset);
+
   /// Returns the stripe dictionary stream associated with a value stream.
   std::optional<offset_size> sharedDictionaryStreamOffset(
       offset_size valueStreamOffset) const;

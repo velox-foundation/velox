@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -96,6 +97,12 @@ class SharedDictionaryWriter {
     /// every copy it removed. Setting it narrows alphabet encoding to the
     /// encodings whose views decompress.
     std::optional<CompressionOptions> alphabetCompressionOptions;
+
+    /// Stripe scope only: every stripe keeps the dictionary without being
+    /// evaluated, so its streams chunk as usual. For example, the keys of a
+    /// key-shared flat map, whose streams would otherwise all be held back
+    /// until the stripe flushes.
+    bool forceSharedDictionary{false};
   };
 
   virtual ~SharedDictionaryWriter() = default;
@@ -117,6 +124,11 @@ class SharedDictionaryWriter {
 
   /// Returns the logical value type encoded by this shared dictionary.
   virtual DataType dataType() const = 0;
+
+  /// Returns whether each stripe is evaluated once, before its value streams
+  /// are encoded, which holds those streams back from chunking until the
+  /// stripe flushes: Stripe scope without Options::forceSharedDictionary.
+  virtual bool evaluatesStripe() const = 0;
 };
 
 /// Typed shared dictionary writer state used after scalar value encoding.
@@ -162,6 +174,11 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
     return TypeTraits<T>::dataType;
   }
 
+  bool evaluatesStripe() const final {
+    return options_.scope == SharedDictionaryScope::Stripe &&
+        !options_.forceSharedDictionary;
+  }
+
   /// Returns whether the active scope committed to shared dictionary encoding.
   bool usesDictionary() const final {
     return useDictionary_.value_or(false);
@@ -183,6 +200,10 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
         !values.empty(),
         "Stripe shared dictionary {} cannot evaluate a stripe without values.",
         options_.dictionaryId);
+    // With parallel encoding, the value streams sharing this writer evaluate on
+    // different threads, and the first to arrive sets up the builder and the
+    // decision the rest read.
+    std::lock_guard<std::mutex> lock{mutex_};
     ensureBuilder(stripeIndex);
     if (useDictionary_.has_value()) {
       return;
@@ -323,6 +344,9 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
     }
 
    private:
+    // Once the dictionary is selected for the chunk, looks its values up in the
+    // shared dictionary and returns the result whose input is the lookup's
+    // indices; otherwise runs the regular selection over the values.
     EncodingSelectionResult selectValues(
         std::span<const physicalType> values,
         const Statistics<physicalType>& statistics,
@@ -334,20 +358,25 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
 
       const std::span<const T> logicalValues{
           reinterpret_cast<const T*>(values.data()), values.size()};
-      writer_->ensureBuilder(stripeIndex_);
+      {
+        // Only the writer's builder and decision are shared; encoding the
+        // indices this lookup returns runs outside the lock.
+        std::lock_guard<std::mutex> lock{writer_->mutex_};
+        writer_->ensureBuilder(stripeIndex_);
 
-      if (writer_->options_.scope != SharedDictionaryScope::Stripe) {
-        return selectDictionary(logicalValues);
+        if (writer_->options_.scope != SharedDictionaryScope::Stripe) {
+          return selectDictionary(logicalValues);
+        }
+        // The writer evaluates the stripe before encoding any of its chunks.
+        NIMBLE_CHECK(
+            writer_->useDictionary_.has_value(),
+            "Stripe shared dictionary {} was not evaluated before encoding.",
+            writer_->options_.dictionaryId);
+        if (writer_->useDictionary_.value()) {
+          return selectDictionary(logicalValues);
+        }
       }
-      // The writer evaluates the stripe before encoding any of its chunks.
-      NIMBLE_CHECK(
-          writer_->useDictionary_.has_value(),
-          "Stripe shared dictionary {} was not evaluated before encoding.",
-          writer_->options_.dictionaryId);
-      if (!writer_->useDictionary_.value()) {
-        return selectNonSharedEncoding(values, statistics, notNulls, options);
-      }
-      return selectDictionary(logicalValues);
+      return selectNonSharedEncoding(values, statistics, notNulls, options);
     }
 
     EncodingSelectionResult selectNonSharedEncoding(
@@ -514,6 +543,10 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
       return;
     }
     builder_ = createBuilder();
+    if (options_.scope == SharedDictionaryScope::Stripe &&
+        options_.forceSharedDictionary) {
+      selectDictionary();
+    }
   }
 
   // Once an owned alphabet is emitted, more values would produce streams that
@@ -697,6 +730,10 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
   velox::memory::MemoryPool* const pool_;
   // Immutable writer configuration captured at construction.
   const Options options_;
+  // Guards the builder and the decision. Value streams that share this writer
+  // select their chunks on different threads with parallel encoding, and each
+  // chunk's lookup can add to the one alphabet.
+  std::mutex mutex_;
   // Keeps resolver-returned alphabet storage alive for external builders whose
   // values may reference its backing bytes.
   std::shared_ptr<const SharedDictionaryAlphabet> externalAlphabet_;

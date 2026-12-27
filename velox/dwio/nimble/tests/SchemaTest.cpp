@@ -549,6 +549,29 @@ TEST(SchemaTests, sharedDictionaryStream) {
       "Shared dictionary value stream is not allocated");
 }
 
+TEST(SchemaTests, bindSharedDictionaryStream) {
+  nimble::SchemaBuilder builder;
+  auto first = builder.createScalarTypeBuilder(nimble::ScalarKind::Int32);
+  auto second = builder.createScalarTypeBuilder(nimble::ScalarKind::Int32);
+  const auto firstOffset = first->scalarDescriptor().offset();
+  const auto secondOffset = second->scalarDescriptor().offset();
+  const auto dictionaryStreamOffset =
+      builder.createSharedDictionaryStream(firstOffset);
+
+  builder.bindSharedDictionaryStream(secondOffset, dictionaryStreamOffset);
+  EXPECT_EQ(
+      builder.sharedDictionaryStreamOffset(secondOffset),
+      dictionaryStreamOffset);
+
+  NIMBLE_ASSERT_THROW(
+      builder.bindSharedDictionaryStream(secondOffset, dictionaryStreamOffset),
+      "already has a shared dictionary stream");
+  NIMBLE_ASSERT_THROW(
+      builder.bindSharedDictionaryStream(
+          builder.nodeCount() + 1, dictionaryStreamOffset),
+      "Shared dictionary value stream is not allocated");
+}
+
 TEST(SchemaTests, stripeIndexStreams) {
   {
     nimble::SchemaBuilder builder;

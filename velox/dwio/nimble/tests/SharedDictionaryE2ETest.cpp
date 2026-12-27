@@ -33,6 +33,8 @@
 
 #include <fmt/core.h>
 
+#include "folly/executors/CPUThreadPoolExecutor.h"
+
 #include "velox/common/file/File.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/memory/SharedArbitrator.h"
@@ -302,6 +304,9 @@ class SharedDictionaryE2ETest : public testing::Test {
   }
 
   static constexpr velox::vector_size_t kStripeRows{2'000};
+  // Keys and value domain of the flat map makeKeyDomainStripe() builds.
+  static constexpr int32_t kNumDomainKeys{8};
+  static constexpr int32_t kDomainSize{200};
 
   static std::vector<velox::vector_size_t> makeOffsets(
       velox::vector_size_t rowCount,
@@ -792,6 +797,70 @@ class SharedDictionaryE2ETest : public testing::Test {
     options.minStreamChunkRawSize = 1;
     useSharedDictionarySelectionPolicy(options);
     return options;
+  }
+
+  // Builds one stripe of a flat map "features" whose kNumDomainKeys keys draw
+  // values from one domain of kDomainSize values.
+  velox::RowVectorPtr makeKeyDomainStripe(int32_t stripe) {
+    velox::test::VectorMaker maker{leafPool_.get()};
+    return maker.rowVector(
+        {"features"},
+        {maker.mapVector<int64_t, int32_t>(
+            kStripeRows,
+            [](auto /*row*/) { return kNumDomainKeys; },
+            [](auto index) { return index % kNumDomainKeys; },
+            [stripe](auto index) {
+              // Values are scattered per (row, key) so that no two keys' index
+              // streams come out byte-identical. A per-key dictionary numbers
+              // values in first-seen order, so keys that visit the domain in
+              // any regular pattern produce equal indices, which the tablet
+              // stores once.
+              const uint64_t row = index / kNumDomainKeys;
+              const uint64_t key = index % kNumDomainKeys;
+              const uint64_t mixed = (row * 2'654'435'761ULL) ^
+                  (key * 40'503ULL + stripe) * 2'246'822'519ULL;
+              return static_cast<int32_t>(
+                  1'000'003 * ((mixed >> 7) % kDomainSize));
+            })});
+  }
+
+  // Writes |stripes| with the flat-map column "features" enabled at |scope|,
+  // its keys sharing one dictionary when |shareKeys| is set.
+  std::string writeKeyDomainFlatMap(
+      const std::vector<velox::RowVectorPtr>& stripes,
+      SharedDictionaryScope scope,
+      bool shareKeys) {
+    auto options = makeSharedDictionaryWriterOptions();
+    // Forces Dictionary as the non-shared choice, so each stripe commits to its
+    // dictionary rather than abandoning it after one small opening chunk.
+    test::configureSharedDictionarySelectionPolicy(
+        options, {.forceDictionaryForEligibleTypes = true});
+    options.flatMapColumns.emplace("features", std::set<std::string>{});
+    auto builder = SharedDictionaryEncodingConfig::builder();
+    if (shareKeys) {
+      builder.addCrossStreamDictionaryGroup({0}, scope);
+    } else {
+      builder.addColumn("features");
+    }
+    options.experimentalSharedDictionaryEncoding = builder.build();
+    return writeInput(stripes, std::move(options));
+  }
+
+  // Reads |file| back and checks it holds |stripes| row for row.
+  void expectReadsBack(
+      const std::string& file,
+      const std::vector<velox::RowVectorPtr>& stripes) {
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    BatchReader reader{readFile, *leafPool_};
+    velox::VectorPtr output;
+    for (const auto& expected : stripes) {
+      ASSERT_TRUE(reader.next(kStripeRows, output));
+      ASSERT_EQ(output->size(), expected->size());
+      for (velox::vector_size_t row = 0; row < output->size(); ++row) {
+        ASSERT_TRUE(output->equalValueAt(expected.get(), row, row));
+      }
+    }
+    EXPECT_FALSE(reader.next(kStripeRows, output));
   }
 
   // Writes one stripe carrying a stripe-scoped shared dictionary and checks
@@ -1676,11 +1745,17 @@ TEST_F(SharedDictionaryE2ETest, stripeScopeEvaluatesWithChunkingOff) {
 TEST_F(SharedDictionaryE2ETest, crossStreamGroupValidation) {
   velox::test::VectorMaker maker{leafPool_.get()};
   const auto input = maker.rowVector(
-      {"a", "b"},
+      {"a", "b", "m"},
       {maker.flatVector<int32_t>({1, 2, 1}),
-       maker.flatVector<int32_t>({3, 4, 3})});
+       maker.flatVector<int32_t>({3, 4, 3}),
+       maker.mapVector<int32_t, int32_t>(
+           3,
+           [](auto /*row*/) { return 2; },
+           [](auto index) { return index % 2; },
+           [](auto index) { return index % 3; })});
   const auto write = [&](SharedDictionaryEncodingConfig config) {
     auto options = makeSharedDictionaryWriterOptions();
+    options.flatMapColumns.emplace("m", std::set<std::string>{});
     options.experimentalSharedDictionaryEncoding = std::move(config);
     return writeInput({input}, std::move(options));
   };
@@ -1688,9 +1763,16 @@ TEST_F(SharedDictionaryE2ETest, crossStreamGroupValidation) {
   NIMBLE_ASSERT_USER_THROW(
       write(
           SharedDictionaryEncodingConfig::builder()
-              .addCrossStreamDictionaryGroup({2})
+              .addCrossStreamDictionaryGroup({3})
               .build()),
-      "Cross-stream dictionary group column 2 is out of range for 2 columns.");
+      "Cross-stream dictionary group column 3 is out of range for 3 columns.");
+  // Only a flat map has several value streams to share.
+  NIMBLE_ASSERT_USER_THROW(
+      write(
+          SharedDictionaryEncodingConfig::builder()
+              .addCrossStreamDictionaryGroup({1})
+              .build()),
+      "Cross-stream dictionary group column 'b' must be a flat map for now.");
   // Filled directly rather than through the builder, which also rejects it.
   SharedDictionaryEncodingConfig multiColumn;
   multiColumn.crossStreamDictionaryGroups.push_back({.columns = {0, 1}});
@@ -1726,13 +1808,13 @@ TEST_F(SharedDictionaryE2ETest, crossStreamGroupValidation) {
               .build()),
       "Column 'b' is in a cross-stream dictionary group and also has a "
       "per-column or provided shared dictionary.");
-  NIMBLE_ASSERT_THROW(
-      write(
-          SharedDictionaryEncodingConfig::builder()
-              .addColumn("a")
-              .addCrossStreamDictionaryGroup({1})
-              .build()),
-      "Cross-stream dictionary groups are not supported yet.");
+  // Disjoint columns may mix both kinds.
+  EXPECT_FALSE(write(
+                   SharedDictionaryEncodingConfig::builder()
+                       .addColumn("a")
+                       .addCrossStreamDictionaryGroup({2})
+                       .build())
+                   .empty());
 }
 
 TEST_F(SharedDictionaryE2ETest, fileScopeCompactRowCountRoundTrip) {
@@ -2131,6 +2213,120 @@ TEST_F(SharedDictionaryE2ETest, providedRejectsWriterNamedScope) {
       (Writer{
           input->type(), std::move(writeFile), *rootPool_, std::move(options)}),
       "Provided shared dictionary must not use stripe scope: nested.value.");
+}
+
+TEST_F(SharedDictionaryE2ETest, flatMapKeysShareOneStripeDictionary) {
+  // With key sharing, every key's value stream points at one alphabet stream,
+  // so the file shrinks, and both files read back the same rows.
+  const std::vector<velox::RowVectorPtr> stripes{
+      makeKeyDomainStripe(/*stripe=*/0), makeKeyDomainStripe(/*stripe=*/1)};
+  const auto perKeyFile = writeKeyDomainFlatMap(
+      stripes, SharedDictionaryScope::Stripe, /*shareKeys=*/false);
+  const auto sharedFile = writeKeyDomainFlatMap(
+      stripes, SharedDictionaryScope::Stripe, /*shareKeys=*/true);
+
+  const auto dictionaryStreamIds = [&](const std::string& file) {
+    auto tablet = openTablet(file);
+    std::set<uint32_t> ids;
+    size_t numValueStreams{0};
+    const auto numStreams =
+        tablet->streamCount(tablet->stripeIdentifier(/*stripeIndex=*/0));
+    for (uint32_t streamId{0}; streamId < numStreams; ++streamId) {
+      if (auto id = tablet->stripeDictionaryStreamId(streamId)) {
+        ids.insert(*id);
+        ++numValueStreams;
+      }
+    }
+    EXPECT_EQ(numValueStreams, kNumDomainKeys);
+    return ids;
+  };
+  EXPECT_EQ(dictionaryStreamIds(perKeyFile).size(), kNumDomainKeys);
+  EXPECT_EQ(dictionaryStreamIds(sharedFile).size(), 1);
+  EXPECT_LT(sharedFile.size(), perKeyFile.size());
+  expectReadsBack(perKeyFile, stripes);
+  expectReadsBack(sharedFile, stripes);
+}
+
+TEST_F(SharedDictionaryE2ETest, keySharedDictionaryAnchorKeyAbsent) {
+  // Key 0 arrives first, so the shared stripe dictionary's stream is created
+  // for key 0's value stream. Stripe 1 has no key 0, yet the other keys still
+  // write and read the shared dictionary there.
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const auto withoutKeyZero = maker.rowVector(
+      {"features"},
+      {maker.mapVector<int64_t, int32_t>(
+          kStripeRows,
+          [](auto /*row*/) { return kNumDomainKeys - 1; },
+          [](auto index) { return 1 + index % (kNumDomainKeys - 1); },
+          [](auto index) {
+            return static_cast<int32_t>(1'000'003 * (index % kDomainSize));
+          })});
+  const std::vector<velox::RowVectorPtr> stripes{
+      makeKeyDomainStripe(/*stripe=*/0), withoutKeyZero};
+  for (const auto scope : {SharedDictionaryScope::Stripe}) {
+    SCOPED_TRACE(SharedDictionaryScopeName::toName(scope));
+    const auto file = writeKeyDomainFlatMap(stripes, scope, /*shareKeys=*/true);
+    expectReadsBack(file, stripes);
+  }
+}
+
+TEST_F(SharedDictionaryE2ETest, keySharedStripeDictionaryIsForced) {
+  // Every value is distinct, so evaluating a stripe rejects its dictionary.
+  // Per-key dictionaries are evaluated and rejected, while a key-shared
+  // dictionary is forced and kept by every key.
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const std::vector<velox::RowVectorPtr> stripes{maker.rowVector(
+      {"features"},
+      {maker.mapVector<int64_t, int32_t>(
+          kStripeRows,
+          [](auto /*row*/) { return kNumDomainKeys; },
+          [](auto index) { return index % kNumDomainKeys; },
+          [](auto index) { return static_cast<int32_t>(index * 1'000); })})};
+
+  const auto numBoundValueStreams = [&](const std::string& file) {
+    auto tablet = openTablet(file);
+    std::set<uint32_t> dictionaryStreamIds;
+    size_t numValueStreams{0};
+    const auto numStreams =
+        tablet->streamCount(tablet->stripeIdentifier(/*stripeIndex=*/0));
+    for (uint32_t streamId{0}; streamId < numStreams; ++streamId) {
+      if (auto id = tablet->stripeDictionaryStreamId(streamId)) {
+        dictionaryStreamIds.insert(*id);
+        ++numValueStreams;
+      }
+    }
+    EXPECT_LE(dictionaryStreamIds.size(), 1);
+    return numValueStreams;
+  };
+  const auto perKeyFile = writeKeyDomainFlatMap(
+      stripes, SharedDictionaryScope::Stripe, /*shareKeys=*/false);
+  const auto sharedFile = writeKeyDomainFlatMap(
+      stripes, SharedDictionaryScope::Stripe, /*shareKeys=*/true);
+  EXPECT_EQ(numBoundValueStreams(perKeyFile), 0);
+  EXPECT_EQ(numBoundValueStreams(sharedFile), kNumDomainKeys);
+  expectReadsBack(perKeyFile, stripes);
+  expectReadsBack(sharedFile, stripes);
+}
+
+TEST_F(SharedDictionaryE2ETest, keySharedDictionaryParallelEncoding) {
+  // With parallel encoding, keys sharing a dictionary encode on different
+  // threads into one alphabet.
+  const std::vector<velox::RowVectorPtr> stripes{
+      makeKeyDomainStripe(/*stripe=*/0), makeKeyDomainStripe(/*stripe=*/1)};
+  for (const auto scope : {SharedDictionaryScope::Stripe}) {
+    SCOPED_TRACE(SharedDictionaryScopeName::toName(scope));
+    auto executor = std::make_shared<folly::CPUThreadPoolExecutor>(4);
+    auto options = makeSharedDictionaryWriterOptions();
+    options.encodingExecutor = folly::getKeepAliveToken(*executor);
+    options.maxEncodeParallelism = 4;
+    options.flatMapColumns.emplace("features", std::set<std::string>{});
+    options.experimentalSharedDictionaryEncoding =
+        SharedDictionaryEncodingConfig::builder()
+            .addCrossStreamDictionaryGroup({0}, scope)
+            .build();
+    const auto file = writeInput(stripes, std::move(options));
+    expectReadsBack(file, stripes);
+  }
 }
 
 TEST_P(SharedDictionaryE2ETabletReaderApiTest, dictionaryApis) {
