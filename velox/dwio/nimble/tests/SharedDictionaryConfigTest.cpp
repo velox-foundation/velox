@@ -211,6 +211,51 @@ TEST(SharedDictionaryConfigTest, builderRejectsWriterAssignedProvidedScopes) {
       "Provided File shared dictionary 'value' must read a provided alphabet");
 }
 
+TEST(SharedDictionaryConfigTest, crossStreamDictionaryGroups) {
+  const auto config =
+      SharedDictionaryEncodingConfig::builder()
+          .addCrossStreamDictionaryGroup({2})
+          .addCrossStreamDictionaryGroup({0}, SharedDictionaryScope::Stripe)
+          .build();
+  ASSERT_EQ(config.crossStreamDictionaryGroups.size(), 2);
+  EXPECT_EQ(
+      config.crossStreamDictionaryGroups[0].columns, std::vector<uint32_t>{2});
+  EXPECT_EQ(
+      config.crossStreamDictionaryGroups[0].scope,
+      SharedDictionaryScope::Stripe);
+  EXPECT_EQ(
+      config.crossStreamDictionaryGroups[1].columns, std::vector<uint32_t>{0});
+  EXPECT_EQ(
+      config.crossStreamDictionaryGroups[1].scope,
+      SharedDictionaryScope::Stripe);
+  EXPECT_TRUE(config.crossStreamDictionaryGroups[0].compressAlphabet);
+  EXPECT_FALSE(config.empty());
+  EXPECT_TRUE(config.hasStripeDictionary());
+}
+
+TEST(
+    SharedDictionaryConfigTest,
+    builderRejectsInvalidCrossStreamDictionaryGroups) {
+  auto builder = SharedDictionaryEncodingConfig::builder();
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addCrossStreamDictionaryGroup(
+          {0}, SharedDictionaryScope::External),
+      "Cross-stream dictionary group must use stripe scope");
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addCrossStreamDictionaryGroup({0}, SharedDictionaryScope::File),
+      "Cross-stream dictionary group must use stripe scope");
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addCrossStreamDictionaryGroup({}),
+      "Cross-stream dictionary group must have exactly one column for now.");
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addCrossStreamDictionaryGroup({0, 1}),
+      "Cross-stream dictionary group must have exactly one column for now.");
+  builder.addCrossStreamDictionaryGroup({0});
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addCrossStreamDictionaryGroup({0}),
+      "Column 0 is already in a cross-stream dictionary group.");
+}
+
 TEST(SharedDictionaryConfigTest, builderRejectsInvalidPaths) {
   struct TestCase {
     std::string_view name;
