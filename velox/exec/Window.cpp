@@ -34,7 +34,8 @@ common::PrefixSortConfig makePrefixSortConfig(
   return common::PrefixSortConfig{
       queryConfig.prefixSortNormalizedKeyMaxBytes(),
       queryConfig.prefixSortMinRows(),
-      queryConfig.prefixSortMaxStringPrefixLength()};
+      queryConfig.prefixSortMaxStringPrefixLength(),
+      queryConfig.prefixSortPackedPrefixEnabled()};
 }
 
 } // namespace
@@ -500,7 +501,6 @@ void Window::updateFrameBounds(
       } else {
         currentPartition_->computeKRangeFrameBounds(
             isStartBound,
-            true,
             frameArg.value().index,
             startRow,
             numRows,
@@ -517,7 +517,6 @@ void Window::updateFrameBounds(
       } else {
         currentPartition_->computeKRangeFrameBounds(
             isStartBound,
-            false,
             frameArg.value().index,
             startRow,
             numRows,
