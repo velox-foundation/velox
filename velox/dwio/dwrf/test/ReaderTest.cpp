@@ -3396,6 +3396,8 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsReusingBuffers) {
   config->set(dwrf::Config::FLATTEN_MAP, true);
   config->set(dwrf::Config::MAP_FLAT_COLS, {0, 1});
   auto schema = asRowType(input->type());
+  // Clang 15 rejects a lambda that captures a structured binding.
+  const auto& fileReader = reader;
 
   auto makeRowReader = [&](std::string_view filteredColumn,
                            std::unique_ptr<common::Filter> filter) {
@@ -3407,7 +3409,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsReusingBuffers) {
     auto reader = writeAndCreateReader({input}, scanSpec, config);
     RowReaderOptions rowReaderOptions;
     rowReaderOptions.setPreserveFlatMapsInMemory(true);
-    return reader->createRowReader(rowReaderOptions);
+    return fileReader->createRowReader(rowReaderOptions);
   };
   auto loadFlatMaps = [](const VectorPtr& batch) {
     auto* row = batch->asUnchecked<RowVector>();
