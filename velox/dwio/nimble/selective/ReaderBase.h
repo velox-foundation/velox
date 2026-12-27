@@ -384,11 +384,21 @@ class FileStripeStreams : public StripeStreams {
 
  private:
   struct DictionaryInput {
+    DictionaryInput(
+        std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
+        uint64_t size)
+        : input{std::move(input)}, size{size} {}
+
     // Enqueued stripe dictionary stream held until its alphabet is first
     // requested.
     std::unique_ptr<velox::dwio::common::SeekableInputStream> input;
     // Serialized byte length of the dictionary stream.
     uint64_t size{};
+    // Built from input on first request and reused by every value stream
+    // bound to the same dictionary stream, such as the keys of a flat map
+    // sharing one alphabet. A stripe is read on one thread, so the build
+    // needs no lock.
+    std::shared_ptr<const SharedDictionaryAlphabet> alphabet;
   };
 
   std::optional<velox::common::Region> streamRegion(uint32_t streamId) const;
@@ -411,8 +421,11 @@ class FileStripeStreams : public StripeStreams {
   // guarded by the numReads_ version check.
   std::unique_ptr<LazyInput> lazyInput_;
   std::optional<StripeIdentifier> stripeIdentifier_;
-  // Inputs awaiting alphabet creation, keyed by projected value stream ID.
-  folly::F14FastMap<uint32_t, DictionaryInput> dictionaryInputs_;
+  // Stripe dictionary inputs and, once built, their alphabets, keyed by stripe
+  // dictionary stream ID. Alphabet loaders share an entry, so it outlives the
+  // stripe they read.
+  folly::F14FastMap<uint32_t, std::shared_ptr<DictionaryInput>>
+      dictionaryInputs_;
   // The current stripe's read-ahead streams, if any.
   std::shared_ptr<PrefetchedStripe> prefetchedStripe_;
   // Eager stream IDs enqueued for the current stripe.

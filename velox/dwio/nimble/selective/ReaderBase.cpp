@@ -785,18 +785,18 @@ void FileStripeStreams::enqueueDictionary(
   if (!dictionary.has_value()) {
     return;
   }
-  // Each projected value stream is enqueued once and owns a distinct stripe
-  // dictionary stream.
-  NIMBLE_DCHECK(
-      !dictionaryInputs_.contains(valueStreamId),
-      "Stripe dictionary stream is already enqueued.");
+  // Several value streams can share one stripe dictionary stream, such as
+  // the keys of a flat map, which is enqueued once.
+  if (dictionaryInputs_.contains(dictionary->first)) {
+    return;
+  }
   dwio::common::StreamIdentifier dictionaryStreamIdentifier{
       static_cast<int32_t>(dictionary->first)};
   dictionaryInputs_.emplace(
-      valueStreamId,
-      DictionaryInput{
+      dictionary->first,
+      std::make_shared<DictionaryInput>(
           input.enqueue(dictionary->second, &dictionaryStreamIdentifier),
-          dictionary->second.length});
+          dictionary->second.length));
 }
 
 bool FileStripeStreams::takePrefetchedDictionary(uint32_t valueStreamId) {
@@ -805,32 +805,46 @@ bool FileStripeStreams::takePrefetchedDictionary(uint32_t valueStreamId) {
   if (input == nullptr) {
     return false;
   }
-  NIMBLE_DCHECK(
-      !dictionaryInputs_.contains(valueStreamId),
-      "Stripe dictionary stream is already enqueued.");
-  dictionaryInputs_.emplace(
-      valueStreamId, DictionaryInput{std::move(input), size});
+  const auto dictionaryStreamId =
+      readerBase_->tablet().stripeDictionaryStreamId(valueStreamId);
+  NIMBLE_CHECK(
+      dictionaryStreamId.has_value(),
+      "Read-ahead stripe dictionary stream has no dictionary binding.");
+  // A value stream sharing an already taken dictionary stream drops its copy.
+  if (!dictionaryInputs_.contains(dictionaryStreamId.value())) {
+    dictionaryInputs_.emplace(
+        dictionaryStreamId.value(),
+        std::make_shared<DictionaryInput>(std::move(input), size));
+  }
   return true;
 }
 
 DictionaryAlphabetLoader FileStripeStreams::dictionaryAlphabetLoader(
     uint32_t valueStreamId) {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
-  auto inputIt = dictionaryInputs_.find(valueStreamId);
+  const auto dictionaryStreamId =
+      readerBase_->tablet().stripeDictionaryStreamId(valueStreamId);
+  const auto inputIt = dictionaryStreamId.has_value()
+      ? dictionaryInputs_.find(dictionaryStreamId.value())
+      : dictionaryInputs_.end();
   if (inputIt != dictionaryInputs_.end()) {
-    auto dictionaryInput = std::move(inputIt->second);
-    dictionaryInputs_.erase(inputIt);
-    return [_dictionaryInput = std::move(dictionaryInput),
-            readerBase = readerBase_]() mutable {
-      std::shared_ptr<const StreamLoader> dictionaryStreamOwner =
-          std::make_shared<SeekableStreamLoader>(
-              std::move(_dictionaryInput.input),
-              _dictionaryInput.size,
-              readerBase->pool());
-      return SharedDictionaryAlphabet::create(
-          dictionaryStreamOwner->getStream(),
-          dictionaryStreamOwner,
-          readerBase->pool());
+    return [_dictionaryInput = inputIt->second, readerBase = readerBase_] {
+      if (_dictionaryInput->alphabet == nullptr) {
+        // A build that threw has consumed the input.
+        NIMBLE_CHECK_NOT_NULL(
+            _dictionaryInput->input,
+            "Stripe dictionary stream failed to load earlier.");
+        std::shared_ptr<const StreamLoader> dictionaryStreamOwner =
+            std::make_shared<SeekableStreamLoader>(
+                std::move(_dictionaryInput->input),
+                _dictionaryInput->size,
+                readerBase->pool());
+        _dictionaryInput->alphabet = SharedDictionaryAlphabet::create(
+            dictionaryStreamOwner->getStream(),
+            dictionaryStreamOwner,
+            readerBase->pool());
+      }
+      return _dictionaryInput->alphabet;
     };
   }
   auto dictionaryAlphabet =

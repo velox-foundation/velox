@@ -1032,10 +1032,47 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   EXPECT_EQ(
       alphabet->physicalValueAt<int32_t>(1),
       std::numeric_limits<int32_t>::max());
-  EXPECT_FALSE(streams.dictionaryAlphabetLoader(sharedStreamId));
+  // The stripe keeps the entry, so a second request shares the alphabet
+  // already built.
+  auto secondLoader = streams.dictionaryAlphabetLoader(sharedStreamId);
+  ASSERT_TRUE(secondLoader);
+  EXPECT_EQ(secondLoader(), alphabet);
 
   auto plainLoader = streams.dictionaryAlphabetLoader(plainStreamId);
   EXPECT_FALSE(plainLoader);
+}
+
+// A build that throws consumes the stripe dictionary's input, so a later
+// request for the same alphabet fails with a clear error instead of reading a
+// consumed stream.
+TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoaderAfterFailedBuild) {
+  auto fileData = writeSharedDictionaryFile(SharedDictionaryScope::Stripe);
+  uint32_t sharedStreamId{0};
+  {
+    // Overwrite the stripe dictionary stream so its alphabet cannot be built.
+    auto reader = createReaderBase(fileData);
+    sharedStreamId = sharedDictionaryStreamId(*reader);
+    const auto& tablet = reader->tablet();
+    const auto stripe = tablet.stripeIdentifier(/*stripeIndex=*/0);
+    const auto dictionaryStreamId =
+        tablet.stripeDictionaryStreamId(sharedStreamId);
+    ASSERT_TRUE(dictionaryStreamId.has_value());
+    const auto offset = tablet.stripeOffset(0) +
+        tablet.streamOffset(stripe, dictionaryStreamId.value());
+    const auto size = tablet.streamSize(stripe, dictionaryStreamId.value());
+    std::fill_n(fileData.begin() + offset, size, '\xff');
+  }
+  auto reader = createReaderBase(fileData);
+  FileStripeStreams streams(reader);
+  streams.setStripe(0);
+  ASSERT_NE(streams.enqueue(sharedStreamId, /*lazyColumnIo=*/false), nullptr);
+  streams.load();
+
+  auto loader = streams.dictionaryAlphabetLoader(sharedStreamId);
+  ASSERT_TRUE(loader);
+  EXPECT_ANY_THROW(loader());
+  NIMBLE_ASSERT_THROW(
+      loader(), "Stripe dictionary stream failed to load earlier.");
 }
 
 TEST_P(ReaderBaseTest, prefetchedStripeDictionaryAlphabetLoader) {
