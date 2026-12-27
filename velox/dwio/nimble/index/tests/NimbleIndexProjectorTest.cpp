@@ -10046,21 +10046,24 @@ TEST_P(NimbleIndexProjectorTest, rejectsSharedDictionaryEncoding) {
         SharedDictionaryScope::External}) {
     SCOPED_TRACE(
         fmt::format("scope={}", SharedDictionaryScopeName::toName(scope)));
-    SharedDictionaryConfig dictionary{.scope = scope};
-    if (scope != SharedDictionaryScope::Stripe) {
-      // Stripe scope derives the id from its auxiliary alphabet stream and
-      // rejects a caller-assigned one.
-      dictionary.dictionaryId = kDictionaryId;
-    }
-
     WriterOptions options;
     options.clusterIndexConfig = makeClusterIndexConfig({"key"});
-    options.experimentalSharedDictionaryEncoding =
-        SharedDictionaryEncodingConfig::builder()
-            .addColumnDictionary("value", std::move(dictionary))
-            .build();
-    if (scope == SharedDictionaryScope::External) {
-      // An external alphabet is supplied rather than built from the data, so
+    auto builder = SharedDictionaryEncodingConfig::builder();
+    if (scope == SharedDictionaryScope::Stripe) {
+      builder.addColumn("value");
+    } else {
+      // File and External dictionaries are named by the caller's resolver key,
+      // so the configuration stays addressed by path.
+      builder.addProvidedDictionary(
+          "value",
+          SharedDictionaryConfig{
+              .scope = scope,
+              .dictionaryId = kDictionaryId,
+              .useExternalAlphabet = scope == SharedDictionaryScope::File});
+    }
+    options.experimentalSharedDictionaryEncoding = builder.build();
+    if (scope != SharedDictionaryScope::Stripe) {
+      // A provided alphabet is supplied rather than built from the data, so
       // it has to already hold every value written above.
       options.experimentalSharedDictionaryEncoding.externalResolver =
           std::make_shared<SharedDictionaryTestResolver>(

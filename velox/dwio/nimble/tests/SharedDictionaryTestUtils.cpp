@@ -196,14 +196,20 @@ WriterOptions sharedDictionaryWriterOptions(
   }
   for (const auto& source : sources) {
     options.flatMapColumns.emplace(source.columnName, std::set<std::string>{});
-    builder.addFlatmapValueDictionary(
-        source.columnName,
-        source.dictionaryKey,
-        SharedDictionaryConfig{
-            .scope = source.scope,
-            .dictionaryId = source.scope == SharedDictionaryScope::Stripe
-                ? 0
-                : source.dictionaryId});
+    if (source.scope != SharedDictionaryScope::Stripe) {
+      // File and External dictionaries are named by the caller's resolver key;
+      // a File one copies the resolved alphabet into the file.
+      builder.addProvidedFlatmapValueDictionary(
+          source.columnName,
+          source.dictionaryKey,
+          SharedDictionaryConfig{
+              .scope = source.scope,
+              .dictionaryId = source.dictionaryId,
+              .useExternalAlphabet =
+                  source.scope == SharedDictionaryScope::File});
+      continue;
+    }
+    builder.addColumn(source.columnName);
   }
   options.experimentalSharedDictionaryEncoding = builder.build();
   return options;

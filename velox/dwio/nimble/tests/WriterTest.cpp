@@ -65,6 +65,7 @@
 #include "velox/dwio/nimble/tablet/FileLayout.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
 #include "velox/dwio/nimble/tests/HybridFlatMapGroup.h"
+#include "velox/dwio/nimble/tests/SharedDictionaryTestUtils.h"
 #include "velox/dwio/nimble/tests/WriterTestUtils.h"
 #include "velox/dwio/nimble/writer/BufferPolicy.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
@@ -811,7 +812,7 @@ TEST_F(WriterTest, subIntSplitRejectsDictionaryCollision) {
   options.subIntSplitEncodingSubfields = {"target"};
   options.experimentalSharedDictionaryEncoding =
       nimble::SharedDictionaryEncodingConfig::builder()
-          .addColumnDictionary("target", nimble::SharedDictionaryConfig{})
+          .addColumn("target")
           .build();
   expectWriterCreationThrows(
       velox::ROW("target", velox::BIGINT()),
@@ -2163,21 +2164,8 @@ TEST_F(WriterTest, featureReorderingSharedDictionaryStreamCollocation) {
       options.experimentalSharedDictionaryEncoding =
           nimble::SharedDictionaryEncodingConfig::builder(
               std::move(options.experimentalSharedDictionaryEncoding))
-              .addFlatmapValueDictionary(
-                  "flatmap",
-                  4,
-                  nimble::SharedDictionaryConfig{
-                      .scope = nimble::SharedDictionaryScope::Stripe})
-              .addFlatmapValueDictionary(
-                  "flatmap",
-                  2,
-                  nimble::SharedDictionaryConfig{
-                      .scope = nimble::SharedDictionaryScope::Stripe})
-              .addFlatmapValueDictionary(
-                  "flatmap",
-                  0,
-                  nimble::SharedDictionaryConfig{
-                      .scope = nimble::SharedDictionaryScope::Stripe})
+              // Enabling the column covers every key.
+              .addColumn("flatmap")
               .build();
 
       if (enableIndex) {
@@ -6642,12 +6630,7 @@ TEST_F(WriterTest, fsstSymbolTableCacheSkipsSharedDictionaryStreams) {
   auto options = fsstChunkOptions(/*chunksPerStripe=*/1);
   options.enableFsstSymbolTableCache = true;
   options.experimentalSharedDictionaryEncoding =
-      nimble::SharedDictionaryEncodingConfig::builder()
-          .addColumnDictionary(
-              "c0",
-              nimble::SharedDictionaryConfig{
-                  .scope = nimble::SharedDictionaryScope::Stripe})
-          .build();
+      nimble::SharedDictionaryEncodingConfig::builder().addColumn("c0").build();
   const auto trained = writeAndCaptureChunkSymbolTables(
       stripes, std::move(options), kStripeCount);
   ASSERT_EQ(trained.size(), static_cast<size_t>(kStripeCount));
@@ -7835,14 +7818,23 @@ DEBUG_ONLY_TEST_F(WriterTest, cachedEncodingLayoutSkipsSharedDictionary) {
         /*chunkLambda=*/[](auto&) { return true; });
   };
   options.flatMapColumns.emplace("c0", std::set<std::string>{});
+  // A File dictionary chunks as usual, unlike a Stripe one, which waits for
+  // the stripe to flush; it copies the caller's alphabet into the file.
+  constexpr uint32_t kDictionaryId{1};
   options.experimentalSharedDictionaryEncoding =
       nimble::SharedDictionaryEncodingConfig::builder()
-          .addFlatmapValueDictionary(
+          .setExternalResolver(
+              std::make_shared<nimble::test::SharedDictionaryTestResolver>(
+                  std::vector<nimble::test::SharedDictionaryTestDictionary>{
+                      {kDictionaryId, {0, 1, 2, 3}}},
+                  leafPool_.get()))
+          .addProvidedFlatmapValueDictionary(
               "c0",
               /*key=*/10,
               nimble::SharedDictionaryConfig{
                   .scope = nimble::SharedDictionaryScope::File,
-                  .dictionaryId = 17})
+                  .dictionaryId = kDictionaryId,
+                  .useExternalAlphabet = true})
           .build();
 
   std::string file;
@@ -11390,6 +11382,66 @@ TEST_F(WriterTest, hybridFlatMapWritesEmptyFile) {
   EXPECT_FALSE(reader.next(1, result));
 }
 
+// An enabled Hybrid FlatMap column gives each group's value stream its own
+// stripe dictionary.
+TEST_F(WriterTest, hybridFlatMapEnabledColumnGivesEachGroupADictionary) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  constexpr velox::vector_size_t kNumRows{1'000};
+  const auto input = vectorMaker.rowVector(
+      {"m"},
+      {vectorMaker.mapVector<int32_t, int64_t>(
+          kNumRows,
+          /*sizeAt=*/[](auto /*row*/) { return 4; },
+          /*keyAt=*/[](auto /*row*/, auto mapIndex) { return mapIndex + 1; },
+          /*valueAt=*/
+          [](auto row, auto mapIndex) { return (row + mapIndex) % 8; })});
+
+  std::string file;
+  {
+    nimble::WriterOptions options;
+    // Keys 1 and 2 form one group; keys 3 and 4 go to the Default group.
+    options.hybridFlatMapColumns.emplace(
+        "m",
+        nimble::test::makeHybridFlatMap(
+            nimble::ScalarKind::Int32,
+            {{"1", "2"}},
+            nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+    options.experimentalSharedDictionaryEncoding =
+        nimble::SharedDictionaryEncodingConfig::builder()
+            .addColumn("m")
+            .build();
+    nimble::Writer writer(
+        input->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    writer.write(input);
+    writer.close();
+  }
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  std::set<uint32_t> dictionaryStreamIds;
+  const auto numStreams =
+      tablet->streamCount(tablet->stripeIdentifier(/*stripeIndex=*/0));
+  for (uint32_t streamId{0}; streamId < numStreams; ++streamId) {
+    if (const auto id = tablet->stripeDictionaryStreamId(streamId)) {
+      dictionaryStreamIds.insert(*id);
+    }
+  }
+  EXPECT_EQ(dictionaryStreamIds.size(), 2);
+
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  velox::VectorPtr result;
+  ASSERT_TRUE(reader.next(kNumRows, result));
+  ASSERT_EQ(result->size(), kNumRows);
+  for (velox::vector_size_t row = 0; row < kNumRows; ++row) {
+    ASSERT_TRUE(input->equalValueAt(result.get(), row, row))
+        << "Mismatch at row " << row;
+  }
+}
+
 TEST_F(WriterTest, hybridFlatMapRejectsInvalidOptions) {
   const auto type =
       velox::ROW("m", velox::MAP(velox::INTEGER(), velox::BIGINT()));
@@ -11426,19 +11478,22 @@ TEST_F(WriterTest, hybridFlatMapRejectsInvalidOptions) {
       makeOptions(grouping),
       "Hybrid FlatMap column must be a MAP: m.");
 
-  for (const auto* fieldPath : {"m", "m[*]"}) {
-    SCOPED_TRACE(fieldPath);
+  {
+    // A provided dictionary addresses one value stream, while a Hybrid FlatMap
+    // has one per group.
     auto options = makeOptions(grouping);
     options.experimentalSharedDictionaryEncoding =
         nimble::SharedDictionaryEncodingConfig::builder()
-            .addColumnDictionary(fieldPath, nimble::SharedDictionaryConfig{})
+            .addProvidedDictionary(
+                "m[*]",
+                nimble::SharedDictionaryConfig{
+                    .scope = nimble::SharedDictionaryScope::External,
+                    .dictionaryId = 1})
             .build();
     expectWriterCreationThrows(
         type,
         std::move(options),
-        fmt::format(
-            "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
-            fieldPath));
+        "Shared dictionary column cannot target a Hybrid FlatMap column: m[*].");
   }
 
   for (const auto& keyType :
@@ -13149,10 +13204,7 @@ TEST_F(WriterTest, parallelIntraStreamChunkEncodeMixedStreamsAndFeatures) {
     options.maxStreamChunkRawSize = 4 << 10;
     options.experimentalSharedDictionaryEncoding =
         nimble::SharedDictionaryEncodingConfig::builder()
-            .addColumnDictionary(
-                "dict_str",
-                nimble::SharedDictionaryConfig{
-                    .scope = nimble::SharedDictionaryScope::Stripe})
+            .addColumn("dict_str")
             .build();
     options.flushPolicyFactory = [] {
       return std::make_unique<nimble::LambdaFlushPolicy>(

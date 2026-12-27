@@ -1796,7 +1796,7 @@ TEST_P(BatchReaderTest, sharedDictionary) {
       const uint32_t dictionaryId =
           scope == nimble::SharedDictionaryScope::Stripe ? 0 : 17;
       std::shared_ptr<const nimble::ExternalDictionaryResolver> resolver;
-      if (scope == nimble::SharedDictionaryScope::External) {
+      if (scope != nimble::SharedDictionaryScope::Stripe) {
         resolver = std::make_shared<SharedDictionaryTestResolver>(
             std::vector<std::pair<uint32_t, std::vector<int32_t>>>{
                 {dictionaryId, valueUniverse}},
@@ -1861,6 +1861,7 @@ TEST_P(BatchReaderTest, sharedDictionaryRandomizedSourcesAndStripes) {
   };
   auto resolver = std::make_shared<SharedDictionaryTestResolver>(
       std::vector<std::pair<uint32_t, std::vector<int32_t>>>{
+          {sources[1].dictionaryId, valueUniverse},
           {sources.back().dictionaryId, valueUniverse}},
       leafPool_.get());
   auto input = makeSharedDictionaryInput(
