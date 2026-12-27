@@ -204,6 +204,11 @@ TEST(SharedDictionaryConfigTest, builderRejectsWriterAssignedProvidedScopes) {
           "value",
           SharedDictionaryConfig{.scope = SharedDictionaryScope::Stripe}),
       "Provided shared dictionary 'value' must use file or external scope.");
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addProvidedDictionary(
+          "value",
+          SharedDictionaryConfig{.scope = SharedDictionaryScope::File}),
+      "Provided File shared dictionary 'value' must read a provided alphabet");
 }
 
 TEST(SharedDictionaryConfigTest, builderRejectsInvalidPaths) {

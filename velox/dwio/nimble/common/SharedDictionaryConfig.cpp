@@ -89,7 +89,8 @@ void validateValueSubfield(const std::string& valueSubfield) {
 }
 
 // Provided dictionaries carry an id the caller names, so reject Stripe, whose
-// id the writer assigns.
+// id the writer assigns, and a File dictionary that would have the writer build
+// its alphabet.
 void validateProvidedDictionary(
     const SharedDictionaryConfig& dictionary,
     const std::string& fieldPath) {
@@ -99,6 +100,13 @@ void validateProvidedDictionary(
       "Provided shared dictionary '{}' must use file or external scope. Stripe "
       "dictionaries are enabled by column instead.",
       fieldPath);
+  if (dictionary.scope == SharedDictionaryScope::File) {
+    NIMBLE_USER_CHECK(
+        dictionary.useExternalAlphabet,
+        "Provided File shared dictionary '{}' must read a provided alphabet "
+        "(useExternalAlphabet).",
+        fieldPath);
+  }
 }
 
 } // namespace

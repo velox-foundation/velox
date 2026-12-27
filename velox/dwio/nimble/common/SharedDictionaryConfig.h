@@ -70,7 +70,7 @@ struct ProvidedDictionary {
   std::string fieldPath;
 
   /// Dictionary encoding settings for the resolved value stream. The scope
-  /// must be File or External.
+  /// must be External, or File with useExternalAlphabet.
   SharedDictionaryConfig dictionary;
 };
 
@@ -86,7 +86,7 @@ struct ProvidedFlatmapKeyDictionary {
   std::string valueSubfield;
 
   /// Dictionary encoding settings for the key value stream. The scope must be
-  /// File or External.
+  /// External, or File with useExternalAlphabet.
   SharedDictionaryConfig dictionary;
 };
 
@@ -111,8 +111,8 @@ struct ProvidedFlatmapColumnDictionary {
 /// with |alphabetEncodings| and |compressAlphabet| applying to all of them.
 /// Each value stream then decides per stripe whether its dictionary pays.
 ///
-/// File and External dictionaries are named by a caller-owned id, such as a
-/// resolver key. A key means something only in the
+/// External dictionaries, and File dictionaries reading a provided alphabet,
+/// are named by a caller-owned resolver key. A key means something only in the
 /// caller's store and cannot be synthesized, so one has to be supplied per
 /// value stream; those configurations stay addressed by path in |provided| and
 /// |providedFlatMaps|.
