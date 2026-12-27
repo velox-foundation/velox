@@ -700,6 +700,22 @@ offset_size SchemaBuilder::createSharedDictionaryStream(
   return dictionaryStreamOffset;
 }
 
+void SchemaBuilder::bindSharedDictionaryStream(
+    offset_size valueStreamOffset,
+    offset_size dictionaryStreamOffset) {
+  NIMBLE_CHECK_LT(
+      valueStreamOffset,
+      currentOffset_,
+      "Shared dictionary value stream is not allocated.");
+  const auto inserted = sharedDictionaryStreamOffsets_
+                            .emplace(valueStreamOffset, dictionaryStreamOffset)
+                            .second;
+  NIMBLE_CHECK(
+      inserted,
+      "Value stream {} already has a shared dictionary stream.",
+      valueStreamOffset);
+}
+
 std::optional<offset_size> SchemaBuilder::sharedDictionaryStreamOffset(
     offset_size valueStreamOffset) const {
   const auto iterator = sharedDictionaryStreamOffsets_.find(valueStreamOffset);

@@ -171,9 +171,12 @@ class BatchReader {
   void loadNextStripe();
 
   // Returns the base encoding factory unless the stream has an alphabet.
+  // 'stripeDictionaryAlphabet' is the alphabet of the stream's stripe
+  // dictionary, if it has one.
   BatchReadParams::StreamEncodingFactory createStreamEncodingFactory(
       uint32_t valueStreamId,
-      std::unique_ptr<StreamLoader> dictionaryStream) const;
+      std::shared_ptr<const SharedDictionaryAlphabet> stripeDictionaryAlphabet)
+      const;
 
   // True if the file contain zero rows.
   bool isEmptyFile() const {

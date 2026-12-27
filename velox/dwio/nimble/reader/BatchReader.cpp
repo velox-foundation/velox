@@ -41,6 +41,8 @@ namespace facebook::nimble {
 
 namespace {
 
+using AlphabetPtr = std::shared_ptr<const SharedDictionaryAlphabet>;
+
 std::shared_ptr<const Type> loadSchema(
     const TabletReader& tabletReader,
     velox::memory::MemoryPool& pool) {
@@ -116,8 +118,10 @@ class NimbleUnit : public velox::dwio::common::LoadUnit {
     return std::move(streamLoaders_);
   }
 
-  const folly::F14FastMap<uint32_t, uint32_t>& dictionaryStreamIds() const {
-    return dictionaryStreamIds_;
+  // Projected value stream IDs mapped to the loader index of their stripe
+  // dictionary stream. Value streams sharing a dictionary share an index.
+  const folly::F14FastMap<uint32_t, uint32_t>& dictionaryLoaderIndices() const {
+    return dictionaryLoaderIndices_;
   }
 
   const StripeLoadMetrics& getMetrics() const {
@@ -135,10 +139,13 @@ class NimbleUnit : public velox::dwio::common::LoadUnit {
   const std::vector<uint32_t>& valueStreamIdentifiers_;
   // Projected value streams followed by auxiliary stripe dictionary streams.
   std::vector<uint32_t> loadStreamIdentifiers_;
-  // Projected value stream IDs mapped to auxiliary dictionary stream IDs.
-  folly::F14FastMap<uint32_t, uint32_t> dictionaryStreamIds_;
   // Dictionary stream labels keyed by auxiliary dictionary stream ID.
   folly::F14FastMap<uint32_t, std::string> dictionaryStreamLabels_;
+  // Projected value stream IDs mapped to the index in streamLoaders_ of their
+  // stripe dictionary stream, which is loaded once however many value streams
+  // share it. E.g. flat-map keys in streams 5, 6 and 7 sharing dictionary
+  // stream 40 load [5, 6, 7, 40] and map each key to index 3.
+  folly::F14FastMap<uint32_t, uint32_t> dictionaryLoaderIndices_;
 
   // Lazy
   std::optional<uint64_t> ioSize_;
@@ -157,24 +164,29 @@ void NimbleUnit::addDictionaryStreams() {
   if (!tabletReader_.hasStripeDictionaries()) {
     return;
   }
-  NIMBLE_CHECK(dictionaryStreamIds_.empty());
-  dictionaryStreamIds_ =
+  NIMBLE_CHECK(dictionaryLoaderIndices_.empty());
+  const auto dictionaryStreamIds =
       tabletReader_.stripeDictionaryStreamIds(valueStreamIdentifiers_);
-  if (dictionaryStreamIds_.empty()) {
+  if (dictionaryStreamIds.empty()) {
     return;
   }
-  size_t dictionaryLoaderIndex = loadStreamIdentifiers_.size();
-  const auto dictionaryStreamCount = dictionaryStreamIds_.size();
-  loadStreamIdentifiers_.resize(dictionaryLoaderIndex + dictionaryStreamCount);
-  for (const auto& entry : dictionaryStreamIds_) {
-    // TODO: Deduplicate equal dictionary stream IDs if value streams are
-    // allowed to share a stripe dictionary.
-    loadStreamIdentifiers_[dictionaryLoaderIndex++] = entry.second;
-    dictionaryStreamLabels_.emplace(
-        entry.second,
-        fmt::format(
-            "shared dictionary for {}",
-            valueStreamLabels_->streamLabel(entry.first)));
+  // Value streams can share a stripe dictionary, such as the keys of a flat
+  // map, so each dictionary stream is loaded once.
+  folly::F14FastMap<uint32_t, uint32_t> loaderIndexByDictionaryStream;
+  dictionaryLoaderIndices_.reserve(dictionaryStreamIds.size());
+  for (const auto& [valueStreamId, dictionaryStreamId] : dictionaryStreamIds) {
+    auto [it, inserted] = loaderIndexByDictionaryStream.try_emplace(
+        dictionaryStreamId,
+        static_cast<uint32_t>(loadStreamIdentifiers_.size()));
+    if (inserted) {
+      loadStreamIdentifiers_.push_back(dictionaryStreamId);
+      dictionaryStreamLabels_.emplace(
+          dictionaryStreamId,
+          fmt::format(
+              "shared dictionary for {}",
+              valueStreamLabels_->streamLabel(valueStreamId)));
+    }
+    dictionaryLoaderIndices_.emplace(valueStreamId, it->second);
   }
 }
 
@@ -369,39 +381,28 @@ void BatchReader::loadStripeIfAny() {
 
 BatchReadParams::StreamEncodingFactory BatchReader::createStreamEncodingFactory(
     uint32_t valueStreamId,
-    std::unique_ptr<StreamLoader> dictionaryStream) const {
-  if (dictionaryStream == nullptr &&
-      !tabletReader_->hasFileOrExternalDictionaries()) {
+    AlphabetPtr stripeDictionaryAlphabet) const {
+  auto dictionaryAlphabet = std::move(stripeDictionaryAlphabet);
+  // A stream without a stripe dictionary can still read a File or External
+  // one, which the caller does not resolve.
+  if (dictionaryAlphabet == nullptr &&
+      tabletReader_->hasFileOrExternalDictionaries()) {
+    dictionaryAlphabet =
+        tabletReader_->resolveDictionaryAlphabet(valueStreamId);
+  }
+  // The stream reads no shared dictionary.
+  if (dictionaryAlphabet == nullptr) {
     return parameters_.encodingFactory;
   }
 
-  std::shared_ptr<const SharedDictionaryAlphabet> dictionaryAlphabet;
-  if (dictionaryStream == nullptr) {
-    dictionaryAlphabet =
-        tabletReader_->resolveDictionaryAlphabet(valueStreamId);
-    if (dictionaryAlphabet == nullptr) {
-      return parameters_.encodingFactory;
-    }
-  }
-
-  // Match the selective reader path: resolve the per-stream alphabet directly
-  // when the first chunk is decoded. Streams with dictionary bindings are
-  // written consistently as shared-dictionary streams.
-  return [dictionaryStreamOwner =
-              std::shared_ptr<const StreamLoader>{std::move(dictionaryStream)},
-          _dictionaryAlphabet = std::move(dictionaryAlphabet),
-          options = encodingOptions(*tabletReader_)](
+  // Streams with dictionary bindings are written consistently as
+  // shared-dictionary streams.
+  auto options = encodingOptions(*tabletReader_);
+  options.sharedDictionaryAlphabet = std::move(dictionaryAlphabet);
+  return [options = std::move(options)](
              velox::memory::MemoryPool& pool,
              std::string_view data,
-             std::function<void*(uint32_t)> stringBufferFactory) mutable {
-    if (_dictionaryAlphabet == nullptr) {
-      NIMBLE_CHECK_NOT_NULL(
-          dictionaryStreamOwner,
-          "Shared dictionary requires a stripe dictionary stream.");
-      _dictionaryAlphabet = SharedDictionaryAlphabet::create(
-          dictionaryStreamOwner->getStream(), dictionaryStreamOwner, &pool);
-    }
-    options.sharedDictionaryAlphabet = _dictionaryAlphabet;
+             std::function<void*(uint32_t)> stringBufferFactory) {
     return EncodingFactory().create(
         pool, data, std::move(stringBufferFactory), options);
   };
@@ -444,16 +445,12 @@ void BatchReader::loadNextStripe() {
       }
 
       auto streams = nimbleUnit->extractStreamLoaders();
-      const auto& dictionaryStreamIds = nimbleUnit->dictionaryStreamIds();
+      const auto& dictionaryLoaderIndices =
+          nimbleUnit->dictionaryLoaderIndices();
       NIMBLE_CHECK_GE(streams.size(), offsets_.size());
-      folly::F14FastMap<uint32_t, uint32_t> dictionaryLoaderIndices;
-      if (!dictionaryStreamIds.empty()) {
-        dictionaryLoaderIndices.reserve(dictionaryStreamIds.size());
-        uint32_t dictionaryLoaderIndex = static_cast<uint32_t>(offsets_.size());
-        for (const auto& entry : dictionaryStreamIds) {
-          dictionaryLoaderIndices.emplace(entry.first, dictionaryLoaderIndex++);
-        }
-      }
+      // The stripe's dictionary alphabets keyed by loader index, each built
+      // once and shared by every value stream bound to it.
+      folly::F14FastMap<uint32_t, AlphabetPtr> stripeDictionaryAlphabets;
       decoders_.reserve(offsets_.size());
       for (uint32_t i = 0; i < offsets_.size(); ++i) {
         auto& stream = streams.at(i);
@@ -465,15 +462,25 @@ void BatchReader::loadNextStripe() {
           decoders_[offsets_[i]] = nullptr;
         } else {
           ++metrics.streamCount;
-          std::unique_ptr<StreamLoader> dictionaryStream;
+          AlphabetPtr stripeDictionaryAlphabet;
           const auto dictionaryIt = dictionaryLoaderIndices.find(offsets_[i]);
           if (dictionaryIt != dictionaryLoaderIndices.end()) {
-            // Direct-encoded stripes can omit the dictionary stream even when
-            // the value stream has a stripe dictionary binding.
-            dictionaryStream = std::move(streams.at(dictionaryIt->second));
+            auto& alphabet = stripeDictionaryAlphabets[dictionaryIt->second];
+            auto& dictionaryStream = streams.at(dictionaryIt->second);
+            // Direct-encoded stripes can omit the dictionary stream even
+            // when the value stream has a stripe dictionary binding.
+            if (alphabet == nullptr && dictionaryStream != nullptr) {
+              std::shared_ptr<const StreamLoader> dictionaryStreamOwner{
+                  std::move(dictionaryStream)};
+              alphabet = SharedDictionaryAlphabet::create(
+                  dictionaryStreamOwner->getStream(),
+                  dictionaryStreamOwner,
+                  &pool_);
+            }
+            stripeDictionaryAlphabet = alphabet;
           }
           auto streamEncodingFactory = createStreamEncodingFactory(
-              offsets_[i], std::move(dictionaryStream));
+              offsets_[i], std::move(stripeDictionaryAlphabet));
           auto decoder = std::make_unique<ChunkedStreamDecoder>(
               pool_,
               std::make_unique<InMemoryChunkedStream>(pool_, std::move(stream)),
