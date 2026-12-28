@@ -15,23 +15,19 @@
  */
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "velox/common/config/ConfigProvider.h"
-#include "velox/connectors/common/FileConfig.h"
 
 namespace facebook::velox::connector {
 
-/// Exposes a connector's session properties with catalog configuration
-/// overrides applied to their code defaults.
+/// Exposes a connector's session properties. Connectors apply catalog
+/// configuration values with config::OverridingConfigProvider.
 class FileConfigProvider : public config::ConfigProvider {
  public:
-  explicit FileConfigProvider(
-      std::vector<config::ConfigProperty> properties =
-          FileConfig::registeredProperties(),
-      std::string catalogName = {},
-      const config::ConfigBase* catalogConfig = nullptr)
-      : properties_(std::move(properties)),
-        catalogName_(std::move(catalogName)),
-        catalogConfig_(catalogConfig) {}
+  explicit FileConfigProvider(std::vector<config::ConfigProperty> properties)
+      : properties_(std::move(properties)) {}
 
   std::vector<config::ConfigProperty> properties() const override;
 
@@ -40,8 +36,6 @@ class FileConfigProvider : public config::ConfigProvider {
 
  private:
   const std::vector<config::ConfigProperty> properties_;
-  const std::string catalogName_;
-  const config::ConfigBase* catalogConfig_;
 };
 
 } // namespace facebook::velox::connector

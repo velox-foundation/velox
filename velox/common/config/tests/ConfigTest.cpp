@@ -143,6 +143,22 @@ TEST_F(ConfigTest, rawConfigsWithPrefix) {
   EXPECT_TRUE(config->rawConfigsWithPrefix("").empty());
 }
 
+TEST_F(ConfigTest, rawConfigsBySessionKey) {
+  auto config = std::make_shared<TestConfig>(
+      std::unordered_map<std::string, std::string>{
+          {"cache-metadata", "true"},
+          {"max_splits", "4"},
+      },
+      true);
+
+  EXPECT_EQ(
+      config->rawConfigsBySessionKey(),
+      (std::unordered_map<std::string, std::string>{
+          {"cache_metadata", "true"},
+          {"max_splits", "4"},
+      }));
+}
+
 TEST_F(ConfigTest, immutableConfig) {
   // Testing default values
   auto config = std::make_shared<TestConfig>(

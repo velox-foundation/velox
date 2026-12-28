@@ -1058,16 +1058,16 @@ From TIMESTAMP WITH TIME ZONE
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The result depends on `adjust_timestamp_to_session_timezone` and
-`ignore_time_zone_label`.
+`presto.ignore_time_zone_label`.
 
 When `adjust_timestamp_to_session_timezone` is true, the cast returns the UTC
-instant for either `ignore_time_zone_label` setting.
+instant for either `presto.ignore_time_zone_label` setting.
 For example,
 "1970-01-01 00:00:00.000 America/Los_Angeles" becomes
 "1970-01-01 08:00:00.000".
 
 When `adjust_timestamp_to_session_timezone` is false, the render time zone
-depends on `ignore_time_zone_label`:
+depends on `presto.ignore_time_zone_label`:
 
 * ``false`` uses the time zone stored in the value. The example above becomes
   "1970-01-01 00:00:00.000".
@@ -1084,7 +1084,7 @@ Valid examples
   SELECT to_unixtime(cast(from_unixtime(0, '+06:00') as timestamp)); -- 0.0 (1970-01-01 00:00:00.000)
   SELECT to_unixtime(cast(from_unixtime(0, '-02:00') as timestamp)); -- 0.0 (1970-01-01 00:00:00.000)
 
-  -- `adjust_timestamp_to_session_timezone` is false and `ignore_time_zone_label` is false
+  -- `adjust_timestamp_to_session_timezone` is false and `presto.ignore_time_zone_label` is false
   SELECT to_unixtime(cast(timestamp '1970-01-01 00:00:00 America/Los_Angeles' as timestamp)); -- 0.0 (1970-01-01 00:00:00.000)
   SELECT to_unixtime(cast(timestamp '2012-03-09 10:00:00 Asia/Chongqing' as timestamp)); -- 1.3312872E9 (2012-03-09 10:00:00.000)
   SELECT to_unixtime(cast(from_unixtime(0, '+06:00') as timestamp)); -- 21600.0 (1970-01-01 06:00:00.000)
@@ -1179,7 +1179,7 @@ From TIMESTAMP WITH TIME ZONE
 
 Casting from TIMESTAMP WITH TIME ZONE to DATE is allowed. The cast renders the
 value in the time zone selected by
-`ignore_time_zone_label`, then discards the `hh:mm:ss` part. The false setting
+`presto.ignore_time_zone_label`, then discards the `hh:mm:ss` part. The false setting
 uses the time zone stored in the value. The true setting uses the session time
 zone.
 
@@ -1189,7 +1189,7 @@ Valid examples
 
   SELECT CAST(timestamp '2024-06-01 01:38:00 America/New_York' as DATE); -- 2024-06-01
 
-With `ignore_time_zone_label` set to true and session time zone
+With `presto.ignore_time_zone_label` set to true and session time zone
 "America/Los_Angeles", the same value returns ``2024-05-31``.
 
 Cast to Decimal

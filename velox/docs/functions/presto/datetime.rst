@@ -115,7 +115,7 @@ With session-zone semantics, both ``hour`` calls return the hour in
 :doc:`session_timezone <../../configs>`.
 
 Enable session-zone semantics with
-:doc:`ignore_time_zone_label <../../configs>` and
+:doc:`presto.ignore_time_zone_label <../../configs>` and
 register date-time functions with ``ignoreTimeZoneLabel`` set to true. The
 two settings apply the same semantic choice at different stages. The query
 configuration controls how deterministic functions render zoned timestamps.
@@ -146,7 +146,7 @@ argument:
 * the convenience extraction functions other than :func:`millisecond`
 
 They read the value's instant in ``zone``. The result depends only on the
-instant and ``zone``, so it is the same with either ``ignore_time_zone_label``
+instant and ``zone``, so it is the same with either ``presto.ignore_time_zone_label``
 setting and any session time zone::
 
     SELECT hour(TIMESTAMP '2027-03-14 02:30 UTC', 'UTC');           -- 2

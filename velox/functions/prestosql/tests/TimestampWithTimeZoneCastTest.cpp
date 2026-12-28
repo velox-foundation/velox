@@ -17,6 +17,7 @@
 #include <functional>
 #include <string_view>
 
+#include "velox/functions/prestosql/PrestoQueryConfig.h"
 #include "velox/functions/prestosql/tests/CastBaseTest.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/TimestampConversion.h"
@@ -24,6 +25,8 @@
 
 namespace facebook::velox {
 namespace {
+
+using functions::prestosql::PrestoQueryConfig;
 
 class TimestampWithTimeZoneCastTest : public functions::test::CastBaseTest {
  public:
@@ -83,14 +86,16 @@ class TimestampWithTimeZoneCastTest : public functions::test::CastBaseTest {
   void useSessionZoneForRendering(std::string_view timeZone) {
     queryCtx_->testingOverrideConfigUnsafe({
         {core::QueryConfig::kSessionTimezone, std::string{timeZone}},
-        {core::QueryConfig::kIgnoreTimeZoneLabel, "true"},
+        {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+         "true"},
     });
   }
 
   void useEmbeddedZoneForRendering(std::string_view timeZone) {
     queryCtx_->testingOverrideConfigUnsafe({
         {core::QueryConfig::kSessionTimezone, std::string{timeZone}},
-        {core::QueryConfig::kIgnoreTimeZoneLabel, "false"},
+        {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+         "false"},
     });
   }
 
@@ -340,7 +345,8 @@ TEST_F(TimestampWithTimeZoneCastTest, toTimestampSessionZone) {
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "America/New_York"},
       {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
-      {core::QueryConfig::kIgnoreTimeZoneLabel, "true"},
+      {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+       "true"},
   });
 
   // 1970-01-01 05:30 UTC read in the session zone (EST, -05:00) is 00:30, for
@@ -364,7 +370,8 @@ TEST_F(
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "America/New_York"},
       {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
-      {core::QueryConfig::kIgnoreTimeZoneLabel, "true"},
+      {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+       "true"},
   });
 
   const int64_t utcMillis = 5 * kMillisInHour + 30 * kMillisInMinute;
@@ -383,7 +390,8 @@ TEST_F(TimestampWithTimeZoneCastTest, toTimestampEmbeddedZoneRegressionGuard) {
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "America/New_York"},
       {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
-      {core::QueryConfig::kIgnoreTimeZoneLabel, "false"},
+      {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+       "false"},
   });
 
   const int64_t utcMillis = 5 * kMillisInHour + 30 * kMillisInMinute;
@@ -443,7 +451,8 @@ TEST_F(TimestampWithTimeZoneCastTest, toDateSessionZone) {
 
 TEST_F(TimestampWithTimeZoneCastTest, toDateUnsetSessionZoneRendersGmt) {
   queryCtx_->testingOverrideConfigUnsafe({
-      {core::QueryConfig::kIgnoreTimeZoneLabel, "true"},
+      {PrestoQueryConfig::qualify(PrestoQueryConfig::kIgnoreTimeZoneLabel),
+       "true"},
   });
 
   // 1970-01-01 05:30 UTC falls on 1970-01-01 in GMT, so both values render to

@@ -15,37 +15,10 @@
  */
 #include "velox/connectors/common/FileConfigProvider.h"
 
-#include <glog/logging.h>
-#include "velox/common/config/Config.h"
-
 namespace facebook::velox::connector {
 
 std::vector<config::ConfigProperty> FileConfigProvider::properties() const {
-  auto props = properties_;
-  if (catalogConfig_ == nullptr) {
-    return props;
-  }
-
-  // Build a lookup map from session property name to index in props.
-  std::unordered_map<std::string, size_t> propIndex;
-  for (size_t i = 0; i < props.size(); ++i) {
-    propIndex[props[i].name] = i;
-  }
-
-  // Iterate config-file entries, convert each key to session property name,
-  // and override the code default. Log unrecognized keys.
-  for (const auto& [configKey, value] : catalogConfig_->rawConfigs()) {
-    auto sessionKey = config::ConfigBase::toSessionKey(configKey);
-    auto it = propIndex.find(sessionKey);
-    if (it != propIndex.end()) {
-      props[it->second].defaultValue = normalize(sessionKey, value);
-    } else {
-      LOG(WARNING) << "Unrecognized config property in catalog '"
-                   << catalogName_ << "': " << configKey;
-    }
-  }
-
-  return props;
+  return properties_;
 }
 
 std::string FileConfigProvider::normalize(

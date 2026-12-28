@@ -24,21 +24,9 @@ class ConfigBase;
 namespace facebook::velox::connector::hive {
 
 /// Exposes Hive connector session-overridable properties.
-/// Optionally initialized with config-file values from the catalog's
-/// .properties file. When provided, config-file values override code
-/// defaults in ConfigProperty::defaultValue, enabling a three-layer
-/// cascade: code default → config file → session override.
 class HiveConfigProvider : public connector::FileConfigProvider {
  public:
-  /// Creates a provider with code defaults only.
   HiveConfigProvider();
-
-  /// Creates a provider with config-file overrides. For each session
-  /// property, the corresponding config-file key is looked up via
-  /// ConfigBase::toConfigKey() (underscore → dash conversion).
-  HiveConfigProvider(
-      const std::string& catalogName,
-      const config::ConfigBase* catalogConfig);
 };
 
 } // namespace facebook::velox::connector::hive

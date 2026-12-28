@@ -74,6 +74,20 @@ class PrestoQueryConfig {
       false,
       "If true, array_agg() ignores nulls in the input.")
 
+  /// If true, operations that render a TIMESTAMP WITH TIME ZONE ignore the
+  /// stored time zone label and use the session time zone, so values that
+  /// compare equal produce equal results. If false, they use each value's
+  /// stored time zone label. When adjust_timestamp_to_session_timezone is
+  /// false, casts to TIMESTAMP use the session zone when this property is true
+  /// and the stored zone when it is false.
+  VELOX_PRESTO_CONFIG(
+      kIgnoreTimeZoneLabel,
+      ignoreTimeZoneLabel,
+      "ignore_time_zone_label",
+      bool,
+      false,
+      "Ignore TIMESTAMP WITH TIME ZONE labels and render values in the session timezone (true), or render each value using its stored label (false); when adjust_timestamp_to_session_timezone is false, casts to TIMESTAMP use the session zone (true) or stored zone (false).")
+
   /// Returns all registered Presto config properties. Property names are
   /// unqualified (no "presto." prefix).
   static const std::vector<config::ConfigProperty>& registeredProperties();
