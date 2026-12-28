@@ -318,7 +318,8 @@ RowTypePtr readWithFieldIds(
   writer.write(BatchMaker::createBatch(fileSchema, 10, *leafPool, nullptr, 0));
   writer.close();
 
-  dwio::common::ReaderOptions readerOpts(leafPool, nullptr);
+  dwio::common::ReaderOptions readerOpts(
+      leafPool, std::make_shared<ScanSpec>("root"));
   readerOpts.setColumnMappingMode(dwio::common::ColumnMappingMode::kFieldId);
   readerOpts.setFileSchema(tableSchema);
   readerOpts.setFieldIds(fieldIds);
@@ -1040,7 +1041,8 @@ TEST_F(E2EWriterTest, flatMapVectorIntoMapColumn) {
     writer.write(maker.rowVector({"m"}, {input}));
     writer.close();
 
-    dwio::common::ReaderOptions readerOptions(leafPool_.get(), nullptr);
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), ScanSpec::allFieldsRoot(*type));
     auto reader = createReader(*sinkPtr, readerOptions);
     auto rowReader = reader->createRowReader(RowReaderOptions{});
     auto* dwrfRowReader = dynamic_cast<dwrf::DwrfRowReader*>(rowReader.get());
@@ -1062,7 +1064,8 @@ TEST_F(E2EWriterTest, flatMapVectorIntoMapColumn) {
 
     VectorPtr result = BaseVector::create(type, 0, leafPool_.get());
     ASSERT_TRUE(rowReader->next(100, result));
-    auto resultMap = result->as<RowVector>()->childAt(0);
+    auto resultMap =
+        BaseVector::loadedVectorShared(result->as<RowVector>()->childAt(0));
     ASSERT_EQ(resultMap->encoding(), VectorEncoding::Simple::MAP);
     assertEqualVectors(expected, resultMap);
     ASSERT_FALSE(rowReader->next(100, result));
@@ -1244,7 +1247,8 @@ TEST_F(E2EWriterTest, partialStride) {
   writer.write(batch);
   writer.close();
 
-  dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
+  dwio::common::ReaderOptions readerOpts(
+      leafPool_.get(), std::make_shared<ScanSpec>("root"));
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   RowReaderOptions rowReaderOpts;
@@ -1666,7 +1670,7 @@ TEST_F(E2EEncryptionTest, readWithoutKey) {
 
   // Read the unencrypted column with a ScanSpec.
   {
-    auto scanSpec = std::make_shared<facebook::velox::common::ScanSpec>("root");
+    auto scanSpec = std::make_shared<ScanSpec>("root");
     scanSpec->addFieldRecursively("a", *type->childAt(0), 0);
     dwio::common::ReaderOptions readerOpts(leafPool_.get(), scanSpec);
     RowReaderOptions rowReaderOpts;
@@ -1679,7 +1683,7 @@ TEST_F(E2EEncryptionTest, readWithoutKey) {
 
   // Reject the encrypted column selected by a ScanSpec.
   {
-    auto scanSpec = std::make_shared<facebook::velox::common::ScanSpec>("root");
+    auto scanSpec = std::make_shared<ScanSpec>("root");
     scanSpec->addFieldRecursively("b", *type->childAt(1), 0);
     dwio::common::ReaderOptions readerOpts(leafPool_.get(), scanSpec);
     RowReaderOptions rowReaderOpts;
