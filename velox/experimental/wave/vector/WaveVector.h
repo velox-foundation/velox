@@ -125,6 +125,11 @@ class WaveVector {
   /// Returns the needed alignment for backing memory.
   static int32_t alignment(const TypePtr& type);
 
+  /// True if the null rows of a vector of 'type' can be replaced by the
+  /// default of the type: 0 or false for a fixed width scalar, empty for an
+  /// ARRAY or MAP.
+  static bool canPadNulls(const Type& type);
+
   /// Returns the size in bytes for 'size' elements of 'type', including nulls
   /// if 'nullable' is true. Does not include string buffers.
   static int64_t backingSize(const TypePtr& type, int32_t size, bool nullable);
@@ -152,6 +157,10 @@ class WaveVector {
   std::vector<std::unique_ptr<WaveVector>> takeChildren() {
     return std::exchange(children_, {});
   }
+
+  /// Returns a vector with the size, buffers and nulls of 'this' and the
+  /// children of 'this' made the same way. Writing one writes the other.
+  std::unique_ptr<WaveVector> alias() const;
 
   /// Sets the elements of an array, the keys and values of a map or the
   /// fields of a struct.

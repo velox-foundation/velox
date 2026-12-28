@@ -561,6 +561,9 @@ class TreeParser {
   int32_t parseLeaf(int64_t offset, int64_t size, bool allowBlockBits) {
     auto data = encodingAt(offset, size);
     const auto encoding = EncodingPrefix::encodingType(data);
+    if (encoding == EncodingType::Dictionary) {
+      return parseDictionaryLeaf(offset, size, allowBlockBits);
+    }
     // The writer chooses DeltaBlock for ascending positions of SparseBool
     // and Varint for positions and run lengths of serialized streams. The
     // values or value offsets are made by a prepare op that runs before the
@@ -582,6 +585,41 @@ class TreeParser {
     setAccessor(
         nodeIdx,
         leafAccessor(encoding, physicalBits(EncodingPrefix::dataType(data))));
+    return nodeIdx;
+  }
+
+  // Parses a Dictionary of integers that is read by row number, e.g. run
+  // lengths that repeat. The alphabet and the indices are leaves, so that
+  // nimbleScalar() reads the Dictionary without recursion.
+  int32_t
+  parseDictionaryLeaf(int64_t offset, int64_t size, bool allowBlockBits) {
+    if (!allowBlockBits) {
+      VELOX_NYI(
+          "Nimble Dictionary encoding of block metadata not supported on GPU");
+    }
+    auto data = encodingAt(offset, size);
+    EncodingNode node = makeNode(data);
+    const int32_t nodeIdx = addNode(node);
+    const int64_t pos = prefixSize(data);
+    const auto alphabetSize = readAt<uint32_t>(data, pos);
+    const int64_t indicesOffset = pos + 4 + alphabetSize;
+    node.children[0] = parseLeaf(offset + pos + 4, alphabetSize, true);
+    node.children[1] =
+        parseLeaf(offset + indicesOffset, size - indicesOffset, true);
+    for (const auto child : node.children) {
+      if (result_.nodes.at(child).encoding ==
+          static_cast<uint8_t>(EncodingType::Dictionary)) {
+        VELOX_NYI(
+            "Nimble Dictionary in a Dictionary of integers read by row number not supported on GPU");
+      }
+    }
+    result_.nodes.at(nodeIdx) = node;
+    setAccessor(
+        nodeIdx,
+        fmt::format(
+            "NDict<{}, {}>",
+            result_.nodeAccessors.at(node.children[1]),
+            result_.nodeAccessors.at(node.children[0])));
     return nodeIdx;
   }
 
