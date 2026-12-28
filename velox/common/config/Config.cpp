@@ -159,6 +159,16 @@ std::unordered_map<std::string, std::string> ConfigBase::rawConfigsWithPrefix(
   return filteredConfigs;
 }
 
+std::unordered_map<std::string, std::string>
+ConfigBase::rawConfigsBySessionKey() const {
+  std::unordered_map<std::string, std::string> sessionConfigs;
+  std::shared_lock<std::shared_mutex> l(mutex_);
+  for (const auto& [key, value] : configs_) {
+    sessionConfigs.emplace(toSessionKey(key), value);
+  }
+  return sessionConfigs;
+}
+
 std::string ConfigBase::toConfigKey(std::string_view sessionKey) {
   std::string configKey{sessionKey};
   std::replace(configKey.begin(), configKey.end(), '_', '-');
