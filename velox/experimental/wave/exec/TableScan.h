@@ -33,11 +33,13 @@ class TableScan : public WaveSourceOperator {
       CompileState& state,
       int32_t operatorId,
       const core::TableScanNode& tableScanNode,
-      DefinesMap defines)
+      DefinesMap defines,
+      std::shared_ptr<const DelayedLoads> loads)
       : WaveSourceOperator(
             state,
             tableScanNode.outputType(),
             tableScanNode.id()),
+        loads_(std::move(loads)),
         tableHandle_(tableScanNode.tableHandle()),
         columnHandles_(tableScanNode.assignments()),
         driverCtx_(state.driver().driverCtx()),
@@ -110,6 +112,8 @@ class TableScan : public WaveSourceOperator {
   // Process-wide IO wait time.
   static std::atomic<uint64_t> ioWaitNanos_;
 
+  // Columns read after later filters. nullptr if none.
+  const std::shared_ptr<const DelayedLoads> loads_;
   const connector::ConnectorTableHandlePtr tableHandle_;
   const connector::ColumnHandleMap columnHandles_;
   exec::DriverCtx* const driverCtx_;

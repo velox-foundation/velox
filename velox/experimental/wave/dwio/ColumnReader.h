@@ -167,13 +167,13 @@ class StripeBinding {
     return staging_;
   }
 
-  /// Records an event after the first griddize. many decodes may proceed for
+  /// Records an event after a griddize. The first read of a stripe and each
+  /// delayed load griddize their columns once. Many decodes may proceed for
   /// different rows on different streams after the griddize.
   void recordGriddize(Stream& stream);
 
-  Event* griddizeEvent() const {
-    return griddizeEvent_.get();
-  }
+  /// Makes 'stream' wait for the griddizes recorded so far.
+  void waitGriddize(Stream& stream) const;
 
   /// Keeps device buffers written by the griddize for the life of the stripe.
   /// Later ReadStreams of the stripe, possibly on other WaveStreams, read them
@@ -185,9 +185,9 @@ class StripeBinding {
   std::vector<std::unique_ptr<FormatData>> formatData_;
   std::shared_ptr<void> stripeData_;
   std::vector<std::unique_ptr<SplitStaging>> staging_;
-  // Event realized after griddize completes. Non-first ReadStream launches must
-  // wait for this.
-  std::unique_ptr<Event> griddizeEvent_;
+  // Events realized after the griddizes complete. ReadStreams that did not
+  // launch a griddize must wait for it.
+  std::vector<std::unique_ptr<Event>> griddizeEvents_;
   // Device buffers made by the griddize. See keepGriddizeBuffers().
   std::vector<WaveBufferPtr> griddizeBuffers_;
 };
@@ -205,13 +205,19 @@ class ReadStream : public Executable {
   /// Reads batches of the stripe of 'binding'. A split reader reuses the
   /// binding for another stripe when no ReadStream keeps it. A WaveStream
   /// keeps its ReadStream between batches, and the ReadStream reads later
-  /// stripes of the same tree after attachBinding().
+  /// stripes of the same tree after attachBinding(). 'loads' are the columns
+  /// that scheduleLoad() reads after later filters, nullptr if none.
   ReadStream(
       std::shared_ptr<StripeBinding> binding,
       WaveStream& waveStream,
       velox::io::IoStatistics* ioStatistics,
       FileInfo& fileInfo,
-      const OperandSet* firstColumns = nullptr);
+      std::shared_ptr<const DelayedLoads> loads = nullptr);
+
+  /// Makes the read of delayed load 'loadIdx' for the batches of 'scan'.
+  ReadStream(const ReadStream& scan, int32_t loadIdx);
+
+  void scheduleLoad(int32_t loadIdx, OperandId indices) override;
 
   void setNullable(const AbstractOperand& op, bool nullable) {
     waveStream->setNullable(op, nullable);
@@ -303,7 +309,34 @@ class ReadStream : public Executable {
   /// grid-wide scan (see exclusiveScanInPlace()).
   DecodePrograms& prepareStage(int32_t stage);
 
+ protected:
+  /// Returns a ReadStream of the class of 'this' for delayed load 'loadIdx'.
+  virtual std::unique_ptr<ReadStream> makeLoad(int32_t loadIdx) const {
+    return std::make_unique<ReadStream>(*this, loadIdx);
+  }
+
  private:
+  // Sets the readers and the output operands of 'this' from the tree.
+  void initReaders();
+
+  // Runs the kernels of a batch on 'stream'.
+  void launchBatch(Stream* stream);
+
+  bool isLoad() const {
+    return loadIdx != kNoLoad;
+  }
+
+  // Makes the control block of a delayed load. It has only Operands.
+  void makeLoadControl();
+
+  // Adds steps to 'programs_' that write the stripe rows of the batch to
+  // 'rows'. 'source' and 'indices' are as in GpuDecode::GatherRows.
+  void addGatherRows(
+      const int32_t* source,
+      int32_t* const* indices,
+      int32_t* rows,
+      bool useBlockStatus);
+
   // Makes the memory of allocateTotals() free. Keeps one buffer of the size
   // that the last launch used.
   void resetTotals();
@@ -393,6 +426,20 @@ class ReadStream : public Executable {
   // The leaves that fill a field of a whole struct column.
   folly::F14FastMap<const ColumnReader*, StructField> structFields_;
 
+  // The columns read after later filters. nullptr if none.
+  std::shared_ptr<const DelayedLoads> loads_;
+
+  // For a delayed load: the stripe rows to read, the rows of the scan that
+  // the later filters left. Takes the place of the result of a pushed down
+  // filter.
+  ColumnOp loadRows_;
+  WaveBufferPtr loadRowsBuffer_;
+  // Stripe rows of the rows of the scan and their wrap, on device.
+  const int32_t* scanRows_{nullptr};
+  int32_t* const* scanRowIndices_{nullptr};
+  raw_vector<int32_t> batchRows_;
+  std::unique_ptr<LaunchControl> loadControl_;
+
   // Offset in top level rows from start of split.
   int32_t row_;
 
@@ -441,6 +488,9 @@ class ReadStream : public Executable {
   WaveBufferPtr gridStatus_;
   int32_t gridStatusBytes_{0};
   LaunchControl* control_{nullptr};
+  // Device side row counts of the kBlockSize blocks of the batch. A delayed
+  // load reads the ones the scan made and the filters updated.
+  BlockStatus* status_{nullptr};
 
   // True after makeOps(). The ops depend only on the tree.
   bool opsMade_{false};
