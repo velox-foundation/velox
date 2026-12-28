@@ -8001,6 +8001,8 @@ void DeviceSymbols::bindSizeChecksPass(
         continue;
       }
       concatPlaced[c] = true;
+      // Copied, since adding the bands to 'memberByName' can move the entry.
+      const auto [resultAddress, elementSize] = result->second;
       SymExpr start = SymExpr::constant(0);
       for (size_t i = 0; i < concat.operands.size(); ++i) {
         const auto* operand = found.shapeOf(concat.operands[i]);
@@ -8010,13 +8012,13 @@ void DeviceSymbols::bindSizeChecksPass(
           break;
         }
         const auto address = symAdd(
-            result->second.first,
+            resultAddress,
             symMul(
                 symMul(start, shape->strides[concat.dim]),
-                SymExpr::constant(result->second.second)));
+                SymExpr::constant(elementSize)));
         for (auto band : concat.bands[i]) {
           if (addressOfMember.emplace(band, address).second) {
-            memberByName[found.nameOf(band)] = {address, result->second.second};
+            memberByName[found.nameOf(band)] = {address, elementSize};
           }
         }
         if (concat.stack) {
@@ -8031,10 +8033,13 @@ void DeviceSymbols::bindSizeChecksPass(
       auto member = addressOfMember.find(self);
       if (member != addressOfMember.end() &&
           addressOfMember.count(alias) == 0) {
-        addressOfMember.emplace(alias, member->second);
+        // Copied, since adding to a map can move the entry.
+        auto address = member->second;
+        addressOfMember.emplace(alias, std::move(address));
         auto byName = memberByName.find(found.nameOf(self));
         if (byName != memberByName.end()) {
-          memberByName[found.nameOf(alias)] = byName->second;
+          auto placed = byName->second;
+          memberByName[found.nameOf(alias)] = std::move(placed);
         }
       }
     }

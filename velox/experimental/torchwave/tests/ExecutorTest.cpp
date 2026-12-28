@@ -2090,6 +2090,42 @@ TEST_F(ExecutorTest, functionalColumnChainTest) {
   }
 }
 
+// The rewrites of a column chain create values that a later rewrite deletes.
+// None of these may stay in the map from id to value, which every execution
+// reads.
+TEST_F(ExecutorTest, valueMapHasOnlyLiveValuesTest) {
+  constexpr int32_t kCols = 4;
+  std::string str = "graph(%x, %s):\n";
+  str += "%b0 = torch.ops.aten.ones_like.default(self=%x)\n";
+  str += "%s2 = torch.ops.aten.mul.Scalar(self=%s, other=2)\n";
+  for (int32_t i = 0; i < kCols; ++i) {
+    str += columnSource(i, /*rows=*/256);
+    str += functionalColumnWrite(i, i, fmt::format("%e{}", i));
+  }
+  str += fmt::format(
+      "%o = torch.ops.aten.add.Tensor(self=%b{}, other=%x)\n", kCols);
+  str += "return(%o)\n";
+
+  RewriteSwitches switches;
+  switches.set(/*reinplace=*/true, /*recognize=*/true, /*ordering=*/true);
+  auto graph = nativert::stringToGraph(str);
+  graph->setTensorValuesMeta(
+      chainMeta(kCols, kCols, {}, {"x", "s", "s2", "o"}));
+  setGraphDevice(graph.get(), /*isCuda=*/true);
+  auto ctx = std::make_unique<ModelContext>();
+  ctx->weights = std::make_shared<nativert::Weights>(graph.get());
+  ctx->graph = std::move(graph);
+  WaveGraphExecutor exec(std::move(ctx));
+
+  std::unordered_set<const nativert::Value*> live;
+  for (const auto* value : exec.graph().values()) {
+    live.insert(value);
+  }
+  for (const auto& [id, value] : exec.waveGraph()->idToValue()) {
+    EXPECT_TRUE(live.count(value) > 0) << "Deleted value with id " << id;
+  }
+}
+
 // Functional chains that must not be written in place, each checked to keep
 // its scatters and to produce the functional result:
 //   intermediate  an intermediate result is also returned

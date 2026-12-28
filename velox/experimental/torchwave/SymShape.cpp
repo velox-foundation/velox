@@ -1062,14 +1062,16 @@ int32_t inferNodeShapes(SymShapes& shapes, const nativert::Node& node) {
 int32_t inferSymShapes(SymShapes& shapes, WaveGraph& waveGraph) {
   int32_t numAdded = 0;
   // A rewrite's replacement equals the value it replaced. Chains of
-  // replacements resolve over repeated passes.
+  // replacements resolve over repeated passes. The old value's entry is copied
+  // first: adding to 'shapes' can move it.
   for (bool changed = true; changed;) {
     changed = false;
     for (const auto& [newName, oldName] : waveGraph.replacements()) {
       if (shapes.byName.count(newName) == 0) {
         auto it = shapes.byName.find(oldName);
         if (it != shapes.byName.end()) {
-          shapes.byName.emplace(newName, it->second);
+          auto shape = it->second;
+          shapes.byName.emplace(newName, std::move(shape));
           ++numAdded;
           changed = true;
         }
@@ -1077,7 +1079,8 @@ int32_t inferSymShapes(SymShapes& shapes, WaveGraph& waveGraph) {
       if (shapes.scalarByName.count(newName) == 0) {
         auto it = shapes.scalarByName.find(oldName);
         if (it != shapes.scalarByName.end()) {
-          shapes.scalarByName.emplace(newName, it->second);
+          auto scalar = it->second;
+          shapes.scalarByName.emplace(newName, std::move(scalar));
           changed = true;
         }
       }
