@@ -113,10 +113,9 @@ class SubIntSplitEncoding
       EncodingSelection<physicalType>& selection,
       std::span<const physicalType> values,
       Buffer& buffer,
-      const Encoding::Options& options,
       uint8_t flags,
-      const subintsplit::TuningConfig& tuning =
-          subintsplit::kDefaultTuningConfig);
+      const subintsplit::TuningConfig& tuning,
+      const Encoding::Options& options);
 
   std::string debugString(int offset) const final;
 
@@ -352,20 +351,17 @@ void SubIntSplitEncoding<T>::readWithVisitor(
   constexpr bool kIsFluidCast = sizeof(OutputType) >= sizeof(physicalType) &&
       std::is_integral_v<OutputType> && std::is_integral_v<physicalType>;
 
-  // Fast path: bulk-decode for integral 4/8-byte physical types extracted into
-  // the reader with a compatible (at-least-as-wide integral) output type.
+  // Fast path: bulk-decode for integral 4/8-byte physical types with a
+  // compatible (at-least-as-wide integral) output type.
   // Float/double fall through here (kIsFluidCast is false for them) and use the
-  // slow path, which applies castFromPhysicalType. The runtime useFastPath
-  // check additionally requires a deterministic filter, AVX2, and the bulk path
+  // slow path, which applies castFromPhysicalType. At runtime, visitors other
+  // than bulkFastPathByDefault need scanFastPath, and the useFastPath check
+  // additionally requires a deterministic filter, AVX2, and the bulk path
   // being enabled with null+filter/hook compatibility.
-  if constexpr (
-      kIsSuitableWidth &&
-      std::is_same_v<
-          typename V::Extract,
-          velox::dwio::common::ExtractToReader> &&
-      kIsFluidCast) {
+  if constexpr (kIsSuitableWidth && kIsFluidCast) {
     auto* nulls = visitor.reader().rawNullsInReadRange();
-    if (velox::dwio::common::useFastPath(visitor, nulls)) {
+    if ((detail::bulkFastPathByDefault<V>() || params.scanFastPath) &&
+        velox::dwio::common::useFastPath(visitor, nulls)) {
       detail::readWithVisitorFast(*this, visitor, params, nulls);
       return;
     }
@@ -459,36 +455,8 @@ void SubIntSplitEncoding<T>::bulkScan(
     return;
   }
 
-  // processFixedWidthRun handles scatter (null gaps), filter evaluation, and
-  // hook forwarding. For non-hook paths it operates in place on the reader's
-  // rawValues; for hooks, values stays as the staged buffer.
-  if constexpr (!V::kHasHook) {
-    values = reinterpret_cast<OutputType*>(visitor.reader().rawValues());
-  }
-
-  auto numValues = visitor.reader().numValues();
-  int32_t* filterHits = nullptr;
-  if constexpr (V::kHasFilter) {
-    filterHits = visitor.outputRows(numSelected) - numValues;
-  }
-
-  velox::dwio::common::
-      processFixedWidthRun<OutputType, V::kFilterOnly, kScatter, V::dense>(
-          velox::RowSet(selectedRows, numSelected),
-          0,
-          numSelected,
-          scatterRows,
-          values,
-          filterHits,
-          numValues,
-          visitor.filter(),
-          visitor.hook());
-
-  if constexpr (!V::kHasHook) {
-    // Filter: count passing rows; no filter: all rows produce values.
-    visitor.addNumValues(
-        V::kHasFilter ? numValues - visitor.reader().numValues() : numRows);
-  }
+  detail::applyFixedWidthRun<kScatter>(
+      visitor, selectedRows, numSelected, scatterRows, values, numRows);
   visitor.setRowIndex(visitor.numRows());
 }
 
@@ -571,9 +539,9 @@ std::string_view SubIntSplitEncoding<T>::encodeImpl(
     EncodingSelection<physicalType>& selection,
     std::span<const physicalType> values,
     Buffer& buffer,
-    const Encoding::Options& options,
     uint8_t flags,
-    const subintsplit::TuningConfig& tuning) {
+    const subintsplit::TuningConfig& tuning,
+    const Encoding::Options& options) {
   if (values.empty()) {
     NIMBLE_INCOMPATIBLE_ENCODING("SubIntSplitEncoding cannot be empty.");
   }
@@ -593,6 +561,9 @@ std::string_view SubIntSplitEncoding<T>::encodeImpl(
   // width, so the decode path is unaffected.
   Encoding::Options sectionOptions = options;
   sectionOptions.fixedBitWidthUseExactBits = true;
+  // Sections stay bit-packed at their exact width: typed lanes would widen
+  // them back to whole lanes.
+  sectionOptions.fixedBitWidthTypedLanes = false;
 
   std::vector<std::string_view> payloads;
   payloads.reserve(sections.size());
@@ -628,9 +599,9 @@ std::string_view SubIntSplitEncoding<T>::encode(
         selection,
         values,
         buffer,
-        options,
         /*flags=*/0,
-        tuning);
+        tuning,
+        options);
   }
 
   // Encode both forms and keep the smaller, so the pre-transform can never
@@ -640,9 +611,9 @@ std::string_view SubIntSplitEncoding<T>::encode(
       selection,
       values,
       buffer,
-      options,
       /*flags=*/0,
-      tuning);
+      tuning,
+      options);
 
   Vector<physicalType> residuals{&buffer.getMemoryPool(), values.size()};
   subintsplit::encodeDeltas<physicalType>(
@@ -652,9 +623,9 @@ std::string_view SubIntSplitEncoding<T>::encode(
       selection,
       std::span<const physicalType>(residuals.data(), residuals.size()),
       buffer,
-      options,
       subintsplit::kFlagDelta,
-      tuning);
+      tuning,
+      options);
 
   return delta.size() < plain.size() ? delta : plain;
 }

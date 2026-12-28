@@ -19,18 +19,22 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
+#include <span>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/fuzzer/Utils.h"
 #include "velox/common/memory/ByteStream.h"
 #include "velox/common/testutil/OptionalEmpty.h"
+#include "velox/common/testutil/PageBeforeGuard.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/DictionaryVector.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/LazyVector.h"
 #include "velox/vector/SelectivityVector.h"
@@ -585,8 +589,7 @@ class VectorTest : public testing::Test, public velox::test::VectorTestBase {
     }
     rowsToCopy.updateBounds();
 
-    SelectivityVector rowsToKeep(size);
-    rowsToKeep.deselect(rowsToCopy);
+    auto rowsToKeep = rowsToCopy.complement(size);
 
     // Copy from row N to N - 10 for N >= 0 and from row N to N for N < 10;
     std::vector<vector_size_t> toSourceRow(size);
@@ -845,7 +848,7 @@ class VectorTest : public testing::Test, public velox::test::VectorTestBase {
   void testSerialization(VectorPtr source) {
     // Serialization functions expect loaded vectors.
     source = BaseVector::loadedVectorShared(source);
-    auto sourceRow = makeRowVector({"c"}, {source});
+    auto sourceRow = makeNamedRowVector("c", source);
     auto sourceRowType = asRowType(sourceRow->type());
 
     VectorStreamGroup even(pool(), nullptr);
@@ -1350,9 +1353,7 @@ TEST_F(VectorTest, copyFromAllNulls) {
   };
 
   // Copy to BIGINT.
-  test([&]() {
-    return makeFlatVector<int64_t>(size, [](auto row) { return row; });
-  });
+  test([&]() { return makeFlatIdentityVector<int64_t>(size); });
 
   // Copy to BOOLEAN.
   test([&]() {
@@ -1407,9 +1408,7 @@ TEST_F(VectorTest, copyFromUnknown) {
   };
 
   // Copy to BIGINT.
-  test([&]() {
-    return makeFlatVector<int64_t>(size, [](auto row) { return row; });
-  });
+  test([&]() { return makeFlatIdentityVector<int64_t>(size); });
 
   // Copy to BOOLEAN.
   test([&]() {
@@ -1437,10 +1436,19 @@ TEST_F(VectorTest, copyFromUnknown) {
         [](auto row) { return row * 0.1; });
   });
 
+  // Copy to FLAT_MAP.
+  test([&]() {
+    return FlatMapVector::fromMapVector(*makeMapVector<int64_t, double>(
+        size,
+        [](auto row) { return row % 7; },
+        [](auto index) { return index % 7; },
+        [](auto index) { return index * 0.1; }));
+  });
+
   // Copy to ROW.
   test([&]() {
     return makeRowVector({
-        makeFlatVector<int64_t>(size, [](auto row) { return row; }),
+        makeFlatIdentityVector<int64_t>(size),
         makeFlatVector<double>(size, [](auto row) { return row * 0.1; }),
     });
   });
@@ -1526,6 +1534,257 @@ TEST_F(VectorTest, wrapInConstant) {
   constArrayVector = std::dynamic_pointer_cast<ConstantVector<ComplexType>>(
       BaseVector::wrapInConstant(size, 22, lazyOverArray));
   EXPECT_FALSE(constArrayVector->valueVector()->isLazy());
+}
+
+namespace {
+// Returns the string buffer of 'vector' that holds the bytes of 'row'.
+const Buffer* stringBufferAt(
+    const FlatVector<StringView>& vector,
+    vector_size_t row) {
+  const char* data = vector.valueAt(row).data();
+  for (const auto& buffer : vector.stringBuffers()) {
+    if (data >= buffer->as<char>() &&
+        data < buffer->as<char>() + buffer->size()) {
+      return buffer.get();
+    }
+  }
+  return nullptr;
+}
+
+// Returns the string buffer of the string constant 'vector'.
+const Buffer* stringBufferOf(const VectorPtr& vector) {
+  return vector->as<ConstantVector<StringView>>()->getStringBuffer().get();
+}
+
+// Returns the value of the string constant 'vector'.
+std::string valueOf(const VectorPtr& vector) {
+  return vector->as<ConstantVector<StringView>>()->valueAt(0).str();
+}
+} // namespace
+
+TEST_F(VectorTest, wrapInConstantSharesLargeStrings) {
+  const std::string large(
+      FlatVector<StringView>::kMaxStringSizeForReuse + 1, 'a');
+  auto flat = makeFlatVector<std::string>({large});
+  const Buffer* sourceBuffer = stringBufferAt(*flat, 0);
+  ASSERT_NE(sourceBuffer, nullptr);
+
+  // A large value shares the source's string buffer.
+  EXPECT_EQ(
+      stringBufferOf(BaseVector::wrapInConstant(10, 0, flat)), sourceBuffer);
+
+  // The value stays readable after the source is released.
+  {
+    VectorPtr constant;
+    {
+      auto source = makeFlatVector<std::string>({large});
+      constant = BaseVector::wrapInConstant(10, 0, source);
+      ASSERT_EQ(stringBufferOf(constant), stringBufferAt(*source, 0));
+    }
+    EXPECT_EQ(valueOf(constant), large);
+  }
+
+  // Reusing the source for new strings leaves the constant's bytes intact.
+  {
+    VectorPtr source = makeFlatVector<std::string>({large});
+    auto constant = BaseVector::wrapInConstant(10, 0, source);
+    BaseVector::prepareForReuse(source, 1);
+    const std::string replacement(large.size(), 'z');
+    source->asFlatVector<StringView>()->set(0, StringView(replacement));
+    EXPECT_EQ(valueOf(constant), large);
+  }
+
+  // A lazy vector that loads into a dictionary shares the buffer under the
+  // dictionary.
+  {
+    auto lazyDictionary = wrapInLazyDictionary(flat);
+    lazyDictionary->loadedVector();
+    auto constant = std::make_shared<ConstantVector<StringView>>(
+        pool(), 10, 0, lazyDictionary);
+    EXPECT_EQ(stringBufferOf(constant), sourceBuffer);
+  }
+
+  // A constant over a lazy vector that is not loaded yet shares the buffer
+  // once the lazy vector loads.
+  {
+    auto lazy = std::make_shared<LazyVector>(
+        pool(),
+        VARCHAR(),
+        flat->size(),
+        std::make_unique<test::SimpleVectorLoader>(
+            [&](RowSet /*rows*/) { return flat; }));
+    auto constant =
+        std::make_shared<ConstantVector<StringView>>(pool(), 10, 0, lazy);
+    ASSERT_TRUE(lazy->isLazy() && !lazy->isLoaded());
+    constant->loadedVector();
+    EXPECT_EQ(stringBufferOf(constant), sourceBuffer);
+    EXPECT_EQ(valueOf(constant), large);
+  }
+
+  // A value no longer than the size of a reusable string buffer is copied.
+  {
+    const std::string longest(
+        FlatVector<StringView>::kMaxStringSizeForReuse, 'c');
+    auto source = makeFlatVector<std::string>({longest});
+    auto constant = BaseVector::wrapInConstant(10, 0, source);
+    EXPECT_NE(stringBufferOf(constant), stringBufferAt(*source, 0));
+    EXPECT_EQ(valueOf(constant), longest);
+  }
+
+  // A value is shared only if it fills at least half of its buffer, so the
+  // constant keeps alive at most twice the bytes of a copy. Readers pack many
+  // rows' strings into one buffer.
+  {
+    const std::string packedValue(
+        FlatVector<StringView>::kMaxStringSizeForReuse + 32, 'p');
+    auto makeSource = [&](size_t bufferBytes) {
+      auto buffer = AlignedBuffer::allocate<char>(
+          bufferBytes, pool(), std::nullopt, /*allocateExact=*/true);
+      std::memcpy(
+          buffer->asMutable<char>(), packedValue.data(), packedValue.size());
+      auto source = makeFlatVector<StringView>(1);
+      source->setNoCopy(
+          0,
+          StringView(
+              buffer->as<char>(), static_cast<int32_t>(packedValue.size())));
+      source->addStringBuffer(buffer);
+      return source;
+    };
+
+    auto halfFull =
+        makeSource(2 * packedValue.size() - AlignedBuffer::kAlignment);
+    ASSERT_EQ(halfFull->stringBuffers()[0]->capacity(), 2 * packedValue.size());
+    auto constant = BaseVector::wrapInConstant(10, 0, halfFull);
+    EXPECT_EQ(stringBufferOf(constant), halfFull->stringBuffers()[0].get());
+
+    auto lessThanHalfFull = makeSource(2 * packedValue.size());
+    ASSERT_GT(
+        lessThanHalfFull->stringBuffers()[0]->capacity(),
+        2 * packedValue.size());
+    constant = BaseVector::wrapInConstant(10, 0, lessThanHalfFull);
+    EXPECT_NE(
+        stringBufferOf(constant), lessThanHalfFull->stringBuffers()[0].get());
+    EXPECT_EQ(valueOf(constant), packedValue);
+  }
+
+  // A constant in another memory pool copies the value.
+  {
+    auto otherPool = rootPool_->addLeafChild("other");
+    auto constant = std::make_shared<ConstantVector<StringView>>(
+        otherPool.get(), 10, 0, flat);
+    EXPECT_NE(stringBufferOf(constant), sourceBuffer);
+    EXPECT_EQ(stringBufferOf(constant)->pool(), otherPool.get());
+    EXPECT_EQ(valueOf(constant), large);
+  }
+
+  // A value outside the source's string buffers is copied.
+  {
+    auto external = makeFlatVector<StringView>(1);
+    external->setNoCopy(0, StringView(large));
+    auto constant = BaseVector::wrapInConstant(10, 0, external);
+    EXPECT_NE(stringBufferOf(constant), nullptr);
+    EXPECT_NE(
+        constant->as<ConstantVector<StringView>>()->valueAt(0).data(),
+        large.data());
+  }
+
+  // A view has no memory pool, so its bytes are copied.
+  {
+    auto view = makeBufferView(std::as_bytes(std::span(large)));
+    auto viewed = makeFlatVector<StringView>(1);
+    viewed->setNoCopy(0, StringView(large));
+    viewed->addStringBuffer(view);
+    auto constant = BaseVector::wrapInConstant(10, 0, viewed);
+    EXPECT_NE(stringBufferOf(constant), view.get());
+    EXPECT_EQ(valueOf(constant), large);
+  }
+}
+
+TEST_F(VectorTest, copyConstantSharesStringBufferInSamePool) {
+  // A constant holds just its value and never reuses its buffer, so a constant
+  // made from it shares the buffer at any size when both are in the same pool.
+  const std::string value(100, 'a');
+  auto constant = std::make_shared<ConstantVector<StringView>>(
+      pool(), 10, false, VARCHAR(), StringView(value));
+  const Buffer* buffer = stringBufferOf(constant);
+  ASSERT_NE(buffer, nullptr);
+
+  auto copy = constant->copy(pool(), 4);
+  EXPECT_EQ(copy->size(), 4);
+  EXPECT_EQ(stringBufferOf(copy), buffer);
+  EXPECT_EQ(valueOf(copy), value);
+  EXPECT_EQ(stringBufferOf(constant->slice(0, 4)), buffer);
+  EXPECT_EQ(stringBufferOf(BaseVector::wrapInConstant(5, 3, constant)), buffer);
+
+  // A lazy vector that loads into the constant shares its buffer too.
+  auto lazy = std::make_shared<LazyVector>(
+      pool(),
+      VARCHAR(),
+      10,
+      std::make_unique<test::SimpleVectorLoader>(
+          [&](RowSet /*rows*/) { return constant; }));
+  auto overLazy =
+      std::make_shared<ConstantVector<StringView>>(pool(), 10, 1, lazy);
+  overLazy->loadedVector();
+  EXPECT_EQ(stringBufferOf(overLazy), buffer);
+  EXPECT_EQ(valueOf(overLazy), value);
+
+  // In another pool the value is copied into that pool.
+  auto otherPool = rootPool_->addLeafChild("copy");
+  auto otherCopy = constant->copy(otherPool.get(), 4);
+  EXPECT_NE(stringBufferOf(otherCopy), buffer);
+  EXPECT_EQ(stringBufferOf(otherCopy)->pool(), otherPool.get());
+  EXPECT_EQ(valueOf(otherCopy), value);
+
+  // Null and inline values have no buffer to share.
+  auto null = std::make_shared<ConstantVector<StringView>>(
+      pool(), 10, true, VARCHAR(), StringView());
+  EXPECT_TRUE(null->copy(pool(), 4)->isNullAt(0));
+  auto inlined = std::make_shared<ConstantVector<StringView>>(
+      pool(), 10, false, VARCHAR(), StringView("inline"));
+  auto inlineCopy = inlined->copy(pool(), 4);
+  EXPECT_EQ(stringBufferOf(inlineCopy), nullptr);
+  EXPECT_EQ(valueOf(inlineCopy), "inline");
+}
+
+TEST_F(VectorTest, wrapInConstantLargeStringMemory) {
+  constexpr int kNumConstants = 20;
+
+  auto bytesUsedByConstants = [&](const std::string& value) {
+    auto flat = makeFlatVector<std::string>({value});
+    const auto before = pool()->usedBytes();
+    std::vector<VectorPtr> constants;
+    constants.reserve(kNumConstants);
+    for (auto i = 0; i < kNumConstants; ++i) {
+      constants.push_back(BaseVector::wrapInConstant(1'000, 0, flat));
+    }
+    return pool()->usedBytes() - before;
+  };
+
+  const std::string copied(FlatVector<StringView>::kMaxStringSizeForReuse, 'a');
+  EXPECT_GE(bytesUsedByConstants(copied), kNumConstants * copied.size());
+  const std::string shared(copied.size() + 1, 'a');
+  EXPECT_LT(bytesUsedByConstants(shared), shared.size());
+}
+
+TEST_F(VectorTest, transferOrCopyToCopiesSharedConstantValue) {
+  auto otherPool = rootPool_->addLeafChild("transfer");
+
+  // A constant that shares its source's string buffer copies only its own value
+  // when transferred, and the source keeps its buffer.
+  const std::string other(200, 'b');
+  const std::string large(
+      FlatVector<StringView>::kMaxStringSizeForReuse + 1, 'c');
+  auto source = makeFlatVector<std::string>({other, large});
+  const auto constant = BaseVector::wrapInConstant(10, 1, source);
+  const Buffer* sourceBuffer = stringBufferAt(*source, 1);
+  ASSERT_EQ(stringBufferOf(constant), sourceBuffer);
+
+  constant->transferOrCopyTo(otherPool.get());
+  EXPECT_EQ(sourceBuffer->pool(), pool());
+  EXPECT_EQ(stringBufferOf(constant)->pool(), otherPool.get());
+  EXPECT_EQ(stringBufferOf(constant)->size(), large.size());
+  EXPECT_EQ(valueOf(constant), large);
 }
 
 TEST_F(VectorTest, rowResize) {
@@ -2179,8 +2438,7 @@ TEST_F(VectorTest, multipleDictionariesOverLazy) {
       pool(),
       INTEGER(),
       size,
-      std::make_unique<TestingLoader>(
-          makeFlatVector<int32_t>(size, [](auto row) { return row; })));
+      std::make_unique<TestingLoader>(makeFlatIdentityVector<int32_t>(size)));
 
   auto dict = BaseVector::wrapInDictionary(
       nullptr,
@@ -2199,7 +2457,7 @@ TEST_F(VectorTest, selectiveLoadingOfLazyDictionaryNested) {
   vector_size_t size = 10;
   auto indices =
       makeIndices(size, [&](auto row) { return (row % 2 == 0) ? row : 0; });
-  auto data = makeFlatVector<int32_t>(size, [](auto row) { return row; });
+  auto data = makeFlatIdentityVector<int32_t>(size);
 
   auto loader = std::make_unique<TestingLoader>(data);
   auto loaderPtr = loader.get();
@@ -2234,8 +2492,7 @@ TEST_F(VectorTest, nestedLazy) {
         pool(),
         INTEGER(),
         size,
-        std::make_unique<TestingLoader>(
-            makeFlatVector<int64_t>(size, [](auto row) { return row; })));
+        std::make_unique<TestingLoader>(makeFlatIdentityVector<int64_t>(size)));
   };
   auto lazy = makeLazy();
   auto dict = BaseVector::wrapInDictionary(
@@ -2276,13 +2533,58 @@ TEST_F(VectorTest, wrapInDictionaryOverLoadedLazy) {
       pool(),
       INTEGER(),
       size,
-      std::make_unique<TestingLoader>(
-          makeFlatVector<int64_t>(size, [](auto row) { return row; })));
+      std::make_unique<TestingLoader>(makeFlatIdentityVector<int64_t>(size)));
   lazy->loadedVector();
   EXPECT_TRUE(lazy->isLoaded());
-  auto dict = wrapInDictionary(makeIndices(size, folly::identity), size, lazy);
+  auto dict = wrapInDictionary(makeIndices(size, std::identity{}), size, lazy);
   auto valuesVector = dict->valueVector();
   EXPECT_FALSE(valuesVector->isLazy());
+}
+
+TEST_F(VectorTest, transposeIndicesAtEndOfMapping) {
+#if !XSIMD_WITH_AVX2
+  GTEST_SKIP() << "The transposes need AVX2.";
+#endif
+  // The wrap and result indices may end right before an unmapped page, so the
+  // transposes read and store only the first 'size' of them.
+  std::vector<vector_size_t> baseIndices(100);
+  std::iota(baseIndices.begin(), baseIndices.end(), 1'000);
+  const uint64_t baseNulls[2] = {~0ULL, ~0ULL};
+  common::testutil::PageBeforeGuard wrapPage;
+  common::testutil::PageBeforeGuard page;
+  for (const vector_size_t size : {5, 13}) {
+    SCOPED_TRACE(fmt::format("size {}", size));
+    std::vector<vector_size_t> indices(size);
+    for (auto i = 0; i < size; ++i) {
+      indices[i] = 99 - i * 7;
+    }
+    const auto wrapIndices = wrapPage.copyToEnd(indices);
+    std::vector<vector_size_t> expected(size);
+    for (auto i = 0; i < size; ++i) {
+      expected[i] = baseIndices[wrapIndices[i]];
+    }
+    {
+      auto result = page.atEnd<vector_size_t>(size);
+      BaseVector::transposeIndices(
+          baseIndices.data(), size, wrapIndices.data(), result.data());
+      EXPECT_EQ(
+          std::vector<vector_size_t>(result.begin(), result.end()), expected);
+    }
+    {
+      auto result = page.atEnd<vector_size_t>(size);
+      uint64_t resultNulls[2]{};
+      BaseVector::transposeIndicesWithNulls(
+          baseIndices.data(),
+          baseNulls,
+          size,
+          wrapIndices.data(),
+          nullptr,
+          result.data(),
+          resultNulls);
+      EXPECT_EQ(
+          std::vector<vector_size_t>(result.begin(), result.end()), expected);
+    }
+  }
 }
 
 TEST_F(VectorTest, dictionaryResize) {
@@ -2352,6 +2654,21 @@ TEST_F(VectorTest, dictionaryResize) {
     }
     for (int i = 15; i < 20; i++) {
       EXPECT_EQ(rawIndices[i], 3);
+    }
+  }
+
+  {
+    SCOPED_TRACE("empty base");
+    auto emptyBase = BaseVector::create(INTEGER(), 0, pool());
+    auto allNullDictionary = BaseVector::wrapInDictionary(
+        makeNulls(size, nullEvery(1)),
+        allocateIndices(size, pool()),
+        size,
+        emptyBase);
+    allNullDictionary->resize(size * 2);
+    allNullDictionary->validate();
+    for (auto i = 0; i < allNullDictionary->size(); ++i) {
+      EXPECT_TRUE(allNullDictionary->isNullAt(i));
     }
   }
 }
@@ -2612,6 +2929,58 @@ TEST_F(VectorTest, arraySliceMutability) {
 TEST_F(VectorTest, mapSliceMutability) {
   testArrayOrMapSliceMutability(
       std::dynamic_pointer_cast<MapVector>(createMap(vectorSize_, false)));
+}
+
+TEST_F(VectorTest, rowSliceOverShortChild) {
+  // Rows 2 to 5 are null, so the child only covers rows 0 and 1. Its offsets
+  // and sizes buffers have room for 6 rows, and the entries past row 1 point
+  // past its elements, as in a buffer kept after the vector shrank.
+  auto offsets = allocateOffsets(6, pool());
+  auto sizes = allocateSizes(6, pool());
+  auto* rawOffsets = offsets->asMutable<vector_size_t>();
+  auto* rawSizes = sizes->asMutable<vector_size_t>();
+  rawOffsets[1] = 2;
+  rawSizes[0] = 2;
+  rawSizes[1] = 1;
+  std::fill(rawOffsets + 2, rawOffsets + 6, 3);
+  std::fill(rawSizes + 2, rawSizes + 6, 2);
+  auto child = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      nullptr,
+      2,
+      offsets,
+      sizes,
+      makeFlatVector<int64_t>({1, 2, 3}));
+  auto row = std::make_shared<RowVector>(
+      pool(),
+      ROW("a", ARRAY(BIGINT())),
+      makeNulls({false, false, true, true, true, true}),
+      6,
+      std::vector<VectorPtr>{child});
+  row->validate({});
+
+  {
+    SCOPED_TRACE("Slice that ends past the child");
+    auto slice = row->slice(1, 4);
+    slice->validate({});
+    auto expected = makeRowVector(
+        {"a"}, {makeArrayVector<int64_t>({{3}, {}, {}, {}})}, [](auto index) {
+          return index > 0;
+        });
+    test::assertEqualVectors(expected, slice);
+  }
+
+  {
+    SCOPED_TRACE("Slice that starts past the child");
+    auto slice = row->slice(3, 3);
+    slice->validate({});
+    auto expected = makeRowVector(
+        {"a"}, {makeArrayVector<int64_t>({{}, {}, {}})}, [](auto /*row*/) {
+          return true;
+        });
+    test::assertEqualVectors(expected, slice);
+  }
 }
 
 // Demonstrates incorrect usage of the memory pool. The pool is destroyed
@@ -3132,6 +3501,206 @@ TEST_F(VectorTest, rowCopyRangesWithGap) {
   test::assertEqualVectors(expected, target);
 }
 
+TEST_F(VectorTest, rowCopyOneRowAllocatesNothing) {
+  constexpr vector_size_t kSize{100'000};
+  auto target = makeRowVector(
+      {makeFlatVector<int64_t>(kSize, [](auto row) { return row; })});
+  auto source = makeRowVector({makeFlatVector<int64_t>({-1, -2})});
+
+  // Copying one row to the end of a large target must not allocate buffers
+  // in proportion to the target's size.
+  const auto numAllocs = pool()->stats().numAllocs;
+  target->copy(source.get(), kSize - 1, 1, 1);
+  EXPECT_EQ(pool()->stats().numAllocs, numAllocs);
+
+  auto expected = makeRowVector({makeFlatVector<int64_t>(
+      kSize, [](auto row) { return row == kSize - 1 ? -2 : row; })});
+  test::assertEqualVectors(expected, target);
+}
+
+TEST_F(VectorTest, rowCopyNullChild) {
+  const auto type = ROW({"a", "b"}, BIGINT());
+  auto source = std::make_shared<RowVector>(
+      pool(),
+      type,
+      nullptr,
+      2,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({3, 4}), nullptr});
+
+  {
+    auto target = makeRowVector(
+        {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({1, 2})});
+    target->copy(source.get(), 0, 1, 1);
+    test::assertEqualVectors(
+        makeFlatVector<int64_t>({4, 2}), target->childAt(0));
+    EXPECT_EQ(target->childAt(1), nullptr);
+  }
+
+  {
+    auto target = makeRowVector(
+        {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({1, 2})});
+    const BaseVector::CopyRange range{
+        .sourceIndex = 1, .targetIndex = 0, .count = 1};
+    target->copyRanges(source.get(), folly::Range(&range, 1));
+    test::assertEqualVectors(
+        makeFlatVector<int64_t>({4, 2}), target->childAt(0));
+    EXPECT_EQ(target->childAt(1), nullptr);
+  }
+}
+
+TEST_F(VectorTest, rowCopyNullChildAllocatesNothing) {
+  constexpr vector_size_t kSize{100'000};
+  const auto type = ROW({"a", "b"}, BIGINT());
+  auto source = std::make_shared<RowVector>(
+      pool(),
+      type,
+      nullptr,
+      2,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({-1, -2}), nullptr});
+  auto target = makeRowVector(
+      {makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+       makeFlatVector<int64_t>(kSize, [](auto row) { return row; })});
+
+  // The first copy drops the child that the source lacks. Later copies must
+  // not make a target-sized child only to drop it again.
+  target->copy(source.get(), kSize - 2, 0, 1);
+  EXPECT_EQ(target->childAt(1), nullptr);
+  const auto numAllocs = pool()->stats().numAllocs;
+  target->copy(source.get(), kSize - 1, 1, 1);
+  EXPECT_EQ(pool()->stats().numAllocs, numAllocs);
+  EXPECT_EQ(target->childAt(1), nullptr);
+
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>(
+          kSize,
+          [](auto row) {
+            return row == kSize - 2 ? -1 : (row == kSize - 1 ? -2 : row);
+          }),
+      target->childAt(0));
+}
+
+TEST_F(VectorTest, rowCopyOneRowFromEncodedSourceAllocatesNothing) {
+  constexpr vector_size_t kSize{100'000};
+  auto base = makeRowVector(
+      {makeFlatVector<int64_t>(kSize, [](auto row) { return row; })});
+  base->setNull(0, true);
+  auto indices = makeIndicesInReverse(kSize);
+  struct TestParam {
+    std::string name;
+    VectorPtr source;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  std::vector<TestParam> testSettings = {
+      {"dictionaryOverNulls", wrapInDictionary(indices, kSize, base)},
+      {"twoDictionaries",
+       wrapInDictionary(
+           indices, kSize, wrapInDictionary(indices, kSize, base))},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto target = makeRowVector({makeFlatVector<int64_t>({1, 2})});
+    target->setNull(0, true);
+
+    // Copying one row of a large source must not allocate buffers in
+    // proportion to the source's size.
+    const auto numAllocs = pool()->stats().numAllocs;
+    const BaseVector::CopyRange range{
+        .sourceIndex = 10, .targetIndex = 1, .count = 1};
+    target->copyRanges(testData.source.get(), folly::Range(&range, 1));
+    EXPECT_EQ(pool()->stats().numAllocs, numAllocs);
+    EXPECT_TRUE(target->equalValueAt(testData.source.get(), 1, 10));
+  }
+}
+
+TEST_F(VectorTest, rowCopyRangesEncodedSources) {
+  constexpr vector_size_t kSize{8};
+  auto makeBase = [&](vector_size_t size) {
+    return makeRowVector(
+        {makeFlatVector<int64_t>(
+             size, [](auto row) { return row; }, nullEvery(3)),
+         makeFlatVector<std::string>(
+             size, [](auto row) { return std::string(20, 'a' + row); }),
+         makeFlatVector<bool>(
+             size, [](auto row) { return row % 2 == 0; }, nullEvery(4)),
+         makeArrayVector<int32_t>(
+             size,
+             [](auto row) { return row % 3; },
+             [](auto row) { return row; }),
+         makeRowVector({makeFlatVector<int32_t>(
+             size, [](auto row) { return row * 10; })})});
+  };
+  auto base = makeBase(kSize);
+  auto nullableBase = makeBase(kSize);
+  nullableBase->setNull(1, true);
+  nullableBase->setNull(6, true);
+
+  // A source whose children are shorter than the parent, which is null at the
+  // rows past the children.
+  auto shortChildren = makeBase(kSize - 2)->children();
+  auto shortSource = std::make_shared<RowVector>(
+      pool(),
+      base->type(),
+      makeNulls(kSize, [](auto row) { return row >= kSize - 2; }),
+      kSize,
+      shortChildren);
+
+  auto shuffle = makeIndices(kSize, [](auto row) { return (row * 3) % kSize; });
+  struct TestParam {
+    std::string name;
+    VectorPtr source;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  std::vector<TestParam> testSettings = {
+      {"flat", base},
+      {"flatWithNulls", nullableBase},
+      {"shortChildren", shortSource},
+      {"dictionary", wrapInDictionary(shuffle, kSize, base)},
+      {"dictionaryWithNulls",
+       BaseVector::wrapInDictionary(
+           makeNulls(kSize, nullEvery(4)), shuffle, kSize, base)},
+      {"dictionaryOverNulls", wrapInDictionary(shuffle, kSize, nullableBase)},
+      {"twoDictionaries",
+       wrapInDictionary(
+           shuffle, kSize, wrapInDictionary(shuffle, kSize, nullableBase))},
+      {"constant", BaseVector::wrapInConstant(kSize, 2, base)},
+      {"nullConstant", BaseVector::wrapInConstant(kSize, 1, nullableBase)},
+  };
+  const std::vector<BaseVector::CopyRange> ranges = {
+      {.sourceIndex = 1, .targetIndex = 2, .count = 3},
+      {.sourceIndex = 5, .targetIndex = 6, .count = 3},
+      {.sourceIndex = 0, .targetIndex = 10, .count = 1},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto original = makeBase(12);
+    auto target = BaseVector::copy(*original);
+    target->copyRanges(testData.source.get(), ranges);
+
+    std::vector<bool> copied(target->size(), false);
+    for (const auto& range : ranges) {
+      for (auto i = 0; i < range.count; ++i) {
+        const auto row = range.targetIndex + i;
+        copied[row] = true;
+        EXPECT_TRUE(target->equalValueAt(
+            testData.source.get(), row, range.sourceIndex + i))
+            << "target row " << row;
+      }
+    }
+    for (auto row = 0; row < target->size(); ++row) {
+      if (!copied[row]) {
+        EXPECT_TRUE(target->equalValueAt(original.get(), row, row))
+            << "untouched row " << row;
+      }
+    }
+  }
+}
+
 TEST_F(VectorTest, containsNullAtIntegers) {
   VectorPtr data = makeFlatVector<int32_t>({1, 2, 3});
   for (auto i = 0; i < data->size(); ++i) {
@@ -3261,7 +3830,7 @@ TEST_F(VectorTest, containsNullAtStructs) {
 }
 
 TEST_F(VectorTest, mutableValues) {
-  auto vector = makeFlatVector<int64_t>(1'000, [](auto row) { return row; });
+  auto vector = makeFlatIdentityVector<int64_t>(1'000);
 
   auto* rawValues = vector->rawValues();
   vector->mutableValues();
@@ -4060,7 +4629,7 @@ TEST_F(VectorTest, ensureNullRowsEmpty) {
 }
 
 TEST_F(VectorTest, pushDictionaryToRowVectorLeaves) {
-  auto iota = makeFlatVector<int64_t>(10, folly::identity);
+  auto iota = makeFlatIdentityVector<int64_t>(10);
   auto output = RowVector::pushDictionaryToRowVectorLeaves(iota);
   ASSERT_EQ(output, iota);
 

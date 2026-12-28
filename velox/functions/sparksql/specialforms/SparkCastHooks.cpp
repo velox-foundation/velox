@@ -18,7 +18,9 @@
 
 #include <cmath>
 #include <exception>
+#include <type_traits>
 
+#include "velox/common/EnumDefine.h"
 #include "velox/common/base/VeloxException.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
@@ -35,12 +37,23 @@ namespace {
 // overflows. Spark throws here unconditionally, ANSI or not.
 constexpr int64_t kMaxTimestampUtcDays = 106'751'991;
 
+const auto& sparkCastModeNames() {
+  static const folly::F14FastMap<SparkCastMode, std::string_view> kNames = {
+      {SparkCastMode::kLegacy, "LEGACY"},
+      {SparkCastMode::kAnsi, "ANSI"},
+      {SparkCastMode::kTry, "TRY"},
+  };
+  return kNames;
+}
+
 } // namespace
+
+VELOX_DEFINE_ENUM_NAME(SparkCastMode, sparkCastModeNames);
 
 SparkCastHooks::SparkCastHooks(
     const velox::core::QueryConfig& config,
-    bool allowOverflow)
-    : config_(config), allowOverflow_(allowOverflow) {
+    SparkCastMode mode)
+    : config_(config), mode_(mode) {
   const auto sessionTzName = config.sessionTimezone();
   if (!sessionTzName.empty()) {
     timestampToStringOptions_.timeZone = tz::locateZone(sessionTzName);
@@ -61,16 +74,29 @@ Expected<Timestamp> SparkCastHooks::castStringToTimestamp(
   if (conversionResult.hasError()) {
     return folly::makeUnexpected(conversionResult.error());
   }
+  Timestamp result;
   if (!adjustTimezone) {
     // For TIMESTAMP UTC, ignore any timezone suffix and store the parsed
     // timestamp fields as-is, not subject to session timezone adjustment.
-    return conversionResult.value().timestamp;
+    result = conversionResult.value().timestamp;
+  } else {
+    auto sessionTimezone = config_.sessionTimezone().empty()
+        ? nullptr
+        : tz::locateZone(config_.sessionTimezone());
+    result = util::fromParsedTimestampWithTimeZone(
+        conversionResult.value(), sessionTimezone);
   }
-  auto sessionTimezone = config_.sessionTimezone().empty()
-      ? nullptr
-      : tz::locateZone(config_.sessionTimezone());
-  return util::fromParsedTimestampWithTimeZone(
-      conversionResult.value(), sessionTimezone);
+  // A timestamp must fit in 64-bit microseconds since the epoch.
+  if (result < Timestamp::minMicros() || result > Timestamp::maxMicros()) {
+    if (threadSkipErrorDetails()) {
+      return folly::makeUnexpected(Status::UserError());
+    }
+    return folly::makeUnexpected(
+        Status::UserError(
+            "The value cannot be cast to TIMESTAMP due to an overflow: \"{}\"",
+            view));
+  }
+  return result;
 }
 
 template <typename T>
@@ -82,8 +108,20 @@ Expected<Timestamp> SparkCastHooks::castNumberToTimestamp(
   static constexpr long double kMinTimestampMicros =
       static_cast<long double>(std::numeric_limits<int64_t>::min());
 
-  const long double micros =
-      static_cast<long double>(value) * Timestamp::kMicrosecondsInSecond;
+  // Spark multiplies a floating-point value by 1'000'000 in double precision.
+  // A more precise product can truncate to a different number of
+  // microseconds.
+  const long double micros = std::is_floating_point_v<T>
+      ? static_cast<double>(value) * Timestamp::kMicrosecondsInSecond
+      : static_cast<long double>(value) * Timestamp::kMicrosecondsInSecond;
+
+  // Spark's ANSI overflow check accepts products up to Long.MaxValue converted
+  // to double, which is 2^63. So a product of 2^63 saturates in every mode.
+  if constexpr (std::is_floating_point_v<T>) {
+    if (micros == -kMinTimestampMicros) [[unlikely]] {
+      return Timestamp::fromMicrosNoError(std::numeric_limits<int64_t>::max());
+    }
+  }
 
   if (micros > kMaxTimestampMicros) {
     if (allowOverflow) {
@@ -122,23 +160,23 @@ Expected<int64_t> SparkCastHooks::castTimestampToBigint(
 
 Expected<std::optional<Timestamp>> SparkCastHooks::castDoubleToTimestamp(
     double value) const {
-  if (allowOverflow_) {
-    if (FOLLY_UNLIKELY(std::isnan(value) || std::isinf(value))) {
+  if (mode_ == SparkCastMode::kLegacy) {
+    if (std::isnan(value) || std::isinf(value)) [[unlikely]] {
       return std::nullopt;
     }
 
-    auto result = castNumberToTimestamp(value, allowOverflow_);
+    auto result = castNumberToTimestamp(value, /*allowOverflow=*/true);
     VELOX_DCHECK(!result.hasError());
     return result.value();
   }
 
-  if (FOLLY_UNLIKELY(std::isnan(value) || std::isinf(value))) {
+  if (std::isnan(value) || std::isinf(value)) [[unlikely]] {
     return folly::makeUnexpected(
         Status::UserError(
             "The value cannot be cast to TIMESTAMP because it is malformed."));
   }
 
-  auto result = castNumberToTimestamp(value, allowOverflow_);
+  auto result = castNumberToTimestamp(value, /*allowOverflow=*/false);
   if (result.hasError()) {
     return folly::makeUnexpected(result.error());
   }
@@ -210,9 +248,9 @@ bool SparkCastHooks::isDateOverflowForTimestampUtc(int64_t days) const {
 }
 
 exec::PolicyType SparkCastHooks::getPolicy() const {
-  if (!allowOverflow_) {
-    return exec::PolicyType::SparkTryCastPolicy;
+  if (mode_ == SparkCastMode::kLegacy) {
+    return exec::PolicyType::SparkCastPolicy;
   }
-  return exec::PolicyType::SparkCastPolicy;
+  return exec::PolicyType::SparkAnsiCastPolicy;
 }
 } // namespace facebook::velox::functions::sparksql

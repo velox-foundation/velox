@@ -17,8 +17,8 @@
 
 #include <unordered_map>
 #include "folly/CppAttributes.h"
+#include "velox/dwio/nimble/common/SchemaTypes.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
-#include "velox/dwio/nimble/velox/SchemaTypes.h"
 
 namespace facebook::nimble {
 
@@ -50,7 +50,11 @@ class EncodingLayoutTree {
       constexpr static StreamIdentifier OffsetsStream = 0;
       constexpr static StreamIdentifier LengthsStream = 1;
     };
-    struct SlidingWindowMap {
+    struct MapWithOffsets {
+      constexpr static StreamIdentifier OffsetsStream = 0;
+      constexpr static StreamIdentifier LengthsStream = 1;
+    };
+    struct SlidingWindowArray {
       constexpr static StreamIdentifier OffsetsStream = 0;
       constexpr static StreamIdentifier LengthsStream = 1;
     };

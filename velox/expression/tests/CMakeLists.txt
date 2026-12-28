@@ -21,6 +21,7 @@ add_executable(
   ConjunctTest.cpp
   ConstantFlatVectorReaderTest.cpp
   CustomTypeTest.cpp
+  DecodedArgsTest.cpp
   ExprCompilerTest.cpp
   ExprEncodingsTest.cpp
   ExprOptimizerTest.cpp
@@ -99,6 +100,7 @@ velox_add_test_headers(velox_expression_verifier ExpressionVerifier.h)
 
 target_link_libraries(
   velox_expression_verifier
+  velox_parse_utils
   velox_vector_test_lib
   velox_vector_fuzzer
   velox_fuzzer_util
@@ -110,6 +112,7 @@ add_library(velox_expression_runner ExpressionRunner.cpp)
 velox_add_test_headers(velox_expression_runner ExpressionRunner.h)
 target_link_libraries(
   velox_expression_runner
+  velox_parse_utils
   velox_expression_verifier
   velox_fuzzer_util
   velox_functions_prestosql

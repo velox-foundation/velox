@@ -15,12 +15,13 @@
  */
 
 #include "velox/functions/sparksql/aggregates/Register.h"
+#include "velox/functions/Registerer.h"
 
 #include "velox/functions/sparksql/aggregates/ApproxPercentileAggregate.h"
 #include "velox/functions/sparksql/aggregates/AverageAggregate.h"
 #include "velox/functions/sparksql/aggregates/BitmapConstructAggAggregate.h"
 #include "velox/functions/sparksql/aggregates/BitmapOrAggAggregate.h"
-#include "velox/functions/sparksql/aggregates/BitwiseXorAggregate.h"
+#include "velox/functions/sparksql/aggregates/BitwiseAggregates.h"
 #include "velox/functions/sparksql/aggregates/BloomFilterAggAggregate.h"
 #include "velox/functions/sparksql/aggregates/CentralMomentsAggregate.h"
 #include "velox/functions/sparksql/aggregates/CollectListAggregate.h"
@@ -63,15 +64,20 @@ void registerAggregateFunctions(
       prefix + "bitmap_construct_agg", withCompanionFunctions, overwrite);
   registerBitmapOrAggAggregate(
       prefix + "bitmap_or_agg", withCompanionFunctions, overwrite);
-  registerBitwiseXorAggregate(prefix, withCompanionFunctions, overwrite);
+  registerBitwiseAggregates(prefix, withCompanionFunctions, overwrite);
   registerBloomFilterAggAggregate(
       prefix + "bloom_filter_agg", withCompanionFunctions, overwrite);
-  registerAverage(prefix + "avg", withCompanionFunctions, overwrite);
+  registerAverage(
+      prefixedNames(prefix, {"avg", "mean"}),
+      withCompanionFunctions,
+      overwrite);
   registerSum(prefix + "sum", withCompanionFunctions, overwrite);
   registerCentralMomentsAggregate(prefix, withCompanionFunctions, overwrite);
   registerCollectSetAggAggregate(prefix, withCompanionFunctions, overwrite);
   registerCollectListAggregate(
-      {prefix + "collect_list"}, withCompanionFunctions, overwrite);
+      prefixedNames(prefix, {"collect_list", "array_agg"}),
+      withCompanionFunctions,
+      overwrite);
   registerRegrReplacementAggregate(prefix, withCompanionFunctions, overwrite);
   registerModeAggregate(prefix, withCompanionFunctions, overwrite);
   registerVarianceAggregate(prefix, withCompanionFunctions, overwrite);

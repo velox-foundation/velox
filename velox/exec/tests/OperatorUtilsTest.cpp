@@ -16,6 +16,7 @@
 #include "velox/exec/OperatorUtils.h"
 #include <gtest/gtest.h>
 #include <string_view>
+#include "velox/common/testutil/PageBeforeGuard.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/tests/utils/MergeTestBase.h"
@@ -450,6 +451,79 @@ TEST_F(OperatorUtilsTest, gatherCopy) {
   }
 }
 
+TEST_F(OperatorUtilsTest, gatherCopyRunsOfComplexRows) {
+  constexpr vector_size_t kNumRows{20};
+  const auto makeSource = [&](int32_t base) {
+    return makeRowVector({
+        makeArrayVector<int32_t>(
+            kNumRows,
+            [](auto row) { return row % 3; },
+            [base](auto row) { return base + row; },
+            [](auto row) { return row == 5; }),
+        makeRowVector(
+            {makeFlatVector<int32_t>(
+                kNumRows, [base](auto row) { return base + row; })},
+            [](auto row) { return row == 7; }),
+        makeMapVector<int32_t, int64_t>(
+            kNumRows,
+            [](auto row) { return row % 2; },
+            [base](auto row) { return base + row; },
+            [](auto row) { return row; }),
+    });
+  };
+  const auto first = makeSource(0);
+  const auto second = makeSource(1'000);
+
+  // Runs of consecutive rows of one source, a run cut by a gap in the source
+  // rows, and alternating sources.
+  const std::vector<std::pair<const RowVector*, vector_size_t>> rows{
+      {first.get(), 3},
+      {first.get(), 4},
+      {first.get(), 5},
+      {first.get(), 6},
+      {first.get(), 7},
+      {first.get(), 9},
+      {first.get(), 10},
+      {second.get(), 11},
+      {second.get(), 12},
+      {first.get(), 13},
+      {second.get(), 0},
+      {second.get(), 19},
+  };
+  std::vector<const RowVector*> sources;
+  std::vector<vector_size_t> sourceIndices;
+  for (const auto& [source, row] : rows) {
+    sources.emplace_back(source);
+    sourceIndices.emplace_back(row);
+  }
+
+  constexpr vector_size_t kTargetIndex{4};
+  auto target =
+      BaseVector::create<RowVector>(first->type(), kNumRows, pool_.get());
+  for (auto i = 0; i < target->childrenSize(); ++i) {
+    target->childAt(i)->resize(kNumRows);
+  }
+  gatherCopy(
+      target.get(),
+      kTargetIndex,
+      static_cast<vector_size_t>(rows.size()),
+      sources,
+      sourceIndices);
+
+  for (auto column = 0; column < target->childrenSize(); ++column) {
+    SCOPED_TRACE(fmt::format("column {}", column));
+    const auto& vector = target->childAt(column);
+    for (auto i = 0; i < rows.size(); ++i) {
+      const auto* source = sources[i]->childAt(column).get();
+      ASSERT_EQ(
+          vector->isNullAt(kTargetIndex + i),
+          source->isNullAt(sourceIndices[i]));
+      ASSERT_TRUE(
+          vector->equalValueAt(source, kTargetIndex + i, sourceIndices[i]));
+    }
+  }
+}
+
 TEST_F(OperatorUtilsTest, gatherCopyEncoding) {
   std::shared_ptr<const RowType> rowType;
   std::shared_ptr<const RowType> reversedRowType;
@@ -498,6 +572,111 @@ TEST_F(OperatorUtilsTest, gatherCopyEncoding) {
   // Gather copy with non-identical column mapping.
   gatherCopyTest(rowType, reversedRowType, 1, false);
   gatherCopyTest(rowType, reversedRowType, 5, false);
+}
+
+TEST_F(OperatorUtilsTest, gatherCopyScalarFastPathAndTrailingNullSources) {
+  const std::string longStrA(32, 'a');
+  const std::string longStrB(32, 'b');
+  auto batchA = makeRowVector({
+      makeNullableFlatVector<std::string>({longStrA, "inline", std::nullopt}),
+      makeArrayVector<int32_t>({{1, 2}, {3}, {}}),
+  });
+  auto batchB = makeRowVector({
+      makeNullableFlatVector<std::string>({longStrB}),
+      makeArrayVector<int32_t>({{4, 5}}),
+  });
+  auto allNullBatch = makeRowVector({
+      makeNullableFlatVector<std::string>(
+          std::vector<std::optional<std::string>>{std::nullopt}),
+      makeArrayVector<int32_t>({{6}}),
+  });
+
+  // Leave trailing nullptr entries beyond 'count' (count = 5 < size = 8).
+  std::vector<const RowVector*> sources = {
+      batchA.get(),
+      batchA.get(),
+      batchB.get(),
+      batchA.get(),
+      allNullBatch.get(),
+      nullptr,
+      nullptr,
+      nullptr,
+  };
+  std::vector<vector_size_t> sourceIndices = {0, 1, 0, 2, 0, 0, 0, 0};
+
+  auto target = BaseVector::create<RowVector>(ROW({VARCHAR()}), 5, pool());
+  gatherCopy(target.get(), 0, 5, sources, sourceIndices, {{0, 0}});
+
+  // Verify scalarGatherCopy ran zero-copy (sharing string buffers rather than
+  // copying bytes) even though column 1 of batchA/batchB is an ARRAY.
+  const auto* targetFlat = target->childAt(0)->asFlatVector<StringView>();
+  const auto* srcFlatA = batchA->childAt(0)->asFlatVector<StringView>();
+  const auto* srcFlatB = batchB->childAt(0)->asFlatVector<StringView>();
+  ASSERT_FALSE(targetFlat->isNullAt(0));
+  EXPECT_EQ(targetFlat->valueAtFast(0).data(), srcFlatA->valueAtFast(0).data());
+  EXPECT_EQ(targetFlat->valueAtFast(1), StringView("inline"));
+  EXPECT_EQ(targetFlat->valueAtFast(2).data(), srcFlatB->valueAtFast(0).data());
+  EXPECT_TRUE(targetFlat->isNullAt(3));
+  EXPECT_TRUE(targetFlat->isNullAt(4));
+  EXPECT_EQ(targetFlat->stringBuffers().size(), 2);
+
+  // Reusing 'target' (which already has a populated nulls buffer at rows 3..4)
+  // and overwriting rows 3..4 with non-null values must clear stale null bits.
+  std::vector<const RowVector*> overwriteSources = {batchA.get(), batchB.get()};
+  std::vector<vector_size_t> overwriteIndices = {1, 0};
+  gatherCopy(target.get(), 3, 2, overwriteSources, overwriteIndices, {{0, 0}});
+  EXPECT_FALSE(targetFlat->isNullAt(3));
+  EXPECT_EQ(targetFlat->valueAtFast(3), StringView("inline"));
+  EXPECT_FALSE(targetFlat->isNullAt(4));
+  EXPECT_EQ(targetFlat->valueAtFast(4).data(), srcFlatB->valueAtFast(0).data());
+}
+
+TEST_F(OperatorUtilsTest, gatherCopyOpaqueAndUnknown) {
+  struct Payload {
+    int value{0};
+  };
+  auto p1 = std::make_shared<Payload>(Payload{11});
+  auto p2 = std::make_shared<Payload>(Payload{22});
+  auto opaqueType = OPAQUE<Payload>();
+  auto rowType = ROW({opaqueType, UNKNOWN()});
+
+  auto batchA = makeRowVector({
+      makeFlatVector<std::shared_ptr<void>>(
+          2,
+          [&](vector_size_t row) -> std::shared_ptr<void> {
+            return row == 0 ? p1 : nullptr;
+          },
+          [](vector_size_t row) { return row == 1; },
+          opaqueType),
+      makeAllNullFlatVector<UnknownValue>(2),
+  });
+  auto batchB = makeRowVector({
+      makeFlatVector<std::shared_ptr<void>>(
+          1,
+          [&](vector_size_t) -> std::shared_ptr<void> { return p2; },
+          nullptr,
+          opaqueType),
+      makeAllNullFlatVector<UnknownValue>(1),
+  });
+
+  std::vector<const RowVector*> sources = {
+      batchA.get(), batchB.get(), batchA.get()};
+  std::vector<vector_size_t> sourceIndices = {0, 0, 1};
+  auto target = BaseVector::create<RowVector>(rowType, 3, pool());
+  gatherCopy(target.get(), 0, 3, sources, sourceIndices);
+
+  const auto* targetOpaque =
+      target->childAt(0)->asFlatVector<std::shared_ptr<void>>();
+  ASSERT_FALSE(targetOpaque->isNullAt(0));
+  EXPECT_EQ(
+      std::static_pointer_cast<Payload>(targetOpaque->valueAt(0))->value, 11);
+  ASSERT_FALSE(targetOpaque->isNullAt(1));
+  EXPECT_EQ(
+      std::static_pointer_cast<Payload>(targetOpaque->valueAt(1))->value, 22);
+  EXPECT_TRUE(targetOpaque->isNullAt(2));
+  for (vector_size_t i{0}; i < 3; ++i) {
+    EXPECT_TRUE(target->childAt(1)->isNullAt(i));
+  }
 }
 
 TEST_F(OperatorUtilsTest, gatherMerge) {
@@ -966,4 +1145,37 @@ TEST_F(OperatorUtilsTest, wrapMany) {
       projected[4]->valueVector()->encoding(), VectorEncoding::Simple::FLAT);
   EXPECT_EQ(
       projected[6]->valueVector()->encoding(), VectorEncoding::Simple::FLAT);
+}
+
+TEST_F(OperatorUtilsTest, wrapOneWithMappingAtEndOfPage) {
+#if !XSIMD_WITH_AVX2
+  GTEST_SKIP() << "The transpose with nulls needs AVX2.";
+#endif
+  // A mapping that wraps external memory is a BufferView, which may end right
+  // before an unmapped page.
+  constexpr vector_size_t kSize = 100;
+  std::vector<vector_size_t> rawMapping(kSize);
+  for (auto i = 0; i < kSize; ++i) {
+    rawMapping[i] = 2 * kSize - 1 - 2 * i;
+  }
+  common::testutil::PageBeforeGuard page;
+  BufferPtr mapping = copyToEndOfPage(page, rawMapping);
+  auto base = makeFlatVector<int32_t>(2 * kSize, [](auto row) { return row; });
+  auto indices = makeIndices(2 * kSize, [](auto row) { return row; });
+  for (const bool hasBaseNulls : {false, true}) {
+    SCOPED_TRACE(fmt::format("hasBaseNulls {}", hasBaseNulls));
+    BufferPtr nulls;
+    if (hasBaseNulls) {
+      nulls = AlignedBuffer::allocate<bool>(2 * kSize, pool_.get(), true);
+      bits::setNull(nulls->asMutable<uint64_t>(), 7);
+    }
+    auto dictionary =
+        BaseVector::wrapInDictionary(nulls, indices, 2 * kSize, base);
+    WrapState state;
+    auto wrapped = wrapOne(kSize, mapping, dictionary, nullptr, state);
+    assertEqualVectors(
+        BaseVector::wrapInDictionary(
+            nullptr, makeIndices(rawMapping), kSize, dictionary),
+        wrapped);
+  }
 }

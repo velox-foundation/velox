@@ -22,7 +22,7 @@
 
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/connectors/hive/iceberg/IcebergFieldMetadata.h"
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/type/Subfield.h"
 #include "velox/type/Type.h"
 
@@ -34,13 +34,19 @@ class IcebergColumnHandle : public HiveColumnHandle {
       const std::string& name,
       ColumnType columnType,
       TypePtr dataType,
-      parquet::ParquetFieldId icebergField,
+      dwio::common::FieldId icebergField,
       std::vector<common::Subfield> requiredSubfields = {},
       std::optional<std::string> initialDefaultValue = std::nullopt,
       IcebergFieldMetadata icebergMetadata = {},
-      std::function<void(VectorPtr&)> postProcessor = {});
+      std::function<void(VectorPtr&)> postProcessor = {},
+      /// Iceberg V3 write-default value for this column, serialized as a
+      /// string. DATE and TIMESTAMP use ISO form in UTC ("2024-01-15",
+      /// "2024-01-15 10:30:00.000000") rather than the numeric encoding
+      /// partition values use. Set only on columns that carry an Iceberg
+      /// write-default; nullopt otherwise.
+      std::optional<std::string> writeDefaultValue = std::nullopt);
 
-  const parquet::ParquetFieldId& field() const;
+  const dwio::common::FieldId& field() const;
 
   /// Iceberg V3 type-disambiguation attributes for this column, parallel to
   /// field(). Empty for callers that do not supply V3 metadata.
@@ -60,10 +66,15 @@ class IcebergColumnHandle : public HiveColumnHandle {
 
   static void registerSerDe();
 
+  const std::optional<std::string>& writeDefaultValue() const {
+    return writeDefaultValue_;
+  }
+
  private:
-  const parquet::ParquetFieldId field_;
+  const dwio::common::FieldId field_;
   const std::optional<std::string> initialDefaultValue_;
   const IcebergFieldMetadata icebergMetadata_;
+  const std::optional<std::string> writeDefaultValue_;
 };
 
 using IcebergColumnHandlePtr = std::shared_ptr<const IcebergColumnHandle>;

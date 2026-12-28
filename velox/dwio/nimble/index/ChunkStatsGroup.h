@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "velox/dwio/nimble/index/IndexTypes.h"
 #include "velox/dwio/nimble/tablet/Chunk.h"
@@ -50,7 +51,8 @@ class ChunkStatsGroup : public std::enable_shared_from_this<ChunkStatsGroup> {
   virtual ~ChunkStatsGroup();
 
   /// Creates a StreamIndex for the specified stripe and stream ID.
-  /// Returns nullptr when the stream has neither multiple chunks nor bounds.
+  /// Returns nullptr when the stream has no chunk metadata. Implementations may
+  /// return an index for a single chunk when statistics support pruning.
   /// @param streamSize Total byte size of the stream in this stripe.
   virtual std::shared_ptr<StreamIndex> createStreamIndex(
       uint32_t stripe,
@@ -85,6 +87,18 @@ class ChunkStatsGroup : public std::enable_shared_from_this<ChunkStatsGroup> {
   const uint32_t streamCount_;
 };
 
+/// Order of a stream's chunk bounds within a stripe. Only chunks that store
+/// bounds count. A chunk without bounds is not necessarily all null, and the
+/// order says nothing about it.
+enum class ChunkBoundaryOrder : uint8_t {
+  /// The bounds may be in any order.
+  kUnordered,
+  /// Each chunk's min and max are at least those of the chunk before it.
+  kAscending,
+  /// Each chunk's min and max are at most those of the chunk before it.
+  kDescending,
+};
+
 /// Provides chunk-level seeking for a specific stream within a stripe.
 /// Implementations supply version-specific access to chunk statistics.
 class StreamIndex {
@@ -102,6 +116,18 @@ class StreamIndex {
   /// Returns the total number of rows in this stream.
   virtual uint32_t rowCount() const = 0;
 
+  /// Returns the absolute chunk index range [start, end) for this stream.
+  virtual std::pair<uint32_t, uint32_t> chunkRange() const;
+
+  /// Returns the exclusive end row for the chunk at the given absolute
+  /// position.
+  virtual uint32_t chunkEndRow(uint32_t chunkIndex) const;
+
+  /// Returns the per-chunk min and max values at the absolute position, or
+  /// std::nullopt when bounds are absent.
+  virtual std::optional<std::pair<ChunkStatValue, ChunkStatValue>> chunkBounds(
+      uint32_t chunkIndex) const;
+
   /// Returns the per-chunk min value at the absolute position reported by
   /// ChunkLocation::chunkIndex, or std::nullopt when bounds are absent.
   virtual std::optional<ChunkStatValue> chunkMinValue(
@@ -111,6 +137,15 @@ class StreamIndex {
   /// ChunkLocation::chunkIndex, or std::nullopt when bounds are absent.
   virtual std::optional<ChunkStatValue> chunkMaxValue(
       uint32_t chunkIndex) const;
+
+  /// Returns true when the chunk at the absolute position stores bounds. The V2
+  /// index answers from a presence bit, without decoding the bounds as
+  /// chunkBounds() does.
+  virtual bool hasChunkBounds(uint32_t chunkIndex) const;
+
+  /// Returns the order of this stream's chunk bounds that the writer recorded,
+  /// or std::nullopt when the file does not record it.
+  virtual std::optional<ChunkBoundaryOrder> chunkBoundaryOrder() const;
 
   /// Returns the stream ID this index is for.
   uint32_t streamId() const {

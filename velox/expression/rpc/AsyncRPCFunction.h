@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
@@ -72,6 +73,10 @@ struct TextPayload {
   std::string text;
 
   explicit TextPayload(std::string value) : text(std::move(value)) {}
+
+  int64_t retainedBytes() const noexcept {
+    return static_cast<int64_t>(text.capacity());
+  }
 };
 
 /// Wraps text as a response payload. Returns the payload by value: it is
@@ -97,8 +102,9 @@ inline TextPayload makeTextPayload(std::string value) {
 ///
 /// Subclasses implement domain-specific dispatch and response handling
 /// (e.g., LLM inference, embedding calls). The RPCOperator handles async
-/// coordination: rate limiting, timeout wrapping, rowId assignment,
-/// RPCState wiring, and passthrough columns.
+/// coordination: rate limiting, timeout safety bounds, rowId assignment,
+/// RPCState wiring, and passthrough columns. Functions that own batch deadlines
+/// receive a grace period before the operator's safety timeout.
 ///
 /// Lifecycle (called by RPCOperator):
 ///   1. initialize(queryConfig, inputTypes, constantInputs, instruction) —
@@ -112,6 +118,13 @@ inline TextPayload makeTextPayload(std::string value) {
 class AsyncRPCFunction {
  public:
   virtual ~AsyncRPCFunction() = default;
+
+  /// Supplies the query allocator before initialization or input preparation.
+  virtual void setMemoryPool(std::shared_ptr<memory::MemoryPool> /*pool*/) {}
+
+  /// Releases undispatched state and stops local work. Live continuations
+  /// retain only the state they need; repeated calls must be safe.
+  virtual void close() noexcept {}
 
   /// Initializes the RPC function with query configuration and constant
   /// arguments.
@@ -147,10 +160,10 @@ class AsyncRPCFunction {
   /// reserves backend capacity. Implementations may resolve and validate
   /// input-dependent transport/admission configuration and cache parsed row
   /// state consumed by dispatchPerRow() or accumulateBatch(). admissionKey()
-  /// and configuredCeiling() must remain stable after the first
-  /// kRequiresAdmission result. A kLocalOnly result promises that dispatch for
-  /// every selected row returns an immediately ready, non-exceptional response
-  /// without contacting a backend.
+  /// configuredCeiling(), and configuredAdaptiveFloor() must remain stable
+  /// after the first kRequiresAdmission result. A kLocalOnly result promises
+  /// that dispatch for every selected row returns an immediately ready,
+  /// non-exceptional response without contacting a backend.
   virtual AdmissionPreparationResult prepareInputForAdmissionAndDispatch(
       const SelectivityVector& /*rows*/,
       const std::vector<VectorPtr>& /*args*/) {
@@ -170,17 +183,51 @@ class AsyncRPCFunction {
   /// Returns the Velox type of the result column.
   virtual TypePtr resultType() const = 0;
 
+  /// Returns the operator timeout for PER_ROW calls and non-owning BATCH
+  /// flushes. BATCH deadline owners receive an additional one-second safety
+  /// grace period. The final timeout is capped at seven days before conversion
+  /// to the timekeeper's duration.
+  virtual std::chrono::milliseconds requestTimeout() const {
+    return std::chrono::hours(1);
+  }
+
   /// Returns the concurrency ceiling requested by function options, or 0 when
-  /// unset. The operator applies it alongside the session properties in a
-  /// single configuration step, so a backend's whole policy lands at once
-  /// rather than in two writes a concurrent query could interleave with.
+  /// unset. A positive rpc.ratelimiter.max_limit replaces it, or only lowers
+  /// it when rpc.ratelimiter.tighten_limit is true. It takes precedence over
+  /// max_limit when rpc.ratelimiter.hard_limit is 0 or more, and a positive
+  /// hard limit caps it. The operator resolves it with the session properties
+  /// into the query's rate-limiter policy.
   virtual int64_t configuredCeiling() const {
     return 0;
+  }
+
+  /// Whether this function may return a capacity rejection with a retry hint
+  /// (RPCResponse::capacityRetry()). Only then does the PER_ROW operator keep
+  /// each input batch's arguments and retry hinted rows through the shared
+  /// limiter; otherwise a hinted row completes with its error. Read once,
+  /// after initialize().
+  ///
+  /// A retry calls dispatchPerRow() with the arguments of the row's own input
+  /// batch, which may be older than the batch last passed to
+  /// prepareInputForAdmissionAndDispatch(). A function that caches per-batch
+  /// state there must check which batch the arguments belong to.
+  virtual bool mayReturnCapacityRetries() const {
+    return false;
+  }
+
+  /// Returns the adaptive-window floor requested by the resolved backend, or 0
+  /// when unset. The operator resolves it into the query's rate-limiter
+  /// policy. It takes precedence over rpc.ratelimiter.min_limit when
+  /// rpc.ratelimiter.hard_limit is 0 or more.
+  virtual double configuredAdaptiveFloor() const {
+    return 0.0;
   }
 
   /// Identifies the shared admission bucket for this function.
   /// Empty string uses the global default bucket. The key may include more
   /// than a service tier, such as a credential discriminator or tenant.
+  /// Queries whose functions return the same key share a rate limiter when
+  /// they also resolve to the same policy, ceiling and floor included.
   virtual std::string admissionKey() const {
     return "";
   }
@@ -245,6 +292,9 @@ class AsyncRPCFunction {
   /// Called by the operator at flush time (noMoreInput or threshold).
   /// The function builds the typed batch request from its internal
   /// accumulated state and dispatches it.
+  /// A function that throws synchronously must first consume the selected rows
+  /// from accumulated state. RpcFatalBatchError fails the query even when the
+  /// function tolerates row errors; ordinary failures follow the row policy.
   ///
   /// @param maxRows Maximum number of rows to flush. 0 means flush all.
   ///
@@ -264,6 +314,18 @@ class AsyncRPCFunction {
   /// Flushes all accumulated rows.
   virtual folly::SemiFuture<std::vector<RPCResponse>> flushBatch() {
     return flushBatch(0);
+  }
+
+  /// Declares that every flushBatch() future enforces its own deadline shorter
+  /// than requestTimeout(). Owners must complete or fail every returned future
+  /// by that deadline and on close(). RPCOperator retains a safety timeout at
+  /// requestTimeout() plus one second, capped at seven days, allowing the
+  /// owner's timer to fire first. Watchdog expiry produces a distinct local
+  /// timeout diagnostic and leaves shared backend capacity unchanged. PER_ROW
+  /// calls still use requestTimeout(). The flag changes only the timeout bound;
+  /// error handling remains the same.
+  virtual bool ownsBatchTimeout() const {
+    return false;
   }
 
   /// Returns the number of rows accumulated so far for threshold checks.
@@ -316,23 +378,25 @@ class AsyncRPCFunction {
     /// Unit completed cleanly, but its latency is not a congestion sample.
     /// Recover shared admission without updating the gradient window.
     kSuccessNoLatency,
-    /// Backend shed load (rate limited, or timed out under pressure) — shrink
-    /// the window. Only this signal backs off.
+    /// Backend shed load. Backs off both controllers unless canonical typed
+    /// overload already backed off shared admission at completion time.
     kOverloaded,
     /// Unit failed without explicit evidence of overload. Neither controller
-    /// reacts; reducing admission concurrency would not address this signal.
+    /// shrinks, since reducing admission concurrency would not address this
+    /// signal, but a paced recovery stops until the next success.
     kNonOverloadError,
     /// No congestion evaluation — skip window adjustment.
     kNone,
   };
 
-  /// Evaluates congestion after a unit (a drained set of PER_ROW rows, or one
-  /// BATCH) completes. kSuccess feeds its round-trip latency to the gradient
-  /// and recovers shared admission; kSuccessNoLatency only recovers shared
-  /// admission; kOverloaded applies a multiplicative decrease to both
-  /// controllers; kNonOverloadError reports a failure without moving either
-  /// controller; and kNone skips evaluation. Defaults to kNone (no congestion
-  /// control).
+  /// Evaluates aggregate congestion on the driver after a drained set of
+  /// PER_ROW responses or one BATCH completes. Canonical typed overload may
+  /// already have backed off shared admission at completion time so the permit
+  /// can be released without waiting for downstream output; that marker takes
+  /// precedence and prevents duplicate shared feedback. This method remains
+  /// authoritative for function-specific classification, aggregate success
+  /// recovery, and driver-local feedback when no canonical overload marker is
+  /// present. Defaults to kNone.
   virtual CongestionSignal evaluateCongestion(
       const std::vector<RPCResponse>& /*responses*/) const {
     return CongestionSignal::kNone;

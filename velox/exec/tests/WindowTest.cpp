@@ -22,6 +22,8 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/exec/OrderBy.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/sort/RowSorter.h"
+#include "velox/exec/tests/SimpleAggregateFunctionsRegistration.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -34,6 +36,7 @@
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 #include <limits>
+#include "velox/exec/WindowStatNames.h"
 
 using namespace facebook::velox::exec::test;
 
@@ -184,15 +187,14 @@ TEST_F(WindowTest, spill) {
   TestScopedSpillInjection scopedSpillInjection(100);
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
           .config(core::QueryConfig::kSpillEnabled, "true")
           .config(core::QueryConfig::kWindowSpillEnabled, "true")
           .spillDirectory(spillDirectory->getPath())
           .assertResults(
               "SELECT *, row_number() over (partition by p order by s) FROM tmp");
 
-  auto taskStats = exec::toPlanStats(task->taskStats());
-  const auto& stats = taskStats.at(windowId);
+  const auto stats = exec::PlanNodeStats::extract(task->taskStats(), windowId);
 
   ASSERT_GT(stats.spilledBytes, 0);
   ASSERT_GT(stats.spilledRows, 0);
@@ -230,7 +232,7 @@ TEST_F(WindowTest, spillBatchReadTinyPartitions) {
   TestScopedSpillInjection scopedSpillInjection(100);
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
           .config(core::QueryConfig::kSpillEnabled, "true")
           .config(core::QueryConfig::kWindowSpillEnabled, "true")
           .config(
@@ -239,8 +241,7 @@ TEST_F(WindowTest, spillBatchReadTinyPartitions) {
           .assertResults(
               "SELECT *, row_number() over (partition by p order by s) FROM tmp");
 
-  auto taskStats = exec::toPlanStats(task->taskStats());
-  const auto& stats = taskStats.at(windowId);
+  const auto stats = exec::PlanNodeStats::extract(task->taskStats(), windowId);
 
   ASSERT_GT(stats.spilledBytes, 0);
   ASSERT_GT(stats.spilledRows, 0);
@@ -248,7 +249,8 @@ TEST_F(WindowTest, spillBatchReadTinyPartitions) {
   ASSERT_GT(stats.spilledPartitions, 0);
   ASSERT_EQ(
       stats.operatorStats.at("Window")
-          ->customStats[std::string(Window::kWindowSpillReadNumBatches)]
+          ->customStats[std::string(
+              WindowStatNames::kWindowSpillReadNumBatches)]
           .sum,
       size / minReadBatchRows);
 }
@@ -283,7 +285,7 @@ TEST_F(WindowTest, spillBatchReadHugePartitions) {
   TestScopedSpillInjection scopedSpillInjection(100);
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
           .config(core::QueryConfig::kSpillEnabled, "true")
           .config(core::QueryConfig::kWindowSpillEnabled, "true")
           .config(
@@ -292,8 +294,7 @@ TEST_F(WindowTest, spillBatchReadHugePartitions) {
           .assertResults(
               "SELECT *, row_number() over (partition by p order by s) FROM tmp");
 
-  auto taskStats = exec::toPlanStats(task->taskStats());
-  const auto& stats = taskStats.at(windowId);
+  const auto stats = exec::PlanNodeStats::extract(task->taskStats(), windowId);
 
   ASSERT_GT(stats.spilledBytes, 0);
   ASSERT_GT(stats.spilledRows, 0);
@@ -301,7 +302,8 @@ TEST_F(WindowTest, spillBatchReadHugePartitions) {
   ASSERT_GT(stats.spilledPartitions, 0);
   ASSERT_EQ(
       stats.operatorStats.at("Window")
-          ->customStats[std::string(Window::kWindowSpillReadNumBatches)]
+          ->customStats[std::string(
+              WindowStatNames::kWindowSpillReadNumBatches)]
           .sum,
       size / partitionRows);
 }
@@ -332,25 +334,18 @@ TEST_F(WindowTest, spillUnsupported) {
   TestScopedSpillInjection scopedSpillInjection(100);
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
           .config(core::QueryConfig::kSpillEnabled, "true")
           .config(core::QueryConfig::kWindowSpillEnabled, "true")
           .spillDirectory(spillDirectory->getPath())
           .assertResults("SELECT *, row_number() over (order by s) FROM tmp");
 
-  auto taskStats = exec::toPlanStats(task->taskStats());
-  const auto& stats = taskStats.at(windowId);
-
+  const auto stats = PlanNodeStats::extract(task->taskStats(), windowId);
   ASSERT_EQ(stats.spilledBytes, 0);
   ASSERT_EQ(stats.spilledRows, 0);
   ASSERT_EQ(stats.spilledFiles, 0);
   ASSERT_EQ(stats.spilledPartitions, 0);
-  auto opStats = toOperatorStats(task->taskStats());
-  ASSERT_GT(
-      opStats.at("Window")
-          .runtimeStats[std::string(Operator::kSpillNotSupported)]
-          .sum,
-      1);
+  ASSERT_GT(stats.customSum(Operator::kSpillNotSupported), 1);
 }
 
 TEST_F(WindowTest, rowBasedStreamingWindowOOM) {
@@ -371,8 +366,6 @@ TEST_F(WindowTest, rowBasedStreamingWindowOOM) {
   // Abstract the common values vector split.
   auto valuesSplit = split(data, 10);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  CursorParameters params;
   auto queryCtx = core::QueryCtx::create(executor_.get());
   queryCtx->testingOverrideMemoryPool(
       memory::memoryManager()->addRootPool(
@@ -380,30 +373,28 @@ TEST_F(WindowTest, rowBasedStreamingWindowOOM) {
           8'388'608 /* 8MB */,
           exec::MemoryReclaimer::create()));
 
-  params.queryCtx = queryCtx;
-
   auto testWindowBuild = [&](bool useStreamingWindow) {
     if (useStreamingWindow) {
-      params.planNode =
-          PlanBuilder(planNodeIdGenerator)
-              .values(valuesSplit)
-              .streamingWindow(
-                  {"row_number() over (partition by p order by s)"})
-              .project({"d"})
-              .singleAggregation({}, {"sum(d)"})
-              .planNode();
+      auto plan = PlanBuilder()
+                      .values(valuesSplit)
+                      .streamingWindow(
+                          {"row_number() over (partition by p order by s)"})
+                      .project({"d"})
+                      .singleAggregation({}, {"sum(d)"})
+                      .planNode();
 
-      readCursor(params);
+      AssertQueryBuilder(plan).queryCtx(queryCtx).countResults();
     } else {
-      params.planNode =
-          PlanBuilder(planNodeIdGenerator)
-              .values(valuesSplit)
-              .window({"row_number() over (partition by p order by s)"})
-              .project({"d"})
-              .singleAggregation({}, {"sum(d)"})
-              .planNode();
+      auto plan = PlanBuilder()
+                      .values(valuesSplit)
+                      .window({"row_number() over (partition by p order by s)"})
+                      .project({"d"})
+                      .singleAggregation({}, {"sum(d)"})
+                      .planNode();
 
-      VELOX_ASSERT_THROW(readCursor(params), "Exceeded memory pool capacity");
+      VELOX_ASSERT_THROW(
+          AssertQueryBuilder(plan).queryCtx(queryCtx).countResults(),
+          "Exceeded memory pool capacity");
     }
   };
   // RowStreamingWindow will not OOM.
@@ -438,9 +429,9 @@ DEBUG_ONLY_TEST_F(WindowTest, aggWindowResultMismatch) {
           }));
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-      .config(core::QueryConfig::kPreferredOutputBatchRows, "2")
-      .config(core::QueryConfig::kMaxOutputBatchRows, "2")
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 2)
+      .config(core::QueryConfig::kMaxOutputBatchRows, 2)
       .assertResults(
           "SELECT *, sum(order_num) over (order by order_num DESC) FROM tmp");
   ASSERT_TRUE(isStreamCreated.load());
@@ -451,7 +442,8 @@ DEBUG_ONLY_TEST_F(WindowTest, singlePartitionRowCountLimit) {
   // a count at the limit so the next row append would overflow, and verify the
   // operator fails with a catchable user error rather than overflowing and
   // aborting the process.
-  auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3, 4, 5})});
+  auto data =
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3, 4, 5}));
 
   auto plan = PlanBuilder()
                   .values({data})
@@ -473,7 +465,8 @@ DEBUG_ONLY_TEST_F(WindowTest, subPartitionedRowCountLimit) {
   // The same limit applies to SubPartitionedSortWindowBuild, whose own counter
   // aggregates all sub-partitions. Force sub-partitioning and inject a count at
   // the limit; the next batch must fail cleanly rather than overflow.
-  auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3, 4, 5})});
+  auto data =
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3, 4, 5}));
 
   auto plan = PlanBuilder()
                   .values({data})
@@ -488,7 +481,7 @@ DEBUG_ONLY_TEST_F(WindowTest, subPartitionedRowCountLimit) {
 
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(plan)
-          .config(core::QueryConfig::kWindowNumSubPartitions, "4")
+          .config(core::QueryConfig::kWindowNumSubPartitions, 4)
           .copyResults(pool()),
       "Window operator cannot process more than");
 }
@@ -499,7 +492,8 @@ DEBUG_ONLY_TEST_F(WindowTest, operatorRowCountLimit) {
   // counter (e.g. RowsStreamingWindowBuild::pendingRowCount_). The guard runs
   // before delegating to the build, so inject a count at the limit and verify
   // the batch is rejected before it reaches the streaming build.
-  auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3, 4, 5})});
+  auto data =
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3, 4, 5}));
 
   // orderBy() + streamingWindow() selects RowsStreamingWindowBuild, the path
   // where the operator counter is the only guard.
@@ -533,9 +527,8 @@ DEBUG_ONLY_TEST_F(WindowTest, operatorRowCountLimit) {
 }
 
 DEBUG_ONLY_TEST_F(WindowTest, rankRowStreamingWindowBuild) {
-  auto data = makeRowVector(
-      {"c1"},
-      {makeFlatVector<int64_t>(std::vector<int64_t>{1, 1, 1, 1, 1, 2, 2})});
+  auto data = makeNamedRowVector(
+      "c1", makeFlatVector<int64_t>(std::vector<int64_t>{1, 1, 1, 1, 1, 2, 2}));
 
   createDuckDbTable({data});
 
@@ -557,9 +550,9 @@ DEBUG_ONLY_TEST_F(WindowTest, rankRowStreamingWindowBuild) {
           }));
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-      .config(core::QueryConfig::kPreferredOutputBatchRows, "2")
-      .config(core::QueryConfig::kMaxOutputBatchRows, "2")
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 2)
+      .config(core::QueryConfig::kMaxOutputBatchRows, 2)
       .assertResults(
           "SELECT *, rank() over (order by c1 rows unbounded preceding) FROM tmp");
 
@@ -600,7 +593,7 @@ DEBUG_ONLY_TEST_F(WindowTest, valuesRowsStreamingWindowBuild) {
           }));
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
       .assertResults(
           "SELECT *, rank() over (partition by c0, c2 order by c1, c3), dense_rank() over (partition by c0, c2 order by c1, c3), row_number() over (partition by c0, c2 order by c1, c3), sum(c4) over (partition by c0, c2 order by c1, c3) FROM tmp");
   ASSERT_TRUE(isStreamCreated.load());
@@ -656,9 +649,9 @@ DEBUG_ONLY_TEST_F(WindowTest, encodedRowsStreamingWindowBuild) {
           }));
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-      .config(core::QueryConfig::kPreferredOutputBatchRows, "4")
-      .config(core::QueryConfig::kMaxOutputBatchRows, "4")
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 4)
+      .config(core::QueryConfig::kMaxOutputBatchRows, 4)
       .assertResults(
           "SELECT *, rank() over (partition by p order by s), dense_rank() over (partition by p order by s), sum(v) over (partition by p order by s) FROM tmp");
   ASSERT_TRUE(isStreamCreated.load());
@@ -862,13 +855,13 @@ TEST_F(WindowTest, rowsStreamingWindowBuildBudgetPreservesResults) {
   }
 
   auto tiny = AssertQueryBuilder(windowNode)
-                  .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-                  .config(core::QueryConfig::kPreferredOutputBatchRows, "10000")
+                  .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+                  .config(core::QueryConfig::kPreferredOutputBatchRows, 10'000)
                   .copyResults(pool());
   auto unbounded =
       AssertQueryBuilder(windowNode)
-          .config(core::QueryConfig::kPreferredOutputBatchBytes, "1000000000")
-          .config(core::QueryConfig::kPreferredOutputBatchRows, "10000")
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'000'000'000)
+          .config(core::QueryConfig::kPreferredOutputBatchRows, 10'000)
           .copyResults(pool());
 
   ASSERT_EQ(tiny->size(), size);
@@ -880,8 +873,8 @@ TEST_F(WindowTest, rowsStreamingWindowBuildBudgetPreservesResults) {
   }
 
   AssertQueryBuilder(windowNode, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-      .config(core::QueryConfig::kPreferredOutputBatchRows, "10000")
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 10'000)
       .assertResults(
           "SELECT p, s, v, "
           "rank() over (partition by p order by s rows between unbounded "
@@ -927,13 +920,14 @@ DEBUG_ONLY_TEST_F(
 
     auto tiny =
         AssertQueryBuilder(windowNode)
-            .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-            .config(core::QueryConfig::kPreferredOutputBatchRows, "10000")
+            .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+            .config(core::QueryConfig::kPreferredOutputBatchRows, 10'000)
             .copyResults(pool());
     auto unbounded =
         AssertQueryBuilder(windowNode)
-            .config(core::QueryConfig::kPreferredOutputBatchBytes, "1000000000")
-            .config(core::QueryConfig::kPreferredOutputBatchRows, "10000")
+            .config(
+                core::QueryConfig::kPreferredOutputBatchBytes, 1'000'000'000)
+            .config(core::QueryConfig::kPreferredOutputBatchRows, 10'000)
             .copyResults(pool());
 
     // These frames do reach this build; if the gate ever tightens, the
@@ -960,12 +954,12 @@ TEST_F(WindowTest, rowsStreamingWindowBuildWideRowsSinglePartition) {
   auto windowNode =
       makeStreamingWindowNode({data}, {rowsFrameFunction("row_number()")});
 
-  auto result =
+  ASSERT_EQ(
       AssertQueryBuilder(windowNode)
-          .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-          .config(core::QueryConfig::kPreferredOutputBatchRows, "10000")
-          .copyResults(pool());
-  ASSERT_EQ(result->size(), size);
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+          .config(core::QueryConfig::kPreferredOutputBatchRows, 10'000)
+          .countResults(),
+      size);
 }
 
 TEST_F(WindowTest, rowsStreamingWindowBuildLoadsOnlyBoundaryColumns) {
@@ -1235,7 +1229,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameNanBounds) {
   SelectivityVector validFrames(numRows, true);
   partition->computeKRangeFrameBounds(
       true,
-      true,
       1,
       startRow,
       numRows,
@@ -1285,14 +1278,7 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFramePeerBounds) {
   std::vector<vector_size_t> frameBounds(numRows);
   SelectivityVector validFrames(numRows, true);
   partition->computeKRangeFrameBounds(
-      true,
-      false,
-      1,
-      0,
-      numRows,
-      peerStarts.data(),
-      frameBounds.data(),
-      validFrames);
+      true, 1, 0, numRows, peerStarts.data(), frameBounds.data(), validFrames);
 
   EXPECT_EQ(frameBounds[0], 0);
   EXPECT_EQ(frameBounds[1], 0);
@@ -1400,7 +1386,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameSearchBounds) {
     SelectivityVector validFrames(numRows, true);
     partition->computeKRangeFrameBounds(
         true,
-        true,
         1,
         startRow,
         numRows,
@@ -1411,7 +1396,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameSearchBounds) {
 
     validFrames.resizeFill(numRows, true);
     partition->computeKRangeFrameBounds(
-        false,
         false,
         2,
         startRow,
@@ -1472,10 +1456,8 @@ TEST_F(WindowTest, prePartitionedSortBuild) {
           .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-      .config(
-          core::QueryConfig::kWindowNumSubPartitions,
-          std::to_string(numSubPartitions))
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+      .config(core::QueryConfig::kWindowNumSubPartitions, numSubPartitions)
       .assertResults(
           "SELECT *, row_number() over (partition by p order by s desc) FROM tmp ORDER BY s");
 }
@@ -1505,10 +1487,8 @@ TEST_F(WindowTest, prePartitionedSortBuildSkewed) {
           .planNode();
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-      .config(
-          core::QueryConfig::kWindowNumSubPartitions,
-          std::to_string(numSubPartitions))
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+      .config(core::QueryConfig::kWindowNumSubPartitions, numSubPartitions)
       .assertResults(
           "SELECT *, row_number() over (partition by p order by s desc) FROM tmp ORDER BY s");
 }
@@ -1543,10 +1523,8 @@ TEST_F(WindowTest, prePartitionedBuildWithSpill) {
   TestScopedSpillInjection scopedSpillInjection(100);
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-          .config(
-              core::QueryConfig::kWindowNumSubPartitions,
-              std::to_string(numSubPartitions))
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+          .config(core::QueryConfig::kWindowNumSubPartitions, numSubPartitions)
           .config(core::QueryConfig::kSpillEnabled, "true")
           .config(core::QueryConfig::kWindowSpillEnabled, "true")
           .config(core::QueryConfig::kOrderBySpillEnabled, "false")
@@ -1554,8 +1532,7 @@ TEST_F(WindowTest, prePartitionedBuildWithSpill) {
           .assertResults(
               "SELECT *, row_number() over (partition by p order by s desc) FROM tmp ORDER BY s");
 
-  auto taskStats = exec::toPlanStats(task->taskStats());
-  const auto& stats = taskStats.at(windowId);
+  const auto stats = exec::PlanNodeStats::extract(task->taskStats(), windowId);
 
   ASSERT_GT(stats.spilledBytes, 0);
   ASSERT_GT(stats.spilledRows, 0);
@@ -1594,7 +1571,7 @@ DEBUG_ONLY_TEST_F(WindowTest, aggregationWithNonDefaultFrame) {
           }));
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
       .assertResults(
           "SELECT *, sum(c4) over (partition by c0, c2 order by c1, c3 range between unbounded preceding and unbounded following) FROM tmp");
 
@@ -1602,9 +1579,8 @@ DEBUG_ONLY_TEST_F(WindowTest, aggregationWithNonDefaultFrame) {
 }
 
 DEBUG_ONLY_TEST_F(WindowTest, nonRowsStreamingWindow) {
-  auto data = makeRowVector(
-      {"c1"},
-      {makeFlatVector<int64_t>(std::vector<int64_t>{1, 1, 1, 1, 1, 2, 2})});
+  auto data = makeNamedRowVector(
+      "c1", makeFlatVector<int64_t>(std::vector<int64_t>{1, 1, 1, 1, 1, 2, 2}));
 
   createDuckDbTable({data});
 
@@ -1627,12 +1603,35 @@ DEBUG_ONLY_TEST_F(WindowTest, nonRowsStreamingWindow) {
           }));
 
   AssertQueryBuilder(plan, duckDbQueryRunner_)
-      .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
-      .config(core::QueryConfig::kPreferredOutputBatchRows, "2")
-      .config(core::QueryConfig::kMaxOutputBatchRows, "2")
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 2)
+      .config(core::QueryConfig::kMaxOutputBatchRows, 2)
       .assertResults(
           "SELECT *, first_value(c1) over (order by c1 rows unbounded preceding), nth_value(c1, 1) over (order by c1 rows unbounded preceding) FROM tmp");
   ASSERT_FALSE(isStreamCreated.load());
+}
+
+TEST_F(WindowTest, aggregateReceivesConstantInputs) {
+  // An aggregate used as a window function receives its constant arguments.
+  // simple_const_fwd adds its constant to every input value.
+  velox::aggregate::registerSimpleConstantForwardingAggregate(
+      "simple_const_fwd");
+
+  auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .window({"simple_const_fwd(c0, 10) over (order by c0 rows "
+                           "between current row and 1 following)"})
+                  .planNode();
+
+  // Frames: {1, 2} -> 11 + 12, {2, 3} -> 12 + 13, {3} -> 13.
+  auto expected = makeRowVector(
+      {"c0", "w0"},
+      {
+          data->childAt(0),
+          makeFlatVector<int64_t>({23, 25, 13}),
+      });
+  AssertQueryBuilder(plan).assertResults(expected);
 }
 
 TEST_F(WindowTest, missingFunctionSignature) {
@@ -1652,8 +1651,7 @@ TEST_F(WindowTest, missingFunctionSignature) {
 
     core::WindowNode::Function windowFunction{callExpr, frame, false};
 
-    CursorParameters params;
-    params.planNode =
+    auto plan =
         PlanBuilder()
             .values(input)
             .addNode([&](auto nodeId, auto source) -> core::PlanNodePtr {
@@ -1671,7 +1669,7 @@ TEST_F(WindowTest, missingFunctionSignature) {
             })
             .planNode();
 
-    readCursor(params);
+    AssertQueryBuilder(plan).countResults();
   };
 
   auto callExpr = std::make_shared<core::CallTypedExpr>(
@@ -1799,7 +1797,7 @@ TEST_F(WindowTest, nagativeFrameArg) {
   }
 }
 
-DEBUG_ONLY_TEST_F(WindowTest, frameColumnNullCheck) {
+TEST_F(WindowTest, frameColumnNullCheck) {
   auto makePlan = [&](const RowVectorPtr& input) {
     return PlanBuilder()
         .values({input})
@@ -1818,8 +1816,9 @@ DEBUG_ONLY_TEST_F(WindowTest, frameColumnNullCheck) {
           makeNullableFlatVector<int64_t>({1, 2, 3, std::nullopt, 5}),
           makeNullableFlatVector<int64_t>({2, std::nullopt, 4, 5, 6}),
       });
-  VELOX_ASSERT_THROW(
-      AssertQueryBuilder(makePlan(inputThrow)).copyResults(pool()), "");
+  VELOX_ASSERT_USER_THROW(
+      AssertQueryBuilder(makePlan(inputThrow)).copyResults(pool()),
+      "k RANGE frame bound must be null exactly when the ORDER BY key is null");
 
   // Null values in order-by column 's0' and frame column 'off0' match, so no
   // exception should be thrown.
@@ -1833,6 +1832,84 @@ DEBUG_ONLY_TEST_F(WindowTest, frameColumnNullCheck) {
       });
   ASSERT_NO_THROW(
       AssertQueryBuilder(makePlan(inputNoThrow)).copyResults(pool()));
+}
+
+// A k RANGE frame covers the rows whose keys fall between its bound values,
+// whichever side of the current row each value is on.
+TEST_F(WindowTest, frameBoundOnOtherSide) {
+  auto input = makeRowVector(
+      {"c", "s", "minus_two", "minus_one", "plus_one", "plus_two"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+          makeFlatVector<int64_t>({-1, 0, 1, 2, 3}),
+          makeFlatVector<int64_t>({0, 1, 2, 3, 4}),
+          makeFlatVector<int64_t>({2, 3, 4, 5, 6}),
+          makeFlatVector<int64_t>({3, 4, 5, 6, 7}),
+      });
+
+  auto assertFrame = [&](const std::string& frame,
+                         const std::vector<std::optional<int64_t>>& expected) {
+    SCOPED_TRACE(frame);
+    auto plan = PlanBuilder()
+                    .values({input})
+                    .window({fmt::format("sum(c) OVER (ORDER BY s {})", frame)})
+                    .project({"w0"})
+                    .planNode();
+    AssertQueryBuilder(plan).assertResults(
+        makeRowVector({makeNullableFlatVector<int64_t>(expected)}));
+  };
+
+  // Starts after the current row and ends at it: empty.
+  assertFrame(
+      "RANGE BETWEEN plus_one PRECEDING AND CURRENT ROW",
+      {std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt});
+
+  // Keys in [s + 1, s + 2].
+  assertFrame(
+      "RANGE BETWEEN plus_one PRECEDING AND plus_two FOLLOWING",
+      {5, 7, 9, 5, std::nullopt});
+
+  // Keys in [s - 2, s - 1].
+  assertFrame(
+      "RANGE BETWEEN minus_two PRECEDING AND minus_one FOLLOWING",
+      {std::nullopt, 1, 3, 5, 7});
+}
+
+// Bound columns whose values go backward, on keys with several peers. The
+// frame of a row is the rows whose keys are in [off0, off1].
+TEST_F(WindowTest, kRangeFrameBoundsOutOfKeyOrder) {
+  auto input = makeRowVector(
+      {"c", "s", "off0", "off1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 7, 8}),
+          makeFlatVector<int64_t>({1, 1, 1, 2, 2, 3, 3, 3}),
+          makeFlatVector<int64_t>({0, 2, 1, 3, -1, 2, 1, 3}),
+          makeFlatVector<int64_t>({3, 1, 2, 1, 4, 3, 2, 9}),
+      });
+  auto plan =
+      PlanBuilder()
+          .values({input})
+          .window(
+              {"sum(c) OVER (ORDER BY s RANGE BETWEEN off0 PRECEDING AND off1 FOLLOWING)"})
+          .project({"w0"})
+          .planNode();
+
+  auto expected = makeRowVector({makeNullableFlatVector<int64_t>({
+      36, // Keys in [0, 3]: all rows.
+      std::nullopt, // Keys in [2, 1]: none.
+      15, // Keys in [1, 2]: rows 0 to 4.
+      std::nullopt, // Keys in [3, 1]: none.
+      36, // Keys in [-1, 4]: all rows.
+      30, // Keys in [2, 3]: rows 3 to 7.
+      15, // Keys in [1, 2]: rows 0 to 4.
+      21, // Keys in [3, 9]: rows 5 to 7.
+  })});
+  // Output batches of 3 rows compute the bounds in 3 calls.
+  AssertQueryBuilder(plan)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 3)
+      .config(core::QueryConfig::kMaxOutputBatchRows, 3)
+      .assertResults(expected);
 }
 
 DEBUG_ONLY_TEST_F(WindowTest, reserveMemorySort) {
@@ -1897,7 +1974,7 @@ DEBUG_ONLY_TEST_F(WindowTest, reserveMemorySort) {
     const auto plan = usePrefixSort ? prefixSortPlan : nonPrefixSortPlan;
     velox::common::PrefixSortConfig prefixSortConfig =
         velox::common::PrefixSortConfig{
-            std::numeric_limits<int32_t>::max(), 130, 12};
+            std::numeric_limits<int32_t>::max(), 130, 12, false};
     folly::Synchronized<OperatorStats> opStats;
     auto sortWindowBuild = std::make_unique<window::SortWindowBuild>(
         plan,
@@ -2014,8 +2091,8 @@ TEST_F(WindowTest, nanFrameBoundAcrossOutputBatches) {
   auto expected = makeRowVector(
       {makeNullableFlatVector<int64_t>({1, 3, std::nullopt, 10})});
   AssertQueryBuilder(plan)
-      .config(core::QueryConfig::kPreferredOutputBatchRows, "2")
-      .config(core::QueryConfig::kMaxOutputBatchRows, "2")
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 2)
+      .config(core::QueryConfig::kMaxOutputBatchRows, 2)
       .assertResults(expected);
 }
 
@@ -2049,7 +2126,7 @@ DEBUG_ONLY_TEST_F(WindowTest, releaseWindowBuildInTime) {
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::getOutput",
       std::function<void(Operator*)>([&](exec::Operator* op) {
-        auto* windowOp = dynamic_cast<exec::Window*>(op);
+        auto* windowOp = op->as<exec::Window>();
         if (windowOp == nullptr || windowPool != nullptr) {
           return;
         }
@@ -2060,8 +2137,7 @@ DEBUG_ONLY_TEST_F(WindowTest, releaseWindowBuildInTime) {
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::noMoreInput",
       std::function<void(Operator*)>([&](exec::Operator* op) {
-        if (dynamic_cast<exec::OrderBy*>(op) == nullptr ||
-            checkOnce.exchange(true)) {
+        if (!op->is<exec::OrderBy>() || checkOnce.exchange(true)) {
           return;
         }
         ASSERT_LT(
@@ -2070,11 +2146,145 @@ DEBUG_ONLY_TEST_F(WindowTest, releaseWindowBuildInTime) {
 
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .config(core::QueryConfig::kPreferredOutputBatchBytes, "1024")
+          .config(core::QueryConfig::kPreferredOutputBatchBytes, 1'024)
           .assertResults(
               "SELECT *, row_number() over (partition by p0 order by s) "
               "FROM tmp "
               "ORDER BY d");
+}
+
+TEST_F(WindowTest, sortWindowBuildHonorsCancellation) {
+  constexpr vector_size_t kNumRows = 100'000;
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, [](auto row) { return row % 17; }),
+      makeFlatVector<int64_t>(
+          kNumRows, [](auto row) { return kNumRows - row; }),
+  });
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .window({"row_number() over (partition by c0 order by c1)"})
+                  .planFragment();
+  auto windowNode =
+      std::dynamic_pointer_cast<const core::WindowNode>(plan.planNode);
+  ASSERT_NE(windowNode, nullptr);
+
+  const auto testCancellation = [&](int numSubPartitions, bool duringOutput) {
+    SCOPED_TRACE(
+        fmt::format(
+            "numSubPartitions: {}, duringOutput: {}",
+            numSubPartitions,
+            duringOutput));
+    auto queryCtx = core::QueryCtx::create(
+        executor_.get(),
+        core::QueryConfig({
+            {core::QueryConfig::kWindowNumSubPartitions,
+             std::to_string(numSubPartitions)},
+            {core::QueryConfig::kPrefixSortMinRows, "1"},
+            {core::QueryConfig::kPrefixSortNormalizedKeyMaxBytes, "128"},
+        }));
+    auto task = Task::create(
+        fmt::format(
+            "window-sort-cancellation-{}-{}", numSubPartitions, duringOutput),
+        plan,
+        /*destination=*/0,
+        std::move(queryCtx),
+        Task::ExecutionMode::kParallel);
+    // Keep the task unstarted so the test can drive the operator directly.
+    auto driverCtx = std::make_unique<DriverCtx>(
+        task,
+        /*driverId=*/0,
+        /*pipelineId=*/0,
+        kUngroupedGroupId,
+        /*partitionId=*/0);
+    auto* ctx = driverCtx.get();
+    auto driver = Driver::testingCreate(std::move(driverCtx));
+    Window window(/*operatorId=*/0, ctx, windowNode);
+    window.initialize();
+    window.addInput(data);
+
+    if (duringOutput) {
+      window.noMoreInput();
+      ASSERT_NE(window.getOutput(), nullptr);
+    }
+
+    task->requestAbort();
+    EXPECT_THAT(
+        task->errorMessage(), testing::HasSubstr("Aborted for external error"));
+    // Call the operator directly so the driver's termination check cannot
+    // make the test pass after a sort that ignored cancellation.
+    if (duringOutput) {
+      VELOX_ASSERT_THROW(
+          [&]() {
+            while (window.getOutput() != nullptr) {
+            }
+          }(),
+          "Task cancelled");
+    } else {
+      VELOX_ASSERT_THROW(window.noMoreInput(), "Task cancelled");
+    }
+    window.close();
+  };
+
+  testCancellation(1, false);
+  testCancellation(2, false);
+  testCancellation(2, true);
+}
+
+TEST_F(WindowTest, packedPrefixSortConfigPlumbing) {
+  // Sorting a Window partition by BOOLEAN normalizes keys only when
+  // kPrefixSortPackedPrefixEnabled reaches Window and its Spiller.
+  const auto data = makeRowVector({
+      makeFlatVector<bool>(200, [](auto row) { return row % 3 == 0; }),
+      makeFlatVector<int64_t>(200, [](auto row) { return 200 - row; }),
+  });
+  createDuckDbTable({data});
+
+  core::PlanNodeId windowId;
+  const auto plan =
+      PlanBuilder()
+          .values({data})
+          .window({"row_number() over (partition by c0 order by c1)"})
+          .capturePlanNodeId(windowId)
+          .planNode();
+  const std::string sql =
+      "SELECT c0, c1, row_number() over (partition by c0 order by c1) FROM tmp";
+
+  for (const bool packed : {false, true}) {
+    for (const bool spill : {false, true}) {
+      SCOPED_TRACE(fmt::format("packed={} spill={}", packed, spill));
+      auto spillDirectory = TempDirectoryPath::create();
+      std::unordered_map<std::string, std::string> configs{
+          {core::QueryConfig::kPrefixSortMinRows, "1"},
+          {core::QueryConfig::kPrefixSortPackedPrefixEnabled,
+           packed ? "true" : "false"},
+      };
+      std::optional<TestScopedSpillInjection> spillInjection;
+      if (spill) {
+        spillInjection.emplace(100);
+        configs[core::QueryConfig::kSpillEnabled] = "true";
+        configs[core::QueryConfig::kWindowSpillEnabled] = "true";
+        configs[core::QueryConfig::kSpillPrefixSortEnabled] = "true";
+      }
+      AssertQueryBuilder builder(plan, duckDbQueryRunner_);
+      builder.configs(configs);
+      if (spill) {
+        builder.spillDirectory(spillDirectory->getPath());
+      }
+      auto task = builder.assertResults(sql);
+      const auto stats = PlanNodeStats::extract(task->taskStats(), windowId);
+      const auto it =
+          stats.customStats.find(std::string(RowSorter::kNumPrefixSortKeys));
+      if (packed) {
+        ASSERT_NE(it, stats.customStats.end());
+        EXPECT_GE(it->second.sum, 2);
+      } else {
+        EXPECT_EQ(it, stats.customStats.end());
+      }
+      if (spill) {
+        OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
+      }
+    }
+  }
 }
 
 } // namespace

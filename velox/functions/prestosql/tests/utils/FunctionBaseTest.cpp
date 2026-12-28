@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "FunctionBaseTest.h"
+#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/functions/FunctionRegistry.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/types/KHyperLogLogRegistration.h"
@@ -64,7 +65,21 @@ std::unordered_set<std::string> FunctionBaseTest::getSignatureStrings(
   return signatureStrings;
 }
 
-std::pair<VectorPtr, std::unordered_map<std::string, exec::ExprStats>>
+// static
+std::pair<std::unordered_set<std::string>, bool>
+FunctionBaseTest::getSpecialFormSignatureStrings(const std::string& name) {
+  const auto* form = exec::specialFormRegistry().getSpecialForm(name);
+  VELOX_CHECK_NOT_NULL(form, "Special form is not registered: {}", name);
+  const auto [signatures, complete] = form->signatures();
+
+  std::unordered_set<std::string> signatureStrings;
+  for (const auto& signature : signatures) {
+    signatureStrings.insert(signature->toString());
+  }
+  return {std::move(signatureStrings), complete};
+}
+
+std::pair<VectorPtr, folly::F14FastMap<std::string, exec::ExprStats>>
 FunctionBaseTest::evaluateWithStats(
     const std::string& expression,
     const RowVectorPtr& data,

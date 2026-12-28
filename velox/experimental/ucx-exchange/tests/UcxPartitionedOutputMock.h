@@ -15,14 +15,24 @@
  */
 #pragma once
 
+#include <atomic>
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestData.h"
 
 namespace facebook::velox::ucx_exchange {
 
 /// @brief Mocks one or more cudf partitioned output operators. Each
-/// operator pushes data into a set of partitions.
+/// operator pushes data into a set of partitions and, like
+/// UcxPartitionedOutput, waits while the task's output queue is over its
+/// capacity, so the data a test keeps on the GPU at once is bounded by the
+/// task's maxOutputBufferSize rather than by the data it sends.
 /// The operators run in separate threads, one thread per driver.
+///
+/// A test that sends more than maxOutputBufferSize needs a consumer draining
+/// the queue while the operators run. requestStop() also ends a publisher's
+/// wait for capacity, so a stopped mock can be joined without a consumer. Keep
+/// the task running and registered with the queue manager until joinThreads()
+/// returns.
 class UcxPartitionedOutputMock {
  public:
   UcxPartitionedOutputMock(
@@ -40,6 +50,11 @@ class UcxPartitionedOutputMock {
   /// @brief Wait for all threads to complete.
   void joinThreads();
 
+  /// @brief Request publisher threads to stop before the next data chunk.
+  void requestStop() {
+    stopRequested_ = true;
+  }
+
  private:
   // creates numPartitions_ x numDataChunks_ data chunks and
   // pushes it into the destination queues identified by the taskId.
@@ -52,6 +67,9 @@ class UcxPartitionedOutputMock {
   const uint32_t numDataChunks_;
   const size_t numRowsPerChunk_;
   const std::shared_ptr<BaseTableGenerator> tableGenerator_;
+
+  /// Stops each publisher after its current data chunk.
+  std::atomic_bool stopRequested_{false};
   std::vector<std::thread> threads_;
 };
 

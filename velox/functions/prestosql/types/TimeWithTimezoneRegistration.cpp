@@ -17,6 +17,7 @@
 
 #include "velox/expression/CastExpr.h"
 #include "velox/external/tzdb/time_zone.h"
+#include "velox/functions/lib/TimeUtils.h"
 #include "velox/functions/prestosql/types/TimeWithTimezoneType.h"
 #include "velox/functions/prestosql/types/fuzzer_utils/TimeWithTimezoneInputGenerator.h"
 #include "velox/type/CastRegistry.h"
@@ -100,31 +101,17 @@ void castFromString(
   });
 }
 
-const tz::TimeZone* getTimeZoneFromConfig(const core::QueryConfig& config) {
-  const auto sessionTzName = config.sessionTimezone();
-
-  if (!sessionTzName.empty()) {
-    return tz::locateZone(sessionTzName);
-  }
-
-  return tz::locateZone(0); // GMT
-}
-
 // Calculate timezone offset in minutes at the given timestamp.
 // Since TIME has no date component, we use session start time to determine
 // which DST offset to apply.
 inline int16_t getTimezoneOffsetMinutes(
     const tz::TimeZone* sessionTimeZone,
     int64_t sessionStartTimeMs) {
-  if (auto offset = sessionTimeZone->offset()) {
-    return static_cast<int16_t>(offset->count());
-  }
-  auto sysTime = std::chrono::time_point<std::chrono::system_clock>(
-      std::chrono::milliseconds(sessionStartTimeMs));
-  auto info = sessionTimeZone->tz()->get_info(sysTime);
-  auto offsetMinutes =
-      std::chrono::duration_cast<std::chrono::minutes>(info.offset);
-  return static_cast<int16_t>(offsetMinutes.count());
+  const auto offset = sessionTimeZone->utcOffset(
+      std::chrono::floor<std::chrono::seconds>(
+          std::chrono::milliseconds(sessionStartTimeMs)));
+  return static_cast<int16_t>(
+      std::chrono::duration_cast<std::chrono::minutes>(offset).count());
 }
 
 // Pack time (in milliseconds since midnight) and timezone offset minutes
@@ -174,7 +161,7 @@ class TimeWithTimeZoneCastOperator final : public exec::CastOperator {
 
     if (input.type()->equivalent(*TIME())) {
       const auto& config = context.execCtx()->queryCtx()->queryConfig();
-      const auto* sessionTimeZone = getTimeZoneFromConfig(config);
+      const auto* sessionTimeZone = functions::getSessionTimeZone(config);
       const auto sessionStartTimeMs = config.sessionStartTimeMs();
       int16_t offsetMinutes =
           getTimezoneOffsetMinutes(sessionTimeZone, sessionStartTimeMs);

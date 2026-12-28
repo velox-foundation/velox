@@ -138,8 +138,20 @@ Invalid examples
 From decimal
 ^^^^^^^^^^^^
 
+*(ANSI compliant)*
+
 The decimal part will be truncated for casting to an integer.
-It is allowed when the truncated result exceeds the range of result type.
+It is allowed when the truncated result exceeds the range of result type when ANSI mode
+is disabled; throws an error when ANSI mode is enabled.
+
+.. note::
+
+    When ANSI mode is enabled, Spark converts a long decimal (precision greater than
+    18) to DOUBLE before casting it to TINYINT, SMALLINT or INTEGER, while Velox
+    truncates the exact decimal value. Short decimals are cast exactly in both. Results can differ when the DOUBLE conversion rounds the
+    value up to the next integer. For example,
+    ``cast(cast(127.999999999999999999 as DECIMAL(21, 18)) as tinyint)`` throws an
+    error in Spark but returns 127 in Velox. Casting to BIGINT is exact in both.
 
 Valid examples
 
@@ -147,9 +159,9 @@ Valid examples
 
   SELECT cast(cast(2.56 as DECIMAL(6, 2)) as bigint); -- 2
   SELECT cast(cast(3.46 as DECIMAL(6, 2)) as bigint); -- 3
-  SELECT cast(cast(5500.0 as DECIMAL(5, 1)) as tinyint); -- 124
-  SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as tinyint); -- 0
-  SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as integer); -- -2147483648
+  SELECT cast(cast(5500.0 as DECIMAL(5, 1)) as tinyint); -- 124 (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as tinyint); -- 0 (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as integer); -- -2147483648 (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast(cast(2147483648.90 as DECIMAL(12, 2)) as bigint); -- 2147483648
 
 From timestamp
@@ -218,8 +230,40 @@ Invalid examples
   SELECT cast('1.2.3' as real); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast('' as double); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
+From floating-point types
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Casting DOUBLE to REAL rounds to the nearest REAL value and never fails, in
+every cast mode including ``try_cast``. Values beyond the REAL range become
+``Infinity`` or ``-Infinity``, except values less than half an ulp beyond the
+REAL maximum, which round to it. NaN and +/-Infinity are preserved.
+
+::
+
+  SELECT cast(1.5D as real); -- 1.5
+  SELECT cast(3.4028235E38D as real); -- 3.4028235E38
+  SELECT cast(3.4028236E38D as real); -- Infinity
+  SELECT try_cast(-1.7E308D as real); -- -Infinity
+  SELECT cast(cast('nan' as double) as real); -- NaN
+
 Cast to Boolean
 ---------------
+
+From integral and floating-point types
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+*(ANSI compliant)*
+
+Zero becomes false. Any other value becomes true, including NaN and infinity.
+
+::
+
+  SELECT cast(0 as boolean); -- false
+  SELECT cast(-0.0D as boolean); -- false
+  SELECT cast(12 as boolean); -- true
+  SELECT cast(0.1D as boolean); -- true
+  SELECT cast(cast('nan' as double) as boolean); -- true
+  SELECT cast(cast('inf' as double) as boolean); -- true
 
 From VARCHAR
 ^^^^^^^^^^^^
@@ -260,16 +304,45 @@ Invalid examples
 
 Cast to String
 --------------
+From floating-point types
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Casting a finite non-zero REAL or DOUBLE to STRING returns plain notation if the absolute value is at least
+:math:`10^{-3}` and less than :math:`10^7`, and computerized scientific notation otherwise. The result is the closest
+decimal to the input value among those with the fewest digits that round-trip to it. If one digit is enough, the result
+is the closest two-digit decimal instead, e.g. '4.9E-324' rather than '5.0E-324' for the smallest positive DOUBLE. On
+Java 18 and earlier, Spark returns different digits for some values, mostly large ones, e.g. '3.0000001E10' for REAL
+3.0E10 and '9.999999999999999E22' for DOUBLE 1.0E23. Positive and negative zero return '0.0' and '-0.0'. Positive and
+negative infinity return 'Infinity' and '-Infinity', and NaN returns 'NaN'.
+
+Valid examples
+
+::
+
+  SELECT cast(12345.0D as string); -- '12345.0'
+  SELECT cast(1.0E-5 as string); -- '1.0E-5'
+  SELECT cast(1.0E23 as string); -- '1.0E23'
+  SELECT cast(cast(1032205760 as float) as string); -- '1.03220576E9'
+  SELECT cast(-0.0D as string); -- '-0.0'
+  SELECT cast(cast('NaN' as double) as string); -- 'NaN'
+
 From DECIMAL
 ^^^^^^^^^^^^
 
 *(ANSI compliant)*
 
-Casting a DECIMAL to STRING returns a plain decimal value.
-The scale is preserved and trailing zeros are kept for normal (non-scientific) form.
-When the absolute value is less than:math:`10^{-6}`, the result is formatted in scientific notation (e.g. ``1.23E-8``).
+Casting a DECIMAL to STRING keeps the scale, including trailing zeros.
 
-The conversion always succeeds with identical results for both ANSI ON and OFF modes.
+With ANSI mode enabled, the result is a plain decimal string. ``try_cast`` and
+``spark_ansi_cast`` also return plain strings, regardless of the session ANSI
+setting.
+
+With ANSI mode disabled, and for ``spark_legacy_cast``, small values are
+formatted in scientific notation. This applies to non-zero values whose
+absolute value is less than :math:`10^{-6}` (e.g. ``1.23E-8``), and to zero
+with a scale greater than 6 (e.g. ``0E-7``).
+
+The conversion always succeeds.
 
 Valid examples
 
@@ -277,15 +350,35 @@ Valid examples
 
   SELECT cast(cast(1.00 as decimal(10, 2)) as string); -- '1.00'
   SELECT cast(cast(12.30 as decimal(10, 2)) as string); -- '12.30'
-  SELECT cast(cast(0.00000012 as decimal(10, 8)) as string); -- '0.00000012'
+  SELECT cast(cast(0.00000012 as decimal(10, 8)) as string); -- '1.2E-7' (ANSI OFF) / '0.00000012' (ANSI ON)
   SELECT cast(cast(-1.00 as decimal(10, 2)) as string); -- '-1.00'
   SELECT cast(cast(123456789.123456789 as decimal(18, 9)) as string); -- '123456789.123456789'
   SELECT cast(cast(0.00 as decimal(5, 2)) as string); -- '0.00'
   SELECT cast(cast(999.99 as decimal(5, 2)) as string); -- '999.99'
   SELECT cast(cast(-0.01 as decimal(3, 2)) as string); -- '-0.01'
-  SELECT cast(cast(1 as decimal(38, 20)) as string);   -- '1E-20'
-  SELECT cast(cast(0 as decimal(10, 7)) as string);   -- '0E-7'
-  SELECT cast(cast(123 as decimal(38, 10)) as string); -- '1.23E-8'
+  SELECT cast(cast(0.00000000000000000001 as decimal(38, 20)) as string); -- '1E-20' (ANSI OFF) / '0.00000000000000000001' (ANSI ON)
+  SELECT cast(cast(0 as decimal(10, 7)) as string); -- '0E-7' (ANSI OFF) / '0.0000000' (ANSI ON)
+  SELECT cast(cast(0.0000000123 as decimal(38, 10)) as string); -- '1.23E-8' (ANSI OFF) / '0.0000000123' (ANSI ON)
+  SELECT try_cast(cast(0.0000000123 as decimal(38, 10)) as string); -- '0.0000000123'
+
+.. _spark-calendar-interval-cast:
+
+From INTERVAL
+^^^^^^^^^^^^^
+
+Casting Spark's :doc:`CalendarInterval </develop/types>` type to ``VARCHAR``
+formats months as years and remaining months, preserves days, and splits
+microseconds into hours, minutes and seconds. Zero-valued fields are omitted;
+an all-zero interval is ``0 seconds``. Fractional seconds have up to six
+digits, with trailing zeros removed. Negative components retain their signs.
+
+For example, an interval with 14 months, 5 days and 3,723,000,001 microseconds
+casts to ``1 years 2 months 5 days 1 hours 2 minutes 3.000001 seconds``.
+A null interval casts to null.
+
+The cast is available after explicit ``registerCalendarIntervalType()``
+registration. Casts from ``VARCHAR`` to ``INTERVAL`` and from ``INTERVAL`` to
+other types are not supported.
 
 From TIMESTAMP
 ^^^^^^^^^^^^^^
@@ -344,7 +437,8 @@ All Spark supported patterns are allowed:
   * ``[+-]yyyy*-[m]m-[d]d *``
   * ``[+-]yyyy*-[m]m-[d]dT*``
 
-The asterisk ``*`` in ``yyyy*`` stands for any numbers.
+The asterisk ``*`` in ``yyyy*`` stands for up to three more digits, so the year
+has 4 to 7 digits, including leading zeros.
 For the last two patterns, the trailing ``*`` can represent none or any sequence of characters, e.g:
 
   * "1970-01-01 123"
@@ -373,6 +467,7 @@ Invalid examples
   SELECT cast('2012-Oct-23' as date); -- NULL // Invalid argument
   SELECT cast('2012/10/23' as date); -- NULL // Invalid argument
   SELECT cast('2012.10.23' as date); -- NULL // Invalid argument
+  SELECT cast('00002020-01-01' as date); -- NULL // Invalid argument
 
 From TIMESTAMP_UTC
 ^^^^^^^^^^^^^^^^^^
@@ -648,8 +743,11 @@ From floating-point types
 
 Casting from floating-point input to timestamp type is allowed.
 The input value is treated as the number of seconds since the epoch
-(``1970-01-01 00:00:00 UTC``) and converted to microseconds by truncating
-the fractional part.
+(``1970-01-01 00:00:00 UTC``). It is converted to microseconds by
+multiplying it by 1,000,000 in double precision and truncating the
+fractional part of the product. A product of exactly 2^63 is not
+treated as an overflow and gives the maximum timestamp, even when ANSI
+mode is enabled.
 
 When ANSI mode is disabled:
 
@@ -670,6 +768,8 @@ Valid examples
   SELECT cast(0.0 as timestamp); -- 1970-01-01 00:00:00
   SELECT cast(1727181032.0 as timestamp); -- 2024-09-24 12:30:32
   SELECT cast(-1727181032.0 as timestamp); -- 1915-04-09 11:29:28
+  SELECT cast(cast(2.675 as double) as timestamp); -- 1970-01-01 00:00:02.675
+  SELECT cast(cast(9223372036854.775390625 as double) as timestamp); -- 294247-01-10 04:00:54.775807
 
 Overflow examples
 
@@ -697,6 +797,11 @@ separators, fractional seconds, and leading or trailing spaces. Both ``' '``
 and ``'T'`` date-time separators must be followed immediately by a digit.
 Outer whitespace is trimmed before the parser runs, so a bare trailing
 separator such as ``"2015-03-18 "`` is handled as a date-only value.
+The year has 4 to 6 digits, including leading zeros. The timestamp is converted
+to UTC with the time zone in the string, or with the session time zone if the
+string has none, and must lie within the range of 64-bit microseconds since the
+epoch, from ``-290308-12-21 19:59:05.224192`` to
+``294247-01-10 04:00:54.775807`` UTC.
 
 Casting from invalid strings returns NULL when ANSI mode is disabled and throws
 an error when ANSI mode is enabled.
@@ -720,6 +825,8 @@ Invalid examples
   SELECT cast('2015-03-18T' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast('2015-03-18T 12:00:00' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast('2015-03-18 Z' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast('4674534' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast('294248' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
 From boolean
 ^^^^^^^^^^^^
@@ -774,11 +881,19 @@ Valid examples
 From VARCHAR
 ^^^^^^^^^^^^
 
+*(ANSI compliant)*
+
 Casting a string to timestamp_utc parses the input as a local timestamp,
 not subject to session timezone adjustment.
 Any timezone suffix in the string is accepted but ignored — only the
 parsed timestamp is stored.
 Leading and trailing whitespace is stripped before parsing.
+The year has 4 to 6 digits, including leading zeros, and the timestamp must lie
+within the range of 64-bit microseconds since the epoch, from
+``-290308-12-21 19:59:05.224192`` to ``294247-01-10 04:00:54.775807``.
+
+Casting from invalid strings returns NULL when ANSI mode is disabled and throws
+an error when ANSI mode is enabled.
 
 Valid examples
 
@@ -790,6 +905,13 @@ Valid examples
   SELECT cast('2015-03-18 12:03:17.123' as timestamp_ntz); -- 2015-03-18 12:03:17.123
   SELECT cast('1970-01-01 00:00:00-08:00' as timestamp_ntz); -- 1970-01-01 00:00:00
   SELECT cast('2015-03-18T12:03:17Z' as timestamp_ntz); -- 2015-03-18 12:03:17
+
+Invalid examples
+
+::
+
+  SELECT cast('4674534' as timestamp_ntz); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast('294247-01-10 04:00:54.775808' as timestamp_ntz); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
 From DATE
 ^^^^^^^^^

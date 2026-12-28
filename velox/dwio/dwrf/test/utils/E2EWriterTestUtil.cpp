@@ -115,11 +115,12 @@ namespace facebook::velox::dwrf {
   // read it back and compare
   auto readFile = std::make_shared<InMemoryReadFile>(
       std::string(sinkPtr->data(), sinkPtr->size()));
-  auto input = std::make_unique<BufferedInput>(readFile, pool);
+  auto input =
+      std::make_unique<BufferedInput>(readFile, FileIoContext{.pool = &pool});
 
   auto dataIoStats = std::make_shared<io::IoStatistics>();
   auto metadataIoStats = std::make_shared<io::IoStatistics>();
-  dwio::common::ReaderOptions readerOpts(&pool);
+  dwio::common::ReaderOptions readerOpts(&pool, ScanSpec::allFieldsRoot(*type));
   readerOpts.setDataIoStats(dataIoStats);
   readerOpts.setMetadataIoStats(metadataIoStats);
   RowReaderOptions rowReaderOpts;
@@ -128,7 +129,6 @@ namespace facebook::velox::dwrf {
   EXPECT_GE(numStripesUpper, reader->getNumberOfStripes());
   EXPECT_LE(numStripesLower, reader->getNumberOfStripes());
 
-  rowReaderOpts.setScanSpec(ScanSpec::allFieldsRoot(*reader->rowType()));
   auto rowReader = reader->createRowReader(rowReaderOpts);
   auto dwrfRowReader = dynamic_cast<DwrfRowReader*>(rowReader.get());
 

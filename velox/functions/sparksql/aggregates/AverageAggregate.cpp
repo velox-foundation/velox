@@ -34,6 +34,22 @@ class AverageAggregate
     return true;
   }
 
+  bool supportsFillEmptyIntermediate() const override {
+    return true;
+  }
+
+  void fillEmptyIntermediate(const SelectivityVector& rows, VectorPtr& result)
+      const override {
+    auto* rowVector = result->as<RowVector>();
+    auto* sumVector = rowVector->childAt(0)->asFlatVector<TAccumulator>();
+    auto* countVector = rowVector->childAt(1)->asFlatVector<int64_t>();
+    rows.applyToSelected([&](vector_size_t row) {
+      rowVector->setNull(row, false);
+      sumVector->set(row, TAccumulator{0});
+      countVector->set(row, 0);
+    });
+  }
+
   void toIntermediate(
       const SelectivityVector& rows,
       std::vector<VectorPtr>& args,
@@ -163,14 +179,14 @@ std::unique_ptr<exec::Aggregate> getDecimalAverageAggregate(
 ///     REAL            |     DOUBLE          |    DOUBLE
 ///     ALL INTs        |     DOUBLE          |    DOUBLE
 ///     DECIMAL         |     DECIMAL         |    DECIMAL
-exec::AggregateRegistrationResult registerAverage(
-    const std::string& name,
+std::vector<exec::AggregateRegistrationResult> registerAverage(
+    const std::vector<std::string>& names,
     bool withCompanionFunctions,
     bool overwrite) {
   std::vector<std::shared_ptr<exec::AggregateFunctionSignature>> signatures;
 
   for (const auto& inputType :
-       {"smallint", "integer", "bigint", "real", "double"}) {
+       {"tinyint", "smallint", "integer", "bigint", "real", "double"}) {
     signatures.push_back(
         exec::AggregateFunctionSignatureBuilder()
             .returnType("double")
@@ -192,9 +208,9 @@ exec::AggregateRegistrationResult registerAverage(
           .build());
 
   return exec::registerAggregateFunction(
-      name,
+      names,
       std::move(signatures),
-      [name](
+      [name = names.front()](
           core::AggregationNode::Step step,
           const std::vector<TypePtr>& argTypes,
           const TypePtr& resultType,
@@ -205,6 +221,9 @@ exec::AggregateRegistrationResult registerAverage(
         const auto& inputType = argTypes[0];
         if (exec::isRawInput(step)) {
           switch (inputType->kind()) {
+            case TypeKind::TINYINT:
+              return std::make_unique<AverageAggregate<int8_t, double, double>>(
+                  resultType);
             case TypeKind::SMALLINT:
               return std::make_unique<
                   AverageAggregate<int16_t, double, double>>(resultType);

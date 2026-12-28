@@ -20,7 +20,7 @@
 
 #include "velox/functions/lib/DateTimeFormatter.h"
 #include "velox/functions/lib/TimeUtils.h"
-#include "velox/functions/sparksql/AnsiMode.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
@@ -67,6 +67,27 @@ inline std::shared_ptr<DateTimeFormatter> initializeFormatter(
     VELOX_USER_FAIL(formatter.error().message());
   }
   return formatter.value();
+}
+
+// Returns DATETIME_OVERFLOW when 'value' units since the epoch do not fit in
+// BIGINT microseconds. Spark raises it regardless of ANSI mode.
+inline Status checkTimestampOverflow(
+    int64_t value,
+    int64_t microsPerUnit,
+    std::string_view unit) {
+  int64_t micros;
+  if (!__builtin_mul_overflow(value, microsPerUnit, &micros)) [[likely]] {
+    return Status::OK();
+  }
+  if (threadSkipErrorDetails()) {
+    return Status::UserError();
+  }
+  return Status::UserError(
+             "Datetime operation overflow: create a TIMESTAMP from {}L {} "
+             "since the epoch",
+             value,
+             unit)
+      .withErrorCode(std::string(spark_error_code::kDatetimeOverflow));
 }
 } // namespace detail
 
@@ -172,7 +193,10 @@ struct UnixTimestampParseFunction {
       const arg_type<Varchar>& input) {
     auto dateTimeResult = format_->parse(std::string_view(input));
     if (dateTimeResult.hasError()) {
-      ansiUserFail(ansiEnabled_, "{}", dateTimeResult.error().message());
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -257,19 +281,16 @@ struct UnixTimestampParseWithFormatFunction
     auto dateTimeResult =
         this->format_->parse(std::string_view(input.data(), input.size()));
     if (dateTimeResult.hasError()) {
-      ansiUserFail(this->ansiEnabled_, "{}", dateTimeResult.error().message());
+      if (this->ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
         (*dateTimeResult).timestamp, *this->getTimeZone(*dateTimeResult));
     result = (*dateTimeResult).timestamp.getSeconds();
     return true;
-  }
-
-  FOLLY_ALWAYS_INLINE void call(
-      int64_t& result,
-      const arg_type<Timestamp>& input) {
-    result = input.getSeconds();
   }
 
   FOLLY_ALWAYS_INLINE void call(int64_t& result, const arg_type<Date>& input) {
@@ -293,6 +314,21 @@ struct UnixTimestampParseWithFormatFunction
   bool isConstFormat_{false};
   bool invalidFormat_{false};
   bool legacyFormatter_{false};
+};
+
+// Returns the UNIX timestamp in seconds for a Timestamp or TimestampUtc
+// input, truncating toward zero like Spark.
+template <typename T, typename TTimestamp>
+struct UnixTimestampFromTimestampFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TTimestamp>& input) {
+    auto seconds = input.getSeconds();
+    // Spark truncates toward zero; getSeconds() floors for negative timestamps.
+    result = (seconds < 0 && input.getNanos() > 0) ? seconds + 1 : seconds;
+  }
 };
 
 // Parses unix time in seconds to a formatted string.
@@ -427,6 +463,7 @@ struct GetTimestampFunction {
       const arg_type<Varchar>* /*input*/,
       const arg_type<Varchar>* format) {
     legacyFormatter_ = SparkQueryConfig{config}.legacyDateFormatter();
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
     auto sessionTimezoneName = config.sessionTimezone();
     if (!sessionTimezoneName.empty()) {
       sessionTimeZone_ = tz::locateZone(sessionTimezoneName);
@@ -460,8 +497,11 @@ struct GetTimestampFunction {
       }
     }
     auto dateTimeResult = formatter_->parse(std::string_view(input));
-    // Null as result for parsing error.
     if (dateTimeResult.hasError()) {
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -482,6 +522,7 @@ struct GetTimestampFunction {
   const tz::TimeZone* sessionTimeZone_{tz::locateZone(0)}; // default to GMT.
   bool legacyFormatter_{false};
   bool invalidFormat_{false};
+  bool ansiEnabled_{false};
 };
 
 template <typename T>
@@ -556,6 +597,8 @@ struct DateFromUnixDateFunction {
 
 /// Truncates a timestamp to a specified time unit. Return NULL if the format is
 /// invalid. Format as abbreviated unit string and "microseconds" are allowed.
+/// Throws if the result is outside the range of int64 microseconds since the
+/// epoch.
 template <typename T>
 struct DateTruncFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
@@ -566,6 +609,8 @@ struct DateTruncFunction {
       const arg_type<Varchar>* /*format*/,
       const arg_type<Timestamp>* /*timestamp*/) {
     timeZone_ = getTimeZoneFromConfig(config);
+    isVariableTimeZone_ = timeZone_ != nullptr && timeZone_->id() != 0 &&
+        !timeZone_->offset().has_value();
   }
 
   FOLLY_ALWAYS_INLINE bool call(
@@ -581,12 +626,38 @@ struct DateTruncFunction {
     if (!unitOption.has_value()) {
       return false;
     }
-    result = truncateTimestamp(timestamp, unitOption.value(), timeZone_);
+    const auto unit = unitOption.value();
+    // For variable time zones, historical offsets may not be whole minutes
+    // (e.g. Asia/Shanghai before 1901), and offset transitions (e.g. DST or
+    // LMT) may lie between the instant and its floored local minute. Spark
+    // truncates in session time zone with fallback to ZonedDateTime.truncatedTo
+    // when candidate offset differs. UTC and fixed-offset zones (which are
+    // whole minutes in Velox) can safely truncate UTC directly.
+    if (unit == DateTimeUnit::kMinute && isVariableTimeZone_) {
+      const int64_t localSeconds = getSeconds(timestamp, timeZone_);
+      const int64_t truncatedLocal =
+          truncateEpochTime({localSeconds, 0}, unit).seconds;
+      const int64_t secondsDelta = localSeconds - truncatedLocal;
+      result = Timestamp(timestamp.getSeconds() - secondsDelta, 0);
+      if (getSeconds(result, timeZone_) != truncatedLocal) {
+        result = Timestamp(truncatedLocal, 0);
+        toGMTWithGapCorrection(result, *timeZone_);
+      }
+    } else {
+      result = truncateTimestamp(timestamp, unit, timeZone_);
+    }
+    // Spark timestamps are int64 microseconds since the epoch, so truncating
+    // the minimum timestamp to a coarser unit cannot be represented.
+    if (result < Timestamp::minMicros() || result > Timestamp::maxMicros()) {
+      VELOX_ARITHMETIC_ERROR("long overflow");
+    }
     return true;
   }
 
  private:
   const tz::TimeZone* timeZone_ = nullptr;
+  // True when session time zone is neither UTC nor fixed-offset.
+  bool isVariableTimeZone_{false};
 };
 
 /// Truncates a date to a specified time unit. Return NULL if the format is
@@ -835,9 +906,10 @@ struct NextDayFunction {
 
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& /*config*/,
+      const core::QueryConfig& config,
       const arg_type<Date>* /*startDate*/,
       const arg_type<Varchar>* dayOfWeek) {
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
     if (dayOfWeek != nullptr) {
       weekDay_ = getDayOfWeekFromString(*dayOfWeek);
       if (!weekDay_.has_value()) {
@@ -850,12 +922,22 @@ struct NextDayFunction {
       out_type<Date>& result,
       const arg_type<Date>& startDate,
       const arg_type<Varchar>& dayOfWeek) {
+    // An invalid day of week returns NULL, or throws when ANSI mode is
+    // enabled.
     if (invalidFormat_) {
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kIllegalDayOfWeek, "Illegal input for day of week: {}", dayOfWeek);
+      }
       return false;
     }
     auto weekDay = weekDay_.has_value() ? weekDay_.value()
                                         : getDayOfWeekFromString(dayOfWeek);
     if (!weekDay.has_value()) {
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kIllegalDayOfWeek, "Illegal input for day of week: {}", dayOfWeek);
+      }
       return false;
     }
     auto nextDay = getNextDate(startDate, weekDay.value());
@@ -885,6 +967,7 @@ struct NextDayFunction {
 
   std::optional<int8_t> weekDay_;
   bool invalidFormat_{false};
+  bool ansiEnabled_{false};
 };
 
 template <typename T, typename TTimestamp>
@@ -936,13 +1019,26 @@ struct MinuteFunction : public InitSessionTimezone<T> {
 };
 
 template <typename T, typename TTimestamp>
-struct SecondFunction {
+struct SecondFunction : public InitSessionTimezone<T> {
   VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& config,
+      const arg_type<TTimestamp>* timestamp) {
+    if constexpr (std::is_same_v<TTimestamp, TimestampUtc>) {
+      // TIMESTAMP UTC represents a timestamp in UTC, not subject to session
+      // timezone adjustment.
+      this->timeZone_ = nullptr;
+    } else {
+      InitSessionTimezone<T>::initialize(inputTypes, config, timestamp);
+    }
+  }
 
   FOLLY_ALWAYS_INLINE void call(
       int32_t& result,
       const arg_type<TTimestamp>& timestamp) {
-    result = getDateTime(timestamp, nullptr).tm_sec;
+    result = getDateTime(timestamp, this->timeZone_).tm_sec;
   }
 };
 
@@ -957,10 +1053,12 @@ struct MakeYMIntervalFunction {
   FOLLY_ALWAYS_INLINE void call(
       out_type<IntervalYearMonth>& result,
       const int32_t year) {
-    VELOX_USER_CHECK(
-        !__builtin_mul_overflow(year, kMonthInYear, &result),
-        "Integer overflow in make_ym_interval({})",
-        year);
+    if (__builtin_mul_overflow(year, kMonthInYear, &result)) {
+      SPARK_USER_FAIL(
+          kIntervalArithmeticOverflowWithoutSuggestion,
+          "Integer overflow in make_ym_interval({})",
+          year);
+    }
   }
 
   FOLLY_ALWAYS_INLINE void call(
@@ -968,12 +1066,13 @@ struct MakeYMIntervalFunction {
       const int32_t year,
       const int32_t month) {
     auto totalMonths = (int64_t)year * kMonthInYear + month;
-    VELOX_USER_CHECK_EQ(
-        totalMonths,
-        (int32_t)totalMonths,
-        "Integer overflow in make_ym_interval({}, {})",
-        year,
-        month);
+    if (totalMonths != (int32_t)totalMonths) {
+      SPARK_USER_FAIL(
+          kIntervalArithmeticOverflowWithoutSuggestion,
+          "Integer overflow in make_ym_interval({}, {})",
+          year,
+          month);
+    }
     result = totalMonths;
   }
 };
@@ -1026,8 +1125,13 @@ struct MillisToTimestampFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
 
   template <typename T>
-  FOLLY_ALWAYS_INLINE void call(out_type<Timestamp>& result, const T& millis) {
-    result = Timestamp::fromMillisNoError(millis);
+  FOLLY_ALWAYS_INLINE Status
+  call(out_type<Timestamp>& result, const T& millis) {
+    VELOX_RETURN_NOT_OK(
+        detail::checkTimestampOverflow(
+            millis, Timestamp::kMicrosecondsInMillisecond, "milliseconds"));
+    result = Timestamp::fromMillis(static_cast<int64_t>(millis));
+    return Status::OK();
   }
 };
 
@@ -1035,42 +1139,50 @@ template <typename TExec>
 struct SecondsToTimestampFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
 
-  template <typename T>
+  template <
+      typename T,
+      typename std::enable_if_t<std::is_integral_v<T>, int> = 0>
+  FOLLY_ALWAYS_INLINE Status call(out_type<Timestamp>& result, T seconds) {
+    VELOX_RETURN_NOT_OK(
+        detail::checkTimestampOverflow(
+            seconds, Timestamp::kMicrosecondsInSecond, "seconds"));
+    result = Timestamp(static_cast<int64_t>(seconds), 0);
+    return Status::OK();
+  }
+
+  template <
+      typename T,
+      typename std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
   FOLLY_ALWAYS_INLINE bool call(out_type<Timestamp>& result, T seconds) {
-    if constexpr (std::is_integral_v<T>) {
-      result = Timestamp(static_cast<int64_t>(seconds), 0);
-      return true;
-    } else {
-      if (FOLLY_UNLIKELY(!std::isfinite(seconds))) {
-        return false;
-      }
-
-      // Cast to double and check bounds to prevent ensuing overflow.
-      const double secondsD = static_cast<double>(seconds);
-
-      if (secondsD >= kMaxSecondsD) {
-        result = Timestamp(kMaxSeconds, kMaxNanoseconds);
-      } else if (secondsD <= kMinSecondsD) {
-        result = Timestamp(kMinSeconds, kMinNanoseconds);
-      } else {
-        // Scale to microseconds and truncate toward zero.
-        const double microsD = secondsD * Timestamp::kMicrosecondsInSecond;
-        const int64_t micros = static_cast<int64_t>(microsD);
-
-        // Split into whole seconds and remaining microseconds.
-        int64_t wholeSeconds = micros / Timestamp::kMicrosecondsInSecond;
-        int64_t remainingMicros = micros % Timestamp::kMicrosecondsInSecond;
-        if (remainingMicros < 0) {
-          wholeSeconds -= 1;
-          remainingMicros += Timestamp::kMicrosecondsInSecond;
-        }
-
-        const int64_t nano =
-            remainingMicros * Timestamp::kNanosecondsInMicrosecond;
-        result = Timestamp(wholeSeconds, nano);
-      }
-      return true;
+    if (!std::isfinite(seconds)) [[unlikely]] {
+      return false;
     }
+
+    // Cast to double and check bounds to prevent ensuing overflow.
+    const double secondsD = static_cast<double>(seconds);
+
+    if (secondsD >= kMaxSecondsD) {
+      result = Timestamp::maxMicros();
+    } else if (secondsD <= kMinSecondsD) {
+      result = Timestamp::minMicros();
+    } else {
+      // Scale to microseconds and truncate toward zero.
+      const double microsD = secondsD * Timestamp::kMicrosecondsInSecond;
+      const int64_t micros = static_cast<int64_t>(microsD);
+
+      // Split into whole seconds and remaining microseconds.
+      int64_t wholeSeconds = micros / Timestamp::kMicrosecondsInSecond;
+      int64_t remainingMicros = micros % Timestamp::kMicrosecondsInSecond;
+      if (remainingMicros < 0) {
+        wholeSeconds -= 1;
+        remainingMicros += Timestamp::kMicrosecondsInSecond;
+      }
+
+      const int64_t nano =
+          remainingMicros * Timestamp::kNanosecondsInMicrosecond;
+      result = Timestamp(wholeSeconds, nano);
+    }
+    return true;
   }
 
  private:
@@ -1082,12 +1194,6 @@ struct SecondsToTimestampFunction {
       kMaxMicrosD / Timestamp::kMicrosecondsInSecond;
   static constexpr double kMinSecondsD =
       kMinMicrosD / Timestamp::kMicrosecondsInSecond;
-
-  // Cutoff values are based on Java's Long.MAX_VALUE and Long.MIN_VALUE.
-  static constexpr int64_t kMaxSeconds = 9223372036854LL;
-  static constexpr int64_t kMaxNanoseconds = 775807000LL;
-  static constexpr int64_t kMinSeconds = -9223372036855LL;
-  static constexpr int64_t kMinNanoseconds = 224192000LL;
 };
 
 template <typename T>
@@ -1100,7 +1206,6 @@ struct TimestampDiffFunction {
       const arg_type<Varchar>* unitString,
       const arg_type<Timestamp>* /*timestamp1*/,
       const arg_type<Timestamp>* /*timestamp2*/) {
-    VELOX_USER_CHECK_NOT_NULL(unitString);
     unit_ = fromDateTimeUnitString(
         *unitString, /*throwIfInvalid=*/true, /*allowMicro=*/true);
     sessionTimeZone_ = getTimeZoneFromConfig(config);
@@ -1136,7 +1241,6 @@ struct TimestampAddFunction {
       const arg_type<Varchar>* unitString,
       const TInput* /*value*/,
       const arg_type<TTimestamp>* /*timestamp*/) {
-    VELOX_USER_CHECK_NOT_NULL(unitString);
     std::string unitStr(*unitString);
     folly::toLowerAscii(unitStr);
     if (unitStr == "dayofyear") {
@@ -1187,9 +1291,7 @@ struct MonthsBetweenFunction {
       const arg_type<Timestamp>& timestamp1,
       const arg_type<Timestamp>& timestamp2,
       const arg_type<bool>& roundOff) {
-    const auto dateTime1 = getDateTime(timestamp1, sessionTimeZone_);
-    const auto dateTime2 = getDateTime(timestamp2, sessionTimeZone_);
-    result = monthsBetween(dateTime1, dateTime2, roundOff);
+    result = monthsBetween(timestamp1, timestamp2, roundOff);
   }
 
  private:
@@ -1197,20 +1299,41 @@ struct MonthsBetweenFunction {
     return tm.tm_mday == util::getMaxDayOfMonth(getYear(tm), getMonth(tm));
   }
 
-  FOLLY_ALWAYS_INLINE double
-  monthsBetween(const std::tm& tm1, const std::tm& tm2, bool roundOff) {
+  // Returns the seconds from the first instant of the day of 'timestamp' in the
+  // session time zone to 'timestamp'. 'localSeconds' and 'tm' are 'timestamp'
+  // in the session time zone. The result differs from the time of day in 'tm'
+  // if the clocks changed earlier that day.
+  FOLLY_ALWAYS_INLINE int64_t secondsInDay(
+      const Timestamp& timestamp,
+      int64_t localSeconds,
+      const std::tm& tm) const {
+    const int64_t timeOfDay =
+        tm.tm_hour * kSecondsInHour + tm.tm_min * kSecondsInMinute + tm.tm_sec;
+    if (sessionTimeZone_ == nullptr) {
+      return timeOfDay;
+    }
+    Timestamp startOfDay(localSeconds - timeOfDay, 0);
+    toGMTWithGapCorrection(startOfDay, *sessionTimeZone_);
+    return timestamp.getSeconds() - startOfDay.getSeconds();
+  }
+
+  FOLLY_ALWAYS_INLINE double monthsBetween(
+      const Timestamp& timestamp1,
+      const Timestamp& timestamp2,
+      bool roundOff) {
+    const auto localSeconds1 = getSeconds(timestamp1, sessionTimeZone_);
+    const auto localSeconds2 = getSeconds(timestamp2, sessionTimeZone_);
+    const auto tm1 = getDateTimeUtc(localSeconds1);
+    const auto tm2 = getDateTimeUtc(localSeconds2);
     const double monthDiff =
         (tm1.tm_year - tm2.tm_year) * kMonthInYear + tm1.tm_mon - tm2.tm_mon;
     if (tm1.tm_mday == tm2.tm_mday ||
         (isEndDayOfMonth(tm1) && isEndDayOfMonth(tm2))) {
       return monthDiff;
     }
-    const auto secondsInDay1 = tm1.tm_hour * kSecondsInHour +
-        tm1.tm_min * kSecondsInMinute + tm1.tm_sec;
-    const auto secondsInDay2 = tm2.tm_hour * kSecondsInHour +
-        tm2.tm_min * kSecondsInMinute + tm2.tm_sec;
     const auto secondsDiff = (tm1.tm_mday - tm2.tm_mday) * kSecondsInDay +
-        secondsInDay1 - secondsInDay2;
+        secondsInDay(timestamp1, localSeconds1, tm1) -
+        secondsInDay(timestamp2, localSeconds2, tm2);
     const auto diff =
         monthDiff + static_cast<double>(secondsDiff) / kSecondsInMonth;
     if (roundOff) {

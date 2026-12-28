@@ -68,9 +68,15 @@ Serializer::Serializer(
   options_.encodingOptions.encodingBufferPool = nestedEncodingBufferPool_.get();
 
   NIMBLE_CHECK(
-      options_.version == SerializationVersion::kSerialization,
-      "Serializer writes must use kSerialization. Got: {}",
+      options_.version == SerializationVersion::kSerialization ||
+          options_.version == SerializationVersion::kBlob,
+      "Serializer writes must use kSerialization or kBlob. Got: {}",
       options_.version);
+
+  if (options_.version == SerializationVersion::kBlob) {
+    initBlobOptions();
+  }
+
   const std::shared_ptr<const velox::dwio::common::TypeWithId> typeWithId =
       velox::dwio::common::TypeWithId::create(type);
 
@@ -81,6 +87,13 @@ Serializer::Serializer(
       auto nodeId = typeWithId->childByName(columnName)->id();
       context_.addFlatMapNodeId(nodeId, keys);
     }
+  }
+
+  context_.addHybridFlatMapColumns(*typeWithId, options_.hybridFlatMapColumns);
+  if (!options_.hybridFlatMapColumns.empty() &&
+      options_.hybridFlatMapGroupKeysLayout.has_value()) {
+    context_.setHybridFlatMapGroupKeysLayout(
+        *options_.hybridFlatMapGroupKeysLayout);
   }
 
   typeWithId_ = typeWithId;
@@ -115,9 +128,57 @@ Serializer::Serializer(
   // The Serializer never reads column statistics, so skipping
   // initStatsCollectors() avoids unnecessary per-row stats overhead
   // in all field writers (their null statisticsCollector_ guards handle this).
+  // Hybrid descriptors are allocated during field-writer construction, so
+  // create the writer before registering their offsets below.
   writer_ = FieldWriter::create(context_, typeWithId);
 
+  if (options_.skipConstantHybridFlatMapMetadataStreams &&
+      !options_.hybridFlatMapColumns.empty()) {
+    const auto& rootBuilder = context_.schemaBuilder().root()->asRow();
+    for (const auto& [columnName, _] : options_.hybridFlatMapColumns) {
+      const auto& hybridMap =
+          rootBuilder.findChild(columnName).asHybridFlatMap();
+      for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
+        const auto& group = hybridMap.groupAt(i);
+        hybridMetadataStreamOffsets_.insert(group.inMapDescriptor.offset());
+        // A Default group that lists its keys writes typed keys, not bits. An
+        // empty list has no payload, so StreamDataWriter omits it regardless.
+        if (hybridMap.useKeyPresentList(group.groupId)) {
+          continue;
+        }
+        const auto keyPresenceOffset = group.keyPresenceDescriptor.offset();
+        hybridMetadataStreamOffsets_.insert(keyPresenceOffset);
+        // Non-Default groups have fixed key catalogs, so an all-true
+        // key-presence stream can be inferred from the schema. The Default
+        // catalog can grow across batches, so keep its stream explicit.
+        if (!HybridFlatMap::isDefaultGroup(group.groupId)) {
+          hybridNonDefaultGroupKeyPresenceOffsets_.insert(keyPresenceOffset);
+        }
+      }
+    }
+  }
+
   buildStreamEncodingLayouts();
+}
+
+void Serializer::initBlobOptions() {
+  NIMBLE_USER_CHECK(
+      !options_.encodingLayoutTree.has_value(),
+      "kBlob does not support encodingLayoutTree.");
+  NIMBLE_USER_CHECK(
+      isSupportedBlobCompression(
+          options_.blobCompressionOptions.compressionType),
+      "kBlob blob compression must be Lz4, Zstd, MetaInternal, OpenZL or Uncompressed. Got: {}",
+      options_.blobCompressionOptions.compressionType);
+  const std::vector<std::pair<EncodingType, float>> trivialReadFactors{
+      {EncodingType::Trivial, 1.0F}};
+  auto trivialPolicyFactory =
+      std::make_shared<const ManualEncodingSelectionPolicyFactory>(
+          trivialReadFactors, options_.compressionOptions);
+  options_.encodingSelectionPolicyCreator =
+      [trivialPolicyFactory](DataType dataType) {
+        return trivialPolicyFactory->createPolicy(dataType);
+      };
 }
 
 std::string_view Serializer::serialize(
@@ -131,7 +192,9 @@ std::string_view Serializer::serialize(
 void Serializer::validateSupportedInput(
     const velox::VectorPtr& vector,
     const OrderedRanges& ranges) const {
-  if (options_.flatMapColumns.empty() || !vector->mayHaveNulls()) {
+  if ((options_.flatMapColumns.empty() &&
+       options_.hybridFlatMapColumns.empty()) ||
+      !vector->mayHaveNulls()) {
     return;
   }
 
@@ -143,7 +206,7 @@ void Serializer::validateSupportedInput(
   });
   NIMBLE_CHECK(
       !hasNullRow,
-      "Top-level row nulls are not supported when serializing FlatMap columns.");
+      "Top-level row nulls are not supported when serializing FlatMap/Hybrid FlatMap columns.");
 }
 
 void Serializer::buildStreamEncodingLayouts() {
@@ -272,8 +335,26 @@ void Serializer::initEncodingLayouts(
       }
       break;
     }
+    case Kind::HybridFlatMap: {
+      NIMBLE_CHECK_EQ(
+          tree.schemaKind(),
+          Kind::HybridFlatMap,
+          "Incompatible encoding layout node. Expecting hybrid FlatMap node.");
+      const auto& hybridMap = typeBuilder.asHybridFlatMap();
+      addLayout(
+          hybridMap.nullsDescriptor().offset(),
+          EncodingLayoutTree::StreamIdentifiers::FlatMap::NullsStream);
+      if (tree.childrenCount() > 0) {
+        // Groups share one logical value type, so the same layout applies to
+        // each group's subtree.
+        for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
+          initEncodingLayouts(tree.child(0), hybridMap.groupAt(i).valueType);
+        }
+      }
+      break;
+    }
     default:
-      // Other types (ArrayWithOffsets, SlidingWindowMap, etc.) - skip for now.
+      // Other types (ArrayWithOffsets, MapWithOffsets, etc.) - skip for now.
       break;
   }
 }

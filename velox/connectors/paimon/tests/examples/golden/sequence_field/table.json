@@ -1,0 +1,31 @@
+{
+  "schemaId" : 0,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "ts",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "name",
+    "type" : "string",
+    "fieldId" : {
+      "id" : 2
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "sequence.field" : "ts",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "nimble"
+  }
+}

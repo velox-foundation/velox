@@ -71,11 +71,11 @@
 #include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/EncodingLayoutTestHelper.h"
-#include "velox/dwio/nimble/velox/selective/ColumnReader.h"
-#include "velox/dwio/nimble/velox/selective/IntegerColumnReader.h"
-#include "velox/dwio/nimble/velox/selective/NimbleData.h"
-#include "velox/dwio/nimble/velox/selective/ReaderBase.h"
-#include "velox/dwio/nimble/velox/selective/RowSizeTracker.h"
+#include "velox/dwio/nimble/selective/ColumnReader.h"
+#include "velox/dwio/nimble/selective/IntegerColumnReader.h"
+#include "velox/dwio/nimble/selective/NimbleData.h"
+#include "velox/dwio/nimble/selective/ReaderBase.h"
+#include "velox/dwio/nimble/selective/RowSizeTracker.h"
 #include "velox/vector/FlatVector.h"
 
 #include <folly/init/Init.h>
@@ -319,12 +319,13 @@ std::unique_ptr<ReaderContext> makeReaderContext(
   ctx->fileData = nimble::test::createNimbleFile(pool, rowVector);
 
   auto readFile = std::make_shared<InMemoryReadFile>(ctx->fileData);
-  dwio::common::ReaderOptions readerOpts(&pool);
+  dwio::common::ReaderOptions readerOpts(&pool, nullptr);
   auto ioStats = std::make_shared<velox::io::IoStatistics>();
   readerOpts.setDataIoStats(ioStats);
   readerOpts.setMetadataIoStats(ioStats);
   ctx->readerBase = nimble::ReaderBase::create(
-      std::make_unique<dwio::common::BufferedInput>(readFile, pool),
+      std::make_unique<dwio::common::BufferedInput>(
+          readFile, FileIoContext{.pool = &pool}),
       readerOpts);
 
   ctx->streams = std::make_unique<nimble::StripeStreams>(ctx->readerBase);

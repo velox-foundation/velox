@@ -13,9 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <functional>
+
 #include <folly/init/Init.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/exec/HashAggregationStatNames.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
@@ -32,7 +35,6 @@ class AverageAggregationTest : public AggregationTestBase {
  protected:
   void SetUp() override {
     AggregationTestBase::SetUp();
-    disableTestIncremental();
     registerAggregateFunctions("spark_", true);
   }
 
@@ -40,13 +42,10 @@ class AverageAggregationTest : public AggregationTestBase {
       const std::vector<RowVectorPtr>& input,
       const std::vector<RowVectorPtr>& expected,
       const std::vector<TypePtr>& argTypes) {
-    testAggregations(
-        input,
-        {},
-        {"spark_avg(c0)"},
-        {},
-        expected,
-        /*config*/ {});
+    AggregationTester(*this)
+        .inputs(input)
+        .aggregates({"spark_avg(c0)"})
+        .assertResults(expected);
   }
 
   core::PlanNodePtr createMergeExtractDecimal(
@@ -62,20 +61,22 @@ class AverageAggregationTest : public AggregationTestBase {
                 intermediateType, "c0")});
     avgAggregate.rawInputTypes = {intermediateType};
 
-    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-    auto child =
-        PlanBuilder(planNodeIdGenerator).values({intermediateInput}).planNode();
-
-    return std::make_shared<core::AggregationNode>(
-        planNodeIdGenerator->next(),
-        core::AggregationNode::Step::kSingle,
-        std::vector<core::FieldAccessTypedExprPtr>{},
-        std::vector<core::FieldAccessTypedExprPtr>{},
-        std::vector<std::string>{"c0"},
-        std::vector{avgAggregate},
-        /*ignoreNullKeys=*/false,
-        /*noGroupsSpanBatches=*/false,
-        std::move(child));
+    return PlanBuilder()
+        .values(intermediateInput)
+        .addNode(
+            [&](const core::PlanNodeId& id, const core::PlanNodePtr& source) {
+              return std::make_shared<core::AggregationNode>(
+                  id,
+                  core::AggregationNode::Step::kSingle,
+                  std::vector<core::FieldAccessTypedExprPtr>{},
+                  std::vector<core::FieldAccessTypedExprPtr>{},
+                  std::vector<std::string>{"c0"},
+                  std::vector{avgAggregate},
+                  /*ignoreNullKeys=*/false,
+                  /*noGroupsSpanBatches=*/false,
+                  source);
+            })
+        .planNode();
   }
 };
 
@@ -90,7 +91,10 @@ TEST_F(AverageAggregationTest, avgAllNulls) {
           makeAllNullFlatVector<int64_t>(size),
       }),
   };
-  testAggregations(vectors, {}, {"spark_avg(c0)"}, "SELECT NULL");
+  AggregationTester(*this)
+      .inputs(vectors)
+      .aggregates({"spark_avg(c0)"})
+      .assertResults("SELECT NULL");
 
   auto plan = PlanBuilder()
                   .values(vectors)
@@ -131,11 +135,12 @@ TEST_F(AverageAggregationTest, avgAllNulls) {
       }),
   };
   createDuckDbTable(vectors);
-  testAggregations(
-      vectors,
-      {"c0"},
-      {"spark_avg(c1)"},
-      "SELECT c0, avg(c1) FROM tmp GROUP BY c0");
+  AggregationTester(*this)
+      .inputs(vectors)
+      .groupBy({"c0"})
+      .aggregates({"spark_avg(c1)"})
+      .withCompanion()
+      .assertResults("SELECT c0, avg(c1) FROM tmp GROUP BY c0");
 
   plan = PlanBuilder()
              .values(vectors)
@@ -155,6 +160,50 @@ TEST_F(AverageAggregationTest, avgAllNulls) {
   assertQuery(plan, expected);
 }
 
+TEST_F(AverageAggregationTest, avgTinyint) {
+  // Spark avg accepts every numeric type and sums TINYINT as DOUBLE like the
+  // other integers.
+  std::vector<RowVectorPtr> vectors = {
+      makeRowVector({
+          makeFlatVector<int64_t>({0, 1, 2, 0, 1, 2, 0, 1}),
+          makeNullableFlatVector<int8_t>(
+              {127, -128, std::nullopt, 127, -128, std::nullopt, 1, 5}),
+      }),
+      makeRowVector({
+          makeFlatVector<int64_t>({0, 1, 2, 0, 1, 2, 0, 1}),
+          makeNullableFlatVector<int8_t>(
+              {127, -128, std::nullopt, 127, 0, std::nullopt, -1, 3}),
+      }),
+  };
+  createDuckDbTable(vectors);
+
+  AggregationTester(*this)
+      .inputs(vectors)
+      .aggregates({"spark_avg(c1)"})
+      .withCompanion()
+      .assertResults("SELECT avg(c1) FROM tmp");
+
+  AggregationTester(*this)
+      .inputs(vectors)
+      .groupBy({"c0"})
+      .aggregates({"spark_avg(c1)"})
+      .withCompanion()
+      .assertResults("SELECT c0, avg(c1) FROM tmp GROUP BY c0");
+
+  auto plan = PlanBuilder()
+                  .values(vectors)
+                  .window({"spark_avg(c1) over (partition by c0)"})
+                  .planNode();
+  assertQuery(plan, "SELECT c0, c1, avg(c1) OVER (PARTITION BY c0) FROM tmp");
+}
+
+TEST_F(AverageAggregationTest, alias) {
+  AggregationTester(*this)
+      .inputs(makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 6})}))
+      .aggregates({"spark_mean(c0)"})
+      .assertResults(makeRowVector({makeFlatVector<double>({3.0})}));
+}
+
 TEST_F(AverageAggregationTest, avgDecimal) {
   const int64_t kRescale = DecimalUtil::kPowersOfTen[4];
   // Short decimal aggregation.
@@ -163,8 +212,11 @@ TEST_F(AverageAggregationTest, avgDecimal) {
   auto shortDecimalInput = makeRowVector({shortDecimal});
   auto shortDecimalExpected = makeRowVector(
       {makeConstant<int64_t>(3'000 * kRescale, 1, DECIMAL(16, 5))});
-  testGlobalAverage(
-      {shortDecimalInput}, {shortDecimalExpected}, {DECIMAL(12, 1)});
+  AggregationTester(*this)
+      .inputs(shortDecimalInput)
+      .aggregates({"spark_avg(c0)"})
+      .withCompanion(CompanionPlans::kMergeOnly)
+      .assertResults(shortDecimalExpected);
 
   // Long decimal aggregation.
   auto longDecimalInput = makeRowVector({makeNullableFlatVector<int128_t>(
@@ -177,8 +229,11 @@ TEST_F(AverageAggregationTest, avgDecimal) {
       DECIMAL(23, 4))});
   auto longDecimalExpected = makeRowVector({makeConstant<int128_t>(
       HugeInt::build(10, 300) * kRescale, 1, DECIMAL(27, 8))});
-  testGlobalAverage(
-      {longDecimalInput}, {longDecimalExpected}, {DECIMAL(23, 4)});
+  AggregationTester(*this)
+      .inputs(longDecimalInput)
+      .aggregates({"spark_avg(c0)"})
+      .withCompanion(CompanionPlans::kMergeOnly)
+      .assertResults(longDecimalExpected);
 
   // The total sum overflows the max int128_t limit.
   std::vector<int128_t> rawVector;
@@ -242,12 +297,11 @@ TEST_F(AverageAggregationTest, avgDecimal) {
       makeRowVector(
           {makeNullableFlatVector<int32_t>({3}),
            makeFlatVector(std::vector<int128_t>{-24976667}, DECIMAL(19, 6))})};
-  testAggregations(
-      inputRows,
-      {"c0"},
-      {"spark_avg(c1)"},
-      expectedResult,
-      /*config*/ {});
+  AggregationTester(*this)
+      .inputs(inputRows)
+      .groupBy({"c0"})
+      .aggregates({"spark_avg(c1)"})
+      .assertResults(expectedResult);
 
   // dividePrecision greater than resultScale in computeFinalResult.
   auto valueA = HugeInt::parse("11999999998800000000");
@@ -264,11 +318,11 @@ TEST_F(AverageAggregationTest, avgDecimal) {
            std::vector<int128_t>{HugeInt::parse("119999999994857142857143")},
            DECIMAL(38, 22))})};
 
-  testAggregations(
-      longDecimalInputRows,
-      {"c0"},
-      {"spark_avg(c1)"},
-      longDecimalExpectedResult);
+  AggregationTester(*this)
+      .inputs(longDecimalInputRows)
+      .groupBy({"c0"})
+      .aggregates({"spark_avg(c1)"})
+      .assertResults(longDecimalExpectedResult);
 }
 
 TEST_F(AverageAggregationTest, avgDecimalWithMultipleRowVectors) {
@@ -316,7 +370,7 @@ TEST_F(AverageAggregationTest, avgDecimalCompanionPartial) {
   auto input = makeRowVector(
       {makeFlatVector<int64_t>(shortDecimalRawVector, DECIMAL(12, 1))});
   auto plan = PlanBuilder()
-                  .values({input})
+                  .values(input)
                   .singleAggregation({}, {"spark_avg_partial(c0)"})
                   .planNode();
   const std::vector<int128_t> sumVector = {sum};
@@ -334,7 +388,7 @@ TEST_F(AverageAggregationTest, avgDecimalCompanionMerge) {
        makeFlatVector<int64_t>(std::vector<int64_t>{10, 10, 10})})});
 
   auto plan = PlanBuilder()
-                  .values({intermediateInput})
+                  .values(intermediateInput)
                   .singleAggregation({}, {"spark_avg_merge(c0)"})
                   .planNode();
   auto expected = makeRowVector({makeRowVector(
@@ -370,18 +424,24 @@ TEST_F(AverageAggregationTest, abandonPartialAggregation) {
              kBatchSize, [&](auto row) { return batch * kBatchSize + row; }),
          makeFlatVector<int32_t>(
              kBatchSize,
-             folly::identity,
+             std::identity{},
              [](auto row) { return row % 5 == 0; }),
          makeFlatVector<double>(
              kBatchSize,
-             folly::identity,
+             std::identity{},
              [](auto row) { return row % 7 == 0; }),
-         makeFlatVector<int64_t>(kBatchSize, folly::identity),
-         makeFlatVector<double>(kBatchSize, folly::identity),
+         makeFlatIdentityVector<int64_t>(kBatchSize),
+         makeFlatIdentityVector<double>(kBatchSize),
          makeFlatVector<bool>(
              kBatchSize, [](auto row) { return row % 3 != 0; })}));
   }
   createDuckDbTable(data);
+
+  AggregationTester(*this)
+      .inputs(data)
+      .aggregates({"spark_avg(i)", "spark_avg(d)"})
+      .withCompanion()
+      .assertResults("SELECT avg(i), avg(d) FROM tmp");
 
   core::PlanNodeId partialNodeId;
   auto plan = PlanBuilder()
@@ -394,20 +454,21 @@ TEST_F(AverageAggregationTest, abandonPartialAggregation) {
   auto task =
       AssertQueryBuilder(plan, duckDbQueryRunner_)
           .maxDrivers(1)
-          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, "1")
-          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, "0")
+          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, 1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0)
           .assertResults(
               "SELECT k, avg(i) FILTER (WHERE m), "
               "avg(d) FILTER (WHERE m) FROM tmp GROUP BY k");
 
-  const auto stats = exec::toPlanStats(task->taskStats());
+  const auto stats =
+      exec::PlanNodeStats::extract(task->taskStats(), partialNodeId);
   EXPECT_LT(
       0,
-      stats.at(partialNodeId)
-          .customStats.at("abandonedPartialAggregationRows")
-          .sum);
+      stats.customSum(
+          exec::HashAggregationStatNames::kAbandonedPartialAggregationRows));
   EXPECT_GT(
-      stats.at(partialNodeId).customStats.at("toIntermediateFastPathCalls").sum,
+      stats.customSum(
+          exec::HashAggregationStatNames::kToIntermediateFastPathCalls),
       0);
 
   // Exercise the all-selected, non-null fast paths for different and matching
@@ -421,16 +482,79 @@ TEST_F(AverageAggregationTest, abandonPartialAggregation) {
              .planNode();
   task = AssertQueryBuilder(plan, duckDbQueryRunner_)
              .maxDrivers(1)
-             .config(core::QueryConfig::kAbandonPartialAggregationMinRows, "1")
-             .config(core::QueryConfig::kAbandonPartialAggregationMinPct, "0")
+             .config(core::QueryConfig::kAbandonPartialAggregationMinRows, 1)
+             .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0)
              .assertResults("SELECT k, avg(b), avg(v) FROM tmp GROUP BY k");
 
-  const auto fastStats = exec::toPlanStats(task->taskStats());
   EXPECT_GE(
-      fastStats.at(fastPartialNodeId)
-          .customStats.at("toIntermediateFastPathCalls")
-          .sum,
+      exec::PlanNodeStats::extract(task->taskStats(), fastPartialNodeId)
+          .customSum(
+              exec::HashAggregationStatNames::kToIntermediateFastPathCalls),
       2);
+}
+
+// After partial aggregation is abandoned, masked-out rows need the
+// intermediate result of an empty group, (0, 0), as before abandonment.
+// Spark merges the fields of the intermediate result separately, so a null
+// row would reach the merge as a null count.
+TEST_F(AverageAggregationTest, decimalAbandonPartialAggregationMask) {
+  constexpr vector_size_t kBatchSize = 10;
+  constexpr vector_size_t kNumRows = 3 * kBatchSize;
+  // The first batch is aggregated before abandonment. The mask is mixed in the
+  // second batch and false for all rows of the third batch.
+  auto maskedIn = [](vector_size_t row) {
+    return row < 2 * kBatchSize && row % 2 == 0;
+  };
+  auto isNullAt = [](vector_size_t row) { return row % 3 == 0; };
+  auto hasInput = [&](vector_size_t row) {
+    return maskedIn(row) && !isNullAt(row);
+  };
+  std::vector<RowVectorPtr> data;
+  for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchSize) {
+    data.push_back(makeRowVector(
+        {"k", "d", "m"},
+        {makeFlatVector<int64_t>(
+             kBatchSize, [&](auto row) { return offset + row; }),
+         makeFlatVector<int64_t>(
+             kBatchSize,
+             [&](auto row) { return offset + row; },
+             [&](auto row) { return isNullAt(offset + row); },
+             DECIMAL(12, 1)),
+         makeFlatVector<bool>(
+             kBatchSize, [&](auto row) { return maskedIn(offset + row); })}));
+  }
+
+  core::PlanNodeId partialNodeId;
+  auto plan = PlanBuilder()
+                  .values(data)
+                  .partialAggregation({"k"}, {"spark_avg(d)"}, {"m"})
+                  .capturePlanNodeId(partialNodeId)
+                  .planNode();
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, std::identity{}),
+      makeRowVector({
+          makeFlatVector<int128_t>(
+              kNumRows,
+              [&](auto row) { return hasInput(row) ? row : 0; },
+              nullptr,
+              DECIMAL(22, 1)),
+          makeFlatVector<int64_t>(
+              kNumRows, [&](auto row) { return hasInput(row) ? 1 : 0; }),
+      }),
+  });
+  auto task =
+      AssertQueryBuilder(plan)
+          .maxDrivers(1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, 1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0)
+          .assertResults(expected);
+
+  // The second and third batches go through toIntermediate().
+  EXPECT_EQ(
+      2,
+      exec::PlanNodeStats::extract(task->taskStats(), partialNodeId)
+          .customSum(
+              exec::HashAggregationStatNames::kToIntermediateFastPathCalls));
 }
 
 } // namespace

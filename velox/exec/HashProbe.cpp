@@ -19,6 +19,8 @@
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/common/time/Timer.h"
+#include "velox/exec/HashProbeStatNames.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/Task.h"
@@ -77,16 +79,62 @@ RowTypePtr HashProbe::makeTableType(
 }
 
 namespace {
+// Wraps the 'buildVectors' columns of 'projections' in dictionaries over 'rows'
+// in 'resultVectors'.  A null row gives a null.
+void wrapBuildVectors(
+    const HashJoinBridge::BuildVectors& buildVectors,
+    RowSpan rows,
+    folly::Range<const IdentityProjection*> projections,
+    memory::MemoryPool* pool,
+    std::vector<VectorPtr>& resultVectors) {
+  if (projections.empty()) {
+    return;
+  }
+  const auto numRows = static_cast<vector_size_t>(rows.size());
+  auto indices = allocateIndices(numRows, pool);
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  BufferPtr nulls;
+  for (vector_size_t i = 0; i < numRows; ++i) {
+    if (rows[i] == nullptr) {
+      if (nulls == nullptr) {
+        nulls = allocateNulls(numRows, pool);
+      }
+      bits::setNull(nulls->asMutable<uint64_t>(), i);
+      continue;
+    }
+    const auto it = buildVectors.rowIndices.find(rows[i]);
+    VELOX_CHECK(
+        it != buildVectors.rowIndices.end(),
+        "Hash table row is missing from the build vectors");
+    rawIndices[i] = it->second;
+  }
+  for (const auto& projection : projections) {
+    VELOX_CHECK_LT(projection.outputChannel, resultVectors.size());
+    VELOX_CHECK_LT(projection.inputChannel, buildVectors.columns.size());
+    const auto& column = buildVectors.columns[projection.inputChannel];
+    VELOX_CHECK_NOT_NULL(
+        column, "Build vectors are missing a projected column");
+    resultVectors[projection.outputChannel] =
+        BaseVector::wrapInDictionary(nulls, indices, numRows, column);
+  }
+}
+
 // Copy values from 'rows' of 'table' according to 'projections' in
-// 'result'. Reuses 'result' children where possible.
+// 'result'.  Reuses 'result' children where possible.  Wraps the columns of
+// 'buildVectors' instead if not null.
 void extractColumns(
     BaseHashTable* table,
-    folly::Range<char* const*> rows,
+    const HashJoinBridge::BuildVectors* buildVectors,
+    RowSpan rows,
     folly::Range<const IdentityProjection*> projections,
     memory::MemoryPool* pool,
     const std::vector<TypePtr>& resultTypes,
     std::vector<VectorPtr>& resultVectors) {
   VELOX_CHECK_EQ(resultTypes.size(), resultVectors.size());
+  if (buildVectors != nullptr) {
+    wrapBuildVectors(*buildVectors, rows, projections, pool, resultVectors);
+    return;
+  }
   for (auto projection : projections) {
     const auto resultChannel = projection.outputChannel;
     VELOX_CHECK_LT(resultChannel, resultVectors.size());
@@ -172,7 +220,7 @@ void HashProbe::initialize() {
   Operator::initialize();
 
   VELOX_CHECK(hashers_.empty());
-  hashers_ = createVectorHashers(probeType_, joinNode_->leftKeys());
+  hashers_ = VectorHasher::createForKeys(probeType_, joinNode_->leftKeys());
 
   const auto numKeys = hashers_.size();
   keyChannels_.reserve(numKeys);
@@ -330,20 +378,22 @@ std::optional<uint64_t> HashProbe::estimatedRowSize(
     const std::vector<vector_size_t>& varSizedColumns,
     uint64_t totalFixedColumnsBytes) {
   static const double kToleranceRatio = 10.0;
-  std::vector<RowColumn::Stats> varSizeListColumnsStats;
+  const auto rowContainers = table_->allRows();
+  std::vector<RowColumnStats> varSizeListColumnsStats;
   varSizeListColumnsStats.reserve(varSizedColumns.size());
-  for (uint32_t i = 0; i < varSizedColumns.size(); ++i) {
-    const auto statsOpt = columnStats(varSizedColumns[i]);
-    if (!statsOpt.has_value() || !statsOpt->minMaxColumnStatsValid()) {
-      return std::nullopt;
-    }
-    varSizeListColumnsStats.push_back(statsOpt.value());
+  for (const auto column : varSizedColumns) {
+    varSizeListColumnsStats.push_back(
+        RowContainer::columnStats(rowContainers, column));
   }
 
+  uint64_t numRows{0};
+  for (const auto* rowContainer : rowContainers) {
+    numRows += rowContainer->numRows();
+  }
   uint64_t totalAvgBytes{totalFixedColumnsBytes};
   uint64_t totalMaxBytes{totalFixedColumnsBytes};
   for (const auto& stats : varSizeListColumnsStats) {
-    totalAvgBytes += stats.avgBytes();
+    totalAvgBytes += stats.avgBytes(numRows);
     totalMaxBytes += stats.maxBytes();
   }
   if (totalAvgBytes == 0) {
@@ -362,21 +412,6 @@ std::optional<uint64_t> HashProbe::estimatedRowSize(
   return (totalMaxBytes + totalAvgBytes) / 2;
 }
 
-std::optional<RowColumn::Stats> HashProbe::columnStats(
-    int32_t columnIndex) const {
-  std::vector<RowColumn::Stats> columnStats;
-  const auto rowContainers = table_->allRows();
-  for (const auto* rowContainer : rowContainers) {
-    VELOX_CHECK_NOT_NULL(rowContainer);
-    auto statsOpt = rowContainer->columnStats(columnIndex);
-    if (!statsOpt.has_value()) {
-      return std::nullopt;
-    }
-    columnStats.push_back(statsOpt.value());
-  }
-  return RowColumn::Stats::merge(columnStats);
-}
-
 void HashProbe::initializeResultIter() {
   VELOX_CHECK_NOT_NULL(table_);
   if (resultIter_ != nullptr) {
@@ -391,7 +426,10 @@ void HashProbe::initializeResultIter() {
   uint64_t fixedSizeListColumnsSizeSum{0};
   varSizeListColumns.reserve(tableOutputProjections_.size());
   for (const auto column : listColumns) {
-    if (table_->rows()->columnTypes()[column]->isFixedWidth()) {
+    if (buildVectors_ != nullptr) {
+      // A dictionary over the build vectors takes an index per row.
+      fixedSizeListColumnsSizeSum += sizeof(vector_size_t);
+    } else if (table_->rows()->columnTypes()[column]->isFixedWidth()) {
       fixedSizeListColumnsSizeSum += table_->rows()->fixedSizeAt(column);
     } else {
       varSizeListColumns.push_back(column);
@@ -414,18 +452,12 @@ void HashProbe::pushdownDynamicFilters() {
           ->queryConfig()
           .hashProbeStringDynamicFilterPushdownEnabled();
   auto numFilters = driver->pushdownFilters(
-      this,
-      keyChannels_,
-      [&](column_index_t sourceChannel,
-          std::shared_ptr<common::Filter>& filter) {
-        if (dynamicFiltersProducedOnChannels_.contains(sourceChannel)) {
-          return true;
-        }
-        auto& hasher = *table_->hashers()[sourceChannel];
+      this, keyChannels_, [&](column_index_t keyIndex) -> common::FilterPtr {
+        auto& hasher = *table_->hashers()[keyIndex];
         if (hasher.typeKind() == TypeKind::VARCHAR ||
             hasher.typeKind() == TypeKind::VARBINARY) {
           if (!hashProbeStringDynamicFilterPushdownEnabled) {
-            return false;
+            return nullptr;
           }
           // A custom logical type may have a connector-specific physical
           // representation that differs from its in-memory representation, so
@@ -438,35 +470,41 @@ void HashProbe::pushdownDynamicFilters() {
           // whose connector physical representation is known to match the
           // in-memory one, rather than skipping every custom type.
           if (customTypeExists(hasher.type()->name())) {
-            return false;
+            return nullptr;
           }
         }
-        filter = hasher.getFilter(false);
+        // A kHash table stops tracking the distinct keys, so only its bloom
+        // filter covers every key.
+        common::FilterPtr filter =
+            table_->hashMode() == BaseHashTable::HashMode::kHash
+            ? nullptr
+            : hasher.getFilter(false);
         if (!filter) {
           filter = hasher.getBloomFilter();
           if (!filter) {
-            return false;
+            return nullptr;
           }
           auto* bloomFilter =
               checkedPointerCast<const common::BigintValuesUsingBloomFilter>(
                   filter.get());
           addRuntimeStat(
-              std::string(HashProbe::kBloomFilterSize),
+              std::string(HashProbeStatNames::kBloomFilterSize),
               RuntimeCounter(bloomFilter->blocksByteSize()));
         }
-        dynamicFiltersProducedOnChannels_.insert(sourceChannel);
-        for (auto* peer : findPeerOperators()) {
-          peer->dynamicFiltersProducedOnChannels_.insert(sourceChannel);
-        }
-        return true;
+        return filter;
       });
   // The join can be completely replaced with a pushed down filter when the
   // following conditions are met:
+  //  * the join emits exactly the probe rows that have a match, each once
+  //    (inner and left semi filter joins),
   //  * hash table has a single key with unique values,
-  //  * build side has no dependent columns.
-  if (keyChannels_.size() == 1 && !table_->hasDuplicateKeys() &&
+  //  * build side has no dependent columns,
+  //  * there is no extra join filter,
+  //  * the pushed filter is exact: a bloom filter lets non-matching rows pass.
+  if ((isInnerJoin(joinType_) || isLeftSemiFilterJoin(joinType_)) &&
+      keyChannels_.size() == 1 && !table_->hasDuplicateKeys() &&
       tableOutputProjections_.empty() && !filter_ && numFilters > 0 &&
-      !table_->hashers()[0]->getBloomFilter() && !isRightJoin(joinType_)) {
+      !table_->hashers()[0]->getBloomFilter()) {
     canReplaceWithDynamicFilter_ = true;
   }
 }
@@ -526,16 +564,20 @@ void HashProbe::applyBloomFilterForJoinProbe() {
       bypassBloomFilter_ = bloomFilterSampleAcceptedRows_ * 100 >=
           bloomFilterSampledRows_ * bypassBloomFilterMinPct_;
       if (bypassBloomFilter_) {
-        addRuntimeStat(std::string(kBloomFilterBypassed), RuntimeCounter(1));
+        addRuntimeStat(
+            std::string(HashProbeStatNames::kBloomFilterBypassed),
+            RuntimeCounter(1));
       }
     }
   }
 
   if (numTested > 0) {
     addRuntimeStat(
-        std::string(kBloomFilterTestedRows), RuntimeCounter(numTested));
+        std::string(HashProbeStatNames::kBloomFilterTestedRows),
+        RuntimeCounter(numTested));
     addRuntimeStat(
-        std::string(kBloomFilterAcceptedRows), RuntimeCounter(numAccepted));
+        std::string(HashProbeStatNames::kBloomFilterAcceptedRows),
+        RuntimeCounter(numAccepted));
   }
 }
 
@@ -567,10 +609,12 @@ void HashProbe::asyncWaitForHashTable() {
     buildSideHasNullKeys_ = true;
   }
 
+  VELOX_CHECK_NOT_NULL(hashBuildResult->table);
+  if (!setupBuildVectors(*hashBuildResult->table)) {
+    return;
+  }
   table_ = std::move(hashBuildResult->table);
   initializeResultIter();
-
-  VELOX_CHECK_NOT_NULL(table_);
 
   maybeSetupSpillInputReader(hashBuildResult->restoredPartitionId);
   maybeSetupInputSpiller(hashBuildResult->spillPartitionIds);
@@ -595,7 +639,7 @@ void HashProbe::asyncWaitForHashTable() {
        isRightSemiFilterJoin(joinType_) ||
        (isRightSemiProjectJoin(joinType_) && !nullAware_) ||
        isRightJoin(joinType_) || isRightAntiJoin(joinType_)) &&
-      table_->hashMode() != BaseHashTable::HashMode::kHash && !isSpillInput() &&
+      !nullAsValue_ && !isSpillInput() &&
       operatorCtx_->driverCtx()
           ->queryConfig()
           .hashProbeDynamicFilterPushdownEnabled() &&
@@ -607,9 +651,116 @@ void HashProbe::asyncWaitForHashTable() {
     // NOTE: this optimization is not applied in the following cases: (1) if the
     // probe input is read from spilled data and there is no upstream operators
     // involved; (2) if there is spill data to restore, then we can't filter
-    // probe inputs solely based on the current table's join keys.
+    // probe inputs solely based on the current table's join keys; (3) if null
+    // keys match each other, because the filters drop probe rows with null
+    // keys.
     pushdownDynamicFilters();
   }
+}
+
+namespace {
+// Returns true if 'table' has at most 'hash_probe_dictionary_build_max_rows'
+// rows of at least 'hash_probe_dictionary_build_min_row_bytes' on average.
+// Extracting such rows once is cheaper than copying them into every output
+// row.
+bool hasFewLargeRows(
+    const BaseHashTable& table,
+    const core::QueryConfig& config) {
+  const auto maxRows = config.hashProbeDictionaryBuildMaxRows();
+  if (maxRows == 0) {
+    return false;
+  }
+  uint64_t numRows{0};
+  uint64_t numBytes{0};
+  for (const auto* container : table.allRows()) {
+    numRows += container->numRows();
+    numBytes += container->estimateRowSize().value_or(0) * container->numRows();
+  }
+  return numRows > 0 && numRows <= maxRows &&
+      numBytes / numRows >= config.hashProbeDictionaryBuildMinRowBytes();
+}
+
+// Extracts the columns of all rows of 'table' that 'outputProjections' and
+// 'filterProjections' read.
+std::shared_ptr<const HashJoinBridge::BuildVectors> extractBuildVectors(
+    BaseHashTable& table,
+    folly::Range<const IdentityProjection*> outputProjections,
+    folly::Range<const IdentityProjection*> filterProjections,
+    memory::MemoryPool* pool) {
+  std::vector<char*> rows;
+  BaseHashTable::RowsIterator iterator;
+  char* batch[kBatchSize];
+  while (const auto numListed = table.listRows(
+             &iterator,
+             RowContainer::ProbedFilter::kAll,
+             std::span(batch),
+             RowContainer::kUnlimited)) {
+    rows.insert(rows.end(), batch, batch + numListed);
+  }
+  const auto numRows = static_cast<vector_size_t>(rows.size());
+
+  auto buildVectors = std::make_shared<HashJoinBridge::BuildVectors>();
+  buildVectors->rowIndices.reserve(numRows);
+  for (vector_size_t i = 0; i < numRows; ++i) {
+    buildVectors->rowIndices.emplace(rows[i], i);
+  }
+  const auto& types = table.rows()->columnTypes();
+  buildVectors->columns.resize(types.size());
+  for (const auto* projections : {&outputProjections, &filterProjections}) {
+    for (const auto& projection : *projections) {
+      auto& column = buildVectors->columns[projection.inputChannel];
+      if (column == nullptr) {
+        column =
+            BaseVector::create(types[projection.inputChannel], numRows, pool);
+        table.extractColumn(
+            rows, static_cast<int32_t>(projection.inputChannel), column);
+      }
+    }
+  }
+  return buildVectors;
+}
+
+// Returns true for the joins that output build rows only after all probe
+// input: right semi and right anti joins.
+bool isRightSemiOrAntiJoin(core::JoinType joinType) {
+  return isRightSemiFilterJoin(joinType) || isRightSemiProjectJoin(joinType) ||
+      isRightAntiJoin(joinType);
+}
+} // namespace
+
+bool HashProbe::setupBuildVectors(BaseHashTable& table) {
+  VELOX_CHECK_NULL(buildVectors_);
+  // Right semi and right anti joins output each build row at most once, so only
+  // their filter reads the build row of every match.
+  const auto outputProjections = isRightSemiOrAntiJoin(joinType_)
+      ? folly::Range<const IdentityProjection*>{}
+      : folly::range(tableOutputProjections_);
+  if (canSpill() ||
+      (outputProjections.empty() && filterTableProjections_.empty()) ||
+      !hasFewLargeRows(table, operatorCtx_->driverCtx()->queryConfig())) {
+    return true;
+  }
+  buildVectors_ = joinBridge_->buildVectorsOrFuture(&future_);
+  if (future_.valid()) {
+    VELOX_CHECK_NULL(buildVectors_);
+    setState(ProbeOperatorState::kWaitForBuild);
+    return false;
+  }
+  if (buildVectors_ == nullptr) {
+    uint64_t extractionWallNanos{0};
+    {
+      NanosecondWallTimer timer{&extractionWallNanos};
+      buildVectors_ = extractBuildVectors(
+          table, outputProjections, filterTableProjections_, pool());
+    }
+    addRuntimeStat(
+        std::string(HashProbeStatNames::kBuildVectorsExtractionWallNanos),
+        RuntimeCounter(
+            static_cast<int64_t>(extractionWallNanos),
+            RuntimeCounter::Unit::kNanos));
+    joinBridge_->setBuildVectors(buildVectors_);
+  }
+  return true;
 }
 
 bool HashProbe::isSpillInput() const {
@@ -661,8 +812,7 @@ std::vector<HashProbe*> HashProbe::findPeerOperators() {
   std::vector<HashProbe*> probeOps;
   probeOps.reserve(operators.size());
   for (auto* op : operators) {
-    auto* probeOp = dynamic_cast<HashProbe*>(op);
-    probeOps.push_back(probeOp);
+    probeOps.push_back(op->as<HashProbe>());
   }
   return probeOps;
 }
@@ -673,7 +823,7 @@ void HashProbe::addSpillInput() {
   if (input_ != nullptr || noMoreSpillInput_) {
     return;
   }
-  if (FOLLY_UNLIKELY(!spillInputReader_->nextBatch(input_))) {
+  if (!spillInputReader_->nextBatch(input_)) [[unlikely]] {
     noMoreInputInternal();
     return;
   }
@@ -808,6 +958,10 @@ void HashProbe::decodeAndDetectNonNullKeys() {
   }
 }
 
+bool HashProbe::filterNullKeysOnEmptyTable() const {
+  return isAntiJoin(joinType_) && nullAware_ && !filter_ && !emptyBuildSide();
+}
+
 void HashProbe::addInput(RowVectorPtr input) {
   if (skipInput_) {
     VELOX_CHECK_NULL(input_);
@@ -850,17 +1004,19 @@ void HashProbe::addInput(RowVectorPtr input) {
       input_ = nullptr;
       return;
     }
-    // Build side is empty. This state is valid only for anti, left and full
-    // joins.
+    // An empty table can still have spilled build partitions. Join types
+    // reaching this path must include probe rows without a match.
     VELOX_CHECK(joinIncludesMissesFromLeft(joinType_));
     if (isLeftSemiProjectJoin(joinType_) ||
-        (isAntiJoin(joinType_) && filter_)) {
-      // For anti join with filter and semi project join we need to decode the
-      // join keys columns to initialize 'nonNullInputRows_'. The anti join
-      // filter evaluation and semi project join output generation will access
-      // 'nonNullInputRows_' later.
+        (isAntiJoin(joinType_) && filter_) || filterNullKeysOnEmptyTable()) {
+      // Filter evaluation and semi project output need 'nonNullInputRows_'.
+      // Null-aware anti joins also need it to exclude NULL probe keys when
+      // non-empty build partitions have been spilled.
       decodeAndDetectNonNullKeys();
     }
+    // There are no join results to list.
+    lookup_->rows.clear();
+    resultIter_->reset(*lookup_);
     return;
   }
 
@@ -929,9 +1085,10 @@ void HashProbe::prepareOutput(vector_size_t size) {
 }
 
 namespace {
-VectorPtr createConstantFalse(vector_size_t size, memory::MemoryPool* pool) {
+VectorPtr
+createConstantBool(vector_size_t size, bool value, memory::MemoryPool* pool) {
   return std::make_shared<ConstantVector<bool>>(
-      pool, size, false /*isNull*/, BOOLEAN(), false /*value*/);
+      pool, size, /*isNull=*/false, BOOLEAN(), bool{value});
 }
 } // namespace
 
@@ -941,7 +1098,7 @@ void HashProbe::fillLeftSemiProjectMatchColumn(vector_size_t size) {
     if (nullAware_ && buildSideHasNullKeys_) {
       matchColumn() = BaseVector::createNullConstant(BOOLEAN(), size, pool());
     } else {
-      matchColumn() = createConstantFalse(size, pool());
+      matchColumn() = createConstantBool(size, /*value=*/false, pool());
     }
   } else {
     auto flatMatch = matchColumn()->as<FlatVector<bool>>();
@@ -997,7 +1154,8 @@ void HashProbe::fillOutput(vector_size_t size) {
   } else {
     extractColumns(
         table_.get(),
-        folly::Range<char* const*>(outputTableRows_->as<char*>(), size),
+        buildVectors_.get(),
+        RowSpan(outputTableRows_->as<char*>(), size),
         tableOutputProjections_,
         pool(),
         outputType_->children(),
@@ -1006,9 +1164,19 @@ void HashProbe::fillOutput(vector_size_t size) {
 }
 
 RowVectorPtr HashProbe::getBuildSideOutput() {
+  const bool probeFinishedEarly = joinBridge_->probeFinishedEarly();
+  if (probeFinishedEarly && !isRightSemiFilterJoin(joinType_) &&
+      !isRightSemiProjectJoin(joinType_)) {
+    // If any probe input was left unread, an unprobed build row may still have
+    // had a match. Do not emit rows whose correctness depends on the absence of
+    // a match. Omitting these rows is safe only because a probe closes early
+    // when its downstream no longer needs output, for example after satisfying
+    // a partial limit. Any new early-close path must preserve this invariant.
+    return nullptr;
+  }
+
   if (buildSideOutputRowContainerId_ == -1) {
-    buildSideOutputRowContainerId_ =
-        joinBridge_->getAndIncrementUnclaimedRowContainerId();
+    buildSideOutputRowContainerId_ = joinBridge_->claimRowContainer();
     lastProbeIterator_.reset();
   }
   if (buildSideOutputRowContainerId_ >= table_->numRowContainers()) {
@@ -1020,33 +1188,25 @@ RowVectorPtr HashProbe::getBuildSideOutput() {
   int32_t numOut{0};
   while (numOut == 0 &&
          buildSideOutputRowContainerId_ < table_->numRowContainers()) {
-    if (isRightSemiFilterJoin(joinType_)) {
-      numOut = table_->listProbedRows(
-          lastProbeIterator_,
-          buildSideOutputRowContainerId_,
-          outputTableRowsCapacity_,
-          RowContainer::kUnlimited,
-          outputTableRows);
+    // Right semi filter emits only matched build rows. After an early probe
+    // close, right semi project also emits only confirmed matches: unread probe
+    // input could still change the match status of unprobed build rows.
+    // Right, full and right anti joins emit the unmatched build rows.
+    auto filter = RowContainer::ProbedFilter::kNotProbed;
+    if (isRightSemiFilterJoin(joinType_) ||
+        (probeFinishedEarly && isRightSemiProjectJoin(joinType_))) {
+      filter = RowContainer::ProbedFilter::kProbed;
     } else if (isRightSemiProjectJoin(joinType_)) {
-      numOut = table_->listAllRows(
-          lastProbeIterator_,
-          buildSideOutputRowContainerId_,
-          outputTableRowsCapacity_,
-          RowContainer::kUnlimited,
-          outputTableRows);
-
-    } else {
-      // Must be a right, full, or right anti join.
-      numOut = table_->listNotProbedRows(
-          lastProbeIterator_,
-          buildSideOutputRowContainerId_,
-          outputTableRowsCapacity_,
-          RowContainer::kUnlimited,
-          outputTableRows);
+      filter = RowContainer::ProbedFilter::kAll;
     }
+    numOut = table_->listRows(
+        lastProbeIterator_,
+        buildSideOutputRowContainerId_,
+        filter,
+        std::span(outputTableRows, outputTableRowsCapacity_),
+        RowContainer::kUnlimited);
     if (numOut == 0) {
-      buildSideOutputRowContainerId_ =
-          joinBridge_->getAndIncrementUnclaimedRowContainerId();
+      buildSideOutputRowContainerId_ = joinBridge_->claimRowContainer();
       lastProbeIterator_.reset();
     }
   }
@@ -1062,9 +1222,11 @@ RowVectorPtr HashProbe::getBuildSideOutput() {
         outputType_->childAt(out), numOut, pool());
   }
 
+  // Right semi and right anti joins extract only the columns of their filter.
   extractColumns(
       table_.get(),
-      folly::Range<char**>(outputTableRows, numOut),
+      isRightSemiOrAntiJoin(joinType_) ? nullptr : buildVectors_.get(),
+      std::span<char*>(outputTableRows, numOut),
       tableOutputProjections_,
       pool(),
       outputType_->children(),
@@ -1072,14 +1234,16 @@ RowVectorPtr HashProbe::getBuildSideOutput() {
 
   if (isRightSemiProjectJoin(joinType_)) {
     // Populate 'match' column.
-    if (noInput_ && nullAware_) {
+    if (probeFinishedEarly) {
+      // Only positively matched rows are returned after an early probe close.
+      matchColumn() = createConstantBool(numOut, /*value=*/true, pool());
+    } else if (noInput_ && nullAware_) {
       // Probe side is empty. All rows should return 'match = false', even ones
       // with a null join key. (This applies to null-aware joins only.)
-      matchColumn() = createConstantFalse(numOut, pool());
+      matchColumn() = createConstantBool(numOut, /*value=*/false, pool());
     } else {
       table_->rows()->extractProbedFlags(
-          outputTableRows,
-          numOut,
+          std::span(outputTableRows, numOut),
           nullAware_,
           nullAware_ && probeSideHasNullKeys_,
           matchColumn());
@@ -1105,8 +1269,7 @@ bool HashProbe::needLastProbe() const {
 bool HashProbe::skipProbeOnEmptyBuild() const {
   return isInnerJoin(joinType_) || isLeftSemiFilterJoin(joinType_) ||
       isCountingLeftSemiFilterJoin(joinType_) || isRightJoin(joinType_) ||
-      isRightSemiFilterJoin(joinType_) || isRightSemiProjectJoin(joinType_) ||
-      isRightAntiJoin(joinType_);
+      isRightSemiOrAntiJoin(joinType_);
 }
 
 bool HashProbe::canSpill() const {
@@ -1175,29 +1338,9 @@ RowVectorPtr HashProbe::getOutput() {
 }
 
 void HashProbe::processRightSemiNoFilter(bool emptyBuildSide) {
-  if (emptyBuildSide) {
-    input_ = nullptr;
-    return;
+  if (!emptyBuildSide) {
+    table_->setProbedFlagsForMatchedKeys(*lookup_);
   }
-
-  auto* rows = table_->rows();
-  const int32_t nextOffset = rows->nextOffset();
-  for (const auto probeRow : lookup_->rows) {
-    char* hit = lookup_->hits[probeRow];
-    while (hit != nullptr) {
-      // Duplicate build rows are linked by nextOffset. The first probe that
-      // reaches a key marks the whole chain. If the head row is already
-      // marked, all duplicates for this key have already been marked.
-      if (!rows->testAndSetProbedFlag(hit)) {
-        break;
-      }
-      if (nextOffset == 0) {
-        break;
-      }
-      hit = *reinterpret_cast<char**>(hit + nextOffset);
-    }
-  }
-
   input_ = nullptr;
 }
 
@@ -1249,18 +1392,9 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
     } else {
       if (lastProber_ && canSpill()) {
         if (operatorCtx_->task()->hasMixedExecutionGroupJoin(joinNode_.get())) {
-          const bool isLastGroup = allProbeGroupFinished();
           if (isSpillInput()) {
-            // Mixed group mode has triggered spilling, based on if current
-            // group is the last group or not, resetting spill partitions in
-            // join bridge.
-            joinBridge_->probeFinished(!isLastGroup);
-          } else if (isLastGroup) {
-            // Mixed group mode has NOT triggered spilling, and current group is
-            // the last group (unreliable best effort signal), finish probe to
-            // notify build to finish. If last group signal is not present, rely
-            // on task cleanup.
-            joinBridge_->probeFinished();
+            // Reuse the spilled table partitions for the next probe group.
+            joinBridge_->probeFinished(/*restart=*/true);
           }
         } else {
           joinBridge_->probeFinished();
@@ -1279,7 +1413,7 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
   if (replacedWithDynamicFilter_) {
     addRuntimeStat(
-        std::string(HashProbe::kReplacedWithDynamicFilterRows),
+        std::string(HashProbeStatNames::kReplacedWithDynamicFilterRows),
         RuntimeCounter(inputSize));
     auto output = Operator::fillOutput(inputSize, nullptr);
     input_ = nullptr;
@@ -1292,17 +1426,17 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
   const bool isRightSemiFilterJoinNoFilter =
       !filter_ && isRightSemiFilterJoin(joinType_);
 
-  const bool emptyBuildSide = (table_->numDistinct() == 0);
+  const bool emptyTable = (table_->numDistinct() == 0);
 
   if (isRightSemiFilterJoinNoFilter) {
-    processRightSemiNoFilter(emptyBuildSide);
+    processRightSemiNoFilter(emptyTable);
     return nullptr;
   }
 
   // Left semi and anti joins are always cardinality reducing, e.g. for a
   // given row of input they produce zero or 1 row of output. Therefore, if
   // there is no extra filter we can process each batch of input in one go.
-  auto outputBatchSize = (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide)
+  auto outputBatchSize = (isLeftSemiOrAntiJoinNoFilter || emptyTable)
       ? inputSize
       : outputBatchSize_;
   outputTableRowsCapacity_ = outputBatchSize;
@@ -1329,13 +1463,20 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
       return nullptr;
     }
     int numOut = 0;
-
-    if (emptyBuildSide) {
-      // When build side is empty, anti and left joins return all probe side
-      // rows, including ones with null join keys.
-      std::iota(mapping.begin(), mapping.begin() + inputSize, 0);
-      std::fill(outputTableRows, outputTableRows + inputSize, nullptr);
-      numOut = inputSize;
+    if (emptyTable) {
+      if (filterNullKeysOnEmptyTable()) {
+        // NULL probe keys do not pass a null-aware anti join when the build
+        // side is non-empty, even if its rows have been spilled.
+        for (auto i = 0; i < inputSize; ++i) {
+          if (nonNullInputRows_.isValid(i)) {
+            mapping[numOut++] = i;
+          }
+        }
+      } else {
+        std::iota(mapping.begin(), mapping.begin() + inputSize, 0);
+        numOut = inputSize;
+      }
+      std::fill(outputTableRows, outputTableRows + numOut, nullptr);
     } else if (isAntiJoin(joinType_) && !filter_) {
       if (nullAware_) {
         // When build side is not empty, anti join without a filter returns
@@ -1386,8 +1527,8 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
       numOut = table_->listJoinResults(
           *resultIter_,
           joinIncludesMissesFromLeft(joinType_),
-          folly::Range(mapping.data(), outputBatchSize),
-          folly::Range(outputTableRows, outputBatchSize),
+          std::span(mapping.data(), outputBatchSize),
+          std::span(outputTableRows, outputBatchSize),
           preferredOutputBatchBytes_);
     }
 
@@ -1402,16 +1543,16 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
     // Pre-load lazy input vectors within a reclaimable section so that the
     // subsequent non-reclaimable evalFilter/fillOutput does not trigger OOM.
-    // If memory reclaim spills the hash table during lazy loading,
-    // ensureLazyInputLoaded() spills the current input and sets input_ to
-    // nullptr. We must bail out because resultIter_ now references freed
-    // hash table rows.
     if (!toSpillOutput) {
       ensureLazyInputLoaded();
-      if (input_ == nullptr) {
+      VELOX_CHECK_NOT_NULL(table_);
+      if (!emptyTable && table_->numDistinct() == 0) {
+        // Memory reclaim spilled the table while loading, before any output
+        // from 'input_'. Add 'input_' again to probe it after the spill.
+        VELOX_CHECK(needToSpillInput());
+        addInput(std::move(input_));
         return nullptr;
       }
-      VELOX_CHECK_NOT_NULL(table_);
     }
 
     numOut = evalFilter(numOut);
@@ -1429,13 +1570,12 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
     if (needLastProbe()) {
       // Mark build-side rows that have a match on the join condition.
-      table_->rows()->setProbedFlag(outputTableRows, numOut);
+      table_->rows()->setProbedFlag(std::span(outputTableRows, numOut));
     }
 
     // Right semi and right anti joins only return the build side output when
     // the probe side is fully complete. Do not return anything here.
-    if (isRightSemiFilterJoin(joinType_) || isRightSemiProjectJoin(joinType_) ||
-        isRightAntiJoin(joinType_)) {
+    if (isRightSemiOrAntiJoin(joinType_)) {
       if (resultIter_->atEnd()) {
         input_ = nullptr;
       }
@@ -1444,7 +1584,7 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
     fillOutput(numOut);
 
-    if (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide) {
+    if (isLeftSemiOrAntiJoinNoFilter || emptyTable) {
       input_ = nullptr;
     }
     return output_;
@@ -1489,7 +1629,8 @@ RowVectorPtr HashProbe::createFilterInput(vector_size_t size) {
 
   extractColumns(
       table_.get(),
-      folly::Range<char* const*>(outputTableRows_->as<char*>(), size),
+      buildVectors_.get(),
+      RowSpan(outputTableRows_->as<char*>(), size),
       filterTableProjections_,
       pool(),
       filterInputType_->children(),
@@ -1512,7 +1653,7 @@ void HashProbe::prepareFilterRowsForNullAwareJoin(
   // When no rows are selected, filterInput must be nullptr since
   // createFilterInput() cannot be called when outputRowMapping_ has been
   // overwritten. When rows are selected, filterInput must be valid.
-  if (FOLLY_UNLIKELY(!filterInputRows_.hasSelections())) {
+  if (!filterInputRows_.hasSelections()) [[unlikely]] {
     VELOX_CHECK_NULL(filterInput);
     if (filterPropagateNulls) {
       nullFilterInputRows_.resizeFill(numRows, false);
@@ -1607,7 +1748,7 @@ void HashProbe::applyFilterOnTableRowsForNullAwareJoin(
     filterTableInputRows_.resizeFill(numBuildRows, true);
     for (auto& projection : filterTableProjections_) {
       table_->extractColumn(
-          folly::Range<char* const*>(data, numBuildRows),
+          RowSpan(data, numBuildRows),
           projection.inputChannel,
           filterTableInput_->childAt(projection.outputChannel));
     }
@@ -1688,41 +1829,26 @@ SelectivityVector HashProbe::evalFilterForNullAwareJoin(
   }
 
   if (buildSideHasNullKeys_) {
-    prepareNullKeyProbeHashers();
-    BaseHashTable::NullKeyRowsIterator iter;
+    std::optional<char*> next;
     nullKeyProbeRows.updateBounds();
     applyFilterOnTableRowsForNullAwareJoin(
         nullKeyProbeRows, filterPassedRows, [&](char** data, int32_t maxRows) {
-          return table_->listNullKeyRows(
-              &iter, maxRows, data, nullKeyProbeHashers_);
+          return table_->listNullKeyRows(next, std::span(data, maxRows));
         });
   }
   BaseHashTable::RowsIterator iter;
   crossJoinProbeRows.updateBounds();
   applyFilterOnTableRowsForNullAwareJoin(
       crossJoinProbeRows, filterPassedRows, [&](char** data, int32_t maxRows) {
-        return table_->listAllRows(
-            &iter, maxRows, RowContainer::kUnlimited, data);
+        return table_->listRows(
+            &iter,
+            RowContainer::ProbedFilter::kAll,
+            std::span(data, maxRows),
+            RowContainer::kUnlimited);
       });
   filterPassedRows.updateBounds();
 
   return filterPassedRows;
-}
-
-void HashProbe::prepareNullKeyProbeHashers() {
-  if (nullKeyProbeHashers_.empty()) {
-    nullKeyProbeHashers_ =
-        createVectorHashers(probeType_, joinNode_->leftKeys());
-    // Null-aware joins allow only one join key.
-    VELOX_CHECK_EQ(nullKeyProbeHashers_.size(), 1);
-    if (table_->hashMode() == BaseHashTable::HashMode::kHash) {
-      nullKeyProbeInput_ =
-          BaseVector::create(nullKeyProbeHashers_[0]->type(), 1, pool());
-      nullKeyProbeInput_->setNull(0, true);
-      SelectivityVector selectivity(1);
-      nullKeyProbeHashers_[0]->decode(*nullKeyProbeInput_, selectivity);
-    }
-  }
 }
 
 int32_t HashProbe::evalFilter(int32_t numRows) {
@@ -1757,7 +1883,7 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
   // in a dictionary over outputRowMapping_, which listJoinResults() may have
   // already overwritten in the previous iteration — the dictionary would fail
   // validation in debug builds.
-  if (FOLLY_LIKELY(filterInputRows_.hasSelections())) {
+  if (filterInputRows_.hasSelections()) [[likely]] {
     RowVectorPtr filterInput = createFilterInput(numRows);
     if (nullAware_) {
       prepareFilterRowsForNullAwareJoin(
@@ -1981,7 +2107,7 @@ void HashProbe::noMoreInputInternal() {
   }
 
   std::vector<ContinuePromise> promises;
-  std::vector<std::shared_ptr<Driver>> peers;
+  std::vector<std::shared_ptr<Operator>> peerOperators;
 
   // Reset flags about outputting build-side rows in parallel.
   buildSideOutputRowContainerId_ = -1;
@@ -1997,12 +2123,10 @@ void HashProbe::noMoreInputInternal() {
   const bool outputBuildRowsInParallel =
       canOutputBuildRowsInParallel_ && needLastProbe();
   const bool shouldBlock = canSpill() || outputBuildRowsInParallel;
-  if (!operatorCtx_->task()->allPeersFinished(
-          planNodeId(),
-          operatorCtx_->driver(),
+  if (!operatorCtx_->allPeersArrived(
           shouldBlock ? &future_ : nullptr,
           shouldBlock ? promises_ : promises,
-          peers)) {
+          peerOperators)) {
     if (shouldBlock) {
       VELOX_CHECK(future_.valid());
       setState(ProbeOperatorState::kWaitForPeers);
@@ -2015,7 +2139,7 @@ void HashProbe::noMoreInputInternal() {
 
   VELOX_CHECK(promises.empty());
   lastProber_ = true;
-  joinBridge_->resetUnclaimedRowContainerId();
+  joinBridge_->resetRowContainerClaims();
   // If 'outputBuildRowsInParallel' is true, wake up all peers to start
   // outputting build-side rows in parallel. Otherwise, only let the last prober
   // proceed.
@@ -2034,13 +2158,6 @@ bool HashProbe::isRunning() const {
 
 bool HashProbe::isWaitingForPeers() const {
   return state_ == ProbeOperatorState::kWaitForPeers;
-}
-
-bool HashProbe::allProbeGroupFinished() const {
-  VELOX_CHECK(
-      operatorCtx_->task()->hasMixedExecutionGroupJoin(joinNode_.get()));
-  VELOX_CHECK_EQ(operatorCtx_->task()->concurrentSplitGroups(), 1);
-  return operatorCtx_->task()->allSplitsConsumed(joinNode_.get());
 }
 
 void HashProbe::checkRunning() const {
@@ -2153,37 +2270,18 @@ void HashProbe::ensureLazyInputLoaded() {
     return;
   }
 
-  const bool tableWasNonEmpty{table_->numDistinct() > 0};
-  {
-    loadingLazyInput_ = true;
-    SCOPE_EXIT {
-      loadingLazyInput_ = false;
-    };
-    Operator::ReclaimableSectionGuard guard(this);
-    if (testingTriggerSpill(pool()->name())) {
-      memory::testingRunArbitration(pool());
-    }
-    for (const auto channel : lazyChannels) {
-      ensureLoaded(channel);
-    }
+  loadingLazyInput_ = true;
+  SCOPE_EXIT {
+    loadingLazyInput_ = false;
+  };
+  Operator::ReclaimableSectionGuard guard(this);
+  TestValue::adjust(
+      "facebook::velox::exec::HashProbe::ensureLazyInputLoaded", this);
+  if (testingTriggerSpill(pool()->name())) {
+    memory::testingRunArbitration(pool());
   }
-
-  // If the hash table was spilled during lazy loading (it was non-empty
-  // before but is now empty), spill the current input so it can be re-probed
-  // during the restore pass. After spilling, resultIter_ references freed
-  // hash table rows, so we must abandon the current iteration by setting
-  // input_ to nullptr.
-  VELOX_CHECK_NOT_NULL(input_);
-  if (tableWasNonEmpty && table_->numDistinct() == 0) {
-    VELOX_CHECK_NOT_NULL(inputSpiller_);
-    spillInput(input_);
-    if (input_ != nullptr) {
-      // Non-spilled rows remain. For join types that skip probe on empty
-      // build side (inner, right, semi filter), dropping them is correct.
-      // For left/anti/full joins this would be data loss — fail loudly.
-      VELOX_CHECK(skipProbeOnEmptyBuild());
-    }
-    input_ = nullptr;
+  for (const auto channel : lazyChannels) {
+    ensureLoaded(channel);
   }
 }
 
@@ -2404,9 +2502,7 @@ void HashProbe::spillOutput() {
     if (input_ == nullptr) {
       break;
     }
-    VELOX_CHECK(
-        isRightSemiFilterJoin(joinType_) || isRightSemiProjectJoin(joinType_) ||
-        isRightAntiJoin(joinType_));
+    VELOX_CHECK(isRightSemiOrAntiJoin(joinType_));
     VELOX_CHECK((output == nullptr) && (input_ != nullptr));
   }
   VELOX_CHECK_LE(outputSpiller->state().spilledPartitionIdSet().size(), 1);
@@ -2464,22 +2560,82 @@ void HashProbe::checkMaxSpillLevel(
 }
 
 void HashProbe::close() {
+  // A last prober owns the barrier promises. Release them even if a later close
+  // step fails.
+  SCOPE_EXIT {
+    if (lastProber_) {
+      wakeupPeerOperators();
+    }
+  };
+
+  const auto& task = operatorCtx_->task();
+  // A downstream early finish can close the probe while it is still kRunning.
+  // For a running task, record incomplete probing: unread probe input may still
+  // match build rows that peers would otherwise report as unmatched.
+  if (isRunning() && task->isRunning() && needLastProbe() &&
+      (input_ != nullptr || hasMoreInput() ||
+       (canSpill() && hasMoreSpillData()))) {
+    auto* driver = operatorCtx_->driver();
+    VELOX_CHECK_NOT_NULL(driver);
+    auto* sinkOperator = driver->sinkOperator();
+    VELOX_CHECK_NOT_NULL(sinkOperator);
+    VELOX_CHECK(
+        sinkOperator->isFinished(),
+        "HashProbe may leave probe input unread only after downstream has "
+        "finished");
+    joinBridge_->setProbeFinishedEarly();
+  }
+
+  const bool outputBuildRowsInParallel =
+      canOutputBuildRowsInParallel_ && needLastProbe();
+  const bool needsBarrierCoordination = canSpill() || outputBuildRowsInParallel;
+  if (isRunning() && needsBarrierCoordination &&
+      !task->hasMixedExecutionGroupJoin(joinNode_.get()) && task->isRunning()) {
+    if (lastProber_ || noMoreSpillInput_) {
+      // This probe has already arrived at the current barrier. Exclude it from
+      // future spill rounds without registering a second arrival in this round.
+      if (canSpill()) {
+        task->finishPeerFromBarrier(planNodeId(), operatorCtx_->driver());
+      }
+    } else {
+      std::vector<std::shared_ptr<Driver>> peers;
+      const bool allArrived = canSpill()
+          ? task->allPeersArrivedAndFinishPeer(
+                planNodeId(), operatorCtx_->driver(), nullptr, promises_, peers)
+          : task->allPeersArrived(
+                planNodeId(),
+                operatorCtx_->driver(),
+                nullptr,
+                promises_,
+                peers);
+      if (allArrived) {
+        lastProber_ = true;
+        joinBridge_->resetRowContainerClaims();
+      }
+    }
+    // The last prober ends the current round even when it closes early,
+    // allowing build drivers to restore the next spill partition or finish.
+    // Free the current table before waking the probe peers.
+    if (lastProber_ && canSpill()) {
+      joinBridge_->probeFinished();
+      if (table_ != nullptr) {
+        table_->clear(true);
+      }
+    }
+  }
+
   Operator::close();
 
   // Free up major memory usage.
   joinBridge_.reset();
   inputSpiller_.reset();
   table_.reset();
+  buildVectors_.reset();
   spillInputReader_.reset();
   restoringPartitionId_.reset();
   spillOutputPartitionSet_.clear();
   spillOutputReader_.reset();
   clearBuffers();
-
-  // Fulfill any pending promises
-  if (lastProber_) {
-    wakeupPeerOperators();
-  }
 }
 
 void HashProbe::clearBuffers() {

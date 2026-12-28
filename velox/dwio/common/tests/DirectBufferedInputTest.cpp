@@ -16,18 +16,26 @@
 
 #include "velox/dwio/common/DirectBufferedInput.h"
 
+#include <functional>
+
 #include <fmt/core.h>
+#include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/ManualExecutor.h>
+#include <folly/io/IOBuf.h>
 #include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
 #include <thread>
 
+#include "velox/common/base/Counters.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/base/tests/StatsReporterUtils.h"
 #include "velox/common/caching/FileIds.h"
 #include "velox/common/file/tests/TestUtils.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/io/Options.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/dwio/common/PositionProvider.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::dwio::common;
@@ -36,6 +44,10 @@ using namespace facebook::velox::memory;
 using facebook::velox::common::testutil::TestValue;
 
 namespace {
+
+bool isSharedSlice(const LoadedBuffer& buffer) {
+  return std::holds_alternative<LoadedBuffer::SharedSlice>(buffer.data);
+}
 
 std::optional<std::string> getNext(SeekableInputStream& input) {
   const void* buf = nullptr;
@@ -46,6 +58,151 @@ std::optional<std::string> getNext(SeekableInputStream& input) {
   } else {
     return std::nullopt;
   }
+}
+
+// Serves IOBuf reads as chains of 'segmentSize'-byte segments, as Warm Storage
+// does, and counts both kinds of reads.
+class ChainedIOBufReadFile : public InMemoryReadFile {
+ public:
+  ChainedIOBufReadFile(
+      const std::string& content,
+      uint64_t segmentSize,
+      bool zeroCopy)
+      : InMemoryReadFile(content),
+        content_(content),
+        segmentSize_(segmentSize),
+        zeroCopy_(zeroCopy) {}
+
+  bool hasZeroCopyIOBufReads() const override {
+    return zeroCopy_;
+  }
+
+  std::string_view pread(
+      uint64_t offset,
+      uint64_t length,
+      void* buf,
+      const FileIoContext& context = {}) const override {
+    ++numCopyReads_;
+    return InMemoryReadFile::pread(offset, length, buf, context);
+  }
+
+  uint64_t preadv(
+      folly::Range<const common::Region*> regions,
+      folly::Range<folly::IOBuf*> iobufs,
+      const FileIoContext& /*context*/ = {}) const override {
+    ++numIOBufReads_;
+    uint64_t length = 0;
+    for (size_t i = 0; i < regions.size(); ++i) {
+      const auto& region = regions[i];
+      // Warm Storage can reject overlapping ranges.
+      if (i > 0) {
+        VELOX_CHECK_LE(
+            regions[i - 1].offset + regions[i - 1].length,
+            region.offset,
+            "IOBuf read ranges overlap");
+      }
+      folly::IOBuf chain;
+      for (uint64_t pos = 0; pos < region.length; pos += segmentSize_) {
+        auto segment = folly::IOBuf::copyBuffer(
+            content_.data() + region.offset + pos,
+            std::min(segmentSize_, region.length - pos));
+        if (pos == 0) {
+          chain = std::move(*segment);
+        } else {
+          chain.prependChain(std::move(segment));
+        }
+      }
+      iobufs[i] = std::move(chain);
+      length += region.length;
+    }
+    return length;
+  }
+
+  using InMemoryReadFile::pread;
+  using InMemoryReadFile::preadv;
+
+  uint64_t numCopyReads() const {
+    return numCopyReads_;
+  }
+
+  uint64_t numIOBufReads() const {
+    return numIOBufReads_;
+  }
+
+ private:
+  const std::string content_;
+  const uint64_t segmentSize_;
+  const bool zeroCopy_;
+  mutable std::atomic_uint64_t numCopyReads_{0};
+  mutable std::atomic_uint64_t numIOBufReads_{0};
+};
+
+// Serves each IOBuf read as slices of one buffer that spans its regions and the
+// gaps between them, as Warm Storage does when it coalesces a read. Fails IOBuf
+// reads when 'failReads' is set. Calls 'onRead' as each IOBuf read starts.
+class SharedBufferIOBufReadFile : public InMemoryReadFile {
+ public:
+  SharedBufferIOBufReadFile(const std::string& content, bool failReads)
+      : InMemoryReadFile(content), content_(content), failReads_(failReads) {}
+
+  bool hasZeroCopyIOBufReads() const override {
+    return true;
+  }
+
+  uint64_t preadv(
+      folly::Range<const common::Region*> regions,
+      folly::Range<folly::IOBuf*> iobufs,
+      const FileIoContext& /*context*/ = {}) const override {
+    if (onRead_) {
+      onRead_();
+    }
+    VELOX_CHECK(!failReads_, "Injected read failure");
+    ++numIOBufReads_;
+    const auto begin = regions.front().offset;
+    const auto end = regions.back().offset + regions.back().length;
+    const auto buffer =
+        folly::IOBuf::copyBuffer(content_.data() + begin, end - begin);
+    lastBufferBytes_ = buffer->capacity();
+    uint64_t length{0};
+    for (size_t i = 0; i < regions.size(); ++i) {
+      auto slice = buffer->cloneOneAsValue();
+      slice.trimStart(regions[i].offset - begin);
+      slice.trimEnd(end - (regions[i].offset + regions[i].length));
+      iobufs[i] = std::move(slice);
+      length += regions[i].length;
+    }
+    return length;
+  }
+
+  using InMemoryReadFile::preadv;
+
+  void setOnRead(std::function<void()> onRead) {
+    onRead_ = std::move(onRead);
+  }
+
+  uint64_t numIOBufReads() const {
+    return numIOBufReads_;
+  }
+
+  // Capacity of the buffer handed out by the last IOBuf read.
+  uint64_t lastBufferBytes() const {
+    return lastBufferBytes_;
+  }
+
+ private:
+  const std::string content_;
+  const bool failReads_;
+  std::function<void()> onRead_;
+  mutable std::atomic_uint64_t numIOBufReads_{0};
+  mutable std::atomic_uint64_t lastBufferBytes_{0};
+};
+
+std::string makeContent(size_t size) {
+  std::string content(size, '\0');
+  for (size_t i = 0; i < size; ++i) {
+    content[i] = static_cast<char>(i % 251);
+  }
+  return content;
 }
 
 class DirectBufferedInputTest : public testing::Test {
@@ -65,6 +222,61 @@ class DirectBufferedInputTest : public testing::Test {
 
   void TearDown() override {
     executor_.reset();
+  }
+
+  io::ReaderOptions makeReaderOptions(
+      MemoryPool& pool,
+      int32_t loadQuantum = io::ReaderOptions::kDefaultLoadQuantum) const {
+    io::ReaderOptions options(&pool);
+    options.setDataIoStats(dataIoStats_);
+    options.setMetadataIoStats(metadataIoStats_);
+    options.setLoadQuantum(loadQuantum);
+    return options;
+  }
+
+  DirectBufferedInput makeInput(
+      std::shared_ptr<ReadFile> readFile,
+      const io::ReaderOptions& options,
+      folly::Executor* executor,
+      std::string_view fileName = "testFile",
+      std::string_view groupName = "testGroup") const {
+    auto& ids = fileIds();
+    return DirectBufferedInput(
+        std::move(readFile),
+        MetricsLog::voidLog(),
+        StringIdLease(ids, fileName),
+        tracker_,
+        StringIdLease(ids, groupName),
+        options.dataIoStats(),
+        nullptr,
+        executor,
+        options,
+        FileIoContext{.pool = &options.memoryPool()});
+  }
+
+  // Returns an input over 'readFile' that reads IOBufs without copying them,
+  // with loads run on first use.
+  std::unique_ptr<DirectBufferedInput> makeZeroCopyInput(
+      std::shared_ptr<ReadFile> readFile,
+      MemoryPool* pool,
+      int32_t loadQuantum) {
+    io::ReaderOptions readerOptions(pool);
+    readerOptions.setDataIoStats(dataIoStats_);
+    readerOptions.setMetadataIoStats(metadataIoStats_);
+    readerOptions.setLoadQuantum(loadQuantum);
+    readerOptions.setZeroCopyIOBufReads(true);
+    auto& ids = fileIds();
+    return std::make_unique<DirectBufferedInput>(
+        std::move(readFile),
+        MetricsLog::voidLog(),
+        StringIdLease(ids, "zeroCopyFile"),
+        tracker_,
+        StringIdLease(ids, "zeroCopyGroup"),
+        dataIoStats_,
+        nullptr,
+        /*executor=*/nullptr,
+        readerOptions,
+        FileIoContext{.pool = pool});
   }
 
   const std::shared_ptr<IoStatistics> dataIoStats_{
@@ -96,25 +308,8 @@ TEST_F(DirectBufferedInputTest, reset) {
 
     auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-    io::ReaderOptions readerOptions(pool_.get());
-    readerOptions.setDataIoStats(dataIoStats_);
-    readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setLoadQuantum(1 << 20);
-
-    auto& ids = fileIds();
-    StringIdLease fileId(ids, "testFile");
-    StringIdLease groupId(ids, "testGroup");
-
-    DirectBufferedInput input(
-        readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        dataIoStats_,
-        nullptr,
-        executor_.get(),
-        readerOptions);
+    auto input = makeInput(
+        readFile, makeReaderOptions(*pool_, 1 << 20), executor_.get());
 
     // First round: enqueue and load streams.
     auto stream1 = input.enqueue(common::Region{0, regionSize}, nullptr);
@@ -205,6 +400,46 @@ TEST_F(DirectBufferedInputTest, reset) {
   }
 }
 
+TEST_F(DirectBufferedInputTest, nextFetchSize) {
+  const std::string content(1 << 20, 'a');
+  auto input = makeInput(
+      std::make_shared<InMemoryReadFile>(content),
+      makeReaderOptions(*pool_),
+      executor_.get());
+  EXPECT_EQ(input.nextFetchSize(), 0);
+
+  auto stream1 = input.enqueue(common::Region{0, 10'000}, nullptr);
+  auto stream2 = input.enqueue(common::Region{100'000, 20'000}, nullptr);
+  EXPECT_EQ(input.nextFetchSize(), 30'000);
+
+  input.load(LogType::TEST);
+  EXPECT_EQ(input.nextFetchSize(), 0);
+}
+
+TEST_F(DirectBufferedInputTest, queuedPrefetch) {
+  folly::ManualExecutor executor;
+  auto root = memoryManager()->addRootPool();
+  auto leaf = root->addLeafChild("prefetch");
+  std::weak_ptr<MemoryPool> weakRoot = root;
+  std::weak_ptr<MemoryPool> weakLeaf = leaf;
+  std::weak_ptr<CoalescedLoad> weakLoad;
+  {
+    auto readFile = std::make_shared<InMemoryReadFile>(std::string(4096, 'a'));
+    auto input = makeInput(readFile, makeReaderOptions(*leaf), &executor);
+    auto stream = input.enqueue(common::Region{0, 4096}, nullptr);
+    input.load(LogType::TEST);
+    ASSERT_EQ(1, input.testingCoalescedLoads().size());
+    weakLoad = input.testingCoalescedLoads().front();
+  }
+
+  leaf.reset();
+  root.reset();
+  EXPECT_TRUE(weakLoad.expired());
+  EXPECT_TRUE(weakLeaf.expired());
+  EXPECT_TRUE(weakRoot.expired());
+  EXPECT_EQ(1, executor.drain());
+}
+
 TEST_F(DirectBufferedInputTest, readAfterReset) {
   constexpr int32_t kContentSize = 4 << 20; // 4MB
   std::string content;
@@ -223,25 +458,8 @@ TEST_F(DirectBufferedInputTest, readAfterReset) {
 
     auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-    io::ReaderOptions readerOptions(pool_.get());
-    readerOptions.setDataIoStats(dataIoStats_);
-    readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setLoadQuantum(1 << 20);
-
-    auto& ids = fileIds();
-    StringIdLease fileId(ids, "testFile");
-    StringIdLease groupId(ids, "testGroup");
-
-    DirectBufferedInput input(
-        readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        dataIoStats_,
-        nullptr,
-        executor_.get(),
-        readerOptions);
+    auto input = makeInput(
+        readFile, makeReaderOptions(*pool_, 1 << 20), executor_.get());
 
     // Enqueue and load streams.
     auto stream1 = input.enqueue(common::Region{0, regionSize}, nullptr);
@@ -301,26 +519,12 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareCoalescedRead) {
         : DirectBufferedInput::kTinySize + 1000;
     auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
 
-    io::ReaderOptions readerOptions(pool_.get());
-    readerOptions.setDataIoStats(dataIoStats_);
-    readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setLoadQuantum(1 << 20);
-
-    auto& ids = fileIds();
-    StringIdLease fileId(ids, fmt::format("duplicateRegions{}", tinyRegion));
-    StringIdLease groupId(
-        ids, fmt::format("duplicateRegionsGroup{}", tinyRegion));
-
-    DirectBufferedInput input(
+    auto input = makeInput(
         readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        dataIoStats_,
-        nullptr,
-        nullptr,
-        readerOptions);
+        makeReaderOptions(*pool_, 1 << 20),
+        /*executor=*/nullptr,
+        fmt::format("duplicateRegions{}", tinyRegion),
+        fmt::format("duplicateRegionsGroup{}", tinyRegion));
 
     auto stream1 = input.enqueue(common::Region{123, regionSize}, nullptr);
     auto stream2 = input.enqueue(common::Region{123, regionSize}, nullptr);
@@ -342,10 +546,91 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareCoalescedRead) {
     EXPECT_EQ(next1.value(), content.substr(123, regionSize));
     EXPECT_EQ(readFile->numReads(), 1);
 
+    if (!tinyRegion) {
+      auto* load = dynamic_cast<DirectCoalescedLoad*>(
+          input.testingCoalescedLoads()[0].get());
+      ASSERT_NE(load, nullptr);
+      ASSERT_EQ(load->requests().size(), 2);
+      EXPECT_FALSE(isSharedSlice(load->requests()[0].buffer));
+      EXPECT_GT(
+          std::get<memory::Allocation>(load->requests()[1].buffer.data)
+              .numPages(),
+          0);
+    }
+
     auto next2 = getNext(*stream2);
     ASSERT_TRUE(next2.has_value());
     EXPECT_EQ(next2.value(), content.substr(123, regionSize));
     EXPECT_EQ(readFile->numReads(), 1);
+  }
+}
+
+// Two regions at one offset whose lengths differ but are both over the quantum
+// are coalesced into one load, since coalescing compares lengths clamped to the
+// quantum. Each stream reads its own region, in either order, and the file is
+// not asked for overlapping ranges.
+TEST_F(DirectBufferedInputTest, sameOffsetDifferentLengths) {
+  constexpr int32_t kContentSize = 4 << 20; // 4MB
+  std::string content;
+  content.resize(kContentSize);
+  for (int32_t i = 0; i < kContentSize; ++i) {
+    content[i] = static_cast<char>(i % 251);
+  }
+  constexpr uint64_t kLoadQuantum = 1 << 20; // 1MB
+  const common::Region longer{1'000, kLoadQuantum + (512 << 10)};
+  const common::Region shorter{1'000, kLoadQuantum + (256 << 10)};
+
+  for (const bool zeroCopy : {false, true}) {
+    for (const bool enqueueShorterFirst : {false, true}) {
+      for (const bool readShorterFirst : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "zeroCopy: {}, enqueueShorterFirst: {}, readShorterFirst: {}",
+                zeroCopy,
+                enqueueShorterFirst,
+                readShorterFirst));
+        {
+          auto readFile = std::make_shared<ChainedIOBufReadFile>(
+              content, /*segmentSize=*/64 << 10, zeroCopy);
+          auto options = makeReaderOptions(*pool_, kLoadQuantum);
+          options.setZeroCopyIOBufReads(zeroCopy);
+          auto input = makeInput(readFile, options, /*executor=*/nullptr);
+
+          std::unique_ptr<SeekableInputStream> longerStream;
+          std::unique_ptr<SeekableInputStream> shorterStream;
+          if (enqueueShorterFirst) {
+            shorterStream = input.enqueue(shorter, nullptr);
+            longerStream = input.enqueue(longer, nullptr);
+          } else {
+            longerStream = input.enqueue(longer, nullptr);
+            shorterStream = input.enqueue(shorter, nullptr);
+          }
+          input.load(LogType::TEST);
+          ASSERT_EQ(input.testingCoalescedLoads().size(), 1);
+
+          const auto readAll = [](SeekableInputStream& stream) {
+            std::string data;
+            while (auto run = getNext(stream)) {
+              data += run.value();
+            }
+            return data;
+          };
+          const auto expectRegion = [&](SeekableInputStream& stream,
+                                        const common::Region& region) {
+            EXPECT_EQ(
+                readAll(stream), content.substr(region.offset, region.length));
+          };
+          if (readShorterFirst) {
+            expectRegion(*shorterStream, shorter);
+            expectRegion(*longerStream, longer);
+          } else {
+            expectRegion(*longerStream, longer);
+            expectRegion(*shorterStream, shorter);
+          }
+        }
+        EXPECT_EQ(pool_->usedBytes(), 0);
+      }
+    }
   }
 }
 
@@ -366,26 +651,12 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareAllocationRead) {
 
   auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
 
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  readerOptions.setLoadQuantum(1 << 20);
-  readerOptions.setDirectBufferedInputSharedAllocation(true);
-
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "sharedAllocDup");
-  StringIdLease groupId(ids, "sharedAllocDupGroup");
-
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_, 1 << 20),
       executor_.get(),
-      readerOptions);
+      "sharedAllocDup",
+      "sharedAllocDupGroup");
 
   // Adjacent distinct regions, then a duplicate of region 0.
   std::vector<std::unique_ptr<SeekableInputStream>> streams;
@@ -426,6 +697,42 @@ TEST_F(DirectBufferedInputTest, duplicateRegionsShareAllocationRead) {
   EXPECT_EQ(readFile->numReads(), kNumRegions);
 }
 
+TEST_F(DirectBufferedInputTest, largeDuplicateForcesSharedAllocation) {
+  constexpr int32_t kRegionSize = 1 << 20;
+  std::string content(kRegionSize, 'x');
+  auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
+
+  auto input = makeInput(
+      readFile,
+      makeReaderOptions(*pool_, kRegionSize),
+      executor_.get(),
+      "largeDuplicate",
+      "largeDuplicateGroup");
+
+  auto source = input.enqueue(common::Region{0, kRegionSize}, nullptr);
+  auto duplicate = input.enqueue(common::Region{0, kRegionSize}, nullptr);
+  ASSERT_NE(source, nullptr);
+  ASSERT_NE(duplicate, nullptr);
+
+  input.load(LogType::TEST);
+  ASSERT_EQ(input.testingCoalescedLoads().size(), 1);
+
+  EXPECT_EQ(getNext(*source), content);
+
+  auto* load = dynamic_cast<DirectCoalescedLoad*>(
+      input.testingCoalescedLoads()[0].get());
+  ASSERT_NE(load, nullptr);
+  ASSERT_EQ(load->requests().size(), 2);
+  EXPECT_TRUE(isSharedSlice(load->requests()[0].buffer));
+  EXPECT_EQ(
+      std::get<LoadedBuffer::SharedSlice>(load->requests()[1].buffer.data).data,
+      std::get<LoadedBuffer::SharedSlice>(load->requests()[0].buffer.data)
+          .data);
+
+  EXPECT_EQ(getNext(*duplicate), content);
+  EXPECT_EQ(readFile->numReads(), 1);
+}
+
 // A shared-allocation stream whose region exceeds loadQuantum reads the first
 // quantum from the shared allocation and the rest into its own buffer,
 // reproducing the region intact.
@@ -446,25 +753,12 @@ TEST_F(DirectBufferedInputTest, sharedAllocationStreamCrossesQuantum) {
   constexpr uint64_t kBigSize = (1 << 20) + (512 << 10); // 1.5MB > quantum
 
   auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  readerOptions.setLoadQuantum(kLoadQuantum);
-  readerOptions.setDirectBufferedInputSharedAllocation(true);
-
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "sharedAllocQuantum");
-  StringIdLease groupId(ids, "sharedAllocQuantumGroup");
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_, kLoadQuantum),
       executor_.get(),
-      readerOptions);
+      "sharedAllocQuantum",
+      "sharedAllocQuantumGroup");
 
   std::vector<std::unique_ptr<SeekableInputStream>> streams;
   streams.reserve(kNumSmall);
@@ -503,25 +797,12 @@ TEST_F(DirectBufferedInputTest, sharedAllocationLoadServesTinyAndDuplicates) {
   const uint64_t tinyOffset = static_cast<uint64_t>(kNumSmall) * kSmallSize;
 
   auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  readerOptions.setLoadQuantum(1 << 20);
-  readerOptions.setDirectBufferedInputSharedAllocation(true);
-
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "sharedAllocTiny");
-  StringIdLease groupId(ids, "sharedAllocTinyGroup");
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_, 1 << 20),
       executor_.get(),
-      readerOptions);
+      "sharedAllocTiny",
+      "sharedAllocTinyGroup");
 
   std::vector<std::unique_ptr<SeekableInputStream>> streams;
   streams.reserve(kNumSmall);
@@ -559,70 +840,6 @@ TEST_F(DirectBufferedInputTest, sharedAllocationLoadServesTinyAndDuplicates) {
   EXPECT_EQ(readFile->numReads(), kNumSmall + 1);
 }
 
-// With the shared allocation off (the default), a load whose padding would
-// otherwise clear the floor still serves every request from its own allocation
-// and returns identical bytes. Same 32-region load that
-// useSharedAllocationThreshold shows is shared-backed once enabled.
-TEST_F(DirectBufferedInputTest, sharedAllocationDisabled) {
-  constexpr int32_t kContentSize = 4 << 20; // 4MB
-  std::string content;
-  content.resize(kContentSize);
-  for (int32_t i = 0; i < kContentSize; ++i) {
-    content[i] = static_cast<char>(i % 251);
-  }
-  constexpr int32_t kRegionSize = 4'097;
-  constexpr int32_t kNumRegions = 32; // clears the floor when enabled
-
-  auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  readerOptions.setLoadQuantum(1 << 20);
-  // Already the default; set explicitly so the test states its intent.
-  readerOptions.setDirectBufferedInputSharedAllocation(false);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "sharedAllocOff");
-  StringIdLease groupId(ids, "sharedAllocOffGroup");
-  DirectBufferedInput input(
-      readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
-      executor_.get(),
-      readerOptions);
-  std::vector<std::unique_ptr<SeekableInputStream>> streams;
-  streams.reserve(kNumRegions);
-  for (int32_t k = 0; k < kNumRegions; ++k) {
-    streams.push_back(input.enqueue(
-        common::Region{static_cast<uint64_t>(k) * kRegionSize, kRegionSize},
-        nullptr));
-  }
-  input.load(LogType::TEST);
-
-  // Buffers are allocated on first access, so read every stream before
-  // inspecting the load. Bytes must be unchanged by the layout.
-  for (int32_t k = 0; k < kNumRegions; ++k) {
-    auto bytes = getNext(*streams[k]);
-    ASSERT_TRUE(bytes.has_value()) << "stream " << k;
-    EXPECT_EQ(
-        bytes.value(),
-        content.substr(
-            static_cast<size_t>(k) * kRegionSize,
-            static_cast<size_t>(kRegionSize)));
-  }
-
-  auto* load = dynamic_cast<DirectCoalescedLoad*>(
-      input.testingCoalescedLoads()[0].get());
-  ASSERT_NE(load, nullptr);
-  // No request is served from the shared allocation.
-  for (const auto& request : load->requests()) {
-    EXPECT_EQ(request.buffer.sharedData, nullptr);
-  }
-}
-
 // 'useSharedAllocation' engages only when per-request page padding would waste
 // more than the shared-allocation floor (kMinPages * kPageSize = 64KB). A 4097B
 // region rounds to two pages, wasting ~4095B; ~16 such regions reach the floor.
@@ -637,25 +854,12 @@ TEST_F(DirectBufferedInputTest, useSharedAllocationThreshold) {
 
   auto firstRequestSharedAllocationBacked = [&](int32_t numRegions) {
     auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
-    io::ReaderOptions readerOptions(pool_.get());
-    readerOptions.setDataIoStats(dataIoStats_);
-    readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setLoadQuantum(1 << 20);
-    readerOptions.setDirectBufferedInputSharedAllocation(true);
-    auto& ids = fileIds();
-    StringIdLease fileId(ids, fmt::format("sharedAllocFloor{}", numRegions));
-    StringIdLease groupId(
-        ids, fmt::format("sharedAllocFloorGroup{}", numRegions));
-    DirectBufferedInput input(
+    auto input = makeInput(
         readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        dataIoStats_,
-        nullptr,
+        makeReaderOptions(*pool_, 1 << 20),
         executor_.get(),
-        readerOptions);
+        fmt::format("sharedAllocFloor{}", numRegions),
+        fmt::format("sharedAllocFloorGroup{}", numRegions));
     std::vector<std::unique_ptr<SeekableInputStream>> streams;
     streams.reserve(numRegions);
     for (int32_t k = 0; k < numRegions; ++k) {
@@ -669,7 +873,7 @@ TEST_F(DirectBufferedInputTest, useSharedAllocationThreshold) {
     auto* load = dynamic_cast<DirectCoalescedLoad*>(
         input.testingCoalescedLoads()[0].get());
     EXPECT_NE(load, nullptr);
-    return load->requests()[0].buffer.sharedData != nullptr;
+    return isSharedSlice(load->requests()[0].buffer);
   };
 
   EXPECT_FALSE(firstRequestSharedAllocationBacked(
@@ -691,24 +895,12 @@ TEST_F(DirectBufferedInputTest, sharedAllocationReducesAllocations) {
   constexpr int32_t kRegionSize = 4'097;
 
   auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  readerOptions.setLoadQuantum(1 << 20);
-  readerOptions.setDirectBufferedInputSharedAllocation(true);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "sharedAllocs");
-  StringIdLease groupId(ids, "sharedAllocsGroup");
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_, 1 << 20),
       executor_.get(),
-      readerOptions);
+      "sharedAllocs",
+      "sharedAllocsGroup");
 
   std::vector<std::unique_ptr<SeekableInputStream>> streams;
   streams.reserve(kNumRegions);
@@ -746,25 +938,8 @@ DEBUG_ONLY_TEST_F(DirectBufferedInputTest, resetInputWithBeforeLoading) {
 
     auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-    io::ReaderOptions readerOptions(pool_.get());
-    readerOptions.setDataIoStats(dataIoStats_);
-    readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setLoadQuantum(1 << 20);
-
-    auto& ids = fileIds();
-    StringIdLease fileId(ids, "testFile");
-    StringIdLease groupId(ids, "testGroup");
-
-    DirectBufferedInput input(
-        readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        dataIoStats_,
-        nullptr,
-        executor_.get(),
-        readerOptions);
+    auto input = makeInput(
+        readFile, makeReaderOptions(*pool_, 1 << 20), executor_.get());
 
     // Block the coalesced load to verify references are held.
     folly::Baton<> loadStarted;
@@ -853,25 +1028,8 @@ DEBUG_ONLY_TEST_F(DirectBufferedInputTest, resetInputWithAfterLoading) {
 
     auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-    io::ReaderOptions readerOptions(pool_.get());
-    readerOptions.setDataIoStats(dataIoStats_);
-    readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setLoadQuantum(1 << 20);
-
-    auto& ids = fileIds();
-    StringIdLease fileId(ids, "testFile");
-    StringIdLease groupId(ids, "testGroup");
-
-    DirectBufferedInput input(
-        readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        dataIoStats_,
-        nullptr,
-        executor_.get(),
-        readerOptions);
+    auto input = makeInput(
+        readFile, makeReaderOptions(*pool_, 1 << 20), executor_.get());
 
     // Block the coalesced load to verify references are held.
     folly::Baton<> loadStarted;
@@ -946,23 +1104,12 @@ TEST_F(DirectBufferedInputTest, preloadCalledTwice) {
   std::string content(1024, 'x');
   auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "preloadTwice");
-  StringIdLease groupId(ids, "preloadTwiceGroup");
-
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_),
       executor_.get(),
-      readerOptions);
+      "preloadTwice",
+      "preloadTwiceGroup");
 
   input.preload();
   ASSERT_TRUE(input.preloaded());
@@ -973,23 +1120,12 @@ TEST_F(DirectBufferedInputTest, isBufferedWithPreload) {
   std::string content(1024, 'x');
   auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "isBufferedPreload");
-  StringIdLease groupId(ids, "isBufferedPreloadGroup");
-
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_),
       executor_.get(),
-      readerOptions);
+      "isBufferedPreload",
+      "isBufferedPreloadGroup");
 
   // Before preload, isBuffered should return false.
   EXPECT_FALSE(input.isBuffered(0, 100));
@@ -1006,23 +1142,12 @@ TEST_F(DirectBufferedInputTest, enqueueSkipsRequestsWhenPreloaded) {
   std::string content(1024, 'x');
   auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
 
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "enqueueSkipsRequests");
-  StringIdLease groupId(ids, "enqueueSkipsRequestsGroup");
-
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_),
       executor_.get(),
-      readerOptions);
+      "enqueueSkipsRequests",
+      "enqueueSkipsRequestsGroup");
 
   ASSERT_EQ(readFile->numReads(), 0);
 
@@ -1052,23 +1177,12 @@ TEST_F(DirectBufferedInputTest, preloadAfterEnqueue) {
   std::string content(1024, 'x');
   auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "preloadAfterEnqueue");
-  StringIdLease groupId(ids, "preloadAfterEnqueueGroup");
-
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_),
       executor_.get(),
-      readerOptions);
+      "preloadAfterEnqueue",
+      "preloadAfterEnqueueGroup");
 
   input.enqueue({0, 100}, nullptr);
   VELOX_ASSERT_THROW(
@@ -1079,23 +1193,12 @@ TEST_F(DirectBufferedInputTest, preloadedDataWithoutPreload) {
   std::string content(1024, 'x');
   auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "preloadedDataNoPreload");
-  StringIdLease groupId(ids, "preloadedDataNoPreloadGroup");
-
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_),
       executor_.get(),
-      readerOptions);
+      "preloadedDataNoPreload",
+      "preloadedDataNoPreloadGroup");
 
   VELOX_ASSERT_THROW(
       input.preloadedData(0, 100), "preloadedData() called without preload");
@@ -1105,23 +1208,12 @@ TEST_F(DirectBufferedInputTest, preloadedDataOffsetOutOfRange) {
   std::string content(1024, 'x');
   auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "preloadedDataOOR");
-  StringIdLease groupId(ids, "preloadedDataOORGroup");
-
-  DirectBufferedInput input(
+  auto input = makeInput(
       readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
+      makeReaderOptions(*pool_),
       executor_.get(),
-      readerOptions);
+      "preloadedDataOOR",
+      "preloadedDataOORGroup");
 
   input.preload();
   VELOX_ASSERT_THROW(
@@ -1154,26 +1246,12 @@ TEST_F(DirectBufferedInputTest, preload) {
     }
     auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
 
-    io::ReaderOptions readerOptions(pool_.get());
-    readerOptions.setDataIoStats(dataIoStats_);
-    readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setLoadQuantum(1 << 20);
-
-    auto& ids = fileIds();
-    StringIdLease fileId(ids, fmt::format("preloadTest_{}", testData.fileSize));
-    StringIdLease groupId(
-        ids, fmt::format("preloadGroup_{}", testData.fileSize));
-
-    DirectBufferedInput input(
+    auto input = makeInput(
         readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        dataIoStats_,
-        nullptr,
+        makeReaderOptions(*pool_, 1 << 20),
         executor_.get(),
-        readerOptions);
+        fmt::format("preloadTest_{}", testData.fileSize),
+        fmt::format("preloadGroup_{}", testData.fileSize));
 
     ASSERT_EQ(readFile->numReads(), 0);
     EXPECT_FALSE(input.preloaded());
@@ -1265,35 +1343,20 @@ TEST_F(DirectBufferedInputTest, preloadedData) {
     }
     auto readFile = std::make_shared<tests::utils::CountingReadFile>(content);
 
-    io::ReaderOptions readerOptions(pool_.get());
-    readerOptions.setDataIoStats(dataIoStats_);
-    readerOptions.setMetadataIoStats(metadataIoStats_);
-    auto& ids = fileIds();
-    StringIdLease fileId(
-        ids,
+    auto input = makeInput(
+        readFile,
+        makeReaderOptions(*pool_),
+        executor_.get(),
         fmt::format(
             "preloadedData_{}_{}_{}",
             testData.fileSize,
             testData.offset,
-            testData.length));
-    StringIdLease groupId(
-        ids,
+            testData.length),
         fmt::format(
             "preloadedDataGroup_{}_{}_{}",
             testData.fileSize,
             testData.offset,
             testData.length));
-
-    DirectBufferedInput input(
-        readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        dataIoStats_,
-        nullptr,
-        executor_.get(),
-        readerOptions);
 
     ASSERT_EQ(readFile->numReads(), 0);
     input.preload();
@@ -1331,24 +1394,7 @@ TEST_F(DirectBufferedInputTest, hasCache) {
   std::string content(1024, 'x');
   auto readFile = std::make_shared<InMemoryReadFile>(content);
 
-  io::ReaderOptions readerOptions(pool_.get());
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-
-  auto& ids = fileIds();
-  StringIdLease fileId(ids, "testFile");
-  StringIdLease groupId(ids, "testGroup");
-
-  DirectBufferedInput input(
-      readFile,
-      MetricsLog::voidLog(),
-      std::move(fileId),
-      tracker_,
-      std::move(groupId),
-      dataIoStats_,
-      nullptr,
-      executor_.get(),
-      readerOptions);
+  auto input = makeInput(readFile, makeReaderOptions(*pool_), executor_.get());
 
   ASSERT_FALSE(input.hasCache());
   VELOX_ASSERT_THROW(
@@ -1358,11 +1404,32 @@ TEST_F(DirectBufferedInputTest, hasCache) {
       input.findCachedRegion(0), "findCachedRegion requires a backing cache");
 }
 
+TEST_F(DirectBufferedInputTest, fileIoContextWithIoStats) {
+  io::ReaderOptions readerOptions(pool_.get());
+  auto& ids = fileIds();
+  auto ioStats = std::make_shared<IoStats>();
+  FileIoContext fileIoContext;
+  fileIoContext.ioStats = ioStats.get();
+
+  VELOX_ASSERT_THROW(
+      DirectBufferedInput(
+          std::make_shared<InMemoryReadFile>(std::string("test")),
+          MetricsLog::voidLog(),
+          StringIdLease(ids, "testFile"),
+          tracker_,
+          StringIdLease(ids, "testGroup"),
+          dataIoStats_,
+          ioStats,
+          executor_.get(),
+          readerOptions,
+          std::move(fileIoContext)),
+      "FileIoContext ioStats must be null: the input takes ioStats as a parameter");
+}
+
 TEST_F(DirectBufferedInputTest, readGapTracking) {
   constexpr int32_t kContentSize = 1 << 20; // 1MB
   std::string content(kContentSize, 'x');
   auto readFile = std::make_shared<InMemoryReadFile>(content);
-  auto& ids = fileIds();
 
   struct TestCase {
     std::vector<common::Region> regions;
@@ -1396,20 +1463,14 @@ TEST_F(DirectBufferedInputTest, readGapTracking) {
     readerOptions.setMetadataIoStats(std::make_shared<IoStatistics>());
     readerOptions.setMaxCoalesceDistance(0);
 
-    StringIdLease fileId(
-        ids, fmt::format("file_{}", testCase.expectedGapCount));
-    StringIdLease groupId(
-        ids, fmt::format("group_{}", testCase.expectedGapCount));
-    DirectBufferedInput input(
+    // Gaps are recorded synchronously in load(). Without an executor, no
+    // prefetch outlives 'input'.
+    auto input = makeInput(
         readFile,
-        MetricsLog::voidLog(),
-        std::move(fileId),
-        tracker_,
-        std::move(groupId),
-        ioStats,
-        nullptr,
-        executor_.get(),
-        readerOptions);
+        readerOptions,
+        /*executor=*/nullptr,
+        fmt::format("file_{}", testCase.expectedGapCount),
+        fmt::format("group_{}", testCase.expectedGapCount));
 
     for (const auto& region : testCase.regions) {
       input.enqueue(region, nullptr);
@@ -1421,6 +1482,423 @@ TEST_F(DirectBufferedInputTest, readGapTracking) {
     EXPECT_EQ(ioStats->readGap().min(), testCase.expectedGapMin);
     EXPECT_EQ(ioStats->readGap().max(), testCase.expectedGapMax);
   }
+}
+
+// Zero-copy loads hand out the file's IOBuf segments without copying them,
+// charge them to the pool while they are alive, and serve duplicates, tiny
+// regions and quanta past the first load from IOBufs too. Without both the
+// option and file support, loads copy into pool memory as before.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReads) {
+  constexpr int32_t kContentSize = 4 << 20; // 4MB
+  std::string content;
+  content.resize(kContentSize);
+  for (int32_t i = 0; i < kContentSize; ++i) {
+    content[i] = static_cast<char>(i % 251);
+  }
+  constexpr uint64_t kSegmentSize = 1'000;
+  constexpr uint64_t kLoadQuantum = 1 << 20; // 1MB
+
+  // The last region is longer than the quantum, so its second quantum is read
+  // by the stream itself.
+  const std::vector<common::Region> regions{
+      {100, 500},
+      {10'000, 20'000},
+      {10'000, 20'000},
+      {100'000, kLoadQuantum + (512 << 10)},
+  };
+
+  struct TestCase {
+    bool option;
+    bool fileSupport;
+    folly::Executor* executor;
+  };
+  // The executor case runs last: it joins the executor so that no prefetch
+  // still holds a load when the pool is checked.
+  for (const auto& testCase : std::vector<TestCase>{
+           {true, true, nullptr},
+           {true, false, nullptr},
+           {false, true, nullptr},
+           {true, true, executor_.get()}}) {
+    SCOPED_TRACE(
+        fmt::format(
+            "option: {}, fileSupport: {}, executor: {}",
+            testCase.option,
+            testCase.fileSupport,
+            testCase.executor != nullptr));
+    const bool zeroCopy = testCase.option && testCase.fileSupport;
+    auto ioStats = std::make_shared<IoStatistics>();
+    {
+      auto readFile = std::make_shared<ChainedIOBufReadFile>(
+          content, kSegmentSize, testCase.fileSupport);
+      io::ReaderOptions readerOptions(pool_.get());
+      readerOptions.setDataIoStats(ioStats);
+      readerOptions.setMetadataIoStats(metadataIoStats_);
+      readerOptions.setLoadQuantum(kLoadQuantum);
+      readerOptions.setZeroCopyIOBufReads(testCase.option);
+      auto& ids = fileIds();
+      StringIdLease fileId(ids, "zeroCopyFile");
+      StringIdLease groupId(ids, "zeroCopyGroup");
+      DirectBufferedInput input(
+          readFile,
+          MetricsLog::voidLog(),
+          std::move(fileId),
+          tracker_,
+          std::move(groupId),
+          ioStats,
+          nullptr,
+          testCase.executor,
+          readerOptions,
+          FileIoContext{.pool = &readerOptions.memoryPool()});
+      EXPECT_EQ(input.zeroCopyIOBufReads(), zeroCopy);
+
+      std::vector<std::unique_ptr<SeekableInputStream>> streams;
+      streams.reserve(regions.size());
+      for (const auto& region : regions) {
+        streams.push_back(input.enqueue(region, nullptr));
+      }
+      input.load(LogType::TEST);
+      ASSERT_EQ(input.testingCoalescedLoads().size(), 1);
+
+      // Each region reads back whole. Zero-copy runs end at segment
+      // boundaries.
+      for (size_t i = 0; i < regions.size(); ++i) {
+        std::string got;
+        while (auto run = getNext(*streams[i])) {
+          if (zeroCopy) {
+            EXPECT_LE(run->size(), kSegmentSize);
+          }
+          got += run.value();
+        }
+        EXPECT_EQ(got, content.substr(regions[i].offset, regions[i].length));
+      }
+
+      // Seeking back restarts the segment search from the head.
+      std::vector<uint64_t> position{10};
+      PositionProvider provider(position);
+      streams[1]->seekToPosition(provider);
+      const auto run = getNext(*streams[1]).value();
+      EXPECT_EQ(run, content.substr(10'010, run.size()));
+      if (zeroCopy) {
+        EXPECT_EQ(run.size(), kSegmentSize - 10);
+      }
+
+      if (zeroCopy) {
+        // One IOBuf read for the load and one for the second quantum.
+        EXPECT_EQ(readFile->numCopyReads(), 0);
+        EXPECT_EQ(readFile->numIOBufReads(), 2);
+
+        // The duplicate is not read again.
+        const uint64_t bigBytes = regions[3].length;
+        const auto numSegments = [&](uint64_t bytes) {
+          return (bytes + kSegmentSize - 1) / kSegmentSize;
+        };
+        EXPECT_EQ(
+            ioStats->zeroCopySegmentBytes().sum(), 500 + 20'000 + bigBytes);
+        EXPECT_EQ(
+            ioStats->zeroCopySegmentBytes().count(),
+            1 + 20 + numSegments(kLoadQuantum) +
+                numSegments(bigBytes - kLoadQuantum));
+        EXPECT_EQ(ioStats->rawBytesRead(), 500 + 20'000 + bigBytes);
+
+        // Each stream holds only what it still reads: the small regions, with
+        // the duplicate sharing its source's buffers, and the second quantum of
+        // the big region. The first quantum went back to the pool when the
+        // stream moved past it.
+        const uint64_t heldBytes = 500 + 20'000 + (bigBytes - kLoadQuantum);
+        EXPECT_GE(pool_->usedBytes(), heldBytes);
+        EXPECT_LT(pool_->usedBytes(), heldBytes + kLoadQuantum);
+      } else {
+        EXPECT_GT(readFile->numCopyReads(), 0);
+        EXPECT_EQ(readFile->numIOBufReads(), 0);
+        EXPECT_EQ(ioStats->zeroCopySegmentBytes().count(), 0);
+      }
+      streams.clear();
+    }
+    if (testCase.executor != nullptr) {
+      executor_->join();
+    }
+    EXPECT_EQ(pool_->usedBytes(), 0);
+  }
+}
+
+// A file may read the gaps between regions into the buffer it slices them from.
+// The pool is charged for that whole buffer while any stream holds a slice of
+// it, and gets it back when the last one is dropped, with the input still
+// alive.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsChargeSharedBuffers) {
+  constexpr uint64_t kRegionSize = 10'000;
+  constexpr uint64_t kGap = 40'000;
+  const auto content = makeContent(1 << 20);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  auto first = input->enqueue({0, kRegionSize}, nullptr);
+  auto second = input->enqueue({kRegionSize + kGap, kRegionSize}, nullptr);
+  input->load(LogType::TEST);
+  ASSERT_EQ(input->testingCoalescedLoads().size(), 1);
+
+  EXPECT_EQ(getNext(*first), content.substr(0, kRegionSize));
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  const auto bufferBytes = readFile->lastBufferBytes();
+  EXPECT_GE(bufferBytes, 2 * kRegionSize + kGap);
+  EXPECT_EQ(pool_->usedBytes(), bufferBytes);
+
+  // The load still holds the second slice, so dropping the first frees
+  // nothing.
+  first.reset();
+  EXPECT_EQ(pool_->usedBytes(), bufferBytes);
+
+  EXPECT_EQ(getNext(*second), content.substr(kRegionSize + kGap, kRegionSize));
+  EXPECT_EQ(pool_->usedBytes(), bufferBytes);
+  second.reset();
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// A stream gives the IOBufs of a quantum back to the pool when it moves to the
+// next quantum.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsReleaseEachQuantum) {
+  constexpr uint64_t kLoadQuantum = 64 << 10;
+  const auto content = makeContent(4 * kLoadQuantum);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), kLoadQuantum);
+  auto stream = input->enqueue({0, 3 * kLoadQuantum}, nullptr);
+  input->load(LogType::TEST);
+
+  for (uint64_t i = 0; i < 3; ++i) {
+    SCOPED_TRACE(fmt::format("quantum: {}", i));
+    EXPECT_EQ(getNext(*stream), content.substr(i * kLoadQuantum, kLoadQuantum));
+    EXPECT_EQ(readFile->numIOBufReads(), i + 1);
+    EXPECT_EQ(pool_->usedBytes(), readFile->lastBufferBytes());
+  }
+  stream.reset();
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// The requested bytes are reserved in the pool before the file reads, then
+// replaced by the charge for the buffer the file returns.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsReserveBeforeRead) {
+  constexpr uint64_t kRegionSize = 10'000;
+  const auto content = makeContent(1 << 20);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  int64_t usedBytesAtRead{-1};
+  readFile->setOnRead([&]() { usedBytesAtRead = pool_->usedBytes(); });
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  auto first = input->enqueue({0, kRegionSize}, nullptr);
+  auto second = input->enqueue({4 * kRegionSize, kRegionSize}, nullptr);
+  input->load(LogType::TEST);
+
+  EXPECT_EQ(getNext(*first), content.substr(0, kRegionSize));
+  EXPECT_EQ(usedBytesAtRead, 2 * kRegionSize);
+  EXPECT_EQ(pool_->usedBytes(), readFile->lastBufferBytes());
+  EXPECT_EQ(getNext(*second), content.substr(4 * kRegionSize, kRegionSize));
+  first.reset();
+  second.reset();
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// A failed IOBuf read leaves nothing charged to the pool.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsFailure) {
+  const auto content = makeContent(1 << 20);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  auto first = input->enqueue({0, 10'000}, nullptr);
+  auto second = input->enqueue({20'000, 10'000}, nullptr);
+  input->load(LogType::TEST);
+
+  VELOX_ASSERT_THROW(getNext(*first), "Injected read failure");
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// A read that does not fit in the pool fails before the file is read, and
+// leaves nothing charged.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsExceedPoolCapacity) {
+  auto rootPool =
+      memoryManager()->addRootPool("zeroCopyIOBufReadsCapacity", 64 << 10);
+  auto pool = rootPool->addLeafChild("zeroCopyIOBufReadsCapacity");
+  const auto content = makeContent(1 << 20);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  auto input = makeZeroCopyInput(readFile, pool.get(), 1 << 20);
+  auto stream = input->enqueue({0, 512 << 10}, nullptr);
+  input->load(LogType::TEST);
+
+  VELOX_ASSERT_THROW(getNext(*stream), "Exceeded memory pool capacity");
+  EXPECT_EQ(readFile->numIOBufReads(), 0);
+  EXPECT_EQ(pool->usedBytes(), 0);
+}
+
+// preload() keeps the file's IOBufs: streams and the preloaded file serve bytes
+// from them, and the pool is charged for the buffers until the input goes away.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreload) {
+  constexpr uint64_t kFileSize = 100'000;
+  constexpr uint64_t kSegmentSize = 1'000;
+  const auto content = makeContent(kFileSize);
+  auto readFile =
+      std::make_shared<ChainedIOBufReadFile>(content, kSegmentSize, true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  input->preload();
+  ASSERT_TRUE(input->preloaded());
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataIoStats_->rawBytesRead(), kFileSize);
+  EXPECT_EQ(dataIoStats_->zeroCopySegmentBytes().sum(), kFileSize);
+  EXPECT_GE(pool_->usedBytes(), kFileSize);
+
+  // A stream gets one segment per Next().
+  constexpr uint64_t kOffset = 2'500;
+  constexpr uint64_t kLength = 3'000;
+  auto stream = input->enqueue({kOffset, kLength}, nullptr);
+  std::string streamed;
+  while (auto next = getNext(*stream)) {
+    EXPECT_LE(next->size(), kSegmentSize);
+    streamed += *next;
+  }
+  EXPECT_EQ(streamed, content.substr(kOffset, kLength));
+
+  // The preloaded file copies across segments.
+  const auto file = input->preloadedReadFile();
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->size(), kFileSize);
+  EXPECT_EQ(
+      file->pread(kFileSize - 1'500, 1'500), content.substr(kFileSize - 1'500));
+  VELOX_ASSERT_THROW(file->pread(kFileSize - 10, 11), "Read past the end");
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+
+  // The preloaded file shares the buffers, so they stay charged while it lives.
+  stream.reset();
+  input.reset();
+  EXPECT_GE(pool_->usedBytes(), kFileSize);
+  EXPECT_EQ(file->pread(0, 10), content.substr(0, 10));
+}
+
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreloadReleasesCharge) {
+  const auto content = makeContent(100'000);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  {
+    auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+    input->preload();
+    EXPECT_EQ(pool_->usedBytes(), readFile->lastBufferBytes());
+  }
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// A throwing preload() leaves the input not preloaded and nothing charged.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreloadFailure) {
+  const auto content = makeContent(100'000);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  VELOX_ASSERT_THROW(input->preload(), "Injected read failure");
+  EXPECT_FALSE(input->preloaded());
+  EXPECT_EQ(input->preloadedReadFile(), nullptr);
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// A tiny file read with zero-copy IOBuf reads also keeps the file's IOBufs,
+// so a footer reader uses the preloaded file instead of reading it again.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreloadTinyFile) {
+  const auto content = makeContent(1'000);
+  auto readFile = std::make_shared<ChainedIOBufReadFile>(
+      content, /*segmentSize=*/1'000, /*zeroCopy=*/true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  input->preload();
+  ASSERT_TRUE(input->preloaded());
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+
+  const auto file = input->preloadedReadFile();
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->size(), content.size());
+  EXPECT_EQ(file->pread(0, content.size()), content);
+
+  auto stream = input->enqueue({100, 200}, nullptr);
+  EXPECT_EQ(getNext(*stream), content.substr(100, 200));
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+}
+
+// A clone made after preload() shares the preloaded IOBufs: its streams read
+// them without touching the file, even after the original goes away.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreloadCloneSharesFile) {
+  constexpr uint64_t kFileSize = 100'000;
+  const auto content = makeContent(kFileSize);
+  auto readFile = std::make_shared<ChainedIOBufReadFile>(
+      content, /*segmentSize=*/1'000, /*zeroCopy=*/true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  input->preload();
+
+  auto clonedBase = input->clone();
+  auto* cloned = static_cast<DirectBufferedInput*>(clonedBase.get());
+  ASSERT_TRUE(cloned->preloaded());
+  const auto file = cloned->preloadedReadFile();
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->pread(0, 10), content.substr(0, 10));
+
+  auto stream = cloned->enqueue({2'500, 3'000}, nullptr);
+  std::string streamed;
+  while (auto next = getNext(*stream)) {
+    streamed += *next;
+  }
+  EXPECT_EQ(streamed, content.substr(2'500, 3'000));
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+
+  input.reset();
+  auto afterReset = cloned->enqueue({0, 100}, nullptr);
+  EXPECT_EQ(getNext(*afterReset), content.substr(0, 100));
+}
+
+// Without zero-copy reads, preload() copies into pool memory and has no
+// preloaded file.
+TEST_F(DirectBufferedInputTest, preloadWithoutZeroCopyHasNoReadFile) {
+  const auto content = makeContent(100'000);
+  auto readFile = std::make_shared<InMemoryReadFile>(content);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  ASSERT_FALSE(input->zeroCopyIOBufReads());
+  input->preload();
+  EXPECT_EQ(input->preloadedReadFile(), nullptr);
+  auto stream = input->enqueue({10, 100}, nullptr);
+  EXPECT_EQ(getNext(*stream), content.substr(10, 100));
+}
+
+folly::Singleton<BaseStatsReporter> testReporter([]() {
+  return new facebook::velox::test::TestReporter();
+});
+
+// Zero-copy reads export the bytes they keep, slices only and not the gaps
+// between them that the buffers also hold.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsRecordMetric) {
+  constexpr uint64_t kRegionSize = 10'000;
+  constexpr uint64_t kGap = 40'000;
+  auto reporter =
+      std::dynamic_pointer_cast<facebook::velox::test::TestReporter>(
+          folly::Singleton<BaseStatsReporter>::try_get());
+  ASSERT_NE(reporter, nullptr);
+  reporter->clear();
+  BaseStatsReporter::registered = true;
+  SCOPE_EXIT {
+    BaseStatsReporter::registered = false;
+  };
+
+  const auto content = makeContent(1 << 20);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  auto first = input->enqueue({0, kRegionSize}, nullptr);
+  auto second = input->enqueue({kRegionSize + kGap, kRegionSize}, nullptr);
+  input->load(LogType::TEST);
+  EXPECT_EQ(getNext(*first), content.substr(0, kRegionSize));
+  EXPECT_EQ(getNext(*second), content.substr(kRegionSize + kGap, kRegionSize));
+
+  EXPECT_EQ(
+      reporter->counterMap[std::string(kMetricZeroCopySegmentBytes)],
+      2 * kRegionSize);
 }
 
 } // namespace

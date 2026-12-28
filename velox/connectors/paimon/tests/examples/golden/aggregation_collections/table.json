@@ -1,0 +1,124 @@
+{
+  "schemaId" : 0,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "names",
+    "type" : "string",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "tags",
+    "type" : "string",
+    "fieldId" : {
+      "id" : 2
+    }
+  }, {
+    "name" : "items",
+    "type" : "array<int>",
+    "fieldId" : {
+      "id" : 3,
+      "children" : [ {
+        "id" : -1
+      } ]
+    }
+  }, {
+    "name" : "events",
+    "type" : "array<string>",
+    "fieldId" : {
+      "id" : 4,
+      "children" : [ {
+        "id" : -1
+      } ]
+    }
+  }, {
+    "name" : "attrs",
+    "type" : "map<string,int>",
+    "fieldId" : {
+      "id" : 5,
+      "children" : [ {
+        "id" : -1
+      }, {
+        "id" : -1
+      } ]
+    }
+  }, {
+    "name" : "latest",
+    "type" : "map<int,struct<v:string,ts:string>>",
+    "fieldId" : {
+      "id" : 6,
+      "children" : [ {
+        "id" : -1
+      }, {
+        "id" : -1,
+        "children" : [ {
+          "id" : 7
+        }, {
+          "id" : 8
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "orders",
+    "type" : "array<struct<k:int,v:string>>",
+    "fieldId" : {
+      "id" : 9,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 10
+        }, {
+          "id" : 11
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "profile",
+    "type" : "array<struct<k:int,a:string,b:int>>",
+    "fieldId" : {
+      "id" : 12,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 13
+        }, {
+          "id" : 14
+        }, {
+          "id" : 15
+        } ]
+      } ]
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "fields.items.aggregate-function" : "collect",
+    "write-only" : "true",
+    "fields.tags.ignore-retract" : "true",
+    "fields.latest.ignore-retract" : "true",
+    "manifest.format" : "parquet",
+    "fields.profile.ignore-retract" : "true",
+    "fields.names.aggregate-function" : "listagg",
+    "fields.orders.aggregate-function" : "nested_update",
+    "fields.items.distinct" : "true",
+    "fields.tags.distinct" : "true",
+    "bucket" : "1",
+    "fields.tags.list-agg-delimiter" : ";",
+    "fields.attrs.aggregate-function" : "merge_map",
+    "fields.names.ignore-retract" : "true",
+    "fields.events.aggregate-function" : "collect",
+    "fields.orders.count-limit" : "5",
+    "merge-engine" : "aggregation",
+    "fields.profile.aggregate-function" : "nested_partial_update",
+    "fields.latest.aggregate-function" : "merge_map_with_keytime",
+    "file.format" : "nimble",
+    "fields.profile.nested-key" : "k",
+    "fields.tags.aggregate-function" : "listagg",
+    "fields.orders.nested-key" : "k"
+  }
+}

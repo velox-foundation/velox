@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/expression/SpecialFormRegistry.h"
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/Re2Functions.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/lib/UpperLower.h"
@@ -22,7 +23,10 @@
 #include "velox/functions/sparksql/Base64Function.h"
 #include "velox/functions/sparksql/CharTypeWriteSideCheck.h"
 #include "velox/functions/sparksql/ConcatWs.h"
+#include "velox/functions/sparksql/Elt.h"
+#include "velox/functions/sparksql/EncodeFunction.h"
 #include "velox/functions/sparksql/FormatNumber.h"
+#include "velox/functions/sparksql/FormatString.h"
 #include "velox/functions/sparksql/InitcapFunction.h"
 #include "velox/functions/sparksql/LuhnCheckFunction.h"
 #include "velox/functions/sparksql/MaskFunction.h"
@@ -94,11 +98,10 @@ void registerStringFunctions(const std::string& prefix) {
   registerFunction<ContainsFunction, bool, Varchar, Varchar>(
       {prefix + "contains"});
   registerFunction<LocateFunction, int32_t, Varchar, Varchar, int32_t>(
-      {prefix + "locate"});
-  registerFunction<TrimSpaceFunction, Varchar, Varchar>(
-      {prefix + "trim", prefix + "btrim"});
-  registerFunction<TrimFunction, Varchar, Varchar, Varchar>(
-      {prefix + "trim", prefix + "btrim"});
+      prefixedNames(prefix, {"locate", "position"}));
+  const auto trimNames = prefixedNames(prefix, {"trim", "btrim"});
+  registerFunction<TrimSpaceFunction, Varchar, Varchar>(trimNames);
+  registerFunction<TrimFunction, Varchar, Varchar, Varchar>(trimNames);
   registerFunction<LTrimSpaceFunction, Varchar, Varchar>({prefix + "ltrim"});
   registerFunction<LTrimFunction, Varchar, Varchar, Varchar>(
       {prefix + "ltrim"});
@@ -115,7 +118,8 @@ void registerStringFunctions(const std::string& prefix) {
       {prefix + "replace"});
   registerFunction<FindInSetFunction, int32_t, Varchar, Varchar>(
       {prefix + "find_in_set"});
-  registerFunction<sparksql::ChrFunction, Varchar, int64_t>({prefix + "chr"});
+  registerFunction<sparksql::ChrFunction, Varchar, int64_t>(
+      prefixedNames(prefix, {"chr", "char"}));
   registerFunction<AsciiFunction, int32_t, Varchar>({prefix + "ascii"});
   registerFunction<sparksql::LPadFunction, Varchar, Varchar, int32_t, Varchar>(
       {prefix + "lpad"});
@@ -125,14 +129,15 @@ void registerStringFunctions(const std::string& prefix) {
       {prefix + "lpad"});
   registerFunction<sparksql::RPadFunction, Varchar, Varchar, int32_t>(
       {prefix + "rpad"});
+  const auto substringNames = prefixedNames(prefix, {"substring", "substr"});
   registerFunction<sparksql::SubstrFunction, Varchar, Varchar, int32_t>(
-      {prefix + "substring"});
+      substringNames);
   registerFunction<
       sparksql::SubstrFunction,
       Varchar,
       Varchar,
       int32_t,
-      int32_t>({prefix + "substring"});
+      int32_t>(substringNames);
   registerFunction<
       sparksql::OverlayVarcharFunction,
       Varchar,
@@ -155,14 +160,23 @@ void registerStringFunctions(const std::string& prefix) {
       Varchar>({prefix + "str_to_map"});
   registerFunction<sparksql::LeftFunction, Varchar, Varchar, int32_t>(
       {prefix + "left"});
+  registerFunction<sparksql::RightFunction, Varchar, Varchar, int32_t>(
+      {prefix + "right"});
   registerFunction<sparksql::BitLengthFunction, int32_t, Varchar>(
       {prefix + "bit_length"});
   registerFunction<sparksql::BitLengthFunction, int32_t, Varbinary>(
       {prefix + "bit_length"});
+  registerFunction<sparksql::OctetLengthFunction, int32_t, Varchar>(
+      {prefix + "octet_length"});
+  registerFunction<sparksql::OctetLengthFunction, int32_t, Varbinary>(
+      {prefix + "octet_length"});
   exec::registerStatefulVectorFunction(
       prefix + "instr", instrSignatures(), makeInstr);
   exec::registerStatefulVectorFunction(
-      prefix + "length", lengthSignatures(), makeLength);
+      prefixedNames(
+          prefix, {"length", "char_length", "character_length", "len"}),
+      lengthSignatures(),
+      makeLength);
   registerFunction<SubstringIndexFunction, Varchar, Varchar, Varchar, int32_t>(
       {prefix + "substring_index"});
   registerFunction<Empty2NullFunction, Varchar, Varchar>(
@@ -198,22 +212,30 @@ void registerStringFunctions(const std::string& prefix) {
   registerFunctionCallToSpecialForm(
       ConcatWsCallToSpecialForm::kConcatWs,
       std::make_unique<ConcatWsCallToSpecialForm>());
+  registerFunctionCallToSpecialForm(
+      FormatStringCallToSpecialForm::kFormatString,
+      std::make_unique<FormatStringCallToSpecialForm>());
+  registerFunctionCallToSpecialForm(
+      FormatStringCallToSpecialForm::kPrintf,
+      std::make_unique<FormatStringCallToSpecialForm>());
   registerFunction<LuhnCheckFunction, bool, Varchar>({prefix + "luhn_check"});
 
   using SparkUpperFunction = UpperLowerTemplateFunction<
       /*isLower=*/false,
       /*turkishCasing=*/true,
-      /*greekFinalSigma=*/true>;
+      /*greekFinalSigma=*/true,
+      /*fullCaseMapping=*/true>;
   using SparkLowerFunction = UpperLowerTemplateFunction<
       /*isLower=*/true,
       /*turkishCasing=*/true,
-      /*greekFinalSigma=*/true>;
+      /*greekFinalSigma=*/true,
+      /*fullCaseMapping=*/false>;
   exec::registerVectorFunction(
-      prefix + "upper",
+      prefixedNames(prefix, {"upper", "ucase"}),
       SparkUpperFunction::signatures(),
       std::make_unique<SparkUpperFunction>());
   exec::registerVectorFunction(
-      prefix + "lower",
+      prefixedNames(prefix, {"lower", "lcase"}),
       SparkLowerFunction::signatures(),
       std::make_unique<SparkLowerFunction>());
   registerFunction<ReadSidePaddingFunction, Varchar, Varchar, int32_t>(
@@ -229,6 +251,7 @@ void registerStringFunctions(const std::string& prefix) {
 
   registerFunction<Base64Function, Varchar, Varbinary>({prefix + "base64"});
   registerFunction<UnBase64Function, Varbinary, Varchar>({prefix + "unbase64"});
+  registerEncode(prefix + "encode");
 
   registerFunction<InitCapFunction, Varchar, Varchar>({prefix + "initcap"});
 
@@ -244,6 +267,12 @@ void registerStringFunctions(const std::string& prefix) {
       {prefix + "format_number"});
   registerFunction<FormatNumberFunction, Varchar, double, int32_t>(
       {prefix + "format_number"});
+
+  exec::registerStatefulVectorFunction(
+      prefix + "elt",
+      eltSignatures(),
+      makeElt,
+      exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build());
 
   registerToPrettyStringFunctions(prefix);
 }

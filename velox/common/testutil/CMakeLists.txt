@@ -14,6 +14,7 @@
 
 velox_add_library(
   velox_test_util
+  PageBeforeGuard.cpp
   ScopedTestTime.cpp
   TestValue.cpp
   RandomSeed.cpp
@@ -21,6 +22,7 @@ velox_add_library(
   TempDirectoryPath.cpp
   HEADERS
   OptionalEmpty.h
+  PageBeforeGuard.h
   RandomSeed.h
   ScopedTestTime.h
   TempDirectoryPath.h
@@ -28,7 +30,11 @@ velox_add_library(
   TestValue.h
 )
 
-velox_link_libraries(velox_test_util PUBLIC velox_exception Folly::folly PRIVATE glog::glog)
+velox_link_libraries(
+  velox_test_util
+  PUBLIC velox_exception Folly::folly Boost::filesystem
+  PRIVATE glog::glog
+)
 
 if(${VELOX_BUILD_TESTING})
   add_subdirectory(tests)

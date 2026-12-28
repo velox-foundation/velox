@@ -28,22 +28,6 @@ namespace facebook::velox::exec {
 // Probes a hash table made by HashBuild.
 class HashProbe : public Operator {
  public:
-  /// Runtime stat keys for hash probe.
-  /// Size of the bloom filter in bytes.
-  static constexpr std::string_view kBloomFilterSize = "bloomFilterSize";
-  /// Number of probe rows tested by the build-side Bloom filter locally.
-  static constexpr std::string_view kBloomFilterTestedRows =
-      "bloomFilterTestedRows";
-  /// Number of local Bloom-filter tests that required a hash table lookup.
-  static constexpr std::string_view kBloomFilterAcceptedRows =
-      "bloomFilterAcceptedRows";
-  /// Number of times local Bloom filter probing was bypassed after sampling.
-  static constexpr std::string_view kBloomFilterBypassed =
-      "bloomFilterBypassed";
-  /// Number of rows bypassed via dynamic filter replacement.
-  static constexpr std::string_view kReplacedWithDynamicFilterRows =
-      "replacedWithDynamicFilterRows";
-
   HashProbe(
       int32_t operatorId,
       DriverCtx* driverCtx,
@@ -140,12 +124,6 @@ class HashProbe : public Operator {
   bool isRunning() const;
   bool isWaitingForPeers() const;
 
-  // Returns true if all probe groups finished execution. If false, the join
-  // bridge will prepare reprocessing for the next execution group from the
-  // probe side. This is not a reliable signal, but rather a best effort signal.
-  // Applies only for mixed grouped execution mode.
-  bool allProbeGroupFinished() const;
-
   void pushdownDynamicFilters();
 
   // Uses build-side Bloom filters to remove rows from activeRows_ when a
@@ -157,6 +135,11 @@ class HashProbe : public Operator {
   // potentially spilling input or reading spilled input or recursively spill
   // the hash table.
   void asyncWaitForHashTable();
+
+  // Sets 'buildVectors_' if 'table' has few large rows and the output or the
+  // filter reads the build row of every match.  Returns false if another
+  // HashProbe is making them: sets 'future_' to wait for it.
+  bool setupBuildVectors(BaseHashTable& table);
 
   // Sets up 'filter_' and related members.
   void initializeFilter(
@@ -226,12 +209,6 @@ class HashProbe : public Operator {
   SelectivityVector evalFilterForNullAwareJoin(
       vector_size_t numRows,
       bool filterPropagateNulls);
-
-  // Prepares the hashers for probing with null keys.
-  // Initializes `nullKeyProbeHashers_` if empty, ensuring it has exactly one
-  // hasher. If the table's hash mode is `kHash`, creates and decodes a null
-  // input vector.
-  void prepareNullKeyProbeHashers();
 
   // Combine the selected probe-side rows with all or null-join-key (depending
   // on the iterator) build side rows and evaluate the filter.  Mark probe rows
@@ -351,6 +328,10 @@ class HashProbe : public Operator {
   /// Decode join key inputs and populate 'nonNullInputRows_'.
   void decodeAndDetectNonNullKeys();
 
+  // Returns whether null probe keys should be filtered when the in-memory
+  // table is empty.
+  bool filterNullKeysOnEmptyTable() const;
+
   // Invoked when there is no more input from either upstream task or spill
   // input. If there is remaining spilled data, then the last finished probe
   // operator is responsible for notifying the hash build operators to build the
@@ -397,14 +378,6 @@ class HashProbe : public Operator {
   std::optional<uint64_t> estimatedRowSize(
       const std::vector<vector_size_t>& varColumnsStats,
       uint64_t totalFixedColumnsBytes);
-
-  // Returns the aggregated column stats at 'columnIndex' of 'table_'. Returns
-  // nullopt if the column stats is not available.
-  //
-  // NOTE: The column stats is collected by default for hash join table but it
-  // could be invalidated in case of spilling. But we should never expect usage
-  // of an invalidated table as we always spill the entire table.
-  std::optional<RowColumn::Stats> columnStats(int32_t columnIndex) const;
 
   // TODO: Define batch size as bytes based on RowContainer row sizes.
   const vector_size_t outputBatchSize_;
@@ -464,8 +437,6 @@ class HashProbe : public Operator {
   // Channel of probe keys in 'input_'.
   std::vector<column_index_t> keyChannels_;
 
-  folly::F14FastSet<column_index_t> dynamicFiltersProducedOnChannels_;
-
   // Build-side Bloom filter bypass configuration, state, and metrics.
   const int32_t bypassBloomFilterMinRows_;
   const int32_t bypassBloomFilterMinPct_;
@@ -484,6 +455,11 @@ class HashProbe : public Operator {
   // Current working hash table that is shared between other HashProbes in other
   // Drivers of the same pipeline.
   std::shared_ptr<BaseHashTable> table_;
+
+  // Columns of 'table_' extracted for all its rows if it has few large rows.
+  // The output and the filter input wrap them in dictionaries instead of
+  // copying the values out of 'table_'.  Shared by the HashProbes of 'table_'.
+  std::shared_ptr<const HashJoinBridge::BuildVectors> buildVectors_;
 
   // Indicates whether there was no input. Used for right semi join project.
   bool noInput_{true};
@@ -786,12 +762,6 @@ class HashProbe : public Operator {
 
   // The spilled probe partitions remaining to restore.
   SpillPartitionSet inputSpillPartitionSet_;
-
-  // VectorHashers used for listing rows with null keys.
-  std::vector<std::unique_ptr<VectorHasher>> nullKeyProbeHashers_;
-
-  // Input vector used for listing rows with null keys.
-  VectorPtr nullKeyProbeInput_;
 
   // The index of the row container in the current hash table that this hash
   // probe oprator is processing to output build-side rows.

@@ -935,8 +935,11 @@ TEST_F(BinaryFunctionsTest, rpad) {
   EXPECT_EQ(rpad("1234", 14, "4524"), ("12344524452445"));
   EXPECT_EQ(rpad("1234", 6, "4524"), ("123445"));
   EXPECT_EQ(rpad("23", 0, "4524"), (""));
-  EXPECT_EQ(rpad("∆", 2, "˚"), ("∆˚"));
-  EXPECT_EQ(rpad("©", 4, "£"), ("©£££"));
+  // Sizes count bytes: '∆' is 3 bytes, '©' and '£' are 2 bytes each.
+  EXPECT_EQ(rpad("∆", 2, "˚"), "\xE2\x88");
+  EXPECT_EQ(rpad("©", 4, "£"), "©£");
+  EXPECT_EQ(rpad("1", 4, "£"), "1\xC2\xA3\xC2");
+  EXPECT_EQ(rpad("\x01", 3, "\x80"), "\x01\x80\x80");
   EXPECT_EQ(rpad("1234", 2, "4524"), ("12"));
   EXPECT_EQ(rpad(std::nullopt, 0, std::nullopt), std::nullopt);
   VELOX_ASSERT_USER_THROW(
@@ -963,8 +966,11 @@ TEST_F(BinaryFunctionsTest, lpad) {
   EXPECT_EQ(
       lpad("1234567890", 30, "44445555666677778888"),
       ("444455556666777788881234567890"));
-  EXPECT_EQ(lpad("∆", 2, "˚"), ("˚∆"));
-  EXPECT_EQ(lpad("©", 4, "£"), ("£££©"));
+  // Sizes count bytes: '∆' is 3 bytes, '©' and '£' are 2 bytes each.
+  EXPECT_EQ(lpad("∆", 2, "˚"), "\xE2\x88");
+  EXPECT_EQ(lpad("©", 4, "£"), "£©");
+  EXPECT_EQ(lpad("1", 4, "£"), std::string("\xC2\xA3\xC2") + "1");
+  EXPECT_EQ(lpad("\x01", 3, "\x80"), "\x80\x80\x01");
   EXPECT_EQ(lpad("1234", 14, "4524"), ("45244524451234"));
   EXPECT_EQ(lpad("1234", 6, "4524"), ("451234"));
   EXPECT_EQ(lpad("1234", 0, "4524"), (""));
@@ -986,6 +992,31 @@ TEST_F(BinaryFunctionsTest, murmur3X64128) {
       murmur3_x64_128("hashme"), hexToDec("93192FE805BE23041C8318F67EC4F2BC"));
 
   EXPECT_EQ(murmur3_x64_128(std::nullopt), std::nullopt);
+}
+
+TEST_F(BinaryFunctionsTest, toBase32) {
+  const auto toBase32 = [&](std::optional<std::string> value) {
+    return evaluateOnce<std::string>(
+        "to_base32(cast(c0 as varbinary))", std::move(value));
+  };
+  const auto fromHex = [&](std::optional<std::string> value) {
+    return evaluateOnce<std::string>("from_hex(c0)", std::move(value));
+  };
+
+  EXPECT_EQ(std::nullopt, toBase32(std::nullopt));
+  EXPECT_EQ("", toBase32(""));
+  // RFC 4648 test vectors.
+  EXPECT_EQ("MY======", toBase32("f"));
+  EXPECT_EQ("MZXQ====", toBase32("fo"));
+  EXPECT_EQ("MZXW6===", toBase32("foo"));
+  EXPECT_EQ("MZXW6YQ=", toBase32("foob"));
+  EXPECT_EQ("MZXW6YTB", toBase32("fooba"));
+  EXPECT_EQ("MZXW6YTBOI======", toBase32("foobar"));
+  EXPECT_EQ("NBSWY3DPEB3W64TMMQ======", toBase32("hello world"));
+  EXPECT_EQ(
+      "JBSWY3DPEBLW64TMMQQGM4TPNUQFMZLMN54CC===",
+      toBase32("Hello World from Velox!"));
+  EXPECT_EQ("75H36UA=", toBase32(fromHex("FF4FBF50")));
 }
 
 TEST_F(BinaryFunctionsTest, fromBase32) {

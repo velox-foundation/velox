@@ -17,11 +17,14 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfJoin.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
+#include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/Exceptions.h"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 
 #include <optional>
@@ -31,7 +34,7 @@ namespace facebook::velox::cudf_velox {
 namespace {
 
 void scatterGatheredColumns(
-    const std::vector<exec::IdentityProjection>& projections,
+    const std::vector<IdentityProjection>& projections,
     std::vector<std::unique_ptr<cudf::column>>& outCols,
     std::vector<std::unique_ptr<cudf::column>>& gatheredCols) {
   VELOX_CHECK_EQ(gatheredCols.size(), projections.size());
@@ -44,7 +47,7 @@ void scatterGatheredColumns(
 }
 
 void scatterInputColumns(
-    const std::vector<exec::IdentityProjection>& projections,
+    const std::vector<IdentityProjection>& projections,
     std::vector<std::unique_ptr<cudf::column>>& outCols,
     std::vector<std::unique_ptr<cudf::column>>& inputCols,
     std::size_t srcOffset) {
@@ -61,18 +64,17 @@ void scatterInputColumns(
 }
 
 void fillNullColumns(
-    const std::vector<exec::IdentityProjection>& projections,
+    const std::vector<IdentityProjection>& projections,
     const RowTypePtr& inputType,
     std::vector<std::unique_ptr<cudf::column>>& outCols,
     cudf::size_type numRows,
     cuda::stream_ref stream) {
   for (const auto& proj : projections) {
-    auto cudfDataType =
-        veloxToCudfDataType(inputType->childAt(proj.inputChannel));
-    auto nullScalar = cudf::make_default_constructed_scalar(
-        cudfDataType, stream, get_temp_mr());
-    outCols[proj.outputChannel] = cudf::make_column_from_scalar(
-        *nullScalar, numRows, stream, get_output_mr());
+    outCols[proj.outputChannel] = makeAllNullColumn(
+        inputType->childAt(proj.inputChannel),
+        numRows,
+        stream,
+        get_output_mr());
   }
 }
 
@@ -154,6 +156,36 @@ void CudfJoinOutputLayout::scatterBuildInputColumns(
   scatterInputColumns(buildProjections_, outCols, inputCols, srcOffset);
 }
 
+std::vector<std::unique_ptr<cudf::column>>
+CudfJoinOutputLayout::gatherOutputColumns(
+    cudf::table_view probeView,
+    cudf::column_view probeIndices,
+    cudf::table_view buildView,
+    cudf::column_view buildIndices,
+    std::size_t numOutputColumns,
+    cudf::out_of_bounds_policy oobPolicy,
+    cuda::stream_ref stream) const {
+  auto probeResult = cudf::gather(
+      probeView.select(probeColumnIndices_),
+      probeIndices,
+      oobPolicy,
+      stream,
+      withTempMr(get_output_mr()));
+  auto buildResult = cudf::gather(
+      buildView.select(buildColumnIndices_),
+      buildIndices,
+      oobPolicy,
+      stream,
+      withTempMr(get_output_mr()));
+
+  std::vector<std::unique_ptr<cudf::column>> outCols(numOutputColumns);
+  auto probeCols = probeResult->release();
+  auto buildCols = buildResult->release();
+  scatterGatheredProbeColumns(outCols, probeCols);
+  scatterGatheredBuildColumns(outCols, buildCols);
+  return outCols;
+}
+
 void CudfJoinOutputLayout::fillNullProbeColumns(
     std::vector<std::unique_ptr<cudf::column>>& outCols,
     cudf::size_type numRows,
@@ -184,6 +216,19 @@ cudf::table_view makeExtendedTableView(
     allViews.push_back(asView(column));
   }
   return cudf::table_view(allViews);
+}
+
+RowVectorPtr makeJoinOutput(
+    memory::MemoryPool* pool,
+    const RowTypePtr& outputType,
+    vector_size_t size,
+    std::unique_ptr<cudf::table> table,
+    cuda::stream_ref stream) {
+  if (size == 0) {
+    return nullptr;
+  }
+  return std::make_shared<CudfVector>(
+      pool, outputType, size, std::move(table), stream);
 }
 
 } // namespace facebook::velox::cudf_velox

@@ -359,6 +359,11 @@ class MultiMapAggAggregate : public exec::Aggregate {
     return false;
   }
 
+  bool isReducing() const override {
+    // Retains every input value.
+    return false;
+  }
+
   int32_t accumulatorFixedWidthSize() const override {
     return sizeof(AccumulatorType);
   }
@@ -403,6 +408,7 @@ class MultiMapAggAggregate : public exec::Aggregate {
     rows.applyToSelected([&](vector_size_t row) {
       if (!decodedMaps_.isNullAt(row)) {
         auto* group = groups[row];
+        auto tracker = trackRowSize(group);
         auto accumulator = value<AccumulatorType>(group);
         clearNull(group);
         auto decodedRow = decodedMaps_.index(row);
@@ -463,6 +469,7 @@ class MultiMapAggAggregate : public exec::Aggregate {
     auto accumulator = value<AccumulatorType>(group);
 
     VELOX_CHECK_NOT_NULL(mapVector);
+    auto tracker = trackRowSize(group);
     rows.applyToSelected([&](vector_size_t row) {
       if (!decodedMaps_.isNullAt(row)) {
         clearNull(group);

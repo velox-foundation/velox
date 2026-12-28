@@ -17,6 +17,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -27,12 +28,26 @@ using namespace facebook::velox::exec;
 using namespace facebook::velox::core;
 
 namespace facebook::velox::ucx_exchange {
+namespace {
+
+std::unordered_map<std::string, std::string> outputBufferConfig(
+    std::optional<uint64_t> maxOutputBufferBytes) {
+  std::unordered_map<std::string, std::string> configSettings;
+  if (maxOutputBufferBytes.has_value()) {
+    configSettings.emplace(
+        velox::core::QueryConfig::kMaxOutputBufferSize,
+        std::to_string(*maxOutputBufferBytes));
+  }
+  return configSettings;
+}
+
+} // namespace
 
 std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
     std::shared_ptr<memory::MemoryPool> pool,
     RowTypePtr rowType,
-    uint64_t kMaxOutputBufferSize) {
+    std::optional<uint64_t> maxOutputBufferBytes) {
   VLOG(3) << "Testing SourceTask";
   const size_t vectorSize = 10;
 
@@ -58,9 +73,7 @@ std::shared_ptr<Task> createSourceTask(
       std::make_shared<folly::CPUThreadPoolExecutor>(
           std::thread::hardware_concurrency()));
 
-  std::unordered_map<std::string, std::string> configSettings{
-      {velox::core::QueryConfig::kMaxOutputBufferSize,
-       std::to_string(kMaxOutputBufferSize)}};
+  auto configSettings = outputBufferConfig(maxOutputBufferBytes);
 
   auto queryCtx = core::QueryCtx::create(
       executor.get(), core::QueryConfig(std::move(configSettings)));
@@ -80,12 +93,13 @@ std::shared_ptr<facebook::velox::exec::Task> createExchangeTask(
     facebook::velox::RowTypePtr rowType,
     int partitionId,
     core::PlanNodeId& exchangeNodeId) {
-  auto planFragment =
-      exec::test::PlanBuilder()
-          .exchange(
-              rowType, VectorSerde::kindName(VectorSerde::Kind::kCompactRow))
-          .capturePlanNodeId(exchangeNodeId)
-          .planFragment();
+  auto planFragment = exec::test::PlanBuilder()
+                          .setShuffleOptions(
+                              {.serdeKind = VectorSerde::kindName(
+                                   VectorSerde::Kind::kCompactRow)})
+                          .exchange(rowType)
+                          .capturePlanNodeId(exchangeNodeId)
+                          .planFragment();
 
   std::unordered_map<std::string, std::string> configSettings;
   auto queryCtx = core::QueryCtx::create(
@@ -106,7 +120,7 @@ std::shared_ptr<Task> createPartitionedOutputTask(
     RowTypePtr rowType,
     int numPartitions,
     const std::vector<std::string>& partitionKeys,
-    uint64_t kMaxOutputBufferSize,
+    std::optional<uint64_t> maxOutputBufferBytes,
     const std::unordered_map<std::string, std::string>& extraConfig,
     bool replicateNullsAndAny) {
   VLOG(3) << "Creating PartitionedOutput task with " << numPartitions
@@ -136,9 +150,7 @@ std::shared_ptr<Task> createPartitionedOutputTask(
       std::make_shared<folly::CPUThreadPoolExecutor>(
           std::thread::hardware_concurrency()));
 
-  std::unordered_map<std::string, std::string> configSettings{
-      {velox::core::QueryConfig::kMaxOutputBufferSize,
-       std::to_string(kMaxOutputBufferSize)}};
+  auto configSettings = outputBufferConfig(maxOutputBufferBytes);
   configSettings.insert(extraConfig.begin(), extraConfig.end());
 
   auto queryCtx = core::QueryCtx::create(
@@ -204,7 +216,11 @@ std::unique_ptr<cudf::column> make_numeric_column_from_vector(
       cudf::data_type{cudf::type_to_id<T>()}, // e.g. cudf::type_id::FLOAT64
       num_rows,
       std::move(data),
-      rmm::device_buffer{}, // no null mask
+      cudf::create_null_mask(
+          0,
+          cudf::mask_state::UNALLOCATED,
+          stream,
+          cudf::memory_resources{mr, mr}), // no null mask
       0); // no nulls
 }
 
@@ -271,7 +287,13 @@ std::unique_ptr<cudf::column> make_strings_column_from_host(
       std::move(offsets_col),
       std::move(chars_buffer),
       0, // null_count
-      rmm::device_buffer{}); // null mask
+      cudf::create_null_mask(
+          0,
+          cudf::mask_state::UNALLOCATED,
+          cudf::get_default_stream(),
+          cudf::memory_resources{
+              cudf::get_current_device_resource_ref(),
+              cudf::get_current_device_resource_ref()})); // null mask
 }
 
 std::unique_ptr<cudf::table> makeTable(

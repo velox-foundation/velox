@@ -1,0 +1,33 @@
+{
+  "schemaId" : 0,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "small",
+    "type" : "binary",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "large",
+    "type" : "binary",
+    "fieldId" : {
+      "id" : 2
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "fields.large.aggregate-function" : "rbm64",
+    "merge-engine" : "aggregation",
+    "fields.small.aggregate-function" : "rbm32",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "nimble"
+  }
+}

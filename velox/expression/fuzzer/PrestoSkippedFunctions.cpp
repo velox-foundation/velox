@@ -65,6 +65,31 @@ const std::unordered_set<std::string>& prestoSkippedFunctions() {
       "plus(timestamp,interval year to month) -> timestamp",
       "plus(interval year to month,timestamp) -> timestamp",
       "minus(timestamp,interval year to month) -> timestamp",
+      // Zone overloads that Presto Java does not have yet.
+      "date(timestamp with time zone,varchar) -> date",
+      "hour(timestamp with time zone,varchar) -> bigint",
+      "date_trunc(varchar,timestamp with time zone,varchar) -> timestamp with time zone",
+      "year(timestamp with time zone,varchar) -> bigint",
+      "quarter(timestamp with time zone,varchar) -> bigint",
+      "month(timestamp with time zone,varchar) -> bigint",
+      "week(timestamp with time zone,varchar) -> bigint",
+      "week_of_year(timestamp with time zone,varchar) -> bigint",
+      "year_of_week(timestamp with time zone,varchar) -> bigint",
+      "yow(timestamp with time zone,varchar) -> bigint",
+      "day(timestamp with time zone,varchar) -> bigint",
+      "day_of_month(timestamp with time zone,varchar) -> bigint",
+      "day_of_week(timestamp with time zone,varchar) -> bigint",
+      "dow(timestamp with time zone,varchar) -> bigint",
+      "day_of_year(timestamp with time zone,varchar) -> bigint",
+      "doy(timestamp with time zone,varchar) -> bigint",
+      "minute(timestamp with time zone,varchar) -> bigint",
+      "second(timestamp with time zone,varchar) -> bigint",
+      "timezone_hour(timestamp with time zone,varchar) -> bigint",
+      "timezone_minute(timestamp with time zone,varchar) -> bigint",
+      "last_day_of_month(timestamp with time zone,varchar) -> date",
+      "to_iso8601(timestamp with time zone,varchar) -> varchar",
+      "date_add(varchar,bigint,timestamp with time zone,varchar) -> timestamp with time zone",
+      "date_diff(varchar,timestamp with time zone,timestamp with time zone,varchar) -> bigint",
       // https://github.com/facebookincubator/velox/issues/8438#issuecomment-1907234044
       "regexp_extract",
       "regexp_extract_all",
@@ -81,8 +106,6 @@ const std::unordered_set<std::string>& prestoSkippedFunctions() {
       // it hits integer overflows when the arguments are very large.
       // https://github.com/facebookincubator/velox/issues/11802
       "inverse_beta_cdf",
-      // https://github.com/facebookincubator/velox/issues/13047
-      "inverse_poisson_cdf",
       "map_subset", // https://github.com/facebookincubator/velox/issues/12654
       // JSON not supported, Real doesn't match exactly, etc.
       "array_join(array(json),varchar) -> varchar",
@@ -200,7 +223,6 @@ const std::unordered_set<std::string>& prestoSkippedFunctionsSOT() {
       "map_update", // Velox-only function, not available in Presto
       "map_trim_values", // Velox-only function, not available in Presto
       "map_subset_key_in_range", // Velox-only function, not available in Presto
-      "at_timezone_convert", // Velox-only function, not available in Presto
       "noisy_empty_approx_set_sfm", // non-deterministic because of privacy.
       // https://github.com/facebookincubator/velox/issues/11034
       "cast(real) -> varchar",
@@ -239,7 +261,7 @@ const std::unordered_set<std::string>& prestoSkippedFunctionsSOT() {
       "substr", // https://github.com/facebookincubator/velox/issues/10660
       "cauchy_cdf", // https://github.com/facebookincubator/velox/issues/10976
       "covar_pop", // https://github.com/facebookincubator/velox/issues/10627
-      "lpad", // https://github.com/facebookincubator/velox/issues/10757
+      "lpad", // https://github.com/prestodb/presto/issues/28697
       "format_datetime", // https://github.com/facebookincubator/velox/issues/10779
       "inverse_cauchy_cdf", // https://github.com/facebookincubator/velox/issues/10840
       "array_position", // https://github.com/facebookincubator/velox/issues/10580
@@ -249,7 +271,7 @@ const std::unordered_set<std::string>& prestoSkippedFunctionsSOT() {
       "log2", // https://github.com/facebookincubator/velox/issues/12338
       "bitwise_right_shift", // https://github.com/facebookincubator/velox/issues/12339
       "word_stem", // https://github.com/facebookincubator/velox/issues/12341
-      "rpad", // https://github.com/facebookincubator/velox/issues/12343
+      "rpad", // https://github.com/prestodb/presto/issues/28697
       "to_ieee754_32", // https://github.com/facebookincubator/velox/issues/12345
       "beta_cdf", // https://github.com/facebookincubator/velox/issues/12346
       "wilson_interval_upper", // https://github.com/facebookincubator/velox/issues/12347
@@ -295,7 +317,6 @@ const std::unordered_set<std::string>& prestoSkippedFunctionsSOT() {
       "subscript", // https://github.com/facebookincubator/velox/issues/12959
       "reduce", // T220595632
       "inverse_binomial_cdf", // https://github.com/facebookincubator/velox/issues/12981
-      "inverse_poisson_cdf", // https://github.com/facebookincubator/velox/issues/12982
       // https://github.com/facebookincubator/velox/issues/13002
       "ceiling",
       "ceil",

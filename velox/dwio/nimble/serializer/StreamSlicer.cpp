@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 
 #include "folly/ScopeGuard.h"
@@ -47,6 +48,8 @@ SerializationVersion getInputVersion(std::string_view input) {
   // slice actually is, so reject the input rather than mislabel it.
   // TODO: Accept kTablet again and emit kTablet with the chunk-header flag
   // cleared once that flag exists.
+  //
+  // kBlob input is not supported yet.
   NIMBLE_CHECK(
       version == SerializationVersion::kSerialization ||
           version == SerializationVersion::kProjection,
@@ -157,19 +160,35 @@ uint32_t maxStreamOffset(const Type& type) {
       }
       return offset;
     }
-    case Kind::HybridFlatMap:
-      NIMBLE_UNSUPPORTED("Stream slicing does not support hybrid FlatMap.");
+    case Kind::HybridFlatMap: {
+      const auto& hybridFlatMap = type.asHybridFlatMap();
+      uint32_t offset = maxStreamOffset(hybridFlatMap.nullsDescriptor());
+      for (size_t i = 0; i < hybridFlatMap.groupCount(); ++i) {
+        const auto& group = hybridFlatMap.groupAt(i);
+        offset = std::max(
+            {offset,
+             maxStreamOffset(group.keyPresenceDescriptor),
+             maxStreamOffset(group.inMapDescriptor),
+             maxStreamOffset(*group.valueType)});
+      }
+      return offset;
+    }
     case Kind::ArrayWithOffsets:
       return std::max(
           {maxStreamOffset(type.asArrayWithOffsets().offsetsDescriptor()),
            maxStreamOffset(type.asArrayWithOffsets().lengthsDescriptor()),
            maxStreamOffset(*type.asArrayWithOffsets().elements())});
-    case Kind::SlidingWindowMap:
+    case Kind::SlidingWindowArray:
       return std::max(
-          {maxStreamOffset(type.asSlidingWindowMap().offsetsDescriptor()),
-           maxStreamOffset(type.asSlidingWindowMap().lengthsDescriptor()),
-           maxStreamOffset(*type.asSlidingWindowMap().keys()),
-           maxStreamOffset(*type.asSlidingWindowMap().values())});
+          {maxStreamOffset(type.asSlidingWindowArray().offsetsDescriptor()),
+           maxStreamOffset(type.asSlidingWindowArray().lengthsDescriptor()),
+           maxStreamOffset(*type.asSlidingWindowArray().elements())});
+    case Kind::MapWithOffsets:
+      return std::max(
+          {maxStreamOffset(type.asMapWithOffsets().offsetsDescriptor()),
+           maxStreamOffset(type.asMapWithOffsets().lengthsDescriptor()),
+           maxStreamOffset(*type.asMapWithOffsets().keys()),
+           maxStreamOffset(*type.asMapWithOffsets().values())});
   }
   NIMBLE_UNREACHABLE("Unsupported type kind: {}.", toString(type.kind()));
 }
@@ -340,7 +359,7 @@ folly::IOBuf StreamSlicer::slice(
   const auto flagsOffset = writeSerializationHeader(
       headerBuffer_, SerializationVersion::kProjection, length);
   headerBuffer_[flagsOffset] = static_cast<char>(detail::makeFlagsByte(
-      slicedStreams.requiresNullBarrier,
+      slicedStreams.requiredBarrier,
       parser.streamEncodingUsesVarintRowCount(),
       /*streamHasChunkHeader=*/false));
 
@@ -456,14 +475,17 @@ void StreamSlicer::sliceType(
             outputBuffer,
             encodingOptions);
       }
-      sliceDescriptor(
-          timestamp.nanosDescriptor(),
-          nanosRange,
-          inputStreams,
-          /*isRowOrFlatMapNullStream=*/false,
-          outputStreams,
-          outputBuffer,
-          encodingOptions);
+      // A range of null rows has no nanoseconds to slice.
+      if (nanosRange.length > 0) {
+        sliceDescriptor(
+            timestamp.nanosDescriptor(),
+            nanosRange,
+            inputStreams,
+            /*isRowOrFlatMapNullStream=*/false,
+            outputStreams,
+            outputBuffer,
+            encodingOptions);
+      }
       return;
     }
     case Kind::Row: {
@@ -576,6 +598,10 @@ void StreamSlicer::sliceType(
             outputBuffer,
             encodingOptions);
       }
+      // A range of null maps has no keys to slice.
+      if (mapRange.length == 0) {
+        return;
+      }
       for (size_t i = 0; i < flatMap.childrenCount(); ++i) {
         const auto& inMapDescriptor = flatMap.inMapDescriptorAt(i);
         const auto childHasInMap = hasStream(inputStreams, inMapDescriptor);
@@ -611,7 +637,8 @@ void StreamSlicer::sliceType(
       return;
     }
     case Kind::HybridFlatMap:
-      NIMBLE_UNSUPPORTED("Stream slicing does not support hybrid FlatMap.");
+      NIMBLE_UNSUPPORTED(
+          "StreamSlicer cannot row-slice key-major Hybrid FlatMap streams.");
     default:
       NIMBLE_UNSUPPORTED(
           "StreamSlicer does not support slicing {} yet", type.kind());
@@ -642,12 +669,11 @@ void StreamSlicer::sliceDescriptor(
   outputStreams.streams[descriptor.offset()] = sliced;
   if (isRowOrFlatMapNullStream) {
     NIMBLE_CHECK(!sliced.empty(), "Sliced null stream must not be empty");
-    outputStreams.requiresNullBarrier |=
-        countTrue(
-            sliced,
-            {.offset = 0, .length = range.length},
-            outputBuffer,
-            encodingOptions) < range.length;
+    outputStreams.requiredBarrier |= countTrue(
+                                         sliced,
+                                         {.offset = 0, .length = range.length},
+                                         outputBuffer,
+                                         encodingOptions) < range.length;
   }
 }
 
@@ -780,11 +806,46 @@ StreamSlicer::Range StreamSlicer::offsetsRange(
     Range range,
     const Encoding::Options& encodingOptions) const {
   NIMBLE_CHECK_GT(range.length, 0, "Offsets range length must be positive");
-  auto encoding = createEncoding(encoded, pool_, encodingOptions);
-  NIMBLE_CHECK_EQ(
-      encoding->dataType(), DataType::Uint32, "Expected a uint32 stream");
   const auto count = range.offset + range.length;
-  NIMBLE_CHECK_LE(count, encoding->rowCount());
+  NIMBLE_CHECK_EQ(
+      EncodingPrefix::dataType(encoded),
+      DataType::Uint32,
+      "Expected a uint32 stream");
+  NIMBLE_CHECK_LE(
+      count,
+      EncodingPrefix::readRowCount(encoded, encodingOptions.useVarintRowCount));
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  switch (EncodingPrefix::encodingType(encoded)) {
+    case EncodingType::Constant: {
+      const char* pos = encoded.data() +
+          EncodingPrefix::prefixSize(
+                            encoded, encodingOptions.useVarintRowCount);
+      const uint64_t value = encoding::read<uint32_t>(pos);
+      NIMBLE_CHECK_FILE_LE(
+          value * count,
+          std::numeric_limits<uint32_t>::max(),
+          "Array or map lengths overflow uint32_t.");
+      return {
+          .offset = static_cast<uint32_t>(value * range.offset),
+          .length = static_cast<uint32_t>(value * range.length),
+      };
+    }
+    case EncodingType::RLE: {
+      const auto sums = RLEEncoding<uint32_t>::sumRange(
+          encoded, range.offset, range.length, encodingOptions, pool_);
+      NIMBLE_CHECK_FILE_LE(
+          sums.sumBeforeRange + sums.sumInRange,
+          std::numeric_limits<uint32_t>::max(),
+          "Array or map lengths overflow uint32_t.");
+      return {
+          .offset = static_cast<uint32_t>(sums.sumBeforeRange),
+          .length = static_cast<uint32_t>(sums.sumInRange),
+      };
+    }
+    default:
+      break;
+  }
+  auto encoding = createEncoding(encoded, pool_, encodingOptions);
   ScopedVector<uint32_t> values{count, pool_, encodingOptions.bufferPool};
   encoding->materialize(count, values.data());
 

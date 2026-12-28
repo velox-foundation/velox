@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 #include "velox/expression/SignatureBinder.h"
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
+#include <locale>
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/types/BigintEnumRegistration.h"
@@ -1035,6 +1037,15 @@ TEST(SignatureBinderTest, opaqueCustomType) {
     testSignatureBinder(signature, {VARCHAR(), opaqueType, DOUBLE()}, REAL());
   }
 
+  // The opaque type's name is lower case. A signature can spell it in any case.
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .returnType("My_Custom_Opaque")
+                         .argumentType("My_Custom_Opaque")
+                         .build();
+    testSignatureBinder(signature, {opaqueType}, opaqueType);
+  }
+
   // To make it more idiomatic for Velox's coding standards, one could also
   // define this helper function somewhere:
   auto MY_CUSTOM_OPAQUE = []() -> TypePtr { return MyOpaqueRegister::get(); };
@@ -1284,6 +1295,222 @@ TEST(SignatureBinderTest, coercions) {
         {SMALLINT(), INTEGER(), BIGINT(), INTEGER(), INTEGER()},
         /*allowCoercion*/ true);
   }
+}
+
+// Type names match regardless of capitalization. Variable names do not.
+TEST(SignatureBinderTest, capitalization) {
+  registerTimestampWithTimeZoneType();
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .returnType("Array(Integer)")
+                         .argumentType("BIGINT")
+                         .argumentType("Timestamp With Time Zone")
+                         .build();
+    ASSERT_EQ(
+        signature->toString(),
+        "(BIGINT,Timestamp With Time Zone) -> array(Integer)");
+    testNoCoercions(
+        signature, {BIGINT(), TIMESTAMP_WITH_TIME_ZONE()}, ARRAY(INTEGER()));
+    testCoercions(
+        signature,
+        {INTEGER(), TIMESTAMP_WITH_TIME_ZONE()},
+        {BIGINT(), nullptr},
+        ARRAY(INTEGER()));
+    assertCannotBind(
+        signature,
+        {VARCHAR(), TIMESTAMP_WITH_TIME_ZONE()},
+        /*allowCoercion=*/true);
+  }
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .integerVariable("p")
+                         .integerVariable("s")
+                         .returnType("Decimal(p, s)")
+                         .argumentType("DECIMAL(p, s)")
+                         .argumentType("decimal(p, s)")
+                         .build();
+    testNoCoercions(
+        signature, {DECIMAL(10, 2), DECIMAL(10, 2)}, DECIMAL(10, 2));
+    testCoercions(
+        signature,
+        {DECIMAL(10, 2), INTEGER()},
+        {DECIMAL(12, 2), DECIMAL(12, 2)},
+        DECIMAL(12, 2));
+    testCoercions(
+        signature,
+        {DECIMAL(10, 2), DECIMAL(10, 8)},
+        {DECIMAL(16, 8), DECIMAL(16, 8)},
+        DECIMAL(16, 8));
+  }
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .typeVariable("T")
+                         .returnType("Array(T)")
+                         .argumentType("MAP(VARCHAR, T)")
+                         .build();
+    testNoCoercions(signature, {MAP(VARCHAR(), DOUBLE())}, ARRAY(DOUBLE()));
+  }
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .returnType("boolean")
+                         .argumentType("Array(Bigint)")
+                         .build();
+    testCoercions(signature, {ARRAY(INTEGER())}, {ARRAY(BIGINT())}, BOOLEAN());
+  }
+
+  VELOX_ASSERT_THROW(
+      exec::FunctionSignatureBuilder()
+          .typeVariable("T")
+          .returnType("t")
+          .argumentType("T")
+          .build(),
+      "Type doesn't exist: 'T'");
+  VELOX_ASSERT_THROW(
+      exec::FunctionSignatureBuilder()
+          .integerVariable("p")
+          .integerVariable("s")
+          .returnType("boolean")
+          .argumentType("decimal(P, s)")
+          .build(),
+      "Type doesn't exist: 'P'");
+}
+
+// Matching type names ignores the global locale, whose case mapping may not be
+// ASCII. This one upper-cases 'i' to a non-ASCII byte, as single-byte Turkish
+// locales do.
+TEST(SignatureBinderTest, capitalizationIgnoresLocale) {
+  class DottedCapitalI : public std::ctype<char> {
+   protected:
+    char do_toupper(char character) const override {
+      return character == 'i' ? '\xDD'
+                              : std::ctype<char>::do_toupper(character);
+    }
+
+    const char* do_toupper(char* begin, const char* end) const override {
+      for (; begin < end; ++begin) {
+        *begin = do_toupper(*begin);
+      }
+      return end;
+    }
+  };
+
+  const auto previous = std::locale::global(
+      std::locale(std::locale::classic(), new DottedCapitalI));
+  auto restoreLocale = folly::makeGuard([&] { std::locale::global(previous); });
+
+  struct Tuple {};
+  static constexpr char kName[] = "signature_binder_test_opaque";
+  using Register = OpaqueCustomTypeRegister<Tuple, kName>;
+  Register::registerType();
+  auto unregister = folly::makeGuard([] { Register::unregisterType(); });
+
+  auto signature = exec::FunctionSignatureBuilder()
+                       .returnType("bigint")
+                       .argumentType("Signature_Binder_Test_Opaque")
+                       .build();
+  testSignatureBinder(signature, {Register::get()}, BIGINT());
+}
+
+// An integer argument of a DECIMAL(p, s) parameter binds p and s from the
+// DECIMAL its coercion rule targets.
+TEST(SignatureBinderTest, integerToDecimalCoercions) {
+  auto signature = exec::FunctionSignatureBuilder()
+                       .integerVariable("a_precision")
+                       .integerVariable("a_scale")
+                       .integerVariable("b_precision")
+                       .integerVariable("b_scale")
+                       .returnType("decimal(a_precision, a_scale)")
+                       .argumentType("decimal(a_precision, a_scale)")
+                       .argumentType("decimal(b_precision, b_scale)")
+                       .build();
+
+  testCoercions(
+      signature,
+      {DECIMAL(38, 8), INTEGER()},
+      {nullptr, DECIMAL(10, 0)},
+      DECIMAL(38, 8));
+  testCoercions(
+      signature,
+      {DECIMAL(38, 8), TINYINT()},
+      {nullptr, DECIMAL(3, 0)},
+      DECIMAL(38, 8));
+  testCoercions(
+      signature,
+      {DECIMAL(38, 8), SMALLINT()},
+      {nullptr, DECIMAL(5, 0)},
+      DECIMAL(38, 8));
+  testCoercions(
+      signature,
+      {BIGINT(), DECIMAL(38, 8)},
+      {DECIMAL(19, 0), nullptr},
+      DECIMAL(19, 0));
+  assertCannotBind(
+      signature, {DECIMAL(38, 8), DOUBLE()}, /*allowCoercion=*/true);
+}
+
+// Binds UNKNOWN through its coercion target before evaluating result
+// constraints.
+TEST(SignatureBinderTest, unknownToDecimal) {
+  auto signature =
+      exec::FunctionSignatureBuilder()
+          .integerVariable("a_precision")
+          .integerVariable("a_scale")
+          .integerVariable("b_precision")
+          .integerVariable("b_scale")
+          .integerVariable(
+              "r_precision",
+              "min(38, max(a_precision - a_scale, b_precision - b_scale) + max(a_scale, b_scale) + 1)")
+          .integerVariable("r_scale", "max(a_scale, b_scale)")
+          .returnType("decimal(r_precision, r_scale)")
+          .argumentType("decimal(a_precision, a_scale)")
+          .argumentType("decimal(b_precision, b_scale)")
+          .build();
+  const TypeCoercer coercer({{UNKNOWN(), DECIMAL(1, 0), 1}});
+  const std::vector<TypePtr> actualTypes{DECIMAL(10, 2), UNKNOWN()};
+  exec::SignatureBinder binder(*signature, actualTypes, coercer);
+  std::vector<Coercion> coercions;
+
+  ASSERT_TRUE(binder.tryBindWithCoercions(coercions));
+  ASSERT_EQ(2, coercions.size());
+  EXPECT_EQ(nullptr, coercions[0].type);
+  VELOX_EXPECT_EQ_TYPES(coercions[1].type, DECIMAL(1, 0));
+  VELOX_EXPECT_EQ_TYPES(binder.tryResolveReturnType(), DECIMAL(11, 2));
+}
+
+// Arguments that share DECIMAL(p, s) variables bind p and s from their common
+// type, which every argument coerces to.
+TEST(SignatureBinderTest, sharedDecimalCoercions) {
+  auto signature = exec::FunctionSignatureBuilder()
+                       .integerVariable("p")
+                       .integerVariable("s")
+                       .returnType("boolean")
+                       .argumentType("decimal(p, s)")
+                       .argumentType("decimal(p, s)")
+                       .argumentType("decimal(p, s)")
+                       .build();
+
+  testCoercions(
+      signature,
+      {DECIMAL(10, 2), INTEGER(), INTEGER()},
+      {DECIMAL(12, 2), DECIMAL(12, 2), DECIMAL(12, 2)},
+      BOOLEAN());
+  testCoercions(
+      signature,
+      {DECIMAL(10, 2), DECIMAL(10, 8), DECIMAL(12, 2)},
+      {DECIMAL(18, 8), DECIMAL(18, 8), DECIMAL(18, 8)},
+      BOOLEAN());
+
+  // A fixed DECIMAL(10, 2) cannot hold every INTEGER.
+  auto fixedSignature = exec::FunctionSignatureBuilder()
+                            .returnType("boolean")
+                            .argumentType("decimal(10, 2)")
+                            .build();
+  assertCannotBind(fixedSignature, {INTEGER()}, /*allowCoercion=*/true);
+  assertCannotBind(fixedSignature, {DECIMAL(12, 2)}, /*allowCoercion=*/true);
 }
 
 TEST(SignatureBinderTest, complexTypeCoercions) {

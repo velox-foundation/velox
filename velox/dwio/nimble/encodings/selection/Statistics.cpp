@@ -17,6 +17,9 @@
 #include "velox/dwio/nimble/common/StatsUtil.h"
 #include "velox/dwio/nimble/common/Types.h"
 
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -25,6 +28,10 @@
 #include "velox/common/base/SimdUtil.h"
 
 namespace facebook::nimble {
+
+uint64_t detail::hashLongString(std::string_view value) {
+  return XXH3_64bits(value.data(), value.size());
+}
 
 namespace {
 
@@ -64,13 +71,31 @@ denseRangeSize(T minValue, T maxValue, size_t valueCount) {
   return static_cast<uint32_t>(rangeDistance) + 1;
 }
 
+// Returns how many unique values populateHashUniqueCounts() reserves room for.
+// NOTE: There is no science behind a third of the values. Just trying to
+// minimize internal allocations... A growing map hashes its keys again, which
+// costs the most for long strings, so those get room for every value. Long
+// strings fit few values in a chunk, which keeps that room small.
+template <typename T, typename InputType>
+size_t uniqueCountsReservation(std::span<const InputType> values) {
+  if constexpr (nimble::isStringType<T>()) {
+    uint64_t totalBytes{0};
+    for (const auto& value : values) {
+      totalBytes += value.size();
+    }
+    if (totalBytes >
+        values.size() * detail::StringValueHash::kMaxShortStringBytes) {
+      return values.size();
+    }
+  }
+  return values.size() / 3;
+}
+
 template <typename T, typename InputType>
 MapType<T, InputType> populateHashUniqueCounts(
     std::span<const InputType> values) {
   MapType<T, InputType> uniqueCounts;
-  // NOTE: There is no science behind the reservation size. Just trying to
-  // minimize internal allocations...
-  uniqueCounts.reserve(values.size() / 3);
+  uniqueCounts.reserve(uniqueCountsReservation<T>(values));
   for (auto i = 0; i < values.size(); ++i) {
     ++uniqueCounts[values[i]];
   }
@@ -239,6 +264,57 @@ void Statistics<T, InputType>::populateSignedOrderNonDecreasing()
         return (static_cast<UnsignedInputType>(lhs) ^ signMask) <
             (static_cast<UnsignedInputType>(rhs) ^ signMask);
       });
+}
+
+template <typename T, typename InputType>
+template <bool kSignedOrder>
+void Statistics<T, InputType>::populateAdjacentOrder() const noexcept {
+  using CompareType = std::
+      conditional_t<kSignedOrder, std::make_signed_t<InputType>, InputType>;
+  AdjacentOrder order;
+  for (size_t i = 1; i < data_.size(); ++i) {
+    const auto previous = static_cast<CompareType>(data_[i - 1]);
+    const auto current = static_cast<CompareType>(data_[i]);
+    order.numDescending += current < previous;
+    order.numAscending += current > previous;
+  }
+  if constexpr (kSignedOrder) {
+    signedAdjacentOrder_ = order;
+  } else {
+    physicalAdjacentOrder_ = order;
+  }
+}
+
+template <typename T, typename InputType>
+void Statistics<T, InputType>::populateSequenceStep() const noexcept {
+  if (data_.empty()) {
+    sequenceStep_ = std::optional<T>{};
+    return;
+  }
+  if (data_.size() == 1) {
+    sequenceStep_ = std::optional<T>{T{0}};
+    return;
+  }
+  using UnsignedInputType = std::make_unsigned_t<InputType>;
+  // Differences wrap like the unsigned input type, so a progression that
+  // decreases or wraps around has one step too.
+  const auto difference = [](const auto previous, const auto current) {
+    return static_cast<UnsignedInputType>(
+        static_cast<UnsignedInputType>(current) -
+        static_cast<UnsignedInputType>(previous));
+  };
+  const auto step = difference(data_[0], data_[1]);
+
+  // std::adjacent_find returns at the first pair whose difference is not
+  // 'step', so the scan ends at the first value off the progression.
+  const bool isSequence = std::adjacent_find(
+                              data_.begin() + 1,
+                              data_.end(),
+                              [&](const auto previous, const auto current) {
+                                return difference(previous, current) != step;
+                              }) == data_.end();
+  sequenceStep_ =
+      isSequence ? std::optional<T>{static_cast<T>(step)} : std::optional<T>{};
 }
 
 template <typename T, typename InputType>
@@ -493,6 +569,33 @@ template void Statistics<uint32_t>::populateSignedOrderNonDecreasing()
     const noexcept;
 template void Statistics<uint64_t>::populateSignedOrderNonDecreasing()
     const noexcept;
+
+// populateAdjacentOrder works on unsigned physical input only.
+template void Statistics<uint8_t>::populateAdjacentOrder<false>()
+    const noexcept;
+template void Statistics<uint16_t>::populateAdjacentOrder<false>()
+    const noexcept;
+template void Statistics<uint32_t>::populateAdjacentOrder<false>()
+    const noexcept;
+template void Statistics<uint64_t>::populateAdjacentOrder<false>()
+    const noexcept;
+template void Statistics<uint8_t>::populateAdjacentOrder<true>() const noexcept;
+template void Statistics<uint16_t>::populateAdjacentOrder<true>()
+    const noexcept;
+template void Statistics<uint32_t>::populateAdjacentOrder<true>()
+    const noexcept;
+template void Statistics<uint64_t>::populateAdjacentOrder<true>()
+    const noexcept;
+
+// populateSequenceStep works on integral types only.
+template void Statistics<int8_t>::populateSequenceStep() const noexcept;
+template void Statistics<uint8_t>::populateSequenceStep() const noexcept;
+template void Statistics<int16_t>::populateSequenceStep() const noexcept;
+template void Statistics<uint16_t>::populateSequenceStep() const noexcept;
+template void Statistics<int32_t>::populateSequenceStep() const noexcept;
+template void Statistics<uint32_t>::populateSequenceStep() const noexcept;
+template void Statistics<int64_t>::populateSequenceStep() const noexcept;
+template void Statistics<uint64_t>::populateSequenceStep() const noexcept;
 
 // populateMinMaxBlocks is used through the estimation path where T is always
 // the unsigned physicalType.

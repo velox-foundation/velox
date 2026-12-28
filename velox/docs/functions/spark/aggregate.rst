@@ -7,6 +7,45 @@ Aggregate functions operate on a set of values to compute a single result.
 General Aggregate Functions
 ---------------------------
 
+.. spark:function:: approx_percentile(x, percentage) -> [same as x]
+
+    Returns the approximate percentile of ``x`` at the given ``percentage``, using the
+    default accuracy of 10000. ``percentage`` must be a constant between 0 and 1, inclusive,
+    and must not be NULL. A ``percentage`` of 0 returns the minimum value and 1 returns the
+    maximum value. Supported types for ``x`` are TINYINT, SMALLINT, INTEGER, BIGINT, REAL and
+    DOUBLE. NULL values of ``x`` are ignored. Returns NULL if there are no non-NULL input
+    values. ::
+
+        SELECT approx_percentile(x, 0.5) FROM (VALUES (1), (2), (3), (4), (5)) AS t(x); -- 3
+
+.. spark:function:: approx_percentile(x, percentage, accuracy) -> [same as x]
+   :noindex:
+
+    Like ``approx_percentile(x, percentage)`` with an explicit ``accuracy``. ``accuracy`` is a
+    constant positive INTEGER and must not be NULL. 1/``accuracy`` is the relative error of
+    the approximation, so a larger value gives a more precise result at the cost of more
+    memory. Spark's default is 10000. ::
+
+        SELECT approx_percentile(x, 0.5, 100) FROM (VALUES (1), (2), (3), (4), (5)) AS t(x); -- 3
+
+.. spark:function:: approx_percentile(x, percentages) -> array([same as x])
+   :noindex:
+
+    Returns an array holding the approximate percentile of ``x`` for each element of
+    ``percentages``, in the same order. ``percentages`` must be a constant, non-empty array
+    whose elements are between 0 and 1, inclusive, and not NULL. ::
+
+        SELECT approx_percentile(x, array(0, 0.5, 1)) FROM (VALUES (1), (2), (3), (4), (5)) AS t(x); -- [1, 3, 5]
+
+.. spark:function:: approx_percentile(x, percentages, accuracy) -> array([same as x])
+   :noindex:
+
+    Like ``approx_percentile(x, percentages)`` with an explicit ``accuracy``.
+
+.. spark:function:: array_agg(x) -> array<[same as x]>
+
+    This is an alias for :spark:func:`collect_list`.
+
 .. spark:function:: avg(x) -> double|decimal
 
     Returns the average (arithmetic mean) of all non-null input values.
@@ -18,9 +57,20 @@ General Aggregate Functions
     When all inputs are nulls, the intermediate result is ROW(0, 0),
     and the final result is null.
 
-.. spark:function:: bit_xor(x) -> bigint
+.. spark:function:: bit_and(x) -> [same as x]
+
+    Returns the bitwise AND of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
+
+.. spark:function:: bit_or(x) -> [same as x]
+
+    Returns the bitwise OR of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
+
+.. spark:function:: bit_xor(x) -> [same as x]
 
     Returns the bitwise XOR of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
 
 .. spark:function:: bitmap_construct_agg(position) -> varbinary
 
@@ -111,20 +161,32 @@ General Aggregate Functions
 .. spark:function:: corr(x, y) -> double
 
     Returns Pearson coefficient of correlation between a set of number pairs. When the count of pairs is
-    greater than or equal to 2, a non-null output will be generated.
+    greater than or equal to 2, a non-null output will be generated unless ``x`` or ``y`` has zero variance,
+    in which case NULL is returned. This matches Spark 4.3 and later; Spark 4.2 and earlier return NaN
+    when one of them has zero variance and the other contains NaN or infinity.
 
 .. spark:function:: covar_samp(x, y) -> double
 
     Returns the sample covariance of a set of number pairs. When the count of pairs is
-    greater than or equal to 2, a non-null output will be generated.
+    greater than or equal to 2, a non-null output will be generated. When ``x`` or ``y`` contains
+    infinity, the result can be infinity or NaN, depending on the order of the input rows. This
+    matches Spark 4.3 and later; Spark 4.2 and earlier return NaN for these inputs.
 
 .. spark:function:: first(x) -> x
 
-    Returns the first value of `x`.
+    Returns the first value of ``x``. Supported scalar types are BOOLEAN, TINYINT,
+    SMALLINT, INTEGER, BIGINT, REAL, DOUBLE, DECIMAL, DATE, TIME, TIMESTAMP,
+    INTERVAL DAY TO SECOND, INTERVAL YEAR TO MONTH, and UNKNOWN. VARCHAR,
+    VARBINARY, ARRAY, MAP, and ROW are also supported.
 
 .. spark:function:: first_ignore_null(x) -> x
 
-    Returns the first non-null value of `x`.
+    Returns the first non-null value of ``x``. Supports the same types as
+    :spark:func:`first`.
+
+.. spark:function:: first_value(x) -> x
+
+    This is an alias for :spark:func:`first`.
 
 .. spark:function:: kurtosis(x) -> double
 
@@ -134,11 +196,19 @@ General Aggregate Functions
 
 .. spark:function:: last(x) -> x
 
-    Returns the last value of `x`.
+    Returns the last value of ``x``. Supported scalar types are BOOLEAN, TINYINT,
+    SMALLINT, INTEGER, BIGINT, REAL, DOUBLE, DECIMAL, DATE, TIME, TIMESTAMP,
+    INTERVAL DAY TO SECOND, INTERVAL YEAR TO MONTH, and UNKNOWN. VARCHAR,
+    VARBINARY, ARRAY, MAP, and ROW are also supported.
 
 .. spark:function:: last_ignore_null(x) -> x
 
-    Returns the last non-null value of `x`.
+    Returns the last non-null value of ``x``. Supports the same types as
+    :spark:func:`last`.
+
+.. spark:function:: last_value(x) -> x
+
+    This is an alias for :spark:func:`last`.
 
 .. spark:function:: max(x) -> [same as x]
 
@@ -171,6 +241,10 @@ General Aggregate Functions
         ) AS t(x, y);
 
     Returns c
+
+.. spark:function:: mean(x) -> double|decimal
+
+    This is an alias for :spark:func:`avg`.
 
 .. spark:function:: min(x) -> [same as x]
 
@@ -222,15 +296,26 @@ General Aggregate Functions
 
     Returns 10
 
+.. spark:function:: percentile_approx(x, percentage) -> [same as x]
+
+    This is an alias for :spark:func:`approx_percentile`, with the same
+    signatures.
+
 .. spark:function:: regr_replacement(x) -> double
 
     Returns the `m2` (the sum of the second central moment) of input values.
+    This matches Spark 4.3 and later; Spark 4.2 and earlier can return NaN for values with large
+    magnitude, such as 1.5E154, depending on how the input rows are split across partial aggregations.
 
 .. spark:function:: skewness(x) -> double
 
     Returns the skewness of all input values. When the count of `x` is greater than or equal to 1,
     a non-null output will be generated. When the value of `m2` in the accumulator is 0, a null
     output will be generated.
+
+.. spark:function:: std(x) -> double
+
+    This is an alias for :spark:func:`stddev`.
 
 .. spark:function:: stddev(x) -> double
 

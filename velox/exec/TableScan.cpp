@@ -14,10 +14,14 @@
  * limitations under the License.
  */
 #include "velox/exec/TableScan.h"
+
+#include <folly/ScopeGuard.h>
+
 #include "velox/common/testutil/TestValue.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/exec/OperatorType.h"
+#include "velox/exec/TableScanStatNames.h"
 #include "velox/exec/Task.h"
 
 using facebook::velox::common::testutil::TestValue;
@@ -128,14 +132,15 @@ void TableScan::initialize() {
   VELOX_CHECK_EQ(driverCtx_->driver->operatorIndex(this), 0);
 }
 
-bool TableScan::shouldYield(StopReason taskStopReason, size_t startTimeMs)
-    const {
+bool TableScan::shouldYield(
+    StopReason taskStopReason,
+    const folly::stop_watch<std::chrono::milliseconds>& getOutputWatch) const {
   // Checks task-level yield signal, driver-level yield signal and table scan
   // output processing time limit.
   return taskStopReason == StopReason::kYield ||
       driverCtx_->driver->shouldYield() ||
       ((getOutputTimeLimitMs_ != 0) &&
-       (getCurrentTimeMs() - startTimeMs) >= getOutputTimeLimitMs_);
+       getOutputWatch.elapsed().count() >= getOutputTimeLimitMs_);
 }
 
 bool TableScan::shouldStop(StopReason taskStopReason) const {
@@ -157,14 +162,14 @@ RowVectorPtr TableScan::getOutput() {
     return nullptr;
   }
 
-  const auto startTimeMs = getCurrentTimeMs();
+  const folly::stop_watch<std::chrono::milliseconds> getOutputWatch;
   for (;;) {
     // Check if our Task needs us to yield or we've been running for too long
     // w/o producing a result. In this case we return with the Yield blocking
     // reason and an already fulfilled future.
     const StopReason taskStopReason = driverCtx_->task->shouldStop();
     if (shouldStop(taskStopReason) ||
-        shouldYield(taskStopReason, startTimeMs)) {
+        shouldYield(taskStopReason, getOutputWatch)) {
       blockingReason_ = BlockingReason::kYield;
       blockingFuture_ = ContinueFuture{folly::Unit{}};
       // A point for test code injection.
@@ -210,8 +215,7 @@ RowVectorPtr TableScan::getOutput() {
     VELOX_CHECK(!needNewSplit_);
     VELOX_CHECK(!hasDrained());
 
-    const auto estimatedRowSize = dataSource_->estimatedRowSize();
-    const int32_t readBatchSize = calculateBatchSize(estimatedRowSize);
+    const int32_t readBatchSize = calculateBatchSize();
 
     const auto prevCompletedRows = dataSource_->getCompletedRows();
 
@@ -226,7 +230,7 @@ RowVectorPtr TableScan::getOutput() {
     {
       auto lockedStats = stats_.wlock();
       lockedStats->addRuntimeStat(
-          std::string(TableScan::kDataSourceReadWallNanos),
+          std::string(TableScanStatNames::kDataSourceReadWallNanos),
           RuntimeCounter(ioTimeUs * 1'000, RuntimeCounter::Unit::kNanos));
 
       if (!dataOptional.has_value()) {
@@ -236,6 +240,18 @@ RowVectorPtr TableScan::getOutput() {
 
       lockedStats->rawInputPositions = dataSource_->getCompletedRows();
       lockedStats->rawInputBytes = dataSource_->getCompletedBytes();
+
+      // Report every read, including one whose rows the filters removed or
+      // whose output is dropped, so the events add up to all rows read.
+      const auto completedRowsDelta =
+          dataSource_->getCompletedRows() - prevCompletedRows;
+      if (completedRowsDelta > 0) {
+        core::ScanBatchEvent event;
+        event.numRows = completedRowsDelta;
+        event.wallTimeMicros = ioTimeUs;
+        event.planNodeId = planNodeId();
+        dataSource_->fireScanBatchCallback(event);
+      }
 
       RowVectorPtr data = std::move(dataOptional).value();
       // NOTE: even if we the scan output has been suppressed, we still need to
@@ -249,14 +265,6 @@ RowVectorPtr TableScan::getOutput() {
             flatSize = data->estimateFlatSize();
           }
           lockedStats->addInputVector(flatSize, data->size());
-          const auto completedRowsDelta =
-              dataSource_->getCompletedRows() - prevCompletedRows;
-          if (completedRowsDelta > 0) {
-            core::ScanBatchEvent event;
-            event.numRows = completedRowsDelta;
-            event.wallTimeMicros = ioTimeUs;
-            dataSource_->fireScanBatchCallback(event);
-          }
           maxFilteringRatio_ = std::max(
               {maxFilteringRatio_,
                1.0 * data->size() / readBatchSize,
@@ -282,13 +290,13 @@ RowVectorPtr TableScan::getOutput() {
       auto lockedStats = stats_.wlock();
       if (numPreloadedSplits_ > 0) {
         lockedStats->addRuntimeStat(
-            std::string(TableScan::kPreloadedSplits),
+            std::string(TableScanStatNames::kPreloadedSplits),
             RuntimeCounter(numPreloadedSplits_));
         numPreloadedSplits_ = 0;
       }
       if (numReadyPreloadedSplits_ > 0) {
         lockedStats->addRuntimeStat(
-            std::string(TableScan::kReadyPreloadedSplits),
+            std::string(TableScanStatNames::kReadyPreloadedSplits),
             RuntimeCounter(numReadyPreloadedSplits_));
         numReadyPreloadedSplits_ = 0;
       }
@@ -299,7 +307,7 @@ RowVectorPtr TableScan::getOutput() {
     const bool emptySplit = currNumRawInputRows == rawInputRowsSinceLastSplit_;
     rawInputRowsSinceLastSplit_ = currNumRawInputRows;
 
-    driverCtx_->task->splitFinished(true, currentSplitWeight_);
+    driverCtx_->task->splitsFinished(planNodeId(), *driverCtx_);
     needNewSplit_ = true;
 
     // We only update scaled controller when we have finished a non-empty split.
@@ -341,15 +349,22 @@ bool TableScan::getSplit() {
     return false;
   }
 
-  if (FOLLY_UNLIKELY(splitTracer_ != nullptr)) {
+  // A prepared data source references its split, so neither is freed unless
+  // the scan takes or closes the data source.
+  SCOPE_FAIL {
+    if (split.connectorSplit->dataSource != nullptr) {
+      split.connectorSplit->dataSource->close();
+    }
+  };
+
+  if (splitTracer_ != nullptr) [[unlikely]] {
     splitTracer_->write(split);
   }
 
   stats_.wlock()->addRuntimeStat(
-      std::string(TableScan::kConnectorSplitSize),
+      std::string(TableScanStatNames::kConnectorSplitSize),
       RuntimeCounter(static_cast<int64_t>(split.connectorSplit->size())));
   const auto& connectorSplit = split.connectorSplit;
-  currentSplitWeight_ = connectorSplit->splitWeight;
   splitBatchSizeHint_ = connectorSplit->batchSizeHint;
   needNewSplit_ = false;
 
@@ -394,19 +409,20 @@ bool TableScan::getSplit() {
     // The AsyncSource returns a unique_ptr to a shared_ptr. The unique_ptr
     // will be nullptr if there was a cancellation.
     numReadyPreloadedSplits_ += connectorSplit->dataSource->hasValue();
-    auto startTimeNs = getCurrentTimeNano();
+    const folly::stop_watch<std::chrono::nanoseconds> moveWatch;
     auto preparedDataSource = connectorSplit->dataSource->move();
-    auto endTimeNs = getCurrentTimeNano();
     stats_.wlock()->addRuntimeStat(
-        std::string(TableScan::kWaitForPreloadSplitNanos),
-        RuntimeCounter(endTimeNs - startTimeNs, RuntimeCounter::Unit::kNanos));
+        std::string(TableScanStatNames::kWaitForPreloadSplitNanos),
+        RuntimeCounter(
+            moveWatch.elapsed().count(), RuntimeCounter::Unit::kNanos));
     if (preparedDataSource == nullptr) {
       // There must be a cancellation.
       VELOX_CHECK(operatorCtx_->task()->isCancelled());
+      needNewSplit_ = true;
       return false;
     }
     stats_.wlock()->addRuntimeStat(
-        std::string(TableScan::kPreloadSplitPrepareTimeNanos),
+        std::string(TableScanStatNames::kPreloadSplitPrepareTimeNanos),
         RuntimeCounter(
             connectorSplit->dataSource->prepareTiming().wallNanos,
             RuntimeCounter::Unit::kNanos));
@@ -419,7 +435,7 @@ bool TableScan::getSplit() {
       dataSource_->addSplit(connectorSplit);
     }
     stats_.wlock()->addRuntimeStat(
-        std::string(TableScan::kDataSourceAddSplitWallNanos),
+        std::string(TableScanStatNames::kDataSourceAddSplitWallNanos),
         RuntimeCounter(addSplitTimeUs * 1'000, RuntimeCounter::Unit::kNanos));
   }
   ++stats_.wlock()->numSplits;
@@ -531,7 +547,7 @@ void TableScan::addDynamicFilterLocked(
   stats_.wlock()->dynamicFilterStats.producerNodeIds.emplace(producer);
 }
 
-int32_t TableScan::calculateBatchSize(int64_t currentEstimatedRowSize) {
+int32_t TableScan::calculateBatchSize() {
   // Per-split batch size hint from the split generator (e.g., MixedUnion split
   // iterator). Takes top priority because a generic query-level override has no
   // awareness of proportional mixing ratios and would destroy them.
@@ -549,6 +565,7 @@ int32_t TableScan::calculateBatchSize(int64_t currentEstimatedRowSize) {
     return outputBatchRowsOverride_;
   }
 
+  const auto currentEstimatedRowSize = dataSource_->estimatedRowSize();
   int64_t estimatedRowSize = connector::DataSource::kUnknownRowSize;
   if (currentEstimatedRowSize != connector::DataSource::kUnknownRowSize) {
     // Use current file estimate.
@@ -595,7 +612,7 @@ void TableScan::close() {
   const auto scaledStats = scaledController_->stats();
   auto lockedStats = stats_.wlock();
   lockedStats->addRuntimeStat(
-      std::string(TableScan::kNumRunningScaleThreads),
+      std::string(TableScanStatNames::kNumRunningScaleThreads),
       RuntimeCounter(scaledStats.numRunningDrivers));
 }
 } // namespace facebook::velox::exec

@@ -20,6 +20,7 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/RegisterS3FileSystem.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3WriteFile.h"
+#include "velox/connectors/hive/storage_adapters/s3fs/tests/FakeS3Server.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/tests/S3Test.h"
 
 #include <gtest/gtest.h>
@@ -42,7 +43,27 @@ class S3FileSystemTest : public S3Test {
     filesystems::finalizeS3();
   }
 
+  // Writes the test data to an S3 object and opens it for read.
+  std::unique_ptr<ReadFile> openTestFile() {
+    const char* bucketName = "data";
+    const char* file = "test.txt";
+    const auto s3File = s3URI(bucketName, file);
+    addBucket(bucketName);
+    s3fs_ = std::make_unique<S3FileSystem>(bucketName, siloServer_->s3Config());
+    const auto pool = memory::memoryManager()->addLeafPool("S3FileSystemTest");
+    {
+      auto writeFile =
+          s3fs_->openFileForWrite(s3File, {{}, pool.get(), std::nullopt});
+      writeData(writeFile.get());
+      writeFile->close();
+    }
+    return s3fs_->openFileForRead(s3File);
+  }
+
   std::string_view kLogLocation_ = "/tmp/foobar/";
+  // Owns the S3 client that the file from openTestFile() reads through, so it
+  // must outlive that file.
+  std::unique_ptr<S3FileSystem> s3fs_;
 };
 
 class MyCredentialsProvider : public Aws::Auth::AWSCredentialsProvider {
@@ -53,6 +74,26 @@ class MyCredentialsProvider : public Aws::Auth::AWSCredentialsProvider {
     return Aws::Auth::AWSCredentials();
   }
 };
+
+// Returns a preadv range of 'size' bytes that are skipped rather than read.
+folly::Range<char*> gap(size_t size) {
+  return {nullptr, size};
+}
+
+// Reads the first and last 5 bytes of the test data in one preadv call, with
+// everything between them as a gap.
+void readHeadAndTail(const ReadFile& readFile, const FileIoContext& context) {
+  char head[5];
+  char tail[5];
+  ASSERT_EQ(
+      readFile.preadv(
+          0,
+          {{head, sizeof(head)}, gap(5 + kOneMB), {tail, sizeof(tail)}},
+          context),
+      15 + kOneMB);
+  EXPECT_EQ(std::string_view(head, sizeof(head)), "aaaaa");
+  EXPECT_EQ(std::string_view(tail, sizeof(tail)), "ddddd");
+}
 
 } // namespace
 
@@ -76,6 +117,45 @@ TEST_F(S3FileSystemTest, writeAndRead) {
   }
   auto readFile = s3fs.openFileForRead(s3File);
   readData(readFile.get());
+}
+
+TEST_F(S3FileSystemTest, preadvStagesInCallerPool) {
+  const auto readFile = openTestFile();
+  const auto pool =
+      memory::memoryManager()->addRootPool()->addLeafChild("leaf");
+  FileIoContext context;
+  context.pool = pool.get();
+
+  // A single range is read straight into its buffer, so nothing is staged.
+  char single[10];
+  ASSERT_EQ(
+      readFile->preadv(0, {{single, sizeof(single)}}, context), sizeof(single));
+  EXPECT_EQ(std::string_view(single, sizeof(single)), "aaaaabbbbb");
+  EXPECT_EQ(pool->peakBytes(), 0);
+
+  // Ranges split by a gap are read as one span staged in the caller's pool,
+  // which is released before preadv returns.
+  readHeadAndTail(*readFile, context);
+  EXPECT_GE(pool->peakBytes(), 15 + kOneMB);
+  EXPECT_EQ(pool->usedBytes(), 0);
+}
+
+TEST_F(S3FileSystemTest, preadvStagesWithoutPool) {
+  readHeadAndTail(*openTestFile(), FileIoContext{});
+}
+
+TEST_F(S3FileSystemTest, preadvStagesSingleGap) {
+  const auto readFile = openTestFile();
+  const auto pool =
+      memory::memoryManager()->addRootPool()->addLeafChild("leaf");
+  FileIoContext context;
+  context.pool = pool.get();
+
+  // A single range with no buffer has nowhere to read into, so it is staged in
+  // the caller's pool like any gap.
+  ASSERT_EQ(readFile->preadv(0, {gap(15 + kOneMB)}, context), 15 + kOneMB);
+  EXPECT_GE(pool->peakBytes(), 15 + kOneMB);
+  EXPECT_EQ(pool->usedBytes(), 0);
 }
 
 TEST_F(S3FileSystemTest, invalidCredentialsConfig) {
@@ -366,6 +446,121 @@ TEST_F(S3FileSystemTest, registerCredentialProviderFactories) {
             return std::make_shared<MyCredentialsProvider>();
           }),
       "CredentialsProviderFactory 'my-credentials-provider' already registered");
+}
+
+namespace {
+// 'size' bytes that differ from one offset to the next, so a read from the
+// wrong offset shows.
+std::string varyingBytes(size_t size) {
+  std::string bytes(size, '\0');
+  for (size_t i = 0; i < size; ++i) {
+    bytes[i] = static_cast<char>('a' + i % 26);
+  }
+  return bytes;
+}
+} // namespace
+
+// An oversized 503 response must reach the SDK's error parser intact even
+// when the requested range fits only the XML declaration.
+TEST_F(S3FileSystemTest, retriesThrottledGetObject) {
+  const auto object = varyingBytes(1'000);
+  test::FakeS3Server server(object);
+  server.onGet([&](const test::FakeS3Server::GetRequest& get) {
+    // Three throttled answers, each longer than the range asked for, then
+    // one more before the second read.
+    return get.number <= 3 || get.number == 5
+        ? test::FakeS3Server::slowDown(get.length() + 64)
+        : server.rangeOf(get);
+  });
+  server.start();
+
+  // The legacy retry mode backs off for milliseconds and counts retries, so
+  // 3 allows four attempts.
+  S3FileSystem s3fs(
+      "",
+      server.s3Config({{"s3.retry-mode", "legacy"}, {"s3.max-attempts", "3"}}));
+  auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
+  char buffer[100];
+  EXPECT_EQ(
+      readFile->pread(10, sizeof(buffer), buffer), object.substr(10, 100));
+  EXPECT_EQ(server.gets(), 4);
+
+  // A range as short as the XML declaration that opens the error body.
+  EXPECT_EQ(readFile->pread(500, 38, buffer), object.substr(500, 38));
+  EXPECT_EQ(server.gets(), 6);
+
+  // The SDK must parse SlowDown and the message of the last attempt, not
+  // just the HTTP status or the XML left over from the previous attempt.
+  server.onGet([](const test::FakeS3Server::GetRequest& get) {
+    return test::FakeS3Server::slowDown(
+        get.length() + 64, fmt::format("Slow down on request {}", get.number));
+  });
+  // Adaptive retry uses the SlowDown code to adjust the send rate. Its
+  // attempt count includes the initial request.
+  S3FileSystem s3fsOneRetry(
+      "",
+      server.s3Config(
+          {{"s3.retry-mode", "adaptive"}, {"s3.max-attempts", "2"}}));
+  auto throttledFile = s3fsOneRetry.openFileForRead("s3://bucket/object.txt");
+  const std::string before(buffer, sizeof(buffer));
+  try {
+    throttledFile->pread(10, sizeof(buffer), buffer);
+    FAIL() << "Expected the throttled read to fail";
+  } catch (const VeloxException& e) {
+    EXPECT_NE(e.message().find("due to: 'Slow down'"), std::string::npos)
+        << e.message();
+    EXPECT_NE(e.message().find("HTTP Status Code:503"), std::string::npos)
+        << e.message();
+    EXPECT_NE(
+        e.message().find("Message:'Slow down on request 8'"), std::string::npos)
+        << e.message();
+  }
+  EXPECT_EQ(std::string_view(buffer, sizeof(buffer)), before);
+  EXPECT_EQ(server.gets(), 8);
+}
+
+TEST_F(S3FileSystemTest, preservesNonRetryableGetObjectError) {
+  test::FakeS3Server server("data");
+  server.onGet([](const test::FakeS3Server::GetRequest&) {
+    return test::FakeS3Server::Response{
+        403,
+        "Forbidden",
+        "<Error><Code>AccessDenied</Code><Message>Read forbidden</Message></Error>",
+        {}};
+  });
+  server.start();
+  S3FileSystem s3fs("", server.s3Config());
+  auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
+  VELOX_ASSERT_THROW(readFile->pread(0, 1), "Message:'Read forbidden'");
+  EXPECT_EQ(server.gets(), 1);
+}
+
+// A successful GET must return exactly the requested range. A server that
+// ignores the range, or sends a short body, fails the read instead of leaving
+// the buffer wrong.
+TEST_F(S3FileSystemTest, readFailsWhenBodyDoesNotMatchRange) {
+  const auto object = varyingBytes(1'000);
+  test::FakeS3Server server(object);
+  server.onGet([&](const test::FakeS3Server::GetRequest&) {
+    return server.wholeObject();
+  });
+  server.start();
+
+  S3FileSystem s3fs("", server.s3Config());
+  auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
+  // The fixed-size stream rejects an overrun without writing past the range.
+  constexpr size_t kLength = 100;
+  std::string buffer(object.size(), '#');
+  VELOX_ASSERT_THROW(
+      readFile->pread(10, kLength, buffer.data()), "Failed to get S3 object");
+  EXPECT_EQ(buffer.substr(kLength), std::string(object.size() - kLength, '#'));
+
+  server.onGet([&](const test::FakeS3Server::GetRequest& get) {
+    return server.rangeOf({get.number, get.begin, get.begin + 9});
+  });
+  VELOX_ASSERT_THROW(
+      readFile->pread(10, kLength, buffer.data()),
+      "returned 10 bytes for the 100 bytes requested at offset 10");
 }
 
 } // namespace facebook::velox::filesystems

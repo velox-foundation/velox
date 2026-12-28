@@ -182,20 +182,13 @@ TEST_P(E2EReaderTest, sharedDictionaryFlatmapReadAsStruct) {
   writer->close();
   writer.reset();
 
-  dwio::common::ReaderOptions readerOpts(pool.get());
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  auto bufferedInput = std::make_unique<BufferedInput>(
-      std::make_shared<LocalReadFile>(path), *pool);
-  auto reader = DwrfReader::create(std::move(bufferedInput), readerOpts);
-
   RowReaderOptions rowReaderOptions;
   rowReaderOptions.setDecodingExecutor(GetParam().decodingExecutor());
   rowReaderOptions.setDecodingParallelismFactor(
       GetParam().decodingParallelismFactor());
 
   const bool asStruct = GetParam().isReadAsStruct();
-  auto outputType = reader->rowType();
+  auto outputType = asRowType(type);
   if (asStruct) {
     std::vector<TypePtr> outputChildren;
     const auto& schemaRow = type->asRow();
@@ -216,7 +209,12 @@ TEST_P(E2EReaderTest, sharedDictionaryFlatmapReadAsStruct) {
       scanSpec->childByName(name)->setFlatMapAsStruct(true);
     }
   }
-  rowReaderOptions.setScanSpec(scanSpec);
+  dwio::common::ReaderOptions readerOpts(pool.get(), scanSpec);
+  readerOpts.setDataIoStats(dataIoStats_);
+  readerOpts.setMetadataIoStats(metadataIoStats_);
+  auto bufferedInput = std::make_unique<BufferedInput>(
+      std::make_shared<LocalReadFile>(path), FileIoContext{.pool = pool.get()});
+  auto reader = DwrfReader::create(std::move(bufferedInput), readerOpts);
 
   auto rowReader = reader->createRowReader(rowReaderOptions);
 

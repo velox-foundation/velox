@@ -196,14 +196,15 @@ class ColumnWriterStatsTest : public ::testing::Test {
     std::string data(sinkPtr->data(), sinkPtr->size());
     auto readFile =
         std::make_shared<facebook::velox::InMemoryReadFile>(std::move(data));
-    auto input = std::make_unique<BufferedInput>(readFile, *leafPool_);
+    auto input = std::make_unique<BufferedInput>(
+        readFile, FileIoContext{.pool = leafPool_.get()});
 
-    dwio::common::ReaderOptions readerOpts(leafPool_.get());
+    dwio::common::ReaderOptions readerOpts(
+        leafPool_.get(), ScanSpec::allFieldsRoot(*type));
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     RowReaderOptions rowReaderOpts;
     auto reader = std::make_unique<DwrfReader>(readerOpts, std::move(input));
-    rowReaderOpts.setScanSpec(ScanSpec::allFieldsRoot(*reader->rowType()));
     return reader->createRowReader(rowReaderOpts);
   }
 

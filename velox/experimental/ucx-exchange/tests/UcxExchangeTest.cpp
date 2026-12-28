@@ -22,44 +22,30 @@
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
-#include <cudf/utilities/memory_resource.hpp>
 #include <folly/Executor.h>
-#include <folly/Synchronized.h>
-#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/ScopeGuard.h>
 #include <folly/synchronization/EventCount.h>
-#include <gmock/gmock.h>
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
-#include <algorithm>
 #include <chrono>
-#include <functional>
 #include <future>
-#include <limits>
 #include <memory>
 #include <sstream>
-#include <utility>
 #include <vector>
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/core/QueryConfig.h"
-#include "velox/exec/OutputTransportRegistry.h"
-#include "velox/exec/tests/utils/PlanBuilder.h"
-#include "velox/exec/tests/utils/PortUtil.h"
-#include "velox/exec/tests/utils/QueryAssertions.h"
 #include "velox/experimental/cudf/CudfConfig.h"
-#include "velox/experimental/cudf/exec/ToCudf.h"
-#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 #include "velox/experimental/ucx-exchange/tests/SinkDriverMock.h"
 #include "velox/experimental/ucx-exchange/tests/SourceDriverMock.h"
+#include "velox/experimental/ucx-exchange/tests/UcxExchangeTestBase.h"
 #include "velox/experimental/ucx-exchange/tests/UcxPartitionedOutputMock.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestData.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
-#include "velox/serializers/PrestoSerializer.h"
-#include "velox/vector/FlatVector.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -144,101 +130,18 @@ struct ExchangeTestParamsPrinter {
   }
 };
 
-class UcxExchangeTest : public testing::TestWithParam<ExchangeTestParams> {
+class UcxExchangeTest : public UcxExchangeTestBase,
+                        public testing::WithParamInterface<ExchangeTestParams> {
  protected:
-  // Chosen per process in SetUpTestCase() rather than hardcoded. The
-  // communicator opens a listener on this port without address reuse, so two
-  // runs of this binary in quick succession fail the second with
-  // "bind(0.0.0.0:21346) failed: Address already in use" while the first port
-  // is still in TIME_WAIT.
-  static uint16_t communicatorPort_;
-
-  // UcxExchangeSource computes the UCX port as the split URL's port + 3
-  // (UcxExchangeSource.cpp), so remoteSplit() advertises this much below the
-  // communicator's port for the round trip to land back on it.
-  static constexpr int kSplitUrlPortOffset = 3;
-
-  static constexpr auto kUnusedCoordinatorUrl =
-      std::string_view("http://localhost:12345/bla");
-
-  static std::shared_ptr<UcxOutputQueueManager> queueManager_;
-  static std::shared_ptr<std::thread> communicatorThread_;
-  static std::shared_ptr<Communicator> communicator_;
-  static std::atomic<uint32_t> testCounter_;
-
-  // Generate a unique task ID prefix for this test run to avoid collisions
-  // between parametrized tests
-  std::string getUniqueTaskPrefix() {
-    return "t" + std::to_string(testCounter_.fetch_add(1)) + "_";
-  }
-
-  // Get the row type based on the table type from test params
-  facebook::velox::RowTypePtr getRowType(TableType tableType) {
-    if (tableType == TableType::WIDE) {
-      return WideTestTable::kRowType;
-    }
-    return UcxTestData::kTestRowType;
-  }
-
-  // Check if we should skip this test for wide table configurations
-  // Some tests are not yet compatible with WideTestTable
+  // Some tests are not yet compatible with WideTestTable.
   bool shouldSkipWideTable() {
-    ExchangeTestParams p = GetParam();
-    return p.tableType == TableType::WIDE;
+    return GetParam().tableType == TableType::WIDE;
   }
-
-  static void SetUpTestCase() {
-    VLOG(0) << "setup test case, creating queue manager, communicator, etc..";
-    memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
-
-    // UcxExchangeSource derives the UCX port as the split URL's port + 3, and
-    // remoteSplit() advertises communicatorPort_ - 3 to match, so the offset
-    // must stay below the chosen port.
-    const auto freePort = exec::test::getFreePort();
-    ASSERT_GT(freePort, kSplitUrlPortOffset);
-    ASSERT_LE(freePort, std::numeric_limits<uint16_t>::max());
-    communicatorPort_ = static_cast<uint16_t>(freePort);
-
-    queueManager_ = UcxOutputQueueManager::getInstanceRef();
-    ContinueFuture future;
-    communicator_ = facebook::velox::ucx_exchange::Communicator::initAndGet(
-        communicatorPort_, std::string(kUnusedCoordinatorUrl), &future);
-    if (communicator_) {
-      communicatorThread_ = std::make_shared<std::thread>(
-          &facebook::velox::ucx_exchange::Communicator::run,
-          communicator_.get());
-    } else {
-      ADD_FAILURE() << "Communicator initialization failed";
-    }
-    future.wait();
-  }
-
-  static void TearDownTestCase() {
-    communicator_->stop();
-    communicator_.reset();
-    communicatorThread_->join();
-    communicatorThread_.reset();
-  }
-
-  void SetUp() override {
-    VLOG(0) << "creating pool";
-    pool_ = facebook::velox::memory::memoryManager()->addLeafPool(
-        "UcxTestMemoryPool");
-  }
-
-  exec::Split remoteSplit(std::string_view taskId, int partitionId) {
-    std::string remoteUrl = fmt::format(
-        "http://127.0.0.1:{}/v1/task/{}/results/{}",
-        communicatorPort_ - kSplitUrlPortOffset,
-        taskId,
-        partitionId);
-    return exec::Split(
-        std::make_shared<facebook::velox::exec::RemoteConnectorSplit>(
-            remoteUrl));
-  }
-
-  std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
 };
+
+// Fixture for focused behavioral tests that should run once per process rather
+// than once for every ExchangeTestParams value.
+class UcxExchangeFocusedTest : public UcxExchangeTestBase {};
 
 INSTANTIATE_TEST_SUITE_P(
     UcxExchangeTest,
@@ -328,11 +231,12 @@ TEST_P(UcxExchangeTest, basicTest) {
         createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
 
     // tell the queue manager that a new source task exists.
-    queueManager_->initializeTask(
+    queueManager()->initializeTask(
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         p.numPartitions,
-        p.numSrcDrivers);
+        p.numSrcDrivers,
+        /*transportOptions=*/"");
 
     sourceMocks.emplace_back(
         std::make_shared<UcxPartitionedOutputMock>(
@@ -375,14 +279,22 @@ TEST_P(UcxExchangeTest, basicTest) {
     sinkDriver->run();
   }
 
-  for (int i = 0; i < numUpstreamTasks; i++) {
-    sourceMocks[i]->joinThreads();
-  }
-  VLOG(3) << "Source tasks done.";
+  // A sink may finish early on a regression. Stop the producers after the
+  // sinks return so a full output queue cannot hide a row-count failure.
   for (auto& sinkDriver : sinkDrivers) {
     sinkDriver->joinThreads();
   }
   VLOG(3) << "All sink tasks done.";
+  for (auto& sourceMock : sourceMocks) {
+    sourceMock->requestStop();
+    sourceMock->joinThreads();
+  }
+  VLOG(3) << "Source tasks done.";
+
+  // Remove the srcTasks from the queue manager, so queue get freed
+  for (const auto& srcTaskId : srcTaskIds) {
+    queueManager()->removeTask(srcTaskId);
+  }
 
   // Total rows received across all partitions should equal total rows sent.
   // UcxPartitionedOutputMock sends numChunks * numRowsPerChunk to EACH
@@ -396,11 +308,6 @@ TEST_P(UcxExchangeTest, basicTest) {
   }
 
   GTEST_ASSERT_EQ(expectedRows, totalReceivedRows);
-
-  // Remove the srcTasks from the queue manager, so queue get freed
-  for (const auto& srcTaskId : srcTaskIds) {
-    queueManager_->removeTask(srcTaskId);
-  }
 
   VLOG(3) << "- UcxExchangeTest::basicTest";
 }
@@ -437,11 +344,12 @@ TEST_P(UcxExchangeTest, dataIntegrityTest) {
         createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
 
     // tell the queue manager that a new source task exists.
-    queueManager_->initializeTask(
+    queueManager()->initializeTask(
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         p.numPartitions,
-        p.numSrcDrivers);
+        p.numSrcDrivers,
+        /*transportOptions=*/"");
 
     // Mock the UcxPartitionedOutput operator, it will produce numChunks of
     // data each containing numRowsPerChunk of data copied from the UcxTestData
@@ -489,20 +397,30 @@ TEST_P(UcxExchangeTest, dataIntegrityTest) {
     sinkDriver->run();
   }
 
-  for (int i = 0; i < numUpstreamTasks; i++) {
-    sourceMocks[i]->joinThreads();
-  }
-  VLOG(3) << "Source tasks done.";
-
+  // A sink may finish early on a regression. Stop the producers after the
+  // sinks return so a full output queue cannot hide a row-count failure.
   for (auto& sinkDriver : sinkDrivers) {
     sinkDriver->joinThreads();
   }
   VLOG(3) << "All sink tasks done.";
+  for (auto& sourceMock : sourceMocks) {
+    sourceMock->requestStop();
+    sourceMock->joinThreads();
+  }
+  VLOG(3) << "Source tasks done.";
 
   // Remove the srcTasks from the queue manager, so queue get freed
   for (const auto& srcTaskId : srcTaskIds) {
-    queueManager_->removeTask(srcTaskId);
+    queueManager()->removeTask(srcTaskId);
   }
+
+  const size_t expectedRows = static_cast<size_t>(p.numChunks) *
+      p.numRowsPerChunk * p.numPartitions * numUpstreamTasks * p.numSrcDrivers;
+  size_t totalReceivedRows = 0;
+  for (auto& sinkDriver : sinkDrivers) {
+    totalReceivedRows += sinkDriver->numRows();
+  }
+  EXPECT_EQ(expectedRows, totalReceivedRows);
 
   // Check data integrity across all partitions
   bool allDataValid = true;
@@ -557,11 +475,12 @@ TEST_P(UcxExchangeTest, bandwidthTest) {
     // block sending
     auto srcTask = createSourceTask(
         srcTaskId, pool_, UcxTestData::kTestRowType, FOUR_GBYTES * 10);
-    queueManager_->initializeTask(
+    queueManager()->initializeTask(
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         p.numPartitions,
-        p.numSrcDrivers);
+        p.numSrcDrivers,
+        /*transportOptions=*/"");
 
     // Mock the UcxPartitionedOutput operator, it will produce numChunks of
     // data each containing numRowsPerChunk of data copied from the UcxTestData
@@ -631,7 +550,7 @@ TEST_P(UcxExchangeTest, bandwidthTest) {
 
   // Remove the srcTasks from the queue manager, so queue get freed
   for (const auto& srcTaskId : srcTaskIds) {
-    queueManager_->removeTask(srcTaskId);
+    queueManager()->removeTask(srcTaskId);
   }
 
   VLOG(3) << "- UcxExchangeTest::bandwidth";
@@ -670,11 +589,12 @@ TEST_P(UcxExchangeTest, realPartitionedOutputTest) {
       srcTaskId, pool_, rowType, p.numPartitions, partitionKeys);
 
   // Tell the queue manager that a new source task exists
-  queueManager_->initializeTask(
+  queueManager()->initializeTask(
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       p.numPartitions,
-      p.numSrcDrivers);
+      p.numSrcDrivers,
+      /*transportOptions=*/"");
 
   // Create table generator for wide tables, nullptr for narrow tables
   std::shared_ptr<BaseTableGenerator> tableGenerator;
@@ -717,13 +637,18 @@ TEST_P(UcxExchangeTest, realPartitionedOutputTest) {
     sinkDriver->run();
   }
 
-  sourceDriver->joinThreads();
-  VLOG(3) << "Source task done.";
-
+  // A sink may finish early on a regression. Stop the producers after the
+  // sinks return so a full output queue cannot hide a row-count failure.
   for (auto& sinkDriver : sinkDrivers) {
     sinkDriver->joinThreads();
   }
   VLOG(3) << "All sink tasks done.";
+  sourceDriver->requestStop();
+  sourceDriver->joinThreads();
+  VLOG(3) << "Source task done.";
+
+  // Cleanup
+  queueManager()->removeTask(srcTaskId);
 
   // Total rows received across all partitions should equal total rows sent
   size_t expectedRows = p.numChunks * p.numRowsPerChunk * p.numSrcDrivers;
@@ -735,9 +660,6 @@ TEST_P(UcxExchangeTest, realPartitionedOutputTest) {
   VLOG(3) << "Expected rows: " << expectedRows
           << ", received rows: " << totalReceivedRows;
   GTEST_ASSERT_EQ(expectedRows, totalReceivedRows);
-
-  // Cleanup
-  queueManager_->removeTask(srcTaskId);
 
   VLOG(3) << "- UcxExchangeTest::realPartitionedOutputTest";
 }
@@ -834,11 +756,12 @@ TEST_P(UcxExchangeTest, realPartitionedOutputDataIntegrityTest) {
       srcTaskId, pool_, rowType, p.numPartitions, partitionKeys);
 
   // Tell the queue manager that a new source task exists
-  queueManager_->initializeTask(
+  queueManager()->initializeTask(
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       p.numPartitions,
-      numSrcDrivers);
+      numSrcDrivers,
+      /*transportOptions=*/"");
 
   // Create SourceDriverMock with the tableGenerator
   auto sourceDriver = std::make_shared<SourceDriverMock>(
@@ -878,13 +801,18 @@ TEST_P(UcxExchangeTest, realPartitionedOutputDataIntegrityTest) {
     sinkDriver->run();
   }
 
-  sourceDriver->joinThreads();
-  VLOG(3) << "Source task done.";
-
+  // A sink may finish early on a regression. Stop the producers after the
+  // sinks return so a full output queue cannot hide a row-count failure.
   for (auto& sinkDriver : sinkDrivers) {
     sinkDriver->joinThreads();
   }
   VLOG(3) << "All sink tasks done.";
+  sourceDriver->requestStop();
+  sourceDriver->joinThreads();
+  VLOG(3) << "Source task done.";
+
+  // Cleanup
+  queueManager()->removeTask(srcTaskId);
 
   // Verify total row count
   size_t expectedTotalRows = p.numChunks * p.numRowsPerChunk * numSrcDrivers;
@@ -913,10 +841,56 @@ TEST_P(UcxExchangeTest, realPartitionedOutputDataIntegrityTest) {
         << "Data integrity verification skipped for wide table with multi-partition";
   }
 
-  // Cleanup
-  queueManager_->removeTask(srcTaskId);
-
   VLOG(3) << "- UcxExchangeTest::realPartitionedOutputDataIntegrityTest";
+}
+
+// A sink that has finished cannot release backpressure. Exercise stopping both
+// the input loop and the final drain of the real partitioned output operator.
+TEST_F(UcxExchangeFocusedTest, sourceDriversStopOverCapacity) {
+  for (const uint32_t numDrivers : {1, 4}) {
+    for (const uint32_t numChunks : {1, 100}) {
+      SCOPED_TRACE(fmt::format("drivers={}, chunks={}", numDrivers, numChunks));
+      const auto taskId = getUniqueTaskPrefix() + "stopOverCapacity";
+      auto task = createPartitionedOutputTask(
+          taskId, pool_, UcxTestData::kTestRowType, 1, {}, 1);
+      queueManager()->initializeTask(
+          task,
+          core::PartitionedOutputNode::Kind::kPartitioned,
+          1,
+          numDrivers,
+          /*transportOptions=*/"");
+      SourceDriverMock source(task, numDrivers, numChunks, 10'000);
+      source.run();
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (queueManager()->stats(taskId)->totalPagesSent < numDrivers) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          ADD_FAILURE() << "The producers did not enqueue their first chunks";
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      auto joined =
+          std::async(std::launch::async, [&]() { source.joinThreads(); });
+      EXPECT_EQ(
+          joined.wait_for(std::chrono::milliseconds(100)),
+          std::future_status::timeout);
+      source.requestStop();
+      if (joined.wait_for(std::chrono::seconds(10)) !=
+          std::future_status::ready) {
+        ADD_FAILURE() << "requestStop() did not end the producers' wait";
+        queueManager()->deleteResults(taskId, 0);
+        joined.get();
+        queueManager()->removeTask(taskId);
+        continue;
+      }
+      joined.get();
+      const auto stats = queueManager()->stats(taskId);
+      EXPECT_EQ(stats->totalPagesSent, numDrivers);
+      EXPECT_FALSE(stats->noMoreData);
+      queueManager()->removeTask(taskId);
+    }
+  }
 }
 
 // Focused regression test for shared UcxExchangeClient ownership. This
@@ -924,12 +898,7 @@ TEST_P(UcxExchangeTest, realPartitionedOutputDataIntegrityTest) {
 // task-split path, to isolate close behavior after the client is populated.
 // Closing one operator must not close the shared client while another operator
 // still needs to drain data.
-TEST_P(UcxExchangeTest, sharedClientSurvivesOneExchangeClose) {
-  // This test doesn't use parameters - run only for the first param set.
-  if (GetParam() != generateTestParams().front()) {
-    GTEST_SKIP() << "sharedClientSurvivesOneExchangeClose: runs only once";
-  }
-
+TEST_F(UcxExchangeFocusedTest, sharedClientSurvivesOneExchangeClose) {
   const std::string taskPrefix = getUniqueTaskPrefix();
   const std::string srcTaskId = taskPrefix + "sharedClientSrc";
   const std::string sinkTaskId = taskPrefix + "sharedClientSink";
@@ -942,11 +911,12 @@ TEST_P(UcxExchangeTest, sharedClientSurvivesOneExchangeClose) {
 
   auto rowType = UcxTestData::kTestRowType;
   auto srcTask = createSourceTask(srcTaskId, pool_, rowType);
-  queueManager_->initializeTask(
+  queueManager()->initializeTask(
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       numPartitions,
-      numSourceDrivers);
+      numSourceDrivers,
+      /*transportOptions=*/"");
 
   auto sourceMock = std::make_shared<UcxPartitionedOutputMock>(
       srcTaskId, numSourceDrivers, numPartitions, numChunks, numRowsPerChunk);
@@ -1007,23 +977,13 @@ TEST_P(UcxExchangeTest, sharedClientSurvivesOneExchangeClose) {
 
   EXPECT_EQ(rowsReceived, static_cast<uint64_t>(numChunks) * numRowsPerChunk);
 
-  queueManager_->removeTask(srcTaskId);
+  queueManager()->removeTask(srcTaskId);
 }
 
 // Test that verifies intra-node exchange does not livelock when a producing
 // task is removed while the consumer is polling IntraNodeTransferRegistry.
 // Before the fix: test times out (livelock). After the fix: test passes.
-TEST_P(UcxExchangeTest, intraNodeTaskRemovalLivelock) {
-  // This test doesn't use parameters — run only for the first param set.
-  {
-    ExchangeTestParams p = GetParam();
-    if (p.numSrcDrivers != 1 || p.numDstDrivers != 1 || p.numPartitions != 1 ||
-        p.numChunks != 100 || p.numUpstreamTasks != 1 ||
-        p.tableType != TableType::NARROW) {
-      GTEST_SKIP() << "intraNodeTaskRemovalLivelock: runs only once";
-    }
-  }
-
+TEST_F(UcxExchangeFocusedTest, intraNodeTaskRemovalLivelock) {
   const std::string taskPrefix = getUniqueTaskPrefix();
   const std::string srcTaskId = taskPrefix + "srcProducerNeverSends";
   const std::string sinkTaskId = taskPrefix + "sinkConsumer";
@@ -1033,11 +993,12 @@ TEST_P(UcxExchangeTest, intraNodeTaskRemovalLivelock) {
   // 1. Create and initialize source task but never enqueue any data.
   //    This simulates a producer that gets cancelled before producing.
   auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
-  queueManager_->initializeTask(
+  queueManager()->initializeTask(
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       numPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   // 2. Create sink task with exchange plan node.
   core::PlanNodeId exchangeNodeId;
@@ -1064,7 +1025,7 @@ TEST_P(UcxExchangeTest, intraNodeTaskRemovalLivelock) {
   //    removal. After the fix, the consumer should detect this and stop
   //    polling.
   srcTask->requestAbort();
-  queueManager_->removeTask(srcTaskId);
+  queueManager()->removeTask(srcTaskId);
 
   // 6. Wait for sink to complete with a timeout.
   auto future =
@@ -1090,17 +1051,7 @@ TEST_P(UcxExchangeTest, intraNodeTaskRemovalLivelock) {
 // The fix disables intra-node at handshake time for broadcast tasks, falling
 // back to UCXX. This test verifies that broadcast with intra-node enabled
 // completes without crash and delivers correct data.
-TEST_P(UcxExchangeTest, broadcastIntraNodeFallback) {
-  // This test doesn't use parameters — run only for the first param set.
-  {
-    ExchangeTestParams p = GetParam();
-    if (p.numSrcDrivers != 1 || p.numDstDrivers != 1 || p.numPartitions != 1 ||
-        p.numChunks != 100 || p.numUpstreamTasks != 1 ||
-        p.tableType != TableType::NARROW) {
-      GTEST_SKIP() << "broadcastIntraNodeFallback: runs only once";
-    }
-  }
-
+TEST_F(UcxExchangeFocusedTest, broadcastIntraNodeFallback) {
   // Enable intra-node exchange so the Acceptor's broadcast guard is exercised.
   auto& config = cudf_velox::CudfConfig::getInstance();
   const bool origIntraNode = config.intraNodeExchange;
@@ -1115,13 +1066,14 @@ TEST_P(UcxExchangeTest, broadcastIntraNodeFallback) {
 
   // Create source task with broadcast mode.
   auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
-  queueManager_->initializeTask(
+  queueManager()->initializeTask(
       srcTask,
       core::PartitionedOutputNode::Kind::kBroadcast,
       numDestinations,
-      numDrivers);
+      numDrivers,
+      /*transportOptions=*/"");
   // Finalize destinations for broadcast.
-  queueManager_->updateOutputBuffers(srcTaskId, numDestinations, true);
+  queueManager()->updateOutputBuffers(srcTaskId, numDestinations, true);
 
   // Create one sink per destination. Each connects to its own destination
   // index.
@@ -1167,7 +1119,7 @@ TEST_P(UcxExchangeTest, broadcastIntraNodeFallback) {
   }
 
   // Cleanup.
-  queueManager_->removeTask(srcTaskId);
+  queueManager()->removeTask(srcTaskId);
   config.intraNodeExchange = origIntraNode;
 }
 
@@ -1179,17 +1131,7 @@ TEST_P(UcxExchangeTest, broadcastIntraNodeFallback) {
 // the placeholder was already created with intra-node enabled.
 // Without a fix, this causes a SIGSEGV when the intra-node source
 // destructively moves gpu_data from the shared packed_columns object.
-TEST_P(UcxExchangeTest, broadcastIntraNodePlaceholderRace) {
-  // This test doesn't use parameters — run only for the first param set.
-  {
-    ExchangeTestParams p = GetParam();
-    if (p.numSrcDrivers != 1 || p.numDstDrivers != 1 || p.numPartitions != 1 ||
-        p.numChunks != 100 || p.numUpstreamTasks != 1 ||
-        p.tableType != TableType::NARROW) {
-      GTEST_SKIP() << "broadcastIntraNodePlaceholderRace: runs only once";
-    }
-  }
-
+TEST_F(UcxExchangeFocusedTest, broadcastIntraNodePlaceholderRace) {
   // Enable intra-node exchange so the race condition can manifest.
   auto& config = cudf_velox::CudfConfig::getInstance();
   const bool origIntraNode = config.intraNodeExchange;
@@ -1233,14 +1175,15 @@ TEST_P(UcxExchangeTest, broadcastIntraNodePlaceholderRace) {
   // Step 3: NOW initialize the task with broadcast mode.
   // This upgrades the placeholder queue to broadcast.
   auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
-  queueManager_->initializeTask(
+  queueManager()->initializeTask(
       srcTask,
       core::PartitionedOutputNode::Kind::kBroadcast,
       numDestinations,
-      numDrivers);
+      numDrivers,
+      /*transportOptions=*/"");
 
   // Step 4: Finalize destinations for broadcast.
-  queueManager_->updateOutputBuffers(srcTaskId, numDestinations, true);
+  queueManager()->updateOutputBuffers(srcTaskId, numDestinations, true);
 
   // Step 5: Create and run the producer.
   auto sourceMock = std::make_shared<UcxPartitionedOutputMock>(
@@ -1262,24 +1205,14 @@ TEST_P(UcxExchangeTest, broadcastIntraNodePlaceholderRace) {
   }
 
   // Cleanup.
-  queueManager_->removeTask(srcTaskId);
+  queueManager()->removeTask(srcTaskId);
   config.intraNodeExchange = origIntraNode;
 }
 
 // Test that UcxPartitionedOutput's batch accumulation correctly merges many
 // small input chunks into fewer, larger output chunks while preserving all rows
 // and data integrity.
-TEST_P(UcxExchangeTest, batchAccumulationTest) {
-  // This test doesn't use parameters — run only for the first param set.
-  {
-    ExchangeTestParams p = GetParam();
-    if (p.numSrcDrivers != 1 || p.numDstDrivers != 1 || p.numPartitions != 1 ||
-        p.numChunks != 100 || p.numUpstreamTasks != 1 ||
-        p.tableType != TableType::NARROW) {
-      GTEST_SKIP() << "batchAccumulationTest: runs only once";
-    }
-  }
-
+TEST_F(UcxExchangeFocusedTest, batchAccumulationTest) {
   const int kTargetRows = UcxPartitionedOutput::kDefaultTargetRowsPerChunk;
 
   // --- Scenario 1: Small chunks that SHOULD be accumulated ---
@@ -1302,11 +1235,12 @@ TEST_P(UcxExchangeTest, batchAccumulationTest) {
 
     auto srcTask =
         createPartitionedOutputTask(srcTaskId, pool_, rowType, numPartitions);
-    queueManager_->initializeTask(
+    queueManager()->initializeTask(
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        numDrivers);
+        numDrivers,
+        /*transportOptions=*/"");
 
     auto sourceDriver = std::make_shared<SourceDriverMock>(
         srcTask, numDrivers, numChunks, numRowsPerChunk, dataToSend);
@@ -1356,7 +1290,7 @@ TEST_P(UcxExchangeTest, batchAccumulationTest) {
     EXPECT_LT(sinkDriver->numChunksReceived(), static_cast<uint64_t>(numChunks))
         << "Accumulation should reduce chunk count";
 
-    queueManager_->removeTask(srcTaskId);
+    queueManager()->removeTask(srcTaskId);
   }
 
   // --- Scenario 2: Small chunks with a remainder (not evenly divisible) ---
@@ -1378,11 +1312,12 @@ TEST_P(UcxExchangeTest, batchAccumulationTest) {
 
     auto srcTask =
         createPartitionedOutputTask(srcTaskId, pool_, rowType, numPartitions);
-    queueManager_->initializeTask(
+    queueManager()->initializeTask(
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        numDrivers);
+        numDrivers,
+        /*transportOptions=*/"");
 
     auto sourceDriver = std::make_shared<SourceDriverMock>(
         srcTask, numDrivers, numChunks, numRowsPerChunk, dataToSend);
@@ -1423,7 +1358,7 @@ TEST_P(UcxExchangeTest, batchAccumulationTest) {
     EXPECT_EQ(sinkDriver->numChunksReceived(), expectedOutputChunks)
         << "Remainder chunks should be flushed on noMoreInput";
 
-    queueManager_->removeTask(srcTaskId);
+    queueManager()->removeTask(srcTaskId);
   }
 
   // --- Scenario 3: Large chunks (>= threshold) should NOT be accumulated ---
@@ -1445,11 +1380,12 @@ TEST_P(UcxExchangeTest, batchAccumulationTest) {
 
     auto srcTask =
         createPartitionedOutputTask(srcTaskId, pool_, rowType, numPartitions);
-    queueManager_->initializeTask(
+    queueManager()->initializeTask(
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        numDrivers);
+        numDrivers,
+        /*transportOptions=*/"");
 
     auto sourceDriver = std::make_shared<SourceDriverMock>(
         srcTask, numDrivers, numChunks, numRowsPerChunk, dataToSend);
@@ -1487,7 +1423,7 @@ TEST_P(UcxExchangeTest, batchAccumulationTest) {
     EXPECT_EQ(sinkDriver->numChunksReceived(), static_cast<uint64_t>(numChunks))
         << "Large chunks should not be accumulated";
 
-    queueManager_->removeTask(srcTaskId);
+    queueManager()->removeTask(srcTaskId);
   }
 
   // --- Scenario 4: Custom threshold via QueryConfig ---
@@ -1515,11 +1451,12 @@ TEST_P(UcxExchangeTest, batchAccumulationTest) {
 
     auto srcTask = createPartitionedOutputTask(
         srcTaskId, pool_, rowType, numPartitions, {}, FOUR_GBYTES, extraConfig);
-    queueManager_->initializeTask(
+    queueManager()->initializeTask(
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        numDrivers);
+        numDrivers,
+        /*transportOptions=*/"");
 
     auto sourceDriver = std::make_shared<SourceDriverMock>(
         srcTask, numDrivers, numChunks, numRowsPerChunk, dataToSend);
@@ -1561,30 +1498,19 @@ TEST_P(UcxExchangeTest, batchAccumulationTest) {
     EXPECT_EQ(sinkDriver->numChunksReceived(), expectedOutputChunks)
         << "Custom threshold should control accumulation granularity";
 
-    queueManager_->removeTask(srcTaskId);
+    queueManager()->removeTask(srcTaskId);
   }
 }
 
-// Regression test: aborting a source task while UCXX tagRecv requests are
-// in-flight must not crash.  Before the deferred-request-cleanup fix,
-// UcxExchangeSource::cleanUp() would destroy the request (and its GPU
-// buffer) while UCX was still using it, causing cudaErrorIllegalAddress in
-// ucp_mem_type_unpack.  The fix moves outstanding requests to
-// Communicator::deferredRequests_ so buffers stay alive until UCX finishes.
-TEST_P(UcxExchangeTest, deferredRequestCleanupOnTaskAbort) {
-  // This test doesn't use parameters — run only for the first param set.
-  {
-    ExchangeTestParams p = GetParam();
-    if (p.numSrcDrivers != 1 || p.numDstDrivers != 1 || p.numPartitions != 1 ||
-        p.numChunks != 100 || p.numUpstreamTasks != 1 ||
-        p.tableType != TableType::NARROW) {
-      GTEST_SKIP() << "deferredRequestCleanupOnTaskAbort: runs only once";
-    }
-  }
-
+// Smoke test: aborting a source task after starting a UCX exchange must not
+// crash or leave the sink driver hanging.
+TEST_F(UcxExchangeFocusedTest, sourceTaskAbortDoesNotCrashOrHang) {
   // Ensure intra-node is disabled so we exercise the UCXX path (tagRecv).
   auto& config = cudf_velox::CudfConfig::getInstance();
   const bool origIntraNode = config.intraNodeExchange;
+  SCOPE_EXIT {
+    config.intraNodeExchange = origIntraNode;
+  };
   config.intraNodeExchange = false;
 
   const std::string taskPrefix = getUniqueTaskPrefix();
@@ -1593,7 +1519,7 @@ TEST_P(UcxExchangeTest, deferredRequestCleanupOnTaskAbort) {
   const int numPartitions = 1;
   const int partitionId = 0;
   const int numDrivers = 1;
-  // Enough data to keep UCXX transfers actively in-flight when we abort.
+  // Generate data for the exchange before aborting the source.
   const int numChunks = 50;
   const int numRowsPerChunk = 100000;
 
@@ -1601,11 +1527,12 @@ TEST_P(UcxExchangeTest, deferredRequestCleanupOnTaskAbort) {
 
   // 1. Create and initialize source task with data to send.
   auto srcTask = createSourceTask(srcTaskId, pool_, rowType);
-  queueManager_->initializeTask(
+  queueManager()->initializeTask(
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       numPartitions,
-      numDrivers);
+      numDrivers,
+      /*transportOptions=*/"");
 
   auto sourceMock = std::make_shared<UcxPartitionedOutputMock>(
       srcTaskId, numDrivers, numPartitions, numChunks, numRowsPerChunk);
@@ -1625,18 +1552,19 @@ TEST_P(UcxExchangeTest, deferredRequestCleanupOnTaskAbort) {
   sourceMock->run();
   sinkDriver->run();
 
-  // 4. Wait for UCXX transfers to be actively in-flight.
+  // 4. Allow the exchange to start before aborting.
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-  // 5. Abort the source task while transfers are in-flight.
-  //    This triggers UcxExchangeServer::close() which cancels tagSend,
-  //    and eventually UcxExchangeSource::cleanUp() which must defer
-  //    the request (with its GPU buffer) to Communicator::deferredRequests_.
+  // 5. Stop the mock publisher, which is not owned by the task, so it cannot
+  //    enqueue into a terminated output queue after abort.
+  sourceMock->requestStop();
+  sourceMock->joinThreads();
+
   srcTask->requestAbort();
-  queueManager_->removeTask(srcTaskId);
+  queueManager()->removeTask(srcTaskId);
 
   // 6. Wait for the sink driver to complete (it should detect the abort
-  //    and finish, not crash with cudaErrorIllegalAddress).
+  //    and finish without crashing).
   auto future =
       std::async(std::launch::async, [&]() { sinkDriver->joinThreads(); });
   auto status = future.wait_for(std::chrono::seconds(15));
@@ -1645,25 +1573,13 @@ TEST_P(UcxExchangeTest, deferredRequestCleanupOnTaskAbort) {
     sinkTask->requestAbort();
     future.wait();
     FAIL() << "Sink driver did not complete within 15s after source abort"
-           << " — possible hang in UCXX request cleanup";
+           << " — possible exchange abort hang";
   }
 
-  // 7. Join source mock threads.
-  sourceMock->joinThreads();
-
-  // 8. Allow Communicator's event loop to sweep deferred requests.
+  // 7. Allow the Communicator's event loop to run before teardown.
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-  // If we reach here without crashing, the deferred cleanup is working.
-  VLOG(0) << "deferredRequestCleanupOnTaskAbort: completed without crash";
-
-  config.intraNodeExchange = origIntraNode;
+  VLOG(0) << "sourceTaskAbortDoesNotCrashOrHang: completed without crash";
 }
-
-std::shared_ptr<UcxOutputQueueManager> UcxExchangeTest::queueManager_;
-std::shared_ptr<std::thread> UcxExchangeTest::communicatorThread_;
-std::shared_ptr<Communicator> UcxExchangeTest::communicator_;
-std::atomic<uint32_t> UcxExchangeTest::testCounter_{0};
-uint16_t UcxExchangeTest::communicatorPort_{0};
 
 } // namespace facebook::velox::ucx_exchange

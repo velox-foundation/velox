@@ -48,6 +48,7 @@
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/TypeWithId.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/ChunkedStream.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/benchmarks/BenchmarkUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -55,8 +56,7 @@
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
-#include "velox/dwio/nimble/velox/ChunkedStream.h"
-#include "velox/dwio/nimble/velox/selective/SelectiveNimbleReader.h"
+#include "velox/dwio/nimble/selective/SelectiveNimbleReader.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/vector/FlatVector.h"
@@ -450,15 +450,14 @@ class AlpFileBenchmarkFixture {
           std::make_unique<velox::common::FloatingPointRange<FloatType>>(
               FloatType{0}, true, false, filterUpper_, false, false, false));
     }
-    auto options = readerOptions();
-    options.setScanSpec(scanSpec);
+    auto options = readerOptions(scanSpec);
     nimble::SelectiveNimbleReaderFactory factory;
     auto reader = factory.createReader(
         std::make_unique<common::BufferedInput>(
-            std::make_shared<velox::InMemoryReadFile>(file_), *pool_),
+            std::make_shared<velox::InMemoryReadFile>(file_),
+            facebook::velox::FileIoContext{.pool = pool_.get()}),
         options);
     common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(velox::asRowType(input_->type()));
     auto rowReader = reader->createRowReader(rowOptions);
     velox::VectorPtr output =
@@ -520,8 +519,9 @@ class AlpFileBenchmarkFixture {
     return !filtered || (!isNull(row) && values_[row] <= filterUpper_);
   }
 
-  common::ReaderOptions readerOptions() const {
-    common::ReaderOptions options(pool_.get());
+  common::ReaderOptions readerOptions(
+      std::shared_ptr<velox::common::ScanSpec> scanSpec = nullptr) const {
+    common::ReaderOptions options(pool_.get(), std::move(scanSpec));
     options.setDataIoStats(std::make_shared<velox::io::IoStatistics>());
     options.setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
     return options;

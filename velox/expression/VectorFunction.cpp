@@ -193,6 +193,28 @@ std::shared_ptr<VectorFunction> getVectorFunction(
   return functionWithMetadata->first;
 }
 
+void checkConstantArguments(
+    std::string_view name,
+    const FunctionSignature& signature,
+    const std::vector<TypePtr>& inputTypes,
+    const std::vector<VectorPtr>& constantInputs) {
+  if (!signature.hasConstantArgument()) {
+    return;
+  }
+
+  const auto& constantArguments = signature.constantArguments();
+  for (size_t i = 0; i < inputTypes.size(); ++i) {
+    const auto index = std::min(i, constantArguments.size() - 1);
+    if (!constantArguments[index] || signature.isLambdaArgumentAt(index)) {
+      continue;
+    }
+    if (i >= constantInputs.size() || constantInputs[i] == nullptr) {
+      VELOX_USER_FAIL(
+          "Argument must be constant: {}, position {}", name, i + 1);
+    }
+  }
+}
+
 std::optional<
     std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata>>
 getVectorFunctionWithMetadata(
@@ -215,6 +237,8 @@ getVectorFunctionWithMetadata(
           exec::SignatureBinder binder(
               *signature, inputTypes, TypeCoercer::defaults());
           if (binder.tryBind()) {
+            checkConstantArguments(
+                name, *signature, inputTypes, constantInputs);
             auto inputArgs = toVectorFunctionArgs(inputTypes, constantInputs);
 
             return {
@@ -267,13 +291,51 @@ bool registerVectorFunction(
     VectorFunctionMetadata metadata,
     bool overwrite,
     std::string_view defaultOwner) {
+  return registerVectorFunction(
+             std::vector<std::string>{std::string(name)},
+             std::move(signatures),
+             std::move(func),
+             std::move(metadata),
+             overwrite,
+             defaultOwner)
+      .front();
+}
+
+std::vector<bool> registerStatefulVectorFunction(
+    const std::vector<std::string>& names,
+    std::vector<FunctionSignaturePtr> signatures,
+    VectorFunctionFactory factory,
+    VectorFunctionMetadata metadata,
+    bool overwrite,
+    std::string_view defaultOwner) {
+  std::vector<bool> inserted;
+  inserted.reserve(names.size());
+  for (const auto& name : names) {
+    inserted.push_back(registerStatefulVectorFunction(
+        name, signatures, factory, metadata, overwrite, defaultOwner));
+  }
+  return inserted;
+}
+
+std::vector<bool> registerVectorFunction(
+    const std::vector<std::string>& names,
+    std::vector<FunctionSignaturePtr> signatures,
+    std::unique_ptr<VectorFunction> func,
+    VectorFunctionMetadata metadata,
+    bool overwrite,
+    std::string_view defaultOwner) {
   std::shared_ptr<VectorFunction> sharedFunc = std::move(func);
   auto factory = [sharedFunc](
                      const auto& /*name*/,
                      const auto& /*vectorArg*/,
                      const auto& /*config*/) { return sharedFunc; };
   return registerStatefulVectorFunction(
-      name, signatures, factory, metadata, overwrite, defaultOwner);
+      names,
+      std::move(signatures),
+      std::move(factory),
+      std::move(metadata),
+      overwrite,
+      defaultOwner);
 }
 
 } // namespace facebook::velox::exec

@@ -235,6 +235,18 @@ getVectorFunctionWithMetadata(
     const std::vector<VectorPtr>& constantInputs,
     const core::QueryConfig& config);
 
+/// Throws a user error if a call of function 'name' passes a non-constant value
+/// for an argument that 'signature' declares constant. 'inputTypes' and
+/// 'constantInputs' describe the call as in getVectorFunction. The last flag of
+/// a variadic signature applies to every argument it repeats. Lambda arguments
+/// are exempt: a lambda is fixed in the expression, but it is not a constant
+/// expression.
+void checkConstantArguments(
+    std::string_view name,
+    const FunctionSignature& signature,
+    const std::vector<TypePtr>& inputTypes,
+    const std::vector<VectorPtr>& constantInputs);
+
 /// Registers stateless VectorFunction. The same instance will be used for all
 /// expressions.
 /// 'defaultOwner' is recorded only when 'metadata' does not already name an
@@ -243,6 +255,17 @@ getVectorFunctionWithMetadata(
 /// Returns true iff an new function is inserted
 bool registerVectorFunction(
     std::string_view name,
+    std::vector<FunctionSignaturePtr> signatures,
+    std::unique_ptr<VectorFunction> func,
+    VectorFunctionMetadata metadata = {},
+    bool overwrite = true,
+    std::string_view defaultOwner = {});
+
+/// Registers one stateless VectorFunction under several names, such as a
+/// function and its aliases. All names share the same instance.
+/// Returns, for each name, true iff a new function is inserted.
+std::vector<bool> registerVectorFunction(
+    const std::vector<std::string>& names,
     std::vector<FunctionSignaturePtr> signatures,
     std::unique_ptr<VectorFunction> func,
     VectorFunctionMetadata metadata = {},
@@ -296,6 +319,17 @@ VectorFunctionFactory makeVectorFunctionFactory() {
 // Returns true iff the function was inserted
 bool registerStatefulVectorFunction(
     std::string_view name,
+    std::vector<FunctionSignaturePtr> signatures,
+    VectorFunctionFactory factory,
+    VectorFunctionMetadata metadata = {},
+    bool overwrite = true,
+    std::string_view defaultOwner = {});
+
+// Registers one stateful VectorFunction under several names, such as a
+// function and its aliases.
+// Returns, for each name, true iff the function was inserted.
+std::vector<bool> registerStatefulVectorFunction(
+    const std::vector<std::string>& names,
     std::vector<FunctionSignaturePtr> signatures,
     VectorFunctionFactory factory,
     VectorFunctionMetadata metadata = {},

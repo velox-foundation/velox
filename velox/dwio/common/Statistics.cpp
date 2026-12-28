@@ -172,12 +172,15 @@ std::string MapColumnStatistics::toString() const {
 void DecodingStats::merge(const DecodingStats& other) {
   decompressCPUTimeNanos.merge(other.decompressCPUTimeNanos);
   decodeCPUTimeNanos.merge(other.decodeCPUTimeNanos);
+  inputCopyBytes.merge(other.inputCopyBytes);
 }
 
 void DecodingStats::toRuntimeMetrics(
     std::string_view prefix,
     std::unordered_map<std::string, RuntimeMetric>& result) const {
-  const auto addCounter = [&](std::string_view name, const auto& counter) {
+  const auto addCounter = [&](std::string_view name,
+                              const auto& counter,
+                              RuntimeCounter::Unit unit) {
     if (counter.count() == 0) {
       return;
     }
@@ -188,11 +191,16 @@ void DecodingStats::toRuntimeMetrics(
             counter.count(),
             saturateCast(counter.min()),
             saturateCast(counter.max()),
-            RuntimeCounter::Unit::kNanos},
+            unit},
         result);
   };
-  addCounter("decompressCPUTimeNanos", decompressCPUTimeNanos);
-  addCounter("decodeCPUTimeNanos", decodeCPUTimeNanos);
+  addCounter(
+      "decompressCPUTimeNanos",
+      decompressCPUTimeNanos,
+      RuntimeCounter::Unit::kNanos);
+  addCounter(
+      "decodeCPUTimeNanos", decodeCPUTimeNanos, RuntimeCounter::Unit::kNanos);
+  addCounter("inputCopyBytes", inputCopyBytes, RuntimeCounter::Unit::kBytes);
 }
 
 void ColumnRuntimeStats::accumulateStat(
@@ -311,37 +319,43 @@ RuntimeStats::toRuntimeMetricMap() const {
     result.emplace(name, RuntimeMetric(metric.sum, metric.unit));
   }
   if (skippedSplits > 0) {
-    result.emplace("skippedSplits", RuntimeMetric(skippedSplits));
+    result.emplace(kSkippedSplits, RuntimeMetric(skippedSplits));
   }
   if (processedSplits > 0) {
-    result.emplace("processedSplits", RuntimeMetric(processedSplits));
+    result.emplace(kProcessedSplits, RuntimeMetric(processedSplits));
   }
   if (skippedSplitBytes > 0) {
     result.emplace(
-        "skippedSplitBytes",
+        kSkippedSplitBytes,
         RuntimeMetric(skippedSplitBytes, RuntimeCounter::Unit::kBytes));
   }
   if (skippedStrides > 0) {
-    result.emplace("skippedStrides", RuntimeMetric(skippedStrides));
+    result.emplace(kSkippedStrides, RuntimeMetric(skippedStrides));
   }
   if (processedStrides > 0) {
-    result.emplace("processedStrides", RuntimeMetric(processedStrides));
+    result.emplace(kProcessedStrides, RuntimeMetric(processedStrides));
+  }
+  if (chunkSkippedRows > 0) {
+    result.emplace(kChunkSkippedRows, RuntimeMetric(chunkSkippedRows));
+  }
+  if (processedRows > 0) {
+    result.emplace(kProcessedRows, RuntimeMetric(processedRows));
   }
   if (footerBufferOverread > 0) {
     result.emplace(
-        "footerBufferOverread",
+        kFooterBufferOverread,
         RuntimeMetric(footerBufferOverread, RuntimeCounter::Unit::kBytes));
   }
   if (footerBufferUnderread > 0) {
     result.emplace(
-        "footerBufferUnderread",
+        kFooterBufferUnderread,
         RuntimeMetric(footerBufferUnderread, RuntimeCounter::Unit::kBytes));
   }
   if (footerCacheHit > 0) {
-    result.emplace("footerCacheHit", RuntimeMetric(footerCacheHit));
+    result.emplace(kFooterCacheHit, RuntimeMetric(footerCacheHit));
   }
   if (numStripes > 0) {
-    result.emplace("numStripes", RuntimeMetric(numStripes));
+    result.emplace(kNumStripes, RuntimeMetric(numStripes));
   }
   for (const auto& [format, metrics] : formatSpecificStats) {
     for (const auto& [name, metric] : metrics) {

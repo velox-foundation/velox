@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <folly/container/F14Map.h>
+
 #include "velox/exec/HashBitRange.h"
 #include "velox/exec/HashTable.h"
 #include "velox/exec/JoinBridge.h"
@@ -115,6 +117,32 @@ class HashJoinBridge : public JoinBridge {
   /// optional spilling related information will be returned in HashBuildResult.
   std::optional<HashBuildResult> tableOrFuture(ContinueFuture* future);
 
+  /// Columns of the current hash table extracted for all its rows.  HashProbe
+  /// wraps them in dictionaries instead of copying the values into every
+  /// output row.  See QueryConfig::kHashProbeDictionaryBuildMaxRows.
+  struct BuildVectors {
+    /// Vector of each table column.  Null for the columns that HashProbe
+    /// neither outputs nor filters on.
+    std::vector<VectorPtr> columns;
+
+    /// Position of each table row in 'columns'.  Keyed by 'const void*'
+    /// because folly hashes a 'const char*' key as a C string.
+    folly::F14FastMap<const void*, vector_size_t> rowIndices;
+  };
+
+  /// Invoked by HashProbe operator to get the build vectors of the current
+  /// hash table.  Returns null if no HashProbe has made them yet: sets 'future'
+  /// to wait if another HashProbe is making them, and otherwise leaves
+  /// 'future' unset to have the caller make them and pass them to
+  /// setBuildVectors().
+  std::shared_ptr<const BuildVectors> buildVectorsOrFuture(
+      ContinueFuture* future);
+
+  /// Invoked by the HashProbe operator that buildVectorsOrFuture() asked to
+  /// make the build vectors.  Wakes up the HashProbe operators waiting for
+  /// them.
+  void setBuildVectors(std::shared_ptr<const BuildVectors> buildVectors);
+
   /// Invoked by HashProbe operator after finishes probing the built table to
   /// set one of the previously spilled partition to restore. The HashBuild
   /// operators will then build the next hash table from the selected spilled
@@ -144,15 +172,27 @@ class HashJoinBridge : public JoinBridge {
 
   bool testingHasMoreSpilledPartitions();
 
-  /// Return the next unclaimed row container id in the current hash table for
-  /// HashProbe drivers to output build-side rows.
-  int getAndIncrementUnclaimedRowContainerId() {
-    return unclaimedRowContainerId_.fetch_add(1);
+  /// Claims the next row container of the current hash table for a HashProbe
+  /// driver to output build-side rows from, so that drivers output different
+  /// containers in parallel. Returns its id, which can be past the last.
+  int claimRowContainer() {
+    return nextRowContainerId_.fetch_add(1);
   }
 
-  /// Reset the next unclaimed row container id to 0.
-  void resetUnclaimedRowContainerId() {
-    unclaimedRowContainerId_.store(0);
+  /// Makes all row containers unclaimed, for the next hash table.
+  void resetRowContainerClaims() {
+    nextRowContainerId_.store(0);
+  }
+
+  /// Records that a HashProbe closed before consuming all probe input. Build
+  /// rows without a recorded match cannot be treated as unmatched afterwards.
+  void setProbeFinishedEarly() {
+    probeFinishedEarly_.store(true);
+  }
+
+  /// Returns true if any HashProbe closed before consuming all probe input.
+  bool probeFinishedEarly() const {
+    return probeFinishedEarly_.load();
   }
 
  private:
@@ -195,12 +235,20 @@ class HashJoinBridge : public JoinBridge {
   // processing.
   bool probeStarted_;
 
-  // Keep track of the next row container id in a hash table that has not been
-  // processed by any hash probe driver. This is used when hash probe drivers
-  // output build-side rows. When drivers are allowed to output build-side rows
-  // in parallel, drivers call getAndIncrementClaimedRowContainerId() to ensure
-  // the row containers they process do not overlap with each other.
-  std::atomic_int unclaimedRowContainerId_{0};
+  // The id of the next row container of the current hash table that no
+  // HashProbe driver has claimed.
+  std::atomic_int nextRowContainerId_{0};
+
+  // Records whether any HashProbe closed before consuming all probe input. It
+  // remains true across all spill restoration rounds once set.
+  std::atomic_bool probeFinishedEarly_{false};
+
+  // Set once by the HashProbe that makes them for all.  HashProbe uses build
+  // vectors only without spilling, so the hash table does not change.
+  std::shared_ptr<const BuildVectors> buildVectors_;
+
+  // True after a HashProbe has been asked to make 'buildVectors_'.
+  bool makingBuildVectors_{false};
 
   friend test::HashJoinBridgeTestHelper;
 };
@@ -257,10 +305,6 @@ RowTypePtr hashJoinTableType(
     const std::vector<core::FieldAccessTypedExprPtr>& joinKeys,
     const RowTypePtr& inputType,
     bool dropDuplicates);
-
-/// Returns the type of the hash table associated with this join.
-RowTypePtr hashJoinTableType(
-    const std::shared_ptr<const core::HashJoinNode>& joinNode);
 
 struct HashJoinTableSpillResult {
   HashBuildSpiller* spiller{nullptr};

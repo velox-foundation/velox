@@ -15,7 +15,9 @@
  */
 
 #include "velox/dwio/common/ScanSpec.h"
+#include "velox/dwio/common/Reader.h"
 #include "velox/dwio/common/SelectiveStructColumnReader.h"
+#include "velox/dwio/common/Statistics.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 #include <gmock/gmock.h>
@@ -36,8 +38,8 @@ class ScanSpecTest : public testing::Test, public test::VectorTestBase {
 
 TEST_F(ScanSpecTest, applyFilter) {
   auto rowVector = makeRowVector({
-      makeFlatVector<int64_t>(64, folly::identity),
-      makeFlatVector<int64_t>(128, folly::identity),
+      makeFlatIdentityVector<int64_t>(64),
+      makeFlatIdentityVector<int64_t>(128),
   });
   ASSERT_EQ(rowVector->size(), 64);
   ScanSpec scanSpec("<root>");
@@ -51,8 +53,8 @@ TEST_F(ScanSpecTest, applyFilter) {
       *rowVector->childAt("c1"), rowVector->size(), &result);
   ASSERT_EQ(result, 1ull << 63);
   rowVector = makeRowVector({
-      makeFlatVector<int64_t>(128, folly::identity),
-      makeFlatVector<int64_t>(64, folly::identity),
+      makeFlatIdentityVector<int64_t>(128),
+      makeFlatIdentityVector<int64_t>(64),
   });
   ASSERT_THROW(
       scanSpec.applyFilter(*rowVector, rowVector->size(), &result),
@@ -61,8 +63,8 @@ TEST_F(ScanSpecTest, applyFilter) {
 
 TEST_F(ScanSpecTest, setFilterResetsHasFilter) {
   auto rowVector = makeRowVector({
-      makeFlatVector<int64_t>(64, folly::identity),
-      makeFlatVector<int64_t>(64, folly::identity),
+      makeFlatIdentityVector<int64_t>(64),
+      makeFlatIdentityVector<int64_t>(64),
   });
 
   ScanSpec scanSpec("<root>");
@@ -108,6 +110,87 @@ TEST_F(ScanSpecTest, setFilterResetsHasFilter) {
   ASSERT_TRUE(scanSpec.childByName("c1")->hasFilter());
   ASSERT_FALSE(scanSpec.childByName("c0")->hasFilter());
   ASSERT_TRUE(scanSpec.hasFilter());
+}
+
+TEST_F(ScanSpecTest, setFilterEnabled) {
+  auto rowVector = makeRowVector({
+      makeFlatVector<int64_t>({5, 15, 25}),
+  });
+  ScanSpec scanSpec("<root>");
+  scanSpec.addAllChildFields(*rowVector->type());
+  auto* child = scanSpec.childByName("c0");
+  child->setFilter(std::make_shared<BigintRange>(10, 20, false));
+  BigintRange metadataFilter(0, 100, false);
+  child->addMetadataFilter(nullptr, &metadataFilter);
+  scanSpec.resetCachedValues(false);
+  ASSERT_TRUE(scanSpec.hasFilter());
+
+  child->setFilterEnabled(false);
+  scanSpec.resetCachedValues(false);
+  EXPECT_EQ(child->filter(), nullptr);
+  EXPECT_EQ(child->numMetadataFilters(), 0);
+  EXPECT_FALSE(child->hasFilter());
+  EXPECT_FALSE(scanSpec.hasFilter());
+  EXPECT_TRUE(child->hasFilterIgnoringDisabled());
+  EXPECT_TRUE(scanSpec.hasFilterIgnoringDisabled());
+
+  // applyFilter() ignores the disabled state.
+  uint64_t result = -1ll;
+  child->applyFilter(*rowVector->childAt(0), rowVector->size(), &result);
+  EXPECT_EQ(result & 0b111, 0b010);
+
+  child->setFilterEnabled(true);
+  scanSpec.resetCachedValues(false);
+  EXPECT_NE(child->filter(), nullptr);
+  EXPECT_EQ(child->numMetadataFilters(), 1);
+  EXPECT_TRUE(scanSpec.hasFilter());
+}
+
+TEST_F(ScanSpecTest, deltaUpdateKeepsMapKeysFilter) {
+  class Update : public dwio::common::DeltaColumnUpdater {
+   public:
+    explicit Update(bool keepsMapKeysFilter)
+        : keepsMapKeysFilter_(keepsMapKeysFilter) {}
+
+    void update(const RowSet& /*baseRows*/, VectorPtr& /*result*/) override {}
+
+    bool keepsMapKeysFilter() const override {
+      return keepsMapKeysFilter_;
+    }
+
+   private:
+    const bool keepsMapKeysFilter_;
+  };
+
+  ScanSpec scanSpec("<root>");
+  scanSpec.addAllChildFields(*ROW({"c0"}, {MAP(BIGINT(), BIGINT())}));
+  auto* column = scanSpec.childByName("c0");
+  auto* keys = column->childByName(ScanSpec::kMapKeysFieldName);
+  auto* values = column->childByName(ScanSpec::kMapValuesFieldName);
+  column->setFilter(std::make_shared<IsNotNull>());
+  keys->setFilter(std::make_shared<BigintRange>(10, 20, false));
+  values->setFilter(std::make_shared<BigintRange>(0, 5, false));
+
+  // Only the map keys filter stays.
+  Update keepsKeys(true);
+  column->setDeltaUpdate(&keepsKeys);
+  EXPECT_EQ(column->filter(), nullptr);
+  EXPECT_NE(keys->filter(), nullptr);
+  EXPECT_EQ(values->filter(), nullptr);
+
+  // All filters are disabled.
+  scanSpec.resetDeltaUpdates();
+  Update other(false);
+  column->setDeltaUpdate(&other);
+  EXPECT_EQ(column->filter(), nullptr);
+  EXPECT_EQ(keys->filter(), nullptr);
+  EXPECT_EQ(values->filter(), nullptr);
+
+  // All filters are re-enabled.
+  scanSpec.resetDeltaUpdates();
+  EXPECT_NE(column->filter(), nullptr);
+  EXPECT_NE(keys->filter(), nullptr);
+  EXPECT_NE(values->filter(), nullptr);
 }
 
 TEST_F(ScanSpecTest, testFilterOnConstant) {
@@ -165,6 +248,105 @@ TEST_F(ScanSpecTest, testFilterOnConstant) {
         child.setFilter(std::make_shared<IsNotNull>());
       },
       false);
+}
+
+// Reader of a file with 100 rows and one BIGINT column 'c0', whose statistics
+// say it holds 0 through 99.
+class StatisticsOnlyReader : public dwio::common::Reader {
+ public:
+  StatisticsOnlyReader() = default;
+
+  StatisticsOnlyReader(uint64_t valueCount, std::optional<bool> hasNull)
+      : valueCount_{valueCount}, hasNull_{hasNull} {}
+
+  std::optional<uint64_t> numberOfRows() const override {
+    return 100;
+  }
+
+  std::unique_ptr<dwio::common::ColumnStatistics> columnStatistics(
+      uint32_t /*index*/) const override {
+    return std::make_unique<dwio::common::IntegerColumnStatistics>(
+        valueCount_,
+        hasNull_,
+        /*rawSize=*/std::nullopt,
+        /*size=*/std::nullopt,
+        /*min=*/0,
+        /*max=*/99,
+        /*sum=*/std::nullopt);
+  }
+
+  const RowTypePtr& rowType() const override {
+    return rowType_;
+  }
+
+  const std::shared_ptr<const dwio::common::TypeWithId>& typeWithId()
+      const override {
+    return typeWithId_;
+  }
+
+  std::unique_ptr<dwio::common::RowReader> createRowReader(
+      const dwio::common::RowReaderOptions& /*options*/) const override {
+    VELOX_UNSUPPORTED();
+  }
+
+ private:
+  const uint64_t valueCount_{100};
+  const std::optional<bool> hasNull_{false};
+  const RowTypePtr rowType_{ROW("c0", BIGINT())};
+  const std::shared_ptr<const dwio::common::TypeWithId> typeWithId_{
+      dwio::common::TypeWithId::create(rowType_)};
+};
+
+TEST_F(ScanSpecTest, testFilters) {
+  const StatisticsOnlyReader reader;
+
+  // The statistics decide a column read from the file.
+  {
+    ScanSpec scanSpec("<root>");
+    scanSpec.addField("c0", 0)->setFilter(
+        std::make_shared<BigintRange>(50, 150, false));
+    EXPECT_TRUE(testFilters(scanSpec, reader));
+  }
+  {
+    ScanSpec scanSpec("<root>");
+    scanSpec.addField("c0", 0)->setFilter(
+        std::make_shared<BigintRange>(100, 200, false));
+    EXPECT_FALSE(testFilters(scanSpec, reader));
+  }
+
+  // Columns whose values do not come from the file are skipped.
+  {
+    ScanSpec scanSpec("<root>");
+    auto* child = scanSpec.addField("c0", 0);
+    child->setConstantValue(
+        BaseVector::createConstant(BIGINT(), 150LL, 1, pool()));
+    child->setFilter(std::make_shared<BigintRange>(100, 200, false));
+    EXPECT_TRUE(testFilters(scanSpec, reader));
+  }
+  {
+    ScanSpec scanSpec("<root>");
+    scanSpec.addField("c1", 0)->setFilter(
+        std::make_shared<BigintRange>(100, 200, false));
+    EXPECT_TRUE(testFilters(scanSpec, reader));
+  }
+}
+
+// Some DWRF files have statistics counting more values than the file has rows,
+// e.g. 15 values and a has-null of true in a file of 8 rows. They do not show
+// that the column has no nulls, so IS NULL must not skip the file.
+TEST_F(ScanSpecTest, testFiltersIsNullWithInconsistentStatistics) {
+  auto isNullPasses = [](const StatisticsOnlyReader& reader) {
+    ScanSpec scanSpec("<root>");
+    scanSpec.addField("c0", 0)->setFilter(std::make_shared<IsNull>());
+    return testFilters(scanSpec, reader);
+  };
+
+  EXPECT_FALSE(isNullPasses(StatisticsOnlyReader{100, false}));
+  EXPECT_FALSE(isNullPasses(StatisticsOnlyReader{100, std::nullopt}));
+  EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{99, false}));
+  EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{150, true}));
+  EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{150, std::nullopt}));
+  EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{100, true}));
 }
 
 // A child added after a snapshot was taken appears at the end of the next one.
@@ -294,7 +476,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_P(TypedScanSpecTest, applyFilterSchemaEvolution) {
   auto rowVector = makeRowVector({
-      makeFlatVector<int64_t>(64, folly::identity),
+      makeFlatIdentityVector<int64_t>(64),
       makeConstNullVector(GetParam(), 64),
   });
   ASSERT_EQ(rowVector->size(), 64);

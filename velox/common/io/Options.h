@@ -107,13 +107,6 @@ class ReaderOptions {
     return *this;
   }
 
-  /// Modifies whether a coalesced direct read packs its buffers into one
-  /// shared allocation.
-  ReaderOptions& setDirectBufferedInputSharedAllocation(bool enabled) {
-    directBufferedInputSharedAllocation_ = enabled;
-    return *this;
-  }
-
   /// Modifies the maximum load coalesce distance.
   ReaderOptions& setMaxCoalesceDistance(int32_t distance) {
     maxCoalesceDistance_ = distance;
@@ -123,6 +116,14 @@ class ReaderOptions {
   /// Modifies the maximum load coalesce bytes.
   ReaderOptions& setMaxCoalesceBytes(int64_t bytes) {
     maxCoalesceBytes_ = bytes;
+    return *this;
+  }
+
+  /// Modifies whether reads may keep the IOBufs a file returns instead of
+  /// copying them into pool memory. Takes effect only for files whose IOBuf
+  /// reads are zero-copy; see ReadFile::hasZeroCopyIOBufReads().
+  ReaderOptions& setZeroCopyIOBufReads(bool enabled) {
+    zeroCopyIOBufReads_ = enabled;
     return *this;
   }
 
@@ -149,16 +150,16 @@ class ReaderOptions {
     return loadQuantum_;
   }
 
-  bool directBufferedInputSharedAllocation() const {
-    return directBufferedInputSharedAllocation_;
-  }
-
   int32_t maxCoalesceDistance() const {
     return maxCoalesceDistance_;
   }
 
   int64_t maxCoalesceBytes() const {
     return maxCoalesceBytes_;
+  }
+
+  bool zeroCopyIOBufReads() const {
+    return zeroCopyIOBufReads_;
   }
 
   int64_t prefetchRowGroups() const {
@@ -208,10 +209,10 @@ class ReaderOptions {
   uint64_t autoPreloadLength_{DEFAULT_AUTO_PRELOAD_SIZE};
   PrefetchMode prefetchMode_{PrefetchMode::PREFETCH};
   int32_t loadQuantum_{kDefaultLoadQuantum};
-  bool directBufferedInputSharedAllocation_{false};
   int32_t maxCoalesceDistance_{kDefaultCoalesceDistance};
   int64_t maxCoalesceBytes_{kDefaultCoalesceBytes};
   int32_t prefetchRowGroups_{kDefaultPrefetchRowGroups};
   bool cacheable_{true};
+  bool zeroCopyIOBufReads_{false};
 };
 } // namespace facebook::velox::io

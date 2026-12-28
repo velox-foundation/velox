@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/exec/Spill.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
@@ -34,9 +36,32 @@ class FirstAggregateTest : public AggregationTestBase {
   void SetUp() override {
     AggregationTestBase::SetUp();
     registerAggregateFunctions("spark_");
-    // Disable incremental aggregation tests because the boolean field in
-    // intermediate result of spark_first is unset and has undefined value.
-    AggregationTestBase::disableTestIncremental();
+  }
+
+  AggregationTester tester() {
+    return AggregationTester(*this);
+  }
+
+  void assertMergedPartials(
+      const std::vector<RowVectorPtr>& inputs,
+      const std::vector<std::string>& keys,
+      std::optional<int64_t> first,
+      std::optional<int64_t> last) {
+    auto plan = PlanBuilder()
+                    .values(inputs)
+                    .finalAggregation(
+                        keys,
+                        {"spark_first(a0)", "spark_last(a1)"},
+                        {{BIGINT()}, {BIGINT()}})
+                    .planNode();
+    std::vector<VectorPtr> expected;
+    if (!keys.empty()) {
+      expected.push_back(makeFlatVector<int32_t>({0}));
+    }
+    expected.push_back(makeNullableFlatVector<int64_t>({first}));
+    expected.push_back(makeNullableFlatVector<int64_t>({last}));
+    AssertQueryBuilder(plan).maxDrivers(1).assertResults(
+        makeRowVector(expected));
   }
 
   template <typename T>
@@ -56,11 +81,12 @@ class FirstAggregateTest : public AggregationTestBase {
       // result non-deterministic.
       {
         SCOPED_TRACE("ignore null + group by");
-        testAggregations(
-            vectors,
-            {"c0"},
-            {"spark_first_ignore_null(c1)"},
-            "SELECT c0, first(c1 ORDER BY c1 NULLS LAST) FROM tmp GROUP BY c0");
+        tester()
+            .inputs(vectors)
+            .groupBy({"c0"})
+            .aggregates({"spark_first_ignore_null(c1)"})
+            .assertResults(
+                "SELECT c0, first(c1 ORDER BY c1 NULLS LAST) FROM tmp GROUP BY c0");
       }
       {
         // Expected result should have first 7 rows including nulls.
@@ -72,7 +98,11 @@ class FirstAggregateTest : public AggregationTestBase {
                 [](auto row) { return row; }, // valueAt
                 [](auto row) { return row % 3 == 0; }), // nullAt
         })};
-        testAggregations(vectors, {"c0"}, {"spark_first(c1)"}, expected);
+        tester()
+            .inputs(vectors)
+            .groupBy({"c0"})
+            .aggregates({"spark_first(c1)"})
+            .assertResults(expected);
       }
     }
 
@@ -84,14 +114,19 @@ class FirstAggregateTest : public AggregationTestBase {
       {
         SCOPED_TRACE("ignore null + global");
         auto expectedTrue = {makeRowVector({makeNullableFlatVector<T>({1})})};
-        testAggregations(
-            vectors, {}, {"spark_first_ignore_null(c0)"}, expectedTrue);
+        tester()
+            .inputs(vectors)
+            .aggregates({"spark_first_ignore_null(c0)"})
+            .assertResults(expectedTrue);
       }
       {
         SCOPED_TRACE("not ignore null + global");
         auto expectedFalse = {
             makeRowVector({makeNullableFlatVector<T>({std::nullopt})})};
-        testAggregations(vectors, {}, {"spark_first(c0)"}, expectedFalse);
+        tester()
+            .inputs(vectors)
+            .aggregates({"spark_first(c0)"})
+            .assertResults(expectedFalse);
       }
     }
   }
@@ -102,13 +137,20 @@ class FirstAggregateTest : public AggregationTestBase {
       std::vector<RowVectorPtr> hasNullData) {
     {
       SCOPED_TRACE("ignore null + group by");
-      testAggregations(
-          data, {"c0"}, {"spark_first_ignore_null(c1)"}, ignoreNullData);
+      tester()
+          .inputs(data)
+          .groupBy({"c0"})
+          .aggregates({"spark_first_ignore_null(c1)"})
+          .assertResults(ignoreNullData);
     }
 
     {
       SCOPED_TRACE("not ignore null + group by");
-      testAggregations(data, {"c0"}, {"spark_first(c1)"}, hasNullData);
+      tester()
+          .inputs(data)
+          .groupBy({"c0"})
+          .aggregates({"spark_first(c1)"})
+          .assertResults(hasNullData);
     }
   }
 
@@ -118,13 +160,18 @@ class FirstAggregateTest : public AggregationTestBase {
       std::vector<RowVectorPtr> hasNullData) {
     {
       SCOPED_TRACE("ignore null + global");
-      testAggregations(
-          data, {}, {"spark_first_ignore_null(c0)"}, ignoreNullData);
+      tester()
+          .inputs(data)
+          .aggregates({"spark_first_ignore_null(c0)"})
+          .assertResults(ignoreNullData);
     }
 
     {
       SCOPED_TRACE("not ignore null + global");
-      testAggregations(data, {}, {"spark_first(c0)"}, hasNullData);
+      tester()
+          .inputs(data)
+          .aggregates({"spark_first(c0)"})
+          .assertResults(hasNullData);
     }
   }
 };
@@ -149,12 +196,192 @@ TEST_F(FirstAggregateTest, bigint) {
   testAggregate<int64_t>();
 }
 
+TEST_F(FirstAggregateTest, mergeEmptyAndNullPartials) {
+  for (const auto& keys :
+       {std::vector<std::string>{}, std::vector<std::string>{"c0"}}) {
+    SCOPED_TRACE(keys.empty() ? "global" : "grouped");
+    const auto partial = [&](std::optional<int64_t> value, bool mask) {
+      auto input = makeRowVector({
+          makeFlatVector<int32_t>({0}),
+          makeNullableFlatVector<int64_t>({value}),
+          makeFlatVector<bool>({mask}),
+      });
+      auto plan =
+          PlanBuilder()
+              .values({input})
+              .partialAggregation(
+                  keys, {"spark_first(c1)", "spark_last(c1)"}, {"c2", "c2"})
+              .planNode();
+      return AssertQueryBuilder(plan).copyResults(pool());
+    };
+    const auto filtered = partial(42, false);
+    const auto selected = partial(7, true);
+    const auto selectedNull = partial(std::nullopt, true);
+
+    assertMergedPartials({filtered, selected}, keys, 7, 7);
+    assertMergedPartials({selected, filtered}, keys, 7, 7);
+    assertMergedPartials({selectedNull, selected}, keys, std::nullopt, 7);
+    assertMergedPartials({selected, selectedNull}, keys, 7, std::nullopt);
+  }
+}
+
+TEST_F(FirstAggregateTest, mergeNullableIntermediateRows) {
+  const auto indices = makeIndices({1, 0});
+  auto flags = BaseVector::wrapInDictionary(
+      nullptr, indices, 2, makeFlatVector<bool>({false, true}));
+  auto intermediate = makeRowVector({
+      makeFlatVector<int64_t>({42, 7}),
+      BaseVector::wrapInDictionary(nullptr, indices, 2, flags),
+  });
+  intermediate->appendNulls(1);
+  // Leave only the valueSet child shorter than the parent.
+  intermediate->childAt(0)->resize(intermediate->size());
+
+  for (const auto& keys :
+       {std::vector<std::string>{}, std::vector<std::string>{"c0"}}) {
+    SCOPED_TRACE(keys.empty() ? "global" : "grouped");
+    const auto checkMerge = [&](const VectorPtr& partials,
+                                std::optional<int64_t> first,
+                                std::optional<int64_t> last) {
+      auto input = makeRowVector(
+          {"c0", "a0", "a1"},
+          {makeFlatVector<int32_t>(partials->size(), [](auto) { return 0; }),
+           partials,
+           partials});
+      assertMergedPartials({input}, keys, first, last);
+    };
+
+    checkMerge(intermediate, 7, std::nullopt);
+    checkMerge(
+        BaseVector::wrapInDictionary(
+            nullptr, makeIndices({2, 1, 0}), 3, intermediate),
+        std::nullopt,
+        7);
+    checkMerge(BaseVector::wrapInConstant(3, 1, intermediate), 7, 7);
+    checkMerge(
+        BaseVector::wrapInConstant(3, 2, intermediate),
+        std::nullopt,
+        std::nullopt);
+  }
+}
+
+TEST_F(FirstAggregateTest, rejectsNullValueSet) {
+  auto input = makeRowVector({
+      makeFlatVector<int32_t>({0}),
+      makeRowVector({
+          makeFlatVector<int64_t>({7}),
+          makeNullableFlatVector<bool>({std::nullopt}),
+      }),
+  });
+  for (const auto& keys :
+       {std::vector<std::string>{}, std::vector<std::string>{"c0"}}) {
+    SCOPED_TRACE(keys.empty() ? "global" : "grouped");
+    for (const auto* function : {"spark_first(c1)", "spark_last(c1)"}) {
+      SCOPED_TRACE(function);
+      auto plan = PlanBuilder()
+                      .values({input})
+                      .finalAggregation(keys, {function}, {{BIGINT()}})
+                      .planNode();
+      VELOX_ASSERT_THROW(
+          AssertQueryBuilder(plan).copyResults(pool()),
+          "valueSet must not be NULL");
+    }
+  }
+}
+
+TEST_F(FirstAggregateTest, unknownInput) {
+  const std::vector<std::string> aggregates{
+      "spark_first(c1)", "spark_first_ignore_null(c1)"};
+  auto expectedGlobal = makeRowVector({
+      makeAllNullFlatVector<UnknownValue>(1),
+      makeAllNullFlatVector<UnknownValue>(1),
+  });
+
+  const std::vector<VectorPtr> inputs{
+      makeAllNullFlatVector<UnknownValue>(4),
+      BaseVector::createNullConstant(UNKNOWN(), 4, pool()),
+      makeAllNullFlatVector<UnknownValue>(0),
+  };
+  for (const auto& values : inputs) {
+    SCOPED_TRACE(values->toString());
+    auto input = makeRowVector({
+        makeFlatVector<int32_t>(
+            values->size(), [](auto row) { return row % 2; }),
+        values,
+    });
+    const auto numGroups = values->size() == 0 ? 0 : 2;
+    auto expectedGrouped = makeRowVector({
+        makeFlatVector<int32_t>(numGroups, [](auto row) { return row; }),
+        makeAllNullFlatVector<UnknownValue>(numGroups),
+        makeAllNullFlatVector<UnknownValue>(numGroups),
+    });
+
+    tester().inputs(input).aggregates(aggregates).assertResults(expectedGlobal);
+    tester()
+        .inputs(input)
+        .groupBy({"c0"})
+        .aggregates(aggregates)
+        .assertResults(expectedGrouped);
+  }
+}
+
+TEST_F(FirstAggregateTest, unknownIntermediateAndFinalInputs) {
+  auto intermediateRows = makeRowVector({
+      makeAllNullFlatVector<UnknownValue>(2),
+      makeFlatVector<bool>({false, true}),
+  });
+  auto intermediateInput = makeRowVector({intermediateRows});
+  auto intermediatePlan =
+      PlanBuilder()
+          .values({intermediateInput})
+          .singleAggregation(
+              {},
+              {"spark_first_merge(c0)", "spark_first_ignore_null_merge(c0)"})
+          .planNode();
+  AssertQueryBuilder(intermediatePlan)
+      .assertResults(makeRowVector({
+          makeRowVector({
+              makeAllNullFlatVector<UnknownValue>(1),
+              makeFlatVector<bool>({true}),
+          }),
+          makeRowVector({
+              makeAllNullFlatVector<UnknownValue>(1),
+              makeFlatVector<bool>({false}),
+          }),
+      }));
+
+  auto finalPlan = PlanBuilder()
+                       .values({intermediateInput})
+                       .finalAggregation(
+                           {},
+                           {"spark_first(c0)", "spark_first_ignore_null(c0)"},
+                           {{UNKNOWN()}, {UNKNOWN()}})
+                       .planNode();
+  AssertQueryBuilder(finalPlan).assertResults(makeRowVector({
+      makeAllNullFlatVector<UnknownValue>(1),
+      makeAllNullFlatVector<UnknownValue>(1),
+  }));
+}
+
 TEST_F(FirstAggregateTest, real) {
   testAggregate<float>();
 }
 
 TEST_F(FirstAggregateTest, double) {
   testAggregate<double>();
+}
+
+TEST_F(FirstAggregateTest, alias) {
+  // One row per group, so the result doesn't depend on the order of the rows.
+  auto data = makeRowVector({
+      makeFlatVector<int32_t>({0, 1, 2}),
+      makeFlatVector<int32_t>({10, 11, 12}),
+  });
+  tester()
+      .inputs(data)
+      .groupBy({"c0"})
+      .aggregates({"spark_first_value(c1)"})
+      .assertResults(data);
 }
 
 TEST_F(FirstAggregateTest, timestampGroupBy) {
@@ -385,11 +612,12 @@ TEST_F(FirstAggregateTest, varcharGroupBy) {
 
   {
     SCOPED_TRACE("ignore null + group by");
-    testAggregations(
-        vectors,
-        {"c0"},
-        {"spark_first_ignore_null(c1)"},
-        "SELECT c0, first(c1) FROM tmp WHERE c1 IS NOT NULL GROUP BY c0");
+    tester()
+        .inputs(vectors)
+        .groupBy({"c0"})
+        .aggregates({"spark_first_ignore_null(c1)"})
+        .assertResults(
+            "SELECT c0, first(c1) FROM tmp WHERE c1 IS NOT NULL GROUP BY c0");
   }
 
   {
@@ -401,7 +629,11 @@ TEST_F(FirstAggregateTest, varcharGroupBy) {
             [&data](auto row) { return StringView(data[row]); }, // valueAt
             nullEvery(3)),
     })};
-    testAggregations(vectors, {"c0"}, {"spark_first(c1)"}, expected);
+    tester()
+        .inputs(vectors)
+        .groupBy({"c0"})
+        .aggregates({"spark_first(c1)"})
+        .assertResults(expected);
   }
 }
 
@@ -492,7 +724,11 @@ TEST_F(FirstAggregateTest, mapGroupBy) {
           [](auto idx) { return idx * 0.1; }), // valueAt
   })};
 
-  testAggregations(vectors, {"c0"}, {"spark_first(c1)"}, expected);
+  tester()
+      .inputs(vectors)
+      .groupBy({"c0"})
+      .aggregates({"spark_first(c1)"})
+      .assertResults(expected);
 }
 
 TEST_F(FirstAggregateTest, mapGlobal) {
@@ -538,8 +774,8 @@ TEST_F(FirstAggregateTest, spillingAndSorting) {
 
   exec::TestScopedSpillInjection scopedSpillInjection(100);
   results = AssertQueryBuilder(plan)
-                .config(core::QueryConfig::kSpillEnabled, "true")
-                .config(core::QueryConfig::kAggregationSpillEnabled, "true")
+                .config(core::QueryConfig::kSpillEnabled, true)
+                .config(core::QueryConfig::kAggregationSpillEnabled, true)
                 .spillDirectory(spillDirectory->getPath())
                 .copyResults(pool());
   exec::test::assertEqualResults({expected}, {results});

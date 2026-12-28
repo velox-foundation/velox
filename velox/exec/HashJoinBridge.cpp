@@ -44,8 +44,8 @@ RowTypePtr hashJoinTableType(
   }
 
   if (dropDuplicates) {
-    // For left semi and anti join with no extra filter, hash table does not
-    // store dependent columns.
+    // A hash table that keeps one row per key does not store dependent
+    // columns.
     return ROW(std::move(names), std::move(types));
   }
 
@@ -56,13 +56,6 @@ RowTypePtr hashJoinTableType(
     }
   }
   return ROW(std::move(names), std::move(types));
-}
-
-RowTypePtr hashJoinTableType(
-    const std::shared_ptr<const core::HashJoinNode>& joinNode) {
-  const auto inputType = joinNode->sources()[1]->outputType();
-  return hashJoinTableType(
-      joinNode->rightKeys(), inputType, joinNode->canDropDuplicates());
 }
 
 void HashJoinBridge::start() {
@@ -190,7 +183,12 @@ SpillPartitionSet spillHashJoinTable(
   std::vector<std::unique_ptr<HashBuildSpiller>> spillersHolder;
   std::vector<HashBuildSpiller*> spillers;
   const auto rowContainers = table->allRows();
-  const auto tableType = hashJoinTableType(joinNode);
+  // The table stores either all build columns or only the keys.
+  const auto* rows = table->rows();
+  const auto tableType = hashJoinTableType(
+      joinNode->rightKeys(),
+      joinNode->sources()[1]->outputType(),
+      rows->columnTypes().size() == rows->keyTypes().size());
   for (auto* rowContainer : rowContainers) {
     if (rowContainer->numRows() == 0) {
       continue;
@@ -323,6 +321,36 @@ std::optional<HashJoinBridge::HashBuildResult> HashJoinBridge::tableOrFuture(
   promises_.emplace_back("HashJoinBridge::tableOrFuture");
   *future = promises_.back().getSemiFuture();
   return std::nullopt;
+}
+
+std::shared_ptr<const HashJoinBridge::BuildVectors>
+HashJoinBridge::buildVectorsOrFuture(ContinueFuture* future) {
+  std::lock_guard<std::mutex> l(mutex_);
+  VELOX_CHECK(!cancelled_, "Getting build vectors after join is aborted");
+  if (buildVectors_ != nullptr) {
+    return buildVectors_;
+  }
+  if (!makingBuildVectors_) {
+    makingBuildVectors_ = true;
+    return nullptr;
+  }
+  promises_.emplace_back("HashJoinBridge::buildVectorsOrFuture");
+  *future = promises_.back().getSemiFuture();
+  return nullptr;
+}
+
+void HashJoinBridge::setBuildVectors(
+    std::shared_ptr<const BuildVectors> buildVectors) {
+  VELOX_CHECK_NOT_NULL(buildVectors);
+  std::vector<ContinuePromise> promises;
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    VELOX_CHECK(makingBuildVectors_);
+    VELOX_CHECK_NULL(buildVectors_);
+    buildVectors_ = std::move(buildVectors);
+    promises = std::move(promises_);
+  }
+  notify(std::move(promises));
 }
 
 void HashJoinBridge::probeFinished(bool restart) {

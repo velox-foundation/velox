@@ -20,30 +20,29 @@
 #include <folly/Random.h>
 
 #include "dwio/utils/BufferedWriteFile.h"
+#include "fb_velox/dwio/nimble/writer/NimbleWriterOptionBuilder.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/file/File.h"
-#include "velox/dwio/nimble/velox/NimbleConfig.h"
+#include "velox/dwio/nimble/common/NimbleConfig.h"
 #include "velox/dwio/nimble/writer/Writer.h"
-#include "velox/dwio/nimble/writer/fb/NimbleWriterOptionBuilder.h"
 
 namespace facebook::velox::nimble {
 
 // Table serde param > session property > connector config > default.
-// emplace preserves existing serde params (table-level), and getWithFallback
-// checks session before connector config.
+// emplace preserves existing table-level serde params.
 void NimbleWriterOptions::processConfigs(
     const velox::config::ConfigBase& connectorConfig,
     const velox::config::ConfigBase& session) {
   using NimbleConfig = facebook::nimble::Config;
 
-  auto value = session.getWithFallback<std::string>(
-      NimbleConfig::kNimbleWriteTargetRawStripeSize, connectorConfig);
+  auto value = session.getWithFallback<uint64_t>(
+      NimbleConfig::kNimbleWriteTargetRawStripeSize,
+      connectorConfig,
+      config::toCapacityBytes);
 
   if (value.has_value()) {
     serdeParameters.emplace(
-        NimbleConfig::RAW_STRIPE_SIZE.key,
-        std::to_string(
-            config::toCapacity(value.value(), config::CapacityUnit::BYTE)));
+        NimbleConfig::RAW_STRIPE_SIZE.key, std::to_string(*value));
   }
 
   // [BufferedWriteFile control] Honor a user-set Spark conf for the buffered
@@ -74,10 +73,11 @@ std::unique_ptr<dwio::common::Writer> WriterFactory::createWriter(
           .withReclaimerFactory(options->memoryReclaimerFactory)
           .withSpillConfig(options->spillConfig);
 
-  auto* nimbleOptions = dynamic_cast<NimbleWriterOptions*>(options.get());
-  if (nimbleOptions && nimbleOptions->encodingExecutor) {
-    builder.withEncodingExecutor(nimbleOptions->encodingExecutor);
+  if (encodingExecutor_.get() != nullptr) {
+    builder.withEncodingExecutor(encodingExecutor_);
   }
+
+  auto* nimbleOptions = dynamic_cast<NimbleWriterOptions*>(options.get());
   if (nimbleOptions && !nimbleOptions->schemaAttributes.empty()) {
     builder.withSchemaAttributes(nimbleOptions->schemaAttributes);
   }
@@ -116,9 +116,12 @@ std::unique_ptr<dwio::common::Writer> WriterFactory::createWriter(
         fmt::format(
             "{}.nimble.buffered_write_file.{}",
             options->memoryPool->name(),
-            folly::to<std::string>(folly::Random::rand64())));
-    auto bufferedFileLeaf =
-        bufferedFilePool->addLeafChild("buffered_write_file_buffer");
+            folly::to<std::string>(folly::Random::rand64())),
+        options->memoryReclaimerFactory());
+    auto bufferedFileLeaf = bufferedFilePool->addLeafChild(
+        "buffered_write_file_buffer",
+        /*threadSafe=*/true,
+        options->memoryReclaimerFactory());
     return std::make_unique<facebook::dwio::api::BufferedWriteFile>(
         std::move(bufferedFileLeaf), writeFileBufferBytes, std::move(file));
   };

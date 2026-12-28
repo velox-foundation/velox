@@ -205,7 +205,7 @@ const std::unordered_map<std::string, Op> prestoUnaryOps = {
 
 const std::unordered_map<std::string, Op> sparkUnaryOps = {
     {"not", Op::NOT},
-    {"is_null", Op::IS_NULL},
+    {"isnull", Op::IS_NULL},
     // Trigonometric functions
     {"sin", Op::SIN},
     {"cos", Op::COS},
@@ -280,8 +280,15 @@ bool isOpAndInputsSupported(
 // not special form, name = function, so unsupported for astpure
 // "in", "between", "isnotnull" are not special form, but supported for astpure
 // Check if the expression (name + input types) is supported in AST.
-bool isAstExprSupported(const core::TypedExprPtr& expr) {
+// `narrowOperands` rejects calls whose operands need row narrowing; pass false
+// for a join filter call that reads both sides.
+bool isAstExprSupported(const core::TypedExprPtr& expr, bool narrowOperands) {
   using Op = cudf::ast::ast_operator;
+
+  // Root literals use a scalar fill rather than a decimal AST operation.
+  if (expr->isConstantKind() && expr->type()->isDecimal()) {
+    return true;
+  }
 
   // Reject expressions with types not yet supported in AST/JIT (currently
   // TIMESTAMP and DECIMAL).
@@ -321,9 +328,24 @@ bool isAstExprSupported(const core::TypedExprPtr& expr) {
     return false;
   }
 
+  const auto len = expr->inputs().size();
+  if (expr->isCallKind()) {
+    const auto* call = expr->asUnchecked<core::CallTypedExpr>();
+    const auto name =
+        stripPrefix(call->name(), CudfConfig::getInstance().functionNamePrefix);
+    if (name == "in") {
+      try {
+        const auto inputType = veloxToCudfDataType(call->inputs()[0]->type());
+        return len == 2 && isSupportedLiteral(call->inputs()[0]->type()) &&
+            isOpAndInputsSupported(Op::EQUAL, {inputType, inputType});
+      } catch (...) {
+        return false;
+      }
+    }
+  }
+
   // Convert input types to CUDF types once
   std::vector<cudf::data_type> inputCudfDataTypes;
-  const auto len = expr->inputs().size();
   inputCudfDataTypes.reserve(len);
   for (const auto& input : expr->inputs()) {
     try {
@@ -334,6 +356,20 @@ bool isAstExprSupported(const core::TypedExprPtr& expr) {
   }
 
   if (expr->isCallKind()) {
+    // Precomputed operands are materialized over every row, so an operand
+    // that can fail would also run on the rows the others decide, e.g. q / d
+    // on the zero rows of `d <> 0 AND q / d > 1`. Leave such calls
+    // to their special-form evaluator, which narrows each operand's rows.
+    // A join filter's rows are probe and build pairs, which one side's
+    // operand can't be narrowed to, so a call reading both sides stays in
+    // the AST and keeps the join on its AST path. Its precomputed operands
+    // still run on every row of their side, matched or not, so one that can
+    // fail, such as a subscript past an array's end, may raise where the CPU,
+    // which filters only the matched pairs, would not.
+    if (narrowOperands && needsOperandNarrowing(expr)) {
+      return false;
+    }
+
     const auto* call = expr->asUnchecked<core::CallTypedExpr>();
     const auto name =
         stripPrefix(call->name(), CudfConfig::getInstance().functionNamePrefix);
@@ -362,22 +398,17 @@ bool isAstExprSupported(const core::TypedExprPtr& expr) {
                  Op::LESS_EQUAL,
                  {inputCudfDataTypes[0], inputCudfDataTypes[2]});
     }
-
-    // In: chain of EQUAL operations
-    if (name == "in") {
-      return len == 2 && isSupportedLiteral(call->inputs()[0]->type()) &&
-          isOpAndInputsSupported(
-                 Op::EQUAL, {inputCudfDataTypes[0], inputCudfDataTypes[0]});
-    }
   }
 
   if (expr->isCastKind()) {
-    // Cast operations: only INTEGER, BIGINT, DOUBLE supported in pure AST
-    const auto outputKind = expr->type()->kind();
-    if (outputKind == TypeKind::INTEGER || outputKind == TypeKind::BIGINT) {
+    // Cast operations: only BIGINT and DOUBLE supported in pure AST. The AST
+    // has no 32-bit cast, and CAST_TO_INT64 for INTEGER would leave a BIGINT
+    // operand where an INTEGER one is expected.
+    const auto& outputType = *expr->type();
+    if (outputType.equivalent(*BIGINT())) {
       return isOpAndInputsSupported(Op::CAST_TO_INT64, inputCudfDataTypes);
     }
-    if (outputKind == TypeKind::DOUBLE) {
+    if (outputType.equivalent(*DOUBLE())) {
       return isOpAndInputsSupported(Op::CAST_TO_FLOAT64, inputCudfDataTypes);
     }
     return false;
@@ -397,6 +428,9 @@ struct AstContext {
       precomputeInstructions;
   memory::MemoryPool* pool;
   const core::TypedExprPtr rootExpr;
+  // Borrowed for the lifetime of this context. Forwarded to
+  // createCudfExpression for subexpressions the AST cannot represent.
+  const core::QueryConfig& config;
 
   cudf::ast::expression const& pushExprToTree(const core::TypedExprPtr& expr);
   cudf::ast::expression const& addPrecomputeInstructionOnSide(
@@ -424,9 +458,19 @@ inline bool hasNonAstSubexprSpanningBothSides(
     const core::TypedExprPtr& expr,
     const RowTypePtr& leftSchema,
     const RowTypePtr& rightSchema) {
+  bool hasLeft = false, hasRight = false;
+  for (const auto& field : referencedInputFields(expr)) {
+    hasLeft |= leftSchema->containsChild(field);
+    hasRight |= rightSchema->containsChild(field);
+    if (hasLeft && hasRight) {
+      break;
+    }
+  }
+  const bool spansBothSides = hasLeft && hasRight;
+
   // Check if the expression is natively supported by AST
   // If it is, we don't need to precompute it, so cross-side references are fine
-  if (detail::isAstExprSupported(expr)) {
+  if (detail::isAstExprSupported(expr, !spansBothSides)) {
     // Recursively check children
     for (const auto& child : expr->inputs()) {
       if (hasNonAstSubexprSpanningBothSides(child, leftSchema, rightSchema)) {
@@ -436,16 +480,9 @@ inline bool hasNonAstSubexprSpanningBothSides(
     return false;
   }
 
-  // Expression needs precomputation - check if it spans both sides
-  bool hasLeft = false, hasRight = false;
-  for (const auto& field : referencedInputFields(expr)) {
-    hasLeft |= leftSchema->containsChild(field);
-    hasRight |= rightSchema->containsChild(field);
-    if (hasLeft && hasRight) {
-      return true;
-    }
-  }
-  return false;
+  // Expression needs precomputation, which is impossible if it spans both
+  // sides.
+  return spansBothSides;
 }
 
 // Get nested column indices.
@@ -534,14 +571,17 @@ cudf::ast::expression const& AstContext::pushExprToTree(
     if (sideIdx < 0) {
       sideIdx = 0;
     }
-    auto node = createCudfExpression(expr, inputRowSchema[sideIdx], pool);
+    auto node =
+        createCudfExpression(expr, inputRowSchema[sideIdx], pool, config);
     VELOX_CHECK_NOT_NULL(
         node, "Failed to compile sub-expression: {}", expr->toString());
     return addPrecomputeInstructionOnSide(
         sideIdx, 0, expr->toString(), "", node);
   };
 
-  if (!detail::isAstExprSupported(expr)) {
+  const bool narrowOperands =
+      inputRowSchema.size() < 2 || findExpressionSide(expr) != -2;
+  if (!detail::isAstExprSupported(expr, narrowOperands)) {
     return compileSubExpression();
   }
 
@@ -655,11 +695,10 @@ cudf::ast::expression const& AstContext::pushExprToTree(
     }
     case core::ExprKind::kCast: {
       VELOX_CHECK_EQ(len, 1);
-      if (type->kind() == TypeKind::INTEGER ||
-          type->kind() == TypeKind::BIGINT) {
+      if (type->equivalent(*BIGINT())) {
         auto const& op1 = pushExprToTree(expr->inputs()[0]);
         return tree.push(Operation{Op::CAST_TO_INT64, op1});
-      } else if (type->kind() == TypeKind::DOUBLE) {
+      } else if (type->equivalent(*DOUBLE())) {
         auto const& op1 = pushExprToTree(expr->inputs()[0]);
         return tree.push(Operation{Op::CAST_TO_FLOAT64, op1});
       }
@@ -747,7 +786,7 @@ std::vector<ColumnOrView> precomputeSubexpressions(
           *scalars[scalarIndex],
           inputColumnViews[dependent_column_index].size(),
           stream,
-          get_output_mr());
+          withTempMr(get_output_mr()));
       precomputedColumns.push_back(std::move(newColumn));
     } else if (ins_name == "nested_column") {
       // Nested column already exists in input. Don't materialize.

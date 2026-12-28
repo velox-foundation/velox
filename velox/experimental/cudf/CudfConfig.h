@@ -18,6 +18,7 @@
 
 #include <cudf/types.hpp>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -45,6 +46,8 @@ struct CudfConfig {
   static constexpr const char* kCudfLogFallback{"cudf.log_fallback"};
   static constexpr const char* kCudfBatchSizeMinThreshold{
       "cudf.batch_size_min_threshold"};
+  static constexpr const char* kCudfBatchSizeMinBytes{
+      "cudf.batch_size_min_bytes"};
   static constexpr const char* kCudfBatchSizeMaxThreshold{
       "cudf.batch_size_max_threshold"};
   static constexpr const char* kCudfConcatOptimizationEnabled{
@@ -72,14 +75,17 @@ struct CudfConfig {
   /// Initialize from a map with the above keys.
   void initialize(std::unordered_map<std::string, std::string>&&);
 
-  /// Enable cudf by default.
-  /// Clients can disable here and enable it via the QueryConfig as well.
+  /// Enable cuDF by default. A query overrides it with the kCudfEnabled key,
+  /// which it has to set in both the QueryConfig and the connector session
+  /// properties of every catalog it reads; see 'cudf.enabled' in
+  /// docs/configs.rst for why, and for what setting only one of them does.
   bool enabled{true};
 
   /// Enable debug printing.
   bool debugEnabled{false};
 
-  /// Allow fallback to CPU operators if GPU operator replacement fails.
+  /// Allow fallback to CPU operators if GPU operator replacement fails. Applies
+  /// only to a query with cuDF enabled; one that turned it off runs on the CPU.
   bool allowCpuFallback{true};
 
   /// Enable GPU exchange operators (UcxExchange / UcxPartitionedOutput). This
@@ -158,10 +164,9 @@ struct CudfConfig {
   /// Whether to insert CudfBatchConcat operators before supported Cudf
   /// operators.
   /// This can improve performance by reducing the number of cuda kernel
-  /// launches on addInput of certain operators by collecting a minimum number
-  /// of rows before concatenating and passing on to the next operator.
-  /// This batch size is determined by batchSizeMinThreshold and
-  /// batchSizeMaxThreshold
+  /// launches on addInput of certain operators. Inputs are collected until
+  /// batchSizeMinBytes is reached, or batchSizeMinThreshold otherwise.
+  /// batchSizeMaxThreshold limits the rows in a concatenated batch.
   bool concatOptimizationEnabled{false};
 
   /// Use libcudf's persistent streaming_groupby for eligible final grouped
@@ -173,9 +178,23 @@ struct CudfConfig {
   /// from the first batch and to grow capacity when it is exhausted.
   double streamingGroupbyCapacityMultiplier{2.0};
 
-  /// Minimum rows to accumulate before GPU-side concatenation in
-  /// `CudfBatchConcat` (default 100k).
+  /// Minimum rows to accumulate before GPU-side concatenation (default 100k).
+  /// Applies when batchSizeMinBytes is unset, and always to zero-column
+  /// vectors, which have no GPU buffers to measure.
   int32_t batchSizeMinThreshold{100000};
+
+  /// Estimated GPU bytes (CudfVector::estimateFlatSize()) to accumulate before
+  /// concatenation. Overrides batchSizeMinThreshold when set.
+  ///
+  /// This is a flush threshold, not a bound: inputs are buffered whole, so the
+  /// buffer can exceed it by up to one input. Peak GPU usage is about twice the
+  /// buffered bytes while cudf::concatenate builds the output, plus any
+  /// batchSizeMaxThreshold splits not yet drained downstream.
+  ///
+  /// With string columns, keep this well under 2 GiB unless
+  /// LIBCUDF_LARGE_STRINGS_ENABLED is set; cuDF rejects strings columns whose
+  /// character data overflows 32-bit offsets.
+  std::optional<uint64_t> batchSizeMinBytes;
 
   /// Maximum rows allowed in a concatenated batch (user configurable).
   /// When not set, cuDF's own `size_type::max()` is used.

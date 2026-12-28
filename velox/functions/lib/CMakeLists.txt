@@ -16,19 +16,21 @@ velox_add_library(velox_is_null_functions IsNull.cpp HEADERS IsNull.h)
 
 velox_link_libraries(velox_is_null_functions velox_expression)
 
+velox_add_library(velox_murmur3_hash32_base INTERFACE HEADERS Murmur3Hash32Base.h)
+
+velox_link_libraries(velox_murmur3_hash32_base INTERFACE velox_common_base)
+
 velox_add_library(
   velox_functions_util
-  Murmur3Hash32Base.cpp
   LambdaFunctionUtil.cpp
   RowsTranslationUtil.cpp
   HEADERS
   LambdaFunctionUtil.h
-  Murmur3Hash32Base.h
   RowsTranslationUtil.h
   XORShiftRandom.h
 )
 
-velox_link_libraries(velox_functions_util velox_vector velox_common_base)
+velox_link_libraries(velox_functions_util velox_murmur3_hash32_base velox_vector velox_common_base)
 
 velox_add_library(
   velox_functions_lib_date_time_formatter
@@ -41,8 +43,13 @@ velox_add_library(
 
 velox_link_libraries(velox_functions_lib_date_time_formatter velox_type_tz)
 
+velox_add_library(velox_functions_utf8_utils Utf8Utils.cpp HEADERS Utf8Utils.h)
+
+velox_link_libraries(velox_functions_utf8_utils velox_exception Folly::folly)
+
 velox_add_library(
   velox_functions_lib
+  ArrayContains.cpp
   ArrayShuffle.cpp
   ArraySort.cpp
   CheckDuplicateKeys.cpp
@@ -50,6 +57,7 @@ velox_add_library(
   KllSketch.cpp
   MapConcat.cpp
   MapFromEntries.cpp
+  MapZipWith.cpp
   Re2Functions.cpp
   Repeat.cpp
   Sequence.cpp
@@ -58,9 +66,10 @@ velox_add_library(
   StringEncodingUtils.cpp
   SubscriptUtil.cpp
   TimeUtils.cpp
-  Utf8Utils.cpp
   HEADERS
   ApproxMostFrequentStreamSummary.h
+  ArrayContains.h
+  ArrayRemove.h
   ArrayRemoveNullFunction.h
   ArrayShuffle.h
   ArraySort.h
@@ -69,6 +78,8 @@ velox_add_library(
   CheckedArithmetic.h
   CheckedArithmeticImpl.h
   ComparatorUtil.h
+  DateTimeUnit.h
+  DateTimeUnitArithmetic.h
   FilterFunctionBase.h
   JsonUtil.h
   KllSketch-inl.h
@@ -76,6 +87,7 @@ velox_add_library(
   MakeRowFromMap.h
   MapConcat.h
   MapFromEntries.h
+  MapZipWith.h
   Re2Functions.h
   RegistrationHelpers.h
   Repeat.h
@@ -86,9 +98,9 @@ velox_add_library(
   StringEncodingUtils.h
   SubscriptUtil.h
   TimeUtils.h
+  TimeUtilsCore.h
   ToHex.h
   UpperLower.h
-  Utf8Utils.h
   ZetaDistribution.h
 )
 
@@ -96,6 +108,7 @@ velox_link_libraries(
   velox_functions_lib
   velox_expression
   velox_functions_util
+  velox_functions_utf8_utils
   velox_vector
   velox_type_tz
   velox_common_hyperloglog
@@ -117,6 +130,13 @@ endif()
 
 velox_add_library(velox_transform_function_base INTERFACE HEADERS TransformFunctionBase.h)
 
+velox_add_library(
+  velox_functions_benchmark_util
+  INTERFACE
+  HEADERS
+  benchmarks/FunctionBenchmarkBase.h
+)
+
 velox_add_library(velox_date_time_util INTERFACE HEADERS DateTimeUtil.h)
 
 velox_add_library(
@@ -134,6 +154,6 @@ velox_add_library(velox_quantile_digest INTERFACE HEADERS QuantileDigest.h)
 
 velox_add_library(velox_setdigest INTERFACE HEADERS SetDigest.h SetDigestImpl.h)
 
-velox_add_library(velox_hive_hash INTERFACE HEADERS HiveHash.h)
+velox_add_library(velox_hive_hash HiveHash.cpp HEADERS HiveHash.h)
 
-velox_link_libraries(velox_hive_hash INTERFACE velox_vector velox_type velox_common_base)
+velox_link_libraries(velox_hive_hash velox_vector velox_type velox_common_base)

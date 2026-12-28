@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <ostream>
@@ -28,8 +29,15 @@
 #include <utility>
 #include <vector>
 
+#include <folly/stop_watch.h>
+
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
+#include "velox/core/PlanNode.h"
+#include "velox/core/QueryConfig.h"
+#include "velox/exec/Exchange.h"
+#include "velox/exec/ExchangeTransportRegistry.h"
+#include "velox/exec/Merge.h"
 
 namespace facebook::velox::exec {
 
@@ -65,6 +73,7 @@ InMemoryExchangeClient::InMemoryExchangeClient(
       lazyFetching_(lazyFetching) {
   VELOX_CHECK_NOT_NULL(pool_);
   VELOX_CHECK_NOT_NULL(executor_);
+  VELOX_CHECK_GT(maxQueuedBytes_, 0, "Exchange buffer size must be positive");
   // NOTE: the executor is used to run async response callback from the
   // exchange source. The provided executor must not be
   // folly::InlineLikeExecutor, otherwise it might cause potential deadlock as
@@ -76,6 +85,55 @@ InMemoryExchangeClient::InMemoryExchangeClient(
   VELOX_CHECK_NULL(dynamic_cast<const folly::InlineLikeExecutor*>(executor_));
   VELOX_CHECK_GE(
       destination, 0, "Exchange client destination must not be negative");
+}
+
+// static
+std::shared_ptr<ExchangeTransportEntry>
+InMemoryExchangeClient::makeDefaultTransportEntry() {
+  return ExchangeTransportEntry::make<InMemoryExchangeClient>(
+      [](const ExchangeClientContext& context) {
+        // Validate the Task-supplied limit before narrowing it.
+        const auto& queryConfig = context.queryConfig;
+        VELOX_USER_CHECK_LE(
+            context.maxExchangeBufferSize,
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+            "Exchange buffer size must fit in int64_t: {}",
+            core::QueryConfig::kMaxExchangeBufferSize);
+        return std::make_shared<InMemoryExchangeClient>(
+            context.taskId,
+            context.destination,
+            static_cast<int64_t>(context.maxExchangeBufferSize),
+            context.numberOfConsumers,
+            context.minExchangeOutputBatchBytes,
+            context.pool,
+            context.executor,
+            queryConfig.requestDataSizesMaxWaitSec(),
+            queryConfig.singleSourceExchangeOptimizationEnabled(),
+            queryConfig.exchangeLazyFetchingEnabled());
+      },
+      [](int32_t operatorId,
+         DriverCtx* ctx,
+         const std::shared_ptr<const core::ExchangeNode>& node,
+         const std::shared_ptr<InMemoryExchangeClient>& client)
+          -> std::unique_ptr<Operator> {
+        return std::make_unique<Exchange>(operatorId, ctx, node, client);
+      },
+      [](int32_t operatorId,
+         DriverCtx* ctx,
+         const std::shared_ptr<const core::ExchangeNode>& node,
+         const std::shared_ptr<InMemoryExchangeClient>& /*client*/)
+          -> std::unique_ptr<Operator> {
+        // MergeExchange keeps one client per source to preserve each
+        // source's order, so it does not take the Task-level client.
+        const auto mergeExchangeNode =
+            std::dynamic_pointer_cast<const core::MergeExchangeNode>(node);
+        VELOX_CHECK_NOT_NULL(
+            mergeExchangeNode,
+            "MergeExchange requires a MergeExchangeNode, plan node: {}",
+            node->id());
+        return std::make_unique<MergeExchange>(
+            operatorId, ctx, mergeExchangeNode);
+      });
 }
 
 void InMemoryExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
@@ -247,22 +305,56 @@ std::vector<std::unique_ptr<SerializedPageBase>> InMemoryExchangeClient::next(
 }
 
 void InMemoryExchangeClient::request(std::vector<RequestSpec>&& requestSpecs) {
-  auto self = shared_from_this();
+  // A queued response must not keep the client or source alive after close().
+  auto weakSelf = weak_from_this();
   for (auto& spec : requestSpecs) {
+    auto source = std::move(spec.source);
+    const std::weak_ptr<ExchangeSource> weakSource = source;
     auto future = folly::SemiFuture<ExchangeSource::Response>::makeEmpty();
     if (spec.maxBytes == 0) {
-      future = spec.source->requestDataSizes(requestDataSizesMaxWaitSec_);
+      future = source->requestDataSizes(requestDataSizesMaxWaitSec_);
     } else {
-      future = spec.source->request(spec.maxBytes, kRequestDataMaxWait);
+      future = source->request(spec.maxBytes, kRequestDataMaxWait);
     }
     VELOX_CHECK(future.valid());
     std::move(future)
         .via(executor_)
         .thenValue(
-            [self, spec = std::move(spec), sendTimeMs = getCurrentTimeMs()](
+            [weakSelf,
+             weakSource,
+             maxBytes = spec.maxBytes,
+             requestWatch = folly::stop_watch<std::chrono::milliseconds>()](
                 ExchangeSource::Response&& response) {
-              const auto requestTimeMs = getCurrentTimeMs() - sendTimeMs;
-              if (spec.maxBytes == 0) {
+              auto self = weakSelf.lock();
+              if (!self) {
+                return;
+              }
+              const auto requestTimeMs = requestWatch.elapsed().count();
+              std::vector<RequestSpec> requestSpecs;
+              std::shared_ptr<ExchangeSource> source;
+              {
+                std::lock_guard<std::mutex> l(self->queue_->mutex());
+                if (self->closed_) {
+                  return;
+                }
+                // 'sources_' holds every source until close().
+                source = weakSource.lock();
+                VELOX_CHECK_NOT_NULL(source);
+                if (!response.atEnd) {
+                  if (!response.remainingBytes.empty()) {
+                    for (auto bytes : response.remainingBytes) {
+                      VELOX_CHECK_GT(bytes, 0);
+                    }
+                    self->producingSources_.push(
+                        {source, std::move(response.remainingBytes)});
+                  } else {
+                    self->emptySources_.push(source);
+                  }
+                }
+                self->totalPendingBytes_ -= maxBytes;
+                requestSpecs = self->pickSourcesToRequestLocked();
+              }
+              if (maxBytes == 0) {
                 RECORD_HISTOGRAM_METRIC_VALUE(
                     kMetricExchangeDataSizeTimeMs, requestTimeMs);
                 RECORD_METRIC_VALUE(kMetricExchangeDataSizeCount);
@@ -274,44 +366,29 @@ void InMemoryExchangeClient::request(std::vector<RequestSpec>&& requestSpecs) {
                     kMetricExchangeDataSize, response.bytes);
                 RECORD_METRIC_VALUE(kMetricExchangeDataCount);
               }
-
-              bool pauseCurrentSource{false};
-              std::vector<RequestSpec> requestSpecs;
-              std::shared_ptr<ExchangeSource> currentSource = spec.source;
+              if (std::none_of(
+                      requestSpecs.begin(),
+                      requestSpecs.end(),
+                      [&source](const RequestSpec& spec) {
+                        return spec.source == source;
+                      })) {
+                source->pause();
+              }
+              self->request(std::move(requestSpecs));
+            })
+        .thenError(
+            folly::tag_t<std::exception>{},
+            [weakSelf](const std::exception& e) {
+              auto self = weakSelf.lock();
+              if (!self) {
+                return;
+              }
               {
                 std::lock_guard<std::mutex> l(self->queue_->mutex());
                 if (self->closed_) {
                   return;
                 }
-                if (!response.atEnd) {
-                  if (!response.remainingBytes.empty()) {
-                    for (auto bytes : response.remainingBytes) {
-                      VELOX_CHECK_GT(bytes, 0);
-                    }
-                    self->producingSources_.push(
-                        {std::move(spec.source),
-                         std::move(response.remainingBytes)});
-                  } else {
-                    self->emptySources_.push(std::move(spec.source));
-                  }
-                }
-                self->totalPendingBytes_ -= spec.maxBytes;
-                requestSpecs = self->pickSourcesToRequestLocked();
-                pauseCurrentSource =
-                    std::find_if(
-                        requestSpecs.begin(),
-                        requestSpecs.end(),
-                        [&currentSource](const RequestSpec& spec) -> bool {
-                          return spec.source.get() == currentSource.get();
-                        }) == requestSpecs.end();
               }
-              if (pauseCurrentSource) {
-                currentSource->pause();
-              }
-              self->request(std::move(requestSpecs));
-            })
-        .thenError(
-            folly::tag_t<std::exception>{}, [self](const std::exception& e) {
               self->queue_->setError(e.what());
             });
   }

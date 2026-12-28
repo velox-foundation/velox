@@ -1,0 +1,38 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "name",
+    "type" : "string",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "score",
+    "type" : "double",
+    "fieldId" : {
+      "id" : 2
+    }
+  }, {
+    "name" : "count",
+    "type" : "int",
+    "fieldId" : {
+      "id" : 3
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "merge-engine" : "partial-update",
+    "ignore-delete" : "true",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "nimble"
+  }
+}

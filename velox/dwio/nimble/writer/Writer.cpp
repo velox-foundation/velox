@@ -42,37 +42,36 @@
 #include "velox/dwio/common/ExecutorBarrier.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
-#include "velox/dwio/nimble/common/FeatureGate.h"
+#include "velox/dwio/nimble/common/MetadataGenerated.h"
+#include "velox/dwio/nimble/common/SchemaBuilder.h"
+#include "velox/dwio/nimble/common/SchemaReader.h"
+#include "velox/dwio/nimble/common/SchemaSerialization.h"
+#include "velox/dwio/nimble/common/SchemaTypes.h"
+#include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryCatalog.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/index/ClusterIndexConfig.h"
 #include "velox/dwio/nimble/index/ClusterIndexFactory.h"
 #include "velox/dwio/nimble/index/DenseIndexFactory.h"
-#include "velox/dwio/nimble/index/HashIndexWriter.h"
 #include "velox/dwio/nimble/index/IndexSerialization.h"
 #include "velox/dwio/nimble/index/SortedIndexWriter.h"
 #include "velox/dwio/nimble/index/VectorIndexWriter.h" // @manual=//velox/dwio/nimble/index:index
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/FileProperties.h"
 #include "velox/dwio/nimble/tablet/IndexGenerated.h"
-#include "velox/dwio/nimble/velox/BufferGrowthPolicy.h"
-#include "velox/dwio/nimble/velox/ChunkedStreamWriter.h"
-#include "velox/dwio/nimble/velox/FieldWriter.h"
-#include "velox/dwio/nimble/velox/LayoutPlanner.h"
-#include "velox/dwio/nimble/velox/MetadataGenerated.h"
-#include "velox/dwio/nimble/velox/SchemaBuilder.h"
-#include "velox/dwio/nimble/velox/SchemaReader.h"
-#include "velox/dwio/nimble/velox/SchemaSerialization.h"
-#include "velox/dwio/nimble/velox/SchemaTypes.h"
-#include "velox/dwio/nimble/velox/SchemaUtils.h"
+#include "velox/dwio/nimble/writer/BufferGrowthPolicy.h"
+#include "velox/dwio/nimble/writer/ChunkedStreamWriter.h"
+#include "velox/dwio/nimble/writer/FieldWriter.h"
+#include "velox/dwio/nimble/writer/LayoutPlanner.h"
 
-#include "velox/dwio/nimble/velox/SharedDictionaryWriter.h"
-#include "velox/dwio/nimble/velox/StatsGenerated.h"
-#include "velox/dwio/nimble/velox/stats/VectorizedStatistics.h"
+#include "velox/dwio/nimble/common/StatsGenerated.h"
+#include "velox/dwio/nimble/stats/VectorizedStatistics.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
+#include "velox/dwio/nimble/writer/SharedDictionaryWriter.h"
 #include "velox/dwio/nimble/writer/StreamChunker.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/Operator.h"
@@ -85,7 +84,7 @@ using velox::dwio::common::TypeWithId;
 
 namespace {
 
-using FsstEncodingNodeIds = folly::F14FastSet<uint32_t>;
+using EncodingNodeIds = folly::F14FastSet<uint32_t>;
 
 } // namespace
 
@@ -93,11 +92,11 @@ namespace detail {
 
 class WriterContext : public FieldWriterContext {
  public:
-  // Writer options normalized for the stored schema, plus resolved FSST stream
+  // Writer options normalized for the stored schema, plus resolved stream
   // node IDs owned by the context that consumes them.
   struct Options {
     WriterOptions writerOptions;
-    FsstEncodingNodeIds fsstEncodingNodeIds;
+    EncodingNodeIds subIntSplitEncodingNodeIds;
   };
 
   WriterContext(
@@ -108,15 +107,33 @@ class WriterContext : public FieldWriterContext {
             options.writerOptions.reclaimerFactory(),
             options.writerOptions.vectorDecoderVisitor},
         options_{std::move(options.writerOptions)},
-        fsstEncodingNodeIds_{std::move(options.fsstEncodingNodeIds)},
+        subIntSplitEncodingNodeIds_{std::move(options.subIntSplitEncodingNodeIds)},
         hasStripeDictionaryConfig_{hasStripeDictionaryConfig(options_)},
-        stripeStatsWriteEnabled_{featureGate()->enabled(
-            FeatureGate::FeatureSet::kStripeStatsWrite,
-            /*defaultValue=*/false)},
         logger_{
             this->options_.metricsLogger == nullptr
                 ? std::make_shared<MetricsLogger>()
                 : this->options_.metricsLogger} {
+    if (const auto level = options_.fixedBitWidthTypedLanesOpenzlLevel) {
+      NIMBLE_USER_CHECK(
+          *level >= kMinTypedLanesOpenzlLevel &&
+              *level <= kMaxTypedLanesOpenzlLevel,
+          "fixedBitWidthTypedLanesOpenzlLevel must be in [{}, {}], got {}.",
+          kMinTypedLanesOpenzlLevel,
+          kMaxTypedLanesOpenzlLevel,
+          *level);
+      NIMBLE_USER_CHECK(
+          options_.compressionOptions.compressionType ==
+              CompressionType::MetaInternal,
+          "fixedBitWidthTypedLanesOpenzlLevel requires MetaInternal "
+          "compression, got {}.",
+          toString(options_.compressionOptions.compressionType));
+    }
+    if (options_.fixedBitWidthUseExactBits &&
+        options_.fixedBitWidthTypedLanes) {
+      VLOG(1)
+          << "fixedBitWidthUseExactBits does not apply to FixedBitWidth "
+             "chunks that take typed lanes: they use the byte-rounded width.";
+    }
     inputBufferGrowthPolicy_ = this->options_.makeInputBufferGrowthPolicy();
     stringBufferGrowthPolicy_ = this->options_.makeStringBufferGrowthPolicy();
     ignoreTopLevelNulls_ = options_.ignoreTopLevelNulls;
@@ -128,14 +145,8 @@ class WriterContext : public FieldWriterContext {
     return options_;
   }
 
-  const FsstEncodingNodeIds& fsstEncodingNodeIds() const {
-    return fsstEncodingNodeIds_;
-  }
-
-  // Whether the stripe-stats write path (per-stripe snapshot + merge + section)
-  // is enabled. Resolved once at construction so it cannot flip mid-file.
-  bool stripeStatsWriteEnabled() const {
-    return stripeStatsWriteEnabled_;
+  const EncodingNodeIds& subIntSplitEncodingNodeIds() const {
+    return subIntSplitEncodingNodeIds_;
   }
 
   bool hasStripeDictionaryConfig() const {
@@ -283,9 +294,8 @@ class WriterContext : public FieldWriterContext {
   }
 
   const WriterOptions options_;
-  const FsstEncodingNodeIds fsstEncodingNodeIds_;
+  const EncodingNodeIds subIntSplitEncodingNodeIds_;
   const bool hasStripeDictionaryConfig_;
-  const bool stripeStatsWriteEnabled_;
   velox::CpuWallTiming encodingTiming_;
   velox::CpuWallTiming writeTiming_;
   velox::CpuWallTiming ingestionTiming_;
@@ -316,12 +326,14 @@ std::string_view asView(const flatbuffers::FlatBufferBuilder& builder) {
 }
 
 const index::ClusterIndexConfig& clusterIndexConfig(
-    const WriterOptions& options) {
+    const index::IndexConfig& config) {
+  const auto* clusterConfig =
+      dynamic_cast<const index::ClusterIndexConfig*>(&config);
   NIMBLE_USER_CHECK_NOT_NULL(
-      options.clusterIndexConfig,
-      "Cluster index key column storage can only be omitted when cluster index is enabled");
-  return index::checkedIndexConfig<index::ClusterIndexConfig>(
-      *options.clusterIndexConfig);
+      clusterConfig,
+      "Cluster index configuration '{}' does not expose key columns.",
+      config.name);
+  return *clusterConfig;
 }
 
 bool omitClusterIndexKeyColumnStorage(const WriterOptions& options) {
@@ -345,10 +357,11 @@ std::vector<velox::column_index_t> storedInputColumnIndices(
   std::vector<velox::column_index_t> indices;
   indices.reserve(rowType->size());
 
-  const auto& indexOptions = clusterIndexConfig(options);
+  const auto& clusterConfig = clusterIndexConfig(
+      *velox::checkedNotNull(options.clusterIndexConfig.get()));
   std::unordered_set<std::string> keyColumns;
-  keyColumns.reserve(indexOptions.columns.size());
-  for (const auto& column : indexOptions.columns) {
+  keyColumns.reserve(clusterConfig.columns.size());
+  for (const auto& column : clusterConfig.columns) {
     NIMBLE_USER_CHECK(
         rowType->containsChild(column),
         "Cluster index key column '{}' not found in input schema: {}",
@@ -509,16 +522,13 @@ detail::WriterContext::Options prepareWriterContextOptions(
   }
 
   const bool omitsClusterIndexKeys = omitClusterIndexKeyColumnStorage(options);
-  FsstEncodingNodeIds fsstEncodingNodeIds;
-  if (!options.fsstEncodingSubfields.empty()) {
-    // Resolve against the schema used by field writers so node IDs remain
-    // correct when cluster-index key columns are omitted.
-    auto inputSchema = TypeWithId::create(inputType);
-    const auto storedSchema = omitsClusterIndexKeys
-        ? TypeWithId::create(storedType)
-        : std::move(inputSchema);
-
-    const std::vector<std::string>* clusterIndexKeyColumns{nullptr};
+  const auto resolveEncodingNodes = [&](const std::vector<std::string>& paths) {
+    EncodingNodeIds nodeIds;
+    if (paths.empty()) {
+      return nodeIds;
+    }
+    const auto storedSchema = TypeWithId::create(storedType);
+    const index::ClusterIndexConfig* clusterConfig{nullptr};
     if (options.clusterIndexConfig != nullptr) {
       const auto& config = *options.clusterIndexConfig;
       NIMBLE_USER_CHECK_EQ(
@@ -526,45 +536,41 @@ detail::WriterContext::Options prepareWriterContextOptions(
           index::IndexFamily::Cluster,
           "Cluster index configuration must use the cluster family: {}",
           config.name);
-      const auto* builtInConfig =
-          dynamic_cast<const index::ClusterIndexConfig*>(&config);
-      NIMBLE_USER_CHECK_NOT_NULL(
-          builtInConfig,
-          "FSST subfields cannot be combined with custom cluster index "
-          "configuration '{}': key columns are unavailable.",
-          config.name);
-      clusterIndexKeyColumns = &builtInConfig->columns;
+      clusterConfig = &clusterIndexConfig(config);
     }
-
-    fsstEncodingNodeIds.reserve(options.fsstEncodingSubfields.size());
-    for (const auto& fieldPath : options.fsstEncodingSubfields) {
+    nodeIds.reserve(paths.size());
+    for (const auto& fieldPath : paths) {
       const auto subfield = parseValueStreamSubfield(fieldPath);
-      if (clusterIndexKeyColumns != nullptr) {
+      if (clusterConfig != nullptr) {
         NIMBLE_USER_CHECK(
             std::find(
-                clusterIndexKeyColumns->begin(),
-                clusterIndexKeyColumns->end(),
-                subfield.baseName()) == clusterIndexKeyColumns->end(),
-            "FSST subfield '{}' cannot target cluster index key column '{}'.",
+                clusterConfig->columns.begin(),
+                clusterConfig->columns.end(),
+                subfield.baseName()) == clusterConfig->columns.end(),
+            "SubIntSplit subfield '{}' cannot target cluster index key column '{}'.",
             fieldPath,
             subfield.baseName());
       }
       const auto& node = resolveValueStreamSubfield(*storedSchema, subfield);
       NIMBLE_USER_CHECK(
-          node.type()->isVarchar(),
-          "FSST subfield '{}' must resolve to VARCHAR, got {}.",
+          node.type()->isInteger() || node.type()->isBigint() ||
+              node.type()->isReal() || node.type()->isDouble(),
+          "SubIntSplit subfield '{}' must resolve to INTEGER, BIGINT, REAL or DOUBLE, got {}.",
           fieldPath,
           node.type()->toString());
       NIMBLE_USER_CHECK(
-          fsstEncodingNodeIds.insert(node.id()).second,
-          "Duplicate FSST subfield configuration for schema node {}: '{}'.",
+          nodeIds.insert(node.id()).second,
+          "Duplicate SubIntSplit subfield configuration for schema node {}: '{}'.",
           node.id(),
           fieldPath);
     }
-  }
+    return nodeIds;
+  };
+  auto subIntSplitEncodingNodeIds =
+      resolveEncodingNodes(options.subIntSplitEncodingSubfields);
 
   if (!omitsClusterIndexKeys) {
-    return {std::move(options), std::move(fsstEncodingNodeIds)};
+    return {std::move(options), std::move(subIntSplitEncodingNodeIds)};
   }
 
   if (!options.schemaAttributes.empty()) {
@@ -586,7 +592,7 @@ detail::WriterContext::Options prepareWriterContextOptions(
 
   const bool hasFeatureReordering = options.featureReordering.has_value();
   if (!hasFeatureReordering) {
-    return {std::move(options), std::move(fsstEncodingNodeIds)};
+    return {std::move(options), std::move(subIntSplitEncodingNodeIds)};
   }
 
   // Field writers and the layout planner are built from storedDataType().
@@ -613,7 +619,7 @@ detail::WriterContext::Options prepareWriterContextOptions(
   }
   options.featureReordering = std::move(remapped);
 
-  return {std::move(options), std::move(fsstEncodingNodeIds)};
+  return {std::move(options), std::move(subIntSplitEncodingNodeIds)};
 }
 
 void writeIndexSection(
@@ -781,12 +787,19 @@ class WriterStreamContext : public StreamContext {
     sharedDictionaryWriter_ = std::move(writer);
   }
 
+  // FSST symbol table kept across this stream's chunks when
+  // WriterOptions::enableFsstSymbolTableCache is set. Empty otherwise.
+  FsstSymbolTableCache& fsstSymbolTableCache() {
+    return fsstSymbolTableCache_;
+  }
+
  private:
   bool isNullStream_{false};
   std::vector<offset_size> flatMapValueStreamOffsets_;
   std::optional<EncodingLayout> encoding_;
   std::optional<SharedDictionaryConfig> sharedDictionaryConfig_;
   mutable std::unique_ptr<SharedDictionaryWriter> sharedDictionaryWriter_;
+  FsstSymbolTableCache fsstSymbolTableCache_;
 };
 
 // Context attached to one FlatMap TypeBuilder node. It carries the per-key
@@ -839,10 +852,24 @@ bool hasDictionaryConfig(const StreamData& streamData) {
       streamContext->sharedDictionaryConfig().has_value();
 }
 
+// A stripe-scoped shared dictionary is evaluated once, over every value of the
+// stripe, so its value stream is not chunked before the stripe flushes. Memory
+// pressure that chunking cannot relieve flushes the whole stripe instead.
+bool usesStripeSharedDictionary(const StreamData& streamData) {
+  const auto* streamContext =
+      streamData.descriptor().context<WriterStreamContext>();
+  return streamContext != nullptr &&
+      streamContext->sharedDictionaryConfig().has_value() &&
+      streamContext->sharedDictionaryConfig()->scope ==
+      SharedDictionaryScope::Stripe;
+}
+
 bool isSharedDictionaryScalarKind(ScalarKind scalarKind) {
   return isIntegerScalarKind(scalarKind) || scalarKind == ScalarKind::String ||
       scalarKind == ScalarKind::Binary;
 }
+
+} // namespace
 
 bool isSharedDictionaryLogicalType(const velox::Type& type) {
   // Enumerated exhaustively rather than defaulted, so adding a TypeKind is a
@@ -873,6 +900,8 @@ bool isSharedDictionaryLogicalType(const velox::Type& type) {
       fmt::format(
           "Unknown Velox type kind: {}.", static_cast<int>(type.kind())));
 }
+
+namespace {
 
 template <typename T>
 // NOLINTNEXTLINE(facebook-hte-NullableReturn)
@@ -916,12 +945,92 @@ TypedSharedDictionaryWriter<T>* sharedDictionaryWriter(
       .encodingOptions = std::move(encodingOptions),
       .resolver =
           writerOptions.experimentalSharedDictionaryEncoding.externalResolver,
+      .integerEfficacyThreshold = config->integerEfficacyThreshold,
+      .stringEfficacyThreshold = config->stringEfficacyThreshold,
+      .alphabetCompressionOptions = config->compressAlphabet
+          ? std::optional{writerOptions.compressionOptions}
+          : std::nullopt,
   };
   auto writer = std::make_unique<TypedSharedDictionaryWriter<T>>(
       &buffer.getMemoryPool(), dictionaryOptions);
   auto* writerPtr = writer.get();
   streamContext->setSharedDictionaryWriter(std::move(writer));
   return writerPtr;
+}
+
+template <typename T>
+void evaluateStripeDictionaryTyped(
+    StreamData& streamData,
+    detail::WriterContext& context,
+    Buffer& buffer,
+    velox::BufferPool* encodingScratchBufferPool,
+    EncodingBufferPool* encodingBufferPool) {
+  auto* writer = sharedDictionaryWriter<T>(
+      streamData,
+      context,
+      buffer,
+      encodingScratchBufferPool,
+      encodingBufferPool);
+  if (writer == nullptr) {
+    return;
+  }
+  // String streams expose their values only once materialized.
+  streamData.materialize();
+  const auto data = streamData.data();
+  // An all-null stripe has no values to measure. It stays undecided, and its
+  // chunks take regular selection.
+  if (data.empty()) {
+    return;
+  }
+  // Early evaluation: decides for the whole stripe before the stream is cut
+  // into chunks, so every chunk follows one decision.
+  writer->evaluate(
+      {reinterpret_cast<const T*>(data.data()), data.size() / sizeof(T)},
+      context.getStripeIndex());
+}
+
+// Evaluates a stripe-scoped shared dictionary once for the stripe, over every
+// value of the stream, before any of them is encoded, so all of the stripe's
+// chunks follow the result. The encoding selection policy reads the result and
+// never evaluates. A no-op for other streams and once evaluated.
+void evaluateStripeDictionary(
+    StreamData& streamData,
+    detail::WriterContext& context,
+    Buffer& buffer,
+    velox::BufferPool* encodingScratchBufferPool,
+    EncodingBufferPool* encodingBufferPool) {
+  if (!usesStripeSharedDictionary(streamData)) {
+    return;
+  }
+  const auto scalarKind = streamData.descriptor().scalarKind();
+  switch (scalarKind) {
+#define NIMBLE_EVALUATE_STRIPE_DICTIONARY(kind, type) \
+  case ScalarKind::kind:                              \
+    return evaluateStripeDictionaryTyped<type>(       \
+        streamData,                                   \
+        context,                                      \
+        buffer,                                       \
+        encodingScratchBufferPool,                    \
+        encodingBufferPool);
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int8, int8_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt8, uint8_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int16, int16_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt16, uint16_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int32, int32_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt32, uint32_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int64, int64_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt64, uint64_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(String, std::string_view)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Binary, std::string_view)
+#undef NIMBLE_EVALUATE_STRIPE_DICTIONARY
+    case ScalarKind::Float:
+    case ScalarKind::Double:
+    case ScalarKind::Bool:
+    case ScalarKind::Undefined:
+      break;
+  }
+  NIMBLE_UNREACHABLE(
+      "Shared dictionary configuration accepted unsupported {}.", scalarKind);
 }
 
 template <typename T>
@@ -1001,13 +1110,19 @@ void configureDictionary(
           std::move(config),
           schemaBuilder);
       return;
+    case Kind::SlidingWindowArray:
+      configureDictionary(
+          typeBuilder.asSlidingWindowArray().elements(),
+          std::move(config),
+          schemaBuilder);
+      return;
     case Kind::Map:
       configureDictionary(
           typeBuilder.asMap().values(), std::move(config), schemaBuilder);
       return;
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       configureDictionary(
-          typeBuilder.asSlidingWindowMap().values(),
+          typeBuilder.asMapWithOffsets().values(),
           std::move(config),
           schemaBuilder);
       return;
@@ -1077,7 +1192,8 @@ std::string_view encode(
     Buffer& buffer,
     velox::BufferPool* encodingScratchBufferPool,
     EncodingBufferPool* encodingBufferPool,
-    const StreamData& streamData) {
+    const StreamData& streamData,
+    FsstSymbolTableCache* fsstSymbolTableCache) {
   NIMBLE_DCHECK_EQ(
       streamData.data().size() % sizeof(T),
       0,
@@ -1107,6 +1223,7 @@ std::string_view encode(
 
   auto encodingOptions = makeEncodingOptions(
       context.options(), encodingScratchBufferPool, encodingBufferPool);
+  encodingOptions.fsstSymbolTableCache = fsstSymbolTableCache;
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::Writer::encode", &encodingOptions);
 
@@ -1133,7 +1250,8 @@ std::string_view encodeWithFallback(
     Buffer& buffer,
     velox::BufferPool* encodingScratchBufferPool,
     EncodingBufferPool* encodingBufferPool,
-    const StreamData& streamData) {
+    const StreamData& streamData,
+    FsstSymbolTableCache* fsstSymbolTableCache) {
   NIMBLE_CHECK_NOT_NULL(
       encodingLayout,
       "encodeWithFallback requires a saved encoding layout to replay.");
@@ -1144,7 +1262,8 @@ std::string_view encodeWithFallback(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        fsstSymbolTableCache);
   } catch (const std::exception&) {
     // A saved layout can fail to apply to this chunk's data in ways beyond a
     // clean IncompatibleEncoding, so retry on any error rather than keying
@@ -1155,7 +1274,41 @@ std::string_view encodeWithFallback(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        fsstSymbolTableCache);
+  }
+}
+
+// Returns the layout to cache for a stream, generalizing Constant to
+// MainlyConstant and passing every other layout through unchanged.
+//
+// A stream that is constant in its first chunk is often not constant in the
+// next. Caching Constant verbatim makes every later chunk fail the replay --
+// ConstantEncoding rejects non-constant data -- and fall back to the full
+// selection cascade, which is what the cache exists to avoid. MainlyConstant
+// covers both shapes: while the data stays constant its encode() falls back to
+// ConstantEncoding and emits byte-identical output, and once uncommon values
+// appear it absorbs them without discarding the cached layout. Both child slots
+// are left absent so each sub-stream still runs its own selection.
+template <typename T>
+EncodingLayout cacheEncodingLayout(EncodingLayout captured) {
+  // MainlyConstant is not defined for bool streams (EncodingFactory rejects
+  // it), so a constant bool stream keeps its captured layout.
+  if constexpr (std::is_same_v<T, bool>) {
+    return captured;
+  } else {
+    if (captured.encodingType() != EncodingType::Constant) {
+      return captured;
+    }
+    std::vector<std::optional<const EncodingLayout>> children;
+    children.reserve(2);
+    children.emplace_back(std::nullopt);
+    children.emplace_back(std::nullopt);
+    return EncodingLayout{
+        EncodingType::MainlyConstant,
+        /*encodingConfig=*/{},
+        CompressionType::Uncompressed,
+        std::move(children)};
   }
 }
 
@@ -1170,6 +1323,17 @@ std::string_view encodeStreamTyped(
       streamData.descriptor().context<WriterStreamContext>();
   const bool hasDictionary = hasDictionaryConfig(streamData);
 
+  // A string stream keeps one FSST symbol table across its chunks, in all
+  // stripes, when the writer option is on, unless a shared dictionary encodes
+  // the stream.
+  FsstSymbolTableCache* symbolTableCache{nullptr};
+  if constexpr (std::is_same_v<T, std::string_view>) {
+    if (!hasDictionary && context.options().enableFsstSymbolTableCache) {
+      symbolTableCache =
+          &streamContext(streamData.descriptor()).fsstSymbolTableCache();
+    }
+  }
+
   // Replay an externally provided (EncodingLayoutTree) or previously captured
   // layout, falling back to a fresh selection if it no longer fits the data.
   // TODO: Replace the exception-based best-effort replay in encodeWithFallback
@@ -1182,7 +1346,8 @@ std::string_view encodeStreamTyped(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        symbolTableCache);
   }
 
   // No layout to replay: run a fresh selection.
@@ -1192,7 +1357,8 @@ std::string_view encodeStreamTyped(
       buffer,
       encodingScratchBufferPool,
       encodingBufferPool,
-      streamData);
+      streamData,
+      symbolTableCache);
 
   // Cache the data layout from this first encode so later chunks/stripes replay
   // it, skipping the full selection cascade. EncodingLayoutCapture::capture()
@@ -1202,8 +1368,8 @@ std::string_view encodeStreamTyped(
   if (!hasDictionary && context.options().enableEncodingSelectionCache) {
     streamContext(streamData.descriptor())
         .setEncoding(
-            EncodingLayoutCapture::capture(
-                encoded, context.options().buildEncodingOptions()));
+            cacheEncodingLayout<T>(EncodingLayoutCapture::capture(
+                encoded, context.options().buildEncodingOptions())));
   }
   return encoded;
 }
@@ -1349,9 +1515,11 @@ collectFlatMapKeyEncodings(
         continue;
       }
       const auto& childLayout = encodingLayoutTree.child(i);
-      if (childLayout.schemaKind() == Kind::Map) {
-        // Schema evolution - If a map is converted to flatmap, we should not
-        // fail, but also not try to replay captured encodings.
+      if (childLayout.schemaKind() == Kind::Map ||
+          childLayout.schemaKind() == Kind::HybridFlatMap) {
+        // Schema evolution - If a map or Hybrid FlatMap is converted to
+        // flatmap, we should not fail, but also not try to replay captured
+        // encodings.
         break;
       }
       NIMBLE_CHECK_EQ(
@@ -1378,14 +1546,12 @@ DictionaryConfigs collectDictionaryConfigs(
     const TypeWithId& type,
     const detail::WriterContext& context) {
   DictionaryConfigs configs;
-  const auto& fsstEncodingNodeIds = context.fsstEncodingNodeIds();
+  const auto& subIntSplitEncodingNodeIds = context.subIntSplitEncodingNodeIds();
   const auto& dictionaryEncodingConfig =
       context.options().experimentalSharedDictionaryEncoding;
   if (dictionaryEncodingConfig.empty()) {
     return configs;
   }
-  // TODO: Define targeted FSST/shared-dictionary coexistence, including
-  // writer-owned alphabet encoding, instead of rejecting exact overlaps.
 
   NIMBLE_USER_CHECK_EQ(
       type.type()->kind(),
@@ -1398,6 +1564,14 @@ DictionaryConfigs collectDictionaryConfigs(
   for (const auto& columnDictionary : dictionaryEncodingConfig.columns) {
     const auto subfield = parseValueStreamSubfield(columnDictionary.fieldPath);
     const auto& fieldType = resolveValueStreamSubfield(type, subfield);
+
+    // Hybrid FlatMap splits a column's values into one stream per group, while
+    // a shared dictionary configuration targets a single stream.
+    NIMBLE_USER_CHECK(
+        !context.hasHybridFlatMapNodeId(
+            type.childByName(subfield.baseName())->id()),
+        "Shared dictionary column cannot target a Hybrid FlatMap column: {}.",
+        columnDictionary.fieldPath);
     const auto& valueType =
         resolveDictionaryValueType(fieldType, columnDictionary.fieldPath);
     const auto valueNodeId = static_cast<uint32_t>(valueType.id());
@@ -1415,8 +1589,8 @@ DictionaryConfigs collectDictionaryConfigs(
         columnDictionary.fieldPath,
         valueType.type()->toString());
     NIMBLE_USER_CHECK(
-        fsstEncodingNodeIds.find(valueNodeId) == fsstEncodingNodeIds.end(),
-        "Targeted FSST and shared dictionary column '{}' resolve to the same "
+        !subIntSplitEncodingNodeIds.contains(valueNodeId),
+        "Targeted SubIntSplit and shared dictionary column '{}' resolve to the same "
         "value stream (schema node {}).",
         columnDictionary.fieldPath,
         valueNodeId);
@@ -1456,7 +1630,7 @@ DictionaryConfigs collectDictionaryConfigs(
     const auto& mapValueType = *fieldType.childAt(1);
     for (const auto& flatMapKey : flatMap.keys) {
       const auto& config = flatMapKey.dictionary;
-      if (!fsstEncodingNodeIds.empty()) {
+      if (!subIntSplitEncodingNodeIds.empty()) {
         const TypeWithId* configuredType = &mapValueType;
         if (!flatMapKey.valueSubfield.empty()) {
           const auto valueSubfield =
@@ -1467,9 +1641,8 @@ DictionaryConfigs collectDictionaryConfigs(
         const auto& valueType =
             resolveDictionaryValueType(*configuredType, flatMap.fieldPath);
         NIMBLE_USER_CHECK(
-            fsstEncodingNodeIds.find(valueType.id()) ==
-                fsstEncodingNodeIds.end(),
-            "Targeted FSST and shared dictionary flat-map column '{}', key "
+            !subIntSplitEncodingNodeIds.contains(valueType.id()),
+            "Targeted SubIntSplit and shared dictionary flat-map column '{}', key "
             "{}, value subfield '{}' resolve to the same value stream "
             "(schema node {}).",
             flatMap.fieldPath,
@@ -1493,6 +1666,17 @@ WriterStreamContext& streamContext(const StreamDescriptorBuilder& descriptor) {
   }
   descriptor.setContext(std::make_unique<WriterStreamContext>());
   return *descriptor.context<WriterStreamContext>();
+}
+
+bool noChunking(const StreamData& streamData) {
+  return streamData.noChunking();
+}
+
+// Streams chunked only when their stripe flushes. noChunking() streams are
+// then written as one chunk; stripe shared dictionary streams are cut into
+// regular chunks.
+bool disableEarlyChunking(const StreamData& streamData) {
+  return noChunking(streamData) || usesStripeSharedDictionary(streamData);
 }
 
 void initializeEncodingLayouts(
@@ -1542,6 +1726,9 @@ void configureAddedType(
             flatMapKeyEncodingLayouts) {
   if (type.kind() == Kind::Row) {
     streamContext(type.asRow().nullsDescriptor()).setIsNullStream(true);
+  } else if (type.kind() == Kind::HybridFlatMap) {
+    streamContext(type.asHybridFlatMap().nullsDescriptor())
+        .setIsNullStream(true);
   } else if (type.kind() == Kind::FlatMap) {
     streamContext(type.asFlatMap().nullsDescriptor()).setIsNullStream(true);
     FlatmapEncodingLayoutContext::KeyEncodingMap keyEncodings;
@@ -1620,6 +1807,25 @@ std::unique_ptr<FieldWriter> createRootFieldWriter(
           *type->childByName(column),
           context.dictionaryArrayNodeIds(),
           [](const velox::dwio::common::TypeWithId& type) {
+            return type.type()->kind() == velox::TypeKind::ARRAY &&
+                type.type()->childAt(0)->isPrimitiveType();
+          });
+    }
+  }
+
+  if (!context.options().slidingWindowArrayColumns.empty()) {
+    context.clearAndReserveSlidingWindowArrayNodeIds(
+        context.options().slidingWindowArrayColumns.size());
+    for (const auto& column : context.options().slidingWindowArrayColumns) {
+      NIMBLE_USER_CHECK(
+          !context.options().dictionaryArrayColumns.contains(column),
+          "Column must not be in both dictionaryArrayColumns and "
+          "slidingWindowArrayColumns: {}",
+          column);
+      findNodeIds(
+          *type->childByName(column),
+          context.slidingWindowArrayNodeIds(),
+          [](const TypeWithId& type) {
             return type.type()->kind() == velox::TypeKind::ARRAY;
           });
     }
@@ -1637,6 +1843,9 @@ std::unique_ptr<FieldWriter> createRootFieldWriter(
           });
     }
   }
+
+  context.addHybridFlatMapColumns(
+      *type, context.options().hybridFlatMapColumns);
 
   if (context.options().enableStatsCollection) {
     context.initStatsCollectors(type);
@@ -1662,21 +1871,17 @@ std::unique_ptr<FieldWriter> createRootFieldWriter(
             nodeId,
             _dictionaryConfigs,
             _flatMapKeyEncodingLayouts);
-        if (context.fsstEncodingNodeIds().find(nodeId) !=
-            context.fsstEncodingNodeIds().end()) {
-          auto& writerStreamContext =
-              streamContext(type.asScalar().scalarDescriptor());
-          // Target only the FSST parent. Its blob, nested streams, and Trivial
-          // fallback use the writer's normal encoding-selection settings. A
-          // caller-provided encodingLayoutTree is applied later and takes
-          // precedence when it configures the same stream.
-          writerStreamContext.setEncoding(
-              EncodingLayout{
-                  EncodingType::Fsst,
-                  {},
-                  context.options().compressionOptions.compressionType,
-                  {std::nullopt},
-              });
+        if (context.subIntSplitEncodingNodeIds().contains(nodeId)) {
+          streamContext(type.asScalar().scalarDescriptor())
+              .setEncoding(
+                  EncodingLayout{
+                      EncodingType::SubIntSplit,
+                      {},
+                      context.options().compressionOptions.compressionType,
+                      // At most one section per bit of a 64-bit value. Replay
+                      // requires a slot for every nested section identifier.
+                      std::vector<std::optional<const EncodingLayout>>(64),
+                  });
         }
       });
 }
@@ -1691,20 +1896,6 @@ void initializeEncodingLayouts(
     streamContext(builder.descriptor()).setEncoding(*encodingLayout); \
   }
 
-    if (typeBuilder.kind() == Kind::FlatMap) {
-      if (encodingLayoutTree.schemaKind() == Kind::Map) {
-        // Schema evolution - If a map is converted to flatmap, we should not
-        // fail, but also not try to replay captured encodings.
-        return;
-      }
-      NIMBLE_CHECK_EQ(
-          encodingLayoutTree.schemaKind(),
-          Kind::FlatMap,
-          "Incompatible encoding layout node. Expecting flatmap node.");
-      const auto& mapBuilder = typeBuilder.asFlatMap();
-      SET_STREAM_CONTEXT(mapBuilder, nullsDescriptor, FlatMap::NullsStream);
-      return;
-    }
     switch (typeBuilder.kind()) {
       case Kind::Scalar: {
         NIMBLE_CHECK_EQ(
@@ -1765,9 +1956,11 @@ void initializeEncodingLayouts(
         break;
       }
       case Kind::Map: {
-        if (encodingLayoutTree.schemaKind() == Kind::FlatMap) {
-          // Schema evolution - If a flatmap is converted to map, we should
-          // not fail, but also not try to replay captured encodings.
+        if (encodingLayoutTree.schemaKind() == Kind::FlatMap ||
+            encodingLayoutTree.schemaKind() == Kind::HybridFlatMap) {
+          // Schema evolution - If a flatmap or Hybrid FlatMap is converted to
+          // map, we should not fail, but also not try to replay captured
+          // encodings.
           return;
         }
         NIMBLE_CHECK_EQ(
@@ -1790,20 +1983,20 @@ void initializeEncodingLayouts(
 
         break;
       }
-      case Kind::SlidingWindowMap: {
+      case Kind::MapWithOffsets: {
         NIMBLE_CHECK_EQ(
             encodingLayoutTree.schemaKind(),
-            Kind::SlidingWindowMap,
-            "Incompatible encoding layout node. Expecting SlidingWindowMap node.");
-        auto& mapBuilder = typeBuilder.asSlidingWindowMap();
+            Kind::MapWithOffsets,
+            "Incompatible encoding layout node. Expecting MapWithOffsets node.");
+        auto& mapBuilder = typeBuilder.asMapWithOffsets();
         SET_STREAM_CONTEXT(
-            mapBuilder, offsetsDescriptor, SlidingWindowMap::OffsetsStream);
+            mapBuilder, offsetsDescriptor, MapWithOffsets::OffsetsStream);
         SET_STREAM_CONTEXT(
-            mapBuilder, lengthsDescriptor, SlidingWindowMap::LengthsStream);
+            mapBuilder, lengthsDescriptor, MapWithOffsets::LengthsStream);
         if (encodingLayoutTree.childrenCount() > 0) {
           NIMBLE_CHECK(
               encodingLayoutTree.childrenCount() == 2,
-              "Invalid encoding layout tree. SlidingWindowMap node should have exactly two children.");
+              "Invalid encoding layout tree. MapWithOffsets node should have exactly two children.");
           initializeEncodingLayouts(
               mapBuilder.keys(), encodingLayoutTree.child(0));
           initializeEncodingLayouts(
@@ -1831,12 +2024,74 @@ void initializeEncodingLayouts(
         }
         break;
       }
+      case Kind::SlidingWindowArray: {
+        NIMBLE_CHECK_EQ(
+            encodingLayoutTree.schemaKind(),
+            Kind::SlidingWindowArray,
+            "Incompatible encoding layout node. Expecting sliding window array node.");
+        auto& arrayBuilder = typeBuilder.asSlidingWindowArray();
+        SET_STREAM_CONTEXT(
+            arrayBuilder, offsetsDescriptor, SlidingWindowArray::OffsetsStream);
+        SET_STREAM_CONTEXT(
+            arrayBuilder, lengthsDescriptor, SlidingWindowArray::LengthsStream);
+        if (encodingLayoutTree.childrenCount() > 0) {
+          NIMBLE_CHECK_EQ(
+              encodingLayoutTree.childrenCount(),
+              1,
+              "Invalid encoding layout tree. SlidingWindowArray node should have exactly one child.");
+          initializeEncodingLayouts(
+              arrayBuilder.elements(), encodingLayoutTree.child(0));
+        }
+        break;
+      }
       case Kind::FlatMap: {
-        NIMBLE_UNREACHABLE("Flatmap handled already");
+        if (encodingLayoutTree.schemaKind() == Kind::Map ||
+            encodingLayoutTree.schemaKind() == Kind::HybridFlatMap) {
+          // Schema evolution - If a map or Hybrid FlatMap is converted to
+          // flatmap, we should not fail, but also not try to replay captured
+          // encodings.
+          return;
+        }
+        NIMBLE_CHECK_EQ(
+            encodingLayoutTree.schemaKind(),
+            Kind::FlatMap,
+            "Incompatible encoding layout node. Expecting flatmap node.");
+        const auto& mapBuilder = typeBuilder.asFlatMap();
+        SET_STREAM_CONTEXT(mapBuilder, nullsDescriptor, FlatMap::NullsStream);
+        break;
       }
       case Kind::HybridFlatMap: {
-        NIMBLE_UNSUPPORTED(
-            "Hybrid FlatMap is supported only by the serialized-value writer.");
+        // Schema evolution: the layout was captured while the column was a
+        // MAP or a FlatMap. Their value streams do not match a Hybrid
+        // FlatMap's: a MAP stores values row by row and a FlatMap stores each
+        // key in its own streams, while each group of a Hybrid FlatMap holds
+        // the values of all its keys in one stream, key by key. So, as when a
+        // MAP becomes a FlatMap, the writer picks the column's encodings.
+        if (encodingLayoutTree.schemaKind() == Kind::Map ||
+            encodingLayoutTree.schemaKind() == Kind::FlatMap) {
+          return;
+        }
+        NIMBLE_CHECK_EQ(
+            encodingLayoutTree.schemaKind(),
+            Kind::HybridFlatMap,
+            "Incompatible encoding layout node. Expecting Hybrid FlatMap node.");
+        const auto& hybridMapBuilder = typeBuilder.asHybridFlatMap();
+        SET_STREAM_CONTEXT(
+            hybridMapBuilder, nullsDescriptor, FlatMap::NullsStream);
+        if (encodingLayoutTree.childrenCount() > 0) {
+          NIMBLE_CHECK_EQ(
+              encodingLayoutTree.childrenCount(),
+              1,
+              "Invalid encoding layout tree. Hybrid FlatMap node should have exactly one child.");
+          // The groups share one value type, so the layout's child applies to
+          // the value subtree of each group.
+          for (size_t i = 0; i < hybridMapBuilder.groupCount(); ++i) {
+            initializeEncodingLayouts(
+                hybridMapBuilder.groupAt(i).valueType,
+                encodingLayoutTree.child(0));
+          }
+        }
+        break;
       }
     }
 #undef SET_STREAM_CONTEXT
@@ -1892,8 +2147,14 @@ std::unique_ptr<index::VectorIndexWriter> createVectorIndexWriter(
 std::unique_ptr<index::IndexWriter> Writer::createClusterIndexWriter(
     const WriterOptions& options,
     const velox::TypePtr& type,
-    velox::memory::MemoryPool* pool) {
+    velox::memory::MemoryPool* pool,
+    SchemaBuilder& schemaBuilder) {
+  const auto keyStreamLayout = options.clusterIndexKeyStreamLayout;
   if (options.clusterIndexConfig == nullptr) {
+    NIMBLE_USER_CHECK_NE(
+        keyStreamLayout,
+        index::KeyStreamLayout::kStripe,
+        "The Stripe cluster index key stream layout requires a cluster index");
     return nullptr;
   }
   const auto& config = *options.clusterIndexConfig;
@@ -1902,8 +2163,27 @@ std::unique_ptr<index::IndexWriter> Writer::createClusterIndexWriter(
       index::IndexFamily::Cluster,
       "Cluster index configuration must use the cluster family: {}",
       config.name);
-  auto writer =
-      index::clusterIndexFactory(config.name).createWriter(config, type, pool);
+  const auto& factory = index::clusterIndexFactory(config.name);
+  index::ClusterIndexFactory::Options writerOptions{
+      .keyStreamLayout = keyStreamLayout};
+  const auto numIndexStreams = factory.numIndexStreams(keyStreamLayout);
+  if (keyStreamLayout == index::KeyStreamLayout::kPartition) {
+    NIMBLE_CHECK_EQ(
+        numIndexStreams,
+        0,
+        "A Partition layout cluster index must store no stream in stripes: {}",
+        config.name);
+  } else {
+    NIMBLE_CHECK_GT(
+        numIndexStreams,
+        0,
+        "A Stripe layout cluster index must store its keys in a stream of each stripe: {}",
+        config.name);
+    const auto streamIds =
+        schemaBuilder.createStripeIndexStreams(numIndexStreams);
+    writerOptions.indexStreamIds.assign(streamIds.begin(), streamIds.end());
+  }
+  auto writer = factory.createWriter(config, type, pool, writerOptions);
   NIMBLE_CHECK_NOT_NULL(
       writer, "Cluster index factory returned a null writer: {}", config.name);
   return writer;
@@ -2007,7 +2287,8 @@ Writer::Writer(
       clusterIndexWriter_{createClusterIndexWriter(
           context_->options(),
           type,
-          &(*context_->bufferMemoryPool()))},
+          &(*context_->bufferMemoryPool()),
+          context_->schemaBuilder())},
       denseIndexWriters_{createDenseIndexWriters(
           context_->options(),
           type,
@@ -2035,11 +2316,17 @@ Writer::Writer(
            .chunkStatsVersion = context_->options().chunkStatsVersion,
            .chunkStatsMinAvgChunks = context_->options().chunkStatsMinAvgChunks,
            .maxChunkStringStatSize = context_->options().maxChunkStringStatSize,
+           .recordChunkBoundaryOrder =
+               context_->options().recordChunkBoundaryOrder,
            .stripeGroupEncodingLayout =
                context_->options().experimentalStripeGroupEncodingLayout,
            .stripeGroupEncodingLayoutReadFactors =
                context_->options()
                    .experimentalStripeGroupEncodingLayoutReadFactors,
+           .stripeGroupMetadataDeduplicationEnabled =
+               context_->options().experimentalStripeGroupMetadataDeduplication,
+           .stripeGroupSparseLayoutEnabled =
+               context_->options().experimentalStripeGroupSparseLayout,
            .stripeGroupFlushCallback =
                (clusterIndexWriter_ != nullptr || !denseIndexWriters_.empty())
                ? TabletWriter::StripeGroupFlushCallback(
@@ -2047,11 +2334,11 @@ Writer::Writer(
                          const WriteDataFn& writeDataFn,
                          const CreateMetadataSectionFn& createMetadataFn) {
                        if (clusterIndexWriter_ != nullptr) {
-                         clusterIndexWriter_->flush(
+                         clusterIndexWriter_->finishStripeGroup(
                              writeDataFn, createMetadataFn);
                        }
                        for (const auto& denseIndex : denseIndexWriters_) {
-                         denseIndex.writer->flush(
+                         denseIndex.writer->finishStripeGroup(
                              writeDataFn, createMetadataFn);
                        }
                      })
@@ -2163,7 +2450,43 @@ bool Writer::flushInputBuffers(bool finalize) {
   return anyStripeFlushed;
 }
 
+void Writer::checkTopLevelNulls(const velox::VectorPtr& input) {
+  if (hasTopLevelNulls_) {
+    return;
+  }
+  const auto numRows = input->size();
+  bool batchHasTopLevelNulls{false};
+  const bool mustCheckTopLevelNulls = clusterIndexWriter_ != nullptr ||
+      context_->options().enableChunkStats ||
+      !context_->options().ignoreTopLevelNulls;
+  if (mustCheckTopLevelNulls && input->mayHaveNulls()) {
+    for (velox::vector_size_t row = 0; row < numRows; ++row) {
+      if (input->isNullAt(row)) {
+        batchHasTopLevelNulls = true;
+        break;
+      }
+    }
+  }
+  NIMBLE_USER_CHECK(
+      clusterIndexWriter_ == nullptr || !batchHasTopLevelNulls,
+      "Cluster-indexed Nimble files cannot contain top-level null rows");
+  if (context_->options().enableChunkStats) {
+    NIMBLE_USER_CHECK(
+        !batchHasTopLevelNulls,
+        "Nimble files with chunk stats cannot contain top-level null rows");
+  }
+  // The Hybrid FlatMap batch reader rejects the scatter bitmap that top-level
+  // null rows produce.
+  if (!context_->options().hybridFlatMapColumns.empty()) {
+    NIMBLE_USER_CHECK(
+        !batchHasTopLevelNulls,
+        "Nimble files with Hybrid FlatMap columns cannot contain top-level null rows");
+  }
+  hasTopLevelNulls_ = hasTopLevelNulls_ || batchHasTopLevelNulls;
+}
+
 void Writer::writeBatch(const velox::VectorPtr& input) {
+  checkTopLevelNulls(input);
   const auto numRows = input->size();
   const auto storedData = storedDataInput(input);
   {
@@ -2243,7 +2566,7 @@ void Writer::writeMetadata() {
 }
 
 void Writer::writeColumnStats() {
-  context_->finalizeFileStatsFromStripes();
+  context_->finalizeFileStats();
   // Raw size now comes from the column statistics rather than a second pass
   // over the input with RawSizeUtils. The consistency check that validated the
   // two against each other has served its purpose and is gone, along with the
@@ -2254,19 +2577,14 @@ void Writer::writeColumnStats() {
   }
 
   if (context_->options().enableVectorizedStats) {
+    VectorizedFileStats::Options statsOptions{
+        .stringStatsLengthLimit =
+            context_->options().vectorizedStatsStringLengthLimit};
     VectorizedFileStats fileStats{
-        context_->columnStats(), encodingMemoryPool_.get()};
+        context_->columnStats(), encodingMemoryPool_.get(), statsOptions};
     Buffer buffer{*encodingMemoryPool_};
     tabletWriter_->writeOptionalSection(
         std::string(kVectorizedStatsSection), fileStats.serialize(buffer));
-    if (context_->stripeStatsWriteEnabled()) {
-      VectorizedStripeStats stripeStats{
-          context_->stripeStats(), encodingMemoryPool_.get()};
-      Buffer stripeStatsBuffer{*encodingMemoryPool_};
-      tabletWriter_->writeOptionalSection(
-          std::string(kStripeStatsSection),
-          stripeStats.serialize(stripeStatsBuffer));
-    }
   } else {
     flatbuffers::FlatBufferBuilder builder;
     builder.Finish(
@@ -2395,6 +2713,34 @@ void Writer::writeDictionarySection(
           fileDictionaries));
 }
 
+void Writer::writeStripeIndexStreams() {
+  if (clusterIndexWriter_ == nullptr) {
+    return;
+  }
+  ensureEncodingBuffer();
+  auto streams = clusterIndexWriter_->finishStripe(*encodingBuffer_);
+  const auto numStripeIndexStreams =
+      context_->schemaBuilder().stripeIndexStreamCount();
+  NIMBLE_CHECK_EQ(
+      streams.size(),
+      numStripeIndexStreams,
+      "A cluster index must return the chunks of each of its index streams");
+  // The stripe index streams are ids [0, count). The ClusterIndexGroup records
+  // the last key of one key chunk per stripe, and the other streams of the
+  // index hold its data of the same rows.
+  for (uint32_t streamId = 0; streamId < numStripeIndexStreams; ++streamId) {
+    auto& chunks = streams[streamId];
+    NIMBLE_CHECK_EQ(
+        chunks.size(), 1, "Each index stream of a stripe must be one chunk");
+    NIMBLE_CHECK_LT(streamId, encodedStreams_.size());
+    auto& stream = encodedStreams_[streamId];
+    NIMBLE_CHECK(stream.chunks.empty());
+    const uint64_t streamBytes = chunks.front().contentSize();
+    stream.chunks = std::move(chunks);
+    context_->updateStripeEncodedPhysicalSize(streamBytes);
+  }
+}
+
 void Writer::addIndexKey(const velox::VectorPtr& input) {
   if (clusterIndexWriter_ != nullptr) {
     clusterIndexWriter_->write(input);
@@ -2413,17 +2759,18 @@ void Writer::writeProperties(const WriteOptionalSectionFn& writeMetadataFn) {
   bool clusterIndexKeyColumnStorageOmitted{false};
   std::vector<std::string> clusterIndexKeyColumnsWithOmittedStorage;
   if (omitClusterIndexKeyColumnStorage(context_->options())) {
-    const auto& indexOptions = clusterIndexConfig(context_->options());
     clusterIndexKeyColumnStorageOmitted = true;
-    clusterIndexKeyColumnsWithOmittedStorage = indexOptions.columns;
+    const auto& config = *context_->options().clusterIndexConfig;
+    clusterIndexKeyColumnsWithOmittedStorage =
+        clusterIndexConfig(config).columns;
   }
 
   // Read back from the tablet writer rather than from options, so the recorded
-  // flag cannot drift from what was actually written.
-  const bool hasStreamChecksums = tabletWriter_->streamChecksumsEnabled();
+  // trailer cannot drift from what was actually written.
+  auto streamTrailerLayout = tabletWriter_->streamTrailerLayout();
 
   if (!compactRowCountEncoding && !clusterIndexKeyColumnStorageOmitted &&
-      !hasStreamChecksums) {
+      streamTrailerLayout.empty() && !hasTopLevelNulls_) {
     return;
   }
 
@@ -2432,7 +2779,8 @@ void Writer::writeProperties(const WriteOptionalSectionFn& writeMetadataFn) {
           compactRowCountEncoding,
           clusterIndexKeyColumnStorageOmitted,
           std::move(clusterIndexKeyColumnsWithOmittedStorage),
-          hasStreamChecksums}
+          std::move(streamTrailerLayout),
+          hasTopLevelNulls_}
           .serialize();
   writeMetadataFn(std::string(kPropertiesSection), serialized);
 }
@@ -2818,6 +3166,28 @@ uint32_t Writer::encodingConcurrency(uint32_t streamCount) const {
 
 namespace {
 
+const velox::exec::DriverCtx* getDriverContext() {
+  const auto* driverThreadCtx = velox::exec::driverThreadContext();
+  return driverThreadCtx == nullptr ? nullptr : driverThreadCtx->driverCtx();
+}
+
+// Encoder callbacks run on executor threads while the TableWrite driver waits
+// on the ExecutorBarrier. Memory arbitration started by an encoder allocation
+// must suspend that driver; otherwise arbitration waits on the driver's task
+// while the driver waits on the encoder, and both deadlock. Installing the
+// caller's DriverCtx on the executor thread lets arbitration find and suspend
+// the driver. Returns std::nullopt for a null DriverCtx because
+// ScopedDriverThreadContext installs a context even then, and its driverCtx()
+// fails a non-null check.
+std::optional<velox::exec::ScopedDriverThreadContext>
+maybeSetupScopedDriverContext(const velox::exec::DriverCtx* driverCtx) {
+  if (driverCtx == nullptr) {
+    return std::nullopt;
+  }
+  return std::optional<velox::exec::ScopedDriverThreadContext>{
+      std::in_place, driverCtx};
+}
+
 // Encode tasks are dispatched in fixed-size batches that each wait on their
 // slowest member, so a batch mixing one large stream with small ones leaves
 // most of it idle. Grouping comparable sizes into the same batch keeps the
@@ -2942,10 +3312,7 @@ void Writer::writeStreams() {
           "Encoding executor is required for parallel encoding.");
       const auto orderedIndices = encodeOrder(streamCount);
       std::atomic_uint32_t nextStream{0};
-      const velox::exec::DriverCtx* driverCtx = nullptr;
-      if (const auto* driverThreadCtx = velox::exec::driverThreadContext()) {
-        driverCtx = driverThreadCtx->driverCtx();
-      }
+      const auto* driverCtx = getDriverContext();
       velox::dwio::common::ExecutorBarrier barrier{encodingExecutor};
       for (uint32_t taskId = 0; taskId < concurrency; ++taskId) {
         auto* encodingScratchBufferPool =
@@ -2956,11 +3323,8 @@ void Writer::writeStreams() {
                      taskId,
                      encodingScratchBufferPool,
                      encodingBufferPool]() {
-          std::optional<velox::exec::ScopedDriverThreadContext>
-              scopedDriverThreadContext;
-          if (driverCtx != nullptr) {
-            scopedDriverThreadContext.emplace(driverCtx);
-          }
+          const auto scopedDriverContext =
+              maybeSetupScopedDriverContext(driverCtx);
           velox::common::testutil::TestValue::adjust(
               "facebook::nimble::Writer::parallelEncodeTask",
               const_cast<uint32_t*>(&taskId));
@@ -3040,6 +3404,14 @@ void Writer::encodeStream(
   // NOTE: we always expect the stream to be empty as encodeStream is only
   // used in non-chunked mode.
   NIMBLE_CHECK(encodedStream.chunks.empty());
+  // With chunking off the stream is encoded once, whole, so this is where its
+  // stripe shared dictionary is evaluated.
+  evaluateStripeDictionary(
+      streamData,
+      *context_,
+      *encodingBuffer_,
+      encodingScratchBufferPool,
+      encodingBufferPool);
   auto& chunk = encodedStream.chunks.emplace_back();
   const auto chunkBytes = encodeChunk(
       streamData, chunk, encodingScratchBufferPool, encodingBufferPool);
@@ -3138,8 +3510,8 @@ void Writer::processStream(
   } else if (
       (context != nullptr) && context->isInMapStream() &&
       context_->options().skipConstantFlatMapInMapStreams) {
-    // When enabled, skip encoding in-map streams that are constant, since the
-    // reader recovers the in-map state from value stream presence.
+    // When enabled, skip encoding constant in-map streams, since the reader
+    // recovers the in-map state from value stream presence.
     //
     // All-false is dropped here: the key really is absent from this stripe,
     // which is exactly what the reader concludes from two missing streams.
@@ -3180,20 +3552,38 @@ bool Writer::encodeStreamChunk(
     uint64_t minChunkSize,
     uint64_t maxChunkSize,
     bool ensureFullChunks,
+    bool lastChunk,
     Stream& encodedStream,
     velox::BufferPool* encodingScratchBufferPool,
     EncodingBufferPool* encodingBufferPool,
     uint64_t& streamBytes,
     std::atomic_uint64_t& chunkBytes,
     std::atomic_uint64_t& logicalBytes) {
+  if (disableEarlyChunking(streamData) && !lastChunk) {
+    return false;
+  }
+
+  evaluateStripeDictionary(
+      streamData,
+      *context_,
+      *encodingBuffer_,
+      encodingScratchBufferPool,
+      encodingBufferPool);
+
   bool writtenChunk{false};
   logicalBytes += streamData.memoryUsed();
   auto& streamChunks = encodedStream.chunks;
+  const bool chunkingDisabled = noChunking(streamData);
+  // Protected streams reach this path only at stripe close. Raising the cap
+  // to the complete buffered size makes the chunker emit at most one chunk.
+  const auto streamMaxChunkSize = chunkingDisabled
+      ? std::max(maxChunkSize, streamData.memoryUsed())
+      : maxChunkSize;
   auto chunker = getStreamChunker(
       streamData,
       StreamChunkerOptions{
           .minChunkSize = minChunkSize,
-          .maxChunkSize = maxChunkSize,
+          .maxChunkSize = streamMaxChunkSize,
           .ensureFullChunks = ensureFullChunks,
           .isFirstChunk = streamChunks.empty()});
   uint64_t encodedChunkBytes{0};
@@ -3207,6 +3597,12 @@ bool Writer::encodeStreamChunk(
   chunkBytes += encodedChunkBytes;
   // Compact erases processed stream data to reclaim memory.
   chunker->compact();
+  if (chunkingDisabled) {
+    NIMBLE_CHECK_LE(
+        streamChunks.size(),
+        1,
+        "A stream with chunking disabled produced multiple chunks.");
+  }
   logicalBytes -= streamData.memoryUsed();
   return writtenChunk;
 }
@@ -3345,10 +3741,7 @@ bool Writer::writeChunks(
           "Encoding executor is required for parallel encoding.");
       const auto orderedIndices = encodeOrder(streamIndices);
       std::atomic_uint32_t nextStream{0};
-      const velox::exec::DriverCtx* driverCtx = nullptr;
-      if (const auto* driverThreadCtx = velox::exec::driverThreadContext()) {
-        driverCtx = driverThreadCtx->driverCtx();
-      }
+      const auto* driverCtx = getDriverContext();
       velox::dwio::common::ExecutorBarrier barrier{encodingExecutor};
       for (uint32_t taskId = 0; taskId < concurrency; ++taskId) {
         auto* encodingScratchBufferPool =
@@ -3359,11 +3752,8 @@ bool Writer::writeChunks(
                      taskId,
                      encodingScratchBufferPool,
                      encodingBufferPool] {
-          std::optional<velox::exec::ScopedDriverThreadContext>
-              scopedDriverThreadContext;
-          if (driverCtx != nullptr) {
-            scopedDriverThreadContext.emplace(driverCtx);
-          }
+          const auto scopedDriverContext =
+              maybeSetupScopedDriverContext(driverCtx);
           velox::common::testutil::TestValue::adjust(
               "facebook::nimble::Writer::parallelEncodeTask",
               const_cast<uint32_t*>(&taskId));
@@ -3386,6 +3776,7 @@ bool Writer::writeChunks(
                     minChunkSize,
                     maxChunkSize,
                     ensureFullChunks,
+                    lastChunk,
                     encodedStreams_[offset],
                     encodingScratchBufferPool,
                     encodingBufferPool,
@@ -3419,6 +3810,7 @@ bool Writer::writeChunks(
                 minChunkSize,
                 maxChunkSize,
                 ensureFullChunks,
+                lastChunk,
                 encodedStreams_[offset],
                 encodingScratchBufferPool,
                 encodingBufferPool,
@@ -3500,14 +3892,7 @@ bool Writer::writeStripe() {
     writeStreams();
   }
   writeStripeDictionaryStreams();
-
-  // Must run after writeStripeDictionaryStreams(), which still charges the
-  // stripe's alphabet bytes to the stats collectors: snapshotting first would
-  // shift those bytes into the next stripe and drop them for the last one.
-  if (context_->options().enableStatsCollection &&
-      context_->stripeStatsWriteEnabled()) {
-    context_->finalizeStripeStatsCollectors();
-  }
+  writeStripeIndexStreams();
 
   uint64_t stripeSize{0};
   {
@@ -3576,7 +3961,8 @@ bool Writer::evaluateFlushPolicy() {
       std::vector<uint32_t> indices;
       indices.reserve(streamCount);
       for (uint32_t streamIndex = 0; streamIndex < streamCount; ++streamIndex) {
-        if (streams[streamIndex].second->memoryUsed() >= maxChunkSize) {
+        if (!disableEarlyChunking(*streams[streamIndex].second) &&
+            streams[streamIndex].second->memoryUsed() >= maxChunkSize) {
           indices.push_back(streamIndex);
         }
       }
@@ -3610,8 +3996,14 @@ bool Writer::evaluateFlushPolicy() {
         // TODO(T240072104): Improve performance by bucketing the streams
         // by size (by most significant bit) instead of sorting them.
         // Only sort streams above minChunkSize.
-        std::vector<uint32_t> streamIndices(streams.size());
-        std::iota(streamIndices.begin(), streamIndices.end(), 0);
+        std::vector<uint32_t> streamIndices;
+        streamIndices.reserve(streams.size());
+        for (uint32_t streamIndex = 0; streamIndex < streams.size();
+             ++streamIndex) {
+          if (!disableEarlyChunking(*streams[streamIndex].second)) {
+            streamIndices.push_back(streamIndex);
+          }
+        }
         std::sort(
             streamIndices.begin(),
             streamIndices.end(),

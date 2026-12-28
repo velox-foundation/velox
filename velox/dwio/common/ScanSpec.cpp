@@ -17,6 +17,7 @@
 #include "velox/dwio/common/ScanSpec.h"
 
 #include "velox/core/Expressions.h"
+#include "velox/dwio/common/Reader.h"
 #include "velox/dwio/common/Statistics.h"
 
 namespace facebook::velox::common {
@@ -30,6 +31,8 @@ std::string_view ScanSpec::columnTypeString(ScanSpec::ColumnType columnType) {
       return "ROW_INDEX";
     case ScanSpec::ColumnType::kComposite:
       return "COMPOSITE";
+    case ScanSpec::ColumnType::kReadRange:
+      return "READ_RANGE";
     default:
       VELOX_UNREACHABLE(
           "Unrecognized ColumnType: {}", static_cast<int8_t>(columnType));
@@ -174,12 +177,16 @@ bool ScanSpec::hasFilter() const {
 }
 
 bool ScanSpec::hasFilterApplicableToConstant() const {
+  return hasFilterIgnoringDisabled();
+}
+
+bool ScanSpec::hasFilterIgnoringDisabled() const {
   if (filter_) {
     return true;
   }
   for (auto& child : children_) {
     if (!child->isArrayElementOrMapEntry_ &&
-        child->hasFilterApplicableToConstant()) {
+        child->hasFilterIgnoringDisabled()) {
       return true;
     }
   }
@@ -383,13 +390,16 @@ bool testFilter(
   // Has-null statistics is often not set. Hence, we supplement it with
   // number-of-values statistic to detect no-null columns more often.
   // Number-of-values is the number of non-null values. When it is equal to
-  // total number of values, we know there are no nulls.
+  // total number of values, we know there are no nulls. Some files have
+  // statistics counting more values than the file has rows; they prove
+  // nothing about nulls, and neither overrides a has-null of true.
   if (stats->getNumberOfValues().has_value()) {
     if (stats->getNumberOfValues().value() == 0) {
       // Column is all null.
       return filter->testNull();
     }
-    mayHaveNull = stats->getNumberOfValues().value() < totalRows;
+    mayHaveNull = stats->getNumberOfValues().value() != totalRows ||
+        stats->hasNull().value_or(false);
   }
 
   if (!mayHaveNull && filter->kind() == common::FilterKind::kIsNull) {
@@ -440,6 +450,26 @@ bool testFilter(
       break;
   }
 
+  return true;
+}
+
+bool testFilters(const ScanSpec& scanSpec, const dwio::common::Reader& reader) {
+  const auto numRows = reader.numberOfRows();
+  const auto& fileType = reader.typeWithId();
+  const auto& rowType = reader.rowType();
+  for (const auto& child : scanSpec.children()) {
+    if (child->filter() == nullptr || child->isConstant() ||
+        !rowType->containsChild(child->fieldName())) {
+      continue;
+    }
+    const auto& column = fileType->childByName(child->fieldName());
+    const auto stats = reader.columnStatistics(column->id());
+    if (stats != nullptr &&
+        !testFilter(
+            child->filter(), stats.get(), numRows.value(), column->type())) {
+      return false;
+    }
+  }
   return true;
 }
 

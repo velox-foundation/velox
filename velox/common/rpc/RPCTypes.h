@@ -16,9 +16,12 @@
 
 #pragma once
 
+#include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -27,6 +30,7 @@
 #include <type_traits>
 #include <typeinfo>
 #include <utility>
+#include <vector>
 
 #include <folly/Expected.h>
 
@@ -34,6 +38,20 @@
 #include "velox/vector/TypeAliases.h"
 
 namespace facebook::velox::rpc {
+
+/// Recognizes payloads that report memory retained outside inline storage.
+/// The estimate must be non-negative, and computing it must not throw.
+template <typename T>
+concept SizedRpcPayload = requires(const T& payload) {
+  { payload.retainedBytes() } noexcept -> std::same_as<int64_t>;
+};
+
+namespace detail {
+// Detects a size reporter whose signature must satisfy SizedRpcPayload.
+template <typename T>
+concept DeclaresRetainedBytes =
+    requires(T& payload) { payload.retainedBytes(); };
+} // namespace detail
 
 /// Streaming mode for RPC execution.
 /// Controls how RPC results are emitted to downstream operators.
@@ -92,14 +110,62 @@ enum class RPCErrorKind {
   kInternalError,
 };
 
+/// Stable semantic grouping shared by congestion, metrics, and output policy.
+///
+/// RPCErrorKind preserves the specific cause for diagnostics. This category
+/// states how that cause participates in shared policies so consumers do not
+/// independently reconstruct the same grouping.
+enum class RPCErrorCategory {
+  /// No failure.
+  kNone,
+  /// A null primary input; no remote call was attempted.
+  kNullInput,
+  /// The backend is overloaded or failed to answer before its deadline.
+  kOverload,
+  /// The backend failed or returned no usable result without evidence of
+  /// overload.
+  kNonOverloadBackend,
+  /// The request is invalid and retrying it unchanged cannot succeed.
+  kInvalidRequest,
+  /// The local framework violated its contract or ran out of memory.
+  kFramework,
+};
+
+/// Returns the shared semantic category for a typed RPC error cause.
+inline RPCErrorCategory errorCategory(RPCErrorKind kind) {
+  switch (kind) {
+    case RPCErrorKind::kNone:
+      return RPCErrorCategory::kNone;
+    case RPCErrorKind::kNullInput:
+      return RPCErrorCategory::kNullInput;
+    case RPCErrorKind::kRateLimited:
+    case RPCErrorKind::kTimeout:
+      return RPCErrorCategory::kOverload;
+    case RPCErrorKind::kBackendError:
+    case RPCErrorKind::kEmptyResponse:
+      return RPCErrorCategory::kNonOverloadBackend;
+    case RPCErrorKind::kInvalidRequest:
+      return RPCErrorCategory::kInvalidRequest;
+    case RPCErrorKind::kUnset:
+    case RPCErrorKind::kInternalError:
+      return RPCErrorCategory::kFramework;
+  }
+  VELOX_UNREACHABLE("Unknown RPCErrorKind: {}", static_cast<int>(kind));
+}
+
 /// Stores a function-owned response payload inline behind a checked,
 /// type-erased interface.
 ///
 /// Keeps transport and operator code independent of function-specific payload
 /// types. Requires the producer and consumer to use the same concrete type;
 /// get<T>() fails on a mismatch. Accepts only types that fit kMaxSize and
-/// kMaxAlign and are nothrow move-constructible. Moving transfers the stored
-/// value and leaves the source empty; copying is unsupported.
+/// kMaxAlign and are nothrow move-constructible. Payloads that own external
+/// storage may report its retained capacity with
+/// `int64_t retainedBytes() const noexcept`; legacy payloads without this
+/// method report zero. The estimate must be non-negative and normally counts
+/// uniquely owned storage so shared buffers are not charged more than once.
+/// Moving transfers the stored value and leaves the source empty; copying is
+/// unsupported.
 class RpcPayload {
  public:
   /// Fits std::string (32 on libstdc++) and std::vector<float> (24). A payload
@@ -112,7 +178,9 @@ class RpcPayload {
 
   /// Stores a value inline after verifying that it fits and moves safely.
   template <typename T, typename Decayed = std::decay_t<T>>
-    requires(!std::is_same_v<Decayed, RpcPayload>)
+    requires(
+        !std::is_same_v<Decayed, RpcPayload> &&
+        (!detail::DeclaresRetainedBytes<Decayed> || SizedRpcPayload<Decayed>))
   explicit RpcPayload(T&& value) {
     static_assert(
         sizeof(Decayed) <= kMaxSize,
@@ -144,6 +212,13 @@ class RpcPayload {
     return vtable_ == nullptr;
   }
 
+  /// Returns the non-negative estimate of uniquely owned bytes retained
+  /// outside the inline payload storage, or zero when the payload does not
+  /// provide one.
+  int64_t retainedBytes() const noexcept {
+    return vtable_ == nullptr ? 0 : vtable_->retainedBytes(storage_);
+  }
+
   /// Returns true when the stored value has type T.
   template <typename T>
   bool holds() const {
@@ -173,6 +248,8 @@ class RpcPayload {
     void (*destroy)(void*) noexcept;
     // Move-constructs into destination and destroys source.
     void (*moveTo)(void* destination, void* source) noexcept;
+    // Returns estimated bytes retained outside the inline payload storage.
+    int64_t (*retainedBytes)(const void*) noexcept;
   };
 
   // Returns the process-wide operations table for T.
@@ -184,6 +261,12 @@ class RpcPayload {
         [](void* destination, void* source) noexcept {
           ::new (destination) T(std::move(*static_cast<T*>(source)));
           static_cast<T*>(source)->~T();
+        },
+        [](const void* payload) noexcept {
+          if constexpr (SizedRpcPayload<T>) {
+            return static_cast<const T*>(payload)->retainedBytes();
+          }
+          return int64_t{0};
         }};
     return kVTable;
   }
@@ -209,6 +292,65 @@ struct RpcError {
   std::string message;
 };
 
+/// How a capacity-retry hint spreads the waits of rows rejected together.
+enum class CapacityRetryJitter {
+  /// Wait the nominal wait.
+  kNone,
+  /// Draw each wait from [0, nominal wait], which spreads retries the most.
+  kFull,
+  /// Draw each wait from [nominal wait / 2, nominal wait], so a row always
+  /// waits at least half: suits a rate limit, whose quota frees up over time.
+  kEqual,
+};
+
+/// Which limit a capacity rejection hit. A quota limits the rate of requests
+/// or tokens, whatever their concurrency; a capacity limit bounds the requests
+/// a backend can serve at once.
+enum class CapacityRetryCause {
+  /// Not reported by the function. Flow control answers it as it answers
+  /// kQuota.
+  kUnknown,
+  /// A rate quota, such as requests or tokens per minute.
+  kQuota,
+  /// Serving capacity, such as an overloaded backend.
+  kCapacity,
+};
+
+/// Asks the caller to retry a capacity rejection itself. The function returns
+/// this instead of retrying internally, so the caller can give back the
+/// request's admission slot while it waits and admit the retry again.
+struct CapacityRetry {
+  /// Which limit the rejection hit.
+  CapacityRetryCause cause{CapacityRetryCause::kUnknown};
+  /// The nominal wait before the row's first retry.
+  std::chrono::milliseconds retryAfter{0};
+  /// How long, from the row's first attempt, the row may keep retrying, for a
+  /// hint without 'maxRetries'. A retry that would start after this fails with
+  /// the response's error. Any duration above a week counts as a week. Zero
+  /// with 'minRetries' allows only those retries.
+  std::chrono::milliseconds budget{0};
+  /// Each further rejection of the same row doubles its nominal wait, up to
+  /// this. Zero keeps every wait at 'retryAfter'.
+  std::chrono::milliseconds maxRetryAfter{0};
+  /// How the waits are spread out.
+  CapacityRetryJitter jitter{CapacityRetryJitter::kNone};
+  /// When set, positive: the row retries at most this many times in total,
+  /// counting the retries the transport made in place ('numInPlaceRetries' of
+  /// each hinted attempt), and 'budget' does not apply. A transport that
+  /// retries a fixed number of times in place sets it, so the transport and
+  /// the caller share one retry count. Retries under hints with and without a
+  /// maxRetries are counted, and back off, apart.
+  std::optional<int32_t> maxRetries{};
+  /// Retries the transport made in place during this attempt before it
+  /// returned the rejection. Counted toward 'maxRetries' and 'minRetries'.
+  int32_t numInPlaceRetries{0};
+  /// For a hint without a 'maxRetries': the fewest retries the row gets even
+  /// after 'budget' runs out, counting 'numInPlaceRetries', but never past an
+  /// hour from the row's first attempt. Guards against a budget too short for
+  /// slow attempts. Zero lets the budget alone decide.
+  int32_t minRetries{0};
+};
+
 /// Carries the framework-visible correlation and outcome of a response.
 ///
 /// A response is a payload or an error, never both and never neither. The
@@ -226,6 +368,22 @@ struct RPCResponse {
   ///   - After operator processing: a globally unique ID assigned by the
   ///     operator for downstream result tracking.
   int64_t rowId{0};
+
+  /// Client-observed duration (nanos) of the final attempt of a transport that
+  /// retries internally. Covers client creation, the executor hop, response
+  /// decoding, and any re-invocations inside the attempt, such as
+  /// malformed-JSON retries. Zero when not reported.
+  int64_t lastAttemptNanos{0};
+
+  /// Attempts before the final one that the transport counts as overloaded,
+  /// such as rate-limited, timed-out or shed attempts, for congestion stats.
+  /// Zero when not reported. Differs from CapacityRetryHint::numInPlaceRetries,
+  /// which a caller-retried rejection also carries: that counts every in-place
+  /// retry that spends the hint's budget, whatever its cause, so a timed-out
+  /// attempt can count in both. A transport that reports them for a whole
+  /// multi-row call, such as an async job, puts them on one of the call's
+  /// responses, so that a sum over the responses counts each attempt once.
+  int32_t numOverloadedAttempts{0};
 
   /// Returns a successful response containing the function-owned payload.
   template <typename T>
@@ -252,10 +410,30 @@ struct RPCResponse {
     } else {
       result_ = RpcPayload{std::forward<T>(payload)};
     }
+    capacityRetry_.reset();
+    completionErrorKind_.reset();
+    backendOutcome_ = true;
   }
 
   /// Stores a typed failure and rejects the non-error sentinel.
   void setError(RPCErrorKind kind, std::string errorMessage);
+
+  /// Marks an overload error as retryable by the caller. Only valid after
+  /// setError() with a kind in RPCErrorCategory::kOverload. The caller ignores
+  /// the hint unless it was configured to retry capacity rejections.
+  void setCapacityRetry(CapacityRetry retry);
+
+  /// Returns the caller-retry hint, if the function set one.
+  const std::optional<CapacityRetry>& capacityRetry() const {
+    return capacityRetry_;
+  }
+
+  /// Returns true if the function handed this rejection back for the caller
+  /// to retry and named a lack of serving capacity as its cause.
+  bool isCapacityRejection() const {
+    return capacityRetry_.has_value() &&
+        capacityRetry_->cause == CapacityRetryCause::kCapacity;
+  }
 
   /// Returns true if this response represents an error.
   bool hasError() const {
@@ -272,9 +450,32 @@ struct RPCResponse {
     return result_.hasError() ? result_.error().kind : RPCErrorKind::kNone;
   }
 
+  /// Returns the lifecycle outcome used by accounting and admission. A
+  /// function may encode a failed job as a payload needed by a later phase.
+  RPCErrorKind completionErrorKind() const {
+    return completionErrorKind_.value_or(errorKind());
+  }
+
+  /// Reports whether this outcome describes work attempted in this phase.
+  /// Replayed terminal outcomes must not drive backend congestion or recovery.
+  bool isBackendOutcome() const {
+    return backendOutcome_;
+  }
+
+  /// Declares a lifecycle outcome independently of its payload representation.
+  /// Allows failed receipts to remain payloads for downstream phases.
+  /// Attach after setPayload() or setError(), which reset this metadata.
+  void setCompletionOutcome(RPCErrorKind kind, bool backendOutcome);
+
   /// Returns the function-owned payload. Only valid when !hasError().
   const RpcPayload& payload() const {
     return result_.value();
+  }
+
+  /// Returns bytes retained by the payload or diagnostic error message.
+  int64_t retainedBytes() const noexcept {
+    return hasError() ? static_cast<int64_t>(result_.error().message.capacity())
+                      : result_.value().retainedBytes();
   }
 
  private:
@@ -285,6 +486,29 @@ struct RPCResponse {
   // is filled, so a longer one would put a heap allocation on the per-row path.
   folly::Expected<RpcPayload, RpcError> result_{
       folly::makeUnexpected(RpcError{RPCErrorKind::kUnset, "unset response"})};
+  // Set only on an overload error; cleared whenever the outcome changes.
+  std::optional<CapacityRetry> capacityRetry_;
+  // Overrides accounting for payloads that encode lifecycle failures.
+  std::optional<RPCErrorKind> completionErrorKind_;
+  // Distinguishes current backend work from locally replayed results.
+  bool backendOutcome_{true};
 };
+
+/// Returns the checked sum of bytes retained by a response collection.
+inline int64_t totalResponseRetainedBytes(
+    const std::vector<RPCResponse>& responses) {
+  int64_t total = 0;
+  for (const auto& response : responses) {
+    const auto bytes = response.retainedBytes();
+    VELOX_CHECK_GE(
+        bytes, 0, "RPC response retained bytes must be non-negative");
+    VELOX_CHECK_LE(
+        bytes,
+        std::numeric_limits<int64_t>::max() - total,
+        "RPC response retained-byte total overflow");
+    total += bytes;
+  }
+  return total;
+}
 
 } // namespace facebook::velox::rpc

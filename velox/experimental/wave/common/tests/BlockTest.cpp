@@ -25,6 +25,7 @@
 #include "velox/experimental/wave/common/tests/BlockTest.h"
 
 #include <folly/Random.h>
+#include <folly/stop_watch.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::wave;
@@ -99,7 +100,7 @@ class BlockTest : public testing::Test {
     prefetch(stream, indicesBuffer);
     prefetch(stream, sizesBuffer);
     stream.wait();
-    auto startMicros = getCurrentTimeMicro();
+    folly::stop_watch<std::chrono::microseconds> watch;
     if (use256) {
       stream.testBool256ToIndices(
           kNumBlocks,
@@ -115,7 +116,7 @@ class BlockTest : public testing::Test {
           sizesBuffer->as<int32_t>());
     }
     stream.wait();
-    auto elapsed = getCurrentTimeMicro() - startMicros;
+    auto elapsed = watch.elapsed().count();
     for (auto b = 0; b < kNumBlocks; ++b) {
       auto* reference = referenceIndices.data() + b * kBlockSize;
       auto* actual = indicesBuffer->as<int32_t>() + b * kBlockSize;
@@ -137,7 +138,7 @@ class BlockTest : public testing::Test {
     prefetch(stream, sizesBuffer);
     stream.wait();
 
-    startMicros = getCurrentTimeMicro();
+    watch.reset();
     if (use256) {
       stream.testBool256ToIndicesNoShared(
           kNumBlocks,
@@ -154,7 +155,7 @@ class BlockTest : public testing::Test {
           temp->as<char>());
     }
     stream.wait();
-    elapsed = getCurrentTimeMicro() - startMicros;
+    elapsed = watch.elapsed().count();
     std::cout << "Flags " << (use256 ? "256" : "")
               << " to indices: " << " to indices no smem: " << elapsed << "us, "
               << kNumFlags / static_cast<float>(elapsed) << " Mrows/s"
@@ -218,8 +219,10 @@ class BlockTest : public testing::Test {
 
   void scatterBitsTest(int32_t numBits, int32_t setPct, bool useSmem = false) {
     auto numWords = bits::nwords(numBits);
-    auto maskBuffer = arena_->allocate<uint64_t>(numWords);
-    auto sourceBuffer = arena_->allocate<uint64_t>(numWords + 1);
+    // bits::scatterBits reads past the last bit, into this padding.
+    const auto paddingWords = simd::kPadding / sizeof(uint64_t);
+    auto maskBuffer = arena_->allocate<uint64_t>(numWords + paddingWords);
+    auto sourceBuffer = arena_->allocate<uint64_t>(numWords + 1 + paddingWords);
     auto resultBuffer = arena_->allocate<uint64_t>(numWords);
     auto smemBuffer = arena_->allocate<uint32_t>(
         BlockTestStream::scatterBitsSize(256) / sizeof(int32_t));
@@ -260,7 +263,7 @@ class BlockTest : public testing::Test {
       source[i] = seed;
       seed *= 0x5cdf;
     }
-    std::vector<uint64_t> reference(numWords);
+    std::vector<uint64_t> reference(numWords + paddingWords);
     auto sourceAsChar = sourceBuffer->as<char>() + 1;
     uint64_t cpuTime = 0;
     {
@@ -268,9 +271,10 @@ class BlockTest : public testing::Test {
       bits::scatterBits(
           numInMask,
           numBits,
-          sourceAsChar,
-          maskData,
-          reinterpret_cast<char*>(reference.data()));
+          Padded<const char>::assumePadded(sourceAsChar),
+          Padded<const uint64_t>::assumePadded(maskData),
+          Padded<char>::assumePadded(
+              reinterpret_cast<char*>(reference.data())));
     }
     prefetch(stream, maskBuffer);
     prefetch(stream, resultBuffer);
@@ -361,10 +365,10 @@ TEST_F(BlockTest, shortRadixSort) {
   prefetch(stream, keysPointers);
   prefetch(stream, valuesPointers);
   stream.wait();
-  auto startMicros = getCurrentTimeMicro();
+  folly::stop_watch<std::chrono::microseconds> watch;
   stream.testSort16(kNumBlocks, keySegments, valueSegments);
   stream.wait();
-  auto elapsed = getCurrentTimeMicro() - startMicros;
+  auto elapsed = watch.elapsed().count();
   for (auto b = 0; b < kNumBlocks; ++b) {
     ASSERT_EQ(
         0,
@@ -390,11 +394,11 @@ TEST_F(BlockTest, shortRadixSort) {
   prefetch(stream, keysPointers);
   prefetch(stream, valuesPointers);
   stream.wait();
-  startMicros = getCurrentTimeMicro();
+  watch.reset();
   stream.testSort16NoShared(
       kNumBlocks, keySegments, valueSegments, temp->as<char>());
   stream.wait();
-  elapsed = getCurrentTimeMicro() - startMicros;
+  elapsed = watch.elapsed().count();
   std::cout << "sort16 no shared: " << elapsed << "us, "
             << kNumValues / static_cast<float>(elapsed) << " Mrows/s"
             << std::endl;
@@ -415,7 +419,7 @@ TEST_F(BlockTest, partition) {
     for (auto rows : runSizes) {
       makePartitionRun(rows, parts, run, buffer);
       prefetch(stream, buffer);
-      auto startMicros = getCurrentTimeMicro();
+      folly::stop_watch<std::chrono::microseconds> watch;
       stream.partitionShorts(
           kNumPartitionBlocks,
           run->keys,
@@ -425,7 +429,7 @@ TEST_F(BlockTest, partition) {
           run->partitionStarts,
           run->partitionedRows);
       stream.wait();
-      auto time = getCurrentTimeMicro() - startMicros;
+      auto time = watch.elapsed().count();
       std::cout << fmt::format(
                        "Partition {} batch={}  fanout={}  rate={} Mrows/s",
                        kNumPartitionBlocks,

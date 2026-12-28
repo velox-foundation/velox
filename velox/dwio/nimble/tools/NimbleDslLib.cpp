@@ -19,16 +19,16 @@
 #include "velox/common/file/FileSystems.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/FixedBitArray.h"
+#include "velox/dwio/nimble/common/StreamLabels.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
+#include "velox/dwio/nimble/reader/BatchReader.h"
+#include "velox/dwio/nimble/stats/ColumnStatistics.h"
+#include "velox/dwio/nimble/stats/VectorizedStatistics.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/FileLayout.h"
 #include "velox/dwio/nimble/tools/EncodingUtilities.h"
 #include "velox/dwio/nimble/tools/NimbleDslLib.h"
-#include "velox/dwio/nimble/velox/BatchReader.h"
-#include "velox/dwio/nimble/velox/StreamLabels.h"
-#include "velox/dwio/nimble/velox/stats/ColumnStatistics.h"
-#include "velox/dwio/nimble/velox/stats/VectorizedStatistics.h"
 
 namespace facebook::nimble::tools {
 
@@ -158,12 +158,16 @@ struct EncodingHistogramValue {
   size_t bytes;
 };
 
+using EncodingHistogramMap = std::unordered_map<
+    GroupingKey,
+    EncodingHistogramValue,
+    GroupingKeyHash,
+    GroupingKeyEqual>;
+
 struct HistogramRowCompare {
-  size_t operator()(
-      const std::unordered_map<GroupingKey, EncodingHistogramValue>::
-          const_iterator& lhs,
-      const std::unordered_map<GroupingKey, EncodingHistogramValue>::
-          const_iterator& rhs) const {
+  bool operator()(
+      const EncodingHistogramMap::const_iterator& lhs,
+      const EncodingHistogramMap::const_iterator& rhs) const {
     const auto lhsEncoding = lhs->first.encodingType;
     const auto rhsEncoding = rhs->first.encodingType;
     const auto lhsSize = lhs->second.bytes;
@@ -175,8 +179,6 @@ struct HistogramRowCompare {
     }
   }
 };
-
-constexpr uint32_t kContentBufferSize = 1000;
 
 template <typename T>
 void printScalarData(
@@ -508,8 +510,14 @@ void NimbleDslLib::describe() {
             ",l:" + std::to_string(a.lengthsDescriptor().offset());
         break;
       }
-      case Kind::SlidingWindowMap: {
-        const auto& s = childType->asSlidingWindowMap();
+      case Kind::SlidingWindowArray: {
+        const auto& array = childType->asSlidingWindowArray();
+        offsets = "o:" + std::to_string(array.offsetsDescriptor().offset()) +
+            ",l:" + std::to_string(array.lengthsDescriptor().offset());
+        break;
+      }
+      case Kind::MapWithOffsets: {
+        const auto& s = childType->asMapWithOffsets();
         offsets = "o:" + std::to_string(s.offsetsDescriptor().offset()) +
             ",l:" + std::to_string(s.lengthsDescriptor().offset());
         break;

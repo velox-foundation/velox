@@ -25,6 +25,15 @@
 
 namespace facebook::velox {
 
+namespace detail {
+
+/// Runs quick checks to determine whether 'vector' has only null values.
+/// Returns true if it has only null values, and false if it may have non-null
+/// values.
+bool isAllNullVector(const BaseVector& vector);
+
+} // namespace detail
+
 class RowVector : public BaseVector {
  public:
   RowVector(const RowVector&) = delete;
@@ -148,11 +157,9 @@ class RowVector : public BaseVector {
 
   void setType(const TypePtr& type) override;
 
-  void copy(
-      const BaseVector* source,
-      vector_size_t targetIndex,
-      vector_size_t sourceIndex,
-      vector_size_t count) override;
+  // BaseVector's copy() of one range calls copyRanges(), which allocates no
+  // buffers in proportion to the target's size.
+  using BaseVector::copy;
 
   void copy(
       const BaseVector* source,
@@ -254,7 +261,7 @@ class RowVector : public BaseVector {
   /// any unloaded lazy.
   ///
   /// This is used for example in writing Nimble ArrayWithOffsets and
-  /// SlidingWindowMap.
+  /// MapWithOffsets.
   static VectorPtr pushDictionaryToRowVectorLeaves(const VectorPtr& input);
 
   VectorPtr& rawVectorForBatchReader() {
@@ -262,6 +269,15 @@ class RowVector : public BaseVector {
   }
 
  private:
+  // Copies 'sourceRanges' of 'sourceChildren' into the children of this
+  // vector, making each child writable at the rows of 'targetRanges'.
+  // 'sourceChildren' has one vector per child, null where the source has no
+  // child.
+  void copyChildRanges(
+      const std::vector<VectorPtr>& sourceChildren,
+      const folly::Range<const CopyRange*>& sourceRanges,
+      const folly::Range<const CopyRange*>& targetRanges);
+
   vector_size_t childSize() const {
     bool allConstant = false;
     for (auto& child : children_) {
@@ -354,12 +370,18 @@ struct ArrayVectorBase : BaseVector {
     return rawSizes_[index];
   }
 
-  BufferPtr mutableOffsets(vector_size_t size) {
+  /// Makes the offsets writable and able to hold 'size' rows, and returns the
+  /// buffer this vector owns. The reference is valid while the vector keeps the
+  /// buffer; a caller that keeps the buffer copies it. It is const because
+  /// replacing the buffer through it would leave rawOffsets() stale.
+  const BufferPtr& mutableOffsets(vector_size_t size) {
     BaseVector::resizeIndices(length_, size, pool_, offsets_, &rawOffsets_);
     return offsets_;
   }
 
-  BufferPtr mutableSizes(vector_size_t size) {
+  /// Makes the sizes writable and able to hold 'size' rows, and returns the
+  /// buffer this vector owns, as mutableOffsets() does for the offsets.
+  const BufferPtr& mutableSizes(vector_size_t size) {
     BaseVector::resizeIndices(length_, size, pool_, sizes_, &rawSizes_);
     return sizes_;
   }
@@ -382,6 +404,8 @@ struct ArrayVectorBase : BaseVector {
   }
 
   void transferOrCopyTo(velox::memory::MemoryPool* pool) override;
+
+  void prepareForReuse() override;
 
   /// Check if there is any overlapping [offset, size] ranges.
   bool hasOverlappingRanges() const {
@@ -433,6 +457,8 @@ struct ArrayVectorBase : BaseVector {
         offsets_->capacity(), BaseVector::length_ * sizeof(vector_size_t));
     VELOX_CHECK_GE(
         sizes_->capacity(), BaseVector::length_ * sizeof(vector_size_t));
+    VELOX_DCHECK_BUFFER_ALIGNED(offsets_, vector_size_t);
+    VELOX_DCHECK_BUFFER_ALIGNED(sizes_, vector_size_t);
   }
 
   void copyRangesImpl(
@@ -754,6 +780,11 @@ class MapVector : public ArrayVectorBase {
   // Returns true if the keys for map at 'index' are sorted from first
   // to last in the type's collation order.
   bool isSorted(vector_size_t index) const;
+
+  // Copies 'ranges' from 'source', whose wrapped vector is a FlatMapVector.
+  void copyFlatMapRanges(
+      const BaseVector* source,
+      const folly::Range<const CopyRange*>& ranges);
 
   // makes a Buffer with 0, 1, 2,... size-1. This is later sorted to
   // get elements in key order in each map.

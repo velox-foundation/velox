@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <folly/hash/Hash.h>
+#include <folly/lang/Assume.h>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
@@ -90,7 +91,23 @@ std::unique_ptr<SimpleVector<uint64_t>> FlatVector<T>::hashAll() const {
       AlignedBuffer::allocate<uint64_t>(BaseVector::length_, BaseVector::pool_);
   auto hashData = hashBuffer->asMutable<uint64_t>();
 
+#ifdef _MSC_VER
+  // MSVC eagerly instantiates this method for unsupported element types.
+  // Only instantiate folly::hasher for supported scalar types.
+  const auto hasher = [](T value) -> uint64_t {
+    if constexpr (
+        std::is_arithmetic_v<T> || std::is_same_v<T, StringView> ||
+        std::is_same_v<T, Timestamp> || std::is_same_v<T, int128_t>) {
+      return folly::hasher<T>()(value);
+    } else {
+      VELOX_UNREACHABLE("FlatVector::hashAll cannot hash this element type");
+      // MSVC does not infer noreturn through the templated exception helper.
+      folly::assume_unreachable();
+    }
+  };
+#else
   folly::hasher<T> hasher;
+#endif
   if (!BaseVector::rawNulls_) {
     VELOX_DCHECK_NOT_NULL(rawValues_);
     for (len_type i = 0; i < BaseVector::length_; ++i) {
@@ -116,7 +133,8 @@ std::unique_ptr<SimpleVector<uint64_t>> FlatVector<T>::hashAll() const {
       std::nullopt /*distinctValueCount*/,
       0 /*nullCount*/,
       false /*sorted*/,
-      sizeof(uint64_t) * BaseVector::length_ /*representedBytes*/);
+      static_cast<ByteCount>(
+          sizeof(uint64_t) * BaseVector::length_) /*representedBytes*/);
 }
 
 #ifdef VELOX_ENABLE_LOAD_SIMD_VALUE_BUFFER
@@ -293,6 +311,113 @@ void FlatVector<T>::copyValuesAndNulls(
   }
 }
 
+namespace detail {
+
+// Copies 'ranges' of a dictionary whose nulls are 'sourceNulls' and whose
+// indices are 'indices', over a flat vector whose nulls are 'baseNulls'.
+// 'copyValue(targetIndex, baseIndex)' copies one non-null value. The nulls of
+// the target rows are cleared a range at a time, so that only null rows set a
+// bit one at a time.
+template <typename CopyValue>
+void copyDictionaryRanges(
+    const folly::Range<const BaseVector::CopyRange*>& ranges,
+    const uint64_t* sourceNulls,
+    const vector_size_t* indices,
+    const uint64_t* baseNulls,
+    CopyValue copyValue,
+    uint64_t* rawNulls) {
+  if (rawNulls != nullptr) {
+    BaseVector::setNulls(rawNulls, ranges, false);
+  }
+  if (sourceNulls == nullptr && baseNulls == nullptr) {
+    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+      copyValue(targetIndex, indices[sourceIndex]);
+    });
+    return;
+  }
+  applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+    if (sourceNulls != nullptr && bits::isBitNull(sourceNulls, sourceIndex)) {
+      bits::setNull(rawNulls, targetIndex);
+      return;
+    }
+    const auto baseIndex = indices[sourceIndex];
+    if (baseNulls != nullptr && bits::isBitNull(baseNulls, baseIndex)) {
+      bits::setNull(rawNulls, targetIndex);
+      return;
+    }
+    copyValue(targetIndex, baseIndex);
+  });
+}
+
+// Copies 'ranges' of 'source', which is neither flat nor constant, to
+// 'rawValues' and 'rawNulls'. The work follows the rows of 'ranges', not the
+// size of 'source'.
+template <typename T>
+void copyEncodedRanges(
+    const BaseVector& source,
+    const folly::Range<const BaseVector::CopyRange*>& ranges,
+    T* rawValues,
+    uint64_t* rawNulls) {
+  if (source.encoding() == VectorEncoding::Simple::DICTIONARY &&
+      source.valueVector()->isFlatEncoding()) {
+    // A dictionary over flat values, as RowVector::copyRanges() makes of the
+    // children of a dictionary, reads the indices and the values directly.
+    const auto* base = source.valueVector()->asUnchecked<FlatVector<T>>();
+    const auto* indices = source.wrapInfo()->as<vector_size_t>();
+    if constexpr (std::is_same_v<T, bool>) {
+      const auto* baseValues = base->template rawValues<uint64_t>();
+      auto* rawBoolValues = reinterpret_cast<uint64_t*>(rawValues);
+      copyDictionaryRanges(
+          ranges,
+          source.rawNulls(),
+          indices,
+          base->rawNulls(),
+          [&](auto targetIndex, auto baseIndex) {
+            bits::setBit(
+                rawBoolValues,
+                targetIndex,
+                bits::isBitSet(baseValues, baseIndex));
+          },
+          rawNulls);
+    } else {
+      const auto* baseValues = base->rawValues();
+      copyDictionaryRanges(
+          ranges,
+          source.rawNulls(),
+          indices,
+          base->rawNulls(),
+          [&](auto targetIndex, auto baseIndex) {
+            rawValues[targetIndex] = baseValues[baseIndex];
+          },
+          rawNulls);
+    }
+    return;
+  }
+
+  const auto* sourceVector = source.asUnchecked<SimpleVector<T>>();
+  uint64_t* rawBoolValues = nullptr;
+  if constexpr (std::is_same_v<T, bool>) {
+    rawBoolValues = reinterpret_cast<uint64_t*>(rawValues);
+  }
+  applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+    if (source.isNullAt(sourceIndex)) {
+      bits::setNull(rawNulls, targetIndex);
+      return;
+    }
+    const auto sourceValue = sourceVector->valueAt(sourceIndex);
+    if constexpr (std::is_same_v<T, bool>) {
+      bits::setBit(rawBoolValues, targetIndex, sourceValue);
+    } else {
+      rawValues[targetIndex] = sourceValue;
+    }
+    if (rawNulls != nullptr) {
+      bits::clearNull(rawNulls, targetIndex);
+    }
+  });
+}
+
+} // namespace detail
+
 template <typename T>
 void FlatVector<T>::copyRanges(
     const BaseVector* source,
@@ -400,26 +525,7 @@ void FlatVector<T>::copyRanges(
       BaseVector::setNulls(rawNulls, ranges, false);
     }
   } else {
-    auto* sourceVector = source->asUnchecked<SimpleVector<T>>();
-    uint64_t* rawBoolValues = nullptr;
-    if constexpr (std::is_same_v<T, bool>) {
-      rawBoolValues = reinterpret_cast<uint64_t*>(rawValues_);
-    }
-    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
-      if (!source->isNullAt(sourceIndex)) {
-        auto sourceValue = sourceVector->valueAt(sourceIndex);
-        if constexpr (std::is_same_v<T, bool>) {
-          bits::setBit(rawBoolValues, targetIndex, sourceValue);
-        } else {
-          rawValues_[targetIndex] = sourceValue;
-        }
-        if (rawNulls) {
-          bits::clearNull(rawNulls, targetIndex);
-        }
-      } else {
-        bits::setNull(rawNulls, targetIndex);
-      }
-    });
+    detail::copyEncodedRanges(*source, ranges, rawValues_, rawNulls);
   }
 }
 
@@ -505,8 +611,7 @@ void FlatVector<T>::ensureWritable(const SelectivityVector& rows) {
           std::min(values_->size(), newValues->size()));
     } else {
       auto rawNewValues = newValues->asMutable<T>();
-      SelectivityVector rowsToCopy(BaseVector::length_);
-      rowsToCopy.deselect(rows);
+      auto rowsToCopy = rows.complement(BaseVector::length_);
       rowsToCopy.applyToSelected(
           [&](vector_size_t row) { rawNewValues[row] = rawValues_[row]; });
     }

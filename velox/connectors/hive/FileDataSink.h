@@ -17,6 +17,7 @@
 
 #include "velox/connectors/Connector.h"
 #include "velox/connectors/hive/PartitionIdGenerator.h"
+#include "velox/core/PlanNode.h"
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/common/Writer.h"
 #include "velox/dwio/common/WriterFactory.h"
@@ -258,6 +259,10 @@ class FileDataSink : public DataSink {
 
   Stats stats() const override;
 
+  uint64_t numDuplicateRows() const override {
+    return numDuplicateRows_;
+  }
+
   std::unordered_map<std::string, RuntimeCounter> runtimeStats() const override;
 
   std::vector<std::string> close() override;
@@ -367,6 +372,12 @@ class FileDataSink : public DataSink {
   // Invoked to write 'input' to the specified file writer.
   void write(size_t index, RowVectorPtr input);
 
+  // Returns whether a writer rolls over to a new file when its file reaches
+  // the target size. By default, files of bucketed tables do not, because each
+  // bucket has one file with a predictable name, and sorted writes do not,
+  // because the SortingWriter is not recreated.
+  virtual bool canRotate() const;
+
   // Rotates the writer at the given index to a new file.
   virtual void rotateWriter(size_t index);
 
@@ -415,6 +426,8 @@ class FileDataSink : public DataSink {
   std::vector<std::shared_ptr<WriterInfo>> writerInfo_;
   std::vector<std::unique_ptr<dwio::common::Writer>> writers_;
   folly::F14FastMap<std::string, RuntimeMetric> closedWriterStats_;
+  // Rows the writers dropped instead of writing, summed when they close.
+  uint64_t numDuplicateRows_{0};
 
   // Below are structures updated when processing current input. partitionIds_
   // are indexed by the row of input_. partitionRows_, rawPartitionRows_ and

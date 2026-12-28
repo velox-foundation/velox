@@ -20,7 +20,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/connectors/hive/iceberg/IcebergColumnHandle.h"
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/type/Type.h"
 
 // facebook::velox
@@ -30,14 +30,15 @@ using facebook::velox::ROW;
 using facebook::velox::Type;
 using facebook::velox::TypePtr;
 using facebook::velox::VARCHAR;
-using facebook::velox::dwio::common::ParquetFieldId;
+using facebook::velox::VectorPtr;
+using facebook::velox::dwio::common::FieldId;
 
 // facebook::velox::common
 using facebook::velox::common::Subfield;
 using facebook::velox::common::SubfieldFilters;
 
 // facebook::velox::connector::hive
-using facebook::velox::connector::hive::FileColumnHandle;
+using facebook::velox::connector::FileColumnHandle;
 using facebook::velox::connector::hive::HiveColumnHandle;
 using facebook::velox::connector::hive::HiveTableHandle;
 
@@ -65,10 +66,7 @@ IcebergColumnHandlePtr makeIcebergCol(
     const TypePtr& type,
     int32_t fieldId = 1) {
   return std::make_shared<IcebergColumnHandle>(
-      name,
-      FileColumnHandle::ColumnType::kRegular,
-      type,
-      ParquetFieldId{fieldId, {}});
+      name, FileColumnHandle::ColumnType::kRegular, type, FieldId{fieldId, {}});
 }
 
 // Builds a minimal IcebergTableHandle with default Iceberg fields.
@@ -93,7 +91,6 @@ TEST(IcebergTableHandleTest, defaultFields) {
 
   auto handle = makeMinimal();
 
-  ASSERT_EQ(handle->tableName(), "test_table");
   ASSERT_EQ(handle->name(), "test_table");
   ASSERT_FALSE(handle->isChangelogQuery());
   ASSERT_TRUE(handle->dataColumnHandles().empty());
@@ -147,14 +144,13 @@ TEST(IcebergTableHandleTest, toString) {
       "id",
       FileColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      ParquetFieldId{3, {}},
+      FieldId{3, {}},
       /*requiredSubfields=*/std::vector<Subfield>{},
       /*initialDefaultValue=*/std::nullopt,
       icebergFieldMetadata);
 
   // "payload": nested fieldId=10[11, 12], initialDefaultValue, no metadata.
-  ParquetFieldId nestedField{
-      10, {ParquetFieldId{11, {}}, ParquetFieldId{12, {}}}};
+  FieldId nestedField{10, {FieldId{11, {}}, FieldId{12, {}}}};
   auto payloadCol = std::make_shared<IcebergColumnHandle>(
       "payload",
       FileColumnHandle::ColumnType::kRegular,
@@ -175,7 +171,7 @@ TEST(IcebergTableHandleTest, toString) {
       "score",
       FileColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      ParquetFieldId{7, {}},
+      FieldId{7, {}},
       /*requiredSubfields=*/std::vector<Subfield>{},
       /*initialDefaultValue=*/std::nullopt,
       fullMeta);
@@ -241,7 +237,7 @@ TEST(IcebergTableHandleTest, serdeMinimal) {
       handle->serialize(), /*context=*/nullptr);
 
   ASSERT_EQ(clone->connectorId(), handle->connectorId());
-  ASSERT_EQ(clone->tableName(), handle->tableName());
+  ASSERT_EQ(clone->name(), handle->name());
   ASSERT_TRUE(clone->subfieldFilters().empty());
   ASSERT_EQ(clone->remainingFilter(), nullptr);
   ASSERT_EQ(clone->dataColumns(), nullptr);
@@ -261,8 +257,7 @@ TEST(IcebergTableHandleTest, serdeFullyPopulated) {
   registerAll();
 
   // dataColumnHandles: leaf + nested field, one with initialDefaultValue.
-  const ParquetFieldId nestedField{
-      10, {ParquetFieldId{11, {}}, ParquetFieldId{12, {}}}};
+  const FieldId nestedField{10, {FieldId{11, {}}, FieldId{12, {}}}};
   auto payloadCol = std::make_shared<IcebergColumnHandle>(
       "payload",
       FileColumnHandle::ColumnType::kRegular,
@@ -308,7 +303,7 @@ TEST(IcebergTableHandleTest, serdeFullyPopulated) {
 
   // HiveTableHandle fields.
   ASSERT_EQ(clone->connectorId(), handle->connectorId());
-  ASSERT_EQ(clone->tableName(), handle->tableName());
+  ASSERT_EQ(clone->name(), handle->name());
   ASSERT_EQ(clone->dataColumns()->toString(), dataColumns->toString());
   ASSERT_EQ(clone->dataColumnFieldIds(), handle->dataColumnFieldIds());
   ASSERT_EQ(clone->indexColumns(), handle->indexColumns());
@@ -376,7 +371,7 @@ TEST(IcebergTableHandleTest, serdeIcebergMetadata) {
       "ts",
       FileColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      ParquetFieldId{99, {ParquetFieldId{100, {}}}},
+      FieldId{99, {FieldId{100, {}}}},
       /*requiredSubfields=*/std::vector<Subfield>{},
       /*initialDefaultValue=*/std::nullopt,
       meta);
@@ -412,6 +407,68 @@ TEST(IcebergTableHandleTest, serdeIcebergMetadataOmittedWhenEmpty) {
   ASSERT_TRUE(restored->icebergMetadata().children.empty());
 }
 
+// writeDefaultValue is round-tripped through serialize() / create().
+TEST(IcebergTableHandleTest, serdeWriteDefaultValue) {
+  registerAll();
+
+  auto col = std::make_shared<IcebergColumnHandle>(
+      "status",
+      FileColumnHandle::ColumnType::kRegular,
+      VARCHAR(),
+      FieldId{7, {}},
+      /*requiredSubfields=*/std::vector<Subfield>{},
+      /*initialDefaultValue=*/std::nullopt,
+      /*icebergMetadata=*/IcebergFieldMetadata{},
+      /*postProcessor=*/std::function<void(VectorPtr&)>{},
+      /*writeDefaultValue=*/std::make_optional<std::string>("ACTIVE"));
+
+  auto obj = col->serialize();
+  ASSERT_EQ(obj["writeDefaultValue"].asString(), "ACTIVE");
+
+  auto restored = ISerializable::deserialize<IcebergColumnHandle>(obj);
+  ASSERT_TRUE(restored->writeDefaultValue().has_value());
+  EXPECT_EQ(*restored->writeDefaultValue(), "ACTIVE");
+  // initialDefaultValue must remain absent.
+  EXPECT_FALSE(restored->initialDefaultValue().has_value());
+}
+
+// When writeDefaultValue is absent the key must not appear in the serialized
+// form, and deserialization must yield nullopt.
+TEST(IcebergTableHandleTest, serdeWriteDefaultValueAbsentWhenUnset) {
+  registerAll();
+
+  auto col = makeIcebergCol("id", BIGINT(), /*fieldId=*/1);
+  auto obj = col->serialize();
+  ASSERT_EQ(obj.count("writeDefaultValue"), 0);
+
+  auto restored = ISerializable::deserialize<IcebergColumnHandle>(obj);
+  EXPECT_FALSE(restored->writeDefaultValue().has_value());
+}
+
+// toString() includes writeDefaultValue when set, and omits it when absent.
+TEST(IcebergTableHandleTest, toStringWriteDefaultValue) {
+  registerAll();
+
+  auto colWithDefault = std::make_shared<IcebergColumnHandle>(
+      "status",
+      FileColumnHandle::ColumnType::kRegular,
+      VARCHAR(),
+      FieldId{5, {}},
+      /*requiredSubfields=*/std::vector<Subfield>{},
+      /*initialDefaultValue=*/std::nullopt,
+      /*icebergMetadata=*/IcebergFieldMetadata{},
+      /*postProcessor=*/std::function<void(VectorPtr&)>{},
+      /*writeDefaultValue=*/std::make_optional<std::string>("ACTIVE"));
+  EXPECT_NE(
+      colWithDefault->toString().find("writeDefaultValue: ACTIVE"),
+      std::string::npos);
+
+  auto colWithoutDefault = makeIcebergCol("id", BIGINT(), /*fieldId=*/1);
+  EXPECT_EQ(
+      colWithoutDefault->toString().find("writeDefaultValue"),
+      std::string::npos);
+}
+
 // ---------------------------------------------------------------------------
 // Negative tests — malformed / missing Iceberg metadata
 // ---------------------------------------------------------------------------
@@ -435,7 +492,7 @@ TEST(IcebergTableHandleTest, deserializeMissingTableName) {
 }
 
 // Deserializing an IcebergColumnHandle JSON that is missing the required
-// "field" key (the ParquetFieldId) must throw with a clear diagnostic.
+// "field" key (the FieldId) must throw with a clear diagnostic.
 TEST(IcebergTableHandleTest, deserializeMissingFieldKey) {
   registerAll();
 
@@ -452,7 +509,7 @@ TEST(IcebergTableHandleTest, deserializeMissingFieldKey) {
   }
 }
 
-// Deserializing a ParquetFieldId JSON that is missing the required
+// Deserializing a FieldId JSON that is missing the required
 // "fieldId" key inside the "field" object must throw with a clear diagnostic.
 TEST(IcebergTableHandleTest, deserializeMissingFieldId) {
   registerAll();

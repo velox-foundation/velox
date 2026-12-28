@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <bit>
 #include <optional>
 #include <sstream>
 
@@ -127,33 +128,6 @@ void RowVector::appendToChildren(
 
 void RowVector::copy(
     const BaseVector* source,
-    vector_size_t targetIndex,
-    vector_size_t sourceIndex,
-    vector_size_t count) {
-  if (count == 0) {
-    return;
-  }
-  SelectivityVector rows(targetIndex + count);
-  rows.setValidRange(0, targetIndex, false);
-  rows.updateBounds();
-
-  BufferPtr indices;
-  vector_size_t* toSourceRow = nullptr;
-  if (sourceIndex != targetIndex) {
-    indices =
-        AlignedBuffer::allocate<vector_size_t>(targetIndex + count, pool_);
-    toSourceRow = indices->asMutable<vector_size_t>();
-    std::iota(
-        toSourceRow + targetIndex,
-        toSourceRow + targetIndex + count,
-        sourceIndex);
-  }
-
-  copy(source, rows, toSourceRow);
-}
-
-void RowVector::copy(
-    const BaseVector* source,
     const SelectivityVector& rows,
     const vector_size_t* toSourceRow) {
   if (source->typeKind() == TypeKind::UNKNOWN) {
@@ -257,11 +231,8 @@ void RowVector::setType(const TypePtr& type) {
   }
 }
 
-namespace {
+namespace detail {
 
-// Runs quick checks to determine whether input vector has only null values.
-// @return true if vector has only null values; false if vector may have
-// non-null values.
 bool isAllNullVector(const BaseVector& vector) {
   if (vector.typeKind() == TypeKind::UNKNOWN) {
     return true;
@@ -280,7 +251,56 @@ bool isAllNullVector(const BaseVector& vector) {
   }
   return false;
 }
-} // namespace
+
+} // namespace detail
+
+void RowVector::copyChildRanges(
+    const std::vector<VectorPtr>& sourceChildren,
+    const folly::Range<const CopyRange*>& sourceRanges,
+    const folly::Range<const CopyRange*>& targetRanges) {
+  vector_size_t maxTargetIndex{0};
+  applyToEachRange(
+      targetRanges, [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
+        maxTargetIndex = std::max(maxTargetIndex, targetIndex + count);
+      });
+
+  std::optional<SelectivityVector> rows;
+  for (auto i = 0; i < childrenSize_; ++i) {
+    const auto& sourceChild = sourceChildren[i];
+    auto& child = children_[i];
+    if (sourceChild == nullptr) {
+      // Readers such as the selective struct reader make rows with null
+      // children. A source without the child leaves the target without it
+      // too, as copy() of selected rows does.
+      child.reset();
+      continue;
+    }
+
+    if (child != nullptr && child->size() >= maxTargetIndex &&
+        BaseVector::isVectorWritable(child)) {
+      // A child that is already writable needs no rows sized by the target.
+      child->resetDataDependentFlags(nullptr);
+    } else {
+      // ensureWritable() copies the rows of a shared or encoded child that
+      // are not in 'rows' into its new flat child, and skips the rows in
+      // 'rows', which the copy below overwrites. A size alone would copy
+      // the rows about to be overwritten too.
+      if (!rows.has_value()) {
+        rows.emplace(maxTargetIndex, false);
+        applyToEachRange(
+            targetRanges,
+            [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
+              rows->setValidRange(targetIndex, targetIndex + count, true);
+            });
+        rows->updateBounds();
+      }
+      BaseVector::ensureWritable(
+          *rows, type()->asRow().childAt(i), pool(), child);
+    }
+
+    child->copyRanges(sourceChild->loadedVector(), sourceRanges);
+  }
+}
 
 void RowVector::copyRanges(
     const BaseVector* source,
@@ -289,65 +309,158 @@ void RowVector::copyRanges(
     return;
   }
 
-  if (isAllNullVector(*source)) {
+  if (detail::isAllNullVector(*source)) {
     BaseVector::setNulls(mutableRawNulls(), ranges, true);
     return;
   }
 
-  auto maxTargetIndex = std::numeric_limits<vector_size_t>::min();
-  applyToEachRange(
-      ranges, [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
-        maxTargetIndex = std::max(maxTargetIndex, targetIndex + count);
-      });
-  SelectivityVector rows(maxTargetIndex, false);
-  applyToEachRange(
-      ranges, [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
-        rows.setValidRange(targetIndex, targetIndex + count, true);
-      });
-  rows.updateBounds();
-  for (auto i = 0; i < children_.size(); ++i) {
-    BaseVector::ensureWritable(
-        rows, type()->asRow().childAt(i), pool(), children_[i]);
+  const auto* loadedSource = source->loadedVector();
+  if (loadedSource->encoding() == VectorEncoding::Simple::ROW) {
+    const auto& sourceChildren =
+        loadedSource->asUnchecked<RowVector>()->children();
+    const auto* sourceNulls = loadedSource->rawNulls();
+    if (sourceNulls == nullptr) {
+      if (rawNulls_ != nullptr) {
+        setNulls(mutableRawNulls(), ranges, false);
+      }
+      copyChildRanges(
+          sourceChildren, /*sourceRanges=*/ranges, /*targetRanges=*/ranges);
+      return;
+    }
+
+    // Children may be shorter than their parent at null rows, so copy only
+    // the runs of rows that are not null.
+    copyNulls(mutableRawNulls(), sourceNulls, ranges);
+    std::vector<CopyRange> nonNullRanges;
+    applyToEachRange(
+        ranges, [&](auto targetIndex, auto sourceIndex, auto count) {
+          const auto addRun = [&](vector_size_t row, vector_size_t length) {
+            const vector_size_t target = targetIndex + row - sourceIndex;
+            if (!nonNullRanges.empty() &&
+                nonNullRanges.back().sourceIndex + nonNullRanges.back().count ==
+                    row &&
+                nonNullRanges.back().targetIndex + nonNullRanges.back().count ==
+                    target) {
+              nonNullRanges.back().count += length;
+            } else {
+              nonNullRanges.push_back(
+                  {.sourceIndex = row, .targetIndex = target, .count = length});
+            }
+          };
+          // Adds the runs of set bits in 'word', whose first bit is row
+          // 'firstRow'.
+          const auto addRuns = [&](uint64_t word, vector_size_t firstRow) {
+            while (word != 0) {
+              // The lowest run of set bits begins at bit 'start' and is
+              // 'length' bits long. Clearing every bit below its end removes
+              // it, so the next iteration finds the next run.
+              const auto start = std::countr_zero(word);
+              const auto length = std::countr_one(word >> start);
+              addRun(firstRow + start, length);
+              word &= ~bits::lowMask(start + length);
+            }
+          };
+          bits::forEachWord(
+              sourceIndex,
+              sourceIndex + count,
+              [&](int32_t index, uint64_t mask) {
+                addRuns(sourceNulls[index] & mask, index * 64);
+              },
+              [&](int32_t index) { addRuns(sourceNulls[index], index * 64); });
+        });
+    copyChildRanges(
+        sourceChildren,
+        /*sourceRanges=*/nonNullRanges,
+        /*targetRanges=*/ranges);
+    return;
   }
 
-  DecodedVector decoded(*source);
-  if (decoded.isIdentityMapping() && !decoded.mayHaveNulls()) {
-    if (rawNulls_) {
-      setNulls(mutableRawNulls(), ranges, false);
-    }
-    auto* rowSource = source->loadedVector()->as<RowVector>();
-    for (int i = 0; i < children_.size(); ++i) {
-      children_[i]->copyRanges(rowSource->childAt(i)->loadedVector(), ranges);
-    }
-  } else {
-    std::vector<BaseVector::CopyRange> baseRanges;
-    baseRanges.reserve(ranges.size());
+  if (loadedSource->encoding() == VectorEncoding::Simple::DICTIONARY &&
+      ranges.size() == 1 && ranges[0].sourceIndex == ranges[0].targetIndex &&
+      ranges[0].count >= ranges[0].targetIndex) {
+    // The range covers at least half of the rows up to its end, so a row set
+    // that long costs no more than the copy, and the children copy through
+    // the indices of 'source' without a dictionary over each of them.
+    const auto& range = ranges[0];
+    SelectivityVector rows(range.targetIndex + range.count);
+    rows.setValidRange(0, range.targetIndex, false);
+    rows.updateBounds();
+    copy(loadedSource, rows, nullptr);
+    return;
+  }
+
+  DecodedVector decoded(*loadedSource);
+  if (decoded.mayHaveNulls()) {
+    auto* rawNulls = mutableRawNulls();
     applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
-      bool isNull = decoded.isNullAt(sourceIndex);
-      setNull(targetIndex, isNull);
-      if (isNull) {
+      bits::setNull(rawNulls, targetIndex, decoded.isNullAt(sourceIndex));
+    });
+  } else if (rawNulls_ != nullptr) {
+    setNulls(mutableRawNulls(), ranges, false);
+  }
+
+  // Wraps each child of the base in the encoding of 'source', so that each
+  // child copies 'ranges' in one pass, skipping the rows where 'source' is
+  // null.
+  const auto* base = decoded.base()->asUnchecked<RowVector>();
+  const auto size = loadedSource->size();
+  std::vector<VectorPtr> sourceChildren(childrenSize_);
+  if (decoded.isConstantMapping()) {
+    const auto index = decoded.index(0);
+    for (auto i = 0; i < childrenSize_; ++i) {
+      if (const auto& baseChild = base->childAt(i)) {
+        sourceChildren[i] = BaseVector::wrapInConstant(
+            size, index, BaseVector::loadedVectorShared(baseChild));
+      }
+    }
+    copyChildRanges(
+        sourceChildren, /*sourceRanges=*/ranges, /*targetRanges=*/ranges);
+    return;
+  }
+
+  if (loadedSource->encoding() == VectorEncoding::Simple::DICTIONARY &&
+      loadedSource->valueVector().get() == base && !base->mayHaveNulls()) {
+    for (auto i = 0; i < childrenSize_; ++i) {
+      if (const auto& baseChild = base->childAt(i)) {
+        sourceChildren[i] = BaseVector::wrapInDictionary(
+            loadedSource->nulls(),
+            loadedSource->wrapInfo(),
+            size,
+            BaseVector::loadedVectorShared(baseChild));
+      }
+    }
+    copyChildRanges(
+        sourceChildren, /*sourceRanges=*/ranges, /*targetRanges=*/ranges);
+    return;
+  }
+
+  // Other encodings would need indices and nulls sized by 'source', so the
+  // children copy the base rows of the non-null rows of 'ranges' instead.
+  std::vector<CopyRange> baseRanges;
+  baseRanges.reserve(ranges.size());
+  applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+    if (decoded.isNullAt(sourceIndex)) {
+      return;
+    }
+    const auto baseIndex = decoded.index(sourceIndex);
+    if (!baseRanges.empty()) {
+      auto& last = baseRanges.back();
+      if (last.sourceIndex + last.count == baseIndex &&
+          last.targetIndex + last.count == targetIndex) {
+        ++last.count;
         return;
       }
-      auto baseIndex = decoded.index(sourceIndex);
-      if (!baseRanges.empty() &&
-          baseRanges.back().sourceIndex + 1 == baseIndex &&
-          baseRanges.back().targetIndex + 1 == targetIndex) {
-        ++baseRanges.back().count;
-      } else {
-        baseRanges.push_back({
-            .sourceIndex = baseIndex,
-            .targetIndex = targetIndex,
-            .count = 1,
-        });
-      }
-    });
-
-    auto* rowSource = decoded.base()->as<RowVector>();
-    for (int i = 0; i < children_.size(); ++i) {
-      children_[i]->copyRanges(
-          rowSource->childAt(i)->loadedVector(), baseRanges);
+    }
+    baseRanges.push_back(
+        {.sourceIndex = baseIndex, .targetIndex = targetIndex, .count = 1});
+  });
+  for (auto i = 0; i < childrenSize_; ++i) {
+    if (const auto& baseChild = base->childAt(i)) {
+      sourceChildren[i] = BaseVector::loadedVectorShared(baseChild);
     }
   }
+  copyChildRanges(
+      sourceChildren, /*sourceRanges=*/baseRanges, /*targetRanges=*/ranges);
 }
 
 uint64_t RowVector::hashValueAt(vector_size_t index) const {
@@ -453,7 +566,12 @@ VectorPtr RowVector::slice(vector_size_t offset, vector_size_t length) const {
   std::vector<VectorPtr> children(children_.size());
   for (int i = 0; i < children_.size(); ++i) {
     if (children_[i]) {
-      children[i] = children_[i]->slice(offset, length);
+      // A child can be shorter than this vector when the trailing rows are
+      // null. Slicing it past its end would read past its size.
+      const auto childSize = children_[i]->size();
+      const auto childOffset = std::min(offset, childSize);
+      children[i] = children_[i]->slice(
+          childOffset, std::min(length, childSize - childOffset));
     }
   }
   return std::make_shared<RowVector>(
@@ -510,7 +628,7 @@ void ArrayVectorBase::copyRangesImpl(
     const folly::Range<const BaseVector::CopyRange*>& ranges,
     VectorPtr* targetValues,
     VectorPtr* targetKeys) {
-  if (isAllNullVector(*source)) {
+  if (detail::isAllNullVector(*source)) {
     BaseVector::setNulls(mutableRawNulls(), ranges, true);
     return;
   }
@@ -554,15 +672,22 @@ void ArrayVectorBase::copyRangesImpl(
       return;
     }
     VELOX_DCHECK(BaseVector::length_ >= range.targetIndex + range.count);
-    // Fast path if we're just copying a single array.
-    if (source->isNullAt(range.sourceIndex)) {
+    // Fast path if we're just copying a single array. A flat source needs no
+    // virtual call.
+    const auto isFlat = source == leafSource;
+    const auto* sourceNulls = source->rawNulls();
+    const auto isNull = isFlat ? sourceNulls != nullptr &&
+            bits::isBitNull(sourceNulls, range.sourceIndex)
+                               : source->isNullAt(range.sourceIndex);
+    if (isNull) {
       setNull(range.targetIndex, true);
     } else {
       if (setNotNulls) {
         setNull(range.targetIndex, false);
       }
 
-      vector_size_t wrappedIndex = source->wrappedIndex(range.sourceIndex);
+      const vector_size_t wrappedIndex =
+          isFlat ? range.sourceIndex : source->wrappedIndex(range.sourceIndex);
       vector_size_t copySize = sourceArray->sizeAt(wrappedIndex);
 
       mutableOffsets[range.targetIndex] = childSize;
@@ -595,18 +720,22 @@ void ArrayVectorBase::copyRangesImpl(
     // stays register-resident in the hot loop; do not simplify back to
     // '.back()'.
     CopyRange run{};
-    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
-      if (source->isNullAt(sourceIndex)) {
-        setNull(targetIndex, true);
-      } else {
+    // Copies the offsets and sizes of the rows of 'source'. 'isNullAt(row)'
+    // and 'toWrappedIndex(row)' read a row of 'source'.
+    const auto copyRows = [&](auto isNullAt, auto toWrappedIndex) {
+      applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+        if (isNullAt(sourceIndex)) {
+          setNull(targetIndex, true);
+          return;
+        }
         if (setNotNulls) {
           setNull(targetIndex, false);
         }
-        auto wrappedIndex = source->wrappedIndex(sourceIndex);
-        auto copySize = sourceArray->sizeAt(wrappedIndex);
+        const auto wrappedIndex = toWrappedIndex(sourceIndex);
+        const auto copySize = sourceArray->sizeAt(wrappedIndex);
 
         if (copySize > 0) {
-          auto copyOffset = sourceArray->offsetAt(wrappedIndex);
+          const auto copyOffset = sourceArray->offsetAt(wrappedIndex);
 
           // If we're copying two adjacent ranges, merge them.  This only
           // works if they're consecutive.
@@ -623,8 +752,26 @@ void ArrayVectorBase::copyRangesImpl(
         mutableOffsets[targetIndex] = childSize;
         mutableSizes[targetIndex] = copySize;
         childSize = checkedPlus<vector_size_t>(childSize, copySize);
+      });
+    };
+    if (source == leafSource) {
+      // A flat source needs no virtual call per row.
+      const auto* sourceNulls = source->rawNulls();
+      const auto toFlatIndex = [](auto row) { return row; };
+      if (sourceNulls == nullptr) {
+        copyRows([](auto /*row*/) { return false; }, toFlatIndex);
+      } else {
+        copyRows(
+            [sourceNulls](auto row) {
+              return bits::isBitNull(sourceNulls, row);
+            },
+            toFlatIndex);
       }
-    });
+    } else {
+      copyRows(
+          [source](auto row) { return source->isNullAt(row); },
+          [source](auto row) { return source->wrappedIndex(row); });
+    }
 
     if (run.count != 0) {
       outRanges.push_back(run);
@@ -1264,21 +1411,26 @@ void zeroOutBuffer(BufferPtr buffer) {
 }
 } // namespace
 
-void ArrayVector::prepareForReuse() {
+void ArrayVectorBase::prepareForReuse() {
   BaseVector::prepareForReuse();
 
   if (!offsets_->isMutable()) {
     offsets_ = allocateOffsets(BaseVector::length_, pool_);
+    rawOffsets_ = offsets_->as<vector_size_t>();
   } else {
     zeroOutBuffer(offsets_);
   }
 
   if (!sizes_->isMutable()) {
     sizes_ = allocateSizes(BaseVector::length_, pool_);
+    rawSizes_ = sizes_->as<vector_size_t>();
   } else {
     zeroOutBuffer(sizes_);
   }
+}
 
+void ArrayVector::prepareForReuse() {
+  ArrayVectorBase::prepareForReuse();
   BaseVector::prepareForReuse(elements_, 0);
 }
 
@@ -1357,6 +1509,24 @@ std::optional<int32_t> MapVector::compare(
     if (flags.equalsOnly &&
         rawSizes_[index] != otherMap->rawSizes_[wrappedOtherIndex]) {
       return 1;
+    }
+
+    // Maps holding the same entries in the same order are equal, and
+    // comparing them in place avoids sorting both key sets, which dominates
+    // equality checks of large maps. Other cases fall through to the sorted
+    // comparison.
+    if (flags.equalsOnly) {
+      const IndexRange leftRange{rawOffsets_[index], rawSizes_[index]};
+      const IndexRange rightRange{
+          otherMap->rawOffsets_[wrappedOtherIndex],
+          otherMap->rawSizes_[wrappedOtherIndex]};
+      if (compareArrays(
+              *keys_, *otherMap->keys_, leftRange, rightRange, flags) == 0 &&
+          compareArrays(
+              *values_, *otherMap->values_, leftRange, rightRange, flags) ==
+              0) {
+        return 0;
+      }
     }
 
     auto leftIndices = sortedKeyIndices(index);
@@ -1586,20 +1756,7 @@ uint64_t MapVector::estimateFlatSize() const {
 }
 
 void MapVector::prepareForReuse() {
-  BaseVector::prepareForReuse();
-
-  if (!offsets_->isMutable()) {
-    offsets_ = allocateOffsets(BaseVector::length_, pool_);
-  } else {
-    zeroOutBuffer(offsets_);
-  }
-
-  if (!sizes_->isMutable()) {
-    sizes_ = allocateSizes(BaseVector::length_, pool_);
-  } else {
-    zeroOutBuffer(sizes_);
-  }
-
+  ArrayVectorBase::prepareForReuse();
   BaseVector::prepareForReuse(keys_, 0);
   BaseVector::prepareForReuse(values_, 0);
 }
@@ -1615,7 +1772,9 @@ VectorPtr MapVector::slice(vector_size_t offset, vector_size_t length) const {
       sizes_ ? Buffer::slice<vector_size_t>(sizes_, offset, length, pool_)
              : sizes_,
       keys_,
-      values_);
+      values_,
+      std::nullopt,
+      sortedKeys_);
 }
 
 void MapVector::validate(const VectorValidateOptions& options) const {
@@ -1628,7 +1787,92 @@ void MapVector::validate(const VectorValidateOptions& options) const {
 void MapVector::copyRanges(
     const BaseVector* source,
     const folly::Range<const CopyRange*>& ranges) {
-  copyRangesImpl(source, ranges, &values_, &keys_);
+  // An UNKNOWN or null constant source may have no map under it, so check for
+  // it first.
+  if (detail::isAllNullVector(*source)) {
+    BaseVector::setNulls(mutableRawNulls(), ranges, true);
+    return;
+  }
+
+  switch (source->wrappedVector()->encoding()) {
+    case VectorEncoding::Simple::MAP:
+      copyRangesImpl(source, ranges, &values_, &keys_);
+      return;
+    case VectorEncoding::Simple::FLAT_MAP:
+      copyFlatMapRanges(source, ranges);
+      return;
+    default:
+      VELOX_FAIL(
+          "MapVector::copyRanges expects a map source, got {}.",
+          source->toString());
+  }
+}
+
+// The entries of each copied row are appended after the existing ones. Each
+// entry comes from the values vector of its key, so its value is copied with a
+// range of its own.
+void MapVector::copyFlatMapRanges(
+    const BaseVector* source,
+    const folly::Range<const CopyRange*>& ranges) {
+  const auto* flatMap = source->wrappedVector()->asUnchecked<FlatMapVector>();
+  const auto numKeys = flatMap->numDistinctKeys();
+
+  // Keep the existing entries; new ones are appended after them.
+  BaseVector::ensureWritable(
+      SelectivityVector::empty(), keys_->type(), pool(), keys_);
+  BaseVector::ensureWritable(
+      SelectivityVector::empty(), values_->type(), pool(), values_);
+
+  const bool setNotNulls = mayHaveNulls() || source->mayHaveNulls();
+  auto* rawOffsets = mutableOffsets(length_)->asMutable<vector_size_t>();
+  auto* rawSizes = mutableSizes(length_)->asMutable<vector_size_t>();
+
+  // Next free position in keys_ and values_.
+  vector_size_t numEntries = keys_->size();
+
+  // Where each new entry's key comes from in the distinct keys.
+  std::vector<CopyRange> keyRanges;
+
+  // Where each new entry's value comes from, per key slot.
+  std::vector<std::vector<CopyRange>> valueRanges(numKeys);
+
+  // First pass: lay out the entries of each copied row.
+  applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+    if (source->isNullAt(sourceIndex)) {
+      setNull(targetIndex, true);
+      return;
+    }
+    if (setNotNulls) {
+      setNull(targetIndex, false);
+    }
+
+    // Row in the flat map under any dictionary or constant wrapping.
+    const auto row = source->wrappedIndex(sourceIndex);
+    rawOffsets[targetIndex] = numEntries;
+
+    // Each key present in this row becomes one entry.
+    for (column_index_t slot = 0; slot < numKeys; ++slot) {
+      if (flatMap->isInMap(slot, row)) {
+        keyRanges.push_back({static_cast<vector_size_t>(slot), numEntries, 1});
+        valueRanges[slot].push_back({row, numEntries, 1});
+        ++numEntries;
+      }
+    }
+    rawSizes[targetIndex] = numEntries - rawOffsets[targetIndex];
+  });
+
+  // Second pass: copy the keys and values into place.
+  keys_->resize(numEntries);
+  values_->resize(numEntries);
+
+  keys_->copyRanges(flatMap->distinctKeys().get(), keyRanges);
+
+  // Each key slot's values live in their own vector.
+  for (column_index_t slot = 0; slot < numKeys; ++slot) {
+    if (!valueRanges[slot].empty()) {
+      values_->copyRanges(flatMap->mapValuesAt(slot).get(), valueRanges[slot]);
+    }
+  }
 }
 
 MapVectorPtr MapVector::update(
@@ -1644,7 +1888,10 @@ MapVectorPtr MapVector::update(
     inputs.push_back(&other);
   }
   SelectivityVector allRows(size(), true);
-  return mapConcat(pool(), type(), inputs, allRows, {});
+  auto result = std::dynamic_pointer_cast<MapVector>(
+      mapConcat(pool(), type(), inputs, allRows, {}));
+  VELOX_CHECK_NOT_NULL(result);
+  return result;
 }
 
 MapVectorPtr MapVector::update(const std::vector<MapVectorPtr>& others) const {

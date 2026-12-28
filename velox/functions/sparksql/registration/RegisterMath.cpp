@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/prestosql/Arithmetic.h"
 #include "velox/functions/prestosql/DecimalFunctions.h"
@@ -60,24 +61,27 @@ void registerMathFunctions(const std::string& prefix) {
       {prefix + "hex"});
   registerFunction<ExpFunction, double, double>({prefix + "exp"});
   registerFunction<Expm1Function, double, double>({prefix + "expm1"});
-  registerBinaryIntegral<PModIntFunction>({prefix + "pmod"});
-  registerBinaryFloatingPoint<PModFloatFunction>({prefix + "pmod"});
-  registerFunction<PowerFunction, double, double, double>({prefix + "power"});
+  registerBinaryNumeric<PmodFunction>({prefix + "pmod"});
+  registerFunction<PowerFunction, double, double, double>(
+      prefixedNames(prefix, {"power", "pow"}));
   registerFunction<RIntFunction, double, double>({prefix + "rint"});
-  registerUnaryNumeric<RoundFunction>({prefix + "round"});
-  registerFunction<RoundFunction, int8_t, int8_t, int32_t>({prefix + "round"});
-  registerFunction<RoundFunction, int16_t, int16_t, int32_t>(
+  registerUnaryIntegral<IntegralRoundFunction>({prefix + "round"});
+  registerUnaryFloatingPoint<RoundFunction>({prefix + "round"});
+  registerFunction<IntegralRoundFunction, int8_t, int8_t, int32_t>(
       {prefix + "round"});
-  registerFunction<RoundFunction, int32_t, int32_t, int32_t>(
+  registerFunction<IntegralRoundFunction, int16_t, int16_t, int32_t>(
       {prefix + "round"});
-  registerFunction<RoundFunction, int64_t, int64_t, int32_t>(
+  registerFunction<IntegralRoundFunction, int32_t, int32_t, int32_t>(
+      {prefix + "round"});
+  registerFunction<IntegralRoundFunction, int64_t, int64_t, int32_t>(
       {prefix + "round"});
   registerFunction<RoundFunction, double, double, int32_t>({prefix + "round"});
   registerFunction<RoundFunction, float, float, int32_t>({prefix + "round"});
   registerFunction<UnHexFunction, Varbinary, Varchar>({prefix + "unhex"});
   // In Spark only long, double, and decimal have ceil/floor
-  registerFunction<sparksql::CeilFunction, int64_t, int64_t>({prefix + "ceil"});
-  registerFunction<sparksql::CeilFunction, int64_t, double>({prefix + "ceil"});
+  const auto ceilNames = prefixedNames(prefix, {"ceil", "ceiling"});
+  registerFunction<sparksql::CeilFunction, int64_t, int64_t>(ceilNames);
+  registerFunction<sparksql::CeilFunction, int64_t, double>(ceilNames);
   registerDecimalCeil(prefix);
   registerFunction<sparksql::FloorFunction, int64_t, int64_t>(
       {prefix + "floor"});
@@ -99,61 +103,69 @@ void registerMathFunctions(const std::string& prefix) {
       double,
       double,
       int64_t>({prefix + "width_bucket"});
-  registerFunction<RandFunction, double>({prefix + "rand", prefix + "random"});
-  registerFunction<RandFunction, double, Constant<int32_t>>(
-      {prefix + "rand", prefix + "random"});
-  registerFunction<RandFunction, double, Constant<int64_t>>(
-      {prefix + "rand", prefix + "random"});
+  const auto randNames = prefixedNames(prefix, {"rand", "random"});
+  registerFunction<RandFunction, double>(randNames);
+  registerFunction<RandFunction, double, Constant<int32_t>>(randNames);
+  registerFunction<RandFunction, double, Constant<int64_t>>(randNames);
   registerFunction<RandnFunction, double>({prefix + "randn"});
   registerFunction<RandnFunction, double, Constant<int32_t>>(
       {prefix + "randn"});
   registerFunction<RandnFunction, double, Constant<int64_t>>(
       {prefix + "randn"});
-  registerFunction<SignFunction, double, double>({prefix + "sign"});
+  registerFunction<SignFunction, double, double>(
+      prefixedNames(prefix, {"sign", "signum"}));
 
   // Operators.
   registerBinaryNumeric<PlusFunction>({prefix + "add"});
   registerBinaryNumeric<MinusFunction>({prefix + "subtract"});
   registerBinaryNumeric<MultiplyFunction>({prefix + "multiply"});
   registerFunction<DivideFunction, double, double, double>({prefix + "divide"});
-  registerBinaryNumeric<RemainderFunction>({prefix + "remainder"});
+  registerFunction<DivideFunction, double, int64_t, int64_t>(
+      {prefix + "divide"});
+  registerBinaryNumeric<RemainderFunction>(
+      prefixedNames(prefix, {"remainder", "mod"}));
   registerBinaryIntegralWithTReturn<IntegralDivideFunction, int64_t>(
       {prefix + "div"});
-  registerUnaryNumeric<UnaryMinusFunction>({prefix + "unaryminus"});
+  const auto unaryminusNames =
+      prefixedNames(prefix, {"unaryminus", "negative"});
+  registerUnaryNumeric<UnaryMinusFunction>(unaryminusNames);
   registerFunction<
       UnaryMinusFunction,
       LongDecimal<P1, S1>,
-      LongDecimal<P1, S1>>({prefix + "unaryminus"});
+      LongDecimal<P1, S1>>(unaryminusNames);
   registerFunction<
       UnaryMinusFunction,
       ShortDecimal<P1, S1>,
-      ShortDecimal<P1, S1>>({prefix + "unaryminus"});
+      ShortDecimal<P1, S1>>(unaryminusNames);
   registerFunction<UnaryMinusFunction, IntervalDayTime, IntervalDayTime>(
-      {prefix + "unaryminus"});
+      unaryminusNames);
   registerFunction<UnaryMinusFunction, IntervalYearMonth, IntervalYearMonth>(
-      {prefix + "unaryminus"});
+      unaryminusNames);
   // Spark ANSI intervals always use exact arithmetic. Register both names to
   // support legacy plans and plans that route failOnError through checked_*.
+  const auto addNames = prefixedNames(prefix, {"add", "checked_add"});
   registerFunction<
       CheckedAddFunction,
       IntervalDayTime,
       IntervalDayTime,
-      IntervalDayTime>({prefix + "add", prefix + "checked_add"});
+      IntervalDayTime>(addNames);
   registerFunction<
       CheckedAddFunction,
       IntervalYearMonth,
       IntervalYearMonth,
-      IntervalYearMonth>({prefix + "add", prefix + "checked_add"});
+      IntervalYearMonth>(addNames);
+  const auto subtractNames =
+      prefixedNames(prefix, {"subtract", "checked_subtract"});
   registerFunction<
       CheckedSubtractFunction,
       IntervalDayTime,
       IntervalDayTime,
-      IntervalDayTime>({prefix + "subtract", prefix + "checked_subtract"});
+      IntervalDayTime>(subtractNames);
   registerFunction<
       CheckedSubtractFunction,
       IntervalYearMonth,
       IntervalYearMonth,
-      IntervalYearMonth>({prefix + "subtract", prefix + "checked_subtract"});
+      IntervalYearMonth>(subtractNames);
 
   registerDecimalAdd(prefix);
   registerDecimalSubtract(prefix);
@@ -162,11 +174,18 @@ void registerMathFunctions(const std::string& prefix) {
   registerDecimalIntegralDivide(prefix);
   registerFunction<sparksql::IsNanFunction, bool, float>({prefix + "isnan"});
   registerFunction<sparksql::IsNanFunction, bool, double>({prefix + "isnan"});
+  registerFunction<sparksql::NormalizeNaNAndZeroFunction, float, float>(
+      {prefix + "normalize_nan_and_zero"});
+  registerFunction<sparksql::NormalizeNaNAndZeroFunction, double, double>(
+      {prefix + "normalize_nan_and_zero"});
 
   registerBinaryNumeric<CheckedAddFunction>({prefix + "checked_add"});
   registerBinaryNumeric<CheckedSubtractFunction>({prefix + "checked_subtract"});
   registerBinaryNumeric<CheckedMultiplyFunction>({prefix + "checked_multiply"});
   registerBinaryNumeric<CheckedDivideFunction>({prefix + "checked_divide"});
+  registerBinaryNumeric<TryAddFunction>({prefix + "try_add"});
+  registerBinaryNumeric<TrySubtractFunction>({prefix + "try_subtract"});
+  registerBinaryNumeric<TryMultiplyFunction>({prefix + "try_multiply"});
   registerBinaryIntegralWithTReturn<CheckedIntegralDivideFunction, int64_t>(
       {prefix + "checked_div"});
   registerFunction<sparksql::FactorialFunction, int64_t, int32_t>(

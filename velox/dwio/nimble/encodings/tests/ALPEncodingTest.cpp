@@ -21,13 +21,18 @@
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/common/tests/NimbleCompare.h"
+#include "velox/dwio/nimble/encodings/AlpParameterCache.h"
+#include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
+#include "velox/dwio/nimble/encodings/RLEEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
+#include "velox/dwio/nimble/encodings/selection/tests/RandomEncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
 #include "velox/dwio/nimble/tools/EncodingUtilities.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -209,6 +214,267 @@ void expectEstimateUsesPackedExceptionValues() {
 TEST(ALPSizeEstimationTest, packsExceptionValuesWhenEstimating) {
   expectEstimateUsesPackedExceptionValues<float>();
   expectEstimateUsesPackedExceptionValues<double>();
+}
+
+TYPED_TEST(ALPEncodingTest, heuristicEstimateAndConfiguredChildren) {
+  using D = typename TypeParam::data_type;
+  using PhysicalType = typename nimble::TypeTraits<D>::physicalType;
+  using ReadFactors = std::vector<std::pair<nimble::EncodingType, float>>;
+  const auto alp = nimble::EncodingType::ALP;
+  const auto trivial = nimble::EncodingType::Trivial;
+  const auto packed = nimble::EncodingType::FixedBitWidth;
+  const std::vector<std::pair<ReadFactors, nimble::EncodingType>> cases{
+      {{{trivial, 1}}, trivial},
+      {{{packed, 1}}, packed},
+      {{{nimble::EncodingType::Varint, 1}}, nimble::EncodingType::Varint},
+      {{{packed, 1}, {trivial, 0.01f}}, trivial},
+      {{{packed, 1}, {trivial, 10}}, packed},
+  };
+  nimble::Encoding::Options options{.useVarintRowCount = TypeParam::useVarint};
+  for (auto exactBits : {false, true}) {
+    options.fixedBitWidthUseExactBits = exactBits;
+    for (uint32_t numRows : {127, 1'024}) {
+      nimble::ScopedVector<D> values{
+          numRows, this->pool_.get(), options.bufferPool};
+      nimble::ScopedVector<PhysicalType> physicals{
+          numRows, this->pool_.get(), options.bufferPool};
+      for (auto i = 0; i < numRows; ++i) {
+        values[i] = static_cast<D>((i % 97) - 48) / 8;
+      }
+      // Exercise all three child streams and preserve special IEEE bits.
+      values[3] = -D{0};
+      values[9] = std::numeric_limits<D>::infinity();
+      values[17] = std::bit_cast<D>(
+          std::bit_cast<PhysicalType>(std::numeric_limits<D>::quiet_NaN()) |
+          PhysicalType{0x1234});
+      for (auto i = 0; i < numRows; ++i) {
+        physicals[i] = std::bit_cast<PhysicalType>(values[i]);
+      }
+      for (const auto& [children, expectedChild] : cases) {
+        SCOPED_TRACE(
+            fmt::format(
+                "exact={} rows={} child={} weight={}",
+                exactBits,
+                numRows,
+                expectedChild,
+                children.back().second));
+        auto policy =
+            std::make_unique<nimble::ManualEncodingSelectionPolicy<D>>(
+                ReadFactors{{alp, 1}}, std::nullopt, std::nullopt, children);
+        const auto result = policy->select(
+            physicals,
+            nimble::Statistics<PhysicalType>::create(physicals),
+            options);
+        ASSERT_EQ(result.encodingType, alp);
+        ASSERT_TRUE(result.estimatedSize);
+        const auto encoded = nimble::EncodingFactory::encode<D>(
+            std::move(policy), values, *this->buffer_, options);
+        const auto layout =
+            nimble::EncodingLayoutCapture::capture(encoded, options);
+        ASSERT_EQ(layout.encodingType(), alp);
+        ASSERT_TRUE(layout.child(0));
+        EXPECT_EQ(layout.child(0)->encodingType(), expectedChild);
+        ASSERT_TRUE(layout.child(1));
+        ASSERT_TRUE(layout.child(2));
+        EXPECT_EQ(
+            result.estimatedSize,
+            nimble::ALPEncoding<D>::estimateSize(physicals, options));
+        auto decoder = nimble::EncodingFactory(options).create(
+            *this->pool_, encoded, nullptr);
+        nimble::ScopedVector<PhysicalType> actual{
+            numRows, this->pool_.get(), options.bufferPool};
+        decoder->materialize(numRows, actual.data());
+        for (auto i = 0; i < numRows; ++i) {
+          EXPECT_EQ(actual[i], physicals[i]) << i;
+        }
+      }
+      auto replay =
+          std::make_unique<nimble::ReplayedEncodingSelectionPolicy<D>>(
+              alpWithFixedBitWidthPayloadLayout(),
+              std::nullopt,
+              unusedNestedPolicyCreator());
+      const auto replayed = nimble::EncodingFactory::encode<D>(
+          std::move(replay), values, *this->buffer_, options);
+      const auto replayedLayout =
+          nimble::EncodingLayoutCapture::capture(replayed, options);
+      ASSERT_TRUE(replayedLayout.child(0));
+      EXPECT_EQ(replayedLayout.child(0)->encodingType(), packed);
+    }
+  }
+}
+
+TYPED_TEST(ALPEncodingTest, estimatesPeriodicInput) {
+  using D = typename TypeParam::data_type;
+  using PhysicalType = typename nimble::TypeTraits<D>::physicalType;
+  const nimble::Encoding::Options options{
+      .useVarintRowCount = TypeParam::useVarint,
+      .fixedBitWidthUseExactBits = true};
+  nimble::ScopedVector<D> values{65'536, this->pool_.get(), options.bufferPool};
+  for (uint32_t i = 0; i < values.size(); ++i) {
+    values[i] = i % 512;
+  }
+  // Vary the sample offsets to preserve the range of periodic input. The
+  // writer can choose a Dictionary child even though estimation uses FBW.
+  const auto physicals =
+      nimble::EncodingPhysicalType<D>::asEncodingPhysicalTypeSpan(
+          std::span<const D>{values});
+  auto policy = std::make_unique<nimble::ManualEncodingSelectionPolicy<D>>(
+      std::vector<std::pair<nimble::EncodingType, float>>{
+          {nimble::EncodingType::ALP, 1}},
+      std::nullopt,
+      std::nullopt,
+      std::vector<std::pair<nimble::EncodingType, float>>{
+          {nimble::EncodingType::Dictionary, 1},
+          {nimble::EncodingType::FixedBitWidth, 1},
+          {nimble::EncodingType::Trivial, 1}});
+  const auto result = policy->select(
+      physicals, nimble::Statistics<PhysicalType>::create(physicals), options);
+  ASSERT_TRUE(result.estimatedSize);
+  const auto encoded = nimble::EncodingFactory::encode<D>(
+      std::move(policy), values, *this->buffer_, options);
+  const auto layout = nimble::EncodingLayoutCapture::capture(encoded, options);
+  ASSERT_EQ(layout.encodingType(), nimble::EncodingType::ALP);
+  ASSERT_TRUE(layout.child(0));
+  ASSERT_EQ(layout.child(0)->encodingType(), nimble::EncodingType::Dictionary);
+  EXPECT_NEAR(*result.estimatedSize, encoded.size(), encoded.size() * 0.15);
+}
+
+TYPED_TEST(ALPEncodingTest, parameterCacheKeepsEncodedBytes) {
+  using D = typename TypeParam::data_type;
+  // Runs of two-decimal values, with values ALP cannot represent, so RLE,
+  // Dictionary and ALP all compete and search the same run values and
+  // alphabet more than once.
+  constexpr int kNumValues{600};
+  std::vector<D> values;
+  values.reserve(kNumValues);
+  for (int i = 0; i < kNumValues; ++i) {
+    values.push_back(
+        i % 50 == 0 ? static_cast<D>(1.0 / 3.0)
+                    : static_cast<D>(std::round((i / 3) % 40 * 7.31) / 100));
+  }
+  const auto encode = [&](nimble::AlpParameterCache* cache) {
+    const nimble::Encoding::Options options{
+        .useVarintRowCount = TypeParam::useVarint,
+        .alpParameterCache = cache,
+    };
+    const std::vector<std::pair<nimble::EncodingType, float>> readFactors{
+        {nimble::EncodingType::RLE, 1},
+        {nimble::EncodingType::Dictionary, 1},
+        {nimble::EncodingType::ALP, 1},
+        {nimble::EncodingType::FixedBitWidth, 1},
+        {nimble::EncodingType::Trivial, 1},
+    };
+    auto policy = std::make_unique<nimble::ManualEncodingSelectionPolicy<D>>(
+        readFactors, std::nullopt, std::nullopt, readFactors);
+    return std::string{nimble::EncodingFactory::encode<D>(
+        std::move(policy), values, *this->buffer_, options)};
+  };
+
+  nimble::AlpParameterCache cache;
+  EXPECT_EQ(encode(&cache), encode(/*cache=*/nullptr));
+}
+
+TYPED_TEST(ALPEncodingTest, nullableSelectionAndReplay) {
+  using D = typename TypeParam::data_type;
+  using PhysicalType = typename nimble::TypeTraits<D>::physicalType;
+  const nimble::Encoding::Options options{
+      .useVarintRowCount = TypeParam::useVarint};
+  const auto alp = nimble::EncodingType::ALP;
+  const auto dictionary = nimble::EncodingType::Dictionary;
+  const auto runLength = nimble::EncodingType::RLE;
+  const auto mainlyConstant = nimble::EncodingType::MainlyConstant;
+  const std::vector<std::pair<nimble::EncodingType, float>> candidates{
+      {alp, 1},
+      {nimble::EncodingType::Trivial, 1},
+      {nimble::EncodingType::FixedBitWidth, 1},
+  };
+  const auto createPolicy = [&](nimble::DataType type) {
+    return nimble::ManualEncodingSelectionPolicyFactory{
+        candidates, std::nullopt}
+        .createPolicy(type);
+  };
+  nimble::ScopedVector<D> values{1'024, this->pool_.get(), options.bufferPool};
+  nimble::ScopedVector<bool> notNulls{
+      2 * values.size(), this->pool_.get(), options.bufferPool};
+  for (uint32_t i = 0; i < notNulls.size(); ++i) {
+    notNulls[i] = i % 2 == 0;
+  }
+  const auto check = [&](std::string_view encoded) {
+    auto decoder =
+        nimble::EncodingFactory(options).create(*this->pool_, encoded, nullptr);
+    nimble::ScopedVector<PhysicalType> actual{
+        notNulls.size(), this->pool_.get(), options.bufferPool};
+    decoder->materialize(notNulls.size(), actual.data());
+    for (uint32_t i = 0; i < values.size(); ++i) {
+      EXPECT_EQ(actual[2 * i], std::bit_cast<PhysicalType>(values[i])) << i;
+    }
+  };
+  for (auto parent : {alp, dictionary, runLength, mainlyConstant}) {
+    SCOPED_TRACE(parent);
+    for (uint32_t i = 0; i < values.size(); ++i) {
+      const auto ordinal = parent == runLength ? i / 8 : i;
+      values[i] = (static_cast<int>(ordinal % 127) - 63) / D{8};
+      if (parent == mainlyConstant && i % 8 != 0) {
+        values[i] = 0;
+      }
+    }
+    values[0] = -D{0};
+    std::unique_ptr<nimble::EncodingSelectionPolicy<D>> policy;
+    if (parent == alp) {
+      policy = std::make_unique<nimble::ManualEncodingSelectionPolicy<D>>(
+          candidates, std::nullopt, std::nullopt);
+    } else {
+      policy = std::make_unique<nimble::ReplayedEncodingSelectionPolicy<D>>(
+          nimble::EncodingLayout{
+              parent,
+              {},
+              nimble::CompressionType::Uncompressed,
+              {std::nullopt, std::nullopt}},
+          std::nullopt,
+          createPolicy);
+    }
+    const auto encoded = nimble::EncodingFactory::encodeNullable<D>(
+        std::move(policy), values, notNulls, *this->buffer_, options);
+    const auto layout =
+        nimble::EncodingLayoutCapture::capture(encoded, options);
+    ASSERT_EQ(layout.encodingType(), parent);
+    if (parent != alp) {
+      const auto slot = parent == dictionary ? 0 : 1;
+      ASSERT_TRUE(layout.child(slot));
+      EXPECT_EQ(layout.child(slot)->encodingType(), alp);
+    }
+    check(encoded);
+    // The recorded ALP descendant must preserve logical types even when the
+    // fallback candidates contain only a physical scalar codec.
+    auto replay = std::make_unique<nimble::ReplayedEncodingSelectionPolicy<D>>(
+        layout, std::nullopt, [](nimble::DataType type) {
+          return nimble::ManualEncodingSelectionPolicyFactory{
+              {{nimble::EncodingType::Trivial, 1}}, std::nullopt}
+              .createPolicy(type);
+        });
+    const auto replayed = nimble::EncodingFactory::encodeNullable<D>(
+        std::move(replay), values, notNulls, *this->buffer_, options);
+    EXPECT_EQ(
+        nimble::EncodingLayoutCapture::capture(replayed, options)
+            .encodingType(),
+        parent);
+    check(replayed);
+  }
+  bool foundAlp{false};
+  for (uint64_t seed = 0; seed < 16; ++seed) {
+    auto random =
+        std::make_unique<nimble::testing::RandomEncodingSelectionPolicy<D>>(
+            seed,
+            std::vector<nimble::EncodingType>{
+                alp, nimble::EncodingType::Trivial},
+            std::nullopt);
+    const auto encoded = nimble::EncodingFactory::encodeNullable<D>(
+        std::move(random), values, notNulls, *this->buffer_, options);
+    foundAlp |= nimble::EncodingLayoutCapture::capture(encoded, options)
+                    .encodingType() == alp;
+    check(encoded);
+  }
+  EXPECT_TRUE(foundAlp);
 }
 
 TEST(ALPEncodingHeaderTest, compactControlWordRoundTrip) {
@@ -577,6 +843,168 @@ TYPED_TEST(ALPEncodingTest, roundTrip) {
   for (uint32_t i = 0; i < values.size(); ++i) {
     EXPECT_TRUE(nimble::NimbleCompare<D>::equals(result[i], values[i]));
   }
+}
+
+TYPED_TEST(ALPEncodingTest, reusedCandidatesFollowTheData) {
+  using D = typename TypeParam::data_type;
+  const auto decimals = [&](int numDecimals, int offset) {
+    nimble::Vector<D> values{this->pool_.get()};
+    for (int i = 0; i < 500; ++i) {
+      values.push_back(
+          static_cast<D>(
+              (i * 37 + offset) % 997 / std::pow(10.0, numDecimals)));
+    }
+    return values;
+  };
+  std::vector<velox::BufferPtr> stringBuffers;
+  const auto stringBufferFactory = [&](uint32_t totalLength) {
+    auto& buffer = stringBuffers.emplace_back(
+        velox::AlignedBuffer::allocate<char>(totalLength, this->pool_.get()));
+    return buffer->template asMutable<void>();
+  };
+  const auto encode = [&](const nimble::Vector<D>& values,
+                          nimble::AlpParameterCache* cache) {
+    const nimble::Encoding::Options options{
+        .useVarintRowCount = TypeParam::useVarint,
+        .alpParameterCache = cache,
+    };
+    return nimble::test::Encoder<nimble::ALPEncoding<D>>::createEncoding(
+        *this->buffer_,
+        values,
+        stringBufferFactory,
+        nimble::CompressionType::Uncompressed,
+        options);
+  };
+  const auto expectRoundTrip = [&](nimble::Encoding& encoding,
+                                   const nimble::Vector<D>& values) {
+    const auto numRows = encoding.rowCount();
+    ASSERT_EQ(numRows, values.size());
+    nimble::Vector<D> result(this->pool_.get(), numRows);
+    encoding.materialize(numRows, result.data());
+    for (uint32_t i = 0; i < numRows; ++i) {
+      ASSERT_TRUE(nimble::NimbleCompare<D>::equals(result[i], values[i]));
+    }
+  };
+
+  nimble::AlpParameterCache cache{/*maxCandidateReuses=*/8};
+  // A full search of two-decimal values keeps its candidates in the cache.
+  encode(decimals(2, 0), &cache);
+
+  {
+    // Other two-decimal values reuse the candidates.
+    const auto values = decimals(2, 500);
+    const auto reused = encode(values, &cache);
+    expectRoundTrip(*reused, values);
+    EXPECT_EQ(reused->debugString(0), encode(values, nullptr)->debugString(0));
+  }
+  {
+    // Eight-decimal values make every reused candidate, found for two
+    // decimals, store most values as exceptions, so a full search selects the
+    // pair instead.
+    const auto values = decimals(8, 0);
+    const auto searched = encode(values, &cache);
+    expectRoundTrip(*searched, values);
+    EXPECT_EQ(
+        searched->debugString(0), encode(values, nullptr)->debugString(0));
+  }
+}
+
+TYPED_TEST(ALPEncodingTest, encodesWithAReusedSuboptimalCandidate) {
+  using D = typename TypeParam::data_type;
+  const auto values = this->template toVector<D>({0, 1, 2, 3, 4, 5, 6, 7});
+  const auto encodeParameters = [&](nimble::AlpParameterCache* cache) {
+    const nimble::Encoding::Options options{
+        .useVarintRowCount = TypeParam::useVarint, .alpParameterCache = cache};
+    const auto encoded = encodeWithLayout<D>(
+        *this->buffer_, values, alpWithFixedBitWidthPayloadLayout(), options);
+    const auto* pos = encoded.data() +
+        nimble::EncodingPrefix::prefixSize(encoded, options.useVarintRowCount);
+    const auto header = nimble::detail::alp::readHeader(pos);
+    return nimble::AlpParameterCache::Parameters{
+        header.exponent, header.factor};
+  };
+
+  nimble::AlpParameterCache cache{/*maxCandidateReuses=*/1};
+  // Exponent 1 needs 8 bits for the ZigZag range of the scaled integers.
+  // It is worse than exponent 0, but within one bit of the saved cost.
+  const nimble::AlpParameterCache::Parameters reused{.exponent = 1};
+  cache.setCandidates({
+      .pairs = {reused},
+      .bitsPerValue = 7,
+      .rowCount = static_cast<uint32_t>(values.size()),
+      .exceptionBits = sizeof(D) * 8 + 8,
+  });
+  EXPECT_EQ(encodeParameters(nullptr), nimble::AlpParameterCache::Parameters{});
+  EXPECT_EQ(encodeParameters(&cache), reused);
+}
+
+TYPED_TEST(ALPEncodingTest, smallerSearchesPreserveOuterCandidates) {
+  using D = typename TypeParam::data_type;
+  using PhysicalType = typename nimble::TypeTraits<D>::physicalType;
+  const auto values =
+      this->template toVector<D>({0.5, 0.5, 1.5, 1.5, 0.5, 2.5, 2.5});
+  const auto physicalValues =
+      nimble::EncodingPhysicalType<D>::asEncodingPhysicalTypeSpan(
+          std::span<const D>{values});
+  const auto statistics =
+      nimble::Statistics<PhysicalType>::create(physicalValues);
+  const std::array<std::pair<nimble::EncodingType, float>, 1> readFactors{
+      {{nimble::EncodingType::ALP, 1}}};
+  const std::vector<nimble::AlpParameterCache::Parameters> outerPairs{{}};
+  const auto expectCandidatesPreserved = [&](auto search) {
+    nimble::AlpParameterCache cache{/*maxCandidateReuses=*/2};
+    cache.setCandidates({
+        .pairs = outerPairs,
+        .bitsPerValue = 0,
+        .rowCount = static_cast<uint32_t>(values.size()),
+        .exceptionBits = sizeof(D) * 8 + 8,
+    });
+    ASSERT_NE(cache.reuseCandidates(), nullptr);
+    search(
+        nimble::Encoding::Options{
+            .useVarintRowCount = TypeParam::useVarint,
+            .alpParameterCache = &cache});
+    const auto* candidates = cache.reuseCandidates();
+    ASSERT_NE(candidates, nullptr);
+    EXPECT_EQ(candidates->pairs, outerPairs);
+    EXPECT_DOUBLE_EQ(candidates->bitsPerValue, 0);
+    EXPECT_EQ(cache.reuseCandidates(), nullptr);
+  };
+  expectCandidatesPreserved([&](const auto& options) {
+    EXPECT_GT(
+        nimble::DictionaryEncoding<D>::estimateSize(
+            values.size(), statistics, options, readFactors),
+        0);
+  });
+  expectCandidatesPreserved([&](const auto& options) {
+    EXPECT_GT(
+        nimble::RLEEncoding<D>::estimateSize(
+            values.size(), statistics, options, readFactors),
+        0);
+  });
+  expectCandidatesPreserved([&](const auto& options) {
+    const auto encoded = encodeWithLayout<D>(
+        *this->buffer_, values, dictionaryWithAlpAlphabetLayout(), options);
+    EXPECT_FALSE(encoded.empty());
+  });
+  expectCandidatesPreserved([&](const auto& options) {
+    const auto encoded = encodeWithLayout<D>(
+        *this->buffer_,
+        values,
+        nimble::EncodingLayout{
+            nimble::EncodingType::RLE,
+            {},
+            nimble::CompressionType::Uncompressed,
+            {fixedBitWidthLayout(), alpWithFixedBitWidthPayloadLayout()}},
+        options);
+    EXPECT_FALSE(encoded.empty());
+  });
+  expectCandidatesPreserved([&](auto options) {
+    options.fixedBitWidthUseExactBits = true;
+    const auto encoded = encodeWithLayout<D>(
+        *this->buffer_, values, alpWithFixedBitWidthPayloadLayout(), options);
+    EXPECT_FALSE(encoded.empty());
+  });
 }
 
 TYPED_TEST(ALPEncodingTest, bulkDecodeMatchesScalar) {
@@ -997,6 +1425,71 @@ TYPED_TEST(ALPEncodingTest, roundTripSignedDecimals) {
   }
 }
 
+TYPED_TEST(ALPEncodingTest, selectsExponentByEncodedSize) {
+  using D = typename TypeParam::data_type;
+  const nimble::Encoding::Options options{
+      .useVarintRowCount = TypeParam::useVarint};
+  // Returns the (exponent, factor) pair 'values' encode with, after checking
+  // that they decode back.
+  const auto encodedExponentFactor = [&](const nimble::Vector<D>& values) {
+    const auto serialized = encodeWithLayout<D>(
+        *this->buffer_, values, alpWithFixedBitWidthPayloadLayout(), options);
+    std::vector<velox::BufferPtr> stringBuffers;
+    auto encoding =
+        createEncoding(this->pool_.get(), serialized, options, stringBuffers);
+    nimble::Vector<D> decoded{this->pool_.get(), values.size()};
+    encoding->materialize(values.size(), decoded.data());
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      EXPECT_TRUE(nimble::NimbleCompare<D>::equals(decoded[i], values[i]));
+    }
+    const char* pos = serialized.data() +
+        nimble::EncodingPrefix::prefixSize(
+                          serialized, options.useVarintRowCount);
+    const auto header = nimble::detail::alp::readHeader(pos);
+    return std::pair<int, int>{header.exponent, header.factor};
+  };
+
+  constexpr uint32_t kNumRows = 4'096;
+  std::mt19937 random{11};
+  std::uniform_int_distribution<int32_t> digits{0, 99'999};
+  {
+    // Two decimals take 18 bits. Exponent 6 also represents the six-decimal
+    // outliers in every 100th row, but needs 31 bits for every value.
+    nimble::Vector<D> values{this->pool_.get(), kNumRows};
+    for (uint32_t i = 0; i < kNumRows; ++i) {
+      values[i] = i % 100 == 0 ? static_cast<D>(0.123456)
+                               : static_cast<D>(digits(random)) / 100;
+    }
+    EXPECT_EQ(encodedExponentFactor(values), (std::pair<int, int>{2, 0}));
+  }
+  {
+    // One decimal in the first 1,024 rows and three after them. Exponent 1
+    // would make three quarters of the values exceptions.
+    nimble::Vector<D> values{this->pool_.get(), kNumRows};
+    for (uint32_t i = 0; i < kNumRows; ++i) {
+      values[i] = static_cast<D>(digits(random)) / (i < 1'024 ? 10 : 1'000);
+    }
+    EXPECT_EQ(encodedExponentFactor(values), (std::pair<int, int>{3, 0}));
+  }
+  {
+    // Two decimals take 18 bits and three take 21, so exponent 2 is smaller
+    // while its exceptions cost under 3 bits per value. The sample takes one
+    // of every 4 rows, and every 18th (float) or 30th (double) group of 4 rows
+    // holds three decimals: 57 or 35 of the 1,024 sampled values. An exception
+    // costs its raw bits and a position, which FixedBitWidth packs in 16 bits
+    // for 4,096 rows: 2.7 bits per value for both types. A 32-bit position
+    // would make that 3.6 and 3.3 bits, and select exponent 3.
+    const uint32_t groupsPerException = sizeof(D) == sizeof(float) ? 18 : 30;
+    nimble::Vector<D> values{this->pool_.get(), kNumRows};
+    for (uint32_t i = 0; i < kNumRows; ++i) {
+      values[i] = i / 4 % groupsPerException == 0
+          ? static_cast<D>(digits(random) * 10 + 5) / 1'000
+          : static_cast<D>(digits(random)) / 100;
+    }
+    EXPECT_EQ(encodedExponentFactor(values), (std::pair<int, int>{2, 0}));
+  }
+}
+
 TYPED_TEST(ALPEncodingTest, manualSelectionUsesAlpEstimate) {
   using D = typename TypeParam::data_type;
   const nimble::Encoding::Options options{
@@ -1067,12 +1560,10 @@ TYPED_TEST(ALPEncodingTest, manualSelectionUsesAlpEstimate) {
   }
 }
 
-TYPED_TEST(ALPEncodingTest, dictionaryAlphabetUsesNestedAlpWhenEnabled) {
+TYPED_TEST(ALPEncodingTest, dictionaryAlphabetUsesConfiguredNestedAlp) {
   using D = typename TypeParam::data_type;
   const nimble::Encoding::Options options{
-      .useVarintRowCount = false,
-      .fixedBitWidthUseExactBits = true,
-      .allowNestedAlpSelection = true};
+      .useVarintRowCount = false, .fixedBitWidthUseExactBits = true};
 
   nimble::Vector<D> values{this->pool_.get()};
   for (auto i = 0; i < 256; ++i) {
@@ -1084,7 +1575,10 @@ TYPED_TEST(ALPEncodingTest, dictionaryAlphabetUsesNestedAlpWhenEnabled) {
           {nimble::EncodingType::Dictionary, 1.0},
       },
       std::nullopt,
-      std::nullopt);
+      std::nullopt,
+      std::vector<std::pair<nimble::EncodingType, float>>{
+          {nimble::EncodingType::ALP, 1.0},
+      });
 
   const auto serialized = nimble::EncodingFactory::encode<D>(
       std::move(policy),
@@ -1142,12 +1636,10 @@ TYPED_TEST(ALPEncodingTest, dictionaryAlphabetUsesNestedAlpWhenEnabled) {
   }
 }
 
-TYPED_TEST(ALPEncodingTest, rleRunValuesUseNestedAlpWhenEnabled) {
+TYPED_TEST(ALPEncodingTest, rleRunValuesUseConfiguredNestedAlp) {
   using D = typename TypeParam::data_type;
   const nimble::Encoding::Options options{
-      .useVarintRowCount = false,
-      .fixedBitWidthUseExactBits = true,
-      .allowNestedAlpSelection = true};
+      .useVarintRowCount = false, .fixedBitWidthUseExactBits = true};
 
   nimble::Vector<D> values{this->pool_.get()};
   for (auto i = 0; i < 128; ++i) {
@@ -1162,7 +1654,10 @@ TYPED_TEST(ALPEncodingTest, rleRunValuesUseNestedAlpWhenEnabled) {
           {nimble::EncodingType::RLE, 1.0},
       },
       std::nullopt,
-      std::nullopt);
+      std::nullopt,
+      std::vector<std::pair<nimble::EncodingType, float>>{
+          {nimble::EncodingType::ALP, 1.0},
+      });
 
   const auto serialized = nimble::EncodingFactory::encode<D>(
       std::move(policy),
@@ -1218,12 +1713,10 @@ TYPED_TEST(ALPEncodingTest, rleRunValuesUseNestedAlpWhenEnabled) {
   }
 }
 
-TYPED_TEST(ALPEncodingTest, mainlyConstantOtherValuesUseNestedAlpWhenEnabled) {
+TYPED_TEST(ALPEncodingTest, mainlyConstantOtherValuesUseConfiguredNestedAlp) {
   using D = typename TypeParam::data_type;
   const nimble::Encoding::Options options{
-      .useVarintRowCount = false,
-      .fixedBitWidthUseExactBits = true,
-      .allowNestedAlpSelection = true};
+      .useVarintRowCount = false, .fixedBitWidthUseExactBits = true};
 
   nimble::Vector<D> values{this->pool_.get()};
   for (auto i = 0; i < 256; ++i) {
@@ -1238,7 +1731,10 @@ TYPED_TEST(ALPEncodingTest, mainlyConstantOtherValuesUseNestedAlpWhenEnabled) {
           {nimble::EncodingType::MainlyConstant, 1.0},
       },
       std::nullopt,
-      std::nullopt);
+      std::nullopt,
+      std::vector<std::pair<nimble::EncodingType, float>>{
+          {nimble::EncodingType::ALP, 1.0},
+      });
 
   const auto serialized = nimble::EncodingFactory::encode<D>(
       std::move(policy),

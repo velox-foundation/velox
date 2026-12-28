@@ -1,0 +1,77 @@
+{
+  "schemaId" : 0,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "g",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "items",
+    "type" : "array<struct<k:int,v:string>>",
+    "fieldId" : {
+      "id" : 2,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 3
+        }, {
+          "id" : 4
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "swapped",
+    "type" : "array<struct<k:int,v:string>>",
+    "fieldId" : {
+      "id" : 5,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 6
+        }, {
+          "id" : 7
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "attrs",
+    "type" : "map<string,int>",
+    "fieldId" : {
+      "id" : 8,
+      "children" : [ {
+        "id" : -1
+      }, {
+        "id" : -1
+      } ]
+    }
+  }, {
+    "name" : "e",
+    "type" : "string",
+    "fieldId" : {
+      "id" : 9
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "fields.g.sequence-group" : "items,swapped,attrs",
+    "fields.swapped.ignore-retract" : "true",
+    "fields.items.aggregate-function" : "collect",
+    "write-only" : "true",
+    "fields.swapped.aggregate-function" : "collect",
+    "manifest.format" : "parquet",
+    "fields.items.distinct" : "true",
+    "bucket" : "1",
+    "fields.attrs.aggregate-function" : "merge_map",
+    "merge-engine" : "partial-update",
+    "file.format" : "nimble",
+    "fields.swapped.distinct" : "true"
+  }
+}

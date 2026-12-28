@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <fmt/format.h>
 #include <folly/CPortability.h>
 #include <folly/Random.h>
 #include <folly/container/F14Set.h>
@@ -56,7 +57,7 @@ using column_index_t = uint32_t;
 constexpr column_index_t kConstantChannel =
     std::numeric_limits<column_index_t>::max();
 
-/// Velox type system supports a small set of SQL-compatible composeable types:
+/// Velox type system supports a small set of SQL-compatible composable types:
 /// BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, HUGEINT, REAL, DOUBLE, VARCHAR,
 /// VARBINARY, TIMESTAMP, ARRAY, MAP, ROW
 ///
@@ -64,7 +65,7 @@ constexpr column_index_t kConstantChannel =
 /// These logical definitions each serve slightly different purposes.
 /// These type sets are:
 /// - TypeKind, along with TypeTraits, in TypeKind.h
-/// - Type (RowType, BigIntType, ect.)
+/// - Type (RowType, BigIntType, etc.)
 /// - Templated Types (Row<T...>, Map<K, V>, ...)
 ///     C++ templated classes. Never instantiated, used to pass limited type
 ///     information into template parameters.
@@ -217,8 +218,17 @@ struct TypeParameter {
 ///                   BigintType
 class Type : public Tree<const TypePtr>, public velox::ISerializable {
  public:
-  constexpr explicit Type(TypeKind kind, bool providesCustomComparison = false)
-      : kind_{kind}, providesCustomComparison_{providesCustomComparison} {}
+  constexpr explicit Type(
+      TypeKind kind,
+      bool providesCustomComparison,
+      bool isPrimitiveType,
+      bool isFixedWidth,
+      bool containsUnknown)
+      : kind_{kind},
+        providesCustomComparison_{providesCustomComparison},
+        isPrimitiveType_{isPrimitiveType},
+        isFixedWidth_{isFixedWidth},
+        containsUnknown_{containsUnknown} {}
 
   TypeKind kind() const {
     return kind_;
@@ -234,7 +244,9 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
     return dynamic_cast<const typename TypeTraits<KIND>::ImplType&>(*this);
   }
 
-  virtual bool isPrimitiveType() const = 0;
+  bool isPrimitiveType() const {
+    return isPrimitiveType_;
+  }
 
   /// Returns true if equality relationship is defined for the values of this
   /// type, i.e. a == b is defined and returns true, false or null. For example,
@@ -303,7 +315,23 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
     throw std::invalid_argument{"Not a fixed width type: " + toString()};
   }
 
-  virtual bool isFixedWidth() const = 0;
+  bool isFixedWidth() const {
+    return isFixedWidth_;
+  }
+
+  /// Returns true for TINYINT, SMALLINT, INTEGER and BIGINT. Unlike
+  /// isTinyint() and the other kind checks, returns false for logical types
+  /// with an integer kind, such as DATE and DECIMAL.
+  bool isIntegral() const;
+
+  /// Returns true for the TINYINT, SMALLINT, INTEGER and BIGINT kinds, which
+  /// also back logical types such as DATE and DECIMAL.
+  bool isIntegralKind() const {
+    return isIntegralKind(kind());
+  }
+
+  /// Returns true for the TINYINT, SMALLINT, INTEGER and BIGINT kinds.
+  static bool isIntegralKind(TypeKind kind);
 
   static TypePtr create(const folly::dynamic& obj);
 
@@ -358,7 +386,10 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
 
   bool isDate() const;
 
-  bool containsUnknown() const;
+  /// Returns true if this type or a type nested in it at any depth is UNKNOWN.
+  bool containsUnknown() const {
+    return containsUnknown_;
+  }
 
   template <typename T>
   std::string valueToString(T value) const;
@@ -384,6 +415,13 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
  private:
   const TypeKind kind_;
   const bool providesCustomComparison_;
+  // Both are determined by the kind. They are stored so that the accessors do
+  // not need a virtual call.
+  const bool isPrimitiveType_;
+  const bool isFixedWidth_;
+  // Determined by the kind and the children. It is stored so that the accessor
+  // does not walk the children.
+  const bool containsUnknown_;
 };
 
 #undef VELOX_FLUENT_CAST
@@ -407,20 +445,24 @@ class TypeBase : public Type {
  public:
   using NativeType = typename TypeTraits<KIND>::NativeType;
 
-  constexpr explicit TypeBase() : Type{KIND, false} {}
+  constexpr explicit TypeBase()
+      : Type{
+            KIND,
+            false,
+            TypeTraits<KIND>::isPrimitiveType,
+            TypeTraits<KIND>::isFixedWidth,
+            KIND == TypeKind::UNKNOWN} {}
 
-  constexpr explicit TypeBase(ProvideCustomComparison tag) : Type{KIND, true} {
+  constexpr explicit TypeBase(ProvideCustomComparison tag)
+      : Type{
+            KIND,
+            true,
+            TypeTraits<KIND>::isPrimitiveType,
+            TypeTraits<KIND>::isFixedWidth,
+            KIND == TypeKind::UNKNOWN} {
     static_assert(
         kindCanProvideCustomComparison<KIND>::value,
         "Custom comparisons are only supported for primitive types that are fixed width.");
-  }
-
-  bool isPrimitiveType() const override {
-    return TypeTraits<KIND>::isPrimitiveType;
-  }
-
-  bool isFixedWidth() const override {
-    return TypeTraits<KIND>::isFixedWidth;
   }
 
   bool isOrderable() const override {
@@ -442,6 +484,16 @@ class TypeBase : public Type {
   std::span<const TypeParameter> parameters() const override {
     return {};
   }
+
+ protected:
+  // For complex types, whose children decide 'containsUnknown'.
+  constexpr explicit TypeBase(bool containsUnknown)
+      : Type{
+            KIND,
+            false,
+            TypeTraits<KIND>::isPrimitiveType,
+            TypeTraits<KIND>::isFixedWidth,
+            containsUnknown} {}
 };
 
 template <TypeKind KIND>
@@ -507,6 +559,9 @@ class ScalarType : public CanProvideCustomComparisonType<KIND> {
   // TODO: This and all similar functions should be constexpr starting from
   // C++23. In such case similar places but with type parameters can be
   // constexpr too.
+  //
+  // Types derived from a scalar type (DATE, JSON, DECIMAL, ...) delete
+  // create(); inherited, it would return this base type. Use their get().
   static std::shared_ptr<const ScalarType<KIND>> create() {
     static constexpr ScalarType<KIND> kInstance;
     return {std::shared_ptr<const ScalarType<KIND>>{}, &kInstance};
@@ -529,6 +584,8 @@ TypePtr DECIMAL(uint8_t precision, uint8_t scale);
 template <TypeKind KIND>
 class DecimalType : public ScalarType<KIND> {
  public:
+  static std::shared_ptr<const DecimalType> create() = delete;
+
   static_assert(KIND == TypeKind::BIGINT || KIND == TypeKind::HUGEINT);
   static constexpr uint8_t kMaxPrecision = KIND == TypeKind::BIGINT ? 18 : 38;
   static constexpr uint8_t kMinPrecision = KIND == TypeKind::BIGINT ? 1 : 19;
@@ -688,12 +745,16 @@ FOLLY_ALWAYS_INLINE const LongDecimalType& Type::asLongDecimal() const {
   return dynamic_cast<const LongDecimalType&>(*this);
 }
 
+// dynamic_cast is expensive on hot paths such as Presto serialization.
+// Checking kind_ first skips it for every type that cannot be a decimal.
 FOLLY_ALWAYS_INLINE bool Type::isShortDecimal() const {
-  return dynamic_cast<const ShortDecimalType*>(this) != nullptr;
+  return kind_ == TypeKind::BIGINT &&
+      dynamic_cast<const ShortDecimalType*>(this) != nullptr;
 }
 
 FOLLY_ALWAYS_INLINE bool Type::isLongDecimal() const {
-  return dynamic_cast<const LongDecimalType*>(this) != nullptr;
+  return kind_ == TypeKind::HUGEINT &&
+      dynamic_cast<const LongDecimalType*>(this) != nullptr;
 }
 
 FOLLY_ALWAYS_INLINE bool Type::isDecimal() const {
@@ -950,6 +1011,35 @@ class RowType : public TypeBase<TypeKind::ROW> {
   std::shared_ptr<const RowType> unionWith(
       const std::shared_ptr<const RowType>& other) const;
 
+  /// The overloads below return the children of 'this' followed by the
+  /// specified fields. They take the same arguments as the ROW() functions
+  /// and avoid building a temporary RowType.
+
+  /// 'names' and 'types' must have the same size.
+  /// {a, b}->unionWith({c, d}, {INTEGER(), VARCHAR()}) => {a, b, c, d}.
+  std::shared_ptr<const RowType> unionWith(
+      const std::vector<std::string>& names,
+      const std::vector<TypePtr>& types) const;
+
+  /// Fields that share a type.
+  /// {a, b}->unionWith({c, d}, BOOLEAN()) => {a, b, c, d}.
+  std::shared_ptr<const RowType> unionWith(
+      const std::vector<std::string>& names,
+      const TypePtr& type) const;
+
+  std::shared_ptr<const RowType> unionWith(
+      std::initializer_list<std::string_view> names,
+      const TypePtr& type) const;
+
+  /// {a, b}->unionWith({{"c", BIGINT()}, {"d", VARCHAR()}}) => {a, b, c, d}.
+  std::shared_ptr<const RowType> unionWith(
+      std::initializer_list<std::pair<std::string_view, TypePtr>> pairs) const;
+
+  /// {a, b}->unionWith("c", BIGINT()) => {a, b, c}.
+  std::shared_ptr<const RowType> unionWith(
+      std::string_view name,
+      const TypePtr& type) const;
+
   folly::dynamic serialize() const override;
 
   const std::vector<std::string>& names() const {
@@ -1172,6 +1262,8 @@ using VarbinaryType = ScalarType<TypeKind::VARBINARY>;
 // Timestamp type in UTC that is not subject to session timezone adjustment.
 class TimestampUtcType final : public TimestampType {
  public:
+  static std::shared_ptr<const TimestampUtcType> create() = delete;
+
   static std::shared_ptr<const TimestampUtcType> get() {
     VELOX_CONSTEXPR_SINGLETON TimestampUtcType kInstance;
     return {std::shared_ptr<const TimestampUtcType>{}, &kInstance};
@@ -1200,6 +1292,40 @@ class TimestampUtcType final : public TimestampType {
   constexpr TimestampUtcType() = default;
 };
 
+/// A local vector index (see common::vectorindex::LocalVectorIndex), stored as
+/// VARBINARY.
+class VectorIndexType final : public VarbinaryType {
+ public:
+  static std::shared_ptr<const VectorIndexType> create() = delete;
+
+  static std::shared_ptr<const VectorIndexType> get() {
+    VELOX_CONSTEXPR_SINGLETON VectorIndexType kInstance;
+    return {std::shared_ptr<const VectorIndexType>{}, &kInstance};
+  }
+
+  const char* name() const override {
+    return "VECTOR_INDEX";
+  }
+
+  bool equivalent(const Type& other) const override {
+    // Pointer comparison works since this type is a singleton.
+    return this == &other;
+  }
+
+  std::string toString() const override {
+    return name();
+  }
+
+  folly::dynamic serialize() const override;
+
+  static TypePtr deserialize(const folly::dynamic& /*obj*/) {
+    return VectorIndexType::get();
+  }
+
+ protected:
+  constexpr VectorIndexType() = default;
+};
+
 constexpr long kMillisInSecond = 1000;
 constexpr long kMillisInMinute = 60 * kMillisInSecond;
 constexpr long kMillisInHour = 60 * kMillisInMinute;
@@ -1210,6 +1336,8 @@ class IntervalDayTimeType final : public BigintType {
   IntervalDayTimeType() = default;
 
  public:
+  static std::shared_ptr<const IntervalDayTimeType> create() = delete;
+
   static std::shared_ptr<const IntervalDayTimeType> get() {
     VELOX_CONSTEXPR_SINGLETON IntervalDayTimeType kInstance;
     return {std::shared_ptr<const IntervalDayTimeType>{}, &kInstance};
@@ -1255,6 +1383,8 @@ class IntervalYearMonthType final : public IntegerType {
   IntervalYearMonthType() = default;
 
  public:
+  static std::shared_ptr<const IntervalYearMonthType> create() = delete;
+
   static std::shared_ptr<const IntervalYearMonthType> get() {
     VELOX_CONSTEXPR_SINGLETON IntervalYearMonthType kInstance;
     return {std::shared_ptr<const IntervalYearMonthType>{}, &kInstance};
@@ -1298,6 +1428,8 @@ class DateType final : public IntegerType {
   DateType() = default;
 
  public:
+  static std::shared_ptr<const DateType> create() = delete;
+
   static std::shared_ptr<const DateType> get() {
     VELOX_CONSTEXPR_SINGLETON DateType kInstance;
     return {std::shared_ptr<const DateType>{}, &kInstance};
@@ -1359,6 +1491,8 @@ VELOX_DECLARE_ENUM_NAME(TimePrecision);
 template <TimePrecision kPrecision, bool kLocalTime>
 class TimeType : public BigintType {
  public:
+  static std::shared_ptr<const TimeType> create() = delete;
+
   std::string toString() const override {
     return name();
   }
@@ -2039,6 +2173,8 @@ VELOX_SCALAR_ACCESSOR(VARBINARY);
 
 TypePtr TIMESTAMP_UTC();
 
+TypePtr VECTOR_INDEX();
+
 TypePtr UNKNOWN();
 
 template <TypeKind KIND>
@@ -2385,43 +2521,6 @@ struct hasher<::facebook::velox::UnknownValue> {
   size_t operator()(const ::facebook::velox::UnknownValue /* value */) const {
     return 0;
   }
-};
-
-// Helper functions to allow TypeKind and some common variations to be
-// transparently used by folly::sformat.
-//
-// e.g: folly::sformat("type: {}", typeKind);
-template <>
-class FormatValue<facebook::velox::TypeKind> {
- public:
-  explicit FormatValue(const facebook::velox::TypeKind& type) : type_(type) {}
-
-  template <typename FormatCallback>
-  void format(FormatArg& arg, FormatCallback& cb) const {
-    return format_value::formatString(
-        facebook::velox::TypeKindName::toName(type_), arg, cb);
-  }
-
- private:
-  facebook::velox::TypeKind type_;
-};
-
-/// Prints all types derived from `velox::Type`.
-template <typename T>
-class FormatValue<
-    std::shared_ptr<T>,
-    typename std::enable_if_t<std::is_base_of_v<facebook::velox::Type, T>>> {
- public:
-  explicit FormatValue(const std::shared_ptr<const facebook::velox::Type>& type)
-      : type_(type) {}
-
-  template <typename FormatCallback>
-  void format(FormatArg& arg, FormatCallback& cb) const {
-    return format_value::formatString(type_->toString(), arg, cb);
-  }
-
- private:
-  std::shared_ptr<const facebook::velox::Type> type_;
 };
 
 } // namespace folly

@@ -37,9 +37,13 @@ Array Functions
 
 .. spark:function:: array_contains(array(E), value) -> boolean
 
-    Returns true if the array contains the value. ::
+    Returns true if the array contains the value. Returns NULL if the array or the value is NULL,
+    or if no element matches and the array has a NULL element. Returns false otherwise.
+    NULL values nested in elements of complex types are compared as values, i.e. NULL equals NULL. ::
 
         SELECT array_contains(array(1, 2, 3), 2); -- true
+        SELECT array_contains(array(1, NULL, 3), 2); -- NULL
+        SELECT array_contains(array(array(1, NULL)), array(1, NULL)); -- true
 
 .. spark:function:: array_distinct(array(E)) -> array(E)
 
@@ -62,10 +66,14 @@ Array Functions
 .. spark:function:: array_insert(array(E), pos, E, legacyNegativeIndex) -> array(E)
 
     Places new element into index ``pos`` of the input ``array``. Returns NULL if the input ``array`` or
-    ``pos`` is NULL. Array indices are 1-based and exception is thrown when ``pos`` is 0. The maximum
-    negative index is -1. When ``legacyNegativeIndex`` is true, -1 points to the last but one position.
-    Otherwise, -1 points to the last position. Index above array size appends the array or prepends the
-    array if index is negative, with 'null' elements. ::
+    ``pos`` is NULL. Array indices are 1-based and exception is thrown when ``pos`` is 0, with the error
+    code ``SPARK:INVALID_INDEX_OF_ZERO``. The maximum negative index is -1. When ``legacyNegativeIndex``
+    is true, -1 points to the last but one position. Otherwise, -1 points to the last position. Index
+    above array size appends the array or prepends the array if index is negative, with 'null' elements.
+    ``legacyNegativeIndex`` must be constant.
+    Throws an error when the result array has more than 10000 elements. The error code is
+    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION`` when the size is also above Spark's limit of
+    2147483632 (INT_MAX - 15) elements. ::
 
         SELECT array_insert(NULL, 1, 0, false); -- NULL
         SELECT array_insert(NULL, 1, 0, true); -- NULL
@@ -148,13 +156,15 @@ Array Functions
 
     Remove all elements that equal ``element`` from array ``x``. Returns NULL as result if ``element`` is NULL.
     If array ``x`` is empty array, returns empty array. If all elements in array ``x`` are NULL but ``element`` is not NULL,
-    returns array ``x``. ::
+    returns array ``x``.
+    NULL values nested in elements of complex types are compared as values, i.e. NULL equals NULL. ::
 
         SELECT array_remove(array(1, 2, 3), 3); -- [1, 2]
         SELECT array_remove(array(2, 1, NULL), 1); -- [2, NULL]
         SELECT array_remove(array(1, 2, NULL), NULL); -- NULL
         SELECT array_remove(array(), 1); -- []
         SELECT array_remove(array(NULL, NULL), -1); -- [NULL, NULL]
+        SELECT array_remove(array(array(1, NULL), array(1, 2)), array(1, NULL)); -- [[1, 2]]
 
 .. spark:function:: array_repeat(element, count) -> array(E)
 
@@ -211,7 +221,7 @@ Array Functions
         SELECT array_union(array(1, 2, float('nan')), array(1, 3, float('nan'))); -- [1, 2, NaN, 3]
         SELECT array_union(array(array(1)), array(array(null))); -- [[1], [null]]
 
-.. spark::function:: arrays_zip(array(T), array(U),..) -> array(row(T,U, ...))
+.. spark:function:: arrays_zip(array(T), array(U),..) -> array(row(T,U, ...))
 
     Returns the merge of the given arrays, element-wise into a single array of rows.
     The M-th element of the N-th argument will be the N-th field of the M-th output element.
@@ -219,11 +229,16 @@ Array Functions
 
         SELECT arrays_zip(ARRAY[1, 2], ARRAY['1b', null, '3b']); -- [ROW(1, '1b'), ROW(2, null), ROW(null, '3b')]
 
+.. spark:function:: cardinality(array(E), legacySizeOfNull) -> integer (ANSI compliant)
+
+    This is an alias for :spark:func:`size`.
+
 .. spark:function:: concat(array1, array2, ..., arrayN) -> array
 
     Concatenates the arrays ``array1``, ``array2``, ..., ``arrayN``. All parameters have the same type.
     This function provides the same functionality as the SQL-standard concatenation operator (``||``).
-    Fails if the result array size exceeds INT_MAX - 15. ::
+    Fails if the result array has more than 2147483632 (INT_MAX - 15) elements, with the error code
+    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``. ::
 
         SELECT concat(array(1, 2, 3), array(4, 5), array(6)); -- [1, 2, 3, 4, 5, 6]
         SELECT concat(array(1, 2, 3), null); -- NULL
@@ -250,7 +265,9 @@ Array Functions
 .. spark:function:: flatten(array(array(E))) -> array(E)
 
     Transforms an array of arrays into a single array.
-    Returns NULL if the input is NULL or any of the nested arrays is NULL. ::
+    Returns NULL if the input is NULL or any of the nested arrays is NULL.
+    Fails if the result array has more than 2147483632 (INT_MAX - 15) elements, with the error code
+    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``. ::
 
         SELECT flatten(array(array(1, 2), array(3, 4))); -- [1, 2, 3, 4]
         SELECT flatten(array(array(1, 2), array(3, NULL))); -- [1, 2, 3, NULL]
@@ -277,10 +294,30 @@ Array Functions
         SELECT get(array(1, 2, 3), NULL); -- NULL
         SELECT get(array(1, 2, NULL), 2); -- NULL
 
+.. spark:function:: get_array_item(array(E), index) -> E
+
+    Returns an element of the array at the specified 0-based ``index``.
+    ``index`` must be of an integral type. Corresponds to Spark's
+    ``array[index]``: when ``index`` is negative or points outside of the array
+    boundaries, returns NULL, or throws an error if Spark ANSI mode is enabled
+    (``spark.ansi_enabled``). Spark's ``get(array, index)`` never throws and
+    corresponds to :spark:func:`get`. ::
+
+        SELECT get_array_item(array(1, 2, 3), 0); -- 1
+        SELECT get_array_item(array(1, 2, 3), 3); -- NULL, or error in ANSI mode
+        SELECT get_array_item(array(1, 2, 3), -1); -- NULL, or error in ANSI mode
+        SELECT get_array_item(array(1, 2, 3), NULL); -- NULL
+        SELECT get_array_item(array(1, 2, NULL), 2); -- NULL
+
 .. spark:function:: in(value, array(E)) -> boolean
 
     Returns true if value matches at least one of the elements of the array.
-    Supports BOOLEAN, REAL, DOUBLE, BIGINT, VARCHAR, TIMESTAMP, DATE, DECIMAL input types.
+    Supports BOOLEAN, REAL, DOUBLE, BIGINT, VARCHAR, TIMESTAMP, TIMESTAMP_UTC, DATE,
+    DECIMAL input types. The array must be constant.
+
+.. spark:function:: reduce(array(E), start, merge, finish) -> array(E)
+
+    This is an alias for :spark:func:`aggregate`.
 
 .. spark:function:: sequence(start, stop) -> array(T)
                     sequence(start, stop, step) -> array(T)
@@ -291,11 +328,23 @@ Array Functions
     Supports tinyint, smallint, integer, and bigint types for start, stop, and
     step, preserving the input type in the result array. Also supports date
     inputs with day-to-second or year-to-month interval step, and timestamp
-    inputs with interval step. ::
+    inputs with interval step.
+
+    Throws an error with the error code ``SPARK:_LEGACY_ERROR_TEMP_3243`` if
+    ``step`` does not lead from ``start`` to ``stop``, including a ``step`` of
+    0 when ``start != stop``. Throws an error without an error code if ``step``
+    is 0 and ``start == stop``, for which Spark returns ``[start]``. Throws an
+    error with the error code ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER``
+    if the result has more than 2147483632 (INT_MAX - 15) elements, Spark's
+    limit. Throws an error without an error code if the result has more
+    elements than ``max_elements_size_in_repeat_and_sequence`` but no more than
+    Spark's limit. ::
 
         SELECT sequence(1, 5); -- [1, 2, 3, 4, 5]
         SELECT sequence(5, 1); -- [5, 4, 3, 2, 1]
         SELECT sequence(1, 10, 3); -- [1, 4, 7, 10]
+        SELECT sequence(1, 5, 0); -- error: Illegal sequence boundaries: 1 to 5 by 0
+        SELECT sequence(5, 5, 0); -- error: step must not be zero
 
 .. spark:function:: shuffle(array(E), seed) -> array(E)
 
@@ -325,14 +374,15 @@ Array Functions
     Returns a subarray starting at 1-based index ``start`` or from end if negative, with ``length`` elements.
     Returns elements between ``start`` and the end of the array if ``start + length`` is outside of the array.
     Returns empty array if ``start`` point outside of the array or ``length`` is 0.
-    Throws exception if ``start`` is 0 or ``length`` is negative. ::
+    Throws an error with the error code ``SPARK:INVALID_PARAMETER_VALUE.START`` if ``start`` is 0.
+    Throws an error with the error code ``SPARK:INVALID_PARAMETER_VALUE.LENGTH`` if ``length`` is negative. ::
 
         SELECT slice(array(1, 2, 3, 4), 2, 2); -- [2, 3]
         SELECT slice(array(1, 2, 3, 4), -2, 2); -- [3, 4]
         SELECT slice(array(1, 2, 3, 4), 5, 1); -- []
         SELECT slice(array(1, 2, 3, 4), 2, 5); -- [2, 3, 4]
         SELECT slice(array(1, 2, 3, 4), 2, 0); -- []
-        SELECT slice(array(1, 2, 3, 4), 1, -1); -- error: The value of length argument of slice() function should not be negative
+        SELECT slice(array(1, 2, 3, 4), 1, -1); -- error: The value of length argument of slice() function should not be negative, but got -1
         SELECT slice(array(1, 2, 3, 4), 0, 1); -- error: SQL array indices start at 1
 
 .. spark:function:: sort_array(array(E)) -> array(E)

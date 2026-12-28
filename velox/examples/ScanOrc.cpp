@@ -53,7 +53,8 @@ int main(int argc, char** argv) {
   std::string filePath{argv[1]};
   auto dataIoStats = std::make_shared<io::IoStatistics>();
   auto metadataIoStats = std::make_shared<io::IoStatistics>();
-  dwio::common::ReaderOptions readerOpts(pool.get());
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  dwio::common::ReaderOptions readerOpts(pool.get(), scanSpec);
   readerOpts.setDataIoStats(dataIoStats);
   readerOpts.setMetadataIoStats(metadataIoStats);
   // To make DwrfReader reads ORC file, setFileFormat to FileFormat::ORC
@@ -62,14 +63,13 @@ int main(int argc, char** argv) {
                     ->createReader(
                         std::make_unique<BufferedInput>(
                             std::make_shared<LocalReadFile>(filePath),
-                            readerOpts.memoryPool()),
+                            FileIoContext{.pool = &readerOpts.memoryPool()}),
                         readerOpts);
 
-  auto scanSpec = ScanSpec::allFieldsRoot(*reader->rowType());
-  RowReaderOptions rowReaderOptions;
-  rowReaderOptions.setScanSpec(scanSpec);
-  auto rowReader = reader->createRowReader(rowReaderOptions);
+  scanSpec->addAllChildFields(*reader->rowType());
   VectorPtr batch = BaseVector::create(reader->rowType(), 0, pool.get());
+  RowReaderOptions rowReaderOptions;
+  auto rowReader = reader->createRowReader(rowReaderOptions);
   while (rowReader->next(500, batch)) {
     auto rowVector = batch->as<RowVector>();
     for (vector_size_t i = 0; i < rowVector->size(); ++i) {

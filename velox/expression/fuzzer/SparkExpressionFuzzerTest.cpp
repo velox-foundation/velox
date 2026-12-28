@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "velox/exec/fuzzer/ReferenceQueryRunner.h"
+#include "velox/expression/fuzzer/ArgValuesGenerators.h"
 #include "velox/expression/fuzzer/FuzzerRunner.h"
 #include "velox/expression/fuzzer/SparkSpecialFormSignatureGenerator.h"
 #include "velox/functions/prestosql/fuzzer/FloorCeilRoundArgTypesGenerator.h"
@@ -45,7 +46,9 @@ DEFINE_int64(
     "Initial seed for random number generator "
     "(use it to reproduce previous results).");
 
+using facebook::velox::fuzzer::ArgValuesGenerator;
 using facebook::velox::fuzzer::FuzzerRunner;
+using facebook::velox::fuzzer::LevenshteinArgValuesGenerator;
 
 int main(int argc, char** argv) {
   facebook::velox::functions::sparksql::registerFunctions("");
@@ -76,9 +79,28 @@ int main(int argc, char** argv) {
       // from_unixtime throws VeloxRuntimeError when the timestamp is out of the
       // supported range.
       "from_unixtime",
-      // timestamp_millis(bigint) can generate timestamps out of the supported
-      // range that make other functions throw VeloxRuntimeErrors.
-      "timestamp_millis(bigint) -> timestamp",
+      // Aliases run the same code as the functions they alias.
+      "cardinality",
+      "ceiling",
+      "char",
+      "char_length",
+      "character_length",
+      "date_diff",
+      "dateadd",
+      "getbit",
+      "lcase",
+      "len",
+      "mod",
+      "negative",
+      "position",
+      "pow",
+      "reduce",
+      "regexp",
+      "regexp_like",
+      "sha",
+      "signum",
+      "substr",
+      "ucase",
   };
 
   // Required by spark_partition_id function.
@@ -129,6 +151,10 @@ int main(int argc, char** argv) {
           {"try_make_timestamp_ntz",
            std::make_shared<MakeTimestampArgTypesGenerator>()}};
 
+  std::unordered_map<std::string, std::shared_ptr<ArgValuesGenerator>>
+      argValuesGenerators = {
+          {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()}};
+
   std::shared_ptr<ReferenceQueryRunner> referenceQueryRunner{nullptr};
   return FuzzerRunner::run(
       FLAGS_seed,
@@ -136,7 +162,7 @@ int main(int argc, char** argv) {
       {{}},
       queryConfigs,
       argTypesGenerators,
-      {{}},
+      argValuesGenerators,
       referenceQueryRunner,
       std::make_shared<
           facebook::velox::fuzzer::SparkSpecialFormSignatureGenerator>());

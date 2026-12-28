@@ -17,10 +17,13 @@
 #pragma once
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Macros.h"
+#include "velox/common/base/Padded.h"
 
 #include <folly/CPortability.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +32,10 @@
 
 #ifdef __BMI2__
 #include <x86intrin.h>
+#endif
+
+#ifdef __CUDACC__
+#include <cuda/std/bit>
 #endif
 
 // Remove once we upgrade folly.
@@ -124,8 +131,13 @@ inline void negate(uint64_t* bits, int32_t size) {
 }
 
 template <typename T, typename U>
-constexpr inline T roundUp(T value, U factor) {
+VELOX_GPU_COMPATIBLE constexpr inline T roundUp(T value, U factor) {
   return (value + (factor - 1)) / factor * factor;
+}
+
+template <typename T, typename U>
+VELOX_GPU_COMPATIBLE constexpr inline T roundDown(T value, U factor) {
+  return value / factor * factor;
 }
 
 template <typename T, typename U>
@@ -133,11 +145,11 @@ constexpr inline T divRoundUp(T value, U factor) {
   return (value + (factor - 1)) / factor;
 }
 
-constexpr inline uint64_t lowMask(int32_t bits) {
+VELOX_GPU_COMPATIBLE constexpr inline uint64_t lowMask(int32_t bits) {
   return bits >= 64 ? ~uint64_t{0} : (1ULL << bits) - 1;
 }
 
-constexpr inline uint64_t highMask(int32_t bits) {
+VELOX_GPU_COMPATIBLE constexpr inline uint64_t highMask(int32_t bits) {
   return lowMask(bits) << (64 - bits);
 }
 
@@ -150,7 +162,7 @@ constexpr inline uint64_t nwords(uint64_t bits) {
 }
 
 inline int32_t getAndClearLastSetBit(uint16_t& bits) {
-  int32_t trailingZeros = __builtin_ctz(bits);
+  int32_t trailingZeros = std::countr_zero(bits);
   // erase last non-zero bit
   bits &= bits - 1;
   return trailingZeros;
@@ -190,8 +202,8 @@ inline bool testWords(
       return false;
     }
   }
-  for (int32_t i = firstWord; i + 64 <= lastWord; i += 64) {
-    if (!fullWordFunc(i / 64)) {
+  for (int32_t word = firstWord / 64; word < lastWord / 64; ++word) {
+    if (!fullWordFunc(word)) {
       return false;
     }
   }
@@ -212,8 +224,13 @@ inline bool testWords(
  * @param fullWordFunc function to invoke for a full word;
  *  takes index of the word
  */
+// nvcc checks the callables against the device even for a host caller, so in a
+// CUDA translation unit a host lambda passed here must be implicitly constexpr
+// and the unit built with --expt-relaxed-constexpr. Do not silence that check
+// with nv_exec_check_disable: it would also accept a device caller passing a
+// host-only callable, which nvcc then miscompiles.
 template <typename PartialWordFunc, typename FullWordFunc>
-inline void forEachWord(
+VELOX_GPU_COMPATIBLE inline void forEachWord(
     int32_t begin,
     int32_t end,
     PartialWordFunc partialWordFunc,
@@ -231,8 +248,10 @@ inline void forEachWord(
   if (begin != firstWord) {
     partialWordFunc(begin / 64, highMask(firstWord - begin));
   }
-  for (int32_t i = firstWord; i + 64 <= lastWord; i += 64) {
-    fullWordFunc(i / 64);
+  // Counts word indices so that compilers see consecutive words and emit
+  // memset or vector loads and stores.
+  for (int32_t word = firstWord / 64; word < lastWord / 64; ++word) {
+    fullWordFunc(word);
   }
   if (end != lastWord) {
     partialWordFunc(lastWord / 64, lowMask(end - lastWord));
@@ -285,7 +304,7 @@ void forBatches(
     uint64_t active = bits[index] & mask;
     int32_t first = 0;
     while (active) {
-      int32_t skip = (__builtin_ctzll(active) / kWidth) * kWidth;
+      int32_t skip = (std::countr_zero(active) / kWidth) * kWidth;
       active >>= skip;
       first += skip;
       auto selected = active & unitMask;
@@ -355,17 +374,30 @@ inline void fillBits(uint64_t* bits, int32_t begin, int32_t end, bool value) {
       [bits, value](int32_t idx) { bits[idx] = value ? -1 : 0; });
 }
 
-inline int32_t countBits(const uint64_t* bits, int32_t begin, int32_t end) {
+namespace detail {
+// Returns the number of set bits in 'word'. Device code must not call
+// std::popcount: for a 64-bit word it calls a builtin that nvcc lacks on the
+// device, and under --expt-relaxed-constexpr the kernel then computes a wrong
+// count with no diagnostic.
+VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int popcount(uint64_t word) {
+#ifdef __CUDA_ARCH__
+  return cuda::std::popcount(word);
+#else
+  return std::popcount(word);
+#endif
+}
+} // namespace detail
+
+VELOX_GPU_COMPATIBLE inline int32_t
+countBits(const uint64_t* bits, int32_t begin, int32_t end) {
   int32_t count = 0;
   forEachWord(
       begin,
       end,
       [&count, bits](int32_t idx, uint64_t mask) {
-        count += __builtin_popcountll(bits[idx] & mask);
+        count += detail::popcount(bits[idx] & mask);
       },
-      [&count, bits](int32_t idx) {
-        count += __builtin_popcountll(bits[idx]);
-      });
+      [&count, bits](int32_t idx) { count += detail::popcount(bits[idx]); });
   return count;
 }
 
@@ -408,7 +440,7 @@ inline int32_t findFirstBit(const uint64_t* bits, int32_t begin, int32_t end) {
       [bits, &found](int32_t idx, uint64_t mask) {
         uint64_t word = bits[idx] & mask;
         if (word) {
-          found = idx * 64 + __builtin_ctzll(word);
+          found = idx * 64 + std::countr_zero(word);
           return false;
         }
         return true;
@@ -416,7 +448,7 @@ inline int32_t findFirstBit(const uint64_t* bits, int32_t begin, int32_t end) {
       [bits, &found](int32_t idx) {
         uint64_t word = bits[idx];
         if (word) {
-          found = idx * 64 + __builtin_ctzll(word);
+          found = idx * 64 + std::countr_zero(word);
           return false;
         }
         return true;
@@ -450,7 +482,7 @@ void forEachBit(
           return;
         }
         while (word) {
-          func(idx * 64 + __builtin_ctzll(word));
+          func(idx * 64 + std::countr_zero(word));
           word &= word - 1;
         }
       },
@@ -464,7 +496,7 @@ void forEachBit(
           }
         } else {
           while (word) {
-            func(idx * 64 + __builtin_ctzll(word));
+            func(idx * 64 + std::countr_zero(word));
             word &= word - 1;
           }
         }
@@ -515,7 +547,7 @@ bool testBits(
           return true;
         }
         while (word) {
-          if (!func(idx * 64 + __builtin_ctzll(word))) {
+          if (!func(idx * 64 + std::countr_zero(word))) {
             return false;
           }
           word &= word - 1;
@@ -528,7 +560,7 @@ bool testBits(
           return true;
         }
         while (word) {
-          if (!func(idx * 64 + __builtin_ctzll(word))) {
+          if (!func(idx * 64 + std::countr_zero(word))) {
             return false;
           }
           word &= word - 1;
@@ -563,7 +595,7 @@ inline int32_t findLastBit(
       [bits, &found, value](int32_t idx, uint64_t mask) {
         uint64_t word = (value ? bits[idx] : ~bits[idx]) & mask;
         if (word) {
-          found = idx * 64 + 63 - __builtin_clzll(word);
+          found = idx * 64 + static_cast<int32_t>(std::bit_width(word)) - 1;
           return false;
         }
         return true;
@@ -571,7 +603,7 @@ inline int32_t findLastBit(
       [bits, &found, value](int32_t idx) {
         uint64_t word = value ? bits[idx] : ~bits[idx];
         if (word) {
-          found = idx * 64 + 63 - __builtin_clzll(word);
+          found = idx * 64 + static_cast<int32_t>(std::bit_width(word)) - 1;
           return false;
         }
         return true;
@@ -734,32 +766,17 @@ bool inline hasIntersection(
 template <typename T = uint64_t>
 inline int32_t countLeadingZeros(T word) {
   static_assert(std::is_same_v<T, uint64_t> || std::is_same_v<T, __uint128_t>);
-  /// Built-in Function: int __builtin_clz (unsigned int x) returns the number
-  /// of leading 0-bits in x, starting at the most significant bit position. If
-  /// x is 0, the result is undefined.
-  if (word == 0) {
-    return sizeof(T) * 8;
-  }
-  if constexpr (std::is_same_v<T, uint64_t>) {
-    return __builtin_clzll(word);
-  } else {
-    uint64_t hi = word >> 64;
-    uint64_t lo = static_cast<uint64_t>(word);
-    return (hi == 0) ? 64 + __builtin_clzll(lo) : __builtin_clzll(hi);
-  }
+  return std::countl_zero(word);
 }
 
 inline uint64_t nextPowerOfTwo(uint64_t size) {
-  if (size == 0) {
+  // std::bit_ceil is undefined behavior for 0 or for inputs whose result
+  // would not fit in uint64_t (size > 2^63); return 0 for both, matching
+  // this function's historical behavior.
+  if (size == 0 || size > (uint64_t{1} << 63)) {
     return 0;
   }
-  uint32_t bits = 63 - countLeadingZeros(size);
-  uint64_t lower = 1ULL << bits;
-  // Size is a power of 2.
-  if (lower == size) {
-    return size;
-  }
-  return 2 * lower;
+  return std::bit_ceil(size);
 }
 
 constexpr bool isPowerOfTwo(uint64_t size) {
@@ -903,18 +920,20 @@ void copyBitsBackward(
 /// contiguous bits of source are scattered in place. The positions of 'target'
 /// where 'targetMask' is 0 are 0. A sample use case is reading a column of
 /// boolean with nulls. The booleans from the column get inserted into the
-/// places given by ones in the present bitmap. All source, target and mask bit
-/// arrays are accessed at 64 bit width and must have a minimum of 64 bits plus
-/// one addressable byte after the last bit. Using std::vector as a
-/// bit array without explicit padding, for example, can crash with
-/// access to unmapped address if the vector happens to border on
-/// unmapped memory.
+/// places given by ones in the present bitmap.
+///
+/// Alignment: 'targetMask' must be 8-byte aligned. 'source' and 'target' need
+/// not be on x86: they are read and written as uint64_t words at byte offsets,
+/// which other targets may require aligned.
+/// Padding: simd::kPadding bytes after each argument. 'source' and
+/// 'targetMask' are read, and 'target' is read and rewritten, 8 bytes at a
+/// time, up to 7 bytes past their last byte.
 void scatterBits(
     int32_t numSource,
     int32_t numTarget,
-    const char* source,
-    const uint64_t* targetMask,
-    char* target);
+    Padded<const char> source,
+    Padded<const uint64_t> targetMask,
+    Padded<char> target);
 
 /// Extract bits from integer 'a' at the corresponding bit locations specified
 /// by 'mask' to contiguous low bits in return value; the remaining upper bits
@@ -1024,7 +1043,7 @@ void storeBitsToByte(uint8_t bits, uint8_t* bytes, unsigned index) {
 /// Returns the number of bits required to store the value.
 /// For a value of 0, returns 1.
 inline int bitsRequired(uint64_t value) noexcept {
-  return 64 - __builtin_clzll(value | 1);
+  return static_cast<int>(std::bit_width(value | 1));
 }
 
 /// Packs bools into bitmap. bitmap must point to a region large enough.

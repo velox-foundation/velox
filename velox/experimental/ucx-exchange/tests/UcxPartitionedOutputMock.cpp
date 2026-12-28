@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 #include "velox/experimental/ucx-exchange/tests/UcxPartitionedOutputMock.h"
+
+#include <chrono>
+#include <thread>
+
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxQueues.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
@@ -36,6 +40,7 @@ UcxPartitionedOutputMock::UcxPartitionedOutputMock(
       tableGenerator_(tableGenerator) {}
 
 void UcxPartitionedOutputMock::run() {
+  stopRequested_ = false;
   threads_.clear();
   for (int32_t driver = 0; driver < numDrivers_; ++driver) {
     threads_.emplace_back(&UcxPartitionedOutputMock::publishDataChunks, this);
@@ -55,6 +60,9 @@ void UcxPartitionedOutputMock::publishDataChunks() {
   auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
   for (size_t partition = 0; partition < numPartitions_; ++partition) {
     for (uint32_t dataChunk = 0; dataChunk < numDataChunks_; ++dataChunk) {
+      if (stopRequested_) {
+        return;
+      }
       VLOG(3)
           << "In UcxPartitionedOutputMock::publishDataChunks writing to partition "
           << partition << " chunk " << dataChunk;
@@ -77,6 +85,18 @@ void UcxPartitionedOutputMock::publishDataChunks() {
       stream.sync();
       queueManager_->enqueue(
           taskId_, partition, std::move(packedCols), numRowsPerChunk_);
+      // Blocks while the task's queue is over capacity, as UcxPartitionedOutput
+      // does after a flush. Polls the future, so that requestStop() ends the
+      // wait as well.
+      ContinueFuture future;
+      if (queueManager_->checkBlocked(taskId_, &future)) {
+        while (!future.isReady()) {
+          if (stopRequested_) {
+            return;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
     }
   }
   // tell the queue manager that we are done.

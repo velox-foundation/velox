@@ -189,13 +189,15 @@ columns support filter pushdown (e.g. which columns come unmodified from an
 operator which accepts dynamic filters) and generates filters only for such
 columns.
 
-In cases when the join has a single join key and no dependent columns and all
-join key values on the build side are unique it is possible to replace the join
-completely with the pushed down filter. Velox detects such opportunities and
-turns the join into a no-op after pushing the filter down.
+In cases when an inner or left semi filter join has a single join key and no
+dependent columns and all join key values on the build side are unique it is
+possible to replace the join completely with the pushed down filter. Velox
+detects such opportunities and turns the join into a no-op after pushing the
+filter down. Other join types emit rows other than the matching probe rows, so
+they keep probing the hash table.
 
-Dynamic filter pushdown optimization is enabled for inner, left semi, right semi
-and right joins.
+Dynamic filter pushdown optimization is enabled for inner, left semi, counting
+left semi, right semi, right semi project, right anti and right joins.
 
 Broadcast Join
 ~~~~~~~~~~~~~~
@@ -342,10 +344,14 @@ Skipping Duplicate Keys
 ~~~~~~~~~~~~~~~~~~~~~~~
 
 When building a hash table for left semi or anti join, HashBuild operator skips
-entries with duplicate keys as these are not needed. This is achieved by
-configuring exec::HashTable to set the "allowDuplicates" flag to false. This
-optimization reduces memory usage of the hash table in case the build side
-contains duplicate join keys.
+entries with duplicate keys as these are not needed. This applies when the join
+has no filter. It also applies when the filter is deterministic and reads only
+probe-side columns. Such a filter gives the same result for every build row
+with the same key. Null-aware joins with a filter keep the duplicates. This is
+achieved by configuring exec::HashTable to set the "allowDuplicates" flag to
+false. This optimization reduces memory usage of the hash table in case the
+build side contains duplicate join keys. With a filter, it also reduces the
+number of build rows that the probe side evaluates the filter on.
 
 Counting Joins
 ~~~~~~~~~~~~~~
@@ -421,6 +427,12 @@ down.
 
 * maxSpillLevel - the max spill level that has been triggered with zero for the
   initial spill.
+
+HashProbe reports the time to extract the build-side columns it outputs as
+dictionaries (see ``hash_probe_dictionary_build_max_rows``).
+
+* buildVectorsExtractionWallNanos - wall time of extracting the build-side
+  columns, reported once per hash table by the HashProbe that extracts them
 
 TableScan operator reports the number of dynamic filters it received and passed
 to HiveConnector.

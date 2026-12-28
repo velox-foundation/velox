@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 #include "velox/expression/ExprRewriteRegistry.h"
+#include "velox/functions/lib/ArrayContains.h"
+#include "velox/functions/lib/ArrayRemove.h"
 #include "velox/functions/lib/ArrayRemoveNullFunction.h"
 #include "velox/functions/lib/ArrayShuffle.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
@@ -23,22 +25,47 @@
 #include "velox/functions/sparksql/ArrayAppend.h"
 #include "velox/functions/sparksql/ArrayConcat.h"
 #include "velox/functions/sparksql/ArrayFlattenFunction.h"
+#include "velox/functions/sparksql/ArrayGetFunction.h"
 #include "velox/functions/sparksql/ArrayInsert.h"
 #include "velox/functions/sparksql/ArrayMinMaxFunction.h"
 #include "velox/functions/sparksql/ArrayPrepend.h"
 #include "velox/functions/sparksql/ArraySort.h"
+#include "velox/functions/sparksql/ArraysOverlap.h"
 #include "velox/functions/sparksql/SimpleComparisonMatcher.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 
 namespace facebook::velox::functions {
+namespace {
+
+// Spark raises INVALID_PARAMETER_VALUE for a slice start of 0 and a negative
+// slice length, with or without ANSI mode.
+void throwSliceZeroStart() {
+  SPARK_USER_FAIL(kInvalidParameterValueStart, "SQL array indices start at 1");
+}
+
+void throwSliceNegativeLength(int64_t length) {
+  SPARK_USER_FAIL(
+      kInvalidParameterValueLength,
+      "The value of length argument of slice() function should not be "
+      "negative, but got {}",
+      length);
+}
+
+} // namespace
 
 // VELOX_REGISTER_VECTOR_FUNCTION must be invoked in the same namespace as the
 // vector function definition.
 // Higher order functions.
 void registerSparkArrayFunctions(const std::string& prefix) {
   VELOX_REGISTER_VECTOR_FUNCTION(udf_reduce, prefix + "aggregate");
+  VELOX_REGISTER_VECTOR_FUNCTION(udf_reduce, prefix + "reduce");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_constructor, prefix + "array");
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_array_contains, prefix + "array_contains");
+  // Spark compares nulls nested in complex types as values.
+  exec::registerVectorFunction(
+      prefix + "array_contains",
+      arrayContainsSignatures(),
+      makeArrayContains(/*throwOnNestedNull=*/false));
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_distinct, prefix + "array_distinct");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_except, prefix + "array_except");
   VELOX_REGISTER_VECTOR_FUNCTION(
@@ -114,9 +141,14 @@ inline void registerArrayMinMaxFunctions(const std::string& prefix) {
   registerArrayMinMaxFunctions<Orderable<T1>>(prefix);
 }
 
+// Spark compares nulls nested in complex types as values.
+template <typename T>
+using ArrayRemoveFunctionNestedNullAsValue =
+    ArrayRemoveFunction<T, /*throwOnNestedNull=*/false>;
+
 template <typename T>
 inline void registerArrayRemoveFunctions(const std::string& prefix) {
-  registerFunction<ArrayRemoveFunction, Array<T>, Array<T>, T>(
+  registerFunction<ArrayRemoveFunctionNestedNullAsValue, Array<T>, Array<T>, T>(
       {prefix + "array_remove"});
 }
 
@@ -209,6 +241,41 @@ inline void registerArrayCompactFunctions(const std::string& prefix) {
       Array<Varchar>>({prefix + "array_compact"});
 }
 
+template <typename T>
+inline void registerArraysOverlapFunction(const std::string& prefix) {
+  registerFunction<
+      ParameterBinder<ArraysOverlapFunction, T>,
+      bool,
+      Array<T>,
+      Array<T>>({prefix + "arrays_overlap"});
+}
+
+// One signature per element type that Spark compares with equals(), and a
+// generic one for structs and arrays, which Spark compares with an ordering.
+// Function resolution prefers the concrete signatures.
+inline void registerArraysOverlapFunctions(const std::string& prefix) {
+  registerArraysOverlapFunction<int8_t>(prefix);
+  registerArraysOverlapFunction<int16_t>(prefix);
+  registerArraysOverlapFunction<int32_t>(prefix);
+  registerArraysOverlapFunction<int64_t>(prefix);
+  registerArraysOverlapFunction<float>(prefix);
+  registerArraysOverlapFunction<double>(prefix);
+  registerArraysOverlapFunction<bool>(prefix);
+  registerArraysOverlapFunction<ShortDecimal<P1, S1>>(prefix);
+  registerArraysOverlapFunction<LongDecimal<P1, S1>>(prefix);
+  registerArraysOverlapFunction<Date>(prefix);
+  registerArraysOverlapFunction<Timestamp>(prefix);
+  registerArraysOverlapFunction<IntervalDayTime>(prefix);
+  registerArraysOverlapFunction<IntervalYearMonth>(prefix);
+  registerArraysOverlapFunction<Varchar>(prefix);
+  registerArraysOverlapFunction<Varbinary>(prefix);
+  registerFunction<
+      ArraysOverlapComplexFunction,
+      bool,
+      Array<Orderable<T1>>,
+      Array<Orderable<T1>>>({prefix + "arrays_overlap"});
+}
+
 void registerArrayFunctions(const std::string& prefix) {
   registerArrayConcatFunctions(prefix);
   registerArrayJoinFunctions(prefix);
@@ -248,8 +315,9 @@ void registerArrayFunctions(const std::string& prefix) {
       Array<Generic<T1>>,
       int32_t,
       Generic<T1>,
-      bool>({prefix + "array_insert"});
+      Constant<bool>>({prefix + "array_insert"});
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_get, prefix + "get");
+  registerGetArrayItemFunction(prefix + "get_array_item");
   exec::registerStatefulVectorFunction(
       prefix + "shuffle",
       arrayShuffleWithCustomSeedSignatures(),
@@ -260,7 +328,11 @@ void registerArrayFunctions(const std::string& prefix) {
             inputArgs, SparkQueryConfig{config}.partitionId());
       },
       getMetadataForArrayShuffle());
-  registerIntegerSliceFunction(prefix);
+  registerIntegerSliceFunction(
+      prefix,
+      /*defaultOwner=*/{},
+      {.zeroStart = throwSliceZeroStart,
+       .negativeLength = throwSliceNegativeLength});
   VELOX_REGISTER_VECTOR_FUNCTION(udf_spark_sequence, prefix + "sequence");
   registerFunction<
       ArrayAppendFunction,
@@ -269,6 +341,7 @@ void registerArrayFunctions(const std::string& prefix) {
       Generic<T1>>({prefix + "array_append"});
   registerArrayUnionFunctions(prefix);
   registerArrayCompactFunctions(prefix);
+  registerArraysOverlapFunctions(prefix);
 }
 
 } // namespace sparksql

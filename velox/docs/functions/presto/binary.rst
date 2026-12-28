@@ -22,6 +22,10 @@ Binary Functions
 
     Computes the FNV-1a 64-bit hash of ``binary``.
 
+.. function:: from_base32(string) -> varbinary
+
+    Decodes binary data from the base32 encoded ``string``.
+
 .. function:: from_base64(string) -> varbinary
 
     Decodes a Base64-encoded ``string`` back into its original binary form.
@@ -95,11 +99,9 @@ Binary Functions
     :noindex:
 
     Left pads ``binary`` to ``size`` bytes with ``padbinary``.
-    If ``size`` is less than the length of ``binary``, the result is
-    truncated to ``size`` characters. ``size`` must not be negative
+    If ``size`` is less than the length of ``binary``, the result is the first
+    ``size`` bytes of ``binary``. ``size`` must not be negative
     and ``padbinary`` must be non-empty. ``size`` has a maximum value of 1 MiB.
-    In the case of ``size`` being smaller than the length of ``binary``,
-    ``binary`` will be truncated from the right to fit the ``size``.
 
 .. function:: md5(binary) -> varbinary
 
@@ -114,11 +116,9 @@ Binary Functions
     :noindex:
 
     Right pads ``binary`` to ``size`` bytes with ``padbinary``.
-    If ``size`` is less than the length of ``binary``, the result is
-    truncated to ``size`` characters. ``size`` must not be negative
+    If ``size`` is less than the length of ``binary``, the result is the first
+    ``size`` bytes of ``binary``. ``size`` must not be negative
     and ``padbinary`` must be non-empty. ``size`` has a maximum value of 1 MiB.
-    In the case of ``size`` being smaller than the length of ``binary``,
-    ``binary`` will be truncated from the right to fit the ``size``.
 
 .. function:: sha1(binary) -> varbinary
 
@@ -139,6 +139,10 @@ Binary Functions
 .. function:: spooky_hash_v2_64(binary) -> varbinary
 
     Computes the 64-bit SpookyHashV2 hash of ``binary``.
+
+.. function:: to_base32(binary) -> varchar
+
+    Encodes ``binary`` into a base32 string representation.
 
 .. function:: to_base64(binary) -> varchar
 
