@@ -21,6 +21,7 @@
 #include "velox/exec/Driver.h"
 #include "velox/exec/Operator.h"
 #include "velox/experimental/wave/exec/WaveOperator.h"
+#include "velox/experimental/wave/exec/WaveTransport.h"
 
 DECLARE_int32(max_streams_per_driver);
 
@@ -196,12 +197,12 @@ class WaveDriver : public exec::SourceOperator {
 
   RowVectorPtr getOutput() override;
 
-  exec::BlockingReason isBlocked(ContinueFuture* future) override {
-    if (blockingFuture_.valid()) {
-      *future = std::move(blockingFuture_);
-      return blockingReason_;
-    }
-    return exec::BlockingReason::kNotBlocked;
+  exec::BlockingReason isBlocked(ContinueFuture* future) override;
+
+  /// Makes the batches of the last pipeline go to 'sink' in place of the
+  /// Velox operators after 'this'. See WaveSinkProvider.
+  void setOutputSink(std::unique_ptr<WaveOutputSink> sink) {
+    outputSink_ = std::move(sink);
   }
 
   bool isFinished() override {
@@ -270,6 +271,9 @@ class WaveDriver : public exec::SourceOperator {
   /// have to be at end before the aggregation is read.
   bool maybeWaitForPeers();
 
+  // Calls finish() of 'outputSink_' once.
+  void finishSink();
+
   // Runs the pipelines from the last continuable one. Returns a result batch
   // or nullptr if blocked or at end.
   RowVectorPtr advancePipelines();
@@ -336,7 +340,7 @@ class WaveDriver : public exec::SourceOperator {
   std::shared_ptr<WaveBarrier> barrier_;
 
   std::shared_ptr<GpuArena> arena_;
-  std::unique_ptr<GpuArena> deviceArena_;
+  std::shared_ptr<GpuArena> deviceArena_;
 
   // States of 'this' that are not shared with other WaveDrivers, e.g. a
   // partial group by. Destructed after the streams in 'pipelines_'.
@@ -349,6 +353,10 @@ class WaveDriver : public exec::SourceOperator {
   folly::stop_watch<std::chrono::milliseconds> getOutputWatch_;
   size_t getOutputTimeLimitMs_{0};
   bool finished_{false};
+
+  // Takes the batches of the last pipeline, if set.
+  std::unique_ptr<WaveOutputSink> outputSink_;
+  bool sinkFinished_{false};
 
   void incStats(WaveStats& stats) {
     waveStats_.add(stats);

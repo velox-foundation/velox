@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h> // @manual
 #include <fmt/format.h>
+#include <gflags/gflags.h>
 #include <filesystem>
 #include <fstream>
 
@@ -28,14 +29,19 @@
 #include "velox/dwio/parquet/reader/ParquetReader.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/dwio/parquet/writer/Writer.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/experimental/wave/dwio/parquet/ParquetDeviceRowGroup.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetSplitReader.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
 #include "velox/experimental/wave/exec/tests/utils/FileFormat.h"
+#include "velox/experimental/wave/exec/tests/utils/ReadRecorder.h"
 
+DECLARE_bool(wave_parquet_device_pages);
+DECLARE_double(wave_parquet_compact_fraction);
 DECLARE_int32(wave_max_reader_batch_rows);
 DECLARE_int32(wave_reader_rows_per_tb);
 
@@ -111,6 +117,14 @@ class ParquetScanTest : public HiveConnectorTestBase {
     dwio::common::WriterOptions options;
     options.memoryPool = rootPool_.get();
     options.compressionKind = config.compression;
+    // The device path rejects codecs that the device does not decompress.
+    // When the tests run with --wave_parquet_device_pages, the files of these
+    // codecs are written with zstd, so that the tests cover the device path.
+    if (remapHostCodecs_ && FLAGS_wave_parquet_device_pages &&
+        config.compression != common::CompressionKind_NONE &&
+        config.compression != common::CompressionKind_ZSTD) {
+      options.compressionKind = common::CompressionKind_ZSTD;
+    }
     options.flushPolicyFactory = []() {
       return std::make_unique<parquet::LambdaFlushPolicy>(
           parquet::DefaultFlushPolicy::kDefaultRowsInGroup,
@@ -277,9 +291,79 @@ class ParquetScanTest : public HiveConnectorTestBase {
     }
     return vectors;
   }
+  // Makes 3 vectors of 40 BIGINT columns.
+  std::vector<RowVectorPtr> makeWideVectors() {
+    constexpr int32_t kVectorSize = 2'500;
+    std::vector<RowVectorPtr> vectors;
+    for (auto i = 0; i < 3; ++i) {
+      std::vector<std::string> names;
+      std::vector<VectorPtr> columns;
+      for (auto column = 0; column < 40; ++column) {
+        names.push_back(fmt::format("c{}", column));
+        columns.push_back(makeFlatVector<int64_t>(kVectorSize, [&](auto j) {
+          return static_cast<int64_t>(
+              folly::hasher<int64_t>()((i * kVectorSize + j) * 40 + column));
+        }));
+      }
+      vectors.push_back(makeRowVector(names, columns));
+    }
+    return vectors;
+  }
+
+  // Scans some columns of 'split', a file of makeWideVectors() with 3 stripes,
+  // without a cache and checks the results and the reads of the file: columns
+  // that are next to each other share a read and the columns between those that
+  // are far apart are not read.
+  void expectCoalescedReads(
+      const std::shared_ptr<connector::ConnectorSplit>& split) {
+    constexpr int32_t kMaxGap = 4'096;
+    const auto type =
+        ROW({"c0", "c1", "c10", "c20", "c39"},
+            {BIGINT(), BIGINT(), BIGINT(), BIGINT(), BIGINT()});
+    wave::test::ReadRecorder recorder;
+    core::PlanNodeId scanId;
+    auto plan = PlanBuilder(pool_.get())
+                    .tableScan(type)
+                    .capturePlanNodeId(scanId)
+                    .planNode();
+    auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .queryCtx(
+                core::QueryCtx::create(
+                    executor_.get(), core::QueryConfig({}), {}, nullptr))
+            .connectorSessionProperty(
+                kHiveConnectorId,
+                connector::hive::HiveConfig::kMaxCoalescedDistanceSession,
+                fmt::format("{}B", kMaxGap))
+            .split(split)
+            .assertResults("SELECT c0, c1, c10, c20, c39 FROM tmp");
+    auto reads = recorder.reads();
+    // The read to the end of the file is for the footer.
+    std::erase_if(reads, [&](const auto& read) {
+      return read.end() == files_.back()->fileSize();
+    });
+    ASSERT_EQ(reads.size(), 3 * 4);
+    int64_t streamBytes = 0;
+    int64_t gapBytes = 0;
+    for (const auto& read : reads) {
+      streamBytes += read.streamBytes;
+      gapBytes += read.gapBytes;
+      EXPECT_LT(read.maxGap, kMaxGap);
+    }
+    const auto span =
+        static_cast<int64_t>(reads.back().end() - reads.front().offset);
+    EXPECT_LT(streamBytes + gapBytes, span / 4);
+    const auto planStats = exec::toPlanStats(task->taskStats());
+    const auto rawInputBytes = planStats.at(scanId).rawInputBytes;
+    EXPECT_GE(rawInputBytes, streamBytes);
+    LOG(INFO) << "raw input " << rawInputBytes << " streams " << streamBytes
+              << " gaps " << gapBytes << " span " << span;
+  }
 
   std::vector<RowVectorPtr> vectors_;
   std::vector<std::shared_ptr<common::testutil::TempFilePath>> files_;
+  // See writeFile().
+  bool remapHostCodecs_{true};
 };
 
 // Reads all scalar types over the writer options that change the pages:
@@ -896,16 +980,15 @@ TEST_F(ParquetScanTest, nanNotPruned) {
       makeFlatVector<int64_t>(expected), result->childAt(0));
 }
 
-// Reads uncompressed column chunks from the file directly to pinned memory
-// when the query has no cache, and compressed ones through a BufferedInput.
+// Reads the column chunks from the file directly to pinned memory when the
+// query has no cache, for all codecs.
 TEST_F(ParquetScanTest, readWithoutCache) {
   vectors_ = makeStructAndArrayVectors();
   createDuckDbTable(vectors_);
   const auto type = asRowType(vectors_[0]->type());
-  for (const auto& [config, direct] : std::vector<std::pair<WriteConfig, bool>>{
-           {WriteConfig{.pageSize = 4'096}, true},
-           {WriteConfig{.compression = common::CompressionKind_SNAPPY},
-            false}}) {
+  for (const auto& config :
+       {WriteConfig{.pageSize = 4'096},
+        WriteConfig{.compression = common::CompressionKind_SNAPPY}}) {
     SCOPED_TRACE(config.toString());
     auto split = writeFile(vectors_, config, 1);
     const auto before = wave::ParquetSplitReader::numDirectRowGroups();
@@ -920,10 +1003,115 @@ TEST_F(ParquetScanTest, readWithoutCache) {
                 executor_.get(), core::QueryConfig({}), {}, nullptr))
         .split(wave::test::copySplit(split))
         .assertResults("SELECT st.a, st.b, arr, aarr, rn FROM tmp");
-    EXPECT_EQ(
-        wave::ParquetSplitReader::numDirectRowGroups() - before,
-        direct ? 3 : 0);
+    EXPECT_EQ(wave::ParquetSplitReader::numDirectRowGroups() - before, 3);
   }
+}
+
+TEST_F(ParquetScanTest, coalescedReads) {
+  gflags::FlagSaver saver;
+  vectors_ = makeWideVectors();
+  createDuckDbTable(vectors_);
+  for (const auto compression :
+       {common::CompressionKind_NONE, common::CompressionKind_ZSTD}) {
+    writeFile(
+        vectors_,
+        {.dictionary = false, .pageSize = 4'096, .compression = compression},
+        1);
+    auto split = connector::hive::HiveConnectorSplitBuilder(
+                     fmt::format("faulty:{}", files_.back()->getPath()))
+                     .connectorId(kHiveConnectorId)
+                     .fileFormat(dwio::common::FileFormat::PARQUET)
+                     .build();
+    for (const bool onDevice : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{} {}", common::compressionKindToString(compression), onDevice));
+      FLAGS_wave_parquet_device_pages = onDevice;
+      expectCoalescedReads(wave::test::copySplit(split));
+    }
+  }
+}
+
+// Finds, decompresses and checks the pages of each row group on the device.
+// The struct has nulls, the strings are PLAIN, the arrays have repetition
+// levels in pages v1, and 'rn' is DELTA_BINARY_PACKED. Compressed row groups
+// keep or compact their copy on the device depending on the compact fraction.
+// Snappy row groups are rejected, since the device does not decompress them
+// and the host keeps no copy of the row group.
+TEST_F(ParquetScanTest, devicePages) {
+  gflags::FlagSaver saver;
+  FLAGS_wave_parquet_device_pages = true;
+  vectors_ = makeStructAndArrayVectors();
+  createDuckDbTable(vectors_);
+  const auto type = asRowType(vectors_[0]->type());
+  const std::unordered_map<std::string, parquet::arrow::Encoding::type>
+      encodings = {{"rn", parquet::arrow::Encoding::kDeltaBinaryPacked}};
+  struct Case {
+    WriteConfig config;
+    double compactFraction;
+    wave::DeviceStripePolicy policy;
+  };
+  const auto kUncompressed = wave::DeviceStripePolicy::kUncompressed;
+  const auto kKeepCopy = wave::DeviceStripePolicy::kKeepCopy;
+  const auto kCompact = wave::DeviceStripePolicy::kCompact;
+  for (const auto& [config, compactFraction, policy] : std::vector<Case>{
+           {{.dictionary = false,
+             .pageSize = 4'096,
+             .columnEncodings = encodings},
+            0.5,
+            kUncompressed},
+           {{.compression = common::CompressionKind_ZSTD}, 0.5, kCompact},
+           {{.dictionary = false,
+             .pageSize = 4'096,
+             .compression = common::CompressionKind_ZSTD,
+             .columnEncodings = encodings},
+            2.0,
+            kKeepCopy},
+           {{.dictionary = false,
+             .compression = common::CompressionKind_ZSTD,
+             .dataPageV2 = true},
+            0.5,
+            kCompact},
+       }) {
+    SCOPED_TRACE(fmt::format("{} {}", config.toString(), compactFraction));
+    FLAGS_wave_parquet_compact_fraction = compactFraction;
+    auto split = writeFile(vectors_, config, 1);
+    auto& stats = wave::parquetDeviceStats();
+    stats.clear();
+    assertQuery(
+        PlanBuilder(pool_.get())
+            .tableScan(type)
+            .project({"(st).a", "(st).b", "arr", "aarr", "rn"})
+            .planNode(),
+        split,
+        "SELECT st.a, st.b, arr, aarr, rn FROM tmp");
+    LOG(INFO) << stats.toString();
+    EXPECT_EQ(stats.numRowGroups, 3);
+    switch (policy) {
+      case wave::DeviceStripePolicy::kUncompressed:
+        EXPECT_EQ(stats.numUncompressed, 3);
+        EXPECT_EQ(stats.numZstdPages, 0);
+        break;
+      case wave::DeviceStripePolicy::kKeepCopy:
+        EXPECT_EQ(stats.numKeepCopy, 3);
+        EXPECT_GT(stats.numZstdPages, 0);
+        break;
+      case wave::DeviceStripePolicy::kCompact:
+        EXPECT_EQ(stats.numCompact, 3);
+        EXPECT_GT(stats.numZstdPages, 0);
+        break;
+    }
+  }
+
+  remapHostCodecs_ = false;
+  auto split = writeFile(
+      vectors_, WriteConfig{.compression = common::CompressionKind_SNAPPY}, 1);
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(
+          PlanBuilder(pool_.get()).tableScan(type).project({"rn"}).planNode())
+          .split(wave::test::copySplit(split))
+          .copyResults(pool_.get()),
+      "Parquet compression not decompressible on GPU: snappy");
 }
 
 // Reads maps of arrays and arrays of maps, which the DuckDB test runner does

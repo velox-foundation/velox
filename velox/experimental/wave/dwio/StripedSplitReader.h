@@ -16,24 +16,11 @@
 
 #pragma once
 
-#include "velox/common/file/File.h"
 #include "velox/experimental/wave/dwio/ColumnReader.h"
 #include "velox/experimental/wave/dwio/ReaderTreeCache.h"
 #include "velox/experimental/wave/exec/WaveSplitReader.h"
 
 namespace facebook::velox::wave {
-
-/// A range of a file to read to 'destination'.
-struct DirectRead {
-  uint64_t fileOffset;
-  int64_t size;
-  char* destination;
-};
-
-/// Reads 'reads' from 'file' with one vectored read over the range that has
-/// them, skipping the bytes between them. Ranges that overlap an earlier one
-/// are read separately.
-void readDirect(const ReadFile& file, const std::vector<DirectRead>& reads);
 
 /// A WaveSplitReader that reads the stripes (row groups) of a split one at a
 /// time. A file format provides the stripes and makes the reader tree for a
@@ -55,7 +42,8 @@ class StripedSplitReader : public WaveSplitReader {
   void setDriver(
       const DefinesMap* defines,
       const SubfieldMap* subfields,
-      std::shared_ptr<SharedScanState> sharedState) override;
+      std::shared_ptr<SharedScanState> sharedState,
+      std::shared_ptr<const DelayedLoads> loads) override;
 
   int32_t canAdvance(WaveStream& stream) override;
 
@@ -129,6 +117,8 @@ class StripedSplitReader : public WaveSplitReader {
       WaveStream& waveStream);
 
   SplitReaderParams params_;
+  // The columns that a batch reads after its first read. nullptr if none.
+  std::shared_ptr<const DelayedLoads> loads_;
   FileInfo fileInfo_;
   // The operands of the driver that reads the split.
   const DefinesMap* defines_;

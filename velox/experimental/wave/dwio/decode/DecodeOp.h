@@ -166,8 +166,8 @@ struct EncodingNode {
   /// per block.
   int64_t value;
   /// Offset of the payload from the start of the stream. DeltaBlock: offset
-  /// of a table made by the host with the base value, the payload offset and
-  /// the bit width of each block as 64 bit numbers.
+  /// of the varint rows per block after the encoding prefix. The prepare op
+  /// reads the block header from there.
   int64_t dataOffset;
   int32_t numRows;
   /// Indices of child nodes in the node array of the stream, -1 if none.
@@ -190,7 +190,8 @@ struct EncodingNode {
   /// the node of the is-restatement flags. DeltaBlock: number of blocks.
   int32_t extra;
   /// Bit width of FixedBitWidth, Trivial and SimdForBitpack values.
-  /// BlockBitPacking: bits of the physical type, the width of a raw block.
+  /// BlockBitPacking and DeltaBlock: bits of the physical type, the width of
+  /// a raw block.
   uint8_t bitWidth;
   /// WaveEncoding, or an encoding that a format adds, e.g. ParquetEncoding.
   uint8_t encoding;
@@ -211,6 +212,10 @@ struct EncodingNodeFlags {
   /// each run. A bit per run that passes follows the run ends in the aux
   /// data.
   static constexpr uint8_t kRunFilter = 4;
+  /// DeltaBlock: the bases of the blocks are of a signed type in the
+  /// toOrdered() form, whose sign bit is flipped. The encoding's own type
+  /// decides this, not 'dataType', which may be that of the column.
+  static constexpr uint8_t kSignedBases = 8;
 };
 
 /// Codes of Parquet encodings in EncodingNode::encoding, from
@@ -474,6 +479,9 @@ enum class DecodeStep {
   /// vector and writes the element row of each element. See
   /// GpuDecode::ExpandLengths.
   kExpandLengths,
+  /// Writes the stripe row numbers of the rows of a scan, or of the rows that
+  /// later filters left of them. See GpuDecode::GatherRows.
+  kGatherRows,
   /// Tests IS NULL or IS NOT NULL of a struct on the nulls of the struct and
   /// of the structs that enclose it, which are the levels of the column.
   /// Writes the passing rows and no values. Format independent.
@@ -483,6 +491,19 @@ enum class DecodeStep {
   /// nulls are the levels of the column, as for kStructNullFilter. Format
   /// independent.
   kStructNulls,
+  /// Writes the field of one key of a map that is read as a struct: the
+  /// value of the key in each row, null if the map is null or has no such
+  /// key. Format independent. See GpuDecode::MapToStruct.
+  kMapToStruct,
+  /// Replaces the nulls of a vector by the default of its type. See
+  /// GpuDecode::PadNulls.
+  kPadNulls,
+  /// Counts the entries of maps whose keys pass the filter of the step. See
+  /// GpuDecode::FilterMapKeys.
+  kFilterMapKeys,
+  /// Writes the passing keys and the element rows of their values. See
+  /// GpuDecode::FilterMapKeys.
+  kCompactMapKeys,
   kUnsupported,
 };
 
@@ -812,9 +833,96 @@ struct alignas(16) GpuDecode {
     int32_t numRows;
   };
 
+  /// Writes the stripe row of each row of the TB to 'rows'. The row is the
+  /// element of 'source' at the position of the row, or at the position in
+  /// 'indices'.
+  struct GatherRows {
+    /// Stripe rows of the batch. nullptr if the batch is the consecutive rows
+    /// from 'firstRow'.
+    const int32_t* source;
+    /// Wrap of the first kBlockSize rows of the TB, one pointer for each
+    /// kBlockSize rows. nullptr, here or as a pointer, means no wrap.
+    int32_t* const* indices;
+    /// Result for the first row of the TB.
+    int32_t* rows;
+    int32_t firstRow;
+    /// Position of the first row of the TB in the batch.
+    int32_t position;
+    int32_t numRows;
+    /// True if only the rows below the row counts in 'blockStatus' are set.
+    bool useBlockStatus;
+  };
+
+  /// The field of 'key' of the rows of a map vector. The TB covers
+  /// 'numRows' rows. The row pointers are at the first row of the TB. The
+  /// key and value pointers are of the whole element vectors.
+  struct MapToStruct {
+    const int32_t* mapOffsets;
+    const int32_t* mapSizes;
+    /// nullptr if the map has no nulls.
+    const uint8_t* mapNulls;
+    const void* keys;
+    int64_t key;
+    /// Bytes of a key, 1, 2, 4 or 8.
+    int32_t keyWidth;
+    /// Bytes of a value, or 0 for arrays and maps, whose result is the
+    /// element range of the value.
+    int32_t valueWidth;
+    const void* values;
+    const int32_t* valueOffsets;
+    const int32_t* valueSizes;
+    /// nullptr if the values have no nulls.
+    const uint8_t* valueNulls;
+    void* result;
+    int32_t* resultOffsets;
+    int32_t* resultSizes;
+    uint8_t* resultNulls;
+    int32_t numRows;
+  };
+
+  /// Makes the null rows of 'numRows' rows of a vector not null with the
+  /// default of the type: 'valueWidth' zero bytes, or for arrays and maps
+  /// ('valueWidth' 0) no elements. The pointers are at the first row of the
+  /// TB.
+  struct PadNulls {
+    uint8_t* nulls;
+    void* values;
+    int32_t* offsets;
+    int32_t* sizes;
+    int32_t valueWidth;
+    int32_t numRows;
+  };
+
+  /// Selects the entries of the maps of 'numRows' rows whose integer keys
+  /// ('keyWidth' bytes) pass the filter of the GpuDecode, before the values
+  /// are read. kFilterMapKeys writes the number of passing entries of each
+  /// row to 'keptSizes' and their total in the TB to 'total'.
+  /// kCompactMapKeys then writes the passing keys to 'newKeys' and their
+  /// element stream rows to 'newRows' from 'base', and replaces 'offsets' and
+  /// 'sizes' with their place there. The values are then read for the
+  /// 'newRows'. 'offsets', 'sizes' and 'keptSizes' are at the first row of
+  /// the TB, 'keys' and 'rows' are the elements of all rows.
+  struct FilterMapKeys {
+    int32_t* offsets;
+    int32_t* sizes;
+    const char* keys;
+    const int32_t* rows;
+    int32_t* keptSizes;
+    int32_t* total;
+    char* newKeys;
+    int32_t* newRows;
+    int32_t keyWidth;
+    int32_t base;
+    int32_t numRows;
+  };
+
   union {
     Encoded encoded;
     ExpandLengths expandLengths;
+    GatherRows gatherRows;
+    MapToStruct mapToStruct;
+    PadNulls padNulls;
+    FilterMapKeys filterMapKeys;
     Trivial trivial;
     MainlyConstant mainlyConstant;
     DictionaryOnBitpack dictionaryOnBitpack;

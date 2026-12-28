@@ -16,6 +16,9 @@
 
 #include "velox/experimental/wave/dwio/StagedStripeSplitReader.h"
 
+#include <folly/executors/InlineExecutor.h>
+#include <algorithm>
+
 namespace facebook::velox::wave {
 
 StagedStripeSplitReader::StagedStripeSplitReader(
@@ -33,6 +36,32 @@ void StagedStripeSplitReader::waitForPrefetch() {
   if (prefetch_.valid()) {
     std::move(prefetch_).wait();
   }
+}
+
+void StagedStripeSplitReader::setReadParams(
+    std::shared_ptr<ReadFile> file,
+    const dwio::common::ReaderOptions& options) {
+  readParams_ = {
+      .file = std::move(file),
+      .context =
+          {.ioStats = params_.ioStats.get(),
+           .pool = pool_,
+           .cancellationToken = params_.connectorQueryCtx->cancellationToken()},
+      .ioStatistics = params_.ioStatistics,
+      .ioStats = params_.ioStats,
+      .executor = params_.executor,
+      .maxGap = options.maxCoalesceDistance(),
+      .maxReadBytes =
+          std::min<int64_t>(options.loadQuantum(), options.maxCoalesceBytes())};
+}
+
+folly::Future<folly::Unit> StagedStripeSplitReader::readStreams(
+    std::vector<StreamRead> reads) {
+  folly::Executor* executor = params_.executor;
+  if (executor == nullptr) {
+    executor = &folly::InlineExecutor::instance();
+  }
+  return readCoalesced(readParams_, std::move(reads)).via(executor);
 }
 
 void StagedStripeSplitReader::prepareSplit(
@@ -113,6 +142,11 @@ class StagedReadStream : public ReadStream {
   bool countBytesToDevice() const override {
     return false;
   }
+
+ protected:
+  std::unique_ptr<ReadStream> makeLoad(int32_t loadIdx) const override {
+    return std::make_unique<StagedReadStream>(*this, loadIdx);
+  }
 };
 
 } // namespace
@@ -121,7 +155,11 @@ std::unique_ptr<ReadStream> StagedStripeSplitReader::makeReadStream(
     std::shared_ptr<StripeBinding> binding,
     WaveStream& waveStream) {
   return std::make_unique<StagedReadStream>(
-      std::move(binding), waveStream, params_.ioStatistics.get(), fileInfo_);
+      std::move(binding),
+      waveStream,
+      params_.ioStatistics.get(),
+      fileInfo_,
+      loads_);
 }
 
 } // namespace facebook::velox::wave

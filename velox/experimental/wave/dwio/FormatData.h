@@ -17,6 +17,7 @@
 #pragma once
 
 #include <folly/Range.h>
+#include <folly/container/F14Set.h>
 #include "velox/common/base/Semaphore.h"
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/file/Region.h"
@@ -305,6 +306,10 @@ class StagedBuffers {
     return static_cast<int32_t>(buffers_.size() - 1);
   }
 
+  /// Adds a buffer that is already on the device at 'device' and returns its
+  /// index. stage() does not transfer it. 'owner' keeps it allocated.
+  int32_t addResident(char* device, WaveBufferPtr owner);
+
   bool empty() const {
     return buffers_.empty();
   }
@@ -313,6 +318,7 @@ class StagedBuffers {
   /// stripe.
   void clear() {
     buffers_.clear();
+    owners_.clear();
     staged_ = false;
     stagingId_ = SplitStaging::kNoStaging;
   }
@@ -355,9 +361,13 @@ class StagedBuffers {
     Staging staging;
     BufferId id{kNoBufferId};
     char* device{nullptr};
+    // True if added with addResident().
+    bool resident{false};
   };
 
   std::vector<Buffer> buffers_;
+  // Keep the resident buffers allocated.
+  std::vector<WaveBufferPtr> owners_;
   bool staged_{false};
   // Id of the SplitStaging the buffers are added to.
   int32_t stagingId_{SplitStaging::kNoStaging};
@@ -429,6 +439,13 @@ class FormatData {
   virtual int32_t totalRows() const = 0;
 
   virtual bool hasNulls() const = 0;
+
+  /// True for a column below an array or map that has no stream in the
+  /// stripe. Its elements are null and are not decoded, so the number of
+  /// elements need not be known when the stripe is bound.
+  virtual bool nullBelowArray() const {
+    return false;
+  }
 
   /// Number of rows of the encoded data of 'this'. Differs from totalRows() in
   /// a nullable struct, where the rows are the non-null rows of the struct,
@@ -711,6 +728,25 @@ class FormatParams {
     return !nestedLengths_.empty();
   }
 
+  /// True while the readers of a column whose nulls are padded to the
+  /// default of their type are made. See ColumnReader::padNulls().
+  bool padNulls() const {
+    return padNulls_;
+  }
+
+  void setPadNulls(bool padNulls) {
+    padNulls_ = padNulls;
+  }
+
+  /// The top level columns whose nulls are padded.
+  const folly::F14FastSet<std::string>& padNullColumns() const {
+    return padNullColumns_;
+  }
+
+  void setPadNullColumns(folly::F14FastSet<std::string> columns) {
+    padNullColumns_ = std::move(columns);
+  }
+
  protected:
   /// Makes the format specific slot of the column given by 'type' for
   /// addSlot(). addSlot() sets the fields of FormatSlot.
@@ -728,6 +764,8 @@ class FormatParams {
   std::vector<std::vector<LevelSlot>> nestedLevels_;
   // The slot of the lengths of each enclosing array or map.
   std::vector<int32_t> nestedLengths_;
+  bool padNulls_{false};
+  folly::F14FastSet<std::string> padNullColumns_;
 };
 
 }; // namespace facebook::velox::wave

@@ -43,6 +43,7 @@
 
 DECLARE_int32(wave_max_reader_batch_rows);
 DECLARE_int32(wave_reader_rows_per_tb);
+DECLARE_int32(wave_min_load_cost);
 
 namespace facebook::velox::wave::test {
 
@@ -171,6 +172,13 @@ struct FileSpec {
   std::vector<std::string> filters;
   // The same filters with the name of their column, for the scan.
   std::vector<std::pair<std::string, common::FilterPtr>> scanFilters;
+  // Expressions on columns that are true for the rows to return, evaluated
+  // after 'scanFilters' in this order. The first is the remaining filter of the
+  // scan and the others are filters above it. The columns that are first used
+  // after such a filter may be loaded after it.
+  std::vector<std::string> laterFilters;
+  // Sets --wave_min_load_cost during the scan.
+  int32_t minLoadCost{1};
   // Number of IS NULL and IS NOT NULL filters on structs.
   int32_t numStructNullFilters{0};
   // The structs and flat maps that the scan returns whole, by name. Their
@@ -180,6 +188,11 @@ struct FileSpec {
   int32_t numRunFilters{0};
   // Number of filters on columns with a Delta or DeltaBlock layout.
   int32_t numDeltaFilters{0};
+  // Whether the scan reads through the cache. If not, the next two limit the
+  // gaps and the sizes of its coalesced reads.
+  bool useCache{true};
+  int32_t maxCoalesceDistance{0};
+  int32_t loadQuantum{0};
 };
 
 // Options of a fuzzer run, from the flags of the format's test.
@@ -342,6 +355,9 @@ class ScanFuzzer : public HiveConnectorTestBase {
   // Returns the spec of one iteration: format options, chunks, columns with
   // their data, projection and filters.
   FileSpec randomFile();
+
+  // Sets the filters of 'file' that are not pushed down.
+  void addLaterFilters(FileSpec& file);
 
   // True if 'column' or a struct in it is in 'nullFilteredStructs'.
   static bool hasStructNullFilter(
@@ -545,6 +561,8 @@ class ScanFuzzer : public HiveConnectorTestBase {
   int32_t numScans_{0};
   int64_t numKernelLaunches_{0};
   int32_t numScansWithoutLaunches_{0};
+  // Number of scans that loaded columns after a filter.
+  int32_t numScansWithLoads_{0};
   // Number of scalar columns and fields by the encoding of their layout.
   std::map<std::string, int32_t> layoutCounts_;
 };

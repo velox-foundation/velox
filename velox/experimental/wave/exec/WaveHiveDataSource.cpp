@@ -15,12 +15,39 @@
  */
 
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
+
+#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <gflags/gflags.h>
+
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/hive/HiveDataSource.h"
+
+DEFINE_int32(
+    wave_io_threads,
+    4,
+    "Threads of the IO executor that Wave scans use to read, stage and "
+    "decompress the next stripe or row group while the current one is "
+    "decoded, if the connector gives no IO executor. 0 reads on the driver "
+    "thread");
 
 namespace facebook::velox::wave {
 
 using namespace connector::hive;
+
+namespace {
+
+// The IO executor of Wave scans whose connector has none. nullptr if
+// --wave_io_threads is 0.
+folly::Executor* defaultIoExecutor() {
+  if (FLAGS_wave_io_threads <= 0) {
+    return nullptr;
+  }
+  static auto* executor =
+      new folly::CPUThreadPoolExecutor(FLAGS_wave_io_threads);
+  return executor;
+}
+
+} // namespace
 
 WaveHiveDataSource::WaveHiveDataSource(
     const HiveTableHandlePtr& hiveTableHandle,
@@ -33,19 +60,17 @@ WaveHiveDataSource::WaveHiveDataSource(
     const std::shared_ptr<HiveConfig>& hiveConfig,
     const std::shared_ptr<io::IoStatistics>& ioStatistics,
     const std::shared_ptr<IoStats>& ioStats,
-    const exec::ExprSet* remainingFilter,
     std::shared_ptr<common::MetadataFilter> metadataFilter) {
   params_.hiveTableHandle = hiveTableHandle;
   params_.scanSpec = scanSpec;
   params_.readerOutputType = readerOutputType;
   params_.partitionKeys = partitionKeys;
   params_.fileHandleFactory = fileHandleFactory;
-  params_.executor = executor;
+  params_.executor = executor != nullptr ? executor : defaultIoExecutor();
   params_.connectorQueryCtx = connectorQueryCtx;
   params_.hiveConfig = hiveConfig;
   params_.ioStatistics = ioStatistics;
   params_.ioStats = ioStats;
-  remainingFilter_ = remainingFilter ? remainingFilter->exprs().at(0) : nullptr;
   metadataFilter_ = metadataFilter;
 }
 
@@ -74,7 +99,7 @@ void WaveHiveDataSource::setFromDataSource(
   splitReader_ = std::move(source->splitReader_);
   // The split may have been preloaded for another driver.
   VELOX_CHECK_NOT_NULL(splitReader_);
-  splitReader_->setDriver(defines_, threadSubfieldMap(), sharedState_);
+  splitReader_->setDriver(defines_, threadSubfieldMap(), sharedState_, loads_);
   // New io will be accounted on the stats of 'source'. Add the existing
   // balance to that.
   source->params_.ioStatistics->merge(*params_.ioStatistics);
@@ -98,7 +123,7 @@ void WaveHiveDataSource::addSplit(
 
   splitReader_ = WaveSplitReader::create(split, params_, defines_);
   VELOX_CHECK_NOT_NULL(splitReader_);
-  splitReader_->setDriver(defines_, threadSubfieldMap(), sharedState_);
+  splitReader_->setDriver(defines_, threadSubfieldMap(), sharedState_, loads_);
 
   // Split reader subclasses may need to use the reader options in prepareSplit
   // so we initialize it beforehand.
@@ -190,7 +215,8 @@ void WaveHiveDataSource::registerConnector() {
          const std::shared_ptr<HiveConfig>& hiveConfig,
          const std::shared_ptr<io::IoStatistics>& ioStatistics,
          const std::shared_ptr<IoStats>& ioStats,
-         const exec::ExprSet* remainingFilter,
+         // The remaining filter is a filter of the pipeline after the scan.
+         const exec::ExprSet* /*remainingFilter*/,
          std::shared_ptr<common::MetadataFilter> metadataFilter) {
         // HiveColumnHandle extends FileColumnHandle, so this cast is safe.
         auto* hivePartitionKeys = reinterpret_cast<
@@ -207,7 +233,6 @@ void WaveHiveDataSource::registerConnector() {
             hiveConfig,
             ioStatistics,
             ioStats,
-            remainingFilter,
             metadataFilter);
       });
 }
