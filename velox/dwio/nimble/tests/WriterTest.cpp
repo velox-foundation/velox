@@ -7254,6 +7254,42 @@ TEST_F(WriterTest, cachedEncodingLayoutIncompatibleFallback) {
       cachedLayouts.front().encodingType(), cachedLayouts[4].encodingType());
 }
 
+TEST_F(WriterTest, cachedRleBoolLayoutWithAllNullChunk) {
+  // Chunk 0 has long runs of different lengths, so its RLE layout is cached.
+  // Chunk 1 has only nulls, so its data stream has no values, which RLE cannot
+  // encode for bool. The writer must fall back to a fresh selection.
+  constexpr int kRowsPerChunk = 1000;
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto runs = vectorMaker.rowVector(
+      {"c0"},
+      {vectorMaker.flatVector<bool>(
+          kRowsPerChunk, [](velox::vector_size_t row) {
+            return row < 100 || (row >= 317 && row < 850);
+          })});
+  const auto allNull = vectorMaker.rowVector(
+      {"c0"}, {vectorMaker.allNullFlatVector<bool>(kRowsPerChunk)});
+
+  nimble::WriterOptions options;
+  options.enableEncodingSelectionCache = true;
+  options.enableChunking = true;
+  options.minStreamChunkRawSize = 0;
+  options.flushPolicyFactory = [] {
+    return std::make_unique<nimble::LambdaFlushPolicy>(
+        /*flushLambda=*/[](auto&) { return false; },
+        /*chunkLambda=*/[](auto&) { return true; });
+  };
+
+  const auto layouts = writeAndCaptureChunkLayouts(
+      velox::ROW({{"c0", velox::BOOLEAN()}}),
+      {runs, allNull, runs},
+      std::move(options),
+      /*expectedStripeCount=*/1);
+  ASSERT_EQ(layouts.size(), 3);
+  EXPECT_EQ(layouts[0].encodingType(), nimble::EncodingType::RLE);
+  EXPECT_NE(layouts[1].encodingType(), nimble::EncodingType::RLE);
+  EXPECT_EQ(layouts[2].encodingType(), nimble::EncodingType::RLE);
+}
+
 DEBUG_ONLY_TEST_F(WriterTest, cachedConstantLayoutReplaysAsMainlyConstant) {
   // A stream that is constant in chunk 0 and only mainly-constant afterwards
   // used to lose the cache entirely: Constant was cached verbatim, replaying it

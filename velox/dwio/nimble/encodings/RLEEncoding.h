@@ -843,6 +843,12 @@ class RLEEncoding<bool> final
       const Vector<bool>& runValues,
       Buffer& buffer,
       const Encoding::Options& /* options */ = {}) {
+    // A replayed layout can put RLE on an empty stream, e.g. the values of a
+    // chunk that is all nulls. There is no first value to store.
+    if (runValues.empty()) {
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "RLE encoding of bool cannot be used with 0 rows.");
+    }
     char* reserved = buffer.reserve(sizeof(char));
     *reserved = runValues[0];
     return {reserved, 1};
