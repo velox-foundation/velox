@@ -20,6 +20,23 @@
 
 namespace facebook::velox::exec {
 
+/// The dynamic filters that the consumers of a local exchange accepted, for its
+/// producers to push further upstream, in the order the consumers accepted
+/// them. A new filter on a column that already has one is a new entry, so each
+/// entry keeps its position, as Driver::pushdownFilters() requires of a
+/// producer, and upstream operators still get the newer filter.
+struct LocalExchangeDynamicFilters {
+  struct Entry {
+    column_index_t channel;
+    common::FilterPtr filter;
+  };
+
+  std::vector<Entry> entries;
+
+  /// The filter of the last entry on each channel.
+  folly::F14FastMap<column_index_t, common::FilterPtr> latest;
+};
+
 /// Keeps track of the total size in bytes of the data buffered in all
 /// LocalExchangeQueues.
 class LocalExchangeMemoryManager {
@@ -210,9 +227,19 @@ class LocalExchange : public SourceOperator {
   /// notifies the producer that no more data is needed.
   void close() override;
 
+  bool canAddDynamicFilter() const override {
+    return true;
+  }
+
+  void addDynamicFilterLocked(
+      const core::PlanNodeId& producer,
+      const PushdownFilters& filters) override;
+
  private:
   const int partition_;
   const std::shared_ptr<LocalExchangeQueue> queue_{nullptr};
+  const std::shared_ptr<folly::Synchronized<LocalExchangeDynamicFilters>>
+      dynamicFilters_{nullptr};
   ContinueFuture future_;
   BlockingReason blockingReason_{BlockingReason::kNotBlocked};
 };
@@ -257,6 +284,8 @@ class LocalPartition : public Operator {
   bool isFinished() override;
 
  protected:
+  void maybePushdownDynamicFilters();
+
   void prepareForInput(RowVectorPtr& input);
 
   void allocateIndexBuffers(const std::vector<vector_size_t>& sizes);
@@ -279,6 +308,8 @@ class LocalPartition : public Operator {
 
   const std::vector<std::shared_ptr<LocalExchangeQueue>> queues_;
   const size_t numPartitions_;
+  const std::shared_ptr<folly::Synchronized<LocalExchangeDynamicFilters>>
+      dynamicFilters_{nullptr};
   std::unique_ptr<core::PartitionFunction> partitionFunction_;
 
   std::vector<BlockingReason> blockingReasons_;
@@ -289,6 +320,8 @@ class LocalPartition : public Operator {
   /// Reusable buffers for input partitioning.
   std::vector<BufferPtr> indexBuffers_;
   std::vector<vector_size_t*> rawIndices_;
+  /// The number of entries of 'dynamicFilters_' pushed upstream so far.
+  size_t numDynamicFiltersPushed_{0};
 
  private:
   // Try getting a reusable vector for 'partition' from the corresponding
