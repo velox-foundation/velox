@@ -159,10 +159,12 @@ target_link_libraries(
   nimble_stream_data_writer
   nimble_stream_reader
   nimble_stream_slicer
+  nimble_tablet_common
   nimble_tablet_reader
   nimble_tablet_reader_cache
   nimble_velox_common
   velox_caching
+  velox_file
   velox_time
   velox_key_encoder
   velox_type
