@@ -17,15 +17,24 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <numeric>
+#include <span>
 #include <string_view>
+#include <type_traits>
 
+#include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Varint.h"
+#include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/compression/Compression.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
+#include "velox/dwio/nimble/encodings/selection/Statistics.h"
 
 namespace facebook::nimble {
 
@@ -109,12 +118,39 @@ class VarintV2Encoding final
   template <typename DecoderVisitor>
   void readWithVisitor(DecoderVisitor& visitor, ReadWithVisitorParams& params);
 
+  /// Encodes values in VarintV2 format, optionally compressing the varint
+  /// payload according to selection.compressionPolicy().
+  static std::string_view encode(
+      EncodingSelection<physicalType>& selection,
+      std::span<const physicalType> values,
+      Buffer& buffer,
+      const Encoding::Options& options = {});
+
+  /// Estimates the uncompressed VarintV2 size using stream statistics.
+  static uint64_t estimateSize(const Statistics<physicalType>& statistics) {
+    return EncodingPrefix::kFixedPrefixSize + kHeaderSize +
+        unsignedPayloadSize(statistics);
+  }
+
  protected:
   bool rebindImpl(
       std::string_view data,
       const std::function<void*(uint32_t)>& stringBufferFactory) final;
 
  private:
+  // Computes the uncompressed varint payload bytes for (value - min).
+  static uint64_t unsignedPayloadSize(
+      const Statistics<physicalType>& statistics) {
+    size_t byteWidth{0};
+    return std::accumulate(
+        statistics.bucketCounts().cbegin(),
+        statistics.bucketCounts().cend(),
+        uint64_t{0},
+        [&byteWidth](uint64_t sum, uint64_t bucketSize) {
+          return sum + bucketSize * (++byteWidth);
+        });
+  }
+
   // Converts a decoded physical bit pattern into the visitor OutputType.
   // Same-size outputs reinterpret the bit pattern directly (preserving IEEE-754
   // bits for nested uint32/uint64 streams holding float/double). Widening
@@ -368,6 +404,79 @@ void VarintV2Encoding<T>::readWithVisitor(
       [&](physicalType physical, bool& atEnd) {
         visitor.process(convertPhysicalValue<OutputType>(physical), atEnd);
       });
+}
+
+template <typename T>
+std::string_view VarintV2Encoding<T>::encode(
+    EncodingSelection<physicalType>& selection,
+    std::span<const physicalType> values,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  static_assert(
+      std::is_same_v<
+          typename std::make_unsigned<physicalType>::type,
+          physicalType>,
+      "Physical type must be unsigned.");
+  static_assert(
+      sizeof(T) == 4 || sizeof(T) == 8,
+      "VarintV2 encoding requires 4- or 8-byte data types.");
+
+  NIMBLE_CHECK_LE(
+      values.size(),
+      std::numeric_limits<uint32_t>::max(),
+      "VarintV2 encoding supports at most uint32_t::max() values.");
+  const uint32_t valueCount = static_cast<uint32_t>(values.size());
+  constexpr uint8_t kFlags{0};
+  const physicalType baseValue =
+      values.empty() ? physicalType{0} : selection.statistics().min();
+  const uint64_t payloadSize = values.empty()
+      ? uint64_t{0}
+      : unsignedPayloadSize(selection.statistics());
+
+  auto dataCompressionPolicy = selection.compressionPolicy();
+  Vector<char> rawPayload{&buffer.getMemoryPool()};
+  CompressionEncoder<T> compressionEncoder{
+      buffer.getMemoryPool(),
+      *dataCompressionPolicy,
+      DataType::Undefined,
+      /*bitWidth=*/0,
+      payloadSize,
+      [&]() {
+        rawPayload.resize(payloadSize);
+        return std::span<char>{rawPayload};
+      },
+      [&](char*& position) {
+        char* const start = position;
+        for (const auto value : values) {
+          varint::writeVarint(value - baseValue, &position);
+        }
+        NIMBLE_CHECK_EQ(
+            static_cast<uint64_t>(position - start),
+            payloadSize,
+            "VarintV2 payload size mismatch.");
+      }};
+
+  const uint64_t encodingSize =
+      EncodingPrefix::serializedSize(valueCount, options.useVarintRowCount) +
+      kHeaderSize + compressionEncoder.getSize();
+  char* reserved = buffer.reserve(encodingSize);
+  char* position = reserved;
+  EncodingPrefix::serialize(
+      EncodingType::VarintV2,
+      TypeTraits<T>::dataType,
+      valueCount,
+      options.useVarintRowCount,
+      position);
+  encoding::writeChar(
+      static_cast<char>(compressionEncoder.compressionType()), position);
+  encoding::write(kFlags, position);
+  encoding::write(baseValue, position);
+  compressionEncoder.write(position);
+  NIMBLE_CHECK_EQ(
+      static_cast<uint64_t>(position - reserved),
+      encodingSize,
+      "VarintV2 encoding size mismatch.");
+  return {reserved, encodingSize};
 }
 
 } // namespace facebook::nimble
