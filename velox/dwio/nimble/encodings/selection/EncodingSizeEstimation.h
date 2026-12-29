@@ -280,6 +280,13 @@ struct EncodingSizeEstimation {
           return std::nullopt;
         }
       }
+      case EncodingType::VarintV2: {
+        if constexpr (isIntegralType<physicalType>() && sizeof(T) >= 4) {
+          return VarintV2Encoding<T>::estimateSize(values, statistics);
+        } else {
+          return std::nullopt;
+        }
+      }
       default: {
         return estimateNumericSize(
             encodingType,
