@@ -29,7 +29,7 @@
 <polyline points="89,415 89,312" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
 <rect x="33" y="474" width="276" height="51" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
 <text x="171.0" y="494.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">Materialized</text>
-<text x="171.0" y="515.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">OutputBuffer</text>
+<text x="171.0" y="515.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">OutputBufferManager</text>
 <polyline points="171,474 171,454" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
 <rect x="33" y="542" width="276" height="43" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
 <text x="171.0" y="569.1666666666666" text-anchor="middle" font-size="16" fill="#202a13">MaterializedPartitionedOutput</text>
@@ -41,7 +41,7 @@
 <polyline points="591,415 591,312" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
 <rect x="371" y="474" width="276" height="51" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
 <text x="509.0" y="494.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">Materialized</text>
-<text x="509.0" y="515.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">OutputBuffer</text>
+<text x="509.0" y="515.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">OutputBufferManager</text>
 <polyline points="509,474 509,454" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
 <rect x="371" y="542" width="276" height="43" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
 <text x="509.0" y="569.1666666666666" text-anchor="middle" font-size="16" fill="#202a13">MaterializedPartitionedOutput</text>

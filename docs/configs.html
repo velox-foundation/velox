@@ -2201,6 +2201,20 @@ that catalog’s tables on the CPU.</p></li>
 </ul>
 </td>
 </tr>
+<tr class="row-odd"><td><p>velox.cudf.gpu_batch_size_rows</p></td>
+<td><p>integer</p></td>
+<td><p>100000</p></td>
+<td><p>Per-query target for the number of rows buffered by <code class="docutils literal notranslate"><span class="pre">CudfFromVelox</span></code>
+before it transfers them to the GPU. Must be positive.</p></td>
+</tr>
+<tr class="row-even"><td><p>velox.cudf.gpu_batch_size_bytes</p></td>
+<td><p>integer</p></td>
+<td><p>0</p></td>
+<td><p>Per-query target for the estimated flat size in bytes of host batches
+buffered by <code class="docutils literal notranslate"><span class="pre">CudfFromVelox</span></code>. The operator transfers whole input batches
+when either this target or <code class="docutils literal notranslate"><span class="pre">velox.cudf.gpu_batch_size_rows</span></code> is reached.
+A single input batch may exceed the target. Zero disables the byte target.</p></td>
+</tr>
 <tr class="row-odd"><td><p>cudf.memory_resource</p></td>
 <td><p>string</p></td>
 <td><p>async</p></td>

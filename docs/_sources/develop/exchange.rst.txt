@@ -235,25 +235,22 @@ service for storage.
 Producer:
 
 * ``MaterializedPartitionedOutput`` operators serialize rows and enqueue them
-  by partition in the task's ``MaterializedOutputBuffer``.
-  ``MaterializedOutputBufferManager`` creates one buffer per task.
-* The buffer flushes them to the application's ``ExchangeSink``, which
+  by partition in ``MaterializedOutputBufferManager``.
+* The manager flushes them to the application's ``ExchangeSink``, which
   writes them to Cosco.
-* When the task finishes, the buffer commits the sink:
-  ``ExchangeSink::finish()`` returns the location of each partition's data.
-  The buffer adds the number of rows and raw bytes it wrote to each partition,
-  and the manager keeps this committed output by task.
-* The application reads it with
-  ``MaterializedOutputBufferManager::committedOutput(taskId)`` and reports it
-  to its coordinator.
+* When the task finishes, its ``MaterializedOutputBuffer`` commits the sink:
+  ``ExchangeSink::finish()`` returns the location of each partition's data,
+  and the manager keeps the locations by task.
+* The application reads them with
+  ``MaterializedOutputBufferManager::outputLocations(taskId)`` and reports
+  them to its coordinator.
 
 Coordinator:
 
-* Axel's coordinator keeps the committed outputs of all producing tasks. When
-  it schedules a consumer task, it makes the splits that read the task's
-  partition from them. Where a streaming split names a producing task, a
-  durable split names stored data. Each consumer task gets one split: its
-  whole partition, with the data from all producers.
+* Axel's coordinator turns the committed outputs of all producing tasks into
+  splits for each partition. Where a streaming split names a producing task, a
+  durable split names stored data. Each consumer task gets one split: its whole
+  partition, with the data from all producers.
 
 Consumer:
 

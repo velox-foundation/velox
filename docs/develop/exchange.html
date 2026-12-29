@@ -244,25 +244,22 @@ service for storage.</p>
 <p>Producer:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">MaterializedPartitionedOutput</span></code> operators serialize rows and enqueue them
-by partition in the task’s <code class="docutils literal notranslate"><span class="pre">MaterializedOutputBuffer</span></code>.
-<code class="docutils literal notranslate"><span class="pre">MaterializedOutputBufferManager</span></code> creates one buffer per task.</p></li>
-<li><p>The buffer flushes them to the application’s <code class="docutils literal notranslate"><span class="pre">ExchangeSink</span></code>, which
+by partition in <code class="docutils literal notranslate"><span class="pre">MaterializedOutputBufferManager</span></code>.</p></li>
+<li><p>The manager flushes them to the application’s <code class="docutils literal notranslate"><span class="pre">ExchangeSink</span></code>, which
 writes them to Cosco.</p></li>
-<li><p>When the task finishes, the buffer commits the sink:
-<code class="docutils literal notranslate"><span class="pre">ExchangeSink::finish()</span></code> returns the location of each partition’s data.
-The buffer adds the number of rows and raw bytes it wrote to each partition,
-and the manager keeps this committed output by task.</p></li>
-<li><p>The application reads it with
-<code class="docutils literal notranslate"><span class="pre">MaterializedOutputBufferManager::committedOutput(taskId)</span></code> and reports it
-to its coordinator.</p></li>
+<li><p>When the task finishes, its <code class="docutils literal notranslate"><span class="pre">MaterializedOutputBuffer</span></code> commits the sink:
+<code class="docutils literal notranslate"><span class="pre">ExchangeSink::finish()</span></code> returns the location of each partition’s data,
+and the manager keeps the locations by task.</p></li>
+<li><p>The application reads them with
+<code class="docutils literal notranslate"><span class="pre">MaterializedOutputBufferManager::outputLocations(taskId)</span></code> and reports
+them to its coordinator.</p></li>
 </ul>
 <p>Coordinator:</p>
 <ul class="simple">
-<li><p>Axel’s coordinator keeps the committed outputs of all producing tasks. When
-it schedules a consumer task, it makes the splits that read the task’s
-partition from them. Where a streaming split names a producing task, a
-durable split names stored data. Each consumer task gets one split: its
-whole partition, with the data from all producers.</p></li>
+<li><p>Axel’s coordinator turns the committed outputs of all producing tasks into
+splits for each partition. Where a streaming split names a producing task, a
+durable split names stored data. Each consumer task gets one split: its whole
+partition, with the data from all producers.</p></li>
 </ul>
 <p>Consumer:</p>
 <ul class="simple">
