@@ -22,6 +22,7 @@
 #include "velox/expression/FunctionSignature.h"
 #include "velox/type/Type.h"
 
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/table/table_view.hpp>
 
@@ -156,6 +157,12 @@ std::shared_ptr<CudfFunction> createCudfFunction(
     const core::TypedExprPtr& expr,
     memory::MemoryPool* pool,
     const core::QueryConfig& config);
+
+/// Registers a decimal-only comparison alias using the shared binary evaluator
+/// and the scale-alignment precision guard.
+void registerDecimalComparisonFunction(
+    const std::string& name,
+    cudf::binary_operator op);
 
 bool registerBuiltinFunctions(const std::string& prefix);
 
@@ -357,7 +364,9 @@ std::shared_ptr<CudfExpression> createCudfExpression(
     const core::QueryConfig& config);
 
 /// Plan-time GPU eligibility for a top-level operator expression, as invoked by
-/// the OperatorAdapters and the aggregation validators. Optimizes the
+/// the OperatorAdapters and the aggregation validators. First rejects foldable
+/// Spark floating-point casts to DECIMAL because CPU folding can round
+/// differently from Spark. Then optimizes the
 /// expression (constant folding and rewrites) with `pool` so the check sees the
 /// same form the operator compiles at runtime; e.g. cast(<literal> as DECIMAL)
 /// folds to a plain decimal constant that the structural check accepts, rather
@@ -385,6 +394,16 @@ bool canExprRunOnGpu(
 /// TRY_CAST gives NULL instead and is fine.
 bool canJoinFilterRunOnGpu(
     const core::TypedExprPtr& filter,
+    core::QueryCtx* queryCtx,
+    memory::MemoryPool* pool);
+
+/// Returns true if 'expr' contains a Spark floating-point cast to DECIMAL
+/// with a constant or foldable input. Callers pass the unfolded expression,
+/// since CPU folding can erase the cast and produce a different result from
+/// Spark. With no query context or pool, detects only inputs that are already
+/// constants.
+bool containsConstantFloatingDecimalCast(
+    const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool);
 

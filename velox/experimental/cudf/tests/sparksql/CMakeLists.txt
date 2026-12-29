@@ -46,3 +46,26 @@ velox_add_cudf_test(
   SOURCES ExpressionSelectionTest.cpp Main.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_spark
 )
+
+velox_add_cudf_test(
+  NAME velox_cudf_spark_legacy_cast_test
+  SOURCES LegacyCastTest.cpp Main.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_spark velox_functions_test_lib
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_spark_decimal_comparison_test
+  SOURCES DecimalComparisonTest.cpp Main.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_spark velox_functions_test_lib
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_spark_table_scan_test
+  SOURCES Main.cpp TableScanTest.cpp
+  LIBS
+    ${CUDF_TEST_DEFAULT_LIBS}
+    velox_cudf_exec_test_lib
+    velox_cudf_hive_connector
+    velox_dwio_parquet_reader
+    velox_functions_spark
+)

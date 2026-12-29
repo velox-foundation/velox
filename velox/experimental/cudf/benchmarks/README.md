@@ -1,6 +1,6 @@
 # CuDF Benchmarks
 
-Benchmark binaries for TPC-H and TPC-DS queries with optional CuDF GPU acceleration.
+Benchmark binaries for cast expressions and TPC-H/TPC-DS queries with cuDF GPU acceleration.
 
 ## Binaries
 
@@ -10,11 +10,15 @@ Benchmark binaries for TPC-H and TPC-DS queries with optional CuDF GPU accelerat
 | `velox_cudf_tpch_benchmark` | TPC-H (Q1-Q22) | GPU | `CudfTpchBenchmark.cpp` |
 | `velox_tpcds_benchmark` | TPC-DS (Q1-Q99) | CPU | `velox/benchmarks/tpcds/` |
 | `velox_cudf_tpcds_benchmark` | TPC-DS (Q1-Q99) | GPU | `CudfTpcdsBenchmark.cpp` |
+| `velox_cudf_cast_benchmark` | Spark numeric casts | CPU and GPU | `CudfCastBenchmark.cpp` |
 
-CPU binaries use HiveConnector. GPU binaries use CudfHiveConnector and register
+CPU query binaries use HiveConnector. GPU query binaries use CudfHiveConnector and register
 cuDF GPU operator replacements.
 
 ## Build
+
+Use Release builds for Velox and Folly when collecting timings. If Folly reports
+`Benchmark running in DEBUG mode`, rebuild Folly in Release mode as well.
 
 ```bash
 # GPU binaries (requires CUDA)
@@ -24,6 +28,67 @@ ninja velox_cudf_tpch_benchmark velox_cudf_tpcds_benchmark
 
 # CPU-only binaries (no CUDA required)
 ninja velox_tpch_benchmark velox_tpcds_benchmark
+```
+
+---
+
+## Cast Expression Benchmark
+
+`velox_cudf_cast_benchmark` compares CPU (`cpu_spark`) and GPU (`gpu_exact`)
+evaluation of `spark_legacy_cast`. The GPU uses device-resident inputs with
+CPU fallback disabled. For floating-point to decimal casts, the GPU uses a
+fast path when rounding is unambiguous and generates exact digits otherwise.
+
+Follow the [build instructions](#build) with `VELOX_ENABLE_SPARK_FUNCTIONS=ON`
+(the default). From the repository root, build the target, validate the inputs,
+and time a selected case.
+
+```bash
+ninja -C _build/release velox_cudf_cast_benchmark
+benchmark=_build/release/velox/experimental/cudf/benchmarks/velox_cudf_cast_benchmark
+"$benchmark" --cast_validate_only
+"$benchmark" --cast_case_filter='double_random_cents_to_DECIMAL(15, 2)'
+```
+
+Cases cover numeric casts and decimal rescaling at 1,000, 65,536, and
+1,048,576 rows, with 0% or 20% input NULLs. The REAL and DOUBLE casts to
+`DECIMAL(15,2)` include two input distributions.
+
+- `eighths` repeats seven values from -0.375 to 0.375 in steps of 0.125.
+  Four of these values (±0.125 and ±0.375) fall exactly halfway between
+  adjacent cents and exercise exact digit generation.
+- `random_cents` uses `std::mt19937` with seed 19623 to generate signed
+  integer cents from -1,000,000 to 1,000,000, then divides by 100 in the
+  source type. Both source types use the same sequence. Smaller batches
+  use a prefix of that sequence. The original integer cents provide the
+  expected results.
+
+Boundary fixtures exercise rounding, nonfinite values, and precision overflow.
+Validation checks values and NULLs separately. It compares GPU results for these
+fixtures against Java 17 expectations and checks known CPU differences against
+explicit expected values. See [Limitations and compatibility](../README.md#limitations-and-compatibility).
+
+Times are per `eval` call. GPU timing includes synchronization to wait for the
+result. Allocations and validity checks performed inside `eval` remain timed.
+Input/output column transfers, setup, validation, CPU flattening and buffer
+preparation, and output destruction are excluded. CPU results reuse buffers
+between calls.
+
+`--cast_case_filter` selects inputs for both validation and timing.
+`--bm_regex` filters only timed entries. `--cast_warmups` defaults to 3
+untimed calls per engine and case. `--cast_iterations` defaults to 100 calls
+per timed sample.
+
+To compare the two input distributions, run both on the same Release build
+and hardware.
+
+```bash
+for fixture in random_cents eighths; do
+  for run in 1 2 3 4 5; do
+    "$benchmark" --cast_case_filter="${fixture}_to_DECIMAL(15, 2)" \
+      --cast_warmups=3 --cast_iterations=20 --bm_max_trials=5 --bm_max_secs=1
+  done
+done
 ```
 
 ---
