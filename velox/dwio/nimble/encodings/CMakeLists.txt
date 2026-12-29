@@ -120,6 +120,7 @@ add_library(
   deprecated/BlockBitPackingEncodingView.h
   deprecated/BlockBitPackingEncoding.h
   VarintEncoding.h
+  VarintV2Encoding.h
   TrivialEncoding.h
   SubIntSplitEncoding.h
   SparseBoolEncoding.h

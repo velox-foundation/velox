@@ -49,6 +49,7 @@
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingTypeDispatch.h"
@@ -133,6 +134,10 @@ FOLLY_ALWAYS_INLINE std::unique_ptr<Encoding> createEncoding(
     }
     case EncodingType::Varint: {
       RETURN_ENCODING_BY_VARINT_TYPE(VarintEncoding, dataType);
+    }
+    case EncodingType::VarintV2: {
+      // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+      RETURN_ENCODING_BY_VARINT_TYPE(VarintV2Encoding, dataType);
     }
     case EncodingType::Constant: {
       RETURN_ENCODING_BY_DATA_TYPE(ConstantEncoding, dataType);
