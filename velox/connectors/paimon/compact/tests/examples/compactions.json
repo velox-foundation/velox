@@ -2546,5 +2546,276 @@
         "files" : [ "rewrite-0", "rewrite-1" ]
       } ]
     } ]
+  } ],
+  "appendManagers" : [ {
+    "name" : "min_file_num",
+    "minFileNum" : 5,
+    "forceRewriteAllFiles" : false,
+    "files" : [ {
+      "name" : "c",
+      "size" : 10,
+      "minSequenceNumber" : 20,
+      "maxSequenceNumber" : 29
+    }, {
+      "name" : "a",
+      "size" : 10,
+      "minSequenceNumber" : 0,
+      "maxSequenceNumber" : 9
+    }, {
+      "name" : "b",
+      "size" : 10,
+      "minSequenceNumber" : 10,
+      "maxSequenceNumber" : 19
+    } ],
+    "steps" : [ {
+      "fullCompaction" : false,
+      "calls" : [ ],
+      "result" : null,
+      "files" : [ "a", "b", "c" ]
+    }, {
+      "add" : {
+        "name" : "d",
+        "size" : 10,
+        "minSequenceNumber" : 30,
+        "maxSequenceNumber" : 39
+      }
+    }, {
+      "fullCompaction" : false,
+      "calls" : [ ],
+      "result" : null,
+      "files" : [ "a", "b", "c", "d" ]
+    }, {
+      "add" : {
+        "name" : "e",
+        "size" : 10,
+        "minSequenceNumber" : 40,
+        "maxSequenceNumber" : 49
+      }
+    }, {
+      "fullCompaction" : false,
+      "calls" : [ [ "a", "b", "c", "d", "e" ] ],
+      "result" : {
+        "before" : [ "a", "b", "c", "d", "e" ],
+        "after" : [ {
+          "name" : "rewrite-0",
+          "size" : 50,
+          "minSequenceNumber" : 0,
+          "maxSequenceNumber" : 49
+        } ]
+      },
+      "files" : [ "rewrite-0" ]
+    }, {
+      "add" : {
+        "name" : "f",
+        "size" : 10,
+        "minSequenceNumber" : 50,
+        "maxSequenceNumber" : 59
+      }
+    }, {
+      "add" : {
+        "name" : "g",
+        "size" : 10,
+        "minSequenceNumber" : 60,
+        "maxSequenceNumber" : 69
+      }
+    }, {
+      "add" : {
+        "name" : "h",
+        "size" : 10,
+        "minSequenceNumber" : 70,
+        "maxSequenceNumber" : 79
+      }
+    }, {
+      "add" : {
+        "name" : "i",
+        "size" : 10,
+        "minSequenceNumber" : 80,
+        "maxSequenceNumber" : 89
+      }
+    }, {
+      "fullCompaction" : false,
+      "calls" : [ [ "rewrite-0", "f", "g", "h", "i" ] ],
+      "result" : {
+        "before" : [ "rewrite-0", "f", "g", "h", "i" ],
+        "after" : [ {
+          "name" : "rewrite-1",
+          "size" : 90,
+          "minSequenceNumber" : 0,
+          "maxSequenceNumber" : 89
+        } ]
+      },
+      "files" : [ ]
+    } ]
+  }, {
+    "name" : "target_file_size",
+    "minFileNum" : 3,
+    "forceRewriteAllFiles" : false,
+    "files" : [ {
+      "name" : "a",
+      "size" : 150,
+      "minSequenceNumber" : 0,
+      "maxSequenceNumber" : 9
+    }, {
+      "name" : "b",
+      "size" : 60,
+      "minSequenceNumber" : 10,
+      "maxSequenceNumber" : 19
+    }, {
+      "name" : "c",
+      "size" : 250,
+      "minSequenceNumber" : 20,
+      "maxSequenceNumber" : 29
+    }, {
+      "name" : "d",
+      "size" : 10,
+      "minSequenceNumber" : 30,
+      "maxSequenceNumber" : 39
+    }, {
+      "name" : "e",
+      "size" : 10,
+      "minSequenceNumber" : 40,
+      "maxSequenceNumber" : 49
+    } ],
+    "steps" : [ {
+      "fullCompaction" : false,
+      "calls" : [ ],
+      "result" : null,
+      "files" : [ "d", "e" ]
+    }, {
+      "add" : {
+        "name" : "f",
+        "size" : 10,
+        "minSequenceNumber" : 50,
+        "maxSequenceNumber" : 59
+      }
+    }, {
+      "fullCompaction" : false,
+      "calls" : [ [ "d", "e", "f" ] ],
+      "result" : {
+        "before" : [ "d", "e", "f" ],
+        "after" : [ {
+          "name" : "rewrite-0",
+          "size" : 30,
+          "minSequenceNumber" : 30,
+          "maxSequenceNumber" : 59
+        } ]
+      },
+      "files" : [ "rewrite-0" ]
+    } ]
+  }, {
+    "name" : "full_compaction",
+    "minFileNum" : 5,
+    "forceRewriteAllFiles" : false,
+    "files" : [ {
+      "name" : "a",
+      "size" : 100,
+      "minSequenceNumber" : 0,
+      "maxSequenceNumber" : 9
+    }, {
+      "name" : "b",
+      "size" : 100,
+      "minSequenceNumber" : 10,
+      "maxSequenceNumber" : 19
+    } ],
+    "steps" : [ {
+      "fullCompaction" : true,
+      "calls" : [ ],
+      "result" : null,
+      "files" : [ "a", "b" ]
+    }, {
+      "add" : {
+        "name" : "c",
+        "size" : 10,
+        "minSequenceNumber" : 20,
+        "maxSequenceNumber" : 29
+      }
+    }, {
+      "add" : {
+        "name" : "d",
+        "size" : 10,
+        "minSequenceNumber" : 30,
+        "maxSequenceNumber" : 39
+      }
+    }, {
+      "add" : {
+        "name" : "e",
+        "size" : 10,
+        "minSequenceNumber" : 40,
+        "maxSequenceNumber" : 49
+      }
+    }, {
+      "fullCompaction" : true,
+      "calls" : [ [ "c", "d", "e" ] ],
+      "result" : {
+        "before" : [ "c", "d", "e" ],
+        "after" : [ {
+          "name" : "rewrite-0",
+          "size" : 30,
+          "minSequenceNumber" : 20,
+          "maxSequenceNumber" : 49
+        } ]
+      },
+      "files" : [ "rewrite-0" ]
+    }, {
+      "add" : {
+        "name" : "f",
+        "size" : 10,
+        "minSequenceNumber" : 50,
+        "maxSequenceNumber" : 59
+      }
+    }, {
+      "add" : {
+        "name" : "g",
+        "size" : 100,
+        "minSequenceNumber" : 60,
+        "maxSequenceNumber" : 69
+      }
+    }, {
+      "add" : {
+        "name" : "h",
+        "size" : 100,
+        "minSequenceNumber" : 70,
+        "maxSequenceNumber" : 79
+      }
+    }, {
+      "fullCompaction" : true,
+      "calls" : [ ],
+      "result" : null,
+      "files" : [ ]
+    }, {
+      "fullCompaction" : false,
+      "calls" : [ ],
+      "result" : null,
+      "files" : [ ]
+    } ]
+  }, {
+    "name" : "force_rewrite_all_files",
+    "minFileNum" : 5,
+    "forceRewriteAllFiles" : true,
+    "files" : [ {
+      "name" : "a",
+      "size" : 100,
+      "minSequenceNumber" : 0,
+      "maxSequenceNumber" : 9
+    } ],
+    "steps" : [ {
+      "fullCompaction" : true,
+      "calls" : [ [ "a" ] ],
+      "result" : {
+        "before" : [ "a" ],
+        "after" : [ {
+          "name" : "rewrite-0",
+          "size" : 100,
+          "minSequenceNumber" : 0,
+          "maxSequenceNumber" : 9
+        } ]
+      },
+      "files" : [ ]
+    }, {
+      "fullCompaction" : false,
+      "calls" : [ ],
+      "result" : null,
+      "files" : [ ]
+    } ]
   } ]
 }
