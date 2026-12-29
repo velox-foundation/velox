@@ -90,6 +90,9 @@ inline constexpr std::string_view kInvalidTimezone = "SPARK:INVALID_TIMEZONE";
 inline constexpr std::string_view kLegacyErrorTemp3243 =
     "SPARK:_LEGACY_ERROR_TEMP_3243";
 inline constexpr std::string_view kNullMapKey = "SPARK:NULL_MAP_KEY";
+/// For decimal overflow, Spark suggests disabling ANSI mode to return NULL.
+inline constexpr std::string_view kNumericValueOutOfRangeWithSuggestion =
+    "SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION";
 inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code
