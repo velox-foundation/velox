@@ -27,7 +27,7 @@ namespace {
 // starts a new run otherwise.
 std::vector<SortedRun> partitionRuns(
     const std::vector<DataFilePtr>& files,
-    const KeyComparator& comparator) {
+    const PaimonKeyComparator& comparator) {
   std::vector<std::vector<DataFilePtr>> runs;
   const auto endsLater = [&](size_t left, size_t right) {
     return comparator.compare(
@@ -61,7 +61,7 @@ std::vector<SortedRun> partitionRuns(
 
 std::vector<std::vector<SortedRun>> partitionIntervals(
     std::vector<DataFilePtr> files,
-    const KeyComparator& comparator) {
+    const PaimonKeyComparator& comparator) {
   std::stable_sort(
       files.begin(), files.end(), [&](const auto& left, const auto& right) {
         const auto result = comparator.compare(left->minKey, right->minKey);

@@ -16,12 +16,13 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
 #include <vector>
 
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
-#include "velox/connectors/paimon/compact/KeyComparator.h"
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 
 namespace facebook::velox::connector::paimon::compact {
 
@@ -43,7 +44,7 @@ class SortedRun {
   /// overlap.
   static SortedRun fromUnsorted(
       std::vector<DataFilePtr> files,
-      const KeyComparator& comparator);
+      const PaimonKeyComparator& comparator);
 
   const std::vector<DataFilePtr>& files() const {
     return files_;
@@ -60,7 +61,7 @@ class SortedRun {
 
   /// Throws unless each file starts after the key range of the previous file
   /// ends.
-  void validate(const KeyComparator& comparator) const;
+  void validate(const PaimonKeyComparator& comparator) const;
 
  private:
   explicit SortedRun(std::vector<DataFilePtr> files);
@@ -88,7 +89,7 @@ class Levels {
   Levels(
       const std::vector<DataFilePtr>& files,
       int32_t numLevels,
-      KeyComparator comparator);
+      PaimonKeyComparator comparator);
 
   /// Adds 'file', which a write flushed, to level 0.
   void addLevel0File(const DataFilePtr& file);
@@ -97,11 +98,11 @@ class Levels {
   const SortedRun& runOfLevel(int32_t level) const;
 
   int32_t numLevels() const {
-    return static_cast<int32_t>(levels_.size()) + 1;
+    return numLevels_;
   }
 
   int32_t maxLevel() const {
-    return static_cast<int32_t>(levels_.size());
+    return numLevels_ - 1;
   }
 
   /// Returns the number of files of level 0 plus the number of higher levels
@@ -137,15 +138,20 @@ class Levels {
     bool operator()(const DataFilePtr& left, const DataFilePtr& right) const;
   };
 
+  // Removes 'filesToRemove' from level 'level' and adds 'filesToAdd' to it. One
+  // of the two may be empty, but not both: update() only passes the levels that
+  // change.
   void updateLevel(
       int32_t level,
       const std::vector<DataFilePtr>& filesToRemove,
       const std::vector<DataFilePtr>& filesToAdd);
 
-  const KeyComparator comparator_;
+  const PaimonKeyComparator comparator_;
+  // Includes empty levels, which can be compaction destinations.
+  const int32_t numLevels_;
   std::set<DataFilePtr, Level0Order> level0_;
-  // Sorted runs of levels 1 to maxLevel().
-  std::vector<SortedRun> levels_;
+  // Stores only the non-empty runs above level 0, in level order.
+  std::map<int32_t, SortedRun> levels_;
 };
 
 } // namespace facebook::velox::connector::paimon::compact

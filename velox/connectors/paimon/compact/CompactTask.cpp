@@ -27,7 +27,7 @@ namespace facebook::velox::connector::paimon::compact {
 CompactionResult CompactTask::run(
     const CompactUnit& unit,
     int32_t maxLevel,
-    const KeyComparator& comparator,
+    const PaimonKeyComparator& comparator,
     CompactRewriter& rewriter,
     const Options& options) {
   CompactTask task(unit, maxLevel, comparator, rewriter, options);
@@ -38,7 +38,7 @@ CompactionResult CompactTask::run(
 CompactTask::CompactTask(
     const CompactUnit& unit,
     int32_t maxLevel,
-    const KeyComparator& comparator,
+    const PaimonKeyComparator& comparator,
     CompactRewriter& rewriter,
     const Options& options)
     : options_(options),

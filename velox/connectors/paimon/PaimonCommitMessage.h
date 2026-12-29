@@ -228,11 +228,13 @@ struct PaimonCommitMessage {
     bool operator==(const DataIncrement& other) const = default;
   };
 
-  /// Files that a compaction replaces and produces, as Paimon Java's
-  /// CompactIncrement.
+  /// Files that the compactions of a write remove from the bucket and add to
+  /// it, as Paimon Java's CompactIncrement, which names them compactBefore and
+  /// compactAfter. A Paimon committer commits them as a COMPACT snapshot,
+  /// after the APPEND snapshot of the DataIncrement.
   struct CompactIncrement {
-    std::vector<DataFile> compactBefore;
-    std::vector<DataFile> compactAfter;
+    std::vector<DataFile> filesToRemove;
+    std::vector<DataFile> filesToAdd;
     std::vector<DataFile> changelogFiles;
     std::vector<IndexFile> newIndexFiles;
     std::vector<IndexFile> deletedIndexFiles;

@@ -332,6 +332,18 @@ const std::vector<std::string_view>& systemColumns() {
   return kColumns;
 }
 
+// Returns whether a table writer only adds new files, and leaves compactions
+// to a dedicated job: PaimonTableOptions::kWriteOnly, or if it is not set, its
+// older name kWriteCompactionSkip.
+bool isWriteOnly(const Options& options) {
+  return booleanOption(
+      options,
+      options.contains(PaimonTableOptions::kWriteOnly)
+          ? PaimonTableOptions::kWriteOnly
+          : PaimonTableOptions::kWriteCompactionSkip,
+      false);
+}
+
 // Parses the compaction settings of a primary-key table from the table options
 // 'options'. Leaves checks of the settings to the writes that compact, as
 // Paimon Java does.
@@ -352,6 +364,7 @@ parseCompaction(const Options& options) {
   };
   PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction
       compaction;
+  compaction.writeOnly = isWriteOnly(options);
   compaction.numSortedRunCompactionTrigger =
       intOption(PaimonTableOptions::kNumSortedRunCompactionTrigger, 5);
   // Paimon Java's MathUtils.incrementSafely() does not overflow.
@@ -381,6 +394,8 @@ parseCompaction(const Options& options) {
       memorySizeOption(PaimonTableOptions::kCompactionIncrementalSizeThreshold);
   compaction.forceRewriteAllFiles = booleanOption(
       options, PaimonTableOptions::kCompactionForceRewriteAllFiles, false);
+  compaction.keepDeletes =
+      booleanOption(options, PaimonTableOptions::kChainTableEnabled, false);
   return compaction;
 }
 
@@ -467,23 +482,13 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
   return primaryKeyOptions;
 }
 
-// Returns whether writes leave compaction to a dedicated job, as the table
-// option 'write-only', or its fallback name 'write.compaction-skip', asks.
-bool isWriteOnly(const Options& options) {
-  return booleanOption(
-      options,
-      options.contains(PaimonTableOptions::kWriteOnly)
-          ? PaimonTableOptions::kWriteOnly
-          : PaimonTableOptions::kWriteCompactionSkip,
-      false);
-}
-
 // Returns the table option that makes a primary-key table with the settings
-// 'primaryKeyOptions' and the table options 'options' need compaction after
-// writes, or nullopt if none does. Paimon Java and paimon-cpp batch scans skip
-// the level-0 files of deletion-vector and first-row tables. The lookup and
-// full-compaction changelog producers write changelog files only when they
-// compact. 'force-lookup' asks writes to compact level 0 before each commit.
+// 'primaryKeyOptions' and the table options 'options' need lookup or full
+// compactions after writes, or nullopt if none does. Paimon Java and paimon-cpp
+// batch scans skip the level-0 files of deletion-vector and first-row tables,
+// which lookup compactions empty. The lookup and full-compaction changelog
+// producers write changelog files only in those compactions. 'force-lookup'
+// asks writes to compact level 0 with lookups before each commit.
 std::optional<std::string> optionRequiringCompaction(
     const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
         primaryKeyOptions,
@@ -921,13 +926,13 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     writeOptions.restoreBuckets =
         restoreBuckets(primaryKeyTable, overwrite, options);
   }
-  // Writes do not compact.
+  // Writes compact only by merging files.
   if (primaryKeyTable && !isWriteOnly(options)) {
     if (const auto errorMsg = optionRequiringCompaction(
             *writeOptions.primaryKeyOptions, options)) {
       VELOX_USER_FAIL(
-          "Paimon writes do not compact, so table option 'write-only' must be "
-          "true for a primary-key table with: {}",
+          "Paimon writes do not support lookup and full compactions, so table "
+          "option 'write-only' must be true for a primary-key table with: {}",
           *errorMsg);
     }
   }
@@ -1090,6 +1095,26 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
         restore_,
         "Paimon write to fixed buckets must have a PaimonWriteRestore");
   }
+}
+
+PaimonKeyComparator PaimonInsertTableHandle::keyComparator() const {
+  VELOX_CHECK(
+      writeOptions_.primaryKeyOptions.has_value(),
+      "Paimon table must have primary keys");
+  const auto& keys = writeOptions_.primaryKeyOptions->keys;
+  std::vector<TypePtr> types;
+  types.reserve(keys.size());
+  std::vector<int32_t> timestampPrecisions;
+  timestampPrecisions.reserve(keys.size());
+  for (const auto& key : keys) {
+    const auto& type = rowType_->findChild(key);
+    types.emplace_back(type);
+    timestampPrecisions.emplace_back(
+        type->kind() == TypeKind::TIMESTAMP ? timestampPrecision(key) : 0);
+  }
+  return PaimonKeyComparator(
+      ROW(std::vector<std::string>(keys), std::move(types)),
+      std::move(timestampPrecisions));
 }
 
 int32_t PaimonInsertTableHandle::timestampPrecision(

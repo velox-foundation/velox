@@ -18,9 +18,9 @@
 #include <cstdint>
 #include <vector>
 
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 #include "velox/connectors/paimon/compact/CompactStrategy.h"
 #include "velox/connectors/paimon/compact/CompactionResult.h"
-#include "velox/connectors/paimon/compact/KeyComparator.h"
 #include "velox/connectors/paimon/compact/Levels.h"
 
 namespace facebook::velox::connector::paimon::compact {
@@ -60,7 +60,7 @@ class CompactTask {
   static CompactionResult run(
       const CompactUnit& unit,
       int32_t maxLevel,
-      const KeyComparator& comparator,
+      const PaimonKeyComparator& comparator,
       CompactRewriter& rewriter,
       const Options& options);
 
@@ -68,7 +68,7 @@ class CompactTask {
   CompactTask(
       const CompactUnit& unit,
       int32_t maxLevel,
-      const KeyComparator& comparator,
+      const PaimonKeyComparator& comparator,
       CompactRewriter& rewriter,
       const Options& options);
 
@@ -99,7 +99,7 @@ class CompactTask {
   // unless deletes stay in every level.
   const int32_t maxLevel_;
   // Orders the keys of the files, to split them into sections.
-  const KeyComparator& comparator_;
+  const PaimonKeyComparator& comparator_;
   // Writes and moves the files.
   CompactRewriter& rewriter_;
   // Sections collected for the next flushCandidates().

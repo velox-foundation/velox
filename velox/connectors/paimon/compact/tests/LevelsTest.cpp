@@ -16,6 +16,7 @@
 #include "velox/connectors/paimon/compact/Levels.h"
 
 #include <algorithm>
+#include <limits>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -119,6 +120,49 @@ TEST(LevelsTest, level0FileNameTieBreaker) {
   EXPECT_THAT(levels.allFiles(), testing::ElementsAre(first, second));
 }
 
+TEST(LevelsTest, restoredLevels) {
+  // A file above the configured levels adds the levels up to its own, which
+  // stay after the file leaves them.
+  const auto file = makeFile("a", 5, 10, 0, 9, 0);
+  Levels levels({file}, 3, intKeyComparator());
+  EXPECT_EQ(levels.numLevels(), 6);
+  EXPECT_EQ(levels.maxLevel(), 5);
+  EXPECT_EQ(levels.numSortedRuns(), 1);
+  EXPECT_EQ(levels.nonEmptyHighestLevel(), 5);
+  levels.update({file}, {});
+  EXPECT_EQ(levels.numLevels(), 6);
+  EXPECT_EQ(levels.nonEmptyHighestLevel(), -1);
+
+  // Files below the highest configured level do not change the levels.
+  const Levels configured(
+      {makeFile("a", 1, 10, 0, 9, 0)}, 3, intKeyComparator());
+  EXPECT_EQ(configured.numLevels(), 3);
+  EXPECT_EQ(configured.maxLevel(), 2);
+}
+
+TEST(LevelsTest, emptyLevels) {
+  // Levels without files have no sorted run, and may take files later.
+  const auto low = makeFile("low", 1, 10, 0, 9, 0);
+  Levels levels({low}, 4, intKeyComparator());
+  EXPECT_TRUE(levels.runOfLevel(2).empty());
+  EXPECT_EQ(levels.numSortedRuns(), 1);
+
+  // Moves the file to level 3, which leaves level 1 empty.
+  const auto high = makeFile("low", 3, 10, 0, 9, 0);
+  levels.update({low}, {high});
+  EXPECT_TRUE(levels.runOfLevel(1).empty());
+  EXPECT_THAT(levels.runOfLevel(3).files(), testing::ElementsAre(high));
+  EXPECT_THAT(levels.allFiles(), testing::ElementsAre(high));
+  EXPECT_EQ(levels.numSortedRuns(), 1);
+  EXPECT_EQ(levels.nonEmptyHighestLevel(), 3);
+  EXPECT_EQ(levels.totalFileSize(), 10);
+
+  // An update without files changes nothing.
+  levels.update({}, {});
+  EXPECT_THAT(levels.allFiles(), testing::ElementsAre(high));
+  VELOX_ASSERT_THROW(levels.runOfLevel(4), "(4 vs. 3)");
+}
+
 TEST(LevelsTest, invalidLevels) {
   VELOX_ASSERT_THROW(
       Levels(
@@ -133,6 +177,15 @@ TEST(LevelsTest, invalidLevels) {
   VELOX_ASSERT_THROW(
       levels.update({}, {makeFile("a", 3, 10, 0, 9, 0)}),
       "Level of a Paimon data file is above the highest level: a");
+  VELOX_ASSERT_THROW(
+      Levels({makeFile("a", -1, 10, 0, 9, 0)}, 3, intKeyComparator()),
+      "(-1 vs. 0)");
+  VELOX_ASSERT_THROW(
+      Levels(
+          {makeFile("a", std::numeric_limits<int32_t>::max(), 10, 0, 9, 0)},
+          3,
+          intKeyComparator()),
+      "Level of a Paimon data file is too large: a");
 }
 
 TEST(LevelsTest, sortedRun) {

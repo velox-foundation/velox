@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/connectors/paimon/compact/KeyComparator.h"
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 
 #include <string>
 #include <vector>
@@ -30,7 +30,7 @@ namespace {
 
 using compaction_test::fixtures;
 
-TEST(KeyComparatorTest, keyComparisonsMatchJava) {
+TEST(PaimonKeyComparatorTest, keyComparisonsMatchJava) {
   struct TestParam {
     std::string name;
     RowTypePtr keyType;
@@ -63,7 +63,7 @@ TEST(KeyComparatorTest, keyComparisonsMatchJava) {
   ASSERT_EQ(comparisons.size(), testSettings.size());
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
-    const KeyComparator comparator(
+    const PaimonKeyComparator comparator(
         testData.keyType, testData.timestampPrecisions);
     const auto& expected = comparisons.at(testData.name);
     std::vector<std::string> keys;
@@ -83,9 +83,9 @@ TEST(KeyComparatorTest, keyComparisonsMatchJava) {
   }
 }
 
-TEST(KeyComparatorTest, unsupportedKeyType) {
+TEST(PaimonKeyComparatorTest, unsupportedKeyType) {
   VELOX_ASSERT_USER_THROW(
-      KeyComparator(ROW("k", ARRAY(INTEGER())), {0}),
+      PaimonKeyComparator(ROW("k", ARRAY(INTEGER())), {0}),
       "Unsupported type of a Paimon primary key: ARRAY<INTEGER>");
 }
 

@@ -490,7 +490,7 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
     }
     // A compaction of one section compares no keys, so the precisions of
     // TIMESTAMP keys do not matter.
-    const compact::KeyComparator keyComparator(
+    const PaimonKeyComparator keyComparator(
         ROW(std::vector<std::string>(keys), std::move(keyTypes)),
         std::vector<int32_t>(keys.size(), 0));
     std::vector<RowVectorPtr> batches;

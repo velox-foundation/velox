@@ -41,6 +41,7 @@
 #include "velox/connectors/paimon/PaimonChars.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
+#include "velox/connectors/paimon/PaimonDataFile.h"
 #include "velox/connectors/paimon/PaimonFileIndexWriter.h"
 #include "velox/connectors/paimon/PaimonMergeTreeWriter.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
@@ -162,6 +163,50 @@ std::unique_ptr<core::PartitionFunction> makeBucketFunction(
       writeOptions.numBuckets,
       std::move(keys),
       /*bucketToPartition=*/std::vector<int32_t>{});
+}
+
+// Returns the handle of the table of 'handle' that the compactions of the
+// writes read through the connector 'connectorId', or nullptr if the writes do
+// not compact: writes to append-only tables, with the 'write-only' table
+// option, or with the session property of 'config' off in 'connectorQueryCtx'.
+std::shared_ptr<const PaimonTableHandle> makeCompactionTableHandle(
+    const PaimonInsertTableHandle& handle,
+    const PaimonConfig& config,
+    const ConnectorQueryCtx& connectorQueryCtx,
+    const std::string& connectorId) {
+  const auto& writeOptions = handle.writeOptions();
+  if (!writeOptions.primaryKeyOptions.has_value() ||
+      writeOptions.primaryKeyOptions->compaction.writeOnly ||
+      !config.writeCompaction(connectorQueryCtx.sessionProperties())) {
+    return nullptr;
+  }
+  // Paimon Java drops the expired rows of the files that it compacts.
+  if (handle.options().contains(PaimonTableOptions::kRecordLevelExpireTime)) {
+    VELOX_NYI(
+        "Paimon write compactions do not support the table option: {}",
+        PaimonTableOptions::kRecordLevelExpireTime);
+  }
+  if (writeOptions.primaryKeyOptions->mergeOptions.sequenceSnapshotOrdering) {
+    VELOX_NYI(
+        "Paimon write compactions do not support the table option: {}",
+        PaimonTableOptions::kSequenceSnapshotOrdering);
+  }
+  return std::make_shared<PaimonTableHandle>(
+      connectorId,
+      handle.tablePath(),
+      handle.schemaId(),
+      handle.rowType(),
+      handle.fieldIds(),
+      PaimonTableType::kPrimaryKey,
+      handle.partitionKeys(),
+      handle.options(),
+      common::SubfieldFilters{},
+      /*remainingFilter=*/nullptr,
+      std::vector<connector::FileColumnHandlePtr>{},
+      /*sampleRate=*/1.0,
+      /*dbName=*/"",
+      handle.primaryKeys(),
+      handle.schemas());
 }
 
 std::unique_ptr<hive::PartitionIdGenerator> makePartitionIdGenerator(
@@ -994,7 +1039,10 @@ PaimonDataSink::PaimonDataSink(
     std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle,
     const ConnectorQueryCtx* connectorQueryCtx,
     CommitStrategy commitStrategy,
-    std::shared_ptr<const PaimonConfig> paimonConfig)
+    std::shared_ptr<const PaimonConfig> paimonConfig,
+    const std::string& connectorId,
+    FileHandleFactory* fileHandleFactory,
+    folly::Executor* ioExecutor)
     : FileDataSink(
           std::move(inputType),
           connectorQueryCtx,
@@ -1030,6 +1078,13 @@ PaimonDataSink::PaimonDataSink(
           std::numeric_limits<uint64_t>::max()),
       insertTableHandle_(std::move(insertTableHandle)),
       paimonConfig_(std::move(paimonConfig)),
+      fileHandleFactory_(fileHandleFactory),
+      ioExecutor_(ioExecutor),
+      compactionTableHandle_(makeCompactionTableHandle(
+          *insertTableHandle_,
+          *paimonConfig_,
+          *connectorQueryCtx,
+          connectorId)),
       partitionComputer_(makePartitionComputer(
           *insertTableHandle_,
           insertTableHandle_->writeOptions().partitionDefaultName)),
@@ -1053,6 +1108,9 @@ PaimonDataSink::PaimonDataSink(
       "Paimon write input must have the columns of the table: {} vs. {}",
       inputType_->toString(),
       insertTableHandle_->rowType()->toString());
+  if (compactionTableHandle_ != nullptr) {
+    VELOX_CHECK_NOT_NULL(fileHandleFactory_);
+  }
   if (storageFormat_ == dwio::common::FileFormat::NIMBLE) {
     const auto& rowType = *insertTableHandle_->rowType();
     for (column_index_t i = 0; i < rowType.size(); ++i) {
@@ -1140,25 +1198,30 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
   const auto version = commitMessageVersion();
   std::vector<std::string> messages;
   for (size_t i = 0; i < writerInfo_.size(); ++i) {
-    const auto& files = writerInfo_[i]->writtenFiles;
-    if (files.empty()) {
-      continue;
-    }
     const auto& writer = bucketWriters_.at(i);
     PaimonCommitMessage message;
+    if (writeOptions.primaryKeyOptions.has_value()) {
+      // The writer of the bucket also keeps the files that its compactions
+      // remove and add.
+      const auto& mergeTreeWriter =
+          *checkedPointerCast<const PaimonMergeTreeWriter>(writers_[i].get());
+      message.dataIncrement.newFiles = mergeTreeWriter.dataFiles();
+      message.compactIncrement = mergeTreeWriter.compactIncrement();
+    } else {
+      message.dataIncrement.newFiles = writer.dataFiles;
+    }
+    // A writer writes no data files if the table drops all its rows, but may
+    // still compact the files of its bucket, which removes files.
+    if (message.dataIncrement.newFiles.empty() &&
+        message.compactIncrement.filesToRemove.empty()) {
+      continue;
+    }
     message.partition =
         PaimonBinaryRow::serialize(numPartitionKeys, writer.partition);
     message.bucket = writer.bucket;
     // A bucket of restored files that the table had with another number of
     // buckets fails in ensureWriter().
     message.totalBuckets = writeOptions.numBuckets;
-    const auto& newFiles = writeOptions.primaryKeyOptions.has_value()
-        ? checkedPointerCast<const PaimonMergeTreeWriter>(writers_[i].get())
-              ->dataFiles()
-        : writer.dataFiles;
-    // Each file that the writer closed has its metadata.
-    VELOX_CHECK_EQ(newFiles.size(), files.size());
-    message.dataIncrement.newFiles = newFiles;
     messages.emplace_back(version + message.serialize());
   }
   return messages;
@@ -1189,7 +1252,7 @@ uint32_t PaimonDataSink::ensureWriter(const hive::WriterId& id) {
   writer.bucket = static_cast<int32_t>(id.bucketId.value_or(0));
   writer.uuid = boost::uuids::to_string(boost::uuids::random_generator()());
   if (insertTableHandle_->writeOptions().restoreBuckets) {
-    const auto restored =
+    auto restored =
         insertTableHandle_->restore()->restore(writer.partition, writer.bucket);
     if (restored.totalBuckets.has_value()) {
       checkRestoredBuckets(id, restored.totalBuckets.value());
@@ -1199,6 +1262,16 @@ uint32_t PaimonDataSink::ensureWriter(const hive::WriterId& id) {
         -1,
         "Paimon write restore must return a sequence number of -1 or more");
     writer.firstSequenceNumber = restored.maxSequenceNumber + 1;
+    if (compactionTableHandle_ != nullptr) {
+      // A compaction that misses existing files could overlap them in their
+      // level, or drop the deletes of their rows.
+      VELOX_USER_CHECK(
+          restored.maxSequenceNumber < 0 || !restored.dataFiles.empty(),
+          "Paimon write restore must return the data files of a bucket that "
+          "has files when writes compact: max sequence number {}",
+          restored.maxSequenceNumber);
+      writer.existingFiles = std::move(restored.dataFiles);
+    }
   }
   bucketWriters_.emplace_back(std::move(writer));
   return appendWriter(id);
@@ -1273,7 +1346,54 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
               onClose(std::move(file));
             });
       },
-      [this, writerIndex]() { return getCurrentFileBytes(writerIndex); });
+      [this, writerIndex]() { return getCurrentFileBytes(writerIndex); },
+      makeCompaction(writerIndex));
+}
+
+std::optional<compact::InlineCompactor::Options> PaimonDataSink::makeCompaction(
+    size_t writerIndex) {
+  if (compactionTableHandle_ == nullptr) {
+    return std::nullopt;
+  }
+  const auto bucketDirectory =
+      writerInfo_[writerIndex]->writerParameters.targetDirectory();
+  const auto fileSystem =
+      filesystems::getFileSystem(bucketDirectory, paimonConfig_->config());
+  return compact::InlineCompactor::Options{
+      .existingFiles = std::move(bucketWriters_[writerIndex].existingFiles),
+      .createReaderFn =
+          [this, bucketDirectory](
+              const PaimonKeyComparator& keyComparator,
+              const std::vector<std::vector<compact::SortedRun>>& sections,
+              bool dropDelete) {
+            std::vector<std::vector<PaimonDataFile>> files;
+            files.reserve(sections.size());
+            for (const auto& section : sections) {
+              auto& sectionFiles = files.emplace_back();
+              for (const auto& run : section) {
+                for (const auto& file : run.files()) {
+                  sectionFiles.emplace_back(toPaimonDataFile(
+                      *file, dataFilePath(bucketDirectory, *file)));
+                }
+              }
+            }
+            return std::make_unique<compact::MergeTreeReader>(
+                *compactionTableHandle_,
+                keyComparator,
+                std::move(files),
+                dropDelete,
+                connectorQueryCtx_,
+                paimonConfig_,
+                fileHandleFactory_,
+                ioExecutor_);
+          },
+      .deleteFileFn =
+          [bucketDirectory,
+           fileSystem](const PaimonCommitMessage::DataFile& file) {
+            deleteDataFile(
+                dataFilePath(bucketDirectory, file), file, *fileSystem);
+          },
+  };
 }
 
 std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(

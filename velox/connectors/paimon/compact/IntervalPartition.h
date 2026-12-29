@@ -17,7 +17,7 @@
 
 #include <vector>
 
-#include "velox/connectors/paimon/compact/KeyComparator.h"
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 #include "velox/connectors/paimon/compact/Levels.h"
 
 namespace facebook::velox::connector::paimon::compact {
@@ -30,6 +30,6 @@ namespace facebook::velox::connector::paimon::compact {
 /// partition is unspecified.
 std::vector<std::vector<SortedRun>> partitionIntervals(
     std::vector<DataFilePtr> files,
-    const KeyComparator& comparator);
+    const PaimonKeyComparator& comparator);
 
 } // namespace facebook::velox::connector::paimon::compact

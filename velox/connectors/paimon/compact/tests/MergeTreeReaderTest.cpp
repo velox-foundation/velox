@@ -36,7 +36,7 @@ class MergeTreeReaderTest : public PaimonMergeReaderTestBase {
  protected:
   // Returns the comparator of the keys of the table of 'tableHandle', whose
   // TIMESTAMP keys have 'timestampPrecision'.
-  static KeyComparator makeKeyComparator(
+  static PaimonKeyComparator makeKeyComparator(
       const PaimonTableHandle& tableHandle,
       int32_t timestampPrecision = 0) {
     const auto& keys = tableHandle.nonPartitionPrimaryKeys();
@@ -45,7 +45,7 @@ class MergeTreeReaderTest : public PaimonMergeReaderTestBase {
     for (const auto& key : keys) {
       types.emplace_back(tableHandle.rowType()->findChild(key));
     }
-    return KeyComparator(
+    return PaimonKeyComparator(
         ROW(std::vector<std::string>(keys), std::move(types)),
         std::vector<int32_t>(keys.size(), timestampPrecision));
   }

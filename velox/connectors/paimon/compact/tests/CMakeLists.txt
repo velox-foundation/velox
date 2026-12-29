@@ -21,8 +21,8 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     CompactTaskTest.cpp
     CompactionResultTest.cpp
     IntervalPartitionTest.cpp
-    KeyComparatorTest.cpp
     LevelsTest.cpp
+    PaimonKeyComparatorTest.cpp
   )
   velox_add_test_headers(velox_paimon_compaction_test CompactionTestData.h RecordingRewriter.h)
   add_test(
@@ -36,6 +36,18 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_paimon_compaction
     velox_paimon_commit_message
     velox_paimon_binary_row
+    velox_dwio_common_test_utils
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
+  add_executable(velox_paimon_inline_compactor_test InlineCompactorTest.cpp)
+  velox_add_test_headers(velox_paimon_inline_compactor_test CompactionTestData.h)
+  add_test(velox_paimon_inline_compactor_test velox_paimon_inline_compactor_test)
+  target_link_libraries(
+    velox_paimon_inline_compactor_test
+    velox_paimon_connector
     velox_dwio_common_test_utils
     GTest::gtest
     GTest::gtest_main

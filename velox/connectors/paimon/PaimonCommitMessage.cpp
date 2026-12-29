@@ -488,8 +488,8 @@ std::string PaimonCommitMessage::serialize() const {
   appendDataFiles(dataIncrement.changelogFiles, out);
   appendIndexFiles(dataIncrement.newIndexFiles, out);
   appendIndexFiles(dataIncrement.deletedIndexFiles, out);
-  appendDataFiles(compactIncrement.compactBefore, out);
-  appendDataFiles(compactIncrement.compactAfter, out);
+  appendDataFiles(compactIncrement.filesToRemove, out);
+  appendDataFiles(compactIncrement.filesToAdd, out);
   appendDataFiles(compactIncrement.changelogFiles, out);
   appendIndexFiles(compactIncrement.newIndexFiles, out);
   appendIndexFiles(compactIncrement.deletedIndexFiles, out);
@@ -509,8 +509,8 @@ PaimonCommitMessage PaimonCommitMessage::deserialize(std::string_view bytes) {
   message.dataIncrement.changelogFiles = readDataFiles(input);
   message.dataIncrement.newIndexFiles = readIndexFiles(input);
   message.dataIncrement.deletedIndexFiles = readIndexFiles(input);
-  message.compactIncrement.compactBefore = readDataFiles(input);
-  message.compactIncrement.compactAfter = readDataFiles(input);
+  message.compactIncrement.filesToRemove = readDataFiles(input);
+  message.compactIncrement.filesToAdd = readDataFiles(input);
   message.compactIncrement.changelogFiles = readDataFiles(input);
   message.compactIncrement.newIndexFiles = readIndexFiles(input);
   message.compactIncrement.deletedIndexFiles = readIndexFiles(input);

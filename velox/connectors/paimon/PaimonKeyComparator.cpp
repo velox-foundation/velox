@@ -13,12 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/connectors/paimon/compact/KeyComparator.h"
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 
-namespace facebook::velox::connector::paimon::compact {
+namespace facebook::velox::connector::paimon {
 namespace {
 
 // Returns -1, 0 or 1 as 'left' is smaller than, equal to or larger than
@@ -99,7 +99,7 @@ int32_t compareField(
 
 } // namespace
 
-KeyComparator::KeyComparator(
+PaimonKeyComparator::PaimonKeyComparator(
     RowTypePtr keyType,
     std::vector<int32_t> timestampPrecisions)
     : keyType_(std::move(keyType)),
@@ -110,8 +110,9 @@ KeyComparator::KeyComparator(
   }
 }
 
-int32_t KeyComparator::compare(std::string_view left, std::string_view right)
-    const {
+int32_t PaimonKeyComparator::compare(
+    std::string_view left,
+    std::string_view right) const {
   const auto numKeys = static_cast<int32_t>(keyType_->size());
   // The serialized form starts with the number of fields.
   const auto leftRow = PaimonBinaryReader::row(
@@ -136,4 +137,4 @@ int32_t KeyComparator::compare(std::string_view left, std::string_view right)
   return 0;
 }
 
-} // namespace facebook::velox::connector::paimon::compact
+} // namespace facebook::velox::connector::paimon

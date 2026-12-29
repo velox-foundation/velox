@@ -23,8 +23,8 @@
 #include "velox/connectors/common/FileConfig.h"
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
-#include "velox/connectors/paimon/compact/KeyComparator.h"
 #include "velox/dwio/common/Statistics.h"
 
 namespace facebook::velox::connector::paimon::compact {
@@ -57,7 +57,7 @@ class MergeTreeReader {
   /// order.
   MergeTreeReader(
       const PaimonTableHandle& tableHandle,
-      const KeyComparator& keyComparator,
+      const PaimonKeyComparator& keyComparator,
       std::vector<std::vector<PaimonDataFile>> sections,
       bool dropDelete,
       const ConnectorQueryCtx* connectorQueryCtx,

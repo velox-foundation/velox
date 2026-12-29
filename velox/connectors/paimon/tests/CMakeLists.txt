@@ -372,6 +372,18 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     fmt::fmt
   )
 
+  add_executable(velox_paimon_data_file_test PaimonDataFileTest.cpp)
+  add_test(velox_paimon_data_file_test velox_paimon_data_file_test)
+  target_link_libraries(
+    velox_paimon_data_file_test
+    velox_paimon_data_file
+    velox_file
+    velox_test_util
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(velox_paimon_commit_message_test PaimonCommitMessageTest.cpp)
   add_test(
     NAME velox_paimon_commit_message_test

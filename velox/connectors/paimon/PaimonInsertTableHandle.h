@@ -26,7 +26,9 @@
 #include "velox/common/compression/Compression.h"
 #include "velox/connectors/Connector.h"
 #include "velox/connectors/paimon/PaimonBucketFunction.h"
+#include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 #include "velox/connectors/paimon/PaimonSpecialFields.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
@@ -53,6 +55,12 @@ class PaimonWriteRestore : public ISerializable {
     /// Largest sequence number of the existing files of the bucket, or -1 if
     /// the bucket has none. New files take the next sequence numbers.
     int64_t maxSequenceNumber{-1};
+
+    /// Data files of the bucket, which the compactions of the write read and
+    /// rewrite with the files that the write adds. Empty if the bucket has
+    /// none. Writes that compact fail for a bucket that has files, by
+    /// 'maxSequenceNumber', but none here.
+    std::vector<PaimonCommitMessage::DataFile> dataFiles{};
   };
 
   virtual ~PaimonWriteRestore() = default;
@@ -246,6 +254,12 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       /// Settings of the compactions of the buckets of a primary-key table,
       /// parsed from the table options as Paimon Java's CoreOptions does.
       struct Compaction {
+        /// PaimonTableOptions::kWriteOnly, or its older name
+        /// kWriteCompactionSkip: whether the writers only add new files to the
+        /// buckets that they write. Unless true, they also compact the buckets
+        /// with these settings. If true, dedicated compaction jobs do.
+        bool writeOnly{false};
+
         /// The 'num-sorted-run.compaction-trigger' option: the number of
         /// sorted runs of a bucket from which universal compaction compacts
         /// the bucket.
@@ -300,6 +314,11 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
         /// compaction rewrites every file it picks, and a full compaction
         /// rewrites the files of the highest level alone.
         bool forceRewriteAllFiles{false};
+
+        /// The 'chain-table.enabled' option: whether the table is a chain
+        /// table, whose compactions keep DELETE and UPDATE_BEFORE rows in
+        /// every level, as Paimon Java's do.
+        bool keepDeletes{false};
 
         bool operator==(const Compaction& other) const = default;
       };
@@ -457,6 +476,11 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   const std::vector<PaimonFieldId>& fieldIds() const {
     return fieldIds_;
   }
+
+  /// Returns the comparator of the keys of the primary-key table, which data
+  /// files hold as their min and max keys. Must not be called for an
+  /// append-only table.
+  PaimonKeyComparator keyComparator() const;
 
   /// Returns the Paimon precision of the TIMESTAMP column 'name'.
   int32_t timestampPrecision(const std::string& name) const;

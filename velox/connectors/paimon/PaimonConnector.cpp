@@ -68,13 +68,19 @@ std::unique_ptr<DataSink> PaimonConnector::createDataSink(
     CommitStrategy commitStrategy) {
   VELOX_CHECK_NOT_NULL(
       connectorInsertTableHandle, "Missing Paimon insert table handle");
+  // The compactions of the sink read the existing files of the buckets back,
+  // with the file handle factory and the executor of the connector that the
+  // scans of createDataSource() read with.
   return std::make_unique<PaimonDataSink>(
       std::move(inputType),
       checkedPointerCast<const PaimonInsertTableHandle>(
           connectorInsertTableHandle),
       connectorQueryCtx,
       commitStrategy,
-      paimonConfig_);
+      paimonConfig_,
+      connectorId(),
+      &fileHandleFactory_,
+      ioExecutor_);
 }
 
 void PaimonConnector::registerSerDe() {

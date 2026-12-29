@@ -23,7 +23,7 @@ namespace facebook::velox::connector::paimon::compact {
 CompactManager::CompactManager(
     Levels levels,
     std::unique_ptr<CompactStrategy> strategy,
-    KeyComparator comparator,
+    PaimonKeyComparator comparator,
     std::unique_ptr<CompactRewriter> rewriter,
     const Options& options)
     : options_(options),

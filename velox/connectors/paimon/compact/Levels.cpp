@@ -16,6 +16,7 @@
 #include "velox/connectors/paimon/compact/Levels.h"
 
 #include <algorithm>
+#include <limits>
 #include <tuple>
 
 #include "velox/common/base/Exceptions.h"
@@ -33,6 +34,25 @@ int64_t totalFileSize(const std::vector<DataFilePtr>& files) {
   return totalSize;
 }
 
+// Returns the number of levels: 'numLevels', or more if 'files' have higher
+// levels.
+int32_t restoredNumLevels(
+    int32_t numLevels,
+    const std::vector<DataFilePtr>& files) {
+  for (const auto& file : files) {
+    VELOX_CHECK_LT(
+        file->level,
+        std::numeric_limits<int32_t>::max(),
+        "Level of a Paimon data file is too large: {}",
+        file->fileName);
+    numLevels = std::max(numLevels, file->level + 1);
+  }
+  // The 'num-levels' table option sets the number of levels.
+  VELOX_USER_CHECK_GT(
+      numLevels, 1, "Paimon tables must have at least 2 levels");
+  return numLevels;
+}
+
 } // namespace
 
 SortedRun::SortedRun(std::vector<DataFilePtr> files)
@@ -44,7 +64,7 @@ SortedRun SortedRun::fromSorted(std::vector<DataFilePtr> files) {
 
 SortedRun SortedRun::fromUnsorted(
     std::vector<DataFilePtr> files,
-    const KeyComparator& comparator) {
+    const PaimonKeyComparator& comparator) {
   std::stable_sort(
       files.begin(), files.end(), [&](const auto& left, const auto& right) {
         return comparator.compare(left->minKey, right->minKey) < 0;
@@ -54,7 +74,7 @@ SortedRun SortedRun::fromUnsorted(
   return run;
 }
 
-void SortedRun::validate(const KeyComparator& comparator) const {
+void SortedRun::validate(const PaimonKeyComparator& comparator) const {
   for (size_t i = 1; i < files_.size(); ++i) {
     VELOX_CHECK_GT(
         comparator.compare(files_[i]->minKey, files_[i - 1]->maxKey),
@@ -64,27 +84,6 @@ void SortedRun::validate(const KeyComparator& comparator) const {
         files_[i]->fileName);
   }
 }
-
-namespace {
-
-// Returns 'files' grouped by level, for levels 0 to 'numLevels' - 1.
-std::vector<std::vector<DataFilePtr>> groupByLevel(
-    const std::vector<DataFilePtr>& files,
-    int32_t numLevels) {
-  std::vector<std::vector<DataFilePtr>> filesByLevel(numLevels);
-  for (const auto& file : files) {
-    VELOX_CHECK_GE(file->level, 0);
-    VELOX_CHECK_LT(
-        file->level,
-        numLevels,
-        "Level of a Paimon data file is above the highest level: {}",
-        file->fileName);
-    filesByLevel[file->level].emplace_back(file);
-  }
-  return filesByLevel;
-}
-
-} // namespace
 
 bool Levels::Level0Order::operator()(
     const DataFilePtr& left,
@@ -103,19 +102,10 @@ bool Levels::Level0Order::operator()(
 Levels::Levels(
     const std::vector<DataFilePtr>& files,
     int32_t numLevels,
-    KeyComparator comparator)
-    : comparator_(std::move(comparator)) {
-  int32_t restoredNumLevels{numLevels};
-  for (const auto& file : files) {
-    restoredNumLevels = std::max(restoredNumLevels, file->level + 1);
-  }
-  VELOX_CHECK_GT(
-      restoredNumLevels, 1, "Paimon tables must have at least 2 levels");
-  levels_.resize(restoredNumLevels - 1);
-  const auto filesByLevel = groupByLevel(files, restoredNumLevels);
-  for (int32_t level = 0; level < restoredNumLevels; ++level) {
-    updateLevel(level, {}, filesByLevel[level]);
-  }
+    PaimonKeyComparator comparator)
+    : comparator_(std::move(comparator)),
+      numLevels_(restoredNumLevels(numLevels, files)) {
+  update({}, files);
 }
 
 void Levels::addLevel0File(const DataFilePtr& file) {
@@ -128,24 +118,18 @@ void Levels::addLevel0File(const DataFilePtr& file) {
 const SortedRun& Levels::runOfLevel(int32_t level) const {
   VELOX_CHECK_GT(level, 0, "Level 0 has no single sorted run");
   VELOX_CHECK_LE(level, maxLevel());
-  return levels_[level - 1];
+  static const SortedRun kEmptyRun;
+  const auto run = levels_.find(level);
+  return run == levels_.end() ? kEmptyRun : run->second;
 }
 
 int32_t Levels::numSortedRuns() const {
-  auto numRuns = static_cast<int32_t>(level0_.size());
-  for (const auto& run : levels_) {
-    if (!run.empty()) {
-      ++numRuns;
-    }
-  }
-  return numRuns;
+  return static_cast<int32_t>(level0_.size() + levels_.size());
 }
 
 int32_t Levels::nonEmptyHighestLevel() const {
-  for (auto level = maxLevel(); level > 0; --level) {
-    if (!levels_[level - 1].empty()) {
-      return level;
-    }
+  if (!levels_.empty()) {
+    return levels_.rbegin()->first;
   }
   return level0_.empty() ? -1 : 0;
 }
@@ -155,7 +139,7 @@ int64_t Levels::totalFileSize() const {
   for (const auto& file : level0_) {
     totalSize += file->fileSize;
   }
-  for (const auto& run : levels_) {
+  for (const auto& [level, run] : levels_) {
     totalSize += run.totalSize();
   }
   return totalSize;
@@ -175,10 +159,8 @@ std::vector<LevelSortedRun> Levels::levelSortedRuns() const {
   for (const auto& file : level0_) {
     runs.push_back({.level = 0, .run = SortedRun::fromSorted({file})});
   }
-  for (int32_t level = 1; level <= maxLevel(); ++level) {
-    if (!levels_[level - 1].empty()) {
-      runs.push_back({.level = level, .run = levels_[level - 1]});
-    }
+  for (const auto& [level, run] : levels_) {
+    runs.push_back({.level = level, .run = run});
   }
   return runs;
 }
@@ -186,10 +168,28 @@ std::vector<LevelSortedRun> Levels::levelSortedRuns() const {
 void Levels::update(
     const std::vector<DataFilePtr>& filesToRemove,
     const std::vector<DataFilePtr>& filesToAdd) {
-  const auto removedByLevel = groupByLevel(filesToRemove, numLevels());
-  const auto addedByLevel = groupByLevel(filesToAdd, numLevels());
-  for (int32_t level = 0; level < numLevels(); ++level) {
-    updateLevel(level, removedByLevel[level], addedByLevel[level]);
+  struct LevelUpdate {
+    std::vector<DataFilePtr> filesToRemove;
+    std::vector<DataFilePtr> filesToAdd;
+  };
+  std::map<int32_t, LevelUpdate> updates;
+  const auto updateFor = [&](const DataFilePtr& file) -> LevelUpdate& {
+    VELOX_CHECK_GE(file->level, 0);
+    VELOX_CHECK_LT(
+        file->level,
+        numLevels_,
+        "Level of a Paimon data file is above the highest level: {}",
+        file->fileName);
+    return updates[file->level];
+  };
+  for (const auto& file : filesToRemove) {
+    updateFor(file).filesToRemove.push_back(file);
+  }
+  for (const auto& file : filesToAdd) {
+    updateFor(file).filesToAdd.push_back(file);
+  }
+  for (const auto& [level, update] : updates) {
+    updateLevel(level, update.filesToRemove, update.filesToAdd);
   }
 }
 
@@ -197,9 +197,7 @@ void Levels::updateLevel(
     int32_t level,
     const std::vector<DataFilePtr>& filesToRemove,
     const std::vector<DataFilePtr>& filesToAdd) {
-  if (filesToRemove.empty() && filesToAdd.empty()) {
-    return;
-  }
+  VELOX_CHECK(!filesToRemove.empty() || !filesToAdd.empty());
   if (level == 0) {
     for (const auto& file : filesToRemove) {
       level0_.erase(file);
@@ -210,7 +208,7 @@ void Levels::updateLevel(
     return;
   }
   std::vector<DataFilePtr> files;
-  for (const auto& file : levels_[level - 1].files()) {
+  for (const auto& file : runOfLevel(level).files()) {
     const bool removed = std::any_of(
         filesToRemove.begin(),
         filesToRemove.end(),
@@ -220,7 +218,12 @@ void Levels::updateLevel(
     }
   }
   files.insert(files.end(), filesToAdd.begin(), filesToAdd.end());
-  levels_[level - 1] = SortedRun::fromUnsorted(std::move(files), comparator_);
+  if (files.empty()) {
+    levels_.erase(level);
+  } else {
+    levels_.insert_or_assign(
+        level, SortedRun::fromUnsorted(std::move(files), comparator_));
+  }
 }
 
 } // namespace facebook::velox::connector::paimon::compact

@@ -19,10 +19,10 @@
 #include <memory>
 #include <optional>
 
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 #include "velox/connectors/paimon/compact/CompactRewriter.h"
 #include "velox/connectors/paimon/compact/CompactStrategy.h"
 #include "velox/connectors/paimon/compact/CompactionResult.h"
-#include "velox/connectors/paimon/compact/KeyComparator.h"
 #include "velox/connectors/paimon/compact/Levels.h"
 
 namespace facebook::velox::connector::paimon::compact {
@@ -57,7 +57,7 @@ class CompactManager {
   CompactManager(
       Levels levels,
       std::unique_ptr<CompactStrategy> strategy,
-      KeyComparator comparator,
+      PaimonKeyComparator comparator,
       std::unique_ptr<CompactRewriter> rewriter,
       const Options& options);
 
@@ -83,7 +83,7 @@ class CompactManager {
   // Picks the files of the compactions that are not full.
   const std::unique_ptr<CompactStrategy> strategy_;
   // Orders the keys of the files, to split them into sections that overlap.
-  const KeyComparator comparator_;
+  const PaimonKeyComparator comparator_;
   // Writes the files of the compactions.
   const std::unique_ptr<CompactRewriter> rewriter_;
   // Files of the bucket, with the results of the compactions so far.

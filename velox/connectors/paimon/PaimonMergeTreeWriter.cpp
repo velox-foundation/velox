@@ -169,9 +169,9 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
     memory::MemoryPool* pool,
     tsan_atomic<bool>* nonReclaimableSection,
     const common::PrefixSortConfig& prefixSortConfig,
-    std::function<std::unique_ptr<dwio::common::Writer>(DataFileCallback)>
-        newDataFileWriter,
-    std::function<uint64_t()> dataFileBytes)
+    CreateFileWriterFn createDataFileWriterFn,
+    GetFileBytesFn getDataFileBytesFn,
+    std::optional<compact::InlineCompactor::Options> compactionOptions)
     : handle_(std::move(handle)),
       primaryKeyOptions_(handle_->writeOptions().primaryKeyOptions.value()),
       keyValueType_(keyValueType(*handle_)),
@@ -197,12 +197,24 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       pool_(pool),
       nonReclaimableSection_(nonReclaimableSection),
       prefixSortConfig_(prefixSortConfig),
-      newDataFileWriter_(std::move(newDataFileWriter)),
-      dataFileBytes_(std::move(dataFileBytes)),
+      createDataFileWriterFn_(std::move(createDataFileWriterFn)),
+      getDataFileBytesFn_(std::move(getDataFileBytesFn)),
       mergeFunction_(makeMergeFunction(
           primaryKeyOptions_.mergeOptions,
           bufferType_,
           handle_->rowType()->size())),
+      compactor_(
+          compactionOptions.has_value()
+              ? std::make_unique<compact::InlineCompactor>(
+                    *handle_,
+                    std::move(*compactionOptions),
+                    [this](
+                        const RowVector& rows,
+                        const DataFileCallback& onClose) {
+                      writeDataFile(rows, onClose);
+                    },
+                    [this]() { closeDataFile(); })
+              : nullptr),
       nextSequenceNumber_(firstSequenceNumber) {
   VELOX_CHECK_NOT_NULL(sortPool_);
   VELOX_CHECK_NOT_NULL(pool_);
@@ -310,6 +322,7 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
           pool_, bufferType_, nullptr, numKeptRows, std::move(columns)));
   if (sortPool_->usedBytes() >= primaryKeyOptions_.writeBufferSize) {
     writeBuffer();
+    compact();
   }
 }
 
@@ -334,13 +347,19 @@ exec::ExternalSorter& PaimonMergeTreeWriter::ensureSortBuffer() {
 void PaimonMergeTreeWriter::flush() {
   checkRunning();
   writeBuffer();
+  compact();
 }
 
 bool PaimonMergeTreeWriter::finish() {
-  if (isRunning()) {
-    setState(State::kFinishing);
+  // The sink calls finish() on every writer again after it yields between them.
+  if (isFinishing()) {
+    return true;
   }
+  setState(State::kFinishing);
   writeBuffer();
+  if (compactor_ != nullptr) {
+    compactIncrement_ = compactor_->finish();
+  }
   return true;
 }
 
@@ -436,6 +455,26 @@ void PaimonMergeTreeWriter::copyRow(const KeyRow& keyRow) {
   ++numOutputRows_;
 }
 
+RowVectorPtr PaimonMergeTreeWriter::toKeyValueRows(
+    const RowVector& rows) const {
+  // A data file has the key columns twice unless thin mode drops the first:
+  // as _KEY_ columns and as columns of the table.
+  std::vector<VectorPtr> columns;
+  columns.reserve(keyValueType_->size());
+  if (!primaryKeyOptions_.thinMode) {
+    for (const auto channel : keyChannels_) {
+      columns.emplace_back(rows.childAt(channel));
+    }
+  }
+  columns.emplace_back(rows.childAt(sequenceNumberChannel_));
+  columns.emplace_back(rows.childAt(valueKindChannel_));
+  for (column_index_t i = 0; i < sequenceNumberChannel_; ++i) {
+    columns.emplace_back(rows.childAt(i));
+  }
+  return std::make_shared<RowVector>(
+      pool_, keyValueType_, nullptr, rows.size(), std::move(columns));
+}
+
 void PaimonMergeTreeWriter::writeOutput() {
   if (numOutputRows_ == 0) {
     return;
@@ -443,38 +482,50 @@ void PaimonMergeTreeWriter::writeOutput() {
   for (const auto& column : output_->children()) {
     column->resize(numOutputRows_);
   }
-  // A data file has the key columns twice unless thin mode drops the first:
-  // as _KEY_ columns and as columns of the table.
-  std::vector<VectorPtr> columns;
-  columns.reserve(keyValueType_->size());
-  if (!primaryKeyOptions_.thinMode) {
-    for (const auto channel : keyChannels_) {
-      columns.emplace_back(output_->childAt(channel));
-    }
-  }
-  columns.emplace_back(output_->childAt(sequenceNumberChannel_));
-  columns.emplace_back(output_->childAt(valueKindChannel_));
-  for (column_index_t i = 0; i < sequenceNumberChannel_; ++i) {
-    columns.emplace_back(output_->childAt(i));
-  }
-  const auto rows = std::make_shared<RowVector>(
-      pool_, keyValueType_, nullptr, numOutputRows_, std::move(columns));
-  output_.reset();
+  output_->resize(numOutputRows_);
+  const auto rows = std::move(output_);
   numOutputRows_ = 0;
-  ensureDataFile().write(rows);
-  if (dataFileBytes_() >= targetFileSize_) {
+  writeDataFile(*rows, [this](PaimonCommitMessage::DataFile file) {
+    addNewFile(std::move(file));
+  });
+}
+
+void PaimonMergeTreeWriter::writeDataFile(
+    const RowVector& rows,
+    const DataFileCallback& onClose) {
+  ensureDataFile(onClose).write(toKeyValueRows(rows));
+  if (getDataFileBytesFn_() >= targetFileSize_) {
     closeDataFile();
   }
 }
 
-dwio::common::Writer& PaimonMergeTreeWriter::ensureDataFile() {
+dwio::common::Writer& PaimonMergeTreeWriter::ensureDataFile(
+    const DataFileCallback& onClose) {
   if (dataFileWriter_ == nullptr) {
-    dataFileWriter_ =
-        newDataFileWriter_([this](PaimonCommitMessage::DataFile file) {
-          dataFiles_.emplace_back(std::move(file));
-        });
+    dataFileWriter_ = createDataFileWriterFn_(onClose);
   }
   return *dataFileWriter_;
+}
+
+void PaimonMergeTreeWriter::addNewFile(PaimonCommitMessage::DataFile file) {
+  if (compactor_ != nullptr) {
+    compactor_->addNewFile(file);
+  }
+  // Lists the file even if a compaction rewrites it later. The file stays on
+  // disk then: the append snapshot of the write adds it, and the compact
+  // snapshot after it removes it. Compactions only delete files that an earlier
+  // compaction of the write added, which are never in 'dataFiles_'.
+  dataFiles_.emplace_back(std::move(file));
+}
+
+void PaimonMergeTreeWriter::compact() {
+  if (compactor_ == nullptr) {
+    return;
+  }
+  // Compactions write their files with 'dataFileWriter_', between writes of the
+  // buffered rows, which close theirs.
+  VELOX_CHECK_NULL(dataFileWriter_);
+  compactor_->compact();
 }
 
 void PaimonMergeTreeWriter::closeDataFile() {

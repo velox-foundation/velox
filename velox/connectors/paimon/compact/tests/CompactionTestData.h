@@ -48,8 +48,8 @@ inline const folly::dynamic& fixtures(const std::string& section) {
 }
 
 // Compares the INT keys of the files of the fixtures.
-inline KeyComparator intKeyComparator() {
-  return KeyComparator(ROW("k", INTEGER()), {0});
+inline PaimonKeyComparator intKeyComparator() {
+  return PaimonKeyComparator(ROW("k", INTEGER()), {0});
 }
 
 // Returns the INT key 'key' in the serialized form of the keys of data files.

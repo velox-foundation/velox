@@ -23,6 +23,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/connectors/paimon/PaimonBinaryRow.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -36,7 +37,8 @@ class TestWriteRestore : public PaimonWriteRestore {
 
   Bucket restore(std::string_view /*partition*/, int32_t /*bucket*/)
       const override {
-    return {totalBuckets_, maxSequenceNumber_};
+    return {
+        .totalBuckets = totalBuckets_, .maxSequenceNumber = maxSequenceNumber_};
   }
 
   std::string toString() const override {
@@ -755,8 +757,36 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
   }
 }
 
-// Writes do not compact, so they leave the compaction of primary-key tables
-// that need it to a dedicated job, which 'write-only' asks for.
+TEST_F(PaimonInsertTableHandleTest, keyComparator) {
+  auto args = primaryKeyTableArgs({});
+  args.rowType =
+      ROW({{"id", BIGINT()}, {"dt", VARCHAR()}, {"ts", TIMESTAMP()}});
+  args.fieldIds = {{0, {}}, {1, {}}, {2, {}}};
+  args.timestampPrecisions = {{"ts", 6}};
+  args.primaryKeys = {"dt", "ts", "id"};
+  const auto comparator = makeHandle(args)->keyComparator();
+  // Data files leave the partition columns out of their min and max keys, and
+  // store a TIMESTAMP key as its precision asks.
+  const auto key = [](const Timestamp& timestamp, int64_t id) {
+    auto writer = PaimonBinaryWriter::row(2);
+    writer.writeTimestamp(0, timestamp, /*precision=*/6);
+    writer.writeLong(1, id);
+    return PaimonBinaryRow::serialize(2, writer.complete());
+  };
+  const Timestamp earlier{1, 2'000};
+  const Timestamp later{1, 3'000};
+  EXPECT_LT(comparator.compare(key(earlier, 9), key(later, 1)), 0);
+  EXPECT_GT(comparator.compare(key(later, 2), key(later, 1)), 0);
+  EXPECT_EQ(comparator.compare(key(later, 1), key(later, 1)), 0);
+
+  VELOX_ASSERT_THROW(
+      makeHandle(HandleArgs{})->keyComparator(),
+      "Paimon table must have primary keys");
+}
+
+// Writes do not do lookup and full compactions, so they leave them to a
+// dedicated job for the primary-key tables that need them, which 'write-only'
+// asks for.
 TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
   struct TestParam {
     std::unordered_map<std::string, std::string> options;
@@ -785,8 +815,8 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
     const auto error = fmt::format(
-        "Paimon writes do not compact, so table option 'write-only' must be "
-        "true for a primary-key table with: {}",
+        "Paimon writes do not support lookup and full compactions, so table "
+        "option 'write-only' must be true for a primary-key table with: {}",
         testData.option);
     auto options = testData.options;
     VELOX_ASSERT_THROW(makeHandle(primaryKeyTableArgs(options)), error);
@@ -812,6 +842,8 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
             .primaryKeyOptions->compaction;
       };
   EXPECT_EQ(compaction({}), Compaction{});
+  EXPECT_TRUE(compaction({{"write-only", "true"}}).writeOnly);
+  EXPECT_TRUE(compaction({{"write.compaction-skip", "true"}}).writeOnly);
   // The number of levels is one more than the trigger unless set.
   EXPECT_EQ(
       compaction({{"num-sorted-run.compaction-trigger", "3"}}),
@@ -834,6 +866,7 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
           {"compaction.total-size-threshold", "1 gb"},
           {"compaction.incremental-size-threshold", "64 mb"},
           {"compaction.force-rewrite-all-files", "true"},
+          {"chain-table.enabled", "true"},
       }),
       (Compaction{
           .numSortedRunCompactionTrigger = 3,
@@ -848,6 +881,7 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
           .totalSizeThreshold = int64_t{1} << 30,
           .incrementalSizeThreshold = 64 << 20,
           .forceRewriteAllFiles = true,
+          .keepDeletes = true,
       }));
   VELOX_ASSERT_THROW(
       compaction({{"num-levels", "two"}}),

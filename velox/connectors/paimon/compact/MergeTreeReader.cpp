@@ -95,7 +95,7 @@ bool hasFloatingPointKey(const PaimonTableHandle& tableHandle) {
 // metadata of the files, starts after the keys of the sections before it.
 void checkSections(
     const PaimonTableHandle& tableHandle,
-    const KeyComparator& keyComparator,
+    const PaimonKeyComparator& keyComparator,
     const std::vector<std::vector<PaimonDataFile>>& sections) {
   for (const auto& section : sections) {
     VELOX_CHECK(
@@ -142,7 +142,7 @@ void checkSections(
 
 MergeTreeReader::MergeTreeReader(
     const PaimonTableHandle& tableHandle,
-    const KeyComparator& keyComparator,
+    const PaimonKeyComparator& keyComparator,
     std::vector<std::vector<PaimonDataFile>> sections,
     bool dropDelete,
     const ConnectorQueryCtx* connectorQueryCtx,

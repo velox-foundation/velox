@@ -66,6 +66,37 @@ TEST(CompactStrategyTest, picksMatchJava) {
   }
 }
 
+TEST(CompactStrategyTest, create) {
+  // Two files of level 0 and one above, whose sizes match no rule of universal
+  // compaction but the number of runs.
+  const Levels levels(
+      {makeFile("new", 0, 1, 0, 9, 3),
+       makeFile("old", 0, 100, 0, 9, 2),
+       makeFile("top", 2, 10'000, 0, 9, 1)},
+      3,
+      intKeyComparator());
+  const auto pick =
+      [&](const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
+              primaryKeyOptions) {
+        return toJson(
+            CompactStrategy::create(primaryKeyOptions)
+                ->pick(levels.numLevels(), levels.levelSortedRuns()));
+      };
+  PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions options;
+  EXPECT_EQ(pick(options), nullptr);
+
+  options.compaction.forceUpLevel0 = true;
+  EXPECT_EQ(
+      pick(options)["files"],
+      folly::dynamic(folly::dynamic::array("new", "old")));
+
+  options.compaction.forceUpLevel0 = false;
+  options.compaction.totalSizeThreshold = 1'000'000;
+  EXPECT_EQ(
+      pick(options)["files"],
+      folly::dynamic(folly::dynamic::array("new", "old", "top")));
+}
+
 TEST(CompactStrategyTest, earlyFullCompactionInterval) {
   int64_t nowMs{0};
   UniversalCompaction compaction(

@@ -78,6 +78,10 @@ velox_link_libraries(
   velox_exception
 )
 
+velox_add_library(velox_paimon_key_comparator PaimonKeyComparator.cpp HEADERS PaimonKeyComparator.h)
+
+velox_link_libraries(velox_paimon_key_comparator velox_paimon_binary_row velox_type velox_exception)
+
 velox_add_library(velox_paimon_commit_message PaimonCommitMessage.cpp HEADERS PaimonCommitMessage.h)
 
 velox_link_libraries(
@@ -86,6 +90,20 @@ velox_link_libraries(
   velox_paimon_java
   velox_paimon_split
   velox_exception
+)
+
+velox_add_library(velox_paimon_data_file PaimonDataFile.cpp HEADERS PaimonDataFile.h)
+
+velox_link_libraries(
+  velox_paimon_data_file
+  velox_paimon_commit_message
+  velox_paimon_split
+  velox_common_config
+  velox_dwio_common
+  velox_exception
+  velox_file
+  fmt::fmt
+  glog::glog
 )
 
 velox_add_library(velox_paimon_chars PaimonChars.cpp HEADERS PaimonChars.h)
@@ -98,7 +116,6 @@ velox_add_library(
   compact/CompactTask.cpp
   compact/CompactionResult.cpp
   compact/IntervalPartition.cpp
-  compact/KeyComparator.cpp
   compact/Levels.cpp
   HEADERS
   compact/CompactManager.h
@@ -107,14 +124,15 @@ velox_add_library(
   compact/CompactTask.h
   compact/CompactionResult.h
   compact/IntervalPartition.h
-  compact/KeyComparator.h
   compact/Levels.h
 )
 
 velox_link_libraries(
   velox_paimon_compaction
-  velox_paimon_binary_row
   velox_paimon_commit_message
+  velox_paimon_insert_table_handle
+  velox_paimon_key_comparator
+  velox_time
   velox_type
   velox_exception
 )
@@ -177,7 +195,9 @@ velox_link_libraries(
   velox_paimon_insert_table_handle
   velox_paimon_binary_row
   velox_paimon_bucket_function
+  velox_paimon_commit_message
   velox_paimon_java
+  velox_paimon_key_comparator
   velox_paimon_special_fields
   velox_paimon_split
   velox_paimon_table_handle
@@ -279,6 +299,7 @@ velox_add_library(
   PaimonMergeTreeWriter.cpp
   PaimonSchemaEvolution.cpp
   PaimonSplitReader.cpp
+  compact/InlineCompactor.cpp
   compact/MergeTreeReader.cpp
   HEADERS
   PaimonCast.h
@@ -295,6 +316,7 @@ velox_add_library(
   PaimonMergeTreeWriter.h
   PaimonSchemaEvolution.h
   PaimonSplitReader.h
+  compact/InlineCompactor.h
   compact/MergeTreeReader.h
 )
 
@@ -304,6 +326,7 @@ velox_link_libraries(
   velox_paimon_chars
   velox_paimon_commit_message
   velox_paimon_compaction
+  velox_paimon_data_file
   velox_paimon_file_index
   velox_paimon_insert_table_handle
   velox_paimon_java

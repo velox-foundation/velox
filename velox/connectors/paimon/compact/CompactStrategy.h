@@ -21,6 +21,7 @@
 #include <optional>
 #include <vector>
 
+#include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/connectors/paimon/compact/Levels.h"
 
 namespace facebook::velox::connector::paimon::compact {
@@ -103,6 +104,13 @@ class EarlyFullCompaction {
 class CompactStrategy {
  public:
   virtual ~CompactStrategy() = default;
+
+  /// Returns the strategy of the compactions of a primary-key table with the
+  /// write settings 'primaryKeyOptions', as Paimon Java's
+  /// MergeTreeCompactManagerFactory creates it for tables that need no lookups.
+  static std::unique_ptr<CompactStrategy> create(
+      const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
+          primaryKeyOptions);
 
   /// Returns the files of 'runs' to compact, or nullopt if they need no
   /// compaction. 'numLevels' is the number of levels of the bucket and 'runs'

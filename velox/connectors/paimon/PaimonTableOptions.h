@@ -130,12 +130,17 @@ class PaimonTableOptions {
   /// rows that other files hold.
   static constexpr const char* kDataEvolutionEnabled = "data-evolution.enabled";
 
-  /// Whether writes skip compactions and snapshot expiration, which a
-  /// dedicated compaction job then runs. False unless set.
+  /// Whether a table writer only writes. By default a writer also compacts: it
+  /// flushes the new rows to new files, and then merges them with the existing
+  /// files of the bucket, so that reads have fewer files to merge. If true, the
+  /// writer adds the new files only, and leaves compactions and snapshot
+  /// expiration to a dedicated compaction job. That keeps writes fast, and lets
+  /// several jobs write to a table that one job compacts. False unless set.
   static constexpr const char* kWriteOnly = "write-only";
 
-  /// Older name of kWriteOnly, which Paimon Java reads when kWriteOnly is not
-  /// set.
+  /// Older name of kWriteOnly: whether a table writer skips the compactions
+  /// above. It does not tell how compactions run. Applies only if kWriteOnly is
+  /// not set, as in Paimon Java.
   static constexpr const char* kWriteCompactionSkip = "write.compaction-skip";
 
   /// Whether the data files of a primary-key table leave out the _KEY_
@@ -151,6 +156,10 @@ class PaimonTableOptions {
   /// set.
   static constexpr const char* kMetadataStatsKeepFirstNColumns =
       "metadata.stats-keep-first-n-columns";
+
+  /// Whether a primary-key table is a chain table, whose compactions keep
+  /// DELETE rows in every level.
+  static constexpr const char* kChainTableEnabled = "chain-table.enabled";
 
   /// Size of the memory that buffers the rows of a primary-key table that
   /// writes take, a memory size.
@@ -217,6 +226,11 @@ class PaimonTableOptions {
   /// compaction rewrites the files of the highest level alone.
   static constexpr const char* kCompactionForceRewriteAllFiles =
       "compaction.force-rewrite-all-files";
+
+  /// Time after which rows expire, a duration. Compactions of Paimon Java drop
+  /// the expired rows.
+  static constexpr const char* kRecordLevelExpireTime =
+      "record-level.expire-time";
 
   /// Returns the name of the option that sets the aggregate function of
   /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.
