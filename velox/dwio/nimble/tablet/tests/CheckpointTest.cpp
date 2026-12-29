@@ -124,6 +124,7 @@ TEST(CheckpointTest, basic) {
   EXPECT_TRUE(checkpoint.indexSpills().empty());
   EXPECT_EQ(checkpoint.nextStreamOffset(), 1);
   EXPECT_TRUE(checkpoint.dictionarySpills().empty());
+  EXPECT_FALSE(checkpoint.checksumAccumulators().has_value());
 }
 
 TEST(CheckpointTest, serializeRoundTrip) {
@@ -133,6 +134,8 @@ TEST(CheckpointTest, serializeRoundTrip) {
           97, accumulators, /*checksumAccumulatedSize=*/1'024));
   EXPECT_EQ(checkpoint.version(), kCheckpointVersion);
   EXPECT_EQ(checkpoint.nextStreamOffset(), 97);
+  EXPECT_EQ(checkpoint.checksumAccumulators(), accumulators);
+  EXPECT_EQ(checkpoint.checksumAccumulatedSize(), 1'024);
   EXPECT_TRUE(checkpoint.indexSpills().empty());
   EXPECT_TRUE(checkpoint.dictionarySpills().empty());
 }
@@ -177,6 +180,24 @@ TEST(CheckpointTest, rejectsMissingNextStreamOffset) {
       "Checkpoint is missing the next stream offset.");
 }
 
+TEST(CheckpointTest, rejectsWrongNumberOfChecksumAccumulators) {
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(
+      serialization::CreateCheckpoint(
+          builder,
+          kCheckpointVersion,
+          /*index_spills=*/0,
+          /*next_stream_offset=*/1,
+          /*dictionary_spills=*/0,
+          builder.CreateVector(std::vector<uint64_t>(7))));
+  NIMBLE_ASSERT_FILE_THROW(
+      Checkpoint::deserialize(
+          std::string_view{
+              reinterpret_cast<const char*>(builder.GetBufferPointer()),
+              builder.GetSize()}),
+      "Checkpoint must have 8 checksum accumulators");
+}
+
 TEST(CheckpointTest, rejectsAbsentVersion) {
   NIMBLE_ASSERT_FILE_THROW(
       Checkpoint::deserialize(serializeCheckpoint(/*version=*/0)),
@@ -203,8 +224,8 @@ TEST(CheckpointTest, rejectsSpillWithoutUncompressedSize) {
       "Checkpoint section is missing an uncompressed size.");
 }
 
-// The checkpoint is read on a resume path where a torn tail is expected, so a
-// truncated buffer has to fail the verifier rather than be walked.
+// Verify a truncated section before walking it, since resume loads the
+// checkpoint before it checks the whole-file checksum.
 TEST(CheckpointTest, rejectsTruncatedBuffer) {
   const auto serialized = serializeCheckpoint(kCheckpointVersion);
   ASSERT_GT(serialized.size(), 4);

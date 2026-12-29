@@ -18,6 +18,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -124,6 +125,18 @@ class Checkpoint {
     return dictionarySpills_;
   }
 
+  /// Returns the accumulators of the whole-file checksum, or std::nullopt if
+  /// the checkpoint has none. See Checksum::accumulators().
+  const std::optional<std::array<uint64_t, 8>>& checksumAccumulators() const {
+    return checksumAccumulators_;
+  }
+
+  /// Returns the number of bytes at the start of the file that
+  /// checksumAccumulators() cover.
+  uint64_t checksumAccumulatedSize() const {
+    return checksumAccumulatedSize_;
+  }
+
   /// Serializes a checkpoint with 'nextStreamOffset', the progress of the
   /// whole-file checksum, and no spills.
   static std::string serialize(
@@ -143,6 +156,8 @@ class Checkpoint {
   std::vector<IndexSpill> indexSpills_;
   uint32_t nextStreamOffset_{0};
   std::vector<DictionarySpill> dictionarySpills_;
+  std::optional<std::array<uint64_t, 8>> checksumAccumulators_;
+  uint64_t checksumAccumulatedSize_{0};
 };
 
 } // namespace facebook::nimble

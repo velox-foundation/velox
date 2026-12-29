@@ -38,6 +38,7 @@
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/memory/SharedArbitrator.h"
+#include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/common/ChunkedStream.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
@@ -12921,16 +12922,6 @@ TEST_F(WriterTest, randomEncodingSelectionDeterministic) {
       << "no alternate seed produced a different layout for seed " << seed;
 }
 
-// Check that resume() links and fails with a clear error.
-TEST_F(WriterTest, resumeIsNotImplemented) {
-  const auto type = velox::ROW("a", velox::BIGINT());
-
-  NIMBLE_ASSERT_THROW(
-      nimble::Writer::resume(
-          type, "/tmp/suspended.nimble", *rootPool_, nimble::WriterOptions{}),
-      "Nimble writer resume is not implemented yet.");
-}
-
 TEST_F(WriterTest, parallelIntraStreamChunkEncodeByteIdentical) {
   velox::test::VectorMaker vectorMaker{leafPool_.get()};
   auto makeSingleStringBatch = [&](uint32_t batchIdx, bool withNulls) {
@@ -13329,6 +13320,23 @@ TEST_F(WriterTest, suspendWritesCheckpoint) {
   const auto stripeGroups = tablet->stripeGroupsMetadata();
   ASSERT_EQ(stripeGroups.size(), 1);
   EXPECT_EQ(stripeGroups[0].offset() + stripeGroups[0].size(), tailOffset);
+
+  // Save the checksum progress at the same point. The accumulators cover all
+  // but the last few bytes before the tail, and continue to the file checksum.
+  const auto& accumulators = checkpoint->checksumAccumulators();
+  ASSERT_TRUE(accumulators.has_value());
+  const auto accumulatedSize = checkpoint->checksumAccumulatedSize();
+  EXPECT_LT(accumulatedSize, tailOffset);
+  EXPECT_LE(tailOffset - accumulatedSize, 256);
+  auto checksum =
+      nimble::ChecksumFactory::create(nimble::ChecksumType::XXH3_64);
+  checksum->setAccumulators(*accumulators, accumulatedSize);
+  const auto checksummedEnd =
+      file.size() - nimble::kPostscriptSize + nimble::kPostscriptChecksumedSize;
+  checksum->update(
+      std::string_view{file}.substr(
+          accumulatedSize, checksummedEnd - accumulatedSize));
+  EXPECT_EQ(checksum->getChecksum64(), tablet->checksum());
 
   const auto schemaSection =
       tablet->loadOptionalSection(std::string{nimble::kSchemaSection});

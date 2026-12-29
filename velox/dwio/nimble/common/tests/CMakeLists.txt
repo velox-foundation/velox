@@ -28,6 +28,7 @@ add_executable(
   FixedBitArrayTests.cpp
   MetricsLoggerTest.cpp
   OrderedIntegerTest.cpp
+  SchemaTypesTest.cpp
   StringPageArenaTest.cpp
   StripeRangeTest.cpp
   TypesTest.cpp
@@ -43,6 +44,7 @@ add_test(nimble_common_tests nimble_common_tests)
 target_link_libraries(
   nimble_common_tests
   nimble_common
+  nimble_velox_schema
   velox_common_base
   gmock
   gtest

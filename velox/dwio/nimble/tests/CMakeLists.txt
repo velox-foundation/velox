@@ -93,6 +93,7 @@ add_executable(
   StreamLabelsTest.cpp
   TypeTest.cpp
   BatchReaderTest.cpp
+  WriterResumeTest.cpp
   WriterTest.cpp
   FieldWriterStatsTest.cpp
   TestUtils.h
@@ -129,6 +130,7 @@ target_link_libraries(
   nimble_velox_reader_factory
   nimble_velox_shared_dictionary_config
   nimble_writer
+  nimble_writer_resume
   nimble_velox_layout_planner
   nimble_velox_stats_fb
   nimble_common_file_writer

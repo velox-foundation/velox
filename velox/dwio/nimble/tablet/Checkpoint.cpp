@@ -15,6 +15,8 @@
  */
 #include "velox/dwio/nimble/tablet/Checkpoint.h"
 
+#include <algorithm>
+
 #include "flatbuffers/flatbuffers.h"
 
 #include "velox/dwio/nimble/common/Exceptions.h"
@@ -167,6 +169,20 @@ Checkpoint Checkpoint::deserialize(std::string_view data) {
 
   checkpoint.dictionarySpills_ =
       toDictionarySpills(serialized->dictionary_spills());
+
+  const auto* accumulators = serialized->checksum_accumulators();
+  if (accumulators != nullptr) {
+    auto& checksumAccumulators = checkpoint.checksumAccumulators_.emplace();
+    NIMBLE_CHECK_FILE_EQ(
+        accumulators->size(),
+        checksumAccumulators.size(),
+        "Checkpoint must have 8 checksum accumulators.");
+    std::copy(
+        accumulators->begin(),
+        accumulators->end(),
+        checksumAccumulators.begin());
+  }
+  checkpoint.checksumAccumulatedSize_ = serialized->checksum_accumulated_size();
   return checkpoint;
 }
 
