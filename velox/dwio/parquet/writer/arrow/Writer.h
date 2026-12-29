@@ -161,6 +161,12 @@ class PARQUET_EXPORT FileWriter {
   /// this call there is no active row group.
   virtual ::arrow::Status finishRowGroup() = 0;
 
+  /// \brief Add key-value metadata to the file footer. An existing entry with
+  /// the same key is overwritten. Must be called before close().
+  virtual ::arrow::Status addKeyValueMetadata(
+      const std::shared_ptr<const ::arrow::KeyValueMetadata>&
+          keyValueMetadata) = 0;
+
   /// \brief Write the footer and close the file.
   virtual ::arrow::Status close() = 0;
   virtual ~FileWriter();

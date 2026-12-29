@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <map>
+#include <string>
+
 #include "arrow/memory_pool.h"
 #include "velox/common/compression/Compression.h"
 #include "velox/common/config/Config.h"
@@ -176,6 +179,12 @@ struct ParquetWriterOptions : public dwio::common::FormatSpecificOptions {
   /// If not provided, the field_id will be -1.
   /// The structure should match the schema hierarchy with nested children.
   std::vector<dwio::common::FieldId> parquetFieldIds;
+
+  /// Optional key-value pairs to store in the 'key_value_metadata' of the
+  /// Parquet file footer. The writer does not interpret them. The key
+  /// 'ARROW:schema' is reserved for the writer and is rejected. The entries
+  /// are stored only if at least one row is written.
+  std::map<std::string, std::string> keyValueMetadata;
 };
 
 // Writes Velox vectors into  a DataSink using Arrow Parquet writer.
@@ -270,6 +279,8 @@ class Writer : public dwio::common::Writer {
 
   // Whether to write Int96 timestamps in Arrow Parquet write.
   bool writeInt96AsTimestamp_;
+  // Entries to add to the file footer when the Arrow writer is created.
+  std::map<std::string, std::string> keyValueMetadata_;
 };
 
 class ParquetWriterFactory : public dwio::common::WriterFactory {
