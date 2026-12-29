@@ -419,7 +419,8 @@ Returns NULL if <code class="docutils literal notranslate"><span class="pre">ind
 <dd><p>Returns an element of the array at the specified 0-based <code class="docutils literal notranslate"><span class="pre">index</span></code>.
 <code class="docutils literal notranslate"><span class="pre">index</span></code> must be of an integral type. Corresponds to Spark’s
 <code class="docutils literal notranslate"><span class="pre">array[index]</span></code>: when <code class="docutils literal notranslate"><span class="pre">index</span></code> is negative or points outside of the array
-boundaries, returns NULL, or throws an error if Spark ANSI mode is enabled
+boundaries, returns NULL, or throws an error with the error code
+<code class="docutils literal notranslate"><span class="pre">SPARK:INVALID_ARRAY_INDEX</span></code> if Spark ANSI mode is enabled
 (<code class="docutils literal notranslate"><span class="pre">spark.ansi_enabled</span></code>). Spark’s <code class="docutils literal notranslate"><span class="pre">get(array,</span> <span class="pre">index)</span></code> never throws and
 corresponds to <a class="reference internal" href="#get" title="get"><code class="xref spark spark-func docutils literal notranslate"><span class="pre">get()</span></code></a>.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">get_array_item</span><span class="p">(</span><span class="n">array</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="mi">0</span><span class="p">);</span> <span class="o">--</span> <span class="mi">1</span>

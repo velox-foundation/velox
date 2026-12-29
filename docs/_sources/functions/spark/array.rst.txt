@@ -299,7 +299,8 @@ Array Functions
     Returns an element of the array at the specified 0-based ``index``.
     ``index`` must be of an integral type. Corresponds to Spark's
     ``array[index]``: when ``index`` is negative or points outside of the array
-    boundaries, returns NULL, or throws an error if Spark ANSI mode is enabled
+    boundaries, returns NULL, or throws an error with the error code
+    ``SPARK:INVALID_ARRAY_INDEX`` if Spark ANSI mode is enabled
     (``spark.ansi_enabled``). Spark's ``get(array, index)`` never throws and
     corresponds to :spark:func:`get`. ::
 
