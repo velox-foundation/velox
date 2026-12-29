@@ -28,6 +28,7 @@
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/common/Zigzag.h"
 #include "velox/dwio/nimble/compression/Compression.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -39,12 +40,13 @@
 namespace facebook::nimble {
 
 /// Stores 32- and 64-bit numeric data in varint encoding with optional payload
-/// compression.
+/// compression and optional ZigZag transform.
 ///
 /// Data layout after the standard EncodingPrefix:
 ///   1 byte:        CompressionType of the varint payload
-///   1 byte:        flags (reserved; must be 0 in this version)
-///   sizeof(T) B:   baseline value added to each decoded varint
+///   1 byte:        flags (bit 0 = kFlagZigZag; unknown bits are rejected)
+///   sizeof(T) B:   baseline value (unsigned min when !kFlagZigZag; 0 when
+///                  kFlagZigZag is set by the encoder, added after un-ZigZag)
 ///   X bytes:       varint-encoded payload (raw if Uncompressed, else
 ///                  compressed via Compression::compress as
 ///                  DataType::Undefined)
@@ -55,8 +57,11 @@ class VarintV2Encoding final
   using cppDataType = T;
   using physicalType = typename TypeTraits<T>::physicalType;
 
+  /// Flag bit indicating values are ZigZag-encoded before varint coding.
+  static constexpr uint8_t kFlagZigZag = 1u << 0;
+
   /// All flag bits understood by this reader version.
-  static constexpr uint8_t kKnownFlags = 0;
+  static constexpr uint8_t kKnownFlags = kFlagZigZag;
 
   /// Header bytes between the standard EncodingPrefix and the varint payload.
   static constexpr uint32_t kHeaderSize =
@@ -87,6 +92,7 @@ class VarintV2Encoding final
       uint32_t remainingRows,
       uint32_t count,
       physicalType baseValue,
+      bool useZigZag,
       physicalType* output);
 
   /// Constructs a VarintV2 decoder bound to data.
@@ -118,8 +124,8 @@ class VarintV2Encoding final
   template <typename DecoderVisitor>
   void readWithVisitor(DecoderVisitor& visitor, ReadWithVisitorParams& params);
 
-  /// Encodes values in VarintV2 format, optionally compressing the varint
-  /// payload according to selection.compressionPolicy().
+  /// Encodes values in VarintV2 format, optionally applying ZigZag coding and
+  /// compressing the varint payload according to selection.compressionPolicy().
   static std::string_view encode(
       EncodingSelection<physicalType>& selection,
       std::span<const physicalType> values,
@@ -132,12 +138,63 @@ class VarintV2Encoding final
         unsignedPayloadSize(statistics);
   }
 
+  /// Estimates the uncompressed VarintV2 size from values and statistics,
+  /// picking the smaller of unsigned-baseline varint and ZigZag varint for
+  /// mixed-sign signed integers.
+  static uint64_t estimateSize(
+      std::span<const physicalType> values,
+      const Statistics<physicalType>& statistics) {
+    return EncodingPrefix::kFixedPrefixSize + kHeaderSize +
+        selectEncodingPlan(values, statistics).payloadSize;
+  }
+
  protected:
   bool rebindImpl(
       std::string_view data,
       const std::function<void*(uint32_t)>& stringBufferFactory) final;
 
  private:
+  // Maximum non-negative two's-complement value represented in physicalType.
+  static constexpr physicalType kSignedMaxAsUnsigned =
+      static_cast<physicalType>(
+          std::numeric_limits<std::make_signed_t<physicalType>>::max());
+
+  // Encapsulates the chosen varint coding mode and uncompressed payload size.
+  struct EncodingPlan {
+    // True when values are ZigZag-encoded before varint coding.
+    bool useZigZag{false};
+    // Baseline subtracted before varint coding (0 when useZigZag is true).
+    physicalType baseValue{0};
+    // Exact byte size of the uncompressed varint payload.
+    uint64_t payloadSize{0};
+  };
+
+  // Applies 32- or 64-bit ZigZag encoding to a two's-complement bit pattern.
+  static constexpr physicalType zigzagEncode(physicalType physical) noexcept {
+    if constexpr (sizeof(physicalType) == 4) {
+      return zigzag::zigzagEncode32(static_cast<int32_t>(physical));
+    } else {
+      return zigzag::zigzagEncode64(static_cast<int64_t>(physical));
+    }
+  }
+
+  // Reverses 32- or 64-bit ZigZag encoding back to a two's-complement bit
+  // pattern.
+  static constexpr physicalType zigzagDecode(physicalType encoded) noexcept {
+    if constexpr (sizeof(physicalType) == 4) {
+      return static_cast<uint32_t>(zigzag::zigzagDecode32(encoded));
+    } else {
+      return static_cast<uint64_t>(zigzag::zigzagDecode64(encoded));
+    }
+  }
+
+  // Returns true when statistics span both non-negative and negative two's
+  // complement values (unsigned values <= signed max and > signed max).
+  static bool hasMixedSigns(const Statistics<physicalType>& statistics) {
+    return statistics.min() <= kSignedMaxAsUnsigned &&
+        statistics.max() > kSignedMaxAsUnsigned;
+  }
+
   // Computes the uncompressed varint payload bytes for (value - min).
   static uint64_t unsignedPayloadSize(
       const Statistics<physicalType>& statistics) {
@@ -149,6 +206,42 @@ class VarintV2Encoding final
         [&byteWidth](uint64_t sum, uint64_t bucketSize) {
           return sum + bucketSize * (++byteWidth);
         });
+  }
+
+  // Computes the uncompressed varint payload bytes after ZigZag coding.
+  static uint64_t zigZagPayloadSize(std::span<const physicalType> values) {
+    uint64_t size{0};
+    for (const auto value : values) {
+      size += varint::varintSize(zigzagEncode(value));
+    }
+    return size;
+  }
+
+  // Chooses between unsigned-baseline and ZigZag varint coding for values.
+  static EncodingPlan selectEncodingPlan(
+      std::span<const physicalType> values,
+      const Statistics<physicalType>& statistics) {
+    if (values.empty()) {
+      return {};
+    }
+    const uint64_t unsignedBytes = unsignedPayloadSize(statistics);
+
+    // Do not require std::is_signed_v<T>: Nullable, Dictionary, MainlyConstant,
+    // and RLE forward nested integer streams as physical uint32_t/uint64_t even
+    // when the logical column is signed int32_t/int64_t.
+    if constexpr (isIntegralType<T>()) {
+      if (hasMixedSigns(statistics)) {
+        const uint64_t zigZagBytes = zigZagPayloadSize(values);
+        if (zigZagBytes < unsignedBytes) {
+          return EncodingPlan{
+              .useZigZag = true, .baseValue = 0, .payloadSize = zigZagBytes};
+        }
+      }
+    }
+    return EncodingPlan{
+        .useZigZag = false,
+        .baseValue = statistics.min(),
+        .payloadSize = unsignedBytes};
   }
 
   // Converts a decoded physical bit pattern into the visitor OutputType.
@@ -180,6 +273,9 @@ class VarintV2Encoding final
       value = varint::readVarint64(&currentPosition_);
     }
     ++row_;
+    if (useZigZag_) {
+      value = zigzagDecode(value);
+    }
     return baseValue_ + value;
   }
 
@@ -187,8 +283,11 @@ class VarintV2Encoding final
   // that rowCount complete varints exist, and resets the cursor.
   void bind(std::string_view data);
 
-  // Baseline added to each decoded varint.
+  // Baseline added to each decoded varint (after un-ZigZag if useZigZag_).
   physicalType baseValue_{0};
+
+  // Whether decoded varints must be un-ZigZagged before adding baseValue_.
+  bool useZigZag_{false};
 
   // Current row index within the bound encoding.
   uint32_t row_{0};
@@ -258,6 +357,7 @@ void VarintV2Encoding<T>::decodeRange(
     uint32_t remainingRows,
     uint32_t count,
     physicalType baseValue,
+    bool useZigZag,
     physicalType* output) {
   static_assert(
       sizeof(T) == 4 || sizeof(T) == 8,
@@ -294,6 +394,11 @@ void VarintV2Encoding<T>::decodeRange(
     }
   }
 
+  if (useZigZag) {
+    for (uint32_t i = 0; i < count; ++i) {
+      output[i] = zigzagDecode(output[i]);
+    }
+  }
   if (baseValue != 0) {
     for (uint32_t i = 0; i < count; ++i) {
       output[i] += baseValue;
@@ -317,6 +422,7 @@ VarintV2Encoding<T>::VarintV2Encoding(
 template <typename T>
 void VarintV2Encoding<T>::bind(std::string_view data) {
   const auto header = parseHeader(data, this->dataOffset());
+  useZigZag_ = (header.flags & kFlagZigZag) != 0;
   baseValue_ = header.baseValue;
 
   this->releaseBuffer(uncompressed_);
@@ -386,6 +492,7 @@ void VarintV2Encoding<T>::materialize(uint32_t rowCount, void* buffer) {
       remainingRows,
       rowCount,
       baseValue_,
+      useZigZag_,
       reinterpret_cast<physicalType*>(buffer));
   row_ += rowCount;
 }
@@ -426,12 +533,8 @@ std::string_view VarintV2Encoding<T>::encode(
       std::numeric_limits<uint32_t>::max(),
       "VarintV2 encoding supports at most uint32_t::max() values.");
   const uint32_t valueCount = static_cast<uint32_t>(values.size());
-  constexpr uint8_t kFlags{0};
-  const physicalType baseValue =
-      values.empty() ? physicalType{0} : selection.statistics().min();
-  const uint64_t payloadSize = values.empty()
-      ? uint64_t{0}
-      : unsignedPayloadSize(selection.statistics());
+  const auto plan = selectEncodingPlan(values, selection.statistics());
+  const uint8_t flags = plan.useZigZag ? kFlagZigZag : 0;
 
   auto dataCompressionPolicy = selection.compressionPolicy();
   Vector<char> rawPayload{&buffer.getMemoryPool()};
@@ -440,19 +543,25 @@ std::string_view VarintV2Encoding<T>::encode(
       *dataCompressionPolicy,
       DataType::Undefined,
       /*bitWidth=*/0,
-      payloadSize,
+      plan.payloadSize,
       [&]() {
-        rawPayload.resize(payloadSize);
+        rawPayload.resize(plan.payloadSize);
         return std::span<char>{rawPayload};
       },
       [&](char*& position) {
         char* const start = position;
-        for (const auto value : values) {
-          varint::writeVarint(value - baseValue, &position);
+        if (plan.useZigZag) {
+          for (const auto value : values) {
+            varint::writeVarint(zigzagEncode(value), &position);
+          }
+        } else {
+          for (const auto value : values) {
+            varint::writeVarint(value - plan.baseValue, &position);
+          }
         }
         NIMBLE_CHECK_EQ(
             static_cast<uint64_t>(position - start),
-            payloadSize,
+            plan.payloadSize,
             "VarintV2 payload size mismatch.");
       }};
 
@@ -469,8 +578,8 @@ std::string_view VarintV2Encoding<T>::encode(
       position);
   encoding::writeChar(
       static_cast<char>(compressionEncoder.compressionType()), position);
-  encoding::write(kFlags, position);
-  encoding::write(baseValue, position);
+  encoding::write(flags, position);
+  encoding::write(plan.baseValue, position);
   compressionEncoder.write(position);
   NIMBLE_CHECK_EQ(
       static_cast<uint64_t>(position - reserved),

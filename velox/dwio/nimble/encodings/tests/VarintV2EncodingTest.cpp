@@ -30,9 +30,11 @@
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/common/Zigzag.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/compression/Compression.h"
 #include "velox/dwio/nimble/compression/CompressionPolicy.h"
+#include "velox/dwio/nimble/encodings/VarintEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
@@ -103,8 +105,9 @@ class VarintV2EncodingTest : public ::testing::Test {
       uint8_t flags = 0,
       const Encoding::Options& options = {}) {
     using PhysicalType = typename TypeTraits<T>::physicalType;
+    const bool useZigZag = (flags & VarintV2Encoding<T>::kFlagZigZag) != 0;
     PhysicalType baseValue{0};
-    if (!values.empty()) {
+    if (!useZigZag && !values.empty()) {
       baseValue = asBits(values[0]);
       for (const auto& value : values) {
         baseValue = std::min(baseValue, asBits(value));
@@ -115,8 +118,19 @@ class VarintV2EncodingTest : public ::testing::Test {
     rawPayload.resize(values.size() * 10);
     char* payloadPosition = rawPayload.data();
     for (const auto& value : values) {
-      const auto delta = static_cast<PhysicalType>(asBits(value) - baseValue);
-      varint::writeVarint(delta, &payloadPosition);
+      PhysicalType encodedValue;
+      if (useZigZag) {
+        if constexpr (sizeof(PhysicalType) == 4) {
+          encodedValue =
+              zigzag::zigzagEncode32(static_cast<int32_t>(asBits(value)));
+        } else {
+          encodedValue =
+              zigzag::zigzagEncode64(static_cast<int64_t>(asBits(value)));
+        }
+      } else {
+        encodedValue = static_cast<PhysicalType>(asBits(value) - baseValue);
+      }
+      varint::writeVarint(encodedValue, &payloadPosition);
     }
     rawPayload.resize(static_cast<size_t>(payloadPosition - rawPayload.data()));
 
@@ -229,9 +243,13 @@ TEST_F(VarintV2EncodingTest, decodesAllSupportedNumericTypes) {
       const Encoding::Options options{.useVarintRowCount = useVarint};
       for (const auto compression : testCompressionTypes()) {
         SCOPED_TRACE(toString(compression));
-        const auto wire =
-            buildWireVarintV2<T>(values, compression, /*flags=*/0, options);
-        expectDecode<T>(values, wire, options);
+        for (const uint8_t flags :
+             {uint8_t{0}, VarintV2Encoding<T>::kFlagZigZag}) {
+          SCOPED_TRACE(static_cast<uint32_t>(flags));
+          const auto wire =
+              buildWireVarintV2<T>(values, compression, flags, options);
+          expectDecode<T>(values, wire, options);
+        }
       }
     }
   };
@@ -409,7 +427,7 @@ TEST_F(VarintV2EncodingTest, rejectsCorruptHeadersAndUnknownFlags) {
   // Any unknown flag bit outside kKnownFlags is rejected.
   {
     std::string badFlags{wire};
-    badFlags[prefixSize + 1] = static_cast<char>(0x01);
+    badFlags[prefixSize + 1] = static_cast<char>(0x02);
     NIMBLE_ASSERT_FILE_THROW(
         EncodingFactory().create(
             *pool_, badFlags, [](uint32_t) -> void* { return nullptr; }),
@@ -557,6 +575,146 @@ TEST_F(VarintV2EncodingTest, compressionShrinksAndReplaysLayout) {
         compression);
     expectDecode<uint64_t>(values, replayed);
   }
+}
+
+TEST_F(VarintV2EncodingTest, zigzagSelectionAndCompressionOnMixedSignedStream) {
+  constexpr size_t kRows = 20'000;
+  std::vector<int64_t> values;
+  values.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const int64_t repeatId = static_cast<int64_t>((i / 4) % 4'000);
+    const size_t bucket = i % 10;
+    if (bucket < 2) {
+      values.push_back(-(10'000 + repeatId));
+    } else if (bucket == 9) {
+      values.push_back((int64_t{1} << 60) + repeatId);
+    } else {
+      values.push_back(repeatId);
+    }
+  }
+
+  const auto encodedV1 = Encoder<VarintEncoding<int64_t>>::encode(
+      *buffer_, Vector<int64_t>{pool_.get(), values.begin(), values.end()});
+  const auto encodedV2Uncompressed = encodeVarintV2<int64_t>(
+      values,
+      CompressionOptions{.compressionType = CompressionType::Uncompressed});
+  const auto prefixSize =
+      EncodingPrefix::prefixSize(encodedV2Uncompressed, /*useVarint=*/false);
+  EXPECT_EQ(
+      static_cast<uint8_t>(encodedV2Uncompressed[prefixSize + 1]),
+      VarintV2Encoding<int64_t>::kFlagZigZag);
+  EXPECT_LT(encodedV2Uncompressed.size(), encodedV1.size());
+  expectDecode<int64_t>(values, encodedV2Uncompressed);
+
+  for (const auto compression : testCompressedTypes()) {
+    const auto encodedV2Compressed = encodeVarintV2<int64_t>(
+        values, CompressionOptions{.compressionType = compression});
+    EXPECT_LT(encodedV2Compressed.size(), encodedV2Uncompressed.size());
+    expectDecode<int64_t>(values, encodedV2Compressed);
+  }
+}
+
+TEST_F(VarintV2EncodingTest, zigzagSelectionOnNestedPhysicalUnsignedStreams) {
+  // Nullable, Dictionary, MainlyConstant, and RLE forward signed columns as
+  // physical uint32_t/uint64_t streams. Verify ZigZag activates on them too.
+  std::vector<uint32_t> mixed32(1'000);
+  std::vector<uint64_t> mixed64(1'000);
+  for (size_t i = 0; i < mixed32.size(); ++i) {
+    const int32_t signed32 = (i % 3 == 0) ? -static_cast<int32_t>(i % 200)
+                                          : static_cast<int32_t>(i % 200);
+    const int64_t signed64 = (i % 3 == 0) ? -static_cast<int64_t>(i % 200)
+                                          : static_cast<int64_t>(i % 200);
+    mixed32[i] = static_cast<uint32_t>(signed32);
+    mixed64[i] = static_cast<uint64_t>(signed64);
+  }
+
+  const auto encoded32 = encodeVarintV2<uint32_t>(
+      mixed32,
+      CompressionOptions{.compressionType = CompressionType::Uncompressed});
+  const auto prefix32 = EncodingPrefix::prefixSize(encoded32, false);
+  EXPECT_EQ(
+      static_cast<uint8_t>(encoded32[prefix32 + 1]),
+      VarintV2Encoding<uint32_t>::kFlagZigZag);
+  expectDecode<uint32_t>(mixed32, encoded32);
+
+  const auto encoded64 = encodeVarintV2<uint64_t>(
+      mixed64,
+      CompressionOptions{.compressionType = CompressionType::Uncompressed});
+  const auto prefix64 = EncodingPrefix::prefixSize(encoded64, false);
+  EXPECT_EQ(
+      static_cast<uint8_t>(encoded64[prefix64 + 1]),
+      VarintV2Encoding<uint64_t>::kFlagZigZag);
+  expectDecode<uint64_t>(mixed64, encoded64);
+}
+
+TEST_F(VarintV2EncodingTest, nonNegativeAndAllNegativeSkipZigZag) {
+  std::vector<int64_t> positive(200);
+  for (size_t i = 0; i < positive.size(); ++i) {
+    positive[i] = 1'000'000'000 + static_cast<int64_t>(i % 50);
+  }
+  const auto encodedPositive = encodeVarintV2<int64_t>(positive, std::nullopt);
+  const auto positivePrefixSize =
+      EncodingPrefix::prefixSize(encodedPositive, /*useVarint=*/false);
+  EXPECT_EQ(static_cast<uint8_t>(encodedPositive[positivePrefixSize + 1]), 0);
+  expectDecode<int64_t>(positive, encodedPositive);
+
+  std::vector<int64_t> allNegative(200);
+  for (size_t i = 0; i < allNegative.size(); ++i) {
+    allNegative[i] = -1'000'000'000 + static_cast<int64_t>(i % 50);
+  }
+  const auto encodedNegative =
+      encodeVarintV2<int64_t>(allNegative, std::nullopt);
+  const auto negativePrefixSize =
+      EncodingPrefix::prefixSize(encodedNegative, /*useVarint=*/false);
+  EXPECT_EQ(static_cast<uint8_t>(encodedNegative[negativePrefixSize + 1]), 0);
+  expectDecode<int64_t>(allNegative, encodedNegative);
+}
+
+TEST_F(VarintV2EncodingTest, rebindSwitchesZigZagAndNonZigZagModes) {
+  std::vector<int64_t> mixed(5'000);
+  for (size_t i = 0; i < mixed.size(); ++i) {
+    mixed[i] = (i % 3 == 0) ? -static_cast<int64_t>(i % 500)
+                            : static_cast<int64_t>(i % 500);
+  }
+  std::vector<int64_t> positive(100);
+  for (size_t i = 0; i < positive.size(); ++i) {
+    positive[i] = 10'000 + static_cast<int64_t>(i);
+  }
+
+  const auto encodedCompressedZigZag = encodeVarintV2<int64_t>(
+      mixed, CompressionOptions{.compressionType = CompressionType::Zstd});
+  const auto encodedUncompressedPositive =
+      encodeVarintV2<int64_t>(positive, std::nullopt);
+
+  auto encoding = EncodingFactory().create(
+      *pool_, encodedCompressedZigZag, [](uint32_t) -> void* {
+        return nullptr;
+      });
+  Vector<int64_t> output{pool_.get(), mixed.size()};
+  encoding->materialize(static_cast<uint32_t>(mixed.size()), output.data());
+  EXPECT_THAT(output, ::testing::ElementsAreArray(mixed));
+
+  ASSERT_TRUE(encoding->rebind(
+      encodedUncompressedPositive, [](uint32_t) -> void* { return nullptr; }));
+  output.resize(positive.size());
+  encoding->materialize(static_cast<uint32_t>(positive.size()), output.data());
+  EXPECT_THAT(output, ::testing::ElementsAreArray(positive));
+}
+
+TEST_F(VarintV2EncodingTest, estimateSizeReflectsZigZagForMixedSigned) {
+  std::vector<int64_t> values(1'000);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] =
+        (i % 5 == 0) ? -static_cast<int64_t>(i) : static_cast<int64_t>(i);
+  }
+  const std::span<const uint64_t> physicalValues{
+      reinterpret_cast<const uint64_t*>(values.data()), values.size()};
+  const auto statistics = Statistics<uint64_t>::create(physicalValues);
+  const auto varintV1Estimate =
+      VarintEncoding<uint64_t>::estimateSize(statistics);
+  const auto varintV2Estimate =
+      VarintV2Encoding<int64_t>::estimateSize(physicalValues, statistics);
+  EXPECT_LT(varintV2Estimate, varintV1Estimate);
 }
 
 } // namespace
