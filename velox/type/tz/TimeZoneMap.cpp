@@ -559,6 +559,17 @@ TimeZone::seconds TimeZone::toSysChecked(TimeZone::seconds timestamp) const {
   }
 }
 
+TimeZone::seconds TimeZone::toSysWithGapCorrection(seconds timestamp) const {
+  validateRange(date::sys_time<seconds>{timestamp});
+  if (tz_ == nullptr) {
+    return timestamp - offset_;
+  }
+  // In a gap, subtracting the pre-transition offset shifts the local time
+  // forward by the gap. In an overlap, it selects the earlier instant.
+  const auto info = tz_->get_info(date::local_time<seconds>{timestamp});
+  return timestamp - info.first.offset;
+}
+
 std::string TimeZone::getShortName(
     TimeZone::milliseconds timestamp,
     TimeZone::TChoose choose) const {

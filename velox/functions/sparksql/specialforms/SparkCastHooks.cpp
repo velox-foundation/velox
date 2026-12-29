@@ -69,8 +69,10 @@ TimestampToStringOptions SparkCastHooks::timestampUtcToStringOptions() const {
 Expected<Timestamp> SparkCastHooks::castStringToTimestamp(
     const StringView& view,
     bool adjustTimezone) const {
-  auto conversionResult = util::fromTimestampWithTimezoneString(
-      view.data(), view.size(), util::TimestampParseMode::kSparkCast);
+  const auto* sessionTimezone =
+      adjustTimezone ? timestampToStringOptions_.timeZone : nullptr;
+  auto conversionResult =
+      parseSparkTimestamp(view, sessionTimezone, adjustTimezone);
   if (conversionResult.hasError()) {
     return folly::makeUnexpected(conversionResult.error());
   }
@@ -80,11 +82,8 @@ Expected<Timestamp> SparkCastHooks::castStringToTimestamp(
     // timestamp fields as-is, not subject to session timezone adjustment.
     result = conversionResult.value().timestamp;
   } else {
-    auto sessionTimezone = config_.sessionTimezone().empty()
-        ? nullptr
-        : tz::locateZone(config_.sessionTimezone());
-    result = util::fromParsedTimestampWithTimeZone(
-        conversionResult.value(), sessionTimezone);
+    result =
+        fromParsedSparkTimestamp(conversionResult.value(), sessionTimezone);
   }
   // A timestamp must fit in 64-bit microseconds since the epoch.
   if (result < Timestamp::minMicros() || result > Timestamp::maxMicros()) {

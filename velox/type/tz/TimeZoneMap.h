@@ -175,6 +175,10 @@ class TimeZone {
   /// Timestamp::toGMT() is built on it.
   seconds toSysChecked(seconds timestamp) const;
 
+  /// Converts local time to system time. An overlap resolves to the earlier
+  /// instant. A nonexistent local time shifts forward by the gap duration.
+  seconds toSysWithGapCorrection(seconds timestamp) const;
+
   const std::string& name() const {
     return timeZoneName_;
   }
