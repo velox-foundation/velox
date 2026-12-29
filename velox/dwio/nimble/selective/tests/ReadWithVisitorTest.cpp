@@ -9135,5 +9135,113 @@ TEST_F(ReadWithVisitorTest, encodingLevelSubIntSplitDeltaVisitor) {
   }
 }
 
+TEST_F(ReadWithVisitorTest, columnReaderVarintV2AcrossChunks) {
+  enum class Filter { kNone, kRejectNulls, kAcceptNulls };
+  constexpr vector_size_t kNumRows{4'096};
+  constexpr int64_t kLower{-500};
+  constexpr int64_t kUpper{500};
+
+  for (const auto compression :
+       {CompressionType::Uncompressed, CompressionType::Zstd}) {
+    for (const bool nullable : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "compression={} nullable={}", toString(compression), nullable));
+      const auto isNullAt = nullEvery(17);
+      std::vector<std::optional<int64_t>> data(kNumRows);
+      for (vector_size_t row = 0; row < kNumRows; ++row) {
+        if (!nullable || !isNullAt(row)) {
+          const int64_t value = static_cast<int64_t>((row % 1'000) - 400);
+          data[row] = (row % 19 == 0) ? ((int64_t{1} << 50) + row) : value;
+        }
+      }
+      auto input = makeRowVector({makeFlatVector<int64_t>(
+          kNumRows,
+          [&](vector_size_t row) { return data[row].value_or(0); },
+          nullable ? isNullAt : std::function<bool(vector_size_t)>{})});
+      auto rowType = asRowType(input->type());
+      auto writerOptions = makeSingleColumnWriterOptions(
+          EncodingLayout{EncodingType::VarintV2, {}, compression});
+      writerOptions.compressionOptions.compressionType = compression;
+      if (compression == CompressionType::Zstd) {
+        writerOptions.compressionOptions.zstdMinCompressionSize = 0;
+      }
+      writerOptions.minStreamChunkRawSize = 1;
+      writerOptions.maxStreamChunkRawSize = 1'024;
+
+      {
+        auto fileContext = makeFileContext(input, writerOptions);
+        ASSERT_GT(countFirstColumnChunks(*fileContext), 1);
+        const auto captured = captureFirstColumnEncoding(*fileContext);
+        ASSERT_TRUE(captured.has_value());
+        ASSERT_EQ(captured->encodingType(), EncodingType::VarintV2);
+      }
+
+      for (const bool scanFastPath : {false, true}) {
+        for (const vector_size_t rowStep : {1, 3}) {
+          std::vector<vector_size_t> rowNumbers;
+          for (vector_size_t row = 0; row < kNumRows; row += rowStep) {
+            rowNumbers.push_back(row);
+          }
+
+          for (const auto filter :
+               {Filter::kNone, Filter::kRejectNulls, Filter::kAcceptNulls}) {
+            SCOPED_TRACE(
+                fmt::format(
+                    "scanFastPath={} rowStep={} filter={}",
+                    scanFastPath,
+                    rowStep,
+                    static_cast<int>(filter)));
+            std::vector<vector_size_t> expectedRows;
+            for (const auto row : rowNumbers) {
+              const auto& value = data[row];
+              const bool passes = filter == Filter::kNone ||
+                  (value.has_value() ? *value >= kLower && *value <= kUpper
+                                     : filter == Filter::kAcceptNulls);
+              if (passes) {
+                expectedRows.push_back(row);
+              }
+            }
+
+            auto fileContext = makeFileContext(input, writerOptions);
+            auto scanSpec = std::make_shared<common::ScanSpec>("root");
+            scanSpec->addAllChildFields(*rowType);
+            if (filter != Filter::kNone) {
+              scanSpec->childByName("c0")->setFilter(
+                  std::make_unique<common::BigintRange>(
+                      kLower, kUpper, filter == Filter::kAcceptNulls));
+            }
+            auto root =
+                buildReader(*fileContext, rowType, *scanSpec, scanFastPath);
+            fileContext->rowSizeTracker->finalizeProjection();
+            root->read(
+                0, RowSet(rowNumbers.data(), rowNumbers.size()), nullptr);
+
+            ASSERT_EQ(root->outputRows().size(), expectedRows.size());
+            EXPECT_TRUE(
+                std::equal(
+                    expectedRows.begin(),
+                    expectedRows.end(),
+                    root->outputRows().begin()));
+            VectorPtr result = BaseVector::create(rowType, 0, pool());
+            root->getValues(root->outputRows(), &result);
+            const auto column = BaseVector::loadedVectorShared(
+                result->as<RowVector>()->childAt(0));
+            ASSERT_EQ(column->size(), expectedRows.size());
+            auto* values = column->as<SimpleVector<int64_t>>();
+            for (vector_size_t i = 0; i < column->size(); ++i) {
+              const auto& expected = data[expectedRows[i]];
+              ASSERT_EQ(column->isNullAt(i), !expected.has_value());
+              if (expected.has_value()) {
+                EXPECT_EQ(values->valueAt(i), *expected);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 } // namespace facebook::nimble

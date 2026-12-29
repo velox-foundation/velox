@@ -430,6 +430,16 @@ std::string_view EncodingFactory::encode(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "Varint encoding can only be selected for large numeric data types.");
     }
+    case EncodingType::VarintV2: {
+      if constexpr (
+          isNumericType<physicalType>() &&
+          (sizeof(physicalType) == 4 || sizeof(physicalType) == 8)) {
+        return VarintV2Encoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "VarintV2 encoding can only be selected for 32- and 64-bit numeric data types.");
+    }
     case EncodingType::MainlyConstant: {
       if constexpr (!std::is_same<T, bool>::value) {
         return MainlyConstantEncoding<T>::encode(
