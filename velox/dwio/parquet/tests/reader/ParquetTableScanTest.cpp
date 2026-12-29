@@ -2085,6 +2085,47 @@ TEST_F(ParquetTableScanTest, intReadWithNarrowerType) {
   assertEqualVectors(smallerIntVectors->childAt(2), rows->childAt(2));
 }
 
+TEST_F(ParquetTableScanTest, intNarrowingFilters) {
+  auto file = TempFilePath::create();
+  auto values = makeFlatVector<int16_t>({255, 511, 0});
+  auto data = makeRowVector(
+      {"id", "c", "s"},
+      {makeFlatVector<int32_t>({1, 2, 3}),
+       values,
+       makeRowVector({"c"}, {values})});
+  writeToParquetFile(file->getPath(), {data});
+  const auto schema =
+      ROW({{"id", INTEGER()}, {"c", TINYINT()}, {"s", ROW("c", TINYINT())}});
+  auto scan = [&](const RowTypePtr& output,
+                  const std::string& column,
+                  const RowTypePtr& dataColumns) {
+    auto plan =
+        PlanBuilder(pool())
+            .tableScan(
+                output, {column + " = cast(-1 as tinyint)"}, "", dataColumns)
+            .planNode();
+    return AssertQueryBuilder(plan)
+        .connectorSessionProperty(
+            kHiveConnectorId,
+            parquetSessionProperty(ParquetConfig::kAllowInt32NarrowingSession),
+            "true")
+        .split(makeSplit(file->getPath()))
+        .copyResults(pool());
+  };
+
+  // The filter column is absent from the output.
+  const auto ids = ROW("id", INTEGER());
+  const auto expected = makeFlatVector<int32_t>({1, 2});
+  for (const auto& name : {"c", "s.c"}) {
+    SCOPED_TRACE(name);
+    assertEqualVectors(expected, scan(ids, name, schema)->childAt(0));
+  }
+
+  // The requested type is only known when the row reader is created.
+  auto result = scan(schema, "c", nullptr);
+  assertEqualVectors(makeFlatVector<int8_t>({-1, -1}), result->childAt(1));
+}
+
 TEST_F(ParquetTableScanTest, shortAndLongDecimalReadWithLargerPrecision) {
   // decimal.parquet holds two columns (a: DECIMAL(5, 2), b: DECIMAL(20, 5)) and
   // 20 rows (10 rows per group). Data is in plain uncompressed format:
