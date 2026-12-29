@@ -725,7 +725,8 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
       cudfHiveConfig_,
       ioStatistics_,
       ioStats_,
-      subfieldFilterAst_);
+      subfieldFilterAst_,
+      /*dynamicFilters=*/nullptr);
   // The host statistics test takes the subfield filters the pushed-down AST
   // was built from, prepared for the first split that is going to be opened.
   // Only Hive splits get it. CudfIcebergDataSource::createCudfSplitReader()
