@@ -170,8 +170,9 @@ inputs differ depends on the C library and the JDK version. Differences were see
     When ``scale`` is negative, rounds up to a power of 10 (e.g., scale = -2
     rounds up to the nearest hundred). When ``scale`` >= the input
     scale, returns the value unchanged. Values that overflow the result
-    precision raise a user error regardless of ANSI mode; ``try`` catches
-    errors per row.
+    precision raise a user error with the error code
+    ``SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION`` regardless of ANSI
+    mode; ``try`` catches errors per row.
 
     Shares scale handling and result typing with :spark:func:`decimal_round`.
     All constant INTEGER scales are accepted.

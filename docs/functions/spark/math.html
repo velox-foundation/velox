@@ -259,8 +259,9 @@ after the decimal point.</p>
 <p>When <code class="docutils literal notranslate"><span class="pre">scale</span></code> is negative, rounds up to a power of 10 (e.g., scale = -2
 rounds up to the nearest hundred). When <code class="docutils literal notranslate"><span class="pre">scale</span></code> &gt;= the input
 scale, returns the value unchanged. Values that overflow the result
-precision raise a user error regardless of ANSI mode; <code class="docutils literal notranslate"><span class="pre">try</span></code> catches
-errors per row.</p>
+precision raise a user error with the error code
+<code class="docutils literal notranslate"><span class="pre">SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION</span></code> regardless of ANSI
+mode; <code class="docutils literal notranslate"><span class="pre">try</span></code> catches errors per row.</p>
 <p>Shares scale handling and result typing with <a class="reference internal" href="decimal.html#decimal_round" title="decimal_round"><code class="xref spark spark-func docutils literal notranslate"><span class="pre">decimal_round()</span></code></a>.
 All constant INTEGER scales are accepted.
 For example, rounding DECIMAL(38,38) 0.1 to scale -1 returns 10, not zero.
