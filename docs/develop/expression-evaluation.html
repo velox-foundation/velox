@@ -461,6 +461,20 @@ all input expressions</p></li>
 </ul>
 <p>This enables use cases like expression-based sampling and deduplication.</p>
 </section>
+<section id="expression-tags">
+<h4>Expression Tags<a class="headerlink" href="#expression-tags" title="Link to this heading">¶</a></h4>
+<p>Each expression can carry an optional opaque tag, a string passed to the
+constructor and read with <code class="docutils literal notranslate"><span class="pre">tag()</span></code>. The caller that builds the plan chooses
+the tag, for example to point back to the place in the query text an
+expression came from. Velox never interprets it.</p>
+<p>When evaluation of a tagged expression fails, the error reports the tag in
+<code class="docutils literal notranslate"><span class="pre">ExpressionExceptionProperties::tag</span></code>. The error reports the tag of the
+innermost expression that throws, never that of an enclosing expression. If the
+expression that throws has no tag, the error has no tag either.</p>
+<p>The tag does not take part in <code class="docutils literal notranslate"><span class="pre">hash()</span></code> or <code class="docutils literal notranslate"><span class="pre">operator==</span></code>. Expressions that
+differ only in their tags compile into one <code class="docutils literal notranslate"><span class="pre">Expr</span></code>, which reports the tag of
+the first one.</p>
+</section>
 </section>
 </section>
 </section>
@@ -497,6 +511,7 @@ all input expressions</p></li>
 <li><a class="reference internal" href="#adaptive-conjunct-reordering-in-and-and-or">Adaptive Conjunct Reordering in AND and OR</a></li>
 <li><a class="reference internal" href="#evaluation-of-if-switch">Evaluation of IF, SWITCH</a></li>
 <li><a class="reference internal" href="#expression-hashing">Expression Hashing</a></li>
+<li><a class="reference internal" href="#expression-tags">Expression Tags</a></li>
 </ul>
 </li>
 </ul>
