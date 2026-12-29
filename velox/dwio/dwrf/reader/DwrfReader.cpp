@@ -974,9 +974,6 @@ DwrfReader::DwrfReader(
     const ReaderOptions& options,
     std::unique_ptr<dwio::common::BufferedInput> input)
     : readerBase_(std::make_unique<ReaderBase>(options, std::move(input))) {
-  // For testing purpose: check which test case still not set scanSpec.
-  VELOX_CHECK_NOT_NULL(
-      options.scanSpec(), "ScanSpec must be set for DwrfReader.");
   const auto mappingMode = readerBase_->readerOptions().columnMappingMode();
   VELOX_CHECK_NE(
       mappingMode,

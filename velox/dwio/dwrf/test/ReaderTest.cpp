@@ -416,12 +416,8 @@ void verifyFlatMapReading(
     DwrfReader& reader,
     const int32_t seeks[],
     const int32_t expectedBatchSize[],
-    const int32_t numBatches,
-    bool returnFlatVector) {
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.setReturnFlatVector(returnFlatVector);
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(getFlatmapSchema()));
-  auto rowReader = reader.createDwrfRowReader(rowReaderOpts);
+    const int32_t numBatches) {
+  auto rowReader = reader.createDwrfRowReader();
   verifyFlatMapReading(
       rowReader.get(),
       seeks,
@@ -521,28 +517,20 @@ void verifyCachedIndexStreamReads(
   }
 }
 
-class TestFlatMapReader : public ReaderTestBase,
-                          public WithParamInterface<bool> {};
-
-TEST_P(TestFlatMapReader, testReadFlatMapEmptyMap) {
+TEST_F(TestReader, testReadFlatMapEmptyMap) {
   const std::string emptyFile(getExampleFilePath("empty_flatmap.orc"));
-  auto returnFlatVector = GetParam();
-
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.setReturnFlatVector(returnFlatVector);
   std::shared_ptr<const RowType> emptyFileType =
       std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse("struct<\
          id:int,\
      mapCol:map<int,int>,\
      ds:string>"));
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(emptyFileType));
   auto scanSpec = ScanSpec::allFieldsRoot(*emptyFileType);
   scanSpec->childByName("ds")->setConstantValue(
       BaseVector::createNullConstant(VARCHAR(), 1, pool()));
   auto readerOpts = makeReaderOptions(scanSpec);
   readerOpts.setFileSchema(emptyFileType);
   auto reader = openReader(emptyFile, readerOpts);
-  auto rowReader = reader->createDwrfRowReader(rowReaderOpts);
+  auto rowReader = reader->createDwrfRowReader();
   auto batch = BaseVector::create(emptyFileType, 0, pool());
   rowReader->next(1, batch);
   auto root = batch->as<RowVector>();
@@ -556,17 +544,12 @@ TEST_P(TestFlatMapReader, testReadFlatMapEmptyMap) {
   EXPECT_EQ(mapKeyInt->getNullCount().has_value(), false);
 }
 
-TEST_P(TestFlatMapReader, testStringKeyLifeCycle) {
-  auto returnFlatVector = GetParam();
-
+TEST_F(TestReader, testStringKeyLifeCycle) {
   auto batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   {
-    RowReaderOptions rowReaderOptions;
-    rowReaderOptions.setReturnFlatVector(returnFlatVector);
-
     auto reader = openReader(getFMSmallFile(), *getFlatmapSchema());
-    auto rowReader = reader->createRowReader(rowReaderOptions);
+    auto rowReader = reader->createRowReader();
     rowReader->next(100, batch);
     batch->loadedVector();
   }
@@ -611,34 +594,30 @@ TEST_P(TestFlatMapReader, testStringKeyLifeCycle) {
   ASSERT_GE(rowFieldString->valueAt(0).str().size(), 0);
 }
 
-TEST_P(TestFlatMapReader, testReadFlatMapSampleSmallSkips) {
+TEST_F(TestReader, testReadFlatMapSampleSmallSkips) {
   // batch size is set as 1000 in reading
   const std::array<int32_t, 4> seeks{100, 700, 0, 0};
   const std::array<int32_t, 3> expectedBatchSize{200, 200, 100};
-  auto returnFlatVector = GetParam();
   verifyFlatMapReading(
       *openReader(getFMSmallFile(), *getFlatmapSchema()),
       seeks.data(),
       expectedBatchSize.data(),
-      expectedBatchSize.size(),
-      returnFlatVector);
+      expectedBatchSize.size());
 }
 
-TEST_P(TestFlatMapReader, testReadFlatMapSampleSmall) {
+TEST_F(TestReader, testReadFlatMapSampleSmall) {
   // batch size is set as 1000 in reading
   std::array<int32_t, 5> seeks;
   seeks.fill(0);
   const std::array<int32_t, 4> expectedBatchSize{300, 300, 300, 100};
-  auto returnFlatVector = GetParam();
   verifyFlatMapReading(
       *openReader(getFMSmallFile(), *getFlatmapSchema()),
       seeks.data(),
       expectedBatchSize.data(),
-      expectedBatchSize.size(),
-      returnFlatVector);
+      expectedBatchSize.size());
 }
 
-TEST_P(TestFlatMapReader, testReadFlatMapSampleLarge) {
+TEST_F(TestReader, testReadFlatMapSampleLarge) {
   // batch size is set as 1000 in reading
   // 3000 per stripe
   std::array<int32_t, 11> seeks;
@@ -646,63 +625,15 @@ TEST_P(TestFlatMapReader, testReadFlatMapSampleLarge) {
   // batch size is set as 1000 in reading
   const std::array<int32_t, 10> expectedBatchSize{
       1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000};
-  auto returnFlatVector = GetParam();
   verifyFlatMapReading(
       *openReader(getFMLargeFile(), *getFlatmapSchema()),
       seeks.data(),
       expectedBatchSize.data(),
-      expectedBatchSize.size(),
-      returnFlatVector);
+      expectedBatchSize.size());
 }
-
-VELOX_INSTANTIATE_TEST_SUITE_P(
-    FlatMapReaderTests,
-    TestFlatMapReader,
-    Values(true, false));
-
-class TestFlatMapReaderFlatLayout
-    : public ReaderTestBase,
-      public WithParamInterface<std::tuple<bool, size_t>> {};
-
-TEST_P(TestFlatMapReaderFlatLayout, testCompare) {
-  auto reader = openReader(getFMSmallFile(), *getFlatmapSchema());
-  auto reader2 = openReader(getFMSmallFile(), *getFlatmapSchema());
-  RowReaderOptions rowReaderOptions;
-  auto param = GetParam();
-  rowReaderOptions.setReturnFlatVector(false);
-  auto rowReader = reader->createRowReader(rowReaderOptions);
-  rowReaderOptions.setReturnFlatVector(true);
-  auto rowReader2 = reader2->createRowReader(rowReaderOptions);
-
-  auto vector1 = BaseVector::create(getFlatmapSchema(), 0, pool());
-  auto size = std::get<1>(param);
-  while (rowReader->next(size, vector1) > 0) {
-    auto vector2 = BaseVector::create(getFlatmapSchema(), 0, pool());
-    rowReader2->next(size, vector2);
-    ASSERT_EQ(vector1->size(), vector2->size());
-    VectorPtr comp1 = vector1;
-    VectorPtr comp2 = vector2;
-    for (auto i = 0; i < vector1->size(); ++i) {
-      ASSERT_TRUE(comp1->equalValueAt(comp2.get(), i, i)) << i;
-    }
-  }
-}
-
-VELOX_INSTANTIATE_TEST_SUITE_P(
-    FlatMapReaderFlatLayoutTests,
-    TestFlatMapReaderFlatLayout,
-    Combine(Bool(), Values(1, 100)));
 
 TEST_F(TestReader, testReadFlatMapWithKeyFilters) {
-  // batch size is set as 1000 in reading
-  // file has schema: a int, b struct<a:int, b:float, c:string>, c float
-  // set map key filter for map1 we only need key=1, and map2 only key-1
-  RowReaderOptions rowReaderOpts;
-  // set map key filter for map1 we only need key=1, and map2 only key-1
-  auto cs = std::make_shared<ColumnSelector>(
-      getFlatmapSchema(),
-      std::vector<std::string>{"map1#[1]", "map2#[\"key-1\"]"});
-  rowReaderOpts.select(cs);
+  // Keep only key 1 in map1 and key "key-1" in map2.
   auto scanSpec = std::make_shared<ScanSpec>("root");
   scanSpec
       ->addFieldRecursively("map1", *getFlatmapSchema()->findChild("map1"), 1)
@@ -713,7 +644,7 @@ TEST_F(TestReader, testReadFlatMapWithKeyFilters) {
       ->childByName(ScanSpec::kMapKeysFieldName)
       ->setFilter(common::Filter::equal(std::string("key-1")));
   auto reader = openReader(getFMSmallFile(), makeReaderOptions(scanSpec));
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
   auto batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   do {
@@ -754,19 +685,13 @@ TEST_F(TestReader, testReadFlatMapWithKeyFilters) {
 }
 
 TEST_F(TestReader, testReadFlatMapWithKeyRejectList) {
-  // batch size is set as 1000 in reading
-  // file has schema: a int, b struct<a:int, b:float, c:string>, c float
-  RowReaderOptions rowReaderOpts;
-  auto cs = std::make_shared<ColumnSelector>(
-      getFlatmapSchema(), std::vector<std::string>{"map1#[\"!2\",\"!3\"]"});
-  rowReaderOpts.select(cs);
   auto scanSpec = std::make_shared<ScanSpec>("root");
   scanSpec
       ->addFieldRecursively("map1", *getFlatmapSchema()->findChild("map1"), 1)
       ->childByName(ScanSpec::kMapKeysFieldName)
       ->setFilter(common::Filter::notIn({2, 3}));
   auto reader = openReader(getFMSmallFile(), makeReaderOptions(scanSpec));
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
   auto batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   const std::unordered_set<int32_t> map1RejectList{2, 3};
@@ -785,7 +710,6 @@ TEST_F(TestReader, testReadFlatMapWithKeyRejectList) {
       auto map1 = readMapColumn(root->childAt(1));
       auto map1KeyInt = map1->mapKeys()->as<SimpleVector<int32_t>>();
 
-      // every key value should be 1
       EXPECT_GT(map1KeyInt->size(), 0);
       for (int32_t i = 0; i < map1KeyInt->size(); ++i) {
         // These keys should not exist
@@ -841,23 +765,14 @@ TEST_F(TestReader, testEstimatedSize) {
   {
     const auto type = ROW("map2", getFlatmapSchema()->findChild("map2"));
     auto reader = openReader(getFMSmallFile(), *type);
-    auto cs = std::make_shared<ColumnSelector>(
-        getFlatmapSchema(), std::vector<std::string>{"map2"});
-    RowReaderOptions rowReaderOpts;
-    rowReaderOpts.select(cs);
-
-    auto rowReader = reader->createRowReader(rowReaderOpts);
+    auto rowReader = reader->createRowReader();
     ASSERT_EQ(rowReader->estimatedRowSize(), 67);
   }
 
   {
     const auto type = ROW("id", INTEGER());
     auto reader = openReader(getFMSmallFile(), *type);
-    auto cs = std::make_shared<ColumnSelector>(
-        getFlatmapSchema(), std::vector<std::string>{"id"});
-    RowReaderOptions rowReaderOpts;
-    rowReaderOpts.select(cs);
-    auto rowReader = reader->createRowReader(rowReaderOpts);
+    auto rowReader = reader->createRowReader();
     ASSERT_EQ(rowReader->estimatedRowSize(), 4);
   }
 }
@@ -973,10 +888,7 @@ void TestReader::verifyFlatmapStructEncoding(
   auto mapReader = openReader(path, makeReaderOptions(mapSpec));
   auto structReader = openReader(path, makeReaderOptions(structSpec));
   auto mapRows = mapReader->createRowReader();
-  RowReaderOptions structOptions;
-  structOptions.setFlatmapNodeIdsAsStruct(
-      {{structReader->typeWithId()->childByName("map1")->id(), fieldNames}});
-  auto structRows = structReader->createRowReader(structOptions);
+  auto structRows = structReader->createRowReader();
   auto maps = BaseVector::create(mapType, 0, pool());
   auto structs = BaseVector::create(structType, 0, pool());
   while (const auto rows = mapRows->next(batchSize, maps)) {
@@ -1020,14 +932,6 @@ TEST_F(TestReader, testFlatmapAsStructWithKeyProjection) {
       {3, 5} /* select only these to read */);
 }
 
-TEST_F(TestReader, testFlatmapAsStructRequiringKeyList) {
-  const std::unordered_map<uint32_t, std::vector<std::string>> emptyKeys = {
-      {0, {}}};
-  RowReaderOptions rowReaderOpts;
-  EXPECT_THROW(
-      rowReaderOpts.setFlatmapNodeIdsAsStruct(emptyKeys), VeloxException);
-}
-
 namespace {
 
 RowVectorPtr prepareStructProjection(
@@ -1067,7 +971,6 @@ RowVectorPtr TestReader::readStructProjection(
   VectorPtr batch = prepareStructProjection(*scanSpec, resultType, pool());
   RowReaderOptions rowReaderOpts;
   rowReaderOpts.setRequestedType(requestedType);
-  rowReaderOpts.setProjectSelectedType(resultType == projectedType);
   auto rowReader = reader->createRowReader(rowReaderOpts);
   EXPECT_EQ(rowReader->next(1, batch), 1);
   batch->loadedVector();
@@ -1468,7 +1371,6 @@ TEST_F(TestReader, testStripeSizeCallback) {
   readerOpts.setFilePreloadThreshold(0);
   readerOpts.setFooterSpeculativeIoSize(17);
   RowReaderOptions rowReaderOpts;
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(requestedType));
   rowReaderOpts.setEagerFirstStripeLoad(false);
   uint16_t stripeCount = 0;
   int numCalls = 0;
@@ -1492,7 +1394,6 @@ TEST_F(TestReader, testStripeSizeCallbackLimitsOneStripe) {
   readerOpts.setFilePreloadThreshold(0);
   readerOpts.setFooterSpeculativeIoSize(17);
   RowReaderOptions rowReaderOpts;
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(requestedType));
   rowReaderOpts.setEagerFirstStripeLoad(false);
   rowReaderOpts.range(600, 600);
   uint16_t stripeCount = 0;
@@ -1517,7 +1418,6 @@ TEST_F(TestReader, testStripeSizeCallbackLimitsTwoStripe) {
   readerOpts.setFilePreloadThreshold(0);
   readerOpts.setFooterSpeculativeIoSize(17);
   RowReaderOptions rowReaderOpts;
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(requestedType));
   rowReaderOpts.setEagerFirstStripeLoad(false);
   rowReaderOpts.range(0, 600);
   uint16_t stripeCount = 0;
@@ -1856,9 +1756,7 @@ void testBufferLifeCycle(
       BatchMaker::createBatch(schema, batchSize * 2, pool, rng, isNullAt);
   auto reader =
       openMemoryReader(writeDwrfFile({batch}, &pool, config), readerOpts);
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.setReturnFlatVector(true);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
 
   std::vector<BufferPtr> buffers;
   std::vector<size_t> bufferIndices;
@@ -2006,7 +1904,6 @@ TEST_F(TestReader, partitionColumnsWithExtraFileFields) {
       {makeFlatVector<int64_t>({10, 20}),
        makeFlatVector<StringView>({"group-a", "group-b"}),
        makeFlatVector<int64_t>({0, 1})});
-  const auto contentSchema = ROW("data", BIGINT());
   const auto requestedSchema = ROW({
       {"data", BIGINT()},
       {"ds", VARCHAR()},
@@ -2026,18 +1923,11 @@ TEST_F(TestReader, partitionColumnsWithExtraFileFields) {
   }
   auto reader = writeAndCreateReader({fileData}, scanSpec);
 
-  for (bool projectSelectedType : {false, true}) {
-    SCOPED_TRACE(projectSelectedType);
-    RowReaderOptions options;
-    options.select(
-        std::make_shared<ColumnSelector>(requestedSchema, contentSchema));
-    options.setProjectSelectedType(projectSelectedType);
-    auto rowReader = reader->createRowReader(options);
-    auto result = BaseVector::create(requestedSchema, 0, pool());
-    ASSERT_EQ(2, rowReader->next(2, result));
-    assertEqualVectors(expected, result);
-    EXPECT_EQ(0, rowReader->next(2, result));
-  }
+  auto rowReader = reader->createRowReader();
+  auto result = BaseVector::create(requestedSchema, 0, pool());
+  ASSERT_EQ(2, rowReader->next(2, result));
+  assertEqualVectors(expected, result);
+  EXPECT_EQ(0, rowReader->next(2, result));
 }
 
 } // namespace

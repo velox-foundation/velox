@@ -198,8 +198,7 @@ TEST_P(E2EReaderTest, sharedDictionaryFlatmapReadAsStruct) {
           structEncodingProtoMap.at(schemaWithId->childAt(col)->id());
       std::vector<std::string> fieldNames(keys.begin(), keys.end());
       const auto& valueType = schemaRow.childAt(col)->asMap().valueType();
-      outputChildren.push_back(
-          ROW(fieldNames, std::vector<TypePtr>(fieldNames.size(), valueType)));
+      outputChildren.push_back(ROW(fieldNames, valueType));
     }
     outputType = ROW(schemaRow.names(), outputChildren);
   }
