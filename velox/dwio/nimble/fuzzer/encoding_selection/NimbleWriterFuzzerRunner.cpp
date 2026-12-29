@@ -25,6 +25,7 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
+#include "velox/common/file/FileSystems.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/fuzzer/encoding_selection/NimbleWriterFuzzer.h"
@@ -57,11 +58,24 @@ DEFINE_bool(
     "shape was not exercised. Off by default so short local runs do not fail "
     "on a shape they did not happen to draw; enabled in CI, where the run is "
     "long enough to cover every required case.");
+DEFINE_bool(
+    nimble_writer_fuzzer_suspend_and_resume,
+    false,
+    "Suspend a local file, resume it with a new writer, and check every "
+    "batch after closing the file.");
+DEFINE_uint64(
+    nimble_writer_fuzzer_resume_file_size,
+    16 << 20,
+    "Target file size in bytes for --nimble_writer_fuzzer_suspend_and_resume. "
+    "The writer suspends at a random fraction of this size. The run keeps "
+    "every batch and several copies of the file in memory, so memory grows "
+    "with this size.");
 
 namespace facebook::nimble::fuzzer {
 
 void setUpFuzzerEnvironments() {
   registerSelectiveNimbleReaderFactory();
+  velox::filesystems::registerLocalFileSystem();
 }
 
 void runNimbleWriterFuzzer() {
@@ -87,6 +101,17 @@ void runNimbleWriterFuzzer() {
       FLAGS_nimble_writer_fuzzer_num_batches,
       0,
       "--nimble_writer_fuzzer_num_batches must be positive.");
+  NIMBLE_USER_CHECK_GT(
+      FLAGS_nimble_writer_fuzzer_resume_file_size,
+      0,
+      "--nimble_writer_fuzzer_resume_file_size must be positive.");
+  if (FLAGS_nimble_writer_fuzzer_suspend_and_resume) {
+    NIMBLE_USER_CHECK(
+        !FLAGS_nimble_writer_fuzzer_require_coverage,
+        "--nimble_writer_fuzzer_require_coverage cannot be combined with "
+        "--nimble_writer_fuzzer_suspend_and_resume, which writes no encoding "
+        "rounds.");
+  }
 
   auto rootPool = velox::memory::memoryManager()->addRootPool(
       "NimbleWriterFuzzer", velox::memory::kMaxMemory);
@@ -96,6 +121,8 @@ void runNimbleWriterFuzzer() {
   options.maxSchemaDepth = FLAGS_nimble_writer_fuzzer_max_schema_depth;
   options.batchSize = FLAGS_nimble_writer_fuzzer_batch_size;
   options.numBatches = FLAGS_nimble_writer_fuzzer_num_batches;
+  options.suspendAndResume = FLAGS_nimble_writer_fuzzer_suspend_and_resume;
+  options.resumeFileSize = FLAGS_nimble_writer_fuzzer_resume_file_size;
 
   NimbleWriterFuzzer fuzzer(options, *rootPool);
   const auto deadline = std::chrono::system_clock::now() +
@@ -103,6 +130,11 @@ void runNimbleWriterFuzzer() {
   int iteration = 0;
   auto reportCoverage = [&]() {
     LOG(WARNING) << "Completed " << iteration << " iterations.";
+
+    // Skips the tallies of resume runs, which write no encoding rounds.
+    if (options.suspendAndResume) {
+      return;
+    }
     fuzzer.logCoverage();
     fuzzer.logPairCoverage();
     fuzzer.logChunkStatsCoverage();

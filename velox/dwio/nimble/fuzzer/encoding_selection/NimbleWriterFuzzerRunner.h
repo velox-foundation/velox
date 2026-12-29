@@ -17,8 +17,8 @@
 
 namespace facebook::nimble::fuzzer {
 
-/// Registers the Nimble selective reader factory. Call once, after
-/// velox::memory::MemoryManager::initialize and before
+/// Registers the Nimble selective reader factory and the local file system.
+/// Call once, after velox::memory::MemoryManager::initialize and before
 /// runNimbleWriterFuzzer().
 void setUpFuzzerEnvironments();
 
@@ -30,9 +30,11 @@ void setUpFuzzerEnvironments();
 /// was not exercised.
 ///
 /// Parameters come from the nimble_writer_fuzzer_ gflags (seed, duration_sec,
-/// max_schema_depth, batch_size, num_batches, require_coverage); when the seed
-/// is left unset a random one is chosen and logged so a failure can be
-/// reproduced.
+/// max_schema_depth, batch_size, num_batches, require_coverage,
+/// suspend_and_resume, resume_file_size). A random seed is chosen and logged
+/// when none is supplied, so a failure can be reproduced. With
+/// suspend_and_resume, each iteration checks a suspended and resumed file
+/// and skips encoding coverage.
 void runNimbleWriterFuzzer();
 
 } // namespace facebook::nimble::fuzzer

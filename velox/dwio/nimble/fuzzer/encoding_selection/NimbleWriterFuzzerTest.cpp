@@ -278,6 +278,20 @@ TEST(NimbleWriterFuzzerTest, pointLookupsPruneFilesByStats) {
   EXPECT_GT(numPrunes("lazy"), 0U);
 }
 
+TEST(NimbleWriterFuzzerTest, suspendAndResume) {
+  auto rootPool = velox::memory::memoryManager()->addRootPool(
+      "suspendAndResume", velox::memory::kMaxMemory);
+
+  // Vary the seed to cover both reader paths and different suspend points.
+  for (uint64_t seed = 1; seed <= 3; ++seed) {
+    NimbleWriterFuzzerOptions options;
+    options.seed = seed;
+    options.suspendAndResume = true;
+    NimbleWriterFuzzer fuzzer(options, *rootPool);
+    fuzzer.run();
+  }
+}
+
 TEST(NimbleWriterFuzzerTest, run) {
   runNimbleWriterFuzzer();
 }

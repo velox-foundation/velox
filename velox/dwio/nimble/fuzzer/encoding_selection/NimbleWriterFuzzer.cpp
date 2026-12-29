@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -37,8 +39,10 @@
 #include <glog/logging.h>
 
 #include "velox/common/file/File.h"
+#include "velox/common/file/FileSystems.h"
 #include "velox/common/fuzzer/Utils.h"
 #include "velox/common/io/IoStatistics.h"
+#include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/common/ReaderFactory.h"
@@ -61,10 +65,12 @@
 #include "velox/dwio/nimble/reader/BatchReader.h"
 #include "velox/dwio/nimble/stats/ColumnStatistics.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
+#include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
 #include "velox/dwio/nimble/writer/EncodingSelectionPolicyFactory.h"
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
+#include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/dwio/nimble/writer/WriterOptions.h"
 #include "velox/type/Filter.h"
 #include "velox/type/FloatingPointUtil.h"
@@ -4170,9 +4176,9 @@ void NimbleWriterFuzzer::run() {
     }
   }
 
-  std::vector<VectorPtr> batches;
-  batches.reserve(options_.numBatches);
-  for (uint32_t batch = 0; batch < options_.numBatches; ++batch) {
+  // Fuzzes in index order only: the vector fuzzer, 'rng' and the cursors carry
+  // state from one batch to the next.
+  auto fuzzBatch = [&](uint32_t batch) -> VectorPtr {
     auto vector = vectorFuzzer.fuzzInputFlatRow(schema);
     if (shapeForEncodings) {
       applyEncodingFriendlyShapes(
@@ -4184,7 +4190,17 @@ void NimbleWriterFuzzer::run() {
           batch,
           rng);
     }
-    batches.push_back(std::move(vector));
+    return vector;
+  };
+  if (options_.suspendAndResume) {
+    runSuspendAndResume(schema, fuzzBatch);
+    return;
+  }
+
+  std::vector<VectorPtr> batches;
+  batches.reserve(options_.numBatches);
+  for (uint32_t batch = 0; batch < options_.numBatches; ++batch) {
+    batches.push_back(fuzzBatch(batch));
   }
 
   const auto candidates = allCandidateEncodings();
@@ -4265,6 +4281,244 @@ void NimbleWriterFuzzer::run() {
       ++chunkStatsCoverage_.numNullBatchIterationsWithFullyNullChunk;
     }
   }
+}
+
+namespace {
+
+// Returns the file size a writer reports. A resumed writer also counts the
+// bytes earlier writers wrote.
+uint64_t writtenBytes(const Writer& writer) {
+  return static_cast<uint64_t>(
+      runtimeStat(writer.runtimeStats(), Writer::RuntimeStats::kWrittenBytes)
+          .sum);
+}
+
+// Returns the wall time since 'start' in milliseconds.
+double millisecondsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+} // namespace
+
+void NimbleWriterFuzzer::runSuspendAndResume(
+    const RowTypePtr& schema,
+    const std::function<VectorPtr(uint32_t)>& fuzzBatch) {
+  const auto resumeSeed =
+      folly::hash::hash_combine(options_.seed, std::string_view{"resume"});
+  FuzzerGenerator rng(static_cast<FuzzerGenerator::result_type>(resumeSeed));
+  WriterOptions writerOptions;
+  DrawnWriterSettings drawnSettings;
+  if (options_.randomizeWriterConfig) {
+    drawnSettings = randomizeWriterOptions(writerOptions, rng);
+  }
+
+  // TODO: Keep the drawn chunk statistics and collect column statistics once
+  // suspend() supports them.
+  writerOptions.enableChunkStats = false;
+  writerOptions.enableStatsCollection = false;
+
+  const auto selectionConfig = fmt::format("type:random,seed:{}", resumeSeed);
+  auto policyCreator = createEncodingSelectionPolicyFactory(
+      selectionConfig, writerOptions.compressionOptions);
+  NIMBLE_CHECK(
+      policyCreator.has_value(),
+      "Encoding selection config produced no policy creator for '{}'.",
+      selectionConfig);
+  writerOptions.encodingSelectionPolicyCreator = std::move(*policyCreator);
+
+  // Cuts a stripe once it holds 1/32 of the target size, so the file grows
+  // while batches are written and the writer suspends near the drawn size.
+  // The chunk-per-batch regime would otherwise keep the whole file in one
+  // stripe until close. Counts encoded bytes too, because each chunk moves
+  // buffered bytes into encoded ones.
+  const auto maxStripeSize =
+      std::max<uint64_t>(options_.resumeFileSize / 32, 1);
+  writerOptions.flushPolicyFactory =
+      [drawnFactory = std::move(writerOptions.flushPolicyFactory),
+       maxStripeSize]() {
+        std::shared_ptr<FlushPolicy> drawnPolicy = drawnFactory();
+        return std::make_unique<LambdaFlushPolicy>(
+            [drawnPolicy, maxStripeSize](const StripeProgress& progress) {
+              return progress.stripeRawSize + progress.stripeEncodedSize >=
+                  maxStripeSize ||
+                  drawnPolicy->shouldFlush(progress);
+            },
+            [drawnPolicy](const StripeProgress& progress) {
+              return drawnPolicy->shouldChunk(progress);
+            });
+      };
+
+  const auto targetSize = options_.resumeFileSize;
+  const double suspendFraction = 0.1 + 0.6 * folly::Random::randDouble01(rng);
+  const auto suspendAt =
+      static_cast<uint64_t>(suspendFraction * static_cast<double>(targetSize));
+
+  // Keep the batches in write order to check the resumed file end to end.
+  std::vector<VectorPtr> batches;
+  auto writeNextBatch = [&](Writer& writer) {
+    batches.push_back(fuzzBatch(static_cast<uint32_t>(batches.size())));
+    writer.write(batches.back());
+  };
+
+  const auto directory = velox::common::testutil::TempDirectoryPath::create();
+  const auto path = fmt::format("{}/suspend_and_resume", directory->getPath());
+  auto fileSystem = velox::filesystems::getFileSystem(path, /*config=*/nullptr);
+
+  // The first task stops at suspend. Destroy its writer before reopening
+  // the file so the next task cannot depend on the original handle.
+  uint64_t suspendedSize{0};
+  double suspendMilliseconds{0};
+  {
+    Writer writer{
+        schema, fileSystem->openFileForWrite(path), rootPool_, writerOptions};
+    do {
+      writeNextBatch(writer);
+    } while (writtenBytes(writer) < suspendAt);
+    const auto start = std::chrono::steady_clock::now();
+    writer.suspend();
+    suspendMilliseconds = millisecondsSince(start);
+    suspendedSize = writtenBytes(writer);
+  }
+
+  const auto numBatchesBeforeSuspend = batches.size();
+  const auto suspendedFile =
+      fileSystem->openFileForRead(path)->pread(0, suspendedSize);
+
+  auto resume = [&](uint64_t size) {
+    return Writer::resume(
+        schema, *fileSystem, path, size, rootPool_, writerOptions);
+  };
+
+  // A failed resume must leave the saved checkpoint usable for a retry.
+  constexpr std::string_view kExtraBytesError{
+      "Resuming a file with bytes past the suspended size is not supported yet"};
+  auto checkRejectedResume = [&](uint64_t size,
+                                 std::string_view expectedCode,
+                                 std::string_view expectedMessage,
+                                 std::string_view before) {
+    std::string code;
+    std::string actualMessage;
+    try {
+      resume(size);
+    } catch (const NimbleException& error) {
+      code = error.errorCode();
+      actualMessage = error.errorMessage();
+    }
+    NIMBLE_CHECK_EQ(
+        code,
+        expectedCode,
+        "Resume from size {} must fail its checks (seed {}): {}",
+        size,
+        options_.seed,
+        actualMessage);
+    NIMBLE_CHECK_NE(
+        actualMessage.find(expectedMessage),
+        std::string::npos,
+        "Resume from size {} must fail with '{}' (seed {}): {}",
+        size,
+        expectedMessage,
+        options_.seed,
+        actualMessage);
+    auto readFile = fileSystem->openFileForRead(path);
+    NIMBLE_CHECK_EQ(
+        readFile->size(),
+        before.size(),
+        "A failed resume must not change the file size (seed {}).",
+        options_.seed);
+    const bool unchanged = readFile->pread(0, before.size()) == before;
+    NIMBLE_CHECK(
+        unchanged,
+        "A failed resume must not change the file bytes (seed {}).",
+        options_.seed);
+  };
+  const auto smallerSize =
+      folly::Random::rand64(kPostscriptSize, suspendedSize, rng);
+  const auto largerSize =
+      folly::Random::rand64(suspendedSize + 1, 2 * suspendedSize, rng);
+  checkRejectedResume(
+      smallerSize, error_code::NotImplemented, kExtraBytesError, suspendedFile);
+  checkRejectedResume(
+      largerSize,
+      error_code::InvalidArgument,
+      "Suspended file must not be shorter than the size saved at suspend",
+      suspendedFile);
+
+  double resumeMilliseconds{0};
+  {
+    const auto start = std::chrono::steady_clock::now();
+    auto writer = resume(suspendedSize);
+    resumeMilliseconds = millisecondsSince(start);
+    const auto sizeAfterResume = fileSystem->openFileForRead(path)->size();
+    NIMBLE_CHECK_EQ(
+        sizeAfterResume,
+        suspendedSize,
+        "Resume must preserve the suspended file size (seed {}).",
+        options_.seed);
+    // A suspend can flush a stripe large enough to reach the target already.
+    // Always write a suffix so the reader verifies both tasks' batches.
+    do {
+      writeNextBatch(*writer);
+    } while (writtenBytes(*writer) < targetSize);
+    writer->close();
+  }
+
+  auto readFile = fileSystem->openFileForRead(path);
+  const auto file = readFile->pread(0, readFile->size());
+
+  // Print the seed and sizes before verification in case a check fails.
+  std::cout << fmt::format(
+                   "Suspend and resume, seed {}: {} columns, {} flush regime, "
+                   "{} batches before suspend, {} after. Suspended at {} "
+                   "bytes, closed at {} bytes. Rejected sizes {} and {}. "
+                   "Suspend {:.3f} ms, resume {:.3f} ms.",
+                   options_.seed,
+                   schema->size(),
+                   drawnSettings.flushRegime,
+                   numBatchesBeforeSuspend,
+                   batches.size() - numBatchesBeforeSuspend,
+                   suspendedSize,
+                   file.size(),
+                   smallerSize,
+                   largerSize,
+                   suspendMilliseconds,
+                   resumeMilliseconds)
+            << std::endl;
+
+  NIMBLE_CHECK_GT(
+      file.size(),
+      suspendedSize,
+      "The resumed writer must write past the suspended size (seed {}).",
+      options_.seed);
+
+  // The suspended footer and postscript remain in the file as interior
+  // bytes. The resumed writer must preserve both along with all stripes.
+  NIMBLE_CHECK(
+      file.starts_with(suspendedFile),
+      "The resumed writer must leave the suspended bytes unchanged (seed {}).",
+      options_.seed);
+
+  auto tablet = TabletReader::create(
+      std::make_shared<velox::InMemoryReadFile>(file),
+      leafPool_.get(),
+      test::makeTestTabletOptions(leafPool_.get()));
+  NIMBLE_CHECK(
+      !tablet->suspended(),
+      "The resumed writer must finalize the file (seed {}).",
+      options_.seed);
+  verifySchemaAndStripeGroupConsistency(
+      file, schema, /*hybridFlatMapColumns=*/{});
+  readAndVerify(
+      file,
+      schema,
+      batches,
+      "suspend and resume",
+      kAllReaderPaths[options_.seed % kAllReaderPaths.size()]);
+
+  // A stale checkpoint must never change a completed file.
+  checkRejectedResume(
+      suspendedSize, error_code::NotImplemented, kExtraBytesError, file);
 }
 
 std::vector<EncodingType> NimbleWriterFuzzer::unappliedEncodings() const {

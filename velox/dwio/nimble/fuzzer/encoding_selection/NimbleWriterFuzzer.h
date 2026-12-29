@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -351,6 +352,18 @@ struct NimbleWriterFuzzerOptions {
   /// file. Deterministic callers turn this off so a run depends only on the
   /// data and the requested encoding, not on the writer-config draw order.
   bool randomizeWriterConfig{true};
+
+  /// Whether to suspend a local file and resume it with a new writer. Checks
+  /// that wrong sizes leave the file untouched and that the completed file
+  /// keeps the suspended prefix and contains every batch once.
+  bool suspendAndResume{false};
+
+  /// Target file size in bytes when suspendAndResume is set. Sets how many
+  /// batches are written. The suspend point is a random fraction of the
+  /// target size. The case keeps every batch and several copies of the
+  /// file in memory, so memory grows with this size, and more so for data
+  /// that compresses well.
+  uint64_t resumeFileSize{uint64_t{16} << 20};
 };
 
 /// Differential writer fuzzer. Each run generates one random schema and
@@ -378,7 +391,9 @@ class NimbleWriterFuzzer {
   /// candidate. One reader path is selected deterministically from the seed,
   /// so repeated iterations cover all paths without decoding each file more
   /// than once. Throws NimbleInternalError on the first mismatch, with the
-  /// seed, selection mode and reader path in the message.
+  /// seed, selection mode and reader path in the message. With
+  /// NimbleWriterFuzzerOptions::suspendAndResume, checks suspend and resume
+  /// on a schema and data fuzzed the same way.
   void run();
 
   /// Runs one write/read/verify round over caller-supplied data instead of
@@ -572,6 +587,14 @@ class NimbleWriterFuzzer {
       const velox::RowTypePtr& schema,
       const std::vector<velox::VectorPtr>& batches,
       uint64_t lookupSeed);
+
+  // Writes the suspendAndResume case for 'schema' to a local file, prints its
+  // sizes and wall times, and verifies all batches after resume. Then checks
+  // that resuming the closed file leaves it unchanged. Call 'fuzzBatch' in
+  // index order to preserve the generator state.
+  void runSuspendAndResume(
+      const velox::RowTypePtr& schema,
+      const std::function<velox::VectorPtr(uint32_t)>& fuzzBatch);
 
   // Records the encodings an unfiltered random-policy file actually used and
   // returns the candidate encodings observed in that file.
