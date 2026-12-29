@@ -432,6 +432,9 @@ TEST_F(VarintV2EncodingTest, rejectsCorruptHeadersAndUnknownFlags) {
         EncodingFactory().create(
             *pool_, badFlags, [](uint32_t) -> void* { return nullptr; }),
         "Unsupported VarintV2 flags");
+    NIMBLE_ASSERT_FILE_THROW(
+        EncodingFactory::slice(badFlags, 0, 2, *buffer_),
+        "Unsupported VarintV2 flags");
   }
 
   // Truncated payload (trailing continuation bit set).
@@ -715,6 +718,71 @@ TEST_F(VarintV2EncodingTest, estimateSizeReflectsZigZagForMixedSigned) {
   const auto varintV2Estimate =
       VarintV2Encoding<int64_t>::estimateSize(physicalValues, statistics);
   EXPECT_LT(varintV2Estimate, varintV1Estimate);
+}
+
+TEST_F(VarintV2EncodingTest, sliceAllSupportedTypesAndModes) {
+  auto verifySlice = [&](auto tag, const std::vector<decltype(tag)>& values) {
+    using T = decltype(tag);
+    SCOPED_TRACE(toString(TypeTraits<T>::dataType));
+    for (const bool useVarint : {false, true}) {
+      const Encoding::Options options{.useVarintRowCount = useVarint};
+      for (const auto compression :
+           {CompressionType::Uncompressed, CompressionType::Zstd}) {
+        SCOPED_TRACE(toString(compression));
+        const auto encoded = encodeVarintV2<T>(
+            values,
+            CompressionOptions{
+                .compressionType = compression, .zstdMinCompressionSize = 0},
+            options);
+        const uint32_t totalRows = static_cast<uint32_t>(values.size());
+        for (const auto [offset, length] :
+             std::vector<std::pair<uint32_t, uint32_t>>{
+                 {0, 1},
+                 {0, totalRows},
+                 {1, totalRows - 2},
+                 {totalRows / 2, 15},
+                 {totalRows - 10, 10}}) {
+          const auto sliced = EncodingFactory::slice(
+              encoded, offset, length, *buffer_, options);
+          auto encoding = EncodingFactory{options}.create(
+              *pool_, sliced, [](uint32_t) -> void* { return nullptr; });
+          EXPECT_EQ(encoding->encodingType(), EncodingType::VarintV2);
+          EXPECT_EQ(encoding->rowCount(), length);
+          Vector<T> output{pool_.get(), length};
+          encoding->materialize(length, output.data());
+          for (uint32_t i = 0; i < length; ++i) {
+            ASSERT_EQ(asBits(output[i]), asBits(values[offset + i]))
+                << "offset=" << offset << " i=" << i;
+          }
+        }
+      }
+    }
+  };
+
+  constexpr size_t kNumRows = 2'000;
+  std::vector<int32_t> int32Values(kNumRows);
+  std::vector<uint32_t> uint32Values(kNumRows);
+  std::vector<int64_t> int64Values(kNumRows);
+  std::vector<uint64_t> uint64Values(kNumRows);
+  std::vector<float> floatValues(kNumRows);
+  std::vector<double> doubleValues(kNumRows);
+  for (size_t i = 0; i < kNumRows; ++i) {
+    const int64_t signedSample = (i % 4 == 0) ? -static_cast<int64_t>(i % 300)
+                                              : static_cast<int64_t>(i % 300);
+    int32Values[i] = static_cast<int32_t>(signedSample);
+    uint32Values[i] = 1'000U + static_cast<uint32_t>(i % 500);
+    int64Values[i] = signedSample;
+    uint64Values[i] = 1'000'000ULL + static_cast<uint64_t>(i % 500);
+    floatValues[i] = (i % 11 == 0) ? -0.0f : static_cast<float>(signedSample);
+    doubleValues[i] = (i % 11 == 0) ? -0.0 : static_cast<double>(signedSample);
+  }
+
+  verifySlice(int32_t{}, int32Values);
+  verifySlice(uint32_t{}, uint32Values);
+  verifySlice(int64_t{}, int64Values);
+  verifySlice(uint64_t{}, uint64Values);
+  verifySlice(float{}, floatValues);
+  verifySlice(double{}, doubleValues);
 }
 
 } // namespace
