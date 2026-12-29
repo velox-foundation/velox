@@ -38,6 +38,8 @@
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
+#include "velox/dwio/nimble/encodings/tests/TestUtils.h"
 #include "velox/dwio/nimble/tools/EncodingUtilities.h"
 
 namespace facebook::nimble::test {
@@ -66,6 +68,30 @@ class VarintV2EncodingTest : public ::testing::Test {
         CompressionType::MetaInternal,
 #endif
     };
+  }
+
+  static std::vector<CompressionType> testCompressedTypes() {
+    return {
+        CompressionType::Zstd,
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+        CompressionType::MetaInternal,
+#endif
+    };
+  }
+
+  // Encodes values through EncodingFactory using a VarintV2-only manual policy.
+  template <typename T>
+  std::string_view encodeVarintV2(
+      std::span<const T> values,
+      std::optional<CompressionOptions> compressionOptions,
+      const Encoding::Options& options = {}) {
+    auto policy = std::make_unique<ManualEncodingSelectionPolicy<T>>(
+        std::vector<std::pair<EncodingType, float>>{
+            {EncodingType::VarintV2, 1.0f}},
+        std::move(compressionOptions),
+        std::nullopt);
+    return EncodingFactory::encode<T>(
+        std::move(policy), values, *buffer_, options);
   }
 
   // Serializes a raw VarintV2 wire stream directly so decoder tests do not
@@ -448,6 +474,88 @@ TEST_F(VarintV2EncodingTest, rejectsOutOfBoundsMaterializeAndSkip) {
     encoding->materialize(4, output.data());
     EXPECT_THAT(
         output, ::testing::ElementsAreArray(values.begin() + 6, values.end()));
+  }
+}
+
+TEST_F(VarintV2EncodingTest, encodesAndCompressesAllSupportedTypes) {
+  auto runAll = [&](auto tag, std::vector<decltype(tag)> values) {
+    using T = decltype(tag);
+    SCOPED_TRACE(toString(TypeTraits<T>::dataType));
+    for (const bool useVarint : {false, true}) {
+      const Encoding::Options options{.useVarintRowCount = useVarint};
+      for (const auto compression : testCompressionTypes()) {
+        SCOPED_TRACE(toString(compression));
+        CompressionOptions compressionOptions{.compressionType = compression};
+        if (compression == CompressionType::Zstd) {
+          compressionOptions.zstdMinCompressionSize = 0;
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+        } else if (compression == CompressionType::MetaInternal) {
+          compressionOptions.internalMinCompressionSize = 0;
+#endif
+        }
+        const auto encoded =
+            encodeVarintV2<T>(values, compressionOptions, options);
+        expectDecode<T>(values, encoded, options);
+      }
+    }
+  };
+
+  runAll(int32_t{}, {0, -1, 1, -10'000, 10'000, 42, -42, 100, -100});
+  runAll(uint32_t{}, {0U, 1U, 127U, 128U, 65'535U, 1'000'000U, 42U});
+  runAll(
+      int64_t{}, {0, -1, 1, -127'951, 51'433, (int64_t{1} << 60) + 7, -2, 2});
+  runAll(
+      uint64_t{},
+      {0ULL, 1ULL, 127ULL, 128ULL, 1'000'000'000ULL, 7ULL, 8ULL, 9ULL});
+  runAll(float{}, {0.0f, -0.0f, 1.0f, -1.0f, 3.14159f, -1e10f, 1e10f});
+  runAll(double{}, {0.0, -0.0, 1.0, -1.0, 3.14159265358979, -1e100, 1e100});
+
+  // Empty stream encoded directly via VarintV2Encoding.
+  const Vector<int64_t> empty{pool_.get()};
+  const auto encodedEmpty = Encoder<VarintV2Encoding<int64_t>>::encode(
+      *buffer_, empty, CompressionType::Uncompressed);
+  expectDecode<int64_t>(empty, encodedEmpty);
+}
+
+TEST_F(VarintV2EncodingTest, compressionShrinksAndReplaysLayout) {
+  std::vector<uint64_t> values(20'000);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = 1'000'000 + ((i / 4) % 2'000);
+  }
+
+  const auto encodedUncompressed = encodeVarintV2<uint64_t>(
+      values,
+      CompressionOptions{.compressionType = CompressionType::Uncompressed});
+  expectDecode<uint64_t>(values, encodedUncompressed);
+
+  for (const auto compression : testCompressedTypes()) {
+    SCOPED_TRACE(toString(compression));
+    const auto encodedCompressed = encodeVarintV2<uint64_t>(
+        values, CompressionOptions{.compressionType = compression});
+    EXPECT_LT(encodedCompressed.size(), encodedUncompressed.size());
+    expectDecode<uint64_t>(values, encodedCompressed);
+
+    const auto layout =
+        EncodingLayoutCapture::capture(encodedCompressed, Encoding::Options{});
+    EXPECT_EQ(layout.encodingType(), EncodingType::VarintV2);
+    EXPECT_EQ(layout.compressionType(), compression);
+
+    auto replayPolicy =
+        std::make_unique<ReplayedEncodingSelectionPolicy<uint64_t>>(
+            layout,
+            CompressionOptions{.compressionType = compression},
+            [](DataType dataType) {
+              return ManualEncodingSelectionPolicyFactory{}.createPolicy(
+                  dataType);
+            });
+    const auto replayed = EncodingFactory::encode<uint64_t>(
+        std::move(replayPolicy), values, *buffer_);
+    EXPECT_EQ(EncodingPrefix::encodingType(replayed), EncodingType::VarintV2);
+    EXPECT_EQ(
+        EncodingLayoutCapture::capture(replayed, Encoding::Options{})
+            .compressionType(),
+        compression);
+    expectDecode<uint64_t>(values, replayed);
   }
 }
 
