@@ -664,6 +664,38 @@ class TaskTest : public HiveConnectorTestBase {
             }});
   }
 
+  // Block both producers so the consumer cannot progress until one wakes.
+  std::shared_ptr<Task> createBlockedSerialTask(
+      const std::shared_ptr<ExternalBlocker>& first,
+      const std::shared_ptr<ExternalBlocker>& second) {
+    exec::Operator::registerOperator(
+        std::make_unique<TestExternalBlockableTranslator>());
+    auto data = makeRowVector({makeFlatIdentityVector<int64_t>(1'000)});
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto branch = [&](const std::shared_ptr<ExternalBlocker>& blocker) {
+      blocker->block();
+      return PlanBuilder(planNodeIdGenerator)
+          .values({data})
+          .addNode([blocker](const std::string& id, core::PlanNodePtr input) {
+            return std::make_shared<TestExternalBlockableNode>(
+                id, std::move(input), blocker);
+          })
+          .planNode();
+    };
+    auto plan =
+        PlanBuilder(planNodeIdGenerator)
+            .localPartition(
+                std::vector<std::string>{}, {branch(first), branch(second)})
+            .project({"c0"})
+            .planFragment();
+    return Task::create(
+        "single.execution.blocked",
+        plan,
+        0,
+        core::QueryCtx::create(),
+        Task::ExecutionMode::kSerial);
+  }
+
   static std::pair<std::shared_ptr<exec::Task>, std::vector<RowVectorPtr>>
   executeSerial(
       core::PlanFragment plan,
@@ -2023,6 +2055,101 @@ TEST_F(TaskTest, serialExecutionExternalBlockable) {
         PlanNodeStats::extract(blockingTask->taskStats(), blockerNodeId);
     ASSERT_GT(blockerNodeStats.blockedWallNanos, 0);
   }
+}
+
+DEBUG_ONLY_TEST_F(TaskTest, serialDriverWakeup) {
+  enum class Wakeup { kBeforeRetry, kBeforeRetryNoFuture, kBeforeMove };
+  for (auto wakeup :
+       {Wakeup::kBeforeRetry,
+        Wakeup::kBeforeRetryNoFuture,
+        Wakeup::kBeforeMove}) {
+    SCOPED_TRACE(static_cast<int>(wakeup));
+    const bool beforeMove = wakeup == Wakeup::kBeforeMove;
+    auto first = std::make_shared<ExternalBlocker>();
+    auto second = std::make_shared<ExternalBlocker>();
+    auto task = createBlockedSerialTask(first, second);
+    const auto* hook = beforeMove
+        ? "facebook::velox::exec::Task::next::moveBlocked"
+        : "facebook::velox::exec::Task::next::collectBlocked";
+    int numCalls{0};
+    const std::function<void(Task*)> unblock = [&](Task*) {
+      if (++numCalls == 1) {
+        first->unblock();
+      }
+    };
+    SCOPED_TESTVALUE_SET(hook, unblock);
+    auto future = ContinueFuture::makeEmpty();
+    RowVectorPtr result;
+    EXPECT_NO_THROW(
+        result = task->next(
+            wakeup == Wakeup::kBeforeRetryNoFuture ? nullptr : &future));
+    if (!beforeMove) {
+      EXPECT_EQ(numCalls, 1);
+    } else {
+      EXPECT_EQ(result, nullptr);
+      // Drive the deferred unit() continuation inline before releasing the
+      // second producer. A pending future here means we lost the wakeup.
+      const bool ready =
+          future.valid() && std::move(future).toUnsafeFuture().isReady();
+      EXPECT_TRUE(ready);
+      future = ContinueFuture::makeEmpty();
+      if (ready) {
+        result = task->next(&future);
+      }
+    }
+    EXPECT_NE(result, nullptr);
+    EXPECT_FALSE(future.valid());
+    auto rows = result == nullptr ? 0 : result->size();
+    EXPECT_EQ(rows, 1'000);
+
+    // Drain even on a missed wakeup so no promise is left pending.
+    first->unblock();
+    second->unblock();
+    if (future.valid()) {
+      ASSERT_TRUE(std::move(future).wait(std::chrono::seconds{10}));
+    }
+    while (auto batch = task->next()) {
+      rows += batch->size();
+    }
+    EXPECT_EQ(rows, 2'000);
+  }
+}
+
+DEBUG_ONLY_TEST_F(TaskTest, serialDriverCancelDuringCollection) {
+  auto first = std::make_shared<ExternalBlocker>();
+  auto second = std::make_shared<ExternalBlocker>();
+  auto task = createBlockedSerialTask(first, second);
+  SCOPE_EXIT {
+    first->unblock();
+    second->unblock();
+  };
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Task::next::moveBlocked",
+      std::function<void(Task*)>([](Task* task) { task->requestCancel(); }));
+  auto future = ContinueFuture::makeEmpty();
+  VELOX_ASSERT_THROW(task->next(&future), "Cancelled");
+  EXPECT_FALSE(future.valid());
+}
+
+TEST_F(TaskTest, serialDriverBlocked) {
+  auto first = std::make_shared<ExternalBlocker>();
+  auto second = std::make_shared<ExternalBlocker>();
+  auto task = createBlockedSerialTask(first, second);
+  VELOX_ASSERT_THROW(task->next(), "Cannot make progress");
+
+  auto future = ContinueFuture::makeEmpty();
+  EXPECT_EQ(task->next(&future), nullptr);
+  ASSERT_TRUE(future.valid());
+  auto wakeup = std::move(future).toUnsafeFuture();
+  EXPECT_FALSE(wakeup.isReady());
+  first->unblock();
+  EXPECT_TRUE(wakeup.isReady());
+  second->unblock();
+  vector_size_t rows{0};
+  while (auto batch = task->next()) {
+    rows += batch->size();
+  }
+  EXPECT_EQ(rows, 2'000);
 }
 
 TEST_F(TaskTest, supportSerialExecutionMode) {
