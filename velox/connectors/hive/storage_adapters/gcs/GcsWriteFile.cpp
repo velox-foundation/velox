@@ -108,7 +108,7 @@ void GcsWriteFile::flush() {
   impl_->flush();
 }
 
-void GcsWriteFile::close() {
+void GcsWriteFile::close(bool /*seal*/) {
   impl_->close();
 }
 

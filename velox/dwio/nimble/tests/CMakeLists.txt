@@ -38,6 +38,7 @@ add_library(nimble_writer_test_utils WriterTestUtils.cpp WriterTestUtils.h)
 target_link_libraries(
   nimble_writer_test_utils
   nimble_batch_reader
+  nimble_tablet_reader
   nimble_velox_schema_reader
   nimble_common
   nimble_encodings_tests_utils
@@ -92,6 +93,7 @@ add_executable(
   StreamLabelsTest.cpp
   TypeTest.cpp
   BatchReaderTest.cpp
+  WriterResumeTest.cpp
   WriterTest.cpp
   FieldWriterStatsTest.cpp
   TestUtils.h
@@ -128,6 +130,7 @@ target_link_libraries(
   nimble_velox_reader_factory
   nimble_velox_shared_dictionary_config
   nimble_writer
+  nimble_writer_resume
   nimble_velox_layout_planner
   nimble_velox_stats_fb
   nimble_common_file_writer
@@ -136,6 +139,7 @@ target_link_libraries(
   nimble_encodings_tests_utils
   nimble_random_encoding_selection_policy
   nimble_index_test_utils
+  nimble_vector_index
   velox_key_encoder
   velox_vector
   velox_vector_fuzzer

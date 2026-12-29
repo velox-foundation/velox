@@ -17,6 +17,7 @@
 #include "velox/dwio/nimble/tests/WriterTestUtils.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <limits>
 #include <numeric>
 #include <unordered_set>
@@ -144,6 +145,14 @@ ChunkSizeResults validateChunkSize(
       .minChunkCount = minChunkCount,
       .maxChunkCount = maxChunkCount,
   };
+}
+
+uint64_t suspendTailOffset(const nimble::TabletReader& tablet) {
+  uint64_t tailOffset{std::numeric_limits<uint64_t>::max()};
+  for (const auto& [name, section] : tablet.optionalSections()) {
+    tailOffset = std::min(tailOffset, section.offset());
+  }
+  return tailOffset;
 }
 
 } // namespace facebook

@@ -138,7 +138,9 @@ class LocalWriteFile final : public WriteFile {
 
   std::unordered_map<std::string, std::string> getAttributes() const final;
 
-  void close() final;
+  /// With seal=false, fsyncs the file contents before closing the descriptor.
+  /// This does not sync the parent directory entry.
+  void close(bool seal = true) final;
 
   uint64_t size() const final {
     return size_;

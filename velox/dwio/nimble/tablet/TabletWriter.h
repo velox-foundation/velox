@@ -49,7 +49,7 @@ class LayoutPlanner {
 constexpr uint32_t kMetadataFlushThreshold = 8 * 1024 * 1024; // 8MB
 constexpr uint32_t kMetadataCompressionThreshold = 64 * 1024; // 64kB
 
-/// Writes a new nimble file.
+/// Writes stripes and footer metadata into a Nimble file.
 class TabletWriter {
  public:
   /// Called AFTER stripe group and chunk stats metadata are written.
@@ -138,10 +138,36 @@ class TabletWriter {
     uint64_t duplicateStreamBytes{0};
   };
 
+  /// Describes the completed stripe groups of an existing tablet.
+  struct ResumeState {
+    /// Records the number of rows in each existing stripe.
+    std::vector<uint32_t> stripeRowCounts;
+
+    /// Records each stripe's absolute byte offset in the existing file.
+    std::vector<uint64_t> stripeOffsets;
+
+    /// Records each stripe's physical byte span, including stream trailers.
+    std::vector<uint32_t> stripeSizes;
+
+    /// Maps each stripe to its completed stripe group.
+    std::vector<uint32_t> stripeGroupIndices;
+
+    /// Locates the completed stripe groups without copying their metadata.
+    std::vector<MetadataSection> stripeGroups;
+
+    /// Holds a checksum already fed every byte of the existing file.
+    std::unique_ptr<Checksum> checksum;
+  };
+
   static std::unique_ptr<TabletWriter> create(
       velox::WriteFile* file,
       velox::memory::MemoryPool& pool,
       TabletWriter::Options options);
+
+  /// Continues a tablet whose stripes 'state' describes. Call before any other
+  /// write, with the file at the end of the bytes that the state's checksum
+  /// covers. Its stripes and stripe groups must lie inside those bytes.
+  void restore(ResumeState state);
 
   // Writes out the footer. Remember that the underlying file is not readable
   // until the write file itself is closed.
@@ -160,6 +186,10 @@ class TabletWriter {
   //
   // A stream's type must be the same across all stripes.
   void writeStripe(uint32_t rowCount, std::vector<Stream> streams);
+
+  /// Writes any stripes not yet in a stripe group as a new group, as close()
+  /// does, so that the bytes written next follow every group.
+  void flushStripeGroup();
 
   // TODO: with low memory budget, we might want to have a version of this for
   // a vector of content to be concatenated. Right now the Buffer class prevents
@@ -295,7 +325,9 @@ class TabletWriter {
   velox::WriteFile* const file_;
   velox::memory::MemoryPool* const pool_;
   const Options options_;
-  const std::unique_ptr<Checksum> checksum_;
+  // Hashes every byte of the file. restore() replaces it with a checksum that
+  // already covers the existing bytes.
+  std::unique_ptr<Checksum> checksum_;
   // Separate accumulator for per-stream checksums. Cannot share checksum_,
   // which must accumulate the whole file uninterrupted for the postscript.
   // Null when stream checksums are disabled.

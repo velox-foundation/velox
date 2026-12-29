@@ -526,15 +526,26 @@ std::unordered_map<std::string, std::string> LocalWriteFile::getAttributes()
   return attributes_;
 }
 
-void LocalWriteFile::close() {
+void LocalWriteFile::close(bool seal) {
   if (!closed_) {
+    // Release the descriptor even if fsync fails. A failed fsync can discard
+    // dirty pages, so retrying it cannot make them durable.
+    closed_ = true;
+    int syncError{0};
+    if (!seal && ::fsync(fd_) != 0) {
+      syncError = errno;
+    }
     const auto ret = ::close(fd_);
+    VELOX_CHECK_EQ(
+        syncError,
+        0,
+        "fsync failed in LocalWriteFile::close: {}.",
+        folly::errnoStr(syncError));
     VELOX_CHECK_EQ(
         ret,
         0,
         "close failed in LocalWriteFile::close: {}.",
         folly::errnoStr(errno));
-    closed_ = true;
   }
 }
 

@@ -185,6 +185,10 @@ TEST(TypesTest, checksumTypeToStringUnknown) {
   EXPECT_NE(result.find("Unknown"), std::string::npos);
 }
 
+TEST(TypesTest, checksumTypeFmtFormat) {
+  EXPECT_EQ(fmt::format("{}", ChecksumType::XXH3_64), "XXH3_64");
+}
+
 // --- Variant ---
 
 TEST(TypesTest, variantSetGetInt) {

@@ -136,6 +136,22 @@ TEST(InMemoryFile, writeAndRead) {
   }
 }
 
+TEST(InMemoryFile, closeWithoutSealingKeepsContent) {
+  std::string bytes;
+  {
+    InMemoryWriteFile file(&bytes);
+    file.append("abc");
+    file.close(/*seal=*/false);
+    EXPECT_EQ(file.size(), 3);
+  }
+  EXPECT_EQ(bytes, "abc");
+
+  InMemoryWriteFile resumed(&bytes);
+  resumed.append("de");
+  resumed.close();
+  EXPECT_EQ(bytes, "abcde");
+}
+
 TEST(InMemoryFile, preadv) {
   std::string buf;
   {

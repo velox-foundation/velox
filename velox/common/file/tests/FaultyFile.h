@@ -110,7 +110,7 @@ class FaultyWriteFile : public WriteFile {
 
   std::unordered_map<std::string, std::string> getAttributes() const override;
 
-  void close() override;
+  void close(bool seal = true) override;
 
   uint64_t size() const override;
 

@@ -61,8 +61,8 @@ struct StateSpec {
   std::vector<DictionarySpillSpec> dictionarySpills;
 };
 
-// Serializes a Checkpoint table. There is no production serializer yet, so
-// the tests drive the generated builder directly.
+// Builds spill and malformed-input checkpoints that the production serializer
+// does not emit, driving the generated builder directly.
 std::string serializeCheckpoint(
     uint32_t version,
     const std::vector<SpillSpec>& spills = {},
@@ -124,6 +124,20 @@ TEST(CheckpointTest, basic) {
   EXPECT_TRUE(checkpoint.dictionarySpills().empty());
 }
 
+TEST(CheckpointTest, serializeRoundTrip) {
+  const auto checkpoint = Checkpoint::deserialize(Checkpoint::serialize(97));
+  EXPECT_EQ(checkpoint.version(), kCheckpointVersion);
+  EXPECT_EQ(checkpoint.nextStreamOffset(), 97);
+  EXPECT_TRUE(checkpoint.indexSpills().empty());
+  EXPECT_TRUE(checkpoint.dictionarySpills().empty());
+}
+
+TEST(CheckpointTest, serializeRejectsZeroNextStreamOffset) {
+  NIMBLE_ASSERT_THROW(
+      Checkpoint::serialize(0),
+      "Checkpoint next stream offset must be positive");
+}
+
 TEST(CheckpointTest, roundTripWriterState) {
   const StateSpec state{
       .nextStreamOffset = 97,
@@ -160,11 +174,11 @@ TEST(CheckpointTest, rejectsMissingNextStreamOffset) {
 TEST(CheckpointTest, rejectsAbsentVersion) {
   NIMBLE_ASSERT_FILE_THROW(
       Checkpoint::deserialize(serializeCheckpoint(/*version=*/0)),
-      "Unsupported checkpoint version: 0");
+      "Checkpoint is missing its version");
 }
 
 TEST(CheckpointTest, rejectsFutureVersion) {
-  NIMBLE_ASSERT_FILE_THROW(
+  NIMBLE_ASSERT_UNSUPPORTED_THROW(
       Checkpoint::deserialize(serializeCheckpoint(kCheckpointVersion + 1)),
       "Unsupported checkpoint version");
 }
@@ -183,8 +197,8 @@ TEST(CheckpointTest, rejectsSpillWithoutUncompressedSize) {
       "Checkpoint section is missing an uncompressed size.");
 }
 
-// The checkpoint is read on a resume path where a torn tail is expected, so a
-// truncated buffer has to fail the verifier rather than be walked.
+// Verify a truncated section before walking it, since resume loads the
+// checkpoint before it checks the whole-file checksum.
 TEST(CheckpointTest, rejectsTruncatedBuffer) {
   const auto serialized = serializeCheckpoint(kCheckpointVersion);
   ASSERT_GT(serialized.size(), 4);

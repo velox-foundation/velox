@@ -88,6 +88,8 @@ table Checkpoint {
   /// and never used would be missing, since hasUsedDictionary() drops those
   /// from the catalog. Getting that derivation wrong collides stream ids,
   /// which reads back clean and returns wrong data.
+  /// Recorded before close() adds placeholder children for empty flat maps.
+  /// Their stream offsets are at or above this value.
   next_stream_offset:uint32;
 
   /// Partially built file-scope shared dictionaries. Finalization converts
