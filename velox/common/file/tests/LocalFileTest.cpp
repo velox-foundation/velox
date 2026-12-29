@@ -239,6 +239,45 @@ TEST_P(LocalFileTest, writeAndRead) {
   }
 }
 
+TEST_P(LocalFileTest, closeWithoutSealingThenReopenAppends) {
+  const auto directory = TempDirectoryPath::create(useFaultyFs_);
+  const auto path = fmt::format("{}/appendable", directory->getPath());
+  auto fs = filesystems::getFileSystem(path, nullptr);
+  {
+    auto file = fs->openFileForWrite(path);
+    file->append("abc");
+    file->close(/*seal=*/false);
+    VELOX_ASSERT_THROW(file->append("x"), "file is closed");
+    EXPECT_EQ(file->size(), 3);
+  }
+  {
+    filesystems::FileOptions options;
+    options.shouldThrowOnFileAlreadyExists = false;
+    auto file = fs->openFileForWrite(path, options);
+    EXPECT_EQ(file->size(), 3);
+    file->append("de");
+    file->close();
+  }
+  auto readFile = fs->openFileForRead(path);
+  char buffer[5];
+  EXPECT_EQ(readFile->pread(0, sizeof(buffer), buffer), "abcde");
+}
+
+TEST_P(LocalFileTest, failedSyncClosesFile) {
+  // fsync fails with EINVAL on /dev/null, which still accepts appends and
+  // seeks, so the failure occurs only when closing without sealing.
+  const std::string path = useFaultyFs_ ? "faulty:/dev/null" : "/dev/null";
+  auto fs = filesystems::getFileSystem(path, nullptr);
+  filesystems::FileOptions options;
+  options.shouldThrowOnFileAlreadyExists = false;
+  auto file = fs->openFileForWrite(path, options);
+  file->append("abc");
+  VELOX_ASSERT_THROW(
+      file->close(/*seal=*/false), "fsync failed in LocalWriteFile::close");
+  EXPECT_EQ(file->size(), 3);
+  VELOX_ASSERT_THROW(file->append("d"), "file is closed");
+}
+
 TEST_P(LocalFileTest, viaRegistry) {
   auto tempFile = TempFilePath::create(useFaultyFs_);
   const auto& filename = tempFile->getPath();

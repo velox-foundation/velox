@@ -1484,7 +1484,7 @@ TEST_F(WriterTest, exceptionOnClose) {
     void flush() final {
       throw std::runtime_error(uniqueErrorMessage());
     }
-    void close() final {
+    void close(bool /*seal*/ = true) final {
       throw std::runtime_error(uniqueErrorMessage());
     }
     uint64_t size() const final {
@@ -13474,7 +13474,7 @@ TEST_F(WriterTest, suspendPropagatesCloseFailure) {
       delegate_.flush();
     }
 
-    void close() override {
+    void close(bool /*seal*/ = true) override {
       VELOX_FAIL("Injected file close failure");
     }
 

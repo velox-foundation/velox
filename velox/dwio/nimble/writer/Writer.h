@@ -97,11 +97,11 @@ class Writer : public velox::dwio::common::Writer {
   /// runtimeStats()[RuntimeStats::kWrittenBytes] holds its size, and the
   /// writer rejects further writes.
   ///
-  /// Requires a backend that makes writes durable on flush() and allows
-  /// append after close(). Throws NIMBLE_NOT_IMPLEMENTED before
-  /// writing anything for features that cannot cross a suspend yet: shared
-  /// dictionaries, cluster, dense and vector indexes, chunk statistics
-  /// (including the chunk index) and column statistics.
+  /// Requires a backend that can reopen the file for append after close(false).
+  /// Throws NIMBLE_NOT_IMPLEMENTED before writing anything for features
+  /// that cannot cross a suspend yet: shared dictionaries, cluster, dense and
+  /// vector indexes, chunk statistics (including the chunk index) and column
+  /// statistics.
   void suspend();
 
   /// Continues the file at 'path' in 'fileSystem' from its last suspend().
@@ -125,8 +125,8 @@ class Writer : public velox::dwio::common::Writer {
   /// file catches a corrupt stripe byte.
   ///
   /// Leaves the file unchanged until every check passes. A failure after the
-  /// file is opened for write closes the handle. The file system must allow
-  /// append after close(). Errors:
+  /// file is opened for write closes the handle with WriteFile::close(false)
+  /// so that another writer can retry. Errors:
   /// - NimbleUserError: caller inputs that do not fit the file, such as
   ///   'type', 'options', a file shorter than 'suspendedSize' or a file system
   ///   that does not reopen the file at its end, or a file without a

@@ -270,7 +270,7 @@ std::unique_ptr<Writer> Writer::resume(
     // Log instead of throwing: this runs while the original error unwinds,
     // and a second exception escaping the guard would terminate the process.
     try {
-      appendFile->close();
+      appendFile->close(/*seal=*/false);
     } catch (const std::exception& error) {
       LOG(WARNING) << "Failed to close the resume append file: "
                    << folly::exceptionStr(error);

@@ -7931,7 +7931,7 @@ class FaultInjectingWriteFile : public velox::WriteFile {
 
   void flush() override {}
 
-  void close() override {}
+  void close(bool /*seal*/ = true) override {}
 
   uint64_t size() const override {
     auto callIndex = sizeCallCount_++;

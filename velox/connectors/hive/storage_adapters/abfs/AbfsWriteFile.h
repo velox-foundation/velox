@@ -58,8 +58,8 @@ class AbfsWriteFile : public WriteFile {
   /// Write the data by append mode.
   void append(std::string_view data) override;
 
-  /// Close the file.
-  void close() override;
+  /// Closes the file. This backend ignores the seal flag.
+  void close(bool seal = true) override;
 
  protected:
   class Impl;

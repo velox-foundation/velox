@@ -2971,10 +2971,7 @@ std::unique_ptr<velox::dwio::common::FileMetadata> Writer::close() {
     }
 
     tabletWriter_->close();
-    if (suspending_) {
-      file_->flush();
-    }
-    file_->close();
+    file_->close(/*seal=*/!suspending_);
     context_->setBytesWritten(file_->size());
     updateIoStatistics();
 
