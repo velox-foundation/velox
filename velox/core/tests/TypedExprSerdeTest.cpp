@@ -121,6 +121,21 @@ TEST_F(TypedExprSerDeTest, constant) {
   testSerde(expression);
 }
 
+TEST_F(TypedExprSerDeTest, foldedEqualityConstant) {
+  using Dependency = OrdinaryEqualityDependency;
+  auto value = makeFlatVector<bool>({true});
+  auto literal = std::make_shared<ConstantTypedExpr>(value);
+  for (const auto dependency :
+       {Dependency::kLegacy,
+        Dependency::kNullAsValue,
+        Dependency::kNullAsIndeterminate}) {
+    auto folded = std::make_shared<ConstantTypedExpr>(value, dependency);
+    EXPECT_FALSE(*folded == *literal);
+    EXPECT_EQ(*folded, *folded->rewriteInputNames({}));
+    testSerde(folded);
+  }
+}
+
 TEST_F(TypedExprSerDeTest, call) {
   // a + b
   auto expression = std::make_shared<CallTypedExpr>(

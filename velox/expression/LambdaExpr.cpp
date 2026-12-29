@@ -241,6 +241,7 @@ void LambdaExpr::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   if (!typeWithCapture_) {
     makeTypeWithCapture(context);
   }

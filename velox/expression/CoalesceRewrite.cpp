@@ -42,7 +42,7 @@ core::TypedExprPtr CoalesceRewrite::rewrite(const core::TypedExprPtr& expr) {
   std::vector<core::TypedExprPtr> deduplicatedInputs;
 
   for (const auto& input : flat) {
-    if (input->isConstantKind()) {
+    if (utils::isIndependentConstant(input)) {
       const auto* constantExpr = input->asUnchecked<core::ConstantTypedExpr>();
       if (constantExpr->isNull()) {
         // Drop NULL constant.

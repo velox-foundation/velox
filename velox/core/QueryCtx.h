@@ -25,6 +25,7 @@
 #include <optional>
 #include <string_view>
 #include <typeindex>
+#include "velox/common/base/CompareFlags.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/memory/Memory.h"
@@ -195,6 +196,14 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
       return *this;
     }
 
+    /// Select how ordinary equality treats nested nulls in simple CASE and
+    /// NULLIF. Set this before building a dialect-specific query. Top-level
+    /// nulls never match, regardless of this mode.
+    Builder& ordinaryEqualityMode(CompareFlags::NullHandlingMode mode) {
+      ordinaryEqualityMode_ = mode;
+      return *this;
+    }
+
     Builder& queryConfig(QueryConfig queryConfig) {
       queryConfig_ = std::move(queryConfig);
       return *this;
@@ -271,6 +280,7 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
    private:
     folly::Executor* executor_{nullptr};
     QueryConfig queryConfig_{QueryConfig{{}}};
+    std::optional<CompareFlags::NullHandlingMode> ordinaryEqualityMode_;
     std::unordered_map<std::string, std::shared_ptr<config::ConfigBase>>
         connectorConfigs_;
     cache::AsyncDataCache* cache_{cache::AsyncDataCache::getInstance()};
@@ -311,6 +321,21 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
 
   bool isExecutorSupplied() const {
     return executor_ != nullptr;
+  }
+
+  /// Unset for legacy callers, which use indeterminate equality. Registry
+  /// copies neither transfer nor replace this construction-time selection.
+  std::optional<CompareFlags::NullHandlingMode> ordinaryEqualityMode() const {
+    return ordinaryEqualityMode_;
+  }
+
+  /// Validate a supplied context against the originating request before
+  /// optimization or reuse. An implicit legacy default is not a binding.
+  void requireOrdinaryEqualityMode(
+      CompareFlags::NullHandlingMode expected) const {
+    VELOX_USER_CHECK(
+        ordinaryEqualityMode_ == expected,
+        "Missing or incompatible ordinary equality binding");
   }
 
   const QueryConfig& queryConfig() const {
@@ -521,7 +546,9 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
       const std::string& queryId = "",
       std::shared_ptr<filesystems::TokenProvider> tokenProvider = {},
       TraceCtxProvider traceCtxProvider = nullptr,
-      CredentialKeys credentialKeys = {});
+      CredentialKeys credentialKeys = {},
+      std::optional<CompareFlags::NullHandlingMode> ordinaryEqualityMode =
+          std::nullopt);
 
   class MemoryReclaimer : public memory::MemoryReclaimer {
    public:
@@ -590,6 +617,7 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
   std::shared_ptr<memory::MemoryPool> pool_;
 
   QueryConfig queryConfig_;
+  const std::optional<CompareFlags::NullHandlingMode> ordinaryEqualityMode_;
   std::atomic<uint64_t> numSpilledBytes_{0};
   std::atomic<uint64_t> numTracedBytes_{0};
 

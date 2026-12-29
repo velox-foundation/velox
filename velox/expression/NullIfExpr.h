@@ -49,6 +49,8 @@ class NullIfExpr : public SpecialForm {
       VectorPtr& result) override;
 
  private:
+  const CompareFlags::NullHandlingMode ordinaryEqualityMode_;
+
   // NULLIF does not propagate nulls: NULLIF(NULL, x) returns NULL (from the
   // first argument), but NULLIF(x, NULL) returns x, not NULL.
   void computePropagatesNulls() override {

@@ -563,50 +563,63 @@ TEST_F(ExprOptimizerTest, nullIfConstantFolding) {
   auto constOne = makeTypedExpr("1", emptyRow);
   auto constTwo = makeTypedExpr("2", emptyRow);
 
+  // A folded NULLIF carries its original binding even when its value
+  // happens to equal an independently authored literal.
+  auto checkFold = [&](const core::TypedExprPtr& input,
+                       const core::TypedExprPtr& expected) {
+    ASSERT_TRUE(expected->isConstantKind());
+    testExpression(
+        input,
+        std::make_shared<core::ConstantTypedExpr>(
+            expected->asUnchecked<core::ConstantTypedExpr>()->toConstantVector(
+                pool()),
+            core::OrdinaryEqualityDependency::kLegacy));
+  };
+
   // Boolean cases.
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(constTrue, constTrue, BOOLEAN()),
       makeNull(BOOLEAN()));
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(constTrue, constFalse, BOOLEAN()),
       constTrue);
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           makeCast(BOOLEAN(), makeNull(UNKNOWN())), constFalse, BOOLEAN()),
       makeNull(BOOLEAN()));
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           constTrue, makeCast(BOOLEAN(), makeNull(UNKNOWN())), BOOLEAN()),
       constTrue);
 
   // VARCHAR cases.
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(constA, constA, VARCHAR()),
       makeNull(VARCHAR()));
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(constA, constB, VARCHAR()),
       constA);
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           makeCast(VARCHAR(), makeNull(UNKNOWN())), constB, VARCHAR()),
       makeNull(VARCHAR()));
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           constA, makeCast(VARCHAR(), makeNull(UNKNOWN())), VARCHAR()),
       constA);
 
   // Integer cases.
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           constOne, constOne, constOne->type()),
       makeNull(constOne->type()));
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           constOne, constTwo, constOne->type()),
       constOne);
 
   // Cross-type with cast.
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           constOne, makeCast(BIGINT(), constTwo), BIGINT()),
       constOne);
@@ -614,38 +627,38 @@ TEST_F(ExprOptimizerTest, nullIfConstantFolding) {
   // Double with cast.
   {
     auto constOneDouble = makeTypedExpr("1.0E0", emptyRow);
-    testExpression(
+    checkFold(
         std::make_shared<core::NullIfTypedExpr>(
             constOneDouble, makeCast(DOUBLE(), constOne), DOUBLE()),
         makeNull(DOUBLE()));
   }
   {
     auto constOneOneDouble = makeTypedExpr("1.1E0", emptyRow);
-    testExpression(
+    checkFold(
         std::make_shared<core::NullIfTypedExpr>(
             constOneOneDouble, makeCast(DOUBLE(), constOne), DOUBLE()),
         constOneOneDouble);
   }
   {
     auto constOneOneDouble = makeTypedExpr("1.1E0", emptyRow);
-    testExpression(
+    checkFold(
         std::make_shared<core::NullIfTypedExpr>(
             constOneOneDouble, constOneOneDouble, DOUBLE()),
         makeNull(DOUBLE()));
   }
 
   // Arithmetic subexpression.
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           constOne, makeTypedExpr("2 - 1", emptyRow), constOne->type()),
       makeNull(constOne->type()));
 
   // Null pairs.
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           makeNull(BIGINT()), makeNull(BIGINT()), BIGINT()),
       makeNull(BIGINT()));
-  testExpression(
+  checkFold(
       std::make_shared<core::NullIfTypedExpr>(
           constOne, makeNull(constOne->type()), constOne->type()),
       constOne);
@@ -654,12 +667,12 @@ TEST_F(ExprOptimizerTest, nullIfConstantFolding) {
   {
     auto d11 = makeTypedExpr("1.1", emptyRow);
     auto d12 = makeTypedExpr("1.2", emptyRow);
-    testExpression(
+    checkFold(
         std::make_shared<core::NullIfTypedExpr>(d11, d12, d11->type()), d11);
   }
   {
     auto dLong = makeTypedExpr("9876543210.9874561203", emptyRow);
-    testExpression(
+    checkFold(
         std::make_shared<core::NullIfTypedExpr>(dLong, dLong, dLong->type()),
         makeNull(dLong->type()));
   }
@@ -667,7 +680,7 @@ TEST_F(ExprOptimizerTest, nullIfConstantFolding) {
   // Array.
   {
     auto arr = makeTypedExpr("array[1::bigint]", emptyRow);
-    testExpression(
+    checkFold(
         std::make_shared<core::NullIfTypedExpr>(arr, arr, arr->type()),
         makeNull(arr->type()));
   }

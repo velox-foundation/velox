@@ -21,6 +21,7 @@ void ConstantExpr::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   if (needToSetIsAscii_) {
     auto* vector =
         sharedConstantValue_->asUnchecked<SimpleVector<StringView>>();
@@ -46,6 +47,7 @@ void ConstantExpr::evalSpecialFormSimplified(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   ExceptionContextSetter exceptionContext(
       {[](VeloxException::Type /*exceptionType*/, auto* expr) {
          return static_cast<Expr*>(expr)->toString();

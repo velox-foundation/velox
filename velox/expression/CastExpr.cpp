@@ -1552,6 +1552,7 @@ void CastExpr::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   VectorPtr input;
   inputs_[0]->eval(rows, context, input);
   auto fromType = inputs_[0]->type();

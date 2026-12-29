@@ -540,6 +540,7 @@ class FormatStringExpr final : public exec::SpecialForm {
       const SelectivityVector& rows,
       exec::EvalCtx& context,
       VectorPtr& result) override {
+    checkOrdinaryEquality(context);
     BaseVector::ensureWritable(rows, type(), context.pool(), result);
     result->addNulls(rows);
 

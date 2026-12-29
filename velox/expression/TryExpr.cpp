@@ -22,6 +22,7 @@ void TryExpr::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   ScopedVarSetter throwOnError(context.mutableThrowOnError(), false);
   ScopedVarSetter captureErrorDetails(
       context.mutableCaptureErrorDetails(), false);
@@ -51,6 +52,7 @@ void TryExpr::evalSpecialFormSimplified(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   ScopedVarSetter throwOnError(context.mutableThrowOnError(), false);
   ScopedVarSetter captureErrorDetails(
       context.mutableCaptureErrorDetails(), false);

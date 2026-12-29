@@ -29,14 +29,17 @@ using MakeFailExpr = std::function<core::TypedExprPtr(
 
 /// Optimizes expression through a combination of constant folding and rewrites;
 /// all possible subtrees of the expression are constant folded first in a
-/// bottom up manner, then the folded expression is rewritten. If an exception
-/// (i.e VeloxUserError) is encountered during constant folding of any subtree
-/// of the expression and the function `makeFailExpr` is provided, the failing
-/// subexpression is replaced by the result of applying `makeFailExpr`, allowing
-/// users to define custom logic for handling constant folding errors during
-/// expression optimization. When `makeFailExpr` is not provided, exceptions
-/// encountered while constant folding subexpressions are ignored and failing
-/// subexpressions are left unchanged in the expression tree.
+/// bottom up manner, then the folded expression is rewritten. Ordinary equality
+/// binding errors always propagate. A failed fold that depends on ordinary
+/// equality retains the expression and its binding. If an evaluation exception
+/// (i.e VeloxUserError) is encountered during constant folding of an
+/// independent subtree of the expression and the function `makeFailExpr` is
+/// provided, the failing subexpression is replaced by the result of applying
+/// `makeFailExpr`, allowing users to define custom logic for handling constant
+/// folding errors during expression optimization. When `makeFailExpr` is not
+/// provided, exceptions encountered while constant folding subexpressions are
+/// ignored and failing subexpressions are left unchanged in the expression
+/// tree.
 core::TypedExprPtr optimize(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,

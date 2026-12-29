@@ -218,6 +218,10 @@ folly::dynamic ConstantTypedExpr::serializeNode(SerializeContext& ctx) const {
     auto serializedValue = out.str();
     obj["valueVector"] = encoding::Base64::encode(
         serializedValue.data(), serializedValue.size());
+    if (equalityDependency_ != OrdinaryEqualityDependency::kIndependent) {
+      obj["ordinaryEqualityDependency"] =
+          static_cast<int32_t>(equalityDependency_);
+    }
   } else {
     obj["value"] = value_.serialize();
   }
@@ -240,8 +244,18 @@ TypedExprPtr ConstantTypedExpr::create(
   auto serializedData = encoding::Base64::decode(encodedData);
   std::istringstream dataStream(serializedData);
 
+  auto dependency = OrdinaryEqualityDependency::kIndependent;
+  if (obj.count("ordinaryEqualityDependency")) {
+    const auto code = obj["ordinaryEqualityDependency"].asInt();
+    VELOX_USER_CHECK_GE(
+        code, static_cast<int32_t>(OrdinaryEqualityDependency::kLegacy));
+    VELOX_USER_CHECK_LE(
+        code,
+        static_cast<int32_t>(OrdinaryEqualityDependency::kNullAsIndeterminate));
+    dependency = static_cast<OrdinaryEqualityDependency>(code);
+  }
   return std::make_shared<ConstantTypedExpr>(
-      restoreVector(dataStream, ctx.pool));
+      restoreVector(dataStream, ctx.pool), dependency);
 }
 
 // static
@@ -424,7 +438,7 @@ bool ConstantTypedExpr::equals(
     const ITypedExpr& other,
     EqualityContext& /*ctx*/) const {
   const auto* casted = dynamic_cast<const ConstantTypedExpr*>(&other);
-  if (!casted) {
+  if (!casted || equalityDependency_ != casted->equalityDependency_) {
     return false;
   }
 
@@ -539,6 +553,9 @@ size_t ConstantTypedExpr::localHash() const {
     h = hashImpl(type(), value_);
   }
 
+  if (equalityDependency_ != OrdinaryEqualityDependency::kIndependent) {
+    h = bits::hashMix(h, static_cast<uint64_t>(equalityDependency_));
+  }
   return bits::hashMix(kBaseHash, h);
 }
 

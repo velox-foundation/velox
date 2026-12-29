@@ -19,6 +19,7 @@
 
 #include "velox/common/Casts.h"
 #include "velox/common/base/ClassName.h"
+#include "velox/common/base/CompareFlags.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/ITypedExpr.h"
 #include "velox/vector/BaseVector.h"
@@ -70,6 +71,26 @@ class InputTypedExpr : public ITypedExpr {
   }
 };
 
+/// A native comparison or a value derived from one requires the query's
+/// original equality binding. Legacy (unbound) is distinct from independent.
+enum class OrdinaryEqualityDependency : uint8_t {
+  // These numbers are serialized with folded constants.
+  kIndependent = 0,
+  kLegacy = 1,
+  kNullAsValue = 2,
+  kNullAsIndeterminate = 3,
+};
+
+inline OrdinaryEqualityDependency ordinaryEqualityDependency(
+    std::optional<CompareFlags::NullHandlingMode> mode) {
+  if (!mode.has_value()) {
+    return OrdinaryEqualityDependency::kLegacy;
+  }
+  return *mode == CompareFlags::NullHandlingMode::kNullAsValue
+      ? OrdinaryEqualityDependency::kNullAsValue
+      : OrdinaryEqualityDependency::kNullAsIndeterminate;
+}
+
 class ConstantTypedExpr : public ITypedExpr {
  public:
   VELOX_DEFINE_CLASS_NAME(ConstantTypedExpr)
@@ -88,12 +109,20 @@ class ConstantTypedExpr : public ITypedExpr {
 
   // Creates constant expression of scalar or complex type. The value comes from
   // index zero.
-  explicit ConstantTypedExpr(const VectorPtr& value)
+  explicit ConstantTypedExpr(
+      const VectorPtr& value,
+      OrdinaryEqualityDependency dependency =
+          OrdinaryEqualityDependency::kIndependent)
       : ITypedExpr{ExprKind::kConstant, value->type()},
         valueVector_{
             value->isConstantEncoding()
                 ? value
-                : BaseVector::wrapInConstant(1, 0, value)} {}
+                : BaseVector::wrapInConstant(1, 0, value)},
+        equalityDependency_(dependency) {}
+
+  OrdinaryEqualityDependency equalityDependency() const {
+    return equalityDependency_;
+  }
 
   std::string toString() const override;
 
@@ -144,7 +173,8 @@ class ConstantTypedExpr : public ITypedExpr {
       const std::unordered_map<std::string, TypedExprPtr>& /*mapping*/)
       const override {
     if (hasValueVector()) {
-      return std::make_shared<ConstantTypedExpr>(valueVector_);
+      return std::make_shared<ConstantTypedExpr>(
+          valueVector_, equalityDependency_);
     } else {
       return std::make_shared<ConstantTypedExpr>(type(), value_);
     }
@@ -173,6 +203,8 @@ class ConstantTypedExpr : public ITypedExpr {
 
   const Variant value_;
   const VectorPtr valueVector_;
+  const OrdinaryEqualityDependency equalityDependency_{
+      OrdinaryEqualityDependency::kIndependent};
 };
 
 using ConstantTypedExprPtr = std::shared_ptr<const ConstantTypedExpr>;

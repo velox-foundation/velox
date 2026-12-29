@@ -179,6 +179,7 @@ void FieldReference::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   VectorPtr localResult;
   apply(rows, context, localResult);
   context.moveOrCopyResult(localResult, rows, result);
@@ -188,6 +189,7 @@ void FieldReference::evalSpecialFormSimplified(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   ExceptionContextSetter exceptionContext(
       {[](VeloxException::Type /*exceptionType*/, auto* expr) {
          return static_cast<Expr*>(expr)->toString();

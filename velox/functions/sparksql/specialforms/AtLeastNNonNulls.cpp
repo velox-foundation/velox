@@ -42,6 +42,7 @@ class AtLeastNNonNullsExpr : public SpecialForm {
       const SelectivityVector& rows,
       EvalCtx& context,
       VectorPtr& result) override {
+    checkOrdinaryEquality(context);
     context.ensureWritable(rows, type(), result);
     (*result).clearNulls(rows);
     auto flatResult = result->asFlatVector<bool>();

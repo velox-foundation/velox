@@ -86,7 +86,8 @@ std::shared_ptr<QueryCtx> QueryCtx::Builder::build() {
       std::move(queryId_),
       std::move(tokenProvider_),
       std::move(traceCtxProvider_),
-      std::move(credentialKeys_)));
+      std::move(credentialKeys_),
+      ordinaryEqualityMode_));
   queryCtx->maybeSetReclaimer();
   for (auto& cb : releaseCallbacks_) {
     queryCtx->addReleaseCallback(std::move(cb));
@@ -108,7 +109,8 @@ QueryCtx::QueryCtx(
     const std::string& queryId,
     std::shared_ptr<filesystems::TokenProvider> tokenProvider,
     TraceCtxProvider traceCtxProvider,
-    CredentialKeys credentialKeys)
+    CredentialKeys credentialKeys,
+    std::optional<CompareFlags::NullHandlingMode> ordinaryEqualityMode)
     : queryId_(queryId),
       executor_(executor),
       spillExecutor_(spillExecutor),
@@ -116,6 +118,7 @@ QueryCtx::QueryCtx(
       connectorSessionProperties_(connectorSessionProperties),
       pool_(std::move(pool)),
       queryConfig_{std::move(queryConfig)},
+      ordinaryEqualityMode_(ordinaryEqualityMode),
       tokenProvider_(std::move(tokenProvider)),
       credentialKeys_(std::move(credentialKeys)),
       traceCtxProvider_(std::move(traceCtxProvider)) {

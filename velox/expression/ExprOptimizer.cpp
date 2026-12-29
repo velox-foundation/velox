@@ -22,27 +22,34 @@
 #include "velox/expression/Expr.h"
 #include "velox/expression/ExprRewriteRegistry.h"
 #include "velox/expression/ExprUtils.h"
+#include "velox/expression/OrdinaryEquality.h"
 
 namespace facebook::velox::expression {
 
 namespace {
 
 // Tries constant folding input `expr` with `tryEvaluateConstantExpression` API
-// and returns the evaluated expression if constant folding succeeds. If
-// `tryEvaluateConstantExpression` throws a `VeloxUserError`, returns the
-// result of applying `makeFailExpr` to `expr`, otherwise returns `expr`.
+// and defers recoverable evaluation errors to execution.
 core::TypedExprPtr tryConstantFold(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool,
     const MakeFailExpr& makeFailExpr) {
+  auto dependency = core::OrdinaryEqualityDependency::kIndependent;
   try {
-    if (auto results =
-            exec::tryEvaluateConstantExpression(expr, pool, queryCtx, false)) {
-      return std::make_shared<core::ConstantTypedExpr>(results);
+    if (auto results = exec::tryEvaluateConstantExpression(
+            expr, pool, queryCtx, false, &dependency)) {
+      return std::make_shared<core::ConstantTypedExpr>(results, dependency);
     }
-  } catch (VeloxUserError& e) {
-    if (makeFailExpr != nullptr) {
+  } catch (const VeloxUserError& e) {
+    // A replacement could erase a binding or hide it behind TRY.
+    if (e.errorCode() == exec::detail::kOrdinaryEqualityBindingMismatch) {
+      throw;
+    }
+    // A deferred failure can depend on a comparison that succeeds under
+    // another binding. Keep the original expression and its tagged inputs.
+    if (makeFailExpr != nullptr &&
+        dependency == core::OrdinaryEqualityDependency::kIndependent) {
       const auto result = makeFailExpr(e.message(), expr->type());
       VELOX_USER_CHECK(
           *result->type() == *expr->type(),

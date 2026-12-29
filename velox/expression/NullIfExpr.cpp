@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 #include "velox/expression/NullIfExpr.h"
+#include "velox/core/ExprCompilationContext.h"
 #include "velox/expression/ExprConstants.h"
+#include "velox/expression/OrdinaryEquality.h"
 
 namespace facebook::velox::exec {
 
@@ -29,6 +31,8 @@ NullIfExpr::NullIfExpr(
           expression::kNullIf,
           /*supportsFlatNoNullsFastPath=*/false,
           trackCpuUsage),
+      ordinaryEqualityMode_(
+          core::ExprCompilationContext::current().ordinaryEqualityMode),
       castExpr_(std::move(castExpr)),
       needsCastA_(
           castExpr_ && !inputs_[0]->type()->equivalent(*castExpr_->type())),
@@ -50,6 +54,7 @@ void NullIfExpr::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   VectorPtr aResult;
   inputs_[0]->eval(rows, context, aResult);
 
@@ -104,16 +109,10 @@ void NullIfExpr::evalSpecialForm(
   // indeterminate and return a's value (which may itself be null).
   LocalSelectivityVector nonNullRows(context, rows);
 
-  // TODO: Spark uses kNullAsValue which produces different results for complex
-  // types with nested nulls, e.g. NULLIF(ARRAY[1, NULL], ARRAY[1, NULL]).
   bool anyEqual = false;
   compareRows.applyToSelected([&](auto row) {
-    auto equal = compareA->equalValueAt(
-        compareB.get(),
-        row,
-        row,
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-    if (equal.has_value() && equal.value()) {
+    if (detail::ordinaryEqualityIsTrue(
+            *compareA, *compareB, row, ordinaryEqualityMode_)) {
       nonNullRows->setValid(row, false);
       anyEqual = true;
     }
@@ -154,6 +153,12 @@ ExprPtr NullIfExpr::create(
   // pre-evaluated vectors. We use CastCallToSpecialForm to get proper hooks.
   std::shared_ptr<CastExpr> castExpr;
   if (*inputs[0]->type() != *commonType || *inputs[1]->type() != *commonType) {
+    // This cast path uses Presto hooks. A different equality rule alone
+    // cannot establish compatible coercion or error semantics.
+    VELOX_CHECK_ORDINARY_EQUALITY_BINDING(
+        core::ExprCompilationContext::current().ordinaryEqualityMode ==
+            CompareFlags::NullHandlingMode::kNullAsIndeterminate,
+        "NULLIF requires same-type operands for null-as-value equality");
     CastCallToSpecialForm castFactory;
     std::vector<ExprPtr> castInputs = {inputs[0]};
     castExpr =

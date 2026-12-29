@@ -50,6 +50,7 @@ void CaseExprBase::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& finalResult) {
+  checkOrdinaryEquality(context);
   VectorPtr localResult;
   LocalSelectivityVector remainingRows(context, rows);
   LocalSelectivityVector thenRows(context);

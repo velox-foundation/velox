@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 #include "velox/expression/CaseExpr.h"
-#include "velox/common/base/CompareFlags.h"
+#include "velox/core/ExprCompilationContext.h"
 #include "velox/expression/ExprConstants.h"
+#include "velox/expression/OrdinaryEquality.h"
 #include "velox/type/TypeCoercer.h"
 #include "velox/vector/FlatVector.h"
 
@@ -31,7 +32,9 @@ CaseExpr::CaseExpr(
           inputs,
           expression::kCase,
           /*hasSubject=*/true,
-          inputsSupportFlatNoNullsFastPath) {
+          inputsSupportFlatNoNullsFastPath),
+      ordinaryEqualityMode_(
+          core::ExprCompilationContext::current().ordinaryEqualityMode) {
   VELOX_CHECK_GE(
       inputs_.size(),
       3,
@@ -74,16 +77,11 @@ void CaseExpr::evalCondition(
 
   context.ensureWritable(*eqRows, BOOLEAN(), result);
   auto* matches = result->asFlatVector<bool>();
-  // TODO: Use the dialect's rule here and in NULLIF. Spark treats nested
-  // nulls as values.
-  constexpr auto kNullHandlingMode =
-      CompareFlags::NullHandlingMode::kNullAsIndeterminate;
   context.applyToSelectedNoThrow(*eqRows, [&](vector_size_t row) {
-    // An indeterminate comparison falls through to the next WHEN.
-    const bool match =
-        subject->equalValueAt(whenVector.get(), row, row, kNullHandlingMode)
-            .value_or(false);
-    matches->set(row, match);
+    matches->set(
+        row,
+        detail::ordinaryEqualityIsTrue(
+            *subject, *whenVector, row, ordinaryEqualityMode_));
   });
 }
 

@@ -53,6 +53,8 @@ class CaseExpr : public CaseExprBase {
       std::vector<VectorPtr>* complexConstants = nullptr) const override;
 
  private:
+  const CompareFlags::NullHandlingMode ordinaryEqualityMode_;
+
   void evalCondition(
       size_t index,
       const SelectivityVector& rows,
