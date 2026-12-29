@@ -30,6 +30,8 @@
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
 
+#include <folly/ScopeGuard.h>
+
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
 using namespace facebook::velox::exec::test;
@@ -427,6 +429,45 @@ TEST_F(AdapterOperatorTest, fromVeloxRejectsDeviceInput) {
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(plan).copyResults(pool()),
       "CudfFromVelox received a device-resident CudfVector");
+}
+
+TEST_F(AdapterOperatorTest, fromVeloxUsesDefaultGpuBatchSizeRows) {
+  auto guard = folly::makeGuard(
+      [saved = cudf_velox::CudfFromVelox::defaultGpuBatchSizeRows()] {
+        cudf_velox::CudfFromVelox::setDefaultGpuBatchSizeRows(saved);
+      });
+
+  EXPECT_EQ(
+      cudf_velox::CudfFromVelox::defaultGpuBatchSizeRows(),
+      cudf_velox::CudfFromVelox::kDefaultGpuBatchSizeRows);
+  for (int32_t invalid : {0, -1}) {
+    VELOX_ASSERT_USER_THROW(
+        cudf_velox::CudfFromVelox::setDefaultGpuBatchSizeRows(invalid),
+        "velox.cudf.gpu_batch_size_rows must be > 0");
+  }
+  EXPECT_EQ(
+      cudf_velox::CudfFromVelox::defaultGpuBatchSizeRows(),
+      cudf_velox::CudfFromVelox::kDefaultGpuBatchSizeRows);
+
+  auto batch = makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2}));
+  auto plan = PlanBuilder()
+                  .values({batch, batch, batch})
+                  .project({"c0 + 1 as x"})
+                  .planNode();
+  auto fromVeloxOutputVectors = [&](std::optional<std::string> queryOverride) {
+    AssertQueryBuilder builder(plan);
+    if (queryOverride) {
+      builder.config(
+          cudf_velox::CudfFromVelox::kGpuBatchSizeRows, *queryOverride);
+    }
+    std::shared_ptr<exec::Task> task;
+    builder.copyResults(pool(), task);
+    return task->taskStats().operatorStats().at("CudfFromVelox").outputVectors;
+  };
+
+  cudf_velox::CudfFromVelox::setDefaultGpuBatchSizeRows(2);
+  EXPECT_EQ(fromVeloxOutputVectors(std::nullopt), 3);
+  EXPECT_EQ(fromVeloxOutputVectors("1000"), 1);
 }
 
 // A declared key with custom comparison keeps the operator on CPU.
