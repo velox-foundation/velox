@@ -67,6 +67,7 @@
 #endif
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
@@ -350,6 +351,28 @@ TYPED_TEST(VarintFuzzerTest, correctness) {
   fuzzer.run();
 }
 
+// VarintV2: 4+ byte types (supports compression and optional ZigZag)
+using VarintV2Types = ::testing::Types<
+    VarintV2Encoding<int32_t>,
+    VarintV2Encoding<uint32_t>,
+    VarintV2Encoding<int64_t>,
+    VarintV2Encoding<uint64_t>,
+    VarintV2Encoding<float>,
+    VarintV2Encoding<double>>;
+
+template <typename E>
+class VarintV2FuzzerTest : public ::testing::Test {};
+TYPED_TEST_SUITE(VarintV2FuzzerTest, VarintV2Types);
+
+TYPED_TEST(VarintV2FuzzerTest, correctness) {
+  EncodingFuzzer<TypeParam> fuzzer(
+      FLAGS_fuzzer_iterations,
+      FLAGS_fuzzer_max_rows,
+      FLAGS_fuzzer_seed,
+      FLAGS_fuzzer_compression);
+  fuzzer.run();
+}
+
 // MainlyConstant: all types except bool
 using MainlyConstantTypes = ::testing::Types<
     MainlyConstantEncoding<int8_t>,
@@ -579,6 +602,7 @@ constexpr std::array kRebindFuzzerEncodingTypes{
     EncodingType::FixedBitWidth,
     EncodingType::SparseBool,
     EncodingType::Varint,
+    EncodingType::VarintV2,
     EncodingType::Constant,
     EncodingType::MainlyConstant,
     EncodingType::ALP,
@@ -605,6 +629,7 @@ constexpr std::array kRebindableEncodingTypes{
     EncodingType::FixedBitWidth,
     EncodingType::SparseBool,
     EncodingType::Varint,
+    EncodingType::VarintV2,
     EncodingType::Constant,
     EncodingType::MainlyConstant,
     EncodingType::BlockBitPacking,
