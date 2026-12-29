@@ -961,6 +961,20 @@ int main(int argc, char* argv[]) {
       writeFile<nimble::VarintEncoding<double>>(
           rng, FLAGS_output_dir, rowCount);
     }
+    if (match("VarintV2")) {
+      writeFile<nimble::VarintV2Encoding<int32_t>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<uint32_t>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<int64_t>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<uint64_t>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<float>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<double>>(
+          rng, FLAGS_output_dir, rowCount);
+    }
   }
 
   return 0;
