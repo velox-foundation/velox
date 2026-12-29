@@ -20,7 +20,6 @@
 #include <limits>
 #include <numeric>
 #include <span>
-#include <string_view>
 #include <type_traits>
 
 #include "velox/dwio/nimble/common/Buffer.h"
@@ -131,6 +130,16 @@ class VarintV2Encoding final
       std::span<const physicalType> values,
       Buffer& buffer,
       const Encoding::Options& options = {});
+
+  /// Slices rows [offset, offset + length) by copying their varint bytes.
+  /// Decompresses the source payload if compressed, preserves flags and
+  /// baseline, and writes an uncompressed VarintV2 slice.
+  static std::string_view slice(
+      std::string_view encoded,
+      uint32_t offset,
+      uint32_t length,
+      Buffer& buffer,
+      const Encoding::Options& options);
 
   /// Estimates the uncompressed VarintV2 size using stream statistics.
   static uint64_t estimateSize(const Statistics<physicalType>& statistics) {
@@ -585,6 +594,72 @@ std::string_view VarintV2Encoding<T>::encode(
       static_cast<uint64_t>(position - reserved),
       encodingSize,
       "VarintV2 encoding size mismatch.");
+  return {reserved, encodingSize};
+}
+
+template <typename T>
+std::string_view VarintV2Encoding<T>::slice(
+    std::string_view encoded,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  auto data = encoded;
+  const auto prefix = EncodingPrefix::consume(data, options.useVarintRowCount);
+  const auto rowCount =
+      EncodingPrefix::readRowCount(prefix, options.useVarintRowCount);
+  EncodingPrefix::checkSliceRange(rowCount, offset, length);
+
+  const auto header = parseHeader(data, /*headerOffset=*/0);
+  velox::BufferPtr uncompressed;
+  const char* payloadStart = header.payload.data();
+  const char* payloadEnd = header.payload.data() + header.payload.size();
+  if (header.compressionType != CompressionType::Uncompressed) {
+    uncompressed = Compression::uncompress(
+        buffer.getMemoryPool(),
+        header.compressionType,
+        DataType::Undefined,
+        header.payload,
+        options.decompressCounter(),
+        options.bufferPool);
+    payloadStart = uncompressed->template as<char>();
+    payloadEnd = payloadStart + uncompressed->size();
+  }
+
+  NIMBLE_CHECK_FILE_LE(
+      static_cast<size_t>(offset) + length,
+      static_cast<size_t>(payloadEnd - payloadStart),
+      "VarintV2 slice range exceeds the encoded data.");
+
+  const char* sliceBegin =
+      varint::bulkVarintSkip(offset, payloadStart, payloadEnd);
+  const char* sliceEnd = varint::bulkVarintSkip(length, sliceBegin, payloadEnd);
+  const std::string_view slicedPayload{
+      sliceBegin, static_cast<size_t>(sliceEnd - sliceBegin)};
+
+  const auto encodingSize =
+      EncodingPrefix::serializedSize(length, options.useVarintRowCount) +
+      kHeaderSize + slicedPayload.size();
+  char* reserved = buffer.reserve(encodingSize);
+  char* position = reserved;
+  EncodingPrefix::serialize(
+      EncodingType::VarintV2,
+      TypeTraits<T>::dataType,
+      length,
+      options.useVarintRowCount,
+      position);
+  encoding::writeChar(
+      static_cast<char>(CompressionType::Uncompressed), position);
+  encoding::write(header.flags, position);
+  encoding::write(header.baseValue, position);
+  encoding::writeBytes(slicedPayload, position);
+  if (options.bufferPool != nullptr && uncompressed != nullptr) {
+    options.bufferPool->release(std::move(uncompressed));
+  }
+  NIMBLE_CHECK_EQ(
+      static_cast<size_t>(position - reserved),
+      encodingSize,
+      "VarintV2 slice size mismatch.");
   return {reserved, encodingSize};
 }
 
