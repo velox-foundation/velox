@@ -21,7 +21,9 @@
 #include <thread>
 
 #include <folly/ScopeGuard.h>
+#include <folly/container/F14Map.h>
 #include <glog/logging.h>
+#include "velox/common/EnumDefine.h"
 #include "velox/common/base/Exceptions.h"
 
 namespace facebook::velox::exec {
@@ -48,21 +50,21 @@ struct TrackedBufferInfo {
   size_t size;
 };
 
+const auto& stateNames() {
+  static const folly::
+      F14FastMap<MaterializedOutputBuffer::State, std::string_view>
+          kNames = {
+              {MaterializedOutputBuffer::State::kActive, "kActive"},
+              {MaterializedOutputBuffer::State::kDraining, "kDraining"},
+              {MaterializedOutputBuffer::State::kClosed, "kClosed"},
+              {MaterializedOutputBuffer::State::kAborted, "kAborted"},
+          };
+  return kNames;
+}
+
 } // namespace
 
-std::string MaterializedOutputBuffer::stateName(State state) {
-  switch (state) {
-    case State::kActive:
-      return "kActive";
-    case State::kDraining:
-      return "kDraining";
-    case State::kClosed:
-      return "kClosed";
-    case State::kAborted:
-      return "kAborted";
-  }
-  return fmt::format("Unknown({})", static_cast<int>(state));
-}
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(MaterializedOutputBuffer, State, stateNames)
 
 MaterializedOutputBuffer::PartitionBuffer::PartitionBuffer(
     int32_t partition,
@@ -153,13 +155,22 @@ int64_t MaterializedOutputBuffer::PartitionBuffer::finish(bool success) {
 }
 
 int64_t MaterializedOutputBuffer::PartitionBuffer::enqueue(
-    std::unique_ptr<folly::IOBuf> rowGroup) {
+    std::unique_ptr<folly::IOBuf> rowGroup,
+    int64_t numRows) {
   VELOX_CHECK(!closed_, "enqueue called on closed partition");
   const auto rowGroupBytes =
       static_cast<int64_t>(rowGroup->computeChainDataLength());
+  numRows_.fetch_add(numRows, std::memory_order_relaxed);
+  rawBytes_.fetch_add(rowGroupBytes, std::memory_order_relaxed);
   rowGroupsQueue_.enqueue(std::move(rowGroup));
   const auto newBytes = (bufferedBytes_ += rowGroupBytes);
   return newBytes >= drainThreshold_ ? tryDrainPartition(drainThreshold_) : 0;
+}
+
+void MaterializedOutputBuffer::PartitionBuffer::fillCounts(
+    PartitionOutput& output) const {
+  output.numRows = numRows_.load(std::memory_order_relaxed);
+  output.rawBytes = rawBytes_.load(std::memory_order_relaxed);
 }
 
 MaterializedOutputBuffer::MaterializedOutputBuffer(
@@ -238,7 +249,8 @@ void MaterializedOutputBuffer::freeTrackedIOBuf(void* buffer, void* userData) {
 
 void MaterializedOutputBuffer::enqueue(
     int32_t partition,
-    std::unique_ptr<folly::IOBuf> rowGroup) {
+    std::unique_ptr<folly::IOBuf> rowGroup,
+    int64_t numRows) {
   VELOX_CHECK_GE(partition, 0);
   VELOX_CHECK_LT(partition, numPartitions_);
   if (state_ == State::kAborted) {
@@ -257,7 +269,7 @@ void MaterializedOutputBuffer::enqueue(
   }
 
   const auto drainedBytes =
-      partitionBuffers_[partition]->enqueue(std::move(rowGroup));
+      partitionBuffers_[partition]->enqueue(std::move(rowGroup), numRows);
   if (drainedBytes > 0) {
     updateDrainStats(drainedBytes);
     const auto hasBlockedDrivers = blockedPromises_.withRLock(
@@ -416,7 +428,17 @@ void MaterializedOutputBuffer::noMoreData() {
         updateDrainStats(drainedBytes);
       }
     }
-    output_ = sink_->finish();
+    auto commit = sink_->finish();
+    folly::F14FastMap<int32_t, PartitionOutput> output;
+    for (auto& [partition, committed] : commit) {
+      VELOX_CHECK_GE(partition, 0);
+      VELOX_CHECK_LT(partition, numPartitions_);
+      auto& partitionOutput = output[partition];
+      partitionOutput.location = std::move(committed.location);
+      partitionOutput.compressedBytes = committed.compressedBytes;
+      partitionBuffers_[partition]->fillCounts(partitionOutput);
+    }
+    output_ = std::move(output);
     state_ = State::kClosed;
     maybeWakeBlockedDrivers();
   } catch (...) {
@@ -491,13 +513,11 @@ folly::F14FastMap<std::string, int64_t> MaterializedOutputBuffer::stats()
   return result;
 }
 
-std::optional<folly::F14FastMap<int32_t, std::string>>
-MaterializedOutputBuffer::outputLocations() const {
+std::optional<
+    folly::F14FastMap<int32_t, MaterializedOutputBuffer::PartitionOutput>>
+MaterializedOutputBuffer::committedOutput() const {
   std::lock_guard<std::mutex> lock(lifecycleMutex_);
-  if (!output_.has_value()) {
-    return std::nullopt;
-  }
-  return output_->locations;
+  return output_;
 }
 
 } // namespace facebook::velox::exec

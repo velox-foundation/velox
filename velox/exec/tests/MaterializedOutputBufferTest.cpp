@@ -44,12 +44,12 @@ class RecordingExchangeSink : public ExchangeSink {
     chainAppendBytes_ += data->computeChainDataLength();
   }
 
-  CommittedExchangeOutput finish() override {
+  folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition> finish()
+      override {
     finished_ = true;
-    CommittedExchangeOutput output;
+    folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition> output;
     for (int32_t partition = 0; partition < numPartitions_; ++partition) {
-      output.locations.emplace(
-          partition, fmt::format("partition:{}", partition));
+      output[partition].location = fmt::format("partition:{}", partition);
     }
     return output;
   }
@@ -102,14 +102,14 @@ TEST_F(MaterializedOutputBufferTest, singleDriverSinglePartition) {
   MaterializedOutputBuffer buffer(1, sink, 1 << 20);
   buffer.setNumDrivers(1);
 
-  buffer.enqueue(0, makeData("hello"));
-  buffer.enqueue(0, makeData("world"));
+  buffer.enqueue(0, makeData("hello"), 1);
+  buffer.enqueue(0, makeData("world"), 1);
   ContinueFuture future;
   EXPECT_EQ(buffer.isBlocked(&future), BlockingReason::kNotBlocked);
 
   EXPECT_TRUE(buffer.noMoreDrivers());
   EXPECT_TRUE(sink->finished_);
-  EXPECT_EQ(buffer.outputLocations().value().size(), 1);
+  EXPECT_EQ(buffer.committedOutput()->size(), 1);
 }
 
 TEST_F(MaterializedOutputBufferTest, multiplePartitions) {
@@ -117,13 +117,33 @@ TEST_F(MaterializedOutputBufferTest, multiplePartitions) {
   MaterializedOutputBuffer buffer(3, sink, 1 << 20);
   buffer.setNumDrivers(1);
 
-  buffer.enqueue(0, makeData("partition_0"));
-  buffer.enqueue(1, makeData("partition_1"));
-  buffer.enqueue(2, makeData("partition_2"));
+  buffer.enqueue(0, makeData("partition_0"), 2);
+  buffer.enqueue(0, makeData("more"), 3);
+  buffer.enqueue(1, makeData("partition_1"), 1);
+  buffer.enqueue(2, makeData("partition_2"), 1);
 
   EXPECT_TRUE(buffer.noMoreDrivers());
   EXPECT_GT(buffer.stats().at("totalBytesWritten"), 0);
-  EXPECT_EQ(buffer.outputLocations().value().size(), 3);
+  const auto output = buffer.committedOutput().value();
+  const folly::F14FastMap<int32_t, MaterializedOutputBuffer::PartitionOutput>
+      expected{
+          {0,
+           {.location = "partition:0",
+            .numRows = 5,
+            .rawBytes = 15,
+            .compressedBytes = std::nullopt}},
+          {1,
+           {.location = "partition:1",
+            .numRows = 1,
+            .rawBytes = 11,
+            .compressedBytes = std::nullopt}},
+          {2,
+           {.location = "partition:2",
+            .numRows = 1,
+            .rawBytes = 11,
+            .compressedBytes = std::nullopt}},
+      };
+  EXPECT_EQ(output, expected);
 }
 
 TEST_F(MaterializedOutputBufferTest, multipleDrivers) {
@@ -137,7 +157,7 @@ TEST_F(MaterializedOutputBufferTest, multipleDrivers) {
       for (int32_t row = 0; row < 10; ++row) {
         const auto data = fmt::format("driver_{}_row_{}", driver, row);
         buffer->enqueue(
-            row % 2, folly::IOBuf::copyBuffer(data.data(), data.size()));
+            row % 2, folly::IOBuf::copyBuffer(data.data(), data.size()), 1);
       }
       buffer->noMoreDrivers();
     });
@@ -147,15 +167,15 @@ TEST_F(MaterializedOutputBufferTest, multipleDrivers) {
   }
 
   EXPECT_TRUE(sink->finished_);
-  EXPECT_EQ(buffer->outputLocations().value().size(), 2);
+  EXPECT_EQ(buffer->committedOutput()->size(), 2);
 }
 
 TEST_F(MaterializedOutputBufferTest, iobufChainAppend) {
   auto sink = createSink(1);
   MaterializedOutputBuffer buffer(1, sink, 100, 10);
 
-  buffer.enqueue(0, makeData("hello"));
-  buffer.enqueue(0, makeData("world!"));
+  buffer.enqueue(0, makeData("hello"), 1);
+  buffer.enqueue(0, makeData("world!"), 1);
 
   EXPECT_EQ(sink->chainAppendCount_, 1);
   EXPECT_EQ(sink->chainElementCount_, 2);
@@ -167,12 +187,12 @@ TEST_F(MaterializedOutputBufferTest, backpressureWhileFlusherIsBusy) {
   auto sink = std::make_shared<BlockingExchangeSink>();
   MaterializedOutputBuffer buffer(1, sink, 100, 100);
 
-  buffer.enqueue(0, makeData(std::string(80, 'a')));
+  buffer.enqueue(0, makeData(std::string(80, 'a')), 1);
   std::thread flusher(
-      [&]() { buffer.enqueue(0, makeData(std::string(30, 'b'))); });
+      [&]() { buffer.enqueue(0, makeData(std::string(30, 'b')), 1); });
   sink->appendStarted_.wait();
 
-  buffer.enqueue(0, makeData(std::string(80, 'c')));
+  buffer.enqueue(0, makeData(std::string(80, 'c')), 1);
   ContinueFuture future;
   EXPECT_EQ(buffer.isBlocked(&future), BlockingReason::kWaitForConsumer);
   ASSERT_TRUE(future.valid());
@@ -188,9 +208,9 @@ TEST_F(MaterializedOutputBufferTest, fullAtHighWatermark) {
   MaterializedOutputBuffer buffer(1, sink, 100, 100);
 
   EXPECT_FALSE(buffer.isBufferFull());
-  buffer.enqueue(0, makeData(std::string(89, 'a')));
+  buffer.enqueue(0, makeData(std::string(89, 'a')), 1);
   EXPECT_FALSE(buffer.isBufferFull());
-  buffer.enqueue(0, makeData("b"));
+  buffer.enqueue(0, makeData("b"), 1);
   EXPECT_TRUE(buffer.isBufferFull());
 }
 
@@ -198,9 +218,9 @@ TEST_F(MaterializedOutputBufferTest, drainAll) {
   auto sink = createSink(3);
   MaterializedOutputBuffer buffer(3, sink, 1 << 20);
 
-  buffer.enqueue(0, makeData("data_0"));
-  buffer.enqueue(1, makeData("data_1"));
-  buffer.enqueue(2, makeData("data_2"));
+  buffer.enqueue(0, makeData("data_0"), 1);
+  buffer.enqueue(1, makeData("data_1"), 1);
+  buffer.enqueue(2, makeData("data_2"), 1);
 
   EXPECT_GT(buffer.drainAll(), 0);
   EXPECT_EQ(buffer.bufferedBytes(), 0);
@@ -211,7 +231,7 @@ TEST_F(MaterializedOutputBufferTest, abort) {
   auto sink = createSink(1);
   MaterializedOutputBuffer buffer(1, sink, 1 << 20);
 
-  buffer.enqueue(0, makeData("data"));
+  buffer.enqueue(0, makeData("data"), 1);
   buffer.abort();
 
   EXPECT_TRUE(sink->aborted_);
@@ -223,7 +243,7 @@ TEST_F(MaterializedOutputBufferTest, noMoreDataIsIdempotent) {
   auto sink = createSink(1);
   MaterializedOutputBuffer buffer(1, sink, 1 << 20);
 
-  buffer.enqueue(0, makeData("data"));
+  buffer.enqueue(0, makeData("data"), 1);
   buffer.noMoreData();
   buffer.noMoreData();
 
@@ -237,7 +257,8 @@ TEST_F(MaterializedOutputBufferTest, rejectsEnqueueAfterClose) {
   buffer.noMoreData();
 
   VELOX_ASSERT_THROW(
-      buffer.enqueue(0, makeData("late")), "enqueue called after noMoreData()");
+      buffer.enqueue(0, makeData("late"), 1),
+      "enqueue called after noMoreData()");
 }
 
 TEST_F(MaterializedOutputBufferTest, configurableOutputBatchSize) {

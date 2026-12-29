@@ -60,8 +60,11 @@ class FileExchangeTest : public testing::Test {
 
   // Finishes the exchange, whose only commit is 'commit', and returns the
   // split that reads its partition 0.
-  std::string finishOne(const CommittedExchangeOutput& commit) {
-    return exchange_->finish({commit}).at(0).at(0);
+  std::string finishOne(
+      const folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition>&
+          commit) {
+    exchange_->finish();
+    return exchange_->makeSplits(0, {commit.at(0).location}).at(0);
   }
 
   static std::string pageData(const SerializedPageBase& page) {
@@ -117,7 +120,7 @@ TEST_F(FileExchangeTest, multiplePagesShareOnePartitionFile) {
       fmt::format("{}/exchange/partition_0/task.bin", rootDirectory_);
   const auto expectedContents = fileContents({"first page", "second page"});
   const auto outputFile =
-      file_exchange::ExchangeOutputFile::deserialize(output.locations.at(0));
+      file_exchange::ExchangeOutputFile::deserialize(output.at(0).location);
   EXPECT_EQ(outputFile.path, expectedPath);
   EXPECT_EQ(outputFile.size, expectedContents.size());
   EXPECT_EQ(outputFile.checksum, checksum(expectedContents));
@@ -167,7 +170,7 @@ TEST_F(FileExchangeTest, taskIdWithPathSeparators) {
       "{}/exchange/partition_0/local%3a%2f%2fworker%2fsub.it0.bin",
       rootDirectory_);
   EXPECT_EQ(
-      file_exchange::ExchangeOutputFile::deserialize(output.locations.at(0))
+      file_exchange::ExchangeOutputFile::deserialize(output.at(0).location)
           .path,
       expectedPath);
   EXPECT_TRUE(std::filesystem::exists(expectedPath));
@@ -193,7 +196,7 @@ TEST_F(FileExchangeTest, create) {
 
   EXPECT_EQ(
       file_exchange::ExchangeOutputFile::deserialize(
-          sink->finish().locations.at(0))
+          sink->finish().at(0).location)
           .path,
       fmt::format("{}/{}/partition_0/task.bin", rootDirectory_, output->id()));
 
@@ -236,44 +239,47 @@ TEST_F(FileExchangeTest, create) {
       "File exchange sink must write into a live exchange");
 }
 
-// finish() makes a sink's commit records readable: it turns each partition's
-// records into splits of up to two files, which a source reads in order, or of
-// one file each for a sorted exchange. finish() ends writes and runs once, and
-// rejects a commit to a partition the exchange doesn't have.
+// finish() ends writes and makes a sink's commit records readable. makeSplits()
+// then turns any of a partition's records into splits of up to two files,
+// which a source reads in order, or of one file each for a sorted exchange.
+// finish() runs once, and makeSplits() rejects a partition the exchange
+// doesn't have.
 TEST_F(FileExchangeTest, finish) {
-  std::vector<CommittedExchangeOutput> commits;
+  std::vector<std::string> records;
   for (const auto* task : {"t0", "t1", "t2"}) {
     FileExchangeSink sink(rootDirectory_, "exchange", task, 1);
     sink.append(0, fmt::format("page of {}", task));
-    commits.push_back(sink.finish());
+    records.push_back(sink.finish().at(0).location);
   }
 
   auto queue = std::make_shared<ExchangeQueue>(1, 0);
   FileExchangeSourceFactory factory;
-  EXPECT_EQ(
-      factory(commits[0].locations.at(0), 0, queue, pool_.get()), nullptr);
+  EXPECT_EQ(factory(records[0], 0, queue, pool_.get()), nullptr);
 
   VELOX_ASSERT_THROW(
-      exchange_->finish({{{{2, commits[0].locations.at(0)}}}}), "(2 vs. 2)");
+      exchange_->makeSplits(0, {records[0]}),
+      "File exchange must be finished to make splits");
 
   FileExchangeSink late(rootDirectory_, "exchange", "late", 1);
   late.append(0, "page of late");
-  const auto partitions = exchange_->finish(commits);
-  ASSERT_EQ(partitions.size(), 2);
-  EXPECT_THAT(partitions[1], testing::IsEmpty());
-  const auto& splits = partitions[0];
+  exchange_->finish();
+  const auto splits = exchange_->makeSplits(0, records);
   ASSERT_EQ(splits.size(), 2);
+  EXPECT_THAT(
+      exchange_->makeSplits(0, {records[2]}), testing::ElementsAre(splits[1]));
+  VELOX_ASSERT_THROW(exchange_->makeSplits(2, records), "(2 vs. 2)");
   VELOX_ASSERT_THROW(
       late.finish(), "File exchange sink must commit into a live exchange");
   VELOX_ASSERT_THROW(
-      exchange_->finish(commits), "File exchange must be live to finish");
+      exchange_->finish(), "File exchange must be live to finish");
 
   // A sorted exchange keeps each producer's file a split of its own.
   FileExchange sorted(
       fmt::format("{}/sorted", rootDirectory_),
       /*numPartitions=*/1,
       /*sorted=*/true);
-  EXPECT_EQ(sorted.finish(commits).at(0).size(), 3);
+  sorted.finish();
+  EXPECT_EQ(sorted.makeSplits(0, records).size(), 3);
 
   {
     std::lock_guard<std::mutex> lock(queue->mutex());
@@ -343,7 +349,7 @@ TEST_F(FileExchangeTest, usesRegisteredFileSystemForStoragePath) {
   const auto output = sink.finish();
 
   EXPECT_EQ(
-      file_exchange::ExchangeOutputFile::deserialize(output.locations.at(0))
+      file_exchange::ExchangeOutputFile::deserialize(output.at(0).location)
           .path,
       fmt::format("faulty:{}/exchange/partition_0/task.bin", rootDirectory_));
   EXPECT_TRUE(
@@ -443,9 +449,9 @@ TEST_F(FileExchangeTest, emptyPartitionsHaveNoCommittedLocation) {
   sink.append(1, "page");
   const auto output = sink.finish();
 
-  EXPECT_EQ(output.locations.size(), 1);
-  EXPECT_EQ(output.locations.count(0), 0);
-  EXPECT_EQ(output.locations.count(1), 1);
+  EXPECT_EQ(output.size(), 1);
+  EXPECT_EQ(output.count(0), 0);
+  EXPECT_EQ(output.count(1), 1);
 }
 
 TEST_F(FileExchangeTest, missingFileIsRejected) {

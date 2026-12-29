@@ -123,7 +123,8 @@ void FileExchangeSink::append(
   ++totalPages_;
 }
 
-CommittedExchangeOutput FileExchangeSink::finish() {
+folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition>
+FileExchangeSink::finish() {
   std::lock_guard<std::mutex> lock(mutex_);
   VELOX_CHECK(!closed_, "File exchange sink is already closed");
   VELOX_CHECK(
@@ -131,10 +132,10 @@ CommittedExchangeOutput FileExchangeSink::finish() {
       "File exchange sink must commit into a live exchange: {}",
       rootDir_);
 
-  CommittedExchangeOutput output;
+  folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition> output;
   for (int32_t partition = 0; partition < numPartitions_; ++partition) {
     if (auto outputFile = closeWriter(partition)) {
-      output.locations[partition] = outputFile->serialize();
+      output[partition].location = outputFile->serialize();
     }
   }
   closed_ = true;

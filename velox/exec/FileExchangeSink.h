@@ -58,7 +58,8 @@ class FileExchangeSink final : public ExchangeSink {
 
   /// Closes all partition files and returns non-empty committed locations.
   /// Fails when the exchange is no longer live.
-  CommittedExchangeOutput finish() override;
+  folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition> finish()
+      override;
 
   /// Closes all open partition files without committing output.
   void abort() override;
