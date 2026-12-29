@@ -82,6 +82,7 @@ add_library(
   views/HuffmanEncodingView.h
   views/TrivialEncodingView.h
   views/VarintEncodingView.h
+  views/VarintV2EncodingView.h
   views/SparseBoolEncodingView.h
   views/SimdForBitpackEncodingView.h
   views/SubIntSplitEncodingView.h

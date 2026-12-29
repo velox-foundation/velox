@@ -82,6 +82,7 @@ TEST_P(
       nimble::EncodingType::BlockBitPackingV2,
       nimble::EncodingType::SubIntSplit,
       nimble::EncodingType::Varint,
+      nimble::EncodingType::VarintV2,
       nimble::EncodingType::Fsst};
   for (const auto encodingType : supportedEncodings) {
     SCOPED_TRACE(fmt::format("encodingType={}", encodingType));
