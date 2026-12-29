@@ -84,7 +84,7 @@ std::shared_ptr<HashTableCacheEntry> HashTableCache::get(
 }
 
 void HashTableCache::put(
-    const std::string& key,
+    const HashTableCacheEntry& builderEntry,
     std::shared_ptr<BaseHashTable> table,
     bool hasNullKeys) {
   std::vector<ContinuePromise> promises;
@@ -92,11 +92,11 @@ void HashTableCache::put(
   {
     std::lock_guard<std::mutex> guard(lock_);
 
-    auto it = tables_.find(key);
+    auto it = tables_.find(builderEntry.cacheKey);
     VELOX_CHECK(
-        it != tables_.end(),
-        "Cache entry for key '{}' must be created by get() before put()",
-        key);
+        it != tables_.end() && it->second.get() == &builderEntry,
+        "Cache entry for key '{}' was removed or replaced before the build completed",
+        builderEntry.cacheKey);
 
     auto& entry = it->second;
     VELOX_CHECK(!entry->buildComplete);
@@ -116,25 +116,30 @@ void HashTableCache::put(
   }
 }
 
-void HashTableCache::drop(const std::string& key) {
+void HashTableCache::drop(
+    const std::string& key,
+    const HashTableCacheEntry* expectedIncompleteEntry) {
   std::shared_ptr<HashTableCacheEntry> entry;
-  std::vector<ContinuePromise> promises;
   {
     std::lock_guard<std::mutex> guard(lock_);
     auto it = tables_.find(key);
-    if (it != tables_.end()) {
-      entry = std::move(it->second);
-      tables_.erase(it);
+    if (it == tables_.end()) {
+      return;
     }
+    if (expectedIncompleteEntry != nullptr &&
+        (it->second.get() != expectedIncompleteEntry ||
+         it->second->buildComplete)) {
+      return;
+    }
+    entry = std::move(it->second);
+    tables_.erase(it);
   }
 
+  auto promises = std::move(entry->buildPromises);
   // Clear the table outside the lock to free memory before the entry
   // is destroyed. This ensures the tablePool's memory is released
   // before any parent pools are destroyed.
-  if (entry) {
-    promises = std::move(entry->buildPromises);
-    entry->table.reset();
-  }
+  entry->table.reset();
 
   // Fulfill any pending build promises so waiting tasks are unblocked
   // rather than hanging forever (e.g., after builder OOM).

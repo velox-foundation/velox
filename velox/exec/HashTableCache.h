@@ -69,15 +69,19 @@ class HashTableCache {
       core::QueryCtx* queryCtx,
       ContinueFuture* future);
 
-  /// Stores a built hash table in an entry created by get() and notifies
+  /// Publishes a table to the entry reserved by this builder and notifies
   /// waiting tasks.
+  /// Throws if the entry has been removed or replaced.
   void put(
-      const std::string& key,
+      const HashTableCacheEntry& entry,
       std::shared_ptr<BaseHashTable> table,
       bool hasNullKeys);
 
-  /// Removes a cache entry.
-  void drop(const std::string& key);
+  /// Removes the current entry for key. If expectedIncompleteEntry is
+  /// provided, removes it only if it is still current and incomplete.
+  void drop(
+      const std::string& key,
+      const HashTableCacheEntry* expectedIncompleteEntry = nullptr);
 
   /// Adds an externally built hash table. This is used when an external system
   /// (e.g., Gluten) pre-builds a hash table and wants Velox tasks to reuse it

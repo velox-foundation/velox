@@ -164,13 +164,16 @@ put()
 ^^^^^
 
 Called by the last driver of the builder task after merging all partial tables.
-Publishes the table and wakes all waiters:
+Publishes the table and wakes all waiters. The cache verifies that the entry
+reserved by the builder is still the current entry for its key:
 
 .. code-block:: text
 
-    put(key, table, hasNullKeys):
+    put(entry, table, hasNullKeys):
         lock(lock_)
+        require tables_.find(entry.cacheKey) refers to entry
         entry.table = table
+        entry.hasNullKeys = hasNullKeys
         entry.buildComplete = true
         promises = move(entry.buildPromises)
         unlock(lock_)
@@ -180,12 +183,21 @@ drop()
 ^^^^^^
 
 Removes a cache entry and frees the table memory. Called by the ``QueryCtx``
-cleanup callback when the query is destroyed:
+cleanup callback when the query is destroyed.
+
+When ``expectedIncompleteEntry`` is provided, ``drop()`` removes the supplied
+entry only if it is still current for the key and its build is incomplete.
 
 .. code-block:: text
 
-    drop(key):
+    drop(key, expectedIncompleteEntry = nullptr):
         lock(lock_)
+        entry = tables_.find(key)
+        if entry is absent:
+            return
+        if expectedIncompleteEntry is set:
+            if entry differs from expectedIncompleteEntry or entry.buildComplete:
+                return
         entry = move(tables_[key])
         tables_.erase(key)
         unlock(lock_)
@@ -204,7 +216,8 @@ Builder Task
 The first task to call ``get()`` for a given key creates the cache entry and
 becomes the builder. This task proceeds through the normal HashBuild flow:
 all its drivers build partial hash tables, the last driver merges them, and
-the merged table is stored in the cache via ``HashTableCache::put()``.
+the merged table is stored in the cache via ``HashTableCache::put()`` using
+the entry reserved by ``get()``.
 
 Drivers within the builder task coordinate with each other through the
 existing ``HashJoinBridge`` mechanism. The cache does not interfere with
@@ -340,7 +353,7 @@ Build and Publish
 
         // Builder (last driver): merge and publish
         table_.prepareJoinTable(otherTables)
-        HashTableCache::instance()->put(cacheKey, table_, hasNullKeys)
+        HashTableCache::instance()->put(*cacheEntry, table_, hasNullKeys)
         joinBridge.setHashTable(table_, hasNullKeys)
 
 Waiter Wake-up

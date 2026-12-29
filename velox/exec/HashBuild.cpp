@@ -256,7 +256,7 @@ void HashBuild::maybeSetHashTableInCache(
     return;
   }
   auto* cache = HashTableCache::instance();
-  cache->put(cacheKey(), table, joinHasNullKeys_);
+  cache->put(*cacheEntry_, table, joinHasNullKeys_);
 }
 
 bool HashBuild::receivedCachedHashTable() {
@@ -1476,8 +1476,8 @@ void HashBuild::close() {
   Operator::close();
 
   if (useHashTableCache() && cacheEntry_ != nullptr &&
-      !cacheEntry_->buildComplete && hashTableCacheBuilderTask()) {
-    HashTableCache::instance()->drop(cacheKey_);
+      hashTableCacheBuilderTask()) {
+    HashTableCache::instance()->drop(cacheKey_, cacheEntry_.get());
   }
 
   {

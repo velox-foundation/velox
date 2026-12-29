@@ -91,9 +91,9 @@ set(
   SpillStatsTest.cpp
   MarkSortedTest.cpp
   ObserveTest.cpp
-  PartitionedOutputTest.cpp
-  # group3 (~584s): SpillerTest 584 + 8 lightweight
+  # group3 (~584s): SpillerTest 584 + 9 lightweight
   SpillerTest.cpp
+  PartitionedOutputTest.cpp
   PlanNodeToSummaryStringTest.cpp
   CountingJoinTest.cpp
   CustomJoinTest.cpp
@@ -112,6 +112,7 @@ set(
   ProbeOperatorStateTest.cpp
   MarkDistinctTest.cpp
   MergeTest.cpp
+  HashJoinBridgeTest.cpp
   # group5 (~445s): TableWriterTest 225 + DefaultOutputBufMgr 98
   # + TopNRowNumber 64 + StreamingAgg 58
   TableWriterTest.cpp
@@ -124,20 +125,18 @@ set(
   TopNTest.cpp
   WriterFuzzerUtilTest.cpp
   PlanNodeStatsTest.cpp
-  ThreadDebugInfoTest.cpp
   # group6 (~467s): TableScanTest 189 + AggregationTest 105
   # + OrderBy 71 + HashTable 60 + RowNumber 42
   TableScanTest.cpp
   DynamicFilterPushdownTest.cpp
   AggregationTest.cpp
   OrderByTest.cpp
+  HashJoinWithCacheTest.cpp
   HashTableCacheTest.cpp
   HashTableTest.cpp
   RowNumberTest.cpp
   UnnestTest.cpp
   PlanNodeSerdeTest.cpp
-  HashJoinBridgeTest.cpp
-  VectorHasherTest.cpp
   # group7 (~449s): IndexLookupJoinTestExtra 188
   # + MergeJoin 111 + ScaleWriter 96 + Exchange 54
   IndexLookupJoinTestExtra.cpp
@@ -150,11 +149,14 @@ set(
   AssignUniqueIdTest.cpp
   FilterProjectTest.cpp
   AsyncConnectorTest.cpp
+  # group8
   VectorWindowPartitionTest.cpp
   FileExchangeTest.cpp
   CursorTest.cpp
   SplitLifecycleTest.cpp
   PortsTest.cpp
+  ThreadDebugInfoTest.cpp
+  VectorHasherTest.cpp
 )
 
 set(
