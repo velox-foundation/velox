@@ -128,6 +128,9 @@ SELECT get_json_object('{"a":3}'', '.a'); -- NULL (malformed JSON path)
 <dt>Valid <code class="docutils literal notranslate"><span class="pre">path</span></code> syntax:</dt><dd><ul class="simple">
 <li><p>Must start with ‘$’.</p></li>
 <li><p>Using “[index]”, “[‘field’]” or “.field” to navigate to the desired JSON object.</p></li>
+<li><p>The field name in “[‘field’]” must not be empty or contain a single quote, and
+the index in “[index]” must be one or more digits that fit in a BIGINT, e.g.,
+“$[‘’]”, “$[‘a’b’]”, “$[]”, “$[a]” and “$[9223372036854775808]” are invalid.</p></li>
 <li><p>Whitespace is allowed <strong>after the dot</strong> and <strong>before the field name</strong>, e.g., “$.  field”.</p></li>
 <li><p>Trailing whitespace after ‘$’ is allowed, e.g., “$   “.</p></li>
 </ul>
