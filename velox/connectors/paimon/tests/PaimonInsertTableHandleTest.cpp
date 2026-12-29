@@ -85,6 +85,7 @@ struct HandleArgs {
   bool overwrite{false};
   std::shared_ptr<const PaimonWriteRestore> restore{
       std::make_shared<TestWriteRestore>(4, 9)};
+  std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas{};
 };
 
 std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
@@ -99,7 +100,8 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
       std::move(args.primaryKeys),
       std::move(args.options),
       args.overwrite,
-      std::move(args.restore));
+      std::move(args.restore),
+      std::move(args.schemas));
 }
 
 class PaimonInsertTableHandleTest : public testing::Test {
@@ -707,16 +709,17 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
   {
     const auto handle = makeHandle(primaryKeyTableArgs({}));
     const auto& options = handle->writeOptions();
-    ASSERT_TRUE(options.primaryKey.has_value());
-    const auto& primaryKey = options.primaryKey.value();
+    ASSERT_TRUE(options.primaryKeyOptions.has_value());
+    const auto& primaryKeyOptions = options.primaryKeyOptions.value();
     // The data files leave the partition columns out of the keys.
-    EXPECT_THAT(primaryKey.keys, testing::ElementsAre("name", "id"));
+    EXPECT_THAT(primaryKeyOptions.keys, testing::ElementsAre("name", "id"));
     EXPECT_EQ(
-        primaryKey.mergeOptions.mergeEngine, PaimonMergeEngine::kDeduplicate);
-    EXPECT_EQ(primaryKey.rowKindField, std::nullopt);
-    EXPECT_FALSE(primaryKey.ignoreUpdateBefore);
-    EXPECT_FALSE(primaryKey.thinMode);
-    EXPECT_EQ(primaryKey.writeBufferSize, 256 << 20);
+        primaryKeyOptions.mergeOptions.mergeEngine,
+        PaimonMergeEngine::kDeduplicate);
+    EXPECT_EQ(primaryKeyOptions.rowKindField, std::nullopt);
+    EXPECT_FALSE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_FALSE(primaryKeyOptions.thinMode);
+    EXPECT_EQ(primaryKeyOptions.writeBufferSize, 256 << 20);
     EXPECT_THAT(options.bucketKeys, testing::ElementsAre("name", "id"));
     EXPECT_EQ(options.targetFileSize, 128 << 20);
     EXPECT_TRUE(options.restoreBuckets);
@@ -734,13 +737,14 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
         {"write-only", "true"},
     }));
     const auto& options = handle->writeOptions();
-    const auto& primaryKey = options.primaryKey.value();
+    const auto& primaryKeyOptions = options.primaryKeyOptions.value();
     EXPECT_EQ(
-        primaryKey.mergeOptions.mergeEngine, PaimonMergeEngine::kFirstRow);
-    EXPECT_EQ(primaryKey.rowKindField, "kind");
-    EXPECT_TRUE(primaryKey.ignoreUpdateBefore);
-    EXPECT_TRUE(primaryKey.thinMode);
-    EXPECT_EQ(primaryKey.writeBufferSize, 64 << 20);
+        primaryKeyOptions.mergeOptions.mergeEngine,
+        PaimonMergeEngine::kFirstRow);
+    EXPECT_EQ(primaryKeyOptions.rowKindField, "kind");
+    EXPECT_TRUE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_TRUE(primaryKeyOptions.thinMode);
+    EXPECT_EQ(primaryKeyOptions.writeBufferSize, 64 << 20);
     EXPECT_EQ(options.targetFileSize, 1 << 20);
     EXPECT_TRUE(options.restoreBuckets);
 
@@ -798,6 +802,66 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
   }
 }
 
+TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
+  using Compaction =
+      PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction;
+  const auto compaction =
+      [&](std::unordered_map<std::string, std::string> options) {
+        return makeHandle(primaryKeyTableArgs(std::move(options)))
+            ->writeOptions()
+            .primaryKeyOptions->compaction;
+      };
+  EXPECT_EQ(compaction({}), Compaction{});
+  // The number of levels is one more than the trigger unless set.
+  EXPECT_EQ(
+      compaction({{"num-sorted-run.compaction-trigger", "3"}}),
+      (Compaction{.numSortedRunCompactionTrigger = 3, .numLevels = 4}));
+  EXPECT_EQ(
+      compaction({{"num-sorted-run.compaction-trigger", "2147483647"}})
+          .numLevels,
+      std::numeric_limits<int32_t>::max());
+  EXPECT_EQ(
+      compaction({
+          {"num-sorted-run.compaction-trigger", "3"},
+          {"num-levels", "10"},
+          {"compaction.max-size-amplification-percent", "300"},
+          {"compaction.size-ratio", "5"},
+          {"compaction.force-up-level-0", "true"},
+          {"compaction.offpeak.start.hour", "22"},
+          {"compaction.offpeak.end.hour", "6"},
+          {"compaction.offpeak-ratio", "20"},
+          {"compaction.optimization-interval", "30 min"},
+          {"compaction.total-size-threshold", "1 gb"},
+          {"compaction.incremental-size-threshold", "64 mb"},
+          {"compaction.force-rewrite-all-files", "true"},
+      }),
+      (Compaction{
+          .numSortedRunCompactionTrigger = 3,
+          .numLevels = 10,
+          .maxSizeAmplificationPercent = 300,
+          .sizeRatio = 5,
+          .forceUpLevel0 = true,
+          .offPeakStartHour = 22,
+          .offPeakEndHour = 6,
+          .offPeakRatio = 20,
+          .optimizationIntervalMs = 1'800'000,
+          .totalSizeThreshold = int64_t{1} << 30,
+          .incrementalSizeThreshold = 64 << 20,
+          .forceRewriteAllFiles = true,
+      }));
+  VELOX_ASSERT_THROW(
+      compaction({{"num-levels", "two"}}),
+      "Paimon table option must be an integer: num-levels");
+  VELOX_ASSERT_THROW(
+      compaction({{"compaction.optimization-interval", "1 week"}}),
+      "Paimon table option must be a duration: "
+      "compaction.optimization-interval");
+  VELOX_ASSERT_THROW(
+      compaction({{"compaction.total-size-threshold", "1 pb"}}),
+      "Paimon table option must be a memory size: "
+      "compaction.total-size-threshold");
+}
+
 TEST_F(PaimonInsertTableHandleTest, primaryKeyStatsModes) {
   using ColumnStatsMode =
       PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
@@ -852,7 +916,7 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyStatsModes) {
     SCOPED_TRACE(testData.debugString());
     const auto handle = makeHandle(primaryKeyTableArgs(testData.options));
     const auto& options = handle->writeOptions();
-    EXPECT_EQ(options.primaryKey->keyStatsModes, testData.keyStatsModes);
+    EXPECT_EQ(options.primaryKeyOptions->keyStatsModes, testData.keyStatsModes);
     EXPECT_EQ(options.statsModes, testData.statsModes);
   }
 }
@@ -1046,6 +1110,31 @@ TEST_F(PaimonInsertTableHandleTest, invalidSchema) {
   VELOX_ASSERT_THROW(
       makeHandle({.partitionKeys = {"dt", "dt"}}),
       "Duplicate Paimon partition column: dt");
+}
+
+// A write takes the schemas of the existing files that its compactions read,
+// as table handles take them: none when every file has the current schema, or
+// else the current schema and every other schema of a file.
+TEST_F(PaimonInsertTableHandleTest, schemas) {
+  const HandleArgs args;
+  const PaimonTableHandle::Schema current{
+      .rowType = args.rowType, .fieldIds = args.fieldIds};
+  const PaimonTableHandle::Schema old{
+      .rowType = ROW({{"id", INTEGER()}, {"dt", VARCHAR()}}),
+      .fieldIds = {{0, {}}, {1, {}}}};
+  const auto handle = makeHandle({.schemas = {{1, old}, {3, current}}});
+  EXPECT_EQ(handle->schemas().size(), 2);
+  EXPECT_EQ(*handle->schemas().at(1).rowType, *old.rowType);
+  const auto copy =
+      ISerializable::deserialize<PaimonInsertTableHandle>(handle->serialize());
+  EXPECT_EQ(copy->serialize(), handle->serialize());
+  EXPECT_EQ(copy->schemas().at(1).fieldIds, old.fieldIds);
+
+  EXPECT_THAT(makeHandle({})->schemas(), testing::IsEmpty());
+  EXPECT_FALSE(makeHandle({})->serialize().count("schemas"));
+  VELOX_ASSERT_THROW(
+      makeHandle({.schemas = {{1, old}}}),
+      "Paimon table schemas must include the current schema: 3");
 }
 
 TEST_F(PaimonInsertTableHandleTest, serde) {

@@ -165,13 +165,13 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     /// first 'metadata.stats-keep-first-n-columns' columns unless that option
     /// is -1, or else the 'metadata.stats-mode' option, which defaults to
     /// 'truncate(16)'. The data files of a primary-key table have other
-    /// columns before those of the table, which PrimaryKey::keyStatsModes
-    /// tells about.
+    /// columns before those of the table, which
+    /// PrimaryKeyOptions::keyStatsModes tells about.
     std::vector<ColumnStatsMode> statsModes;
 
     /// Write settings of a primary-key table, parsed from the table options
     /// as Paimon Java's CoreOptions does.
-    struct PrimaryKey {
+    struct PrimaryKeyOptions {
       /// The primary key columns but the partition columns, in the order of
       /// the primary key. They are columns of the table, never the
       /// _SEQUENCE_NUMBER and _VALUE_KIND columns that data files add. The
@@ -242,10 +242,74 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       /// 'metadata.stats-keep-first-n-columns', as Paimon Java picks them for
       /// files of every format but Avro, which Paimon writes do not support.
       std::vector<ColumnStatsMode> keyStatsModes;
+
+      /// Settings of the compactions of the buckets of a primary-key table,
+      /// parsed from the table options as Paimon Java's CoreOptions does.
+      struct Compaction {
+        /// The 'num-sorted-run.compaction-trigger' option: the number of
+        /// sorted runs of a bucket from which universal compaction compacts
+        /// the bucket.
+        int32_t numSortedRunCompactionTrigger{5};
+
+        /// The 'num-levels' option: the number of levels of a bucket. Defaults
+        /// to one more than 'numSortedRunCompactionTrigger', so that
+        /// compactions output above level 0.
+        int32_t numLevels{6};
+
+        /// The 'compaction.max-size-amplification-percent' option: the total
+        /// size of the sorted runs above the oldest one, in percent of the
+        /// size of the oldest one, above which universal compaction compacts
+        /// them all.
+        int32_t maxSizeAmplificationPercent{200};
+
+        /// The 'compaction.size-ratio' option: how much larger, in percent,
+        /// a sorted run may be than the newer runs that universal compaction
+        /// picks, for universal compaction to pick it too.
+        int32_t sizeRatio{1};
+
+        /// The 'compaction.force-up-level-0' option: whether a compaction
+        /// compacts the files of level 0 when universal compaction picks no
+        /// files.
+        bool forceUpLevel0{false};
+
+        /// The 'compaction.offpeak.start.hour' and
+        /// 'compaction.offpeak.end.hour' options: the off-peak hours of the
+        /// day, from the start hour to the end hour, or -1 if unset.
+        int32_t offPeakStartHour{-1};
+        int32_t offPeakEndHour{-1};
+
+        /// The 'compaction.offpeak-ratio' option: the ratio that adds to
+        /// 'sizeRatio' in the off-peak hours.
+        int32_t offPeakRatio{0};
+
+        /// The 'compaction.optimization-interval' option, in milliseconds:
+        /// the time after a full compaction from which the next compaction
+        /// is full.
+        std::optional<int64_t> optimizationIntervalMs{};
+
+        /// The 'compaction.total-size-threshold' option: the total bytes of
+        /// the files of a bucket below which a compaction is full.
+        std::optional<int64_t> totalSizeThreshold{};
+
+        /// The 'compaction.incremental-size-threshold' option: the bytes of
+        /// the files of a bucket below the highest level above which a
+        /// compaction is full.
+        std::optional<int64_t> incrementalSizeThreshold{};
+
+        /// The 'compaction.force-rewrite-all-files' option: whether a
+        /// compaction rewrites every file it picks, and a full compaction
+        /// rewrites the files of the highest level alone.
+        bool forceRewriteAllFiles{false};
+
+        bool operator==(const Compaction& other) const = default;
+      };
+
+      /// Settings of compactions.
+      Compaction compaction;
     };
 
     /// Write settings of a primary-key table, unset for an append-only table.
-    std::optional<PrimaryKey> primaryKey;
+    std::optional<PrimaryKeyOptions> primaryKeyOptions;
 
     /// An index of the values of a column of a data file, which a
     /// 'file-index.<type>.columns' option asks for, and the
@@ -359,6 +423,11 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// the overwrite.
   /// @param restore Tells the write about the existing files of the buckets
   /// it writes. Must be set if WriteOptions::restoreBuckets is true.
+  /// @param schemas The table schemas by ID that compactions need to read the
+  /// existing data files, some of which may have been written before the table
+  /// changed its schema. Empty if all files have the current schema,
+  /// 'schemaId'. Otherwise has the schema of every file, and the current one,
+  /// whose columns are 'rowType' with 'fieldIds'.
   PaimonInsertTableHandle(
       std::string tablePath,
       int64_t schemaId,
@@ -370,7 +439,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       std::vector<std::string> primaryKeys,
       std::unordered_map<std::string, std::string> options,
       bool overwrite,
-      std::shared_ptr<const PaimonWriteRestore> restore);
+      std::shared_ptr<const PaimonWriteRestore> restore,
+      std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas);
 
   const std::string& tablePath() const {
     return tablePath_;
@@ -414,6 +484,13 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// Returns the PaimonWriteRestore, or nullptr if there is none.
   const std::shared_ptr<const PaimonWriteRestore>& restore() const {
     return restore_;
+  }
+
+  /// Table schemas by ID that the existing data files were written with, and
+  /// the current one. Empty if all files have schema schemaId().
+  const std::unordered_map<int64_t, PaimonTableHandle::Schema>& schemas()
+      const {
+    return schemas_;
   }
 
   const WriteOptions& writeOptions() const {
@@ -463,6 +540,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   const bool overwrite_;
   // Existing state of the buckets the write writes, or nullptr.
   const std::shared_ptr<const PaimonWriteRestore> restore_;
+  // Value of schemas().
+  const std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas_;
   // Write settings parsed from 'options_'.
   const WriteOptions writeOptions_;
 };

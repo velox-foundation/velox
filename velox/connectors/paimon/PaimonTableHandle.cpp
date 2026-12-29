@@ -408,16 +408,19 @@ void parsePartialUpdateOptions(
 }
 
 // Parses the merge-on-read options of a primary-key table as Paimon Java's
-// CoreOptions does, and checks them as its SchemaValidation does.
+// CoreOptions does, and checks them as its SchemaValidation does. Merges keep
+// DELETE and UPDATE_BEFORE rows if 'auditLog'.
 PaimonTableHandle::MergeOptions parseMergeOptions(
     PaimonTableType tableType,
     const RowTypePtr& rowType,
     const std::vector<std::string>& primaryKeys,
-    const std::unordered_map<std::string, std::string>& options) {
+    const std::unordered_map<std::string, std::string>& options,
+    bool auditLog) {
   PaimonTableHandle::MergeOptions mergeOptions;
   if (tableType != PaimonTableType::kPrimaryKey) {
     return mergeOptions;
   }
+  mergeOptions.keepDeletes = auditLog;
   if (auto it = options.find(PaimonTableOptions::kMergeEngine);
       it != options.end()) {
     mergeOptions.mergeEngine = paimonMergeEngineFromString(it->second);
@@ -541,10 +544,11 @@ void checkNestedFieldIds(
   }
 }
 
-// Checks 'schemas' of a table handle whose current schema 'schemaId' has
-// columns 'rowType' with field IDs 'fieldIds'.
-void checkSchemas(
-    const std::unordered_map<int64_t, PaimonTableHandle::Schema>& schemas,
+} // namespace
+
+// static
+void PaimonTableHandle::Schema::check(
+    const std::unordered_map<int64_t, Schema>& schemas,
     int64_t schemaId,
     const RowType& rowType,
     const std::vector<PaimonFieldId>& fieldIds) {
@@ -582,7 +586,52 @@ void checkSchemas(
       schemaId);
 }
 
-} // namespace
+// static
+folly::dynamic PaimonTableHandle::Schema::serialize(
+    const std::unordered_map<int64_t, Schema>& schemas) {
+  std::vector<int64_t> ids;
+  ids.reserve(schemas.size());
+  for (const auto& [id, _] : schemas) {
+    ids.push_back(id);
+  }
+  std::sort(ids.begin(), ids.end());
+  auto schemaObjects = folly::dynamic::array();
+  for (const auto id : ids) {
+    const auto& schema = schemas.at(id);
+    auto schemaFieldIds = folly::dynamic::array();
+    for (const auto& fieldId : schema.fieldIds) {
+      schemaFieldIds.push_back(fieldId.serialize());
+    }
+    folly::dynamic schemaObject = folly::dynamic::object;
+    schemaObject["id"] = id;
+    schemaObject["rowType"] = schema.rowType->serialize();
+    schemaObject["fieldIds"] = std::move(schemaFieldIds);
+    schemaObjects.push_back(std::move(schemaObject));
+  }
+  return schemaObjects;
+}
+
+// static
+std::unordered_map<int64_t, PaimonTableHandle::Schema>
+PaimonTableHandle::Schema::deserialize(
+    const folly::dynamic& array,
+    void* context) {
+  VELOX_USER_CHECK(array.isArray(), "Expected Paimon schema array");
+  std::unordered_map<int64_t, Schema> schemas;
+  for (const auto& schemaObject : array) {
+    Schema schema{
+        .rowType = ISerializable::deserialize<RowType>(
+            schemaObject.at("rowType"), context),
+        .fieldIds = {}};
+    for (const auto& fieldId : schemaObject.at("fieldIds")) {
+      schema.fieldIds.push_back(PaimonFieldId::create(fieldId));
+    }
+    const auto id = schemaObject.at("id").asInt();
+    const bool inserted = schemas.emplace(id, std::move(schema)).second;
+    VELOX_USER_CHECK(inserted, "Duplicate Paimon schema: {}", id);
+  }
+  return schemas;
+}
 
 // static
 PaimonFieldId PaimonTableHandle::fieldIdFromColumnId(
@@ -607,7 +656,11 @@ PaimonTableHandle::MergeOptions PaimonTableHandle::MergeOptions::parse(
     const std::vector<std::string>& primaryKeys,
     const std::unordered_map<std::string, std::string>& options) {
   return parseMergeOptions(
-      PaimonTableType::kPrimaryKey, rowType, primaryKeys, options);
+      PaimonTableType::kPrimaryKey,
+      rowType,
+      primaryKeys,
+      options,
+      /*auditLog=*/false);
 }
 
 PaimonTableHandle::PaimonTableHandle(
@@ -625,7 +678,8 @@ PaimonTableHandle::PaimonTableHandle(
     double sampleRate,
     std::string dbName,
     std::vector<std::string> primaryKeys,
-    std::unordered_map<int64_t, Schema> schemas)
+    std::unordered_map<int64_t, Schema> schemas,
+    bool auditLog)
     : connector::FileTableHandle(
           std::move(connectorId),
           std::move(tableName),
@@ -646,9 +700,14 @@ PaimonTableHandle::PaimonTableHandle(
       primaryKeys_(std::move(primaryKeys)),
       nonPartitionPrimaryKeys_(
           checkPrimaryKeys(tableType_, rowType_, primaryKeys_, partitionKeys_)),
-      mergeOptions_(
-          parseMergeOptions(tableType_, rowType_, primaryKeys_, options_)),
-      schemas_(std::move(schemas)) {
+      mergeOptions_(parseMergeOptions(
+          tableType_,
+          rowType_,
+          primaryKeys_,
+          options_,
+          auditLog)),
+      schemas_(std::move(schemas)),
+      auditLog_(auditLog) {
   VELOX_USER_CHECK_GE(schemaId_, 0, "Paimon schema ID must be nonnegative");
   VELOX_USER_CHECK_EQ(
       fieldIds_.size(),
@@ -659,7 +718,7 @@ PaimonTableHandle::PaimonTableHandle(
     checkFieldId(fieldIds_[i].id, ids);
     checkNestedFieldIds(*rowType_->childAt(i), fieldIds_[i], ids);
   }
-  checkSchemas(schemas_, schemaId_, *rowType_, fieldIds_);
+  Schema::check(schemas_, schemaId_, *rowType_, fieldIds_);
   VELOX_USER_CHECK(
       std::isfinite(sampleRate) && sampleRate > 0 && sampleRate <= 1,
       "Paimon sample rate must be finite and in (0, 1]");
@@ -667,9 +726,10 @@ PaimonTableHandle::PaimonTableHandle(
 
 std::string PaimonTableHandle::toString() const {
   return fmt::format(
-      "PaimonTableHandle[table {}, schemaId {}, tableType {}, dataColumns {}, "
-      "sampleRate {}]",
+      "PaimonTableHandle[table {}{}, schemaId {}, tableType {}, dataColumns "
+      "{}, sampleRate {}]",
       name(),
+      auditLog_ ? " audit_log" : "",
       schemaId_,
       tableType_,
       dataColumns()->toString(),
@@ -704,27 +764,10 @@ folly::dynamic PaimonTableHandle::serialize() const {
     obj["primaryKeys"] = ISerializable::serialize(primaryKeys_);
   }
   if (!schemas_.empty()) {
-    // In ID order, so that equal handles serialize equally.
-    std::vector<int64_t> ids;
-    ids.reserve(schemas_.size());
-    for (const auto& [id, _] : schemas_) {
-      ids.push_back(id);
-    }
-    std::sort(ids.begin(), ids.end());
-    auto schemaObjects = folly::dynamic::array();
-    for (const auto id : ids) {
-      const auto& schema = schemas_.at(id);
-      auto schemaFieldIds = folly::dynamic::array();
-      for (const auto& fieldId : schema.fieldIds) {
-        schemaFieldIds.push_back(fieldId.serialize());
-      }
-      folly::dynamic schemaObject = folly::dynamic::object;
-      schemaObject["id"] = id;
-      schemaObject["rowType"] = schema.rowType->serialize();
-      schemaObject["fieldIds"] = std::move(schemaFieldIds);
-      schemaObjects.push_back(std::move(schemaObject));
-    }
-    obj["schemas"] = std::move(schemaObjects);
+    obj["schemas"] = Schema::serialize(schemas_);
+  }
+  if (auditLog_) {
+    obj["auditLog"] = true;
   }
   return obj;
 }
@@ -802,19 +845,7 @@ ConnectorTableHandlePtr PaimonTableHandle::create(
   }
   std::unordered_map<int64_t, Schema> schemas;
   if (auto it = obj.find("schemas"); it != obj.items().end()) {
-    VELOX_USER_CHECK(it->second.isArray(), "Expected Paimon schema array");
-    for (const auto& schemaObject : it->second) {
-      Schema schema{
-          .rowType = ISerializable::deserialize<RowType>(
-              schemaObject.at("rowType"), context),
-          .fieldIds = {}};
-      for (const auto& fieldId : schemaObject.at("fieldIds")) {
-        schema.fieldIds.push_back(PaimonFieldId::create(fieldId));
-      }
-      const auto id = schemaObject.at("id").asInt();
-      const bool inserted = schemas.emplace(id, std::move(schema)).second;
-      VELOX_USER_CHECK(inserted, "Duplicate Paimon schema: {}", id);
-    }
+    schemas = Schema::deserialize(it->second, context);
   }
 
   return std::make_shared<PaimonTableHandle>(
@@ -833,7 +864,8 @@ ConnectorTableHandlePtr PaimonTableHandle::create(
       sampleRate,
       std::move(dbName),
       std::move(primaryKeys),
-      std::move(schemas));
+      std::move(schemas),
+      obj.getDefault("auditLog", false).asBool());
 }
 
 void PaimonTableHandle::registerSerDe() {
