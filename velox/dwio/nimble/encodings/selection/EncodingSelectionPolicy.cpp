@@ -244,6 +244,7 @@ ManualEncodingSelectionPolicyFactory::possibleEncodings() {
       EncodingType::Huffman,
       EncodingType::Reversed,
       EncodingType::MainlyInteger,
+      EncodingType::VarintV2,
   };
 }
 
