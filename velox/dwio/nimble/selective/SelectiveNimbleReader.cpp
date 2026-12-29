@@ -18,7 +18,6 @@
 
 #include <folly/container/F14Set.h>
 #include <algorithm>
-#include <cmath>
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
 #include "velox/dwio/nimble/index/IndexConstants.h"
@@ -26,9 +25,12 @@
 #include "velox/dwio/nimble/index/IndexLookup.h"
 
 #include "velox/common/base/RuntimeMetrics.h"
+#include "velox/dwio/common/FlatMapHelper.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/dwio/common/UnitLoader.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
+#include "velox/dwio/nimble/selective/ChunkPruner.h"
 #include "velox/dwio/nimble/selective/ColumnReader.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/selective/RowSizeTracker.h"
@@ -121,220 +123,6 @@ uint64_t sumProjectedLogicalSize(
   return size;
 }
 
-// Converts exact-width bounds to Velox's integer statistics representation.
-template <typename T>
-std::unique_ptr<dwio::common::IntegerColumnStatistics>
-makeIntegerColumnStatistics(
-    const std::optional<std::pair<ChunkStatValue, ChunkStatValue>>& bounds,
-    const std::optional<uint64_t>& numValues,
-    const std::optional<bool>& hasNull) {
-  std::optional<int64_t> min;
-  std::optional<int64_t> max;
-  if (bounds.has_value()) {
-    const auto* typedMin = std::get_if<T>(&bounds->first);
-    const auto* typedMax = std::get_if<T>(&bounds->second);
-    if (typedMin == nullptr || typedMax == nullptr) {
-      return nullptr;
-    }
-    min = static_cast<int64_t>(*typedMin);
-    max = static_cast<int64_t>(*typedMax);
-  }
-  return std::make_unique<dwio::common::IntegerColumnStatistics>(
-      numValues, hasNull, std::nullopt, std::nullopt, min, max, std::nullopt);
-}
-
-// Adapts V2's typed bounds to the statistics objects used by Velox filters.
-std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
-    const index::StreamIndex& streamIndex,
-    uint32_t chunkIndex,
-    uint32_t numChunkRows,
-    TypeKind typeKind) {
-  const auto nullCount = streamIndex.chunkNullCount(chunkIndex);
-  if (nullCount.has_value()) {
-    NIMBLE_CHECK_FILE_LE(
-        *nullCount, numChunkRows, "Chunk null count exceeds its row count.");
-  }
-  const std::optional<uint64_t> numValues = nullCount.has_value()
-      ? std::make_optional<uint64_t>(numChunkRows - *nullCount)
-      : std::nullopt;
-  const std::optional<bool> hasNull =
-      nullCount.has_value() ? std::make_optional(*nullCount > 0) : std::nullopt;
-  const auto bounds = streamIndex.chunkBounds(chunkIndex);
-
-  switch (typeKind) {
-    case TypeKind::TINYINT:
-      return makeIntegerColumnStatistics<int8_t>(bounds, numValues, hasNull);
-    case TypeKind::SMALLINT:
-      return makeIntegerColumnStatistics<int16_t>(bounds, numValues, hasNull);
-    case TypeKind::INTEGER:
-      return makeIntegerColumnStatistics<int32_t>(bounds, numValues, hasNull);
-    case TypeKind::BIGINT:
-      return makeIntegerColumnStatistics<int64_t>(bounds, numValues, hasNull);
-    case TypeKind::REAL: {
-      std::optional<double> min;
-      std::optional<double> max;
-      if (bounds.has_value()) {
-        const auto* typedMin = std::get_if<float>(&bounds->first);
-        const auto* typedMax = std::get_if<float>(&bounds->second);
-        if (typedMin == nullptr || typedMax == nullptr) {
-          return nullptr;
-        }
-        NIMBLE_CHECK_FILE(
-            !std::isnan(*typedMin) && !std::isnan(*typedMax),
-            "Chunk bounds must not be NaN.");
-        NIMBLE_CHECK_FILE_LE(
-            *typedMin, *typedMax, "Chunk minimum must not exceed maximum.");
-        min = *typedMin;
-        max = *typedMax;
-      }
-      return std::make_unique<dwio::common::DoubleColumnStatistics>(
-          numValues,
-          hasNull,
-          std::nullopt,
-          std::nullopt,
-          min,
-          max,
-          std::nullopt);
-    }
-    case TypeKind::DOUBLE: {
-      std::optional<double> min;
-      std::optional<double> max;
-      if (bounds.has_value()) {
-        const auto* typedMin = std::get_if<double>(&bounds->first);
-        const auto* typedMax = std::get_if<double>(&bounds->second);
-        if (typedMin == nullptr || typedMax == nullptr) {
-          return nullptr;
-        }
-        NIMBLE_CHECK_FILE(
-            !std::isnan(*typedMin) && !std::isnan(*typedMax),
-            "Chunk bounds must not be NaN.");
-        NIMBLE_CHECK_FILE_LE(
-            *typedMin, *typedMax, "Chunk minimum must not exceed maximum.");
-        min = *typedMin;
-        max = *typedMax;
-      }
-      return std::make_unique<dwio::common::DoubleColumnStatistics>(
-          numValues,
-          hasNull,
-          std::nullopt,
-          std::nullopt,
-          min,
-          max,
-          std::nullopt);
-    }
-    case TypeKind::BOOLEAN: {
-      std::optional<uint64_t> trueCount;
-      if (bounds.has_value()) {
-        const auto* min = std::get_if<bool>(&bounds->first);
-        const auto* max = std::get_if<bool>(&bounds->second);
-        if (min == nullptr || max == nullptr) {
-          return nullptr;
-        }
-        if (!*max) {
-          trueCount = 0;
-        } else if (*min && numValues.has_value()) {
-          trueCount = *numValues;
-        }
-      }
-      return std::make_unique<dwio::common::BooleanColumnStatistics>(
-          numValues, hasNull, std::nullopt, std::nullopt, trueCount);
-    }
-    case TypeKind::VARCHAR: {
-      std::optional<std::string> min;
-      std::optional<std::string> max;
-      if (bounds.has_value()) {
-        const auto* typedMin = std::get_if<std::string>(&bounds->first);
-        const auto* typedMax = std::get_if<std::string>(&bounds->second);
-        if (typedMin == nullptr || typedMax == nullptr) {
-          return nullptr;
-        }
-        NIMBLE_CHECK_FILE_LE(
-            *typedMin, *typedMax, "Chunk minimum must not exceed maximum.");
-        min = *typedMin;
-        max = *typedMax;
-      }
-      return std::make_unique<dwio::common::StringColumnStatistics>(
-          numValues,
-          hasNull,
-          std::nullopt,
-          std::nullopt,
-          std::move(min),
-          std::move(max),
-          std::nullopt);
-    }
-    case TypeKind::VARBINARY:
-    case TypeKind::TIMESTAMP:
-    case TypeKind::HUGEINT:
-    case TypeKind::ARRAY:
-    case TypeKind::MAP:
-    case TypeKind::ROW:
-    case TypeKind::UNKNOWN:
-    case TypeKind::FUNCTION:
-    case TypeKind::OPAQUE:
-    case TypeKind::INVALID:
-      return std::make_unique<dwio::common::ColumnStatistics>(
-          numValues, hasNull, std::nullopt, std::nullopt);
-  }
-  NIMBLE_UNREACHABLE("Unhandled TypeKind in toColumnStatistics.");
-}
-
-// Collects ranges that a filter proves cannot contain matching rows.
-void filterStreamByChunkStats(
-    const index::StreamIndex& streamIndex,
-    const common::Filter* filter,
-    const TypePtr& columnType,
-    uint32_t numStripeRows,
-    std::vector<RowRange>& ranges) {
-  const auto numStreamRows = streamIndex.rowCount();
-  if (numStreamRows < numStripeRows) {
-    // Top-level nulls may compact child streams. Their row coordinates cannot
-    // be mapped to stripe rows without decoding the root null stream.
-    return;
-  }
-  NIMBLE_CHECK_FILE_EQ(
-      numStreamRows, numStripeRows, "Chunk rows exceed the stripe row count.");
-  const auto [startChunk, endChunk] = streamIndex.chunkRange();
-  NIMBLE_CHECK_FILE_LE(
-      endChunk - startChunk,
-      numStripeRows,
-      "Chunk count exceeds stripe row count.");
-  uint32_t startRow{0};
-  for (uint32_t chunkIndex = startChunk; chunkIndex < endChunk; ++chunkIndex) {
-    const uint32_t endRow = streamIndex.chunkEndRow(chunkIndex);
-    NIMBLE_CHECK_FILE_GT(
-        endRow, startRow, "Chunk rows must be strictly increasing.");
-    auto stats = toColumnStatistics(
-        streamIndex, chunkIndex, endRow - startRow, columnType->kind());
-    if (stats != nullptr &&
-        !common::testFilter(
-            filter, stats.get(), endRow - startRow, columnType)) {
-      ranges.emplace_back(startRow, endRow);
-    }
-    startRow = endRow;
-  }
-}
-
-// Merges overlapping ranges from independently filtered columns.
-void mergeRowRanges(std::vector<RowRange>& ranges) {
-  if (ranges.empty()) {
-    return;
-  }
-  std::sort(ranges.begin(), ranges.end(), [](const auto& lhs, const auto& rhs) {
-    return lhs.startRow != rhs.startRow ? lhs.startRow < rhs.startRow
-                                        : lhs.endRow < rhs.endRow;
-  });
-  size_t outputIndex{0};
-  for (size_t inputIndex = 1; inputIndex < ranges.size(); ++inputIndex) {
-    if (ranges[inputIndex].startRow <= ranges[outputIndex].endRow) {
-      ranges[outputIndex].endRow =
-          std::max(ranges[outputIndex].endRow, ranges[inputIndex].endRow);
-    } else {
-      ranges[++outputIndex] = ranges[inputIndex];
-    }
-  }
-  ranges.resize(outputIndex + 1);
-}
-
 // Returns true when 'ranges' skip all rows in [0, numRows). The ranges are
 // sorted and merged, so only the first one needs checking.
 bool coversAllRows(const std::vector<RowRange>& ranges, uint32_t numRows) {
@@ -346,12 +134,322 @@ bool coversAllRows(const std::vector<RowRange>& ranges, uint32_t numRows) {
 
 namespace {
 
+// Returns whether flat-map key 'key' passes 'filter', parsed as a 'T' as the
+// column readers parse and test it.
+template <typename T>
+bool flatMapKeyPassesFilter(
+    const velox::common::Filter& filter,
+    std::string_view key) {
+  return velox::common::applyFilter(
+      filter, dwio::common::flatmap::parseKeyValue<T>(key).get());
+}
+
+// Returns whether flat-map key 'key', with keys of 'keyKind', passes 'filter'.
+// Returns true for key kinds the column readers do not read as map keys.
+bool flatMapKeyPassesFilter(
+    ScalarKind keyKind,
+    const velox::common::Filter& filter,
+    std::string_view key) {
+  switch (keyKind) {
+    case ScalarKind::Int8:
+      return flatMapKeyPassesFilter<int8_t>(filter, key);
+    case ScalarKind::Int16:
+      return flatMapKeyPassesFilter<int16_t>(filter, key);
+    case ScalarKind::Int32:
+      return flatMapKeyPassesFilter<int32_t>(filter, key);
+    case ScalarKind::Int64:
+      return flatMapKeyPassesFilter<int64_t>(filter, key);
+    case ScalarKind::String:
+    case ScalarKind::Binary:
+      return flatMapKeyPassesFilter<StringView>(filter, key);
+    default:
+      return true;
+  }
+}
+
+// Returns whether a scan with 'scanSpec' reads the elements of an array. One
+// that extracts only the sizes does not, unless 'deltaUpdateReadsElements' and
+// it applies a delta update, as the column readers decide.
+bool readsArrayElements(
+    const velox::common::ScanSpec* scanSpec,
+    bool deltaUpdateReadsElements) {
+  if (scanSpec == nullptr ||
+      scanSpec->extractionType() !=
+          velox::common::ScanSpec::ExtractionType::kSize) {
+    return true;
+  }
+  return deltaUpdateReadsElements && scanSpec->deltaUpdate() != nullptr;
+}
+
+// Returns whether a scan with 'scanSpec' reads the keys of a map. One that
+// extracts only the values does not, unless it applies a delta update.
+bool readsMapKeys(const velox::common::ScanSpec* scanSpec) {
+  if (scanSpec == nullptr || scanSpec->deltaUpdate() != nullptr) {
+    return true;
+  }
+  const auto extractionType = scanSpec->extractionType();
+  return extractionType == velox::common::ScanSpec::ExtractionType::kNone ||
+      extractionType == velox::common::ScanSpec::ExtractionType::kKeys;
+}
+
+// Returns whether a scan with 'scanSpec' reads the values of a map. One that
+// extracts only the keys or the sizes does not, unless it applies a delta
+// update.
+bool readsMapValues(const velox::common::ScanSpec* scanSpec) {
+  if (scanSpec == nullptr || scanSpec->deltaUpdate() != nullptr) {
+    return true;
+  }
+  const auto extractionType = scanSpec->extractionType();
+  return extractionType == velox::common::ScanSpec::ExtractionType::kNone ||
+      extractionType == velox::common::ScanSpec::ExtractionType::kValues;
+}
+
+// Appends to 'streamIds' the streams of 'type' that a scan with 'scanSpec'
+// reads, or every stream under 'type' if 'scanSpec' is null. Row children and
+// the keys of a flat map read as a struct are limited to the ones 'scanSpec'
+// reads from the file, and the children of arrays and maps to the ones the
+// scan does not extract away. Includes streams a stripe may lack,
+// such as flat-map keys absent from it, which load nothing. Stripe dictionary
+// streams are not included; PrefetchedStripe adds the ones a stripe uses.
+// Hybrid flat maps are skipped, so their streams are read on demand.
+void appendScanStreams(
+    const Type& type,
+    const velox::common::ScanSpec* scanSpec,
+    std::vector<uint32_t>& streamIds) {
+  // Returns whether 'scanSpec' reads its child 'name', and the child's spec.
+  const auto readChild = [&](const std::string& name)
+      -> std::pair<bool, const velox::common::ScanSpec*> {
+    if (scanSpec == nullptr) {
+      return {true, nullptr};
+    }
+    const auto* childSpec = scanSpec->childByName(name);
+    if (childSpec == nullptr || !childSpec->readFromFile()) {
+      return {false, nullptr};
+    }
+    return {true, childSpec};
+  };
+
+  // Returns the spec of the elements, keys or values of an array or map, or
+  // null, which reads every stream under them, if 'scanSpec' has none.
+  const auto containerChild =
+      [&](const char* name) -> const velox::common::ScanSpec* {
+    return scanSpec != nullptr ? scanSpec->childByName(name) : nullptr;
+  };
+  switch (type.kind()) {
+    case Kind::Scalar:
+      streamIds.push_back(type.asScalar().scalarDescriptor().offset());
+      return;
+    case Kind::TimestampMicroNano: {
+      const auto& timestamp = type.asTimestampMicroNano();
+      streamIds.push_back(timestamp.microsDescriptor().offset());
+      streamIds.push_back(timestamp.nanosDescriptor().offset());
+      return;
+    }
+    case Kind::Row: {
+      const auto& row = type.asRow();
+      streamIds.push_back(row.nullsDescriptor().offset());
+      for (size_t i = 0; i < row.childrenCount(); ++i) {
+        const auto [read, childSpec] = readChild(row.nameAt(i));
+        if (read) {
+          appendScanStreams(*row.childAt(i), childSpec, streamIds);
+        }
+      }
+      return;
+    }
+    case Kind::Array: {
+      const auto& array = type.asArray();
+      streamIds.push_back(array.lengthsDescriptor().offset());
+      if (readsArrayElements(scanSpec, /*deltaUpdateReadsElements=*/true)) {
+        appendScanStreams(
+            *array.elements(),
+            containerChild(velox::common::ScanSpec::kArrayElementsFieldName),
+            streamIds);
+      }
+      return;
+    }
+    case Kind::ArrayWithOffsets: {
+      const auto& array = type.asArrayWithOffsets();
+      streamIds.push_back(array.offsetsDescriptor().offset());
+      streamIds.push_back(array.lengthsDescriptor().offset());
+      if (readsArrayElements(scanSpec, /*deltaUpdateReadsElements=*/false)) {
+        appendScanStreams(
+            *array.elements(),
+            containerChild(velox::common::ScanSpec::kArrayElementsFieldName),
+            streamIds);
+      }
+      return;
+    }
+    case Kind::SlidingWindowArray: {
+      const auto& array = type.asSlidingWindowArray();
+      streamIds.push_back(array.offsetsDescriptor().offset());
+      streamIds.push_back(array.lengthsDescriptor().offset());
+      if (readsArrayElements(scanSpec, /*deltaUpdateReadsElements=*/true)) {
+        appendScanStreams(
+            *array.elements(),
+            containerChild(velox::common::ScanSpec::kArrayElementsFieldName),
+            streamIds);
+      }
+      return;
+    }
+    case Kind::Map: {
+      const auto& map = type.asMap();
+      streamIds.push_back(map.lengthsDescriptor().offset());
+      if (readsMapKeys(scanSpec)) {
+        appendScanStreams(
+            *map.keys(),
+            containerChild(velox::common::ScanSpec::kMapKeysFieldName),
+            streamIds);
+      }
+      if (readsMapValues(scanSpec)) {
+        appendScanStreams(
+            *map.values(),
+            containerChild(velox::common::ScanSpec::kMapValuesFieldName),
+            streamIds);
+      }
+      return;
+    }
+    case Kind::MapWithOffsets: {
+      const auto& map = type.asMapWithOffsets();
+      streamIds.push_back(map.offsetsDescriptor().offset());
+      streamIds.push_back(map.lengthsDescriptor().offset());
+      if (readsMapKeys(scanSpec)) {
+        appendScanStreams(
+            *map.keys(),
+            containerChild(velox::common::ScanSpec::kMapKeysFieldName),
+            streamIds);
+      }
+      if (readsMapValues(scanSpec)) {
+        appendScanStreams(
+            *map.values(),
+            containerChild(velox::common::ScanSpec::kMapValuesFieldName),
+            streamIds);
+      }
+      return;
+    }
+    case Kind::FlatMap: {
+      const auto& flatMap = type.asFlatMap();
+      streamIds.push_back(flatMap.nullsDescriptor().offset());
+      // A flat map read as a struct has a spec child per selected key. One
+      // read as a map reads the keys that pass the filter on its 'keys'
+      // child, or every key without one, each with its 'values' child.
+      const bool asStruct =
+          scanSpec != nullptr && scanSpec->isFlatMapAsStruct();
+      const velox::common::Filter* keysFilter = nullptr;
+      const velox::common::ScanSpec* valuesSpec = nullptr;
+      if (scanSpec != nullptr && !asStruct) {
+        if (const auto* keysSpec =
+                containerChild(velox::common::ScanSpec::kMapKeysFieldName)) {
+          keysFilter = keysSpec->filter();
+        }
+        valuesSpec =
+            containerChild(velox::common::ScanSpec::kMapValuesFieldName);
+      }
+      // An empty flat map has one child with an empty name, which carries the
+      // schema and has no key.
+      if (flatMap.childrenCount() == 1 && flatMap.nameAt(0).empty()) {
+        return;
+      }
+      for (size_t i = 0; i < flatMap.childrenCount(); ++i) {
+        const velox::common::ScanSpec* keySpec = valuesSpec;
+        if (asStruct) {
+          const auto [read, childSpec] = readChild(flatMap.nameAt(i));
+          if (!read) {
+            continue;
+          }
+          keySpec = childSpec;
+        } else if (
+            keysFilter != nullptr &&
+            !flatMapKeyPassesFilter(
+                flatMap.keyScalarKind(), *keysFilter, flatMap.nameAt(i))) {
+          continue;
+        }
+        streamIds.push_back(flatMap.inMapDescriptorAt(i).offset());
+        appendScanStreams(*flatMap.childAt(i), keySpec, streamIds);
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+// Reads one stripe's streams ahead of the row reader. Only the IO moves off
+// the reader thread: the reader still builds the stripe's column readers and
+// decodes, taking the streams from the loaded unit. The unit loader decides
+// when each unit loads and how many stay loaded.
+class SelectiveNimbleUnit : public dwio::common::LoadUnit {
+ public:
+  SelectiveNimbleUnit(
+      std::shared_ptr<ReaderBase> readerBase,
+      uint32_t stripe,
+      std::shared_ptr<const std::vector<uint32_t>> streamIds)
+      : readerBase_{std::move(readerBase)},
+        stripe_{stripe},
+        streamIds_{std::move(streamIds)} {}
+
+  void load() override {
+    // The PrefetchedStripe keeps the metadata from here on.
+    auto stripeIdentifier = std::move(this->stripeIdentifier());
+    stripeIdentifier_.reset();
+    prefetchedStripe_ = PrefetchedStripe::load(
+        readerBase_, std::move(stripeIdentifier), *streamIds_);
+  }
+
+  void unload() override {
+    prefetchedStripe_.reset();
+    stripeIdentifier_.reset();
+  }
+
+  uint64_t getNumRows() override {
+    return readerBase_->tablet().stripeRowCount(stripe_);
+  }
+
+  uint64_t getIoSize() override {
+    if (!ioSize_.has_value()) {
+      ioSize_ = PrefetchedStripe::ioSize(
+          *readerBase_, stripeIdentifier(), *streamIds_);
+    }
+    return ioSize_.value();
+  }
+
+  // Returns the streams load() read, or nullptr if it read none.
+  const std::shared_ptr<PrefetchedStripe>& prefetchedStripe() const {
+    return prefetchedStripe_;
+  }
+
+ private:
+  // Returns the stripe's metadata, loaded on first use so that getIoSize()
+  // and load() read it once.
+  StripeIdentifier& stripeIdentifier() {
+    if (!stripeIdentifier_.has_value()) {
+      stripeIdentifier_ = readerBase_->tablet().stripeIdentifier(stripe_);
+    }
+    return stripeIdentifier_.value();
+  }
+
+  // The file's reader, shared with the row reader.
+  const std::shared_ptr<ReaderBase> readerBase_;
+  // The stripe this unit reads.
+  const uint32_t stripe_;
+  // The streams to read; the same for every unit of a row reader.
+  const std::shared_ptr<const std::vector<uint32_t>> streamIds_;
+  // Cached so that every getIoSize() call returns the reserved size.
+  std::optional<uint64_t> ioSize_;
+  // Held from getIoSize() until load() hands it to the PrefetchedStripe or
+  // unload() drops it.
+  std::optional<StripeIdentifier> stripeIdentifier_;
+  // The streams load() read, until unload().
+  std::shared_ptr<PrefetchedStripe> prefetchedStripe_;
+};
+
 class SelectiveNimbleRowReader : public dwio::common::RowReader {
  public:
   SelectiveNimbleRowReader(
       const std::shared_ptr<ReaderBase>& readerBase,
       const dwio::common::RowReaderOptions& options)
-      : lazyIoColumns_{computeLazyIoColumns(options)},
+      : lazyIoColumns_{computeLazyIoColumns(
+            options,
+            readerBase->scanSpec().get())},
         readerBase_{readerBase},
         options_{options},
         encodingFactory_(
@@ -369,6 +467,7 @@ class SelectiveNimbleRowReader : public dwio::common::RowReader {
     // startStripe_ and endStripe_.
     initSplitRowRange();
     initIndexBounds();
+    unitLoader_ = createUnitLoader();
     if (options.eagerFirstStripeLoad()) {
       nextRowNumber();
     }
@@ -405,6 +504,15 @@ class SelectiveNimbleRowReader : public dwio::common::RowReader {
   // Loads the current stripe by initializing streams and column readers.
   // Also calls setStripeRowRange() to apply rowRange_.
   void loadCurrentStripe();
+
+  // Returns a unit loader over the stripes to read, or nullptr to read each
+  // stripe on demand. Needs options_.unitLoaderFactory(), at least two stripes
+  // and an input that is not preloaded. Called once the stripe range is final.
+  std::unique_ptr<dwio::common::UnitLoader> createUnitLoader();
+
+  // Returns the current stripe's unit, loaded. Starts loading the units after
+  // it, as the unit loader allows.
+  SelectiveNimbleUnit& loadedUnit();
 
   // Narrows reading to options_.splitRowRange(), if set.
   void initSplitRowRange();
@@ -472,7 +580,8 @@ class SelectiveNimbleRowReader : public dwio::common::RowReader {
   // spec and remaining filter columns. Returns a const set used for the
   // lifetime of this reader.
   static folly::F14FastSet<std::string> computeLazyIoColumns(
-      const dwio::common::RowReaderOptions& options);
+      const dwio::common::RowReaderOptions& options,
+      velox::common::ScanSpec* scanSpec);
 
   // Precomputed set of top-level column names that should use lazy I/O.
   // Const after construction — computed once per split.
@@ -481,7 +590,7 @@ class SelectiveNimbleRowReader : public dwio::common::RowReader {
   const std::shared_ptr<ReaderBase> readerBase_;
   const dwio::common::RowReaderOptions options_;
   const std::unique_ptr<const EncodingFactory> encodingFactory_;
-  StripeStreams streams_;
+  FileStripeStreams streams_;
   std::vector<int64_t> stripeRowOffsets_;
   // The inclusive lower bound of the stripe range to read.
   int32_t startStripe_{};
@@ -511,6 +620,16 @@ class SelectiveNimbleRowReader : public dwio::common::RowReader {
 
   std::unique_ptr<dwio::common::SelectiveColumnReader> columnReader_;
   dwio::common::SplitStats splitStats_{dwio::common::FileFormat::NIMBLE};
+
+  // The first stripe of 'unitLoader_'. Unit i is stripe unitLoaderStartStripe_
+  // + i.
+  int32_t unitLoaderStartStripe_{0};
+  // Units owned by 'unitLoader_', in stripe order.
+  std::vector<SelectiveNimbleUnit*> units_;
+  // The unit last returned by loadedUnit().
+  std::optional<uint32_t> currentUnit_;
+  // Reads stripes ahead of the reader. Null without a unit loader factory.
+  std::unique_ptr<dwio::common::UnitLoader> unitLoader_;
   std::unique_ptr<RowSizeTracker> rowSizeTracker_;
 
   // Sorted, non-overlapping row ranges to skip in the current stripe.
@@ -613,6 +732,9 @@ uint64_t SelectiveNimbleRowReader::next(
     return 0;
   }
   columnReader_->setCurrentRowNumber(nextRowNumber());
+  if (unitLoader_ != nullptr) {
+    unitLoader_->onRead(currentUnit_.value(), rowInCurrentStripe_, rowsToRead);
+  }
   if (options_.rowNumberColumnInfo().has_value()) {
     readWithRowNumber(
         columnReader_, options_, nextRowNumber(), rowsToRead, mutation, result);
@@ -635,6 +757,9 @@ void SelectiveNimbleRowReader::updateRuntimeStats(
   stats.chunkSkippedRows += chunkSkippedRows_;
   stats.processedRows += processedRows_;
   stats.mergeFrom(splitStats_);
+  if (unitLoader_ != nullptr) {
+    stats.unitLoaderStats.merge(unitLoader_->stats());
+  }
 }
 
 void SelectiveNimbleRowReader::resetFilterCaches() {
@@ -658,7 +783,7 @@ void SelectiveNimbleRowReader::computeSkipRowRanges() {
       streams_.stripeIndex(),
       currentStripe_,
       "Chunk statistics must come from the current stripe.");
-  auto* scanSpec = options_.scanSpec().get();
+  auto* scanSpec = readerBase_->scanSpec().get();
   if (scanSpec == nullptr) {
     return;
   }
@@ -668,6 +793,8 @@ void SelectiveNimbleRowReader::computeSkipRowRanges() {
   const auto& rootRowType = rootType->type()->asRow();
   const auto numStripeRows =
       readerBase_->tablet().stripeRowCount(currentStripe_);
+
+  uint64_t numChunkBoundReads{0};
 
   // Visits the scan spec's children because a file can have hundreds of columns
   // and a scan usually filters a few. Uses stableChildren() because the
@@ -691,14 +818,19 @@ void SelectiveNimbleRowReader::computeSkipRowRanges() {
     if (streamIndex == nullptr) {
       continue;
     }
-    filterStreamByChunkStats(
+    numChunkBoundReads += ChunkPruner::addPrunedRanges(
         *streamIndex,
         filter,
         rootType->childAt(*fileColumn)->type(),
         numStripeRows,
         skipRanges_);
   }
-  mergeRowRanges(skipRanges_);
+  if (numChunkBoundReads > 0) {
+    addThreadLocalRuntimeStat(
+        kNumChunkStatsBoundReads,
+        velox::RuntimeCounter(static_cast<int64_t>(numChunkBoundReads)));
+  }
+  ChunkPruner::mergeRanges(skipRanges_);
 }
 
 void SelectiveNimbleRowReader::advancePastSkipRanges(int64_t numStripeRows) {
@@ -764,7 +896,7 @@ void SelectiveNimbleRowReader::computeStatsBasedRowSize() const {
     return;
   }
   auto totalLogicalSize =
-      sumProjectedLogicalSize(*readerBase_, *options_.scanSpec());
+      sumProjectedLogicalSize(*readerBase_, *readerBase_->scanSpec());
   auto totalRows = readerBase_->tablet().tabletRowCount();
   if (totalRows > 0) {
     statsBasedRowSize_ = std::max<size_t>(1, totalLogicalSize / totalRows);
@@ -834,12 +966,12 @@ void SelectiveNimbleRowReader::initReadRange() {
 // filter, and is projected in the output. Returns empty set when lazy I/O is
 // disabled.
 folly::F14FastSet<std::string> SelectiveNimbleRowReader::computeLazyIoColumns(
-    const dwio::common::RowReaderOptions& options) {
+    const dwio::common::RowReaderOptions& options,
+    velox::common::ScanSpec* scanSpec) {
   folly::F14FastSet<std::string> lazyIoColumns;
   if (!options.lazyColumnIo()) {
     return lazyIoColumns;
   }
-  auto* scanSpec = options.scanSpec().get();
   VELOX_CHECK_NOT_NULL(scanSpec);
   const auto& remainingFilterColumns = options.remainingFilterColumns();
   const auto stableChildren = scanSpec->stableChildren();
@@ -866,6 +998,18 @@ void SelectiveNimbleRowReader::loadCurrentStripe() {
   addThreadLocalRuntimeStat(kNumStripeLoads, velox::RuntimeCounter(1));
 
   streams_.setStripe(currentStripe_);
+
+  std::shared_ptr<PrefetchedStripe> prefetchedStripe;
+  // Streams taken from 'prefetchedStripe' before this load, when the reader
+  // loads the same stripe again.
+  uint32_t numStreamsTakenBefore{0};
+  if (unitLoader_ != nullptr) {
+    prefetchedStripe = loadedUnit().prefetchedStripe();
+    if (prefetchedStripe != nullptr) {
+      numStreamsTakenBefore = prefetchedStripe->numStreamsTaken();
+      streams_.setPrefetchedStripe(prefetchedStripe);
+    }
+  }
   NimbleParams params(
       *readerBase_->pool(),
       splitStats_,
@@ -878,19 +1022,93 @@ void SelectiveNimbleRowReader::loadCurrentStripe() {
       lazyIoColumns_.empty() ? nullptr : &lazyIoColumns_,
       /*lazyColumnIo=*/false,
       /*dictionaryAwareReads=*/options_.nimbleDictionaryAwareReads(),
-      /*scanFastPath=*/options_.nimbleScanFastPath());
+      /*scanFastPath=*/options_.nimbleScanFastPath(),
+      /*flatMapKeyNodePool=*/nullptr,
+      /*generateLazyChildren=*/true,
+      /*deferredDecoding=*/options_.nimbleDeferredDecoding());
 
   columnReader_ = buildColumnReader(
       options_.requestedType() ? options_.requestedType()
                                : readerBase_->fileSchema(),
       readerBase_->fileSchemaWithId(),
       params,
-      *options_.scanSpec(),
+      *readerBase_->scanSpec(),
       true);
   rowSizeTracker_->finalizeProjection();
   columnReader_->setIsTopLevel();
+  if (prefetchedStripe != nullptr) {
+    addThreadLocalRuntimeStat(
+        kNumPrefetchedStreams,
+        velox::RuntimeCounter(
+            prefetchedStripe->numStreamsTaken() - numStreamsTakenBefore));
+  }
   streams_.load();
   setStripeRowRange();
+}
+
+std::unique_ptr<dwio::common::UnitLoader>
+SelectiveNimbleRowReader::createUnitLoader() {
+  const auto& unitLoaderFactory = options_.unitLoaderFactory();
+
+  // A preloaded file is already in memory, so there is nothing to read ahead.
+  if (unitLoaderFactory == nullptr || endStripe_ - startStripe_ < 2 ||
+      readerBase_->input().preloaded()) {
+    return nullptr;
+  }
+
+  // Every unit reads the streams the scan selects in the file schema, so a
+  // stripe's read-ahead covers streams that earlier stripes lack, such as
+  // flat-map keys, and the first stripe is read ahead too. The root's
+  // children are matched by the names in the file schema, which the scan spec
+  // uses. Lazy-IO columns are read through their own input.
+  std::vector<uint32_t> streamIds;
+  const auto& root = readerBase_->nimbleSchema()->asRow();
+  const auto& fileSchema = readerBase_->fileSchema();
+  const auto& scanSpec = readerBase_->scanSpec();
+  streamIds.push_back(root.nullsDescriptor().offset());
+  for (size_t i = 0; i < root.childrenCount(); ++i) {
+    const auto& name = fileSchema->nameOf(i);
+    const auto* childSpec =
+        scanSpec != nullptr ? scanSpec->childByName(name) : nullptr;
+    if (childSpec == nullptr || !childSpec->readFromFile() ||
+        lazyIoColumns_.contains(name)) {
+      continue;
+    }
+    appendScanStreams(*root.childAt(i), childSpec, streamIds);
+  }
+  std::sort(streamIds.begin(), streamIds.end());
+  streamIds.erase(
+      std::unique(streamIds.begin(), streamIds.end()), streamIds.end());
+  const auto sharedStreamIds =
+      std::make_shared<const std::vector<uint32_t>>(std::move(streamIds));
+
+  unitLoaderStartStripe_ = startStripe_;
+  std::vector<std::unique_ptr<dwio::common::LoadUnit>> units;
+  units.reserve(endStripe_ - startStripe_);
+  units_.reserve(endStripe_ - startStripe_);
+  for (auto stripe = startStripe_; stripe < endStripe_; ++stripe) {
+    auto unit = std::make_unique<SelectiveNimbleUnit>(
+        readerBase_, static_cast<uint32_t>(stripe), sharedStreamIds);
+    units_.push_back(unit.get());
+    units.push_back(std::move(unit));
+  }
+  return unitLoaderFactory->create(std::move(units), /*rowsToSkip=*/0);
+}
+
+SelectiveNimbleUnit& SelectiveNimbleRowReader::loadedUnit() {
+  const auto unit =
+      static_cast<uint32_t>(currentStripe_ - unitLoaderStartStripe_);
+
+  // Stripes skipped by random skip or chunk statistics are seeks, including
+  // skipped leading stripes.
+  const auto expectedUnit =
+      currentUnit_.has_value() ? currentUnit_.value() + 1 : 0;
+  if (unit != expectedUnit) {
+    unitLoader_->onSeek(unit, /*rowOffsetInUnit=*/0);
+  }
+  currentUnit_ = unit;
+  unitLoader_->getLoadedUnit(unit);
+  return *units_[unit];
 }
 
 bool SelectiveNimbleRowReader::hasRowRange() const {
@@ -955,7 +1173,7 @@ void SelectiveNimbleRowReader::initIndexBounds() {
       indexColumns,
       sortOrders,
       readerBase_->fileSchema(),
-      *options_.scanSpec(),
+      *readerBase_->scanSpec(),
       readerBase_->pool());
 
   if (!result.has_value()) {
@@ -963,7 +1181,7 @@ void SelectiveNimbleRowReader::initIndexBounds() {
   }
 
   filtersToRestore_ = std::move(result->removedFilters);
-  options_.scanSpec()->resetCachedValues(/*doReorder=*/false);
+  readerBase_->scanSpec()->resetCachedValues(/*doReorder=*/false);
 
   clusterIndex_ = clusterIndex;
 
@@ -1054,13 +1272,13 @@ void SelectiveNimbleRowReader::restoreFilters() {
       filtersToRestore_.empty() || clusterIndex_ != nullptr,
       "filtersToRestore_ should only be set when index bounds are used");
   for (auto& [columnName, filter] : filtersToRestore_) {
-    auto* childSpec = options_.scanSpec()->childByName(columnName);
+    auto* childSpec = readerBase_->scanSpec()->childByName(columnName);
     if (childSpec != nullptr) {
       childSpec->setFilter(std::move(filter));
     }
   }
   filtersToRestore_.clear();
-  options_.scanSpec()->resetCachedValues(/*doReorder=*/false);
+  readerBase_->scanSpec()->resetCachedValues(/*doReorder=*/false);
 }
 
 void SelectiveNimbleRowReader::setAtEnd() {
@@ -1110,14 +1328,10 @@ class SelectiveNimbleReader : public dwio::common::Reader {
   SelectiveNimbleReader(
       std::unique_ptr<dwio::common::BufferedInput> input,
       const dwio::common::ReaderOptions& options)
-      : SelectiveNimbleReader(
-            ReaderBase::create(std::move(input), options),
-            options) {}
+      : SelectiveNimbleReader(ReaderBase::create(std::move(input), options)) {}
 
-  SelectiveNimbleReader(
-      std::shared_ptr<ReaderBase> readerBase,
-      const dwio::common::ReaderOptions& options)
-      : readerBase_(std::move(readerBase)), options_(options) {
+  explicit SelectiveNimbleReader(std::shared_ptr<ReaderBase> readerBase)
+      : readerBase_(std::move(readerBase)) {
     NIMBLE_USER_CHECK_NOT_NULL(readerBase_, "readerBase must not be null");
     detail::initHook();
   }
@@ -1143,7 +1357,6 @@ class SelectiveNimbleReader : public dwio::common::Reader {
       const dwio::common::RowReaderOptions& options) const;
 
   const std::shared_ptr<ReaderBase> readerBase_;
-  const dwio::common::ReaderOptions options_;
 };
 
 std::optional<uint64_t> SelectiveNimbleReader::numberOfRows() const {
@@ -1198,7 +1411,7 @@ void SelectiveNimbleReader::validateOmittedKeyColumnStorageAccess(
 
   const auto outputType = options.requestedType() ? options.requestedType()
                                                   : readerBase_->fileSchema();
-  const auto* scanSpec = options.scanSpec().get();
+  const auto* scanSpec = readerBase_->scanSpec().get();
   for (const auto& column :
        properties.clusterIndexKeyColumnsWithOmittedStorage()) {
     NIMBLE_USER_CHECK(
@@ -1230,15 +1443,13 @@ SelectiveNimbleReaderFactory::createReader(
   const auto cachedTablet = tabletReaderCache_->get(
       input->getReadFile(), TabletReader::configureOptions(options));
   return std::make_unique<SelectiveNimbleReader>(
-      ReaderBase::create(std::move(input), cachedTablet, options), options);
+      ReaderBase::create(std::move(input), cachedTablet, options));
 }
 
 std::unique_ptr<dwio::common::Reader>
 SelectiveNimbleReaderFactory::createReader(
-    std::shared_ptr<ReaderBase> readerBase,
-    const dwio::common::ReaderOptions& options) {
-  return std::make_unique<SelectiveNimbleReader>(
-      std::move(readerBase), options);
+    std::shared_ptr<ReaderBase> readerBase) {
+  return std::make_unique<SelectiveNimbleReader>(std::move(readerBase));
 }
 
 } // namespace facebook::nimble

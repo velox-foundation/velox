@@ -32,6 +32,8 @@
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <glog/logging.h>
 
+#include "velox/common/base/ConcurrentRuntimeStatWriter.h"
+#include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/caching/FileHandle.h"
 #include "velox/common/caching/FileIds.h"
@@ -41,6 +43,7 @@
 #include "velox/common/memory/MallocAllocator.h"
 #include "velox/dwio/common/CachedBufferedInput.h"
 #include "velox/dwio/common/DirectBufferedInput.h"
+#include "velox/dwio/common/ParallelUnitLoader.h"
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/TypeUtils.h"
 #include "velox/dwio/nimble/common/Buffer.h"
@@ -263,14 +266,15 @@ class SelectiveNimbleReaderTest
       bool lazyColumnIo = false,
       std::shared_ptr<const ExternalDictionaryResolver>
           externalDictionaryResolver = nullptr,
-      bool dictionaryAwareReads = false) {
+      bool dictionaryAwareReads = false,
+      std::shared_ptr<dwio::common::UnitLoaderFactory> unitLoaderFactory =
+          nullptr) {
     auto readFile = std::make_shared<InMemoryReadFile>(file);
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-    dwio::common::ReaderOptions options(pool());
+    dwio::common::ReaderOptions options(pool(), scanSpec);
     options.setDataIoStats(dataIoStats_);
     options.setMetadataIoStats(metadataIoStats_);
-    options.setScanSpec(scanSpec);
     options.setPinMetadata(GetParam().pinMetadata);
     options.setCacheMetadata(GetParam().enableCache);
     options.setFilePreloadThreshold(0);
@@ -321,13 +325,34 @@ class SelectiveNimbleReaderTest
     dwio::common::typeutils::checkTypeCompatibility(
         *readers.reader->rowType(), *type);
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(type);
     rowOptions.setPreserveFlatMapsInMemory(preserveFlatMapsInMemory);
     rowOptions.setLazyColumnIo(lazyColumnIo);
     rowOptions.setNimbleDictionaryAwareReads(dictionaryAwareReads);
+    rowOptions.setUnitLoaderFactory(std::move(unitLoaderFactory));
     readers.rowReader = readers.reader->createRowReader(rowOptions);
     return readers;
+  }
+
+  // Returns 'numStripes' stripes of 100 rows: c0 is the row number and c1 a
+  // string derived from it.
+  std::vector<VectorPtr> makePrefetchTestStripes(int numStripes) {
+    constexpr vector_size_t kStripeRows{100};
+    std::vector<VectorPtr> stripes;
+    for (int stripe = 0; stripe < numStripes; ++stripe) {
+      const int64_t firstRow{stripe * kStripeRows};
+      stripes.push_back(makeRowVector({
+          makeFlatVector<int64_t>(
+              kStripeRows, [&](auto row) { return firstRow + row; }),
+          makeFlatVector<StringView>(
+              kStripeRows,
+              [&](auto row) {
+                return StringView::makeInline(
+                    fmt::format("value{}", firstRow + row));
+              }),
+      }));
+    }
+    return stripes;
   }
 
   Readers makeReaders(
@@ -898,7 +923,7 @@ class SelectiveNimbleReaderTest
         converted, filter, readSizes, maxArrayElementsCount, filterAfterRead);
   }
 
-  void checkSlidingWindowMap(
+  void checkMapWithOffsets(
       const std::vector<std::optional<
           std::vector<std::pair<int64_t, std::optional<int64_t>>>>>& data,
       const std::vector<bool>& rowFilter,
@@ -1012,7 +1037,7 @@ class SelectiveNimbleReaderTest
     ASSERT_EQ(readers.rowReader->next(1, result), 0);
   }
 
-  void checkSlidingWindowMap(
+  void checkMapWithOffsets(
       std::initializer_list<NullableMapData> data,
       const std::vector<bool>& rowFilter,
       const common::Filter* keyFilter,
@@ -1025,7 +1050,7 @@ class SelectiveNimbleReaderTest
     for (const auto& item : data) {
       converted.push_back(item);
     }
-    checkSlidingWindowMap(
+    checkMapWithOffsets(
         converted, rowFilter, keyFilter, readSizes, filterAfterRead);
   }
 
@@ -1085,6 +1110,680 @@ TEST_P(SelectiveNimbleReaderTest, currentStripe) {
   EXPECT_EQ(readers.rowReader->currentStripe(), 0u);
 }
 
+// Counts the unit loader events of a ParallelUnitLoaderFactory.
+struct PrefetchEvents {
+  // Units scheduled to load ahead of the reader.
+  std::atomic_int numScheduled{0};
+  // Waits for a prefetched unit, ready or not.
+  std::atomic_int numWaits{0};
+  // Prefetches the budget rejected, so that their units load in the
+  // foreground.
+  std::atomic_int numRejected{0};
+  // The IO bytes reserved for prefetched units. Counted by factories from
+  // makeBudgetedFactory() only.
+  std::atomic<uint64_t> bytesReserved{0};
+
+  // Returns a factory without a prefetch budget, which reads ahead one unit.
+  std::shared_ptr<dwio::common::UnitLoaderFactory> makeFactory(
+      folly::Executor* executor) {
+    return std::make_shared<dwio::common::ParallelUnitLoaderFactory>(
+        executor,
+        /*maxConcurrentLoads=*/2,
+        dwio::common::ParallelUnitLoaderOptions{
+            .metricCallback = metricCallback()});
+  }
+
+  // Returns a factory with a prefetch budget of 'maxPrefetchBytes', which
+  // reports the IO bytes of each unit it admits.
+  std::shared_ptr<dwio::common::UnitLoaderFactory> makeBudgetedFactory(
+      folly::Executor* executor,
+      uint64_t maxPrefetchBytes) {
+    return std::make_shared<dwio::common::ParallelUnitLoaderFactory>(
+        executor,
+        /*maxConcurrentLoads=*/2,
+        dwio::common::ParallelUnitLoaderOptions{
+            .maxPrefetchLoads = 16,
+            .maxPrefetchBytes = maxPrefetchBytes,
+            .metricCallback = metricCallback()});
+  }
+
+ private:
+  std::function<void(dwio::common::UnitLoader::Event, uint64_t)>
+  metricCallback() {
+    return [this](auto event, auto value) {
+      using Event = dwio::common::UnitLoader::Event;
+      if (event == Event::kPrefetchScheduled) {
+        ++numScheduled;
+      } else if (
+          event == Event::kPrefetchReady || event == Event::kPrefetchNotReady) {
+        ++numWaits;
+      } else if (event == Event::kPrefetchRejected) {
+        ++numRejected;
+      } else if (event == Event::kBytesReserved) {
+        bytesReserved += value;
+      }
+    };
+  }
+};
+
+// Returns the streams the reader took from load units.
+int64_t numPrefetchedStreams(const ConcurrentRuntimeStatWriter& statWriter) {
+  const auto stats = statWriter.runtimeStats();
+  const auto it = stats.find(std::string(kNumPrefetchedStreams));
+  return it == stats.end() ? 0 : it->second.sum;
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchMatchesOnDemand) {
+  constexpr int kNumStripes{4};
+  const auto stripes = makePrefetchTestStripes(kNumStripes);
+  const auto file = test::createNimbleFile(*rootPool(), stripes);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintRange>(50, 349, /*nullAllowed=*/false));
+  auto filter = [&](auto row) { return row >= 50 && row <= 349; };
+
+  for (const bool lazyColumnIo : {false, true}) {
+    SCOPED_TRACE(fmt::format("lazyColumnIo={}", lazyColumnIo));
+    {
+      SCOPED_TRACE("on demand");
+      ConcurrentRuntimeStatWriter statWriter;
+      RuntimeStatWriterScopeGuard guard(&statWriter);
+      auto readers = makeReaders(
+          input,
+          file,
+          scanSpec,
+          /*preserveFlatMapsInMemory=*/false,
+          lazyColumnIo);
+      validate(*input, *readers.rowReader, 37, filter);
+      EXPECT_EQ(numPrefetchedStreams(statWriter), 0);
+    }
+    {
+      SCOPED_TRACE("prefetch");
+      ConcurrentRuntimeStatWriter statWriter;
+      RuntimeStatWriterScopeGuard guard(&statWriter);
+      PrefetchEvents events;
+      auto readers = makeReaders(
+          input,
+          file,
+          scanSpec,
+          /*preserveFlatMapsInMemory=*/false,
+          lazyColumnIo,
+          /*externalDictionaryResolver=*/nullptr,
+          /*dictionaryAwareReads=*/false,
+          events.makeFactory(ioExecutor_.get()));
+      validate(*input, *readers.rowReader, 37, filter);
+
+      // The unit loader loads the first stripe in the foreground and reads
+      // each later one ahead. The reader takes every stripe's streams from its
+      // unit: c0 and c1, or only the filter column c0 when c1 is read lazily.
+      EXPECT_EQ(events.numScheduled, kNumStripes - 1);
+      EXPECT_EQ(events.numWaits, kNumStripes - 1);
+      EXPECT_EQ(
+          numPrefetchedStreams(statWriter),
+          kNumStripes * (lazyColumnIo ? 1 : 2));
+    }
+  }
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchKeyAbsentFromFirstStripe) {
+  // c1 is a flat map whose key 2 first appears in stripe 1. Every stripe's
+  // unit still reads key 2's streams ahead.
+  constexpr vector_size_t kStripeRows{100};
+  std::vector<VectorPtr> stripes;
+  for (int stripe = 0; stripe < 3; ++stripe) {
+    const int64_t firstRow{stripe * kStripeRows};
+    const int numKeys{stripe == 0 ? 1 : 2};
+    stripes.push_back(makeRowVector({
+        makeFlatVector<int64_t>(
+            kStripeRows, [&](auto row) { return firstRow + row; }),
+        makeMapVector<int32_t, int64_t>(
+            kStripeRows,
+            [&](auto /*row*/) { return numKeys; },
+            [&](auto i) { return 1 + i % numKeys; },
+            [&](auto i) { return firstRow * 10 + i; }),
+    }));
+  }
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c1", {}}};
+  const auto file = test::createNimbleFile(*rootPool(), stripes, writerOptions);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+
+  ConcurrentRuntimeStatWriter statWriter;
+  RuntimeStatWriterScopeGuard guard(&statWriter);
+  PrefetchEvents events;
+  auto readers = makeReaders(
+      input,
+      file,
+      scanSpec,
+      /*preserveFlatMapsInMemory=*/false,
+      /*lazyColumnIo=*/false,
+      /*externalDictionaryResolver=*/nullptr,
+      /*dictionaryAwareReads=*/false,
+      events.makeFactory(ioExecutor_.get()));
+  validate(*input, *readers.rowReader, 37, [](auto /*row*/) { return true; });
+
+  // A stripe has c0's values and the in-map and values streams of each of its
+  // keys: 3 streams in stripe 0 and 5 in stripes 1 and 2. The reader takes all
+  // of them, key 2's included, from the units. Reading ahead only the streams
+  // of the first stripe, as the reader once did, would leave key 2's 2
+  // streams per stripe to be read on demand.
+  EXPECT_EQ(events.numScheduled, 2);
+  EXPECT_EQ(numPrefetchedStreams(statWriter), 3 + 5 + 5);
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchFlatMapKeysFilter) {
+  // c1 is a flat map with keys 1 to 4 in every row of 3 stripes. A read of c1
+  // as a map whose keys filter keeps key 2 reads key 2 only, so its units read
+  // ahead fewer bytes than those of a read of every key.
+  constexpr vector_size_t kStripeRows{100};
+  static constexpr int kNumKeys{4};
+  std::vector<VectorPtr> stripes;
+  for (int stripe = 0; stripe < 3; ++stripe) {
+    const int64_t firstRow{stripe * kStripeRows};
+    stripes.push_back(makeRowVector({
+        makeFlatVector<int64_t>(
+            kStripeRows, [&](auto row) { return firstRow + row; }),
+        makeMapVector<int32_t, int64_t>(
+            kStripeRows,
+            [](auto /*row*/) { return kNumKeys; },
+            [](auto i) { return 1 + i % kNumKeys; },
+            [&](auto i) { return firstRow * kNumKeys + i; }),
+    }));
+  }
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c1", {}}};
+  const auto file = test::createNimbleFile(*rootPool(), stripes, writerOptions);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+
+  // Returns the bytes the units of a read with 'scanSpec' read ahead, after
+  // checking that the read returns 'expected'.
+  const auto bytesReadAhead =
+      [&](const std::shared_ptr<common::ScanSpec>& scanSpec,
+          const RowVectorPtr& expected) -> uint64_t {
+    PrefetchEvents events;
+    auto readers = makeReaders(
+        expected,
+        file,
+        scanSpec,
+        /*preserveFlatMapsInMemory=*/false,
+        /*lazyColumnIo=*/false,
+        /*externalDictionaryResolver=*/nullptr,
+        /*dictionaryAwareReads=*/false,
+        events.makeBudgetedFactory(
+            ioExecutor_.get(), /*maxPrefetchBytes=*/1ULL << 30));
+    validate(
+        *expected, *readers.rowReader, 37, [](auto /*row*/) { return true; });
+    EXPECT_EQ(events.numScheduled, 2);
+    return events.bytesReserved;
+  };
+
+  auto allKeysSpec = std::make_shared<common::ScanSpec>("root");
+  allKeysSpec->addAllChildFields(*input->type());
+  const auto allKeysBytes = bytesReadAhead(allKeysSpec, input);
+
+  auto keyTwoSpec = std::make_shared<common::ScanSpec>("root");
+  keyTwoSpec->addAllChildFields(*input->type());
+  keyTwoSpec->childByName("c1")
+      ->childByName(common::ScanSpec::kMapKeysFieldName)
+      ->setFilter(
+          std::make_unique<common::BigintRange>(2, 2, /*nullAllowed=*/false));
+  const auto numRows = input->size();
+  const auto keyTwo = makeRowVector({
+      input->childAt(0),
+      makeMapVector<int32_t, int64_t>(
+          numRows,
+          [](auto /*row*/) { return 1; },
+          [](auto /*i*/) { return 2; },
+          [](auto row) { return row * kNumKeys + 1; }),
+  });
+  const auto keyTwoBytes = bytesReadAhead(keyTwoSpec, keyTwo);
+
+  EXPECT_GT(keyTwoBytes, 0);
+  EXPECT_LT(keyTwoBytes, allKeysBytes);
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchArrayElementFields) {
+  // c0 is an array of row<a, b, c> in 3 stripes. A read that reads b and c as
+  // constants reads a's streams only, so its units read ahead fewer bytes than
+  // those of a read of every field.
+  constexpr vector_size_t kStripeRows{100};
+  constexpr vector_size_t kArraySize{2};
+  std::vector<VectorPtr> stripes;
+  for (int stripe = 0; stripe < 3; ++stripe) {
+    const int64_t firstElement{stripe * kStripeRows * kArraySize};
+    std::vector<vector_size_t> offsets(kStripeRows);
+    for (vector_size_t row = 0; row < kStripeRows; ++row) {
+      offsets[row] = row * kArraySize;
+    }
+    const auto makeField = [&](int64_t scale) {
+      return makeFlatVector<int64_t>(kStripeRows * kArraySize, [&](auto i) {
+        return (firstElement + i) * scale;
+      });
+    };
+    stripes.push_back(makeRowVector({makeArrayVector(
+        offsets,
+        makeRowVector(
+            {"a", "b", "c"}, {makeField(1), makeField(3), makeField(7)}))}));
+  }
+  const auto file = test::createNimbleFile(*rootPool(), stripes);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+
+  // Returns the bytes the units of a read with 'scanSpec' read ahead.
+  const auto bytesReadAhead =
+      [&](const std::shared_ptr<common::ScanSpec>& scanSpec) -> uint64_t {
+    PrefetchEvents events;
+    auto readers = makeReaders(
+        input,
+        file,
+        scanSpec,
+        /*preserveFlatMapsInMemory=*/false,
+        /*lazyColumnIo=*/false,
+        /*externalDictionaryResolver=*/nullptr,
+        /*dictionaryAwareReads=*/false,
+        events.makeBudgetedFactory(
+            ioExecutor_.get(), /*maxPrefetchBytes=*/1ULL << 30));
+    auto result = BaseVector::create(input->type(), 0, pool());
+    vector_size_t numRows{0};
+    while (readers.rowReader->next(37, result) > 0) {
+      numRows += result->size();
+    }
+    EXPECT_EQ(numRows, input->size());
+    EXPECT_EQ(events.numScheduled, 2);
+    return events.bytesReserved;
+  };
+
+  auto allFieldsSpec = std::make_shared<common::ScanSpec>("root");
+  allFieldsSpec->addAllChildFields(*input->type());
+  const auto allFieldsBytes = bytesReadAhead(allFieldsSpec);
+
+  auto fieldASpec = std::make_shared<common::ScanSpec>("root");
+  fieldASpec->addAllChildFields(*input->type());
+  auto* elementsSpec = fieldASpec->childByName("c0")->childByName(
+      common::ScanSpec::kArrayElementsFieldName);
+  for (const auto* field : {"b", "c"}) {
+    elementsSpec->childByName(field)->setConstantValue(
+        BaseVector::createNullConstant(BIGINT(), 1, pool()));
+  }
+  const auto fieldABytes = bytesReadAhead(fieldASpec);
+
+  EXPECT_GT(fieldABytes, 0);
+  EXPECT_LT(fieldABytes, allFieldsBytes);
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchFlatMapAsStruct) {
+  // c1 is a flat map with keys 1 to 3 in stripe 0 and 1 to 4 in stripes 1 and
+  // 2, read as a struct of keys 2 and 4. Each unit reads ahead the streams of
+  // those keys only, key 4's included in stripes that have it.
+  constexpr vector_size_t kStripeRows{100};
+  std::vector<VectorPtr> stripes;
+  for (int stripe = 0; stripe < 3; ++stripe) {
+    const int64_t firstRow{stripe * kStripeRows};
+    const int numKeys{stripe == 0 ? 3 : 4};
+    stripes.push_back(makeRowVector({
+        makeFlatVector<int64_t>(
+            kStripeRows, [&](auto row) { return firstRow + row; }),
+        makeMapVector<int32_t, int64_t>(
+            kStripeRows,
+            [&](auto /*row*/) { return numKeys; },
+            [&](auto i) { return 1 + i % numKeys; },
+            [&](auto i) { return firstRow * 10 + i; }),
+    }));
+  }
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c1", {}}};
+  const auto file = test::createNimbleFile(*rootPool(), stripes, writerOptions);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+  const auto outputType =
+      ROW({"c0", "c1"}, {BIGINT(), ROW({"2", "4"}, BIGINT())});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*outputType);
+  scanSpec->childByName("c1")->setFlatMapAsStruct(true);
+
+  ConcurrentRuntimeStatWriter statWriter;
+  RuntimeStatWriterScopeGuard guard(&statWriter);
+  PrefetchEvents events;
+  auto readers = makeReaders(
+      input,
+      file,
+      scanSpec,
+      /*preserveFlatMapsInMemory=*/false,
+      /*lazyColumnIo=*/false,
+      /*externalDictionaryResolver=*/nullptr,
+      /*dictionaryAwareReads=*/false,
+      events.makeFactory(ioExecutor_.get()));
+  auto result = BaseVector::create(outputType, 0, pool());
+  vector_size_t numRows{0};
+  while (readers.rowReader->next(37, result) > 0) {
+    numRows += result->size();
+  }
+  EXPECT_EQ(numRows, input->size());
+
+  // A stripe has c0's values and the in-map and values streams of each key
+  // the struct selects: key 2 in stripe 0, keys 2 and 4 in stripes 1 and 2.
+  EXPECT_EQ(events.numScheduled, 2);
+  EXPECT_EQ(numPrefetchedStreams(statWriter), 3 + 5 + 5);
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchRejectedLoadsInForeground) {
+  // A 1-byte prefetch budget rejects every prefetch, so each unit loads in the
+  // foreground when the reader reaches its stripe, and results still match.
+  constexpr int kNumStripes{4};
+  const auto stripes = makePrefetchTestStripes(kNumStripes);
+  const auto file = test::createNimbleFile(*rootPool(), stripes);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+
+  ConcurrentRuntimeStatWriter statWriter;
+  RuntimeStatWriterScopeGuard guard(&statWriter);
+  PrefetchEvents events;
+  auto readers = makeReaders(
+      input,
+      file,
+      scanSpec,
+      /*preserveFlatMapsInMemory=*/false,
+      /*lazyColumnIo=*/false,
+      /*externalDictionaryResolver=*/nullptr,
+      /*dictionaryAwareReads=*/false,
+      events.makeBudgetedFactory(ioExecutor_.get(), /*maxPrefetchBytes=*/1));
+  validate(*input, *readers.rowReader, 37, [](auto /*row*/) { return true; });
+
+  EXPECT_EQ(events.numScheduled, 0);
+  EXPECT_GT(events.numRejected, 0);
+  EXPECT_EQ(numPrefetchedStreams(statWriter), kNumStripes * 2);
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchExtraction) {
+  // c0 is an array and c1 a map, in 3 stripes. A scan that extracts only the
+  // array sizes, the map keys or the map values reads ahead fewer bytes than a
+  // scan of every stream, as the column readers skip the other children.
+  constexpr vector_size_t kStripeRows{100};
+  std::vector<VectorPtr> stripes;
+  for (int stripe = 0; stripe < 3; ++stripe) {
+    const int64_t first{stripe * kStripeRows * 4};
+    stripes.push_back(makeRowVector({
+        makeArrayVector<int64_t>(
+            kStripeRows,
+            [](auto /*row*/) { return 4; },
+            [&](auto i) { return first + i; }),
+        makeMapVector<int64_t, int64_t>(
+            kStripeRows,
+            [](auto /*row*/) { return 4; },
+            [&](auto i) { return first + i; },
+            [&](auto i) { return (first + i) * 7; }),
+    }));
+  }
+  const auto file = test::createNimbleFile(*rootPool(), stripes);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+
+  // Returns the bytes the units of a scan read ahead, with 'column' extracted
+  // as 'extractionType', or of every stream if 'column' is empty.
+  const auto bytesReadAhead =
+      [&](std::string_view column,
+          common::ScanSpec::ExtractionType extractionType) -> uint64_t {
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*input->type());
+    if (!column.empty()) {
+      scanSpec->childByName(std::string(column))
+          ->setExtractionType(extractionType);
+    }
+    PrefetchEvents events;
+    auto readers = makeReaders(
+        input,
+        file,
+        scanSpec,
+        /*preserveFlatMapsInMemory=*/false,
+        /*lazyColumnIo=*/false,
+        /*externalDictionaryResolver=*/nullptr,
+        /*dictionaryAwareReads=*/false,
+        events.makeBudgetedFactory(
+            ioExecutor_.get(), /*maxPrefetchBytes=*/1ULL << 30));
+    auto result = BaseVector::create(input->type(), 0, pool());
+    vector_size_t numRows{0};
+    while (readers.rowReader->next(37, result) > 0) {
+      numRows += result->size();
+    }
+    EXPECT_EQ(numRows, input->size());
+    EXPECT_EQ(events.numScheduled, 2);
+    return events.bytesReserved;
+  };
+
+  const auto allBytes =
+      bytesReadAhead("", common::ScanSpec::ExtractionType::kNone);
+  {
+    SCOPED_TRACE("array sizes");
+    EXPECT_LT(
+        bytesReadAhead("c0", common::ScanSpec::ExtractionType::kSize),
+        allBytes);
+  }
+  {
+    SCOPED_TRACE("map keys");
+    EXPECT_LT(
+        bytesReadAhead("c1", common::ScanSpec::ExtractionType::kKeys),
+        allBytes);
+  }
+  {
+    SCOPED_TRACE("map values");
+    EXPECT_LT(
+        bytesReadAhead("c1", common::ScanSpec::ExtractionType::kValues),
+        allBytes);
+  }
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchFlatMapValueFields) {
+  // c0 is a flat map of row<a, b, c> values, read as a map that reads b and c
+  // as constants. Its units read ahead fewer bytes than those of a read of
+  // every field.
+  constexpr vector_size_t kStripeRows{100};
+  constexpr vector_size_t kNumKeys{2};
+  std::vector<VectorPtr> stripes;
+  for (int stripe = 0; stripe < 3; ++stripe) {
+    const int64_t first{stripe * kStripeRows * kNumKeys};
+    std::vector<vector_size_t> offsets(kStripeRows);
+    for (vector_size_t row = 0; row < kStripeRows; ++row) {
+      offsets[row] = row * kNumKeys;
+    }
+    const auto makeField = [&](int64_t scale) {
+      return makeFlatVector<int64_t>(
+          kStripeRows * kNumKeys, [&](auto i) { return (first + i) * scale; });
+    };
+    stripes.push_back(makeRowVector({makeMapVector(
+        offsets,
+        makeFlatVector<int32_t>(
+            kStripeRows * kNumKeys, [](auto i) { return 1 + i % kNumKeys; }),
+        makeRowVector(
+            {"a", "b", "c"}, {makeField(1), makeField(3), makeField(7)}))}));
+  }
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c0", {}}};
+  const auto file = test::createNimbleFile(*rootPool(), stripes, writerOptions);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+
+  // Returns the bytes the units of a read with 'scanSpec' read ahead.
+  const auto bytesReadAhead =
+      [&](const std::shared_ptr<common::ScanSpec>& scanSpec) -> uint64_t {
+    PrefetchEvents events;
+    auto readers = makeReaders(
+        input,
+        file,
+        scanSpec,
+        /*preserveFlatMapsInMemory=*/false,
+        /*lazyColumnIo=*/false,
+        /*externalDictionaryResolver=*/nullptr,
+        /*dictionaryAwareReads=*/false,
+        events.makeBudgetedFactory(
+            ioExecutor_.get(), /*maxPrefetchBytes=*/1ULL << 30));
+    auto result = BaseVector::create(input->type(), 0, pool());
+    vector_size_t numRows{0};
+    while (readers.rowReader->next(37, result) > 0) {
+      numRows += result->size();
+    }
+    EXPECT_EQ(numRows, input->size());
+    EXPECT_EQ(events.numScheduled, 2);
+    return events.bytesReserved;
+  };
+
+  auto allFieldsSpec = std::make_shared<common::ScanSpec>("root");
+  allFieldsSpec->addAllChildFields(*input->type());
+  const auto allFieldsBytes = bytesReadAhead(allFieldsSpec);
+
+  auto fieldASpec = std::make_shared<common::ScanSpec>("root");
+  fieldASpec->addAllChildFields(*input->type());
+  auto* valuesSpec = fieldASpec->childByName("c0")->childByName(
+      common::ScanSpec::kMapValuesFieldName);
+  for (const auto* field : {"b", "c"}) {
+    valuesSpec->childByName(field)->setConstantValue(
+        BaseVector::createNullConstant(BIGINT(), 1, pool()));
+  }
+  const auto fieldABytes = bytesReadAhead(fieldASpec);
+
+  EXPECT_GT(fieldABytes, 0);
+  EXPECT_LT(fieldABytes, allFieldsBytes);
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchWithSkippedStripes) {
+  constexpr int kNumStripes{4};
+  const auto stripes = makePrefetchTestStripes(kNumStripes);
+  WriterOptions writerOptions;
+  writerOptions.enableChunkStats = true;
+  writerOptions.chunkStatsVersion = ChunkStatsVersion::kV2;
+  writerOptions.chunkStatsMinAvgChunks = 0;
+  const auto file = test::createNimbleFile(*rootPool(), stripes, writerOptions);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+
+  // Rows 50 and 350 are in stripes 0 and 3, so chunk statistics rule out
+  // stripes 1 and 2 and the reader seeks from stripe 0 to stripe 3.
+  std::vector<std::unique_ptr<common::BigintRange>> ranges;
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(50, 50, /*nullAllowed=*/false));
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(350, 350, /*nullAllowed=*/false));
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintMultiRange>(
+          std::move(ranges), /*nullAllowed=*/false));
+  ConcurrentRuntimeStatWriter statWriter;
+  RuntimeStatWriterScopeGuard guard(&statWriter);
+  PrefetchEvents events;
+  auto readers = makeReaders(
+      input,
+      file,
+      scanSpec,
+      /*preserveFlatMapsInMemory=*/false,
+      /*lazyColumnIo=*/false,
+      /*externalDictionaryResolver=*/nullptr,
+      /*dictionaryAwareReads=*/false,
+      events.makeFactory(ioExecutor_.get()));
+  validate(
+      *input,
+      *readers.rowReader,
+      37,
+      /*dropColumn=*/-1,
+      [](auto row) { return row == 50 || row == 350; },
+      /*allowStripePruning=*/true);
+
+  dwio::common::RuntimeStats stats;
+  readers.rowReader->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 2);
+  // The loader reads stripe 1 ahead, which the seek drops, and loads stripes 0
+  // and 3 when the reader reaches them. The reader takes c0 and c1 of both
+  // from their units.
+  EXPECT_EQ(events.numScheduled, 1);
+  EXPECT_EQ(numPrefetchedStreams(statWriter), 2 * 2);
+}
+
+TEST_P(SelectiveNimbleReaderTest, stripePrefetchSplitRowRanges) {
+  constexpr int kNumStripes{4};
+  const auto stripes = makePrefetchTestStripes(kNumStripes);
+  const auto file = test::createNimbleFile(*rootPool(), stripes);
+  auto input = BaseVector::create<RowVector>(stripes[0]->type(), 0, pool());
+  for (const auto& stripe : stripes) {
+    input->append(stripe.get());
+  }
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, file, scanSpec);
+
+  struct TestCase {
+    uint64_t firstRow;
+    uint64_t numRows;
+    int expectedNumScheduled;
+    int64_t minPrefetchedStreams;
+  };
+  const std::vector<TestCase> testCases{
+      // Rows 150 to 349 span stripes 1 to 3: the unit loader's first unit is
+      // stripe 1, loaded in the foreground, and stripes 2 and 3 are read
+      // ahead. The reader takes c0 and c1 of all three from their units.
+      {150, 200, 2, 3 * 2},
+      // Rows 110 to 159 lie in stripe 1 alone: no unit loader.
+      {110, 50, 0, 0},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(
+        fmt::format(
+            "firstRow={} numRows={}", testCase.firstRow, testCase.numRows));
+    ConcurrentRuntimeStatWriter statWriter;
+    RuntimeStatWriterScopeGuard guard(&statWriter);
+    dwio::common::RowReaderOptions rowOptions;
+    rowOptions.setRequestedType(asRowType(input->type()));
+    rowOptions.setSplitRowRange(
+        dwio::common::SplitRowRange{
+            .firstRow = testCase.firstRow, .numRows = testCase.numRows});
+    PrefetchEvents events;
+    rowOptions.setUnitLoaderFactory(events.makeFactory(ioExecutor_.get()));
+    auto rowReader = readers.reader->createRowReader(rowOptions);
+
+    auto expected = std::dynamic_pointer_cast<RowVector>(
+        input->slice(testCase.firstRow, testCase.numRows));
+    auto actual = BaseVector::create<RowVector>(input->type(), 0, pool());
+    VectorPtr batch = BaseVector::create(input->type(), 0, pool());
+    while (rowReader->next(37, batch) > 0) {
+      actual->append(batch.get());
+    }
+    velox::test::assertEqualVectors(expected, actual);
+    EXPECT_EQ(events.numScheduled, testCase.expectedNumScheduled);
+    EXPECT_EQ(events.numWaits, testCase.expectedNumScheduled);
+    if (testCase.minPrefetchedStreams == 0) {
+      EXPECT_EQ(numPrefetchedStreams(statWriter), 0);
+    } else {
+      EXPECT_GE(
+          numPrefetchedStreams(statWriter), testCase.minPrefetchedStreams);
+    }
+  }
+}
+
 TEST_P(SelectiveNimbleReaderTest, readsWithoutMetadataIoStats) {
   // Velox's connector path (HiveDataSource) builds ReaderOptions without
   // metadata IO stats, while TabletReader requires them. Reading has to work
@@ -1097,8 +1796,7 @@ TEST_P(SelectiveNimbleReaderTest, readsWithoutMetadataIoStats) {
   scanSpec->addAllChildFields(*input->type());
 
   const auto file = test::createNimbleFile(*rootPool(), input);
-  dwio::common::ReaderOptions options(pool());
-  options.setScanSpec(scanSpec);
+  dwio::common::ReaderOptions options(pool(), scanSpec);
   ASSERT_EQ(options.metadataIoStats(), nullptr);
 
   auto reader = SelectiveNimbleReaderFactory().createReader(
@@ -1109,7 +1807,6 @@ TEST_P(SelectiveNimbleReaderTest, readsWithoutMetadataIoStats) {
   EXPECT_EQ(reader->numberOfRows(), input->size());
 
   dwio::common::RowReaderOptions rowOptions;
-  rowOptions.setScanSpec(scanSpec);
   rowOptions.setRequestedType(asRowType(input->type()));
   auto rowReader = reader->createRowReader(rowOptions);
   validate(*input, *rowReader, 101, [](auto /*i*/) { return true; });
@@ -1123,30 +1820,26 @@ TEST_P(SelectiveNimbleReaderTest, createReaderFromSharedReaderBase) {
   scanSpec->addAllChildFields(*input->type());
 
   const auto file = test::createNimbleFile(*rootPool(), input);
-  dwio::common::ReaderOptions options(pool());
-  options.setScanSpec(scanSpec);
+  dwio::common::ReaderOptions options(pool(), scanSpec);
   auto readerBase = ReaderBase::create(
       std::make_unique<dwio::common::BufferedInput>(
           std::make_shared<InMemoryReadFile>(file),
           FileIoContext{.pool = pool()}),
       options);
 
-  auto reader =
-      SelectiveNimbleReaderFactory().createReader(readerBase, options);
+  auto reader = SelectiveNimbleReaderFactory().createReader(readerBase);
   EXPECT_EQ(reader->numberOfRows(), input->size());
 
   dwio::common::RowReaderOptions rowOptions;
-  rowOptions.setScanSpec(scanSpec);
   rowOptions.setRequestedType(asRowType(input->type()));
   auto rowReader = reader->createRowReader(rowOptions);
   validate(*input, *rowReader, 101, [](auto /*i*/) { return true; });
 }
 
 TEST_P(SelectiveNimbleReaderTest, createReaderRejectsNullReaderBase) {
-  dwio::common::ReaderOptions options(pool());
   NIMBLE_ASSERT_USER_THROW(
       SelectiveNimbleReaderFactory().createReader(
-          std::shared_ptr<ReaderBase>{}, options),
+          std::shared_ptr<ReaderBase>{}),
       "readerBase must not be null");
 }
 
@@ -2035,17 +2728,15 @@ TEST_P(SelectiveNimbleReaderTest, estimatedRowSize) {
     auto readFile = std::make_shared<InMemoryReadFile>(fileContent);
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-    dwio::common::ReaderOptions options(pool());
+    dwio::common::ReaderOptions options(pool(), structScanSpec);
     options.setDataIoStats(dataIoStats_);
     options.setMetadataIoStats(metadataIoStats_);
-    options.setScanSpec(structScanSpec);
     auto reader = factory->createReader(
         std::make_unique<dwio::common::BufferedInput>(
             readFile, FileIoContext{.pool = pool()}),
         options);
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(structScanSpec);
-    auto rowReader = readers.reader->createRowReader(rowOptions);
+    auto rowReader = reader->createRowReader(rowOptions);
     auto structEstimatedRowSize = rowReader->estimatedRowSize();
     ASSERT_TRUE(structEstimatedRowSize.has_value());
     ASSERT_EQ(*structEstimatedRowSize, 37);
@@ -2109,16 +2800,14 @@ TEST_P(SelectiveNimbleReaderTest, estimatedRowSizePartialProjection) {
     auto readFile = std::make_shared<InMemoryReadFile>(fileContent);
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-    dwio::common::ReaderOptions options(pool());
+    dwio::common::ReaderOptions options(pool(), partialSpec);
     options.setDataIoStats(dataIoStats_);
     options.setMetadataIoStats(metadataIoStats_);
-    options.setScanSpec(partialSpec);
     auto reader = factory->createReader(
         std::make_unique<dwio::common::BufferedInput>(
             readFile, FileIoContext{.pool = pool()}),
         options);
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(partialSpec);
     auto rowReader = reader->createRowReader(rowOptions);
     auto partialSize = rowReader->estimatedRowSize();
     ASSERT_TRUE(partialSize.has_value());
@@ -2208,16 +2897,14 @@ TEST_P(SelectiveNimbleReaderTest, estimatedRowSizeNestedRowPartialProjection) {
     auto readFile = std::make_shared<InMemoryReadFile>(fileContent);
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-    dwio::common::ReaderOptions options(pool());
+    dwio::common::ReaderOptions options(pool(), partialSpec);
     options.setDataIoStats(dataIoStats_);
     options.setMetadataIoStats(metadataIoStats_);
-    options.setScanSpec(partialSpec);
     auto reader = factory->createReader(
         std::make_unique<dwio::common::BufferedInput>(
             readFile, FileIoContext{.pool = pool()}),
         options);
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(partialSpec);
     auto rowReader = reader->createRowReader(rowOptions);
     auto partialSize = rowReader->estimatedRowSize();
     ASSERT_TRUE(partialSize.has_value());
@@ -3073,9 +3760,9 @@ TEST_P(SelectiveNimbleReaderTest, arrayWithOffsetsLastRowSetLifeCycle) {
 }
 */
 
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapSubfieldPruning) {
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsSubfieldPruning) {
   common::BigintRange keyFilter(2, 2, false);
-  checkSlidingWindowMap(
+  checkMapWithOffsets(
       {
           {{{1, {1}}, {2, {2}}}},
           {{{1, {1}}, {2, {2}}}},
@@ -3089,8 +3776,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapSubfieldPruning) {
       {1, 1, 2, 2});
 }
 
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapLengthDedup) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsLengthDedup) {
+  checkMapWithOffsets(
       {
           {{{1, {2}}}},
           std::vector<std::pair<int64_t, std::optional<int64_t>>>{},
@@ -3104,8 +3791,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapLengthDedup) {
 }
 
 // Dense path for deduplicated maps: all rows selected, no filter, single batch.
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseAllSelected) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsDenseAllSelected) {
+  checkMapWithOffsets(
       {
           {{{1, {10}}, {2, {20}}}},
           {{{3, {30}}}},
@@ -3117,8 +3804,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseAllSelected) {
 }
 
 // Dense path for deduplicated maps across multiple batches.
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseMultiBatch) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsDenseMultiBatch) {
+  checkMapWithOffsets(
       {
           {{{1, {10}}}},
           {{{2, {20}}}},
@@ -3131,8 +3818,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseMultiBatch) {
 }
 
 // Dense path with nulls: selectedIndices_ stays dense for non-null entries.
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseWithNulls) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsDenseWithNulls) {
+  checkMapWithOffsets(
       {
           {{{1, {10}}}},
           std::nullopt,
@@ -3146,8 +3833,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapDenseWithNulls) {
 }
 
 // Sparse filter on deduplicated maps: exercises the non-dense fallback.
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapSparseFilter) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsSparseFilter) {
+  checkMapWithOffsets(
       {
           {{{1, {10}}}},
           {{{2, {20}}}},
@@ -3159,8 +3846,8 @@ TEST_P(SelectiveNimbleReaderTest, slidingWindowMapSparseFilter) {
       {2, 2});
 }
 
-TEST_P(SelectiveNimbleReaderTest, slidingWindowMapLastRunFilteredOutAfterRead) {
-  checkSlidingWindowMap(
+TEST_P(SelectiveNimbleReaderTest, mapWithOffsetsLastRunFilteredOutAfterRead) {
+  checkMapWithOffsets(
       {{{{1, {2}}}}, {{{1, {2}}}}}, {false, true}, nullptr, {1, 1}, true);
 }
 
@@ -3327,6 +4014,159 @@ TEST_P(SelectiveNimbleReaderTest, schemaEvolutionAddNestedStruct) {
             },
             hasNulls ? nullEvery(11) : nullptr);
       });
+}
+
+// A subfield added in the middle of a struct reads as null, and the subfields
+// after it bind by name.
+TEST_P(SelectiveNimbleReaderTest, schemaEvolutionAddNestedFieldInMiddle) {
+  runTestCase(
+      [&](bool hasNulls) {
+        return makeRowVector(
+            {"a", "c"},
+            {
+                makeFlatIdentityVector<int32_t>(101),
+                makeFlatVector<int64_t>(101, [](auto i) { return i * 10; }),
+            },
+            hasNulls ? nullEvery(11) : nullptr);
+      },
+      common::IsNotNull(),
+      23,
+      [&](auto& data, auto i) { return !data->isNullAt(i); },
+      [&](bool hasNulls) {
+        return makeRowVector(
+            {"a", "b", "c"},
+            {
+                makeFlatIdentityVector<int32_t>(101),
+                makeNullConstant(TypeKind::REAL, 101),
+                makeFlatVector<int64_t>(101, [](auto i) { return i * 10; }),
+            },
+            hasNulls ? nullEvery(11) : nullptr);
+      });
+}
+
+// In field-ID mode, the file columns bind to the table columns with their field
+// IDs, which the file has under the key iceberg.id. A struct field
+// that no file field has reads as null, including a dropped field's name added
+// back and a field added in the middle. The connector, not the reader, fills
+// in top-level columns that the file lacks.
+TEST_P(SelectiveNimbleReaderTest, schemaEvolutionByFieldId) {
+  constexpr vector_size_t kSize{10};
+  const auto a = makeFlatVector<int64_t>(kSize, [](auto row) { return row; });
+  const auto b =
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; });
+  const auto x =
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row * 100; });
+  const auto y =
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row * 1'000; });
+  const auto nulls = makeNullConstant(TypeKind::BIGINT, kSize);
+  // Stamps field IDs 101 to 105 on a, b, s, x and y.
+  const auto file = test::createNimbleFile(
+      *rootPool(),
+      makeRowVector({"a", "b", "s"}, {a, b, makeRowVector({"x", "y"}, {x, y})}),
+      {.schemaAttributes = {
+           {1, {{"iceberg.id", "101"}}},
+           {2, {{"iceberg.id", "102"}}},
+           {3, {{"iceberg.id", "103"}}},
+           {4, {{"iceberg.id", "104"}}},
+           {5, {{"iceberg.id", "105"}}},
+       }});
+
+  struct TestParam {
+    std::string name;
+    RowTypePtr tableType;
+    std::vector<dwio::common::FieldId> fieldIds;
+    RowVectorPtr expected;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {"rename and reorder",
+       ROW({"b2", "a2"}, BIGINT()),
+       {{102, {}}, {101, {}}},
+       makeRowVector({"b2", "a2"}, {b, a})},
+      {"drop and add back a nested name",
+       ROW("s", ROW({"x", "y"}, BIGINT())),
+       {{103, {{104, {}}, {200, {}}}}},
+       makeRowVector({"s"}, {makeRowVector({"x", "y"}, {x, nulls})})},
+      {"rename and reorder nested fields",
+       ROW("s2", ROW({"y2", "x2"}, BIGINT())),
+       {{103, {{105, {}}, {104, {}}}}},
+       makeRowVector({"s2"}, {makeRowVector({"y2", "x2"}, {y, x})})},
+      {"add a nested field in the middle",
+       ROW("s", ROW({"x", "w", "y"}, BIGINT())),
+       {{103, {{104, {}}, {200, {}}, {105, {}}}}},
+       makeRowVector({"s"}, {makeRowVector({"x", "w", "y"}, {x, nulls, y})})},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*testData.tableType);
+    dwio::common::ReaderOptions options(pool(), scanSpec);
+    options.setColumnMappingMode(dwio::common::ColumnMappingMode::kFieldId);
+    options.setFileSchema(testData.tableType);
+    options.setFieldIds(testData.fieldIds);
+    options.setFieldIdAttributeKey("iceberg.id");
+    auto reader =
+        dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+            ->createReader(
+                std::make_unique<dwio::common::BufferedInput>(
+                    std::make_shared<InMemoryReadFile>(file),
+                    FileIoContext{.pool = pool()}),
+                options);
+    dwio::common::RowReaderOptions rowOptions;
+    rowOptions.setRequestedType(testData.tableType);
+    auto rowReader = reader->createRowReader(rowOptions);
+    VectorPtr result = BaseVector::create(testData.tableType, 0, pool());
+    ASSERT_EQ(rowReader->next(kSize, result), kSize);
+    velox::test::assertEqualVectors(testData.expected, result);
+  }
+}
+
+// With fileColumnNamesReadAsLowerCase, the lowercase names the planner sends
+// bind to columns and subfields written in mixed case.
+TEST_P(SelectiveNimbleReaderTest, fileColumnNamesReadAsLowerCase) {
+  constexpr vector_size_t kSize{10};
+  const auto file = test::createNimbleFile(
+      *rootPool(),
+      makeRowVector(
+          {"ColA", "Struct"},
+          {makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+           makeRowVector(
+               {"FieldX"}, {makeFlatVector<int64_t>(kSize, [](auto row) {
+                 return row * 10;
+               })})}));
+
+  const auto tableType = ROW({
+      {"cola", BIGINT()},
+      {"struct", ROW("fieldx", BIGINT())},
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*tableType);
+  scanSpec->childByName("cola")->setFilter(
+      std::make_unique<common::BigintRange>(5, 100, /*nullAllowed=*/false));
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setFileColumnNamesReadAsLowerCase(true);
+  auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+                    ->createReader(
+                        std::make_unique<dwio::common::BufferedInput>(
+                            std::make_shared<InMemoryReadFile>(file),
+                            FileIoContext{.pool = pool()}),
+                        options);
+  EXPECT_EQ(reader->rowType()->toString(), tableType->toString());
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setRequestedType(tableType);
+  auto rowReader = reader->createRowReader(rowOptions);
+  VectorPtr result = BaseVector::create(tableType, 0, pool());
+  ASSERT_EQ(rowReader->next(kSize, result), kSize);
+  velox::test::assertEqualVectors(
+      makeRowVector(
+          {"cola", "struct"},
+          {makeFlatVector<int64_t>({5, 6, 7, 8, 9}),
+           makeRowVector(
+               {"fieldx"}, {makeFlatVector<int64_t>({50, 60, 70, 80, 90})})}),
+      result);
 }
 
 TEST_P(SelectiveNimbleReaderTest, schemaEvolutionFilterOnMissingSubfield) {
@@ -3655,16 +4495,14 @@ TEST_P(SelectiveNimbleReaderTest, columnDecodeMetrics) {
   auto readFile = std::make_shared<InMemoryReadFile>(file);
   auto factory =
       dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-  dwio::common::ReaderOptions options(pool());
+  dwio::common::ReaderOptions options(pool(), scanSpec);
   options.setDataIoStats(dataIoStats_);
   options.setMetadataIoStats(metadataIoStats_);
-  options.setScanSpec(scanSpec);
   auto reader = factory->createReader(
       std::make_unique<dwio::common::BufferedInput>(
           readFile, FileIoContext{.pool = pool()}),
       options);
   dwio::common::RowReaderOptions rowOptions;
-  rowOptions.setScanSpec(scanSpec);
   rowOptions.setRequestedType(asRowType(input->type()));
   rowOptions.setCollectColumnStats(true);
   rowOptions.setEagerFirstStripeLoad(true);
@@ -3844,10 +4682,9 @@ TEST_P(SelectiveNimbleReaderTest, pinMetadata) {
     auto readFile = std::make_shared<InMemoryReadFile>(file);
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-    dwio::common::ReaderOptions options(pool());
+    dwio::common::ReaderOptions options(pool(), scanSpec);
     options.setDataIoStats(dataIoStats_);
     options.setMetadataIoStats(metadataIoStats_);
-    options.setScanSpec(scanSpec);
     options.setPinMetadata(true);
     if (enableCache) {
       options.setCacheMetadata(true);
@@ -3859,7 +4696,6 @@ TEST_P(SelectiveNimbleReaderTest, pinMetadata) {
         options);
     auto type = asRowType(input->type());
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(type);
     readers.rowReader = readers.reader->createRowReader(rowOptions);
     validate(*input, *readers.rowReader, 100, [](auto) { return true; });
@@ -4654,8 +5490,7 @@ TEST_P(SelectiveNimbleReaderTest, lazyFileStatsMatchEager) {
     std::vector<std::string> columnStatistics;
   };
   const auto read = [&](bool lazyFileStats) {
-    dwio::common::ReaderOptions options(pool());
-    options.setScanSpec(scanSpec);
+    dwio::common::ReaderOptions options(pool(), scanSpec);
     options.setNimbleLazyFileStats(lazyFileStats);
     auto reader = SelectiveNimbleReaderFactory().createReader(
         std::make_unique<dwio::common::BufferedInput>(
@@ -4675,7 +5510,6 @@ TEST_P(SelectiveNimbleReaderTest, lazyFileStatsMatchEager) {
       }
     }
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(asRowType(input->type()));
     result.estimatedRowSize =
         reader->createRowReader(rowOptions)->estimatedRowSize();
@@ -4969,7 +5803,7 @@ TEST_P(SelectiveNimbleReaderTest, extractionDeduplicatedArraySize) {
 
 TEST_P(SelectiveNimbleReaderTest, extractionDeduplicatedMapSize) {
   // Write a MAP(BIGINT, BIGINT) column using the deduplicated
-  // (SlidingWindowMap) encoding path, then verify Size extraction works.
+  // (MapWithOffsets) encoding path, then verify Size extraction works.
   auto keys = makeFlatVector<int64_t>({1, 2, 3, 4});
   auto values = makeFlatVector<int64_t>({10, 20, 30, 40});
   auto mapVector = makeMapVector({0, 3}, keys, values);
@@ -5085,18 +5919,16 @@ TEST_F(SmallFilePreloadTest, preloadReducesPreadCalls) {
         std::make_shared<velox::tests::utils::CountingReadFile>(nimbleFile);
     auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
         countingFile, FileIoContext{.pool = pool()});
-    dwio::common::ReaderOptions options(pool());
     auto ioStats = std::make_shared<io::IoStatistics>();
-    options.setDataIoStats(ioStats);
-    options.setMetadataIoStats(ioStats);
     auto scanSpec = std::make_shared<common::ScanSpec>("root");
     scanSpec->addAllChildFields(*input->type());
-    options.setScanSpec(scanSpec);
+    dwio::common::ReaderOptions options(pool(), scanSpec);
+    options.setDataIoStats(ioStats);
+    options.setMetadataIoStats(ioStats);
     options.setFilePreloadThreshold(preloadThreshold);
 
     auto reader = factory->createReader(std::move(bufferedInput), options);
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     auto rowReader = reader->createRowReader(rowOptions);
     VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
     EXPECT_EQ(rowReader->next(1'000, result), 500);
@@ -5126,17 +5958,15 @@ TEST_F(SmallFilePreloadTest, preloadAttributesSingleReadToData) {
       std::make_shared<velox::tests::utils::CountingReadFile>(nimbleFile);
   auto bufferedInput = std::make_unique<dwio::common::BufferedInput>(
       countingFile, FileIoContext{.pool = pool()});
-  dwio::common::ReaderOptions options(pool());
-  options.setDataIoStats(dataStats);
-  options.setMetadataIoStats(metadataStats);
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
   scanSpec->addAllChildFields(*input->type());
-  options.setScanSpec(scanSpec);
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
   options.setFilePreloadThreshold(nimbleFile.size() + 1);
 
   auto reader = factory->createReader(std::move(bufferedInput), options);
   dwio::common::RowReaderOptions rowOptions;
-  rowOptions.setScanSpec(scanSpec);
   auto rowReader = reader->createRowReader(rowOptions);
   VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
   ASSERT_EQ(rowReader->next(1'000, result), 500);
@@ -5161,7 +5991,7 @@ TEST_F(SmallFilePreloadTest, preloadKeepsFileReadOps) {
       FileIoContext{.fileOpts = fileReadOps, .pool = pool()},
       dwio::common::MetricsLog::voidLog(),
       /*stats=*/nullptr);
-  dwio::common::ReaderOptions options(pool());
+  dwio::common::ReaderOptions options(pool(), nullptr);
   options.setFilePreloadThreshold(nimbleFile.size() + 1);
 
   dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
@@ -5187,16 +6017,14 @@ TEST_F(SmallFilePreloadTest, readsWithoutPreloadKeepFileReadOps) {
       FileIoContext{.fileOpts = fileReadOps, .pool = pool()},
       dwio::common::MetricsLog::voidLog(),
       /*stats=*/nullptr);
-  dwio::common::ReaderOptions options(pool());
-  options.setFilePreloadThreshold(0);
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
   scanSpec->addAllChildFields(*input->type());
-  options.setScanSpec(scanSpec);
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setFilePreloadThreshold(0);
 
   auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
                     ->createReader(std::move(bufferedInput), options);
   dwio::common::RowReaderOptions rowOptions;
-  rowOptions.setScanSpec(scanSpec);
   auto rowReader = reader->createRowReader(rowOptions);
   VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
   ASSERT_EQ(rowReader->next(1'000, result), 500);
@@ -5248,18 +6076,16 @@ TEST_F(SmallFilePreloadTest, cachePresentSkipsPreload) {
         ioReaderOpts,
         FileIoContext{.pool = &ioReaderOpts.memoryPool()});
 
-    dwio::common::ReaderOptions options(pool());
-    options.setDataIoStats(ioStats);
-    options.setMetadataIoStats(ioStats);
     auto scanSpec = std::make_shared<common::ScanSpec>("root");
     scanSpec->addAllChildFields(*input->type());
-    options.setScanSpec(scanSpec);
+    dwio::common::ReaderOptions options(pool(), scanSpec);
+    options.setDataIoStats(ioStats);
+    options.setMetadataIoStats(ioStats);
     options.setFilePreloadThreshold(nimbleFile.size() + 1);
     options.setCache(cache.get());
 
     auto reader = factory->createReader(std::move(cachedInput), options);
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     auto rowReader = reader->createRowReader(rowOptions);
     VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
     ASSERT_EQ(rowReader->next(1'000, result), 500);
@@ -5524,6 +6350,347 @@ TEST_P(SelectiveNimbleReaderTest, prunedSharedDictionaryRandomized) {
   const auto seed = folly::Random::secureRand32();
   LOG(INFO) << "seed=" << seed;
   run(seed);
+}
+
+// Serves IOBuf reads as chains of 'segmentSize'-byte segments over its own
+// buffers, as Warm Storage does, and counts both kinds of reads.
+class SegmentedIOBufReadFile : public InMemoryReadFile {
+ public:
+  SegmentedIOBufReadFile(std::string content, uint64_t segmentSize)
+      : InMemoryReadFile(content),
+        content_(std::move(content)),
+        segmentSize_(segmentSize) {}
+
+  bool hasZeroCopyIOBufReads() const override {
+    return true;
+  }
+
+  std::string_view pread(
+      uint64_t offset,
+      uint64_t length,
+      void* buf,
+      const FileIoContext& context = {}) const override {
+    ++numCopyReads_;
+    return InMemoryReadFile::pread(offset, length, buf, context);
+  }
+
+  uint64_t preadv(
+      folly::Range<const common::Region*> regions,
+      folly::Range<folly::IOBuf*> iobufs,
+      const FileIoContext& /*context*/ = {}) const override {
+    ++numIOBufReads_;
+    uint64_t length{0};
+    for (size_t i = 0; i < regions.size(); ++i) {
+      const auto& region = regions[i];
+      folly::IOBuf chain;
+      for (uint64_t pos = 0; pos < region.length; pos += segmentSize_) {
+        auto segment = folly::IOBuf::copyBuffer(
+            content_.data() + region.offset + pos,
+            std::min(segmentSize_, region.length - pos));
+        if (pos == 0) {
+          chain = std::move(*segment);
+        } else {
+          chain.prependChain(std::move(segment));
+        }
+      }
+      iobufs[i] = std::move(chain);
+      length += region.length;
+    }
+    return length;
+  }
+
+  using InMemoryReadFile::pread;
+  using InMemoryReadFile::preadv;
+
+  uint64_t numCopyReads() const {
+    return numCopyReads_;
+  }
+
+  uint64_t numIOBufReads() const {
+    return numIOBufReads_;
+  }
+
+ private:
+  const std::string content_;
+  const uint64_t segmentSize_;
+  mutable std::atomic_uint64_t numCopyReads_{0};
+  mutable std::atomic_uint64_t numIOBufReads_{0};
+};
+
+// A DirectBufferedInput with zero-copy IOBuf reads preloads a small file as the
+// file's own IOBufs. The footer, metadata and column data are all served from
+// them, in one read and without copy reads.
+TEST_F(SmallFilePreloadTest, zeroCopyPreloadKeepsIOBufs) {
+  auto input = makeRowVector({
+      makeFlatIdentityVector<int64_t>(5'000),
+      makeFlatVector<std::string>(
+          5'000, [](auto i) { return fmt::format("value_{}", i * 7); }),
+  });
+  const auto nimbleFile = test::createNimbleFile(*rootPool_, input);
+  ASSERT_LE(nimbleFile.size(), 8 << 20);
+
+  // Segments smaller than the file put chunks and metadata across segments.
+  auto readFile = std::make_shared<SegmentedIOBufReadFile>(nimbleFile, 1'000);
+  ASSERT_GT(nimbleFile.size(), 4'000);
+  auto dataStats = std::make_shared<io::IoStatistics>();
+  auto metadataStats = std::make_shared<io::IoStatistics>();
+  io::ReaderOptions ioOptions(pool());
+  ioOptions.setDataIoStats(dataStats);
+  ioOptions.setMetadataIoStats(metadataStats);
+  ioOptions.setZeroCopyIOBufReads(true);
+  auto& ids = fileIds();
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      StringIdLease(ids, "zeroCopyPreloadFile"),
+      std::make_shared<cache::ScanTracker>(
+          "zeroCopyPreload", nullptr, 256 << 10),
+      StringIdLease(ids, "zeroCopyPreloadGroup"),
+      dataStats,
+      nullptr,
+      /*executor=*/nullptr,
+      ioOptions,
+      FileIoContext{.pool = pool()});
+  ASSERT_TRUE(bufferedInput->zeroCopyIOBufReads());
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
+  options.setFilePreloadThreshold(nimbleFile.size() + 1);
+
+  auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+                    ->createReader(std::move(bufferedInput), options);
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setRequestedType(asRowType(input->type()));
+  auto rowReader = reader->createRowReader(rowOptions);
+  VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
+  ASSERT_EQ(rowReader->next(10'000, result), 5'000);
+  velox::test::assertEqualVectors(input, result);
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataStats->rawBytesRead(), nimbleFile.size());
+}
+
+// A filtered read loads the column without a filter lazily, through a clone
+// of the preloaded input. The lazy column reads the preloaded IOBufs, so the
+// file is still read from storage exactly once, with no copy reads.
+TEST_F(SmallFilePreloadTest, zeroCopyPreloadServesLazyColumns) {
+  auto input = makeRowVector({
+      makeFlatIdentityVector<int64_t>(5'000),
+      makeFlatVector<std::string>(
+          5'000, [](auto i) { return fmt::format("value_{}", i * 7); }),
+  });
+  const auto nimbleFile = test::createNimbleFile(*rootPool_, input);
+  ASSERT_LE(nimbleFile.size(), 8 << 20);
+
+  // Segments smaller than the file put chunks and metadata across segments.
+  auto readFile = std::make_shared<SegmentedIOBufReadFile>(nimbleFile, 1'000);
+  ASSERT_GT(nimbleFile.size(), 4'000);
+  auto dataStats = std::make_shared<io::IoStatistics>();
+  auto metadataStats = std::make_shared<io::IoStatistics>();
+  io::ReaderOptions ioOptions(pool());
+  ioOptions.setDataIoStats(dataStats);
+  ioOptions.setMetadataIoStats(metadataStats);
+  ioOptions.setZeroCopyIOBufReads(true);
+  auto& ids = fileIds();
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      StringIdLease(ids, "zeroCopyLazyPreloadFile"),
+      std::make_shared<cache::ScanTracker>(
+          "zeroCopyLazyPreload", nullptr, 256 << 10),
+      StringIdLease(ids, "zeroCopyLazyPreloadGroup"),
+      dataStats,
+      nullptr,
+      /*executor=*/nullptr,
+      ioOptions,
+      FileIoContext{.pool = pool()});
+  ASSERT_TRUE(bufferedInput->zeroCopyIOBufReads());
+
+  // Filters c0, so c1 has no filter and loads lazily.
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintRange>(1'000, 2'000, false));
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
+  options.setFilePreloadThreshold(nimbleFile.size() + 1);
+
+  auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+                    ->createReader(std::move(bufferedInput), options);
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setRequestedType(asRowType(input->type()));
+  rowOptions.setLazyColumnIo(true);
+  auto rowReader = reader->createRowReader(rowOptions);
+
+  std::vector<int64_t> selectedRows;
+  for (int64_t row = 1'000; row <= 2'000; ++row) {
+    selectedRows.push_back(row);
+  }
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(
+          selectedRows.size(), [&](auto i) { return selectedRows[i]; }),
+      makeFlatVector<std::string>(
+          selectedRows.size(),
+          [&](auto i) { return fmt::format("value_{}", selectedRows[i] * 7); }),
+  });
+  VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
+  // next() reports scanned rows; the filter leaves 1'001 in result.
+  ASSERT_EQ(rowReader->next(10'000, result), 5'000);
+  ASSERT_EQ(result->size(), selectedRows.size());
+  velox::test::assertEqualVectors(expected, result);
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataStats->rawBytesRead(), nimbleFile.size());
+}
+
+// A tiny file preloads as IOBufs too, shared with the lazy clone the same
+// way. The whole read is one storage IO with no copy reads. Dropping the
+// readers frees every pool byte the read charged.
+TEST_F(SmallFilePreloadTest, tinyFilePreloadServesLazyColumns) {
+  auto input = makeRowVector({
+      makeFlatIdentityVector<int64_t>(50),
+      makeFlatVector<std::string>(
+          50, [](auto i) { return fmt::format("value_{}", i); }),
+  });
+  const auto nimbleFile = test::createNimbleFile(*rootPool_, input);
+  ASSERT_LT(
+      nimbleFile.size(),
+      static_cast<size_t>(dwio::common::DirectBufferedInput::kTinySize));
+
+  auto readFile = std::make_shared<SegmentedIOBufReadFile>(nimbleFile, 500);
+  auto dataStats = std::make_shared<io::IoStatistics>();
+  auto metadataStats = std::make_shared<io::IoStatistics>();
+  io::ReaderOptions ioOptions(pool());
+  ioOptions.setDataIoStats(dataStats);
+  ioOptions.setMetadataIoStats(metadataStats);
+  ioOptions.setZeroCopyIOBufReads(true);
+  auto& ids = fileIds();
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      StringIdLease(ids, "tinyLazyPreloadFile"),
+      std::make_shared<cache::ScanTracker>(
+          "tinyLazyPreload", nullptr, 256 << 10),
+      StringIdLease(ids, "tinyLazyPreloadGroup"),
+      dataStats,
+      nullptr,
+      /*executor=*/nullptr,
+      ioOptions,
+      FileIoContext{.pool = pool()});
+  ASSERT_TRUE(bufferedInput->zeroCopyIOBufReads());
+
+  // Filters c0, so c1 has no filter and loads lazily.
+  std::vector<int64_t> selectedRows;
+  for (int64_t row = 0; row < 50; ++row) {
+    if (row % 5 == 1) {
+      selectedRows.push_back(row);
+    }
+  }
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintValuesUsingBitmask>(
+          0, 49, selectedRows, /*nullAllowed=*/false));
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
+  options.setFilePreloadThreshold(nimbleFile.size() + 1);
+
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(
+          selectedRows.size(), [&](auto i) { return selectedRows[i]; }),
+      makeFlatVector<std::string>(
+          selectedRows.size(),
+          [&](auto i) { return fmt::format("value_{}", selectedRows[i]); }),
+  });
+  VectorPtr result;
+  {
+    auto reader =
+        dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+            ->createReader(std::move(bufferedInput), options);
+    dwio::common::RowReaderOptions rowOptions;
+    rowOptions.setRequestedType(asRowType(input->type()));
+    rowOptions.setLazyColumnIo(true);
+    auto rowReader = reader->createRowReader(rowOptions);
+    result = BaseVector::create(asRowType(input->type()), 0, pool());
+    // next() reports scanned rows; the filter leaves 10 in result.
+    ASSERT_EQ(rowReader->next(10'000, result), 50);
+    ASSERT_EQ(result->size(), selectedRows.size());
+    velox::test::assertEqualVectors(expected, result);
+  }
+  result.reset();
+  expected.reset();
+  input.reset();
+  EXPECT_EQ(pool()->usedBytes(), 0);
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataStats->rawBytesRead(), nimbleFile.size());
+}
+
+// A caller may hand reader creation an already-preloaded DirectBufferedInput.
+// Reader creation keeps it instead of preloading twice, which would hit the
+// preload-once check.
+TEST_F(SmallFilePreloadTest, alreadyPreloadedInputSkipsPreload) {
+  auto input = makeRowVector({
+      makeFlatIdentityVector<int64_t>(5'000),
+      makeFlatVector<std::string>(
+          5'000, [](auto i) { return fmt::format("value_{}", i * 7); }),
+  });
+  const auto nimbleFile = test::createNimbleFile(*rootPool_, input);
+  ASSERT_LE(nimbleFile.size(), 8 << 20);
+
+  // Segments smaller than the file put chunks and metadata across segments.
+  auto readFile = std::make_shared<SegmentedIOBufReadFile>(nimbleFile, 1'000);
+  ASSERT_GT(nimbleFile.size(), 4'000);
+  auto dataStats = std::make_shared<io::IoStatistics>();
+  auto metadataStats = std::make_shared<io::IoStatistics>();
+  io::ReaderOptions ioOptions(pool());
+  ioOptions.setDataIoStats(dataStats);
+  ioOptions.setMetadataIoStats(metadataStats);
+  ioOptions.setZeroCopyIOBufReads(true);
+  auto& ids = fileIds();
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      StringIdLease(ids, "alreadyPreloadedFile"),
+      std::make_shared<cache::ScanTracker>(
+          "alreadyPreloaded", nullptr, 256 << 10),
+      StringIdLease(ids, "alreadyPreloadedGroup"),
+      dataStats,
+      nullptr,
+      /*executor=*/nullptr,
+      ioOptions,
+      FileIoContext{.pool = pool()});
+  ASSERT_TRUE(bufferedInput->zeroCopyIOBufReads());
+  bufferedInput->preload();
+  ASSERT_TRUE(bufferedInput->preloaded());
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
+  options.setFilePreloadThreshold(nimbleFile.size() + 1);
+
+  auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+                    ->createReader(std::move(bufferedInput), options);
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setRequestedType(asRowType(input->type()));
+  auto rowReader = reader->createRowReader(rowOptions);
+  VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
+  ASSERT_EQ(rowReader->next(10'000, result), 5'000);
+  velox::test::assertEqualVectors(input, result);
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataStats->rawBytesRead(), nimbleFile.size());
 }
 
 } // namespace

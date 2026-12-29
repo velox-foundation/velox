@@ -40,6 +40,45 @@ class Loader {
 
 int32_t waveTypeKindSize(WaveTypeKind kind);
 
+/// Device memory that holds Operands, e.g. a launch's control block. Results
+/// may reference Operands in the block, e.g. a row's elements in
+/// Operand::childOverride, so results keep the block live.
+class OperandBlock {
+ public:
+  /// 'arena' has the memory of 'device'.
+  OperandBlock(WaveBufferPtr device, std::shared_ptr<GpuArena> arena)
+      : arena_(std::move(arena)), device_(std::move(device)) {}
+
+  ~OperandBlock() = default;
+
+  OperandBlock(const OperandBlock&) = delete;
+  OperandBlock(OperandBlock&&) = delete;
+  OperandBlock& operator=(const OperandBlock&) = delete;
+  OperandBlock& operator=(OperandBlock&&) = delete;
+
+ private:
+  std::shared_ptr<GpuArena> arena_;
+  WaveBufferPtr device_;
+};
+
+using OperandBlockPtr = std::shared_ptr<const OperandBlock>;
+
+/// The VarlenAllocator of a level of a variable length result and room for the
+/// element Operands of its installments. These travel with the launch's
+/// control block, so that the host writes the Operands of an installment in
+/// the block's host image and not in device memory.
+struct VarlenLevelHeader {
+  /// Installments whose Operands fit in the header. A launch and its retries
+  /// use at most this many per level; more go to arena memory.
+  static constexpr int32_t kInstallmentSlots = 3;
+  /// Element Operands of an installment: one for an array, keys and values
+  /// for a map.
+  static constexpr int32_t kInstallmentOperands = 2;
+
+  VarlenAllocator allocator;
+  Operand installments[kInstallmentSlots][kInstallmentOperands];
+};
+
 /// Represents a vector of device side intermediate results. Vector is
 /// a host side only structure, the WaveBufferPtrs own the device
 /// memory. Unlike Velox vectors, these are statically owned by Wave
@@ -55,6 +94,12 @@ class WaveVector {
   }
 
   // Constructs a vector. Resize can be used to create buffers for a given size.
+  /// Returns a vector of one row with the value of 'row' of 'source'. The
+  /// value must be a null or of a scalar type. 'arena' must be host
+  /// addressable.
+  static std::unique_ptr<WaveVector>
+  createFromValue(const BaseVector& source, vector_size_t row, GpuArena& arena);
+
   WaveVector(const TypePtr& type, GpuArena& arena, bool notNull = false)
       : type_(type),
         kind_(type_->kind()),
@@ -113,6 +158,11 @@ class WaveVector {
     return static_cast<int32_t>(children_.size());
   }
 
+  /// Returns the children and leaves 'this' without children.
+  std::vector<std::unique_ptr<WaveVector>> takeChildren() {
+    return std::exchange(children_, {});
+  }
+
   /// Sets the elements of an array, the keys and values of a map or the
   /// fields of a struct.
   void setChildren(std::vector<std::unique_ptr<WaveVector>> children) {
@@ -138,42 +188,159 @@ class WaveVector {
     return nulls_;
   }
 
-  /// Returns a Velox vector giving a view on device side data. The device
-  /// buffers stay live while referenced by Velox. If there is a selection,
-  /// numBlocks is the number of kBlockSize blocks the vector was allocated for,
-  /// BlockStatus gives the row counts per block and Operand gives the
-  /// dictionary indices representing the selection.
+  /// Keeps 'buffer' alive with 'this'. Used for the bytes of non-inline
+  /// strings copied from host and for the pages whose strings and elements
+  /// a deserialized vector references.
+  void addStringBuffer(WaveBufferPtr buffer) {
+    stringBuffers_.push_back(std::move(buffer));
+  }
+
+  /// Allocates the per row child overrides of an ARRAY or MAP vector that is
+  /// written by expressions. See Operand::childOverride.
+  void ensureOverrides();
+
+  /// Makes the field vectors of a ROW vector with the size of 'this'. Fields
+  /// that are structs get their fields. If 'withOverrides', fields that are
+  /// arrays or maps get child overrides, for a struct that expressions write.
+  /// A struct that a scan fills has none, as its arrays and maps have their
+  /// elements.
+  void ensureFields(bool withOverrides);
+
+  /// Prepares the allocators of a variable length result for a launch. If
+  /// 'isRetry' is false, resets the allocation and outcome and makes sure
+  /// each level has an installment for at least 'unitsPerRow' units per row.
+  /// If 'isRetry' is true, keeps the state of the previous launch. Level 0
+  /// allocates the bytes or elements of the rows, level 1 those of the
+  /// elements of the rows and so on, 'numLevels' levels. A result that only
+  /// references its inputs below the top level has one level, e.g. concat of
+  /// arrays of arrays. A function that gives up but allocates nothing has one
+  /// level for the give up state.
+  ///
+  /// 'body' has the call sites that allocate in the lambda bodies of the
+  /// function computing the vector. Each gets its own levels after the
+  /// levels of the result, see VarlenAllocator::body.
+  struct BodySite {
+    const Type* type;
+    int32_t levels;
+    int64_t unitsPerRow;
+
+    bool operator==(const BodySite& other) const {
+      return type == other.type && levels == other.levels &&
+          unitsPerRow == other.unitsPerRow;
+    }
+  };
+
+  /// Where the VarlenLevelHeaders of a launch go: consecutive slots in the
+  /// host image of the launch's control block, which the launch copies to
+  /// device memory at 'host' + 'deviceOffset'. 'block' is the host image,
+  /// kept while the headers are in it.
+  struct VarlenHeaders {
+    VarlenLevelHeader* host{nullptr};
+    int64_t deviceOffset{0};
+    WaveBufferPtr block;
+  };
+
+  /// Number of VarlenAllocator headers of a result with 'numLevels' levels
+  /// and the call sites 'body'.
+  static int32_t numVarlenHeaders(
+      int32_t numLevels,
+      const std::vector<BodySite>& body);
+
+  /// Prepares the allocators for a launch. With 'headers', the headers go to
+  /// the 'numVarlenHeaders()' slots at 'headers.host', so that they travel
+  /// with the launch's control block and the host reads them from its host
+  /// image. Without, they are in memory of the vector's arena.
+  void prepareVarlen(
+      int64_t unitsPerRow,
+      bool isRetry,
+      int32_t numLevels,
+      const std::vector<BodySite>& body = {},
+      const VarlenHeaders* headers = nullptr);
+
+  /// Adds an installment of at least 'units' units to 'level' and makes it
+  /// the level's allocation target. Called on host between launches.
+  void addInstallment(int32_t level, int64_t units);
+
+  /// Adds an installment to each level that rows did not fit in during the
+  /// last launch, large enough for these rows. Returns true if any.
+  bool growVarlen();
+
+  /// True if rows gave up or did not fit at any level in the last launch.
+  bool varlenNeedsRetry() const;
+
+  /// Installments added to variable length results in the process. For
+  /// tests.
+  static int64_t numVarlenInstallments();
+
+  /// Clears the outcome counters of the allocators before a retry.
+  void clearVarlenOutcome();
+
+  /// Adds the units allocated in the current installments since the last
+  /// call to numVarlenUnitsAllocated(). Attempts that did not fit and space
+  /// left unused because another level did not fit are not counted. Called
+  /// on host between launches.
+  void countVarlenUnits();
+
+  /// Units allocated by all variable length results in the process. For
+  /// tests.
+  static int64_t numVarlenUnitsAllocated();
+
+  /// The allocator of 'level' of a variable length result, nullptr if none:
+  /// the host copy, which is current after the launch's control block is
+  /// copied back. Level 0 has the row states.
+  VarlenAllocator* FOLLY_NULLABLE varlen(int32_t level = 0) const;
+
+  /// The device address of the allocator of level 0, the one in
+  /// Operand::varlen. nullptr if none.
+  VarlenAllocator* FOLLY_NULLABLE varlenDevice() const;
+
+  /// Sets the blocks of Operands that the values of 'this' may reference.
+  void setOperandBlocks(std::vector<OperandBlockPtr> blocks) {
+    operandBlocks_ = std::move(blocks);
+  }
+
+  const std::vector<OperandBlockPtr>& operandBlocks() const {
+    return operandBlocks_;
+  }
+
+  /// Bytes of the VarlenAllocator headers of all levels, which are contiguous
+  /// from varlen(0).
+  int64_t varlenHeaderBytes() const {
+    return static_cast<int64_t>(
+        sizeof(VarlenLevelHeader) * varlenLevels_.size());
+  }
+
+  /// Returns a Velox vector with a copy of the values in pinned host memory. If
+  /// 'status' and 'operand' are given, the vector has only the selected rows:
+  /// 'numBlocks' is the number of kBlockSize blocks the vector was allocated
+  /// for, 'status' has the row counts per block and 'operand->indices', if not
+  /// nullptr, the rows of each block. These are read on the host. See
+  /// VeloxTransfer for copying many vectors at once.
   VectorPtr toVelox(
       memory::MemoryPool* pool,
       int32_t numBlocks = -1,
       const BlockStatus* status = nullptr,
-      const Operand* operand = nullptr);
+      const Operand* operand = nullptr) const;
 
-  /// Sets 'operand' to point to the buffers of 'this'.
+  /// Sets 'operand' to point to the buffers of 'this'. The Operands of the
+  /// children are written to memory of the vector.
   void toOperand(Operand* operand) const;
+
+  /// Like toOperand(Operand*), with the Operands of the children, and theirs,
+  /// written at '*children', which is advanced past them. They are at
+  /// '*children' + 'deviceOffset' for the device, e.g. in a launch's control
+  /// block. Needs numChildOperands() Operands.
+  void toOperand(Operand* operand, Operand** children, int64_t deviceOffset)
+      const;
+
+  /// Number of Operands of the children, grandchildren etc. of a vector of
+  /// 'type'.
+  static int32_t numChildOperands(const Type& type);
 
   std::string toString() const;
 
  private:
   static VectorEncoding::Simple encodingOf(TypeKind kind);
-
-  // Returns a Velox vector of the first 'size' rows. If 'selected' is given,
-  // only the rows set in it are read. The others may never have been
-  // written.
-  VectorPtr toVeloxBase(
-      memory::MemoryPool* pool,
-      int32_t size,
-      const std::vector<bool>* selected = nullptr);
-
-  // Returns a view on the null flags of the first 'size' rows as a bitmap.
-  // The flags are converted to bits in place.
-  BufferPtr veloxNulls(int32_t size);
-
-  // Returns a Velox vector of strings with the bytes copied from device.
-  VectorPtr stringsToVelox(
-      memory::MemoryPool* pool,
-      int32_t size,
-      const std::vector<bool>* selected);
 
   // Type of the content.
   TypePtr type_;
@@ -209,6 +376,108 @@ class WaveVector {
 
   // Members of a array/map/struct vector.
   std::vector<std::unique_ptr<WaveVector>> children_;
+
+  // Buffers referenced by non-inline strings in 'values_'.
+  std::vector<WaveBufferPtr> stringBuffers_;
+
+  // Operands of 'children_', pointed to by Operand::children.
+  mutable WaveBufferPtr childOperands_;
+
+  // Per row Operand* for Operand::childOverride. nullptr if not written by
+  // expressions.
+  WaveBufferPtr overrides_;
+
+  // Allocation state of one level of a variable length result.
+  struct VarlenLevel {
+    // The type whose bytes or elements the level allocates.
+    const Type* type{nullptr};
+
+    // The VarlenAllocator: its host copy and its device address. Both are in
+    // the launch's control block, or both in 'ownHeaders_'.
+    VarlenAllocator* host{nullptr};
+    VarlenAllocator* device{nullptr};
+
+    // The header that holds 'host', nullptr before the first binding.
+    VarlenLevelHeader* header{nullptr};
+
+    // Installment slots of 'header' used by the current launch and its
+    // retries.
+    int32_t slotsUsed{0};
+
+    // Host address of the element Operands of the current installment: in a
+    // slot of 'header' or in an installment buffer.
+    Operand* installmentHost{nullptr};
+
+    // Levels linked from this one's 'next' and 'body', -1 if none.
+    int32_t nextLevel{-1};
+    int32_t bodyLevel{-1};
+
+    // Buffers of the installments, including the element Operands of arrays
+    // and maps.
+    std::vector<WaveBufferPtr> installments;
+
+    // Index in 'installments' of the first buffer of the current
+    // installment.
+    int32_t currentInstallment{0};
+
+    // Units used per row in the last batch, for sizing the first installment
+    // of the next batch.
+    double lastUnitsPerRow{0};
+
+    // Units of the current installment already added by countVarlenUnits().
+    int64_t unitsCounted{0};
+
+    // True for a level of a call site in a lambda body. A row that does not
+    // fit is computed again from its start, so it needs all of its units in
+    // the next installment, not only the ones that did not fit.
+    bool isBody{false};
+
+    // Expected units per row of a body level.
+    int64_t unitsPerRow{0};
+  };
+
+  // Makes 'numLevels' levels and the levels of 'body' for the current size.
+  // Returns false if it made new levels, true if the levels stay.
+  bool setupVarlenLevels(int32_t numLevels, const std::vector<BodySite>& body);
+
+  // Puts the headers of the levels in 'headers', or in 'ownHeaders_' if
+  // nullptr, copying the previous headers if 'keep', and links them.
+  void bindVarlenHeaders(const VarlenHeaders* headers, bool keep);
+
+  // Sets up 'op' as 'units' rows of 'type' in new buffers added to
+  // 'buffers'. Rows of arrays and maps reference their elements through
+  // Operand::childOverride, rows of structs have their fields.
+  void allocateElements(
+      const Type& type,
+      int64_t units,
+      Operand& op,
+      std::vector<WaveBufferPtr>& buffers);
+
+  std::vector<VarlenLevel> varlenLevels_;
+
+  // The 'body' of the last setupVarlenLevels().
+  std::vector<BodySite> varlenBody_;
+
+  // Row states, give up rows and their work, for level 0.
+  WaveBufferPtr varlenRowBuffer_;
+
+  // The host image holding the headers of the levels, or 'ownHeaders_'.
+  WaveBufferPtr varlenHeaderBlock_;
+
+  // Offset from the host image of the headers to their device copy.
+  int64_t varlenDeviceOffset_{0};
+
+  // Headers in memory of the arena, for a vector prepared without a
+  // control block.
+  WaveBufferPtr ownHeaders_;
+
+  // Blocks with Operands that the values may reference, e.g. the elements of
+  // input arrays in Operand::childOverride.
+  std::vector<OperandBlockPtr> operandBlocks_;
+
+  // Number of rows covered by the row states of level 0.
+  int32_t varlenRows_{0};
+
   bool notNull_{false};
 };
 
@@ -235,7 +504,7 @@ class VeloxWaveBufferView : public BufferView<WaveReleaser> {
   /// allow sharing one allocation for many views. This is done when many
   /// vectors have to be moved as a unit between device and host.
   static BufferPtr
-  create(WaveBufferPtr buffer, int64_t offset = 0, int32_t size = -1) {
+  create(WaveBufferPtr buffer, int64_t offset = 0, int64_t size = -1) {
     return BufferView<WaveReleaser>::create(
         buffer->as<uint8_t>() + offset,
         size == -1 ? buffer->capacity() - offset : size,

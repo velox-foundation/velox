@@ -16,7 +16,9 @@
 # part of the ml_id_compression suite. The directory is entered under
 # NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS as well (see ../CMakeLists.txt), so they
 # need the benchmark switch guarded explicitly rather than relying on the parent.
-if(VELOX_ENABLE_BENCHMARKS)
+# Most of them link nimble_encodings_tests_utils, which ../tests defines only
+# under NIMBLE_BUILD_TESTING, so they are built only with Nimble's tests.
+if(VELOX_ENABLE_BENCHMARKS AND NIMBLE_BUILD_TESTING)
   add_executable(nimble_alprd_benchmark ALPRDBenchmark.cpp)
 
   target_link_libraries(
@@ -125,10 +127,32 @@ if(VELOX_ENABLE_BENCHMARKS)
     fsst
   )
 
+  add_executable(nimble_delta_benchmark DeltaBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_delta_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
+  )
+
   add_executable(nimble_huffman_benchmark HuffmanBenchmark.cpp HuffmanBenchmarkData.h)
 
   target_link_libraries(
     nimble_huffman_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
+  )
+
+  add_executable(nimble_varint_encoding_benchmark VarintBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_varint_encoding_benchmark
     nimble_encodings
     nimble_common
     Folly::follybenchmark
@@ -148,6 +172,17 @@ if(VELOX_ENABLE_BENCHMARKS)
     velox_common_base
     velox_memory
     fmt::fmt
+  )
+
+  add_executable(nimble_rle_benchmark RLEBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_rle_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
   )
 
   add_executable(

@@ -157,7 +157,6 @@ class FileSplitReader {
       const std::shared_ptr<const FileConfig>& fileConfig,
       const ConnectorQueryCtx* connectorQueryCtx,
       const std::shared_ptr<const FileConnectorSplit>& fileSplit,
-      const std::shared_ptr<common::ScanSpec>& scanSpec,
       std::shared_ptr<common::MetadataFilter> metadataFilter,
       const RowTypePtr& requestedType,
       folly::Executor* ioExecutor,
@@ -299,6 +298,11 @@ class FileSplitReader {
       common::ScanSpec* spec,
       const std::string& partitionKey,
       const std::optional<std::string>& value) const;
+
+  // Returns whether setPartitionValue() reads TIMESTAMP partition values as
+  // local time in the session time zone. The base implementation follows
+  // FileConfig::readTimestampPartitionValueAsLocalTime().
+  virtual bool readTimestampPartitionValueAsLocalTime() const;
 
   // Virtual hook called by initialize() to set format-specific reader options
   // on baseReaderOpts_. The base implementation calls configureReaderOptions()

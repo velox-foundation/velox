@@ -45,6 +45,7 @@
 #include "velox/dwio/nimble/common/tests/NimbleFileWriter.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
+#include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
@@ -434,7 +435,7 @@ class ReadWithVisitorTest : public ::testing::Test,
   struct FileContext {
     std::string fileData;
     std::shared_ptr<ReaderBase> readerBase;
-    std::unique_ptr<StripeStreams> streams;
+    std::unique_ptr<FileStripeStreams> streams;
     dwio::common::SplitStats stats{dwio::common::FileFormat::NIMBLE};
     std::unique_ptr<RowSizeTracker> rowSizeTracker;
     EncodingFactory encodingFactory;
@@ -450,7 +451,7 @@ class ReadWithVisitorTest : public ::testing::Test,
         test::createNimbleFile(*rootPool_, input, std::move(writerOptions));
 
     auto readFile = std::make_shared<InMemoryReadFile>(ctx->fileData);
-    dwio::common::ReaderOptions readerOpts(pool());
+    dwio::common::ReaderOptions readerOpts(pool(), nullptr);
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     ctx->readerBase = ReaderBase::create(
@@ -458,7 +459,7 @@ class ReadWithVisitorTest : public ::testing::Test,
             readFile, FileIoContext{.pool = pool()}),
         readerOpts);
 
-    ctx->streams = std::make_unique<StripeStreams>(ctx->readerBase);
+    ctx->streams = std::make_unique<FileStripeStreams>(ctx->readerBase);
     ctx->streams->setStripe(0);
 
     ctx->rowSizeTracker =
@@ -817,7 +818,6 @@ class ReadWithVisitorTest : public ::testing::Test,
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
-        false,
         factory.get(),
         pool());
     uint32_t selectedExceptions = 0;
@@ -1094,7 +1094,6 @@ class ReadWithVisitorTest : public ::testing::Test,
             std::make_unique<dwio::common::SeekableArrayInputStream>(
                 streamData.data(), streamData.size()),
             nullptr,
-            false,
             &ctx->encodingFactory,
             pool());
         decoder.readWithVisitor(visitor);
@@ -2185,13 +2184,9 @@ class ReadWithVisitorTest : public ::testing::Test,
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
-        false,
         &ctx->encodingFactory,
         pool(),
-        /*decodingStats=*/nullptr,
-        /*dictionaryAlphabetLoader=*/nullptr,
-        /*dictionaryAwareReads=*/false,
-        scanFastPath);
+        ChunkedDecoder::Options{.scanFastPath = scanFastPath});
     constexpr vector_size_t kBatchSize{53};
     for (vector_size_t offset = 0; offset < totalRows; offset += kBatchSize) {
       SCOPED_TRACE(fmt::format("offset={}", offset));
@@ -5964,6 +5959,24 @@ TEST_F(ReadWithVisitorTest, encodingLevelDictionaryIndexEncodings) {
       }
     }
   }
+}
+
+// Checks that the hook of the regular dictionary read opts in to the bulk path
+// of the index encoding without scanFastPath, as the fused read does.
+// encodingLevelDictionaryIndexEncodings checks the values that it reads.
+TEST_F(ReadWithVisitorTest, dictionaryIndicesTakeBulkPathByDefault) {
+  using IndicesExtract =
+      dwio::common::ExtractToHook<nimble::detail::DictionaryIndicesHook>;
+  static_assert(nimble::detail::bulkFastPathByDefault<DecoderVisitor<
+                    int32_t,
+                    common::AlwaysTrue,
+                    IndicesExtract,
+                    /*dense=*/true>>());
+  static_assert(nimble::detail::bulkFastPathByDefault<DecoderVisitor<
+                    int32_t,
+                    common::AlwaysTrue,
+                    IndicesExtract,
+                    /*dense=*/false>>());
 }
 
 // Checks dictionary-aware reads with a filter that keeps nulls against a

@@ -29,9 +29,11 @@
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
 
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -77,8 +79,10 @@ struct DecodingStats;
 
 namespace facebook::nimble {
 
+class AlpParameterCache;
 class DecodedStringBuffers;
 class EncodingBufferPool;
+class FsstSymbolTableCache;
 class SharedDictionaryAlphabet;
 
 /// Writer-provided input for shared dictionary value-stream encoding.
@@ -135,6 +139,35 @@ struct ReadWithVisitorParams {
   bool scanFastPath{false};
 };
 
+/// Value types that encoding selection may consider RLE for. A stream's own
+/// values decide, so the dictionary indices, lengths and null flags inside a
+/// string column are integer and bool streams.
+struct RleCandidateTypes {
+  /// Bool streams, such as null flags.
+  bool boolValues{true};
+  /// Integer streams of any width, such as dictionary indices and lengths.
+  bool integerValues{true};
+  /// Float and double streams, including float values selected as their
+  /// integer bits.
+  bool floatValues{true};
+  /// String streams. Their lengths are integer streams.
+  bool stringValues{true};
+
+  bool operator==(const RleCandidateTypes& other) const = default;
+};
+
+/// Parses the comma-separated value types of nimble.rle.candidate_types:
+/// bool, integer, float and string. An empty list keeps every type.
+RleCandidateTypes parseRleCandidateTypes(std::string_view types);
+
+/// Returns the comma-separated names of the value types 'types' allows, as
+/// parseRleCandidateTypes() reads them. Returns an empty string when 'types'
+/// allows none, which parses back to every type.
+std::string toString(const RleCandidateTypes& types);
+
+/// Prints toString(types), such as in test failure messages.
+std::ostream& operator<<(std::ostream& out, const RleCandidateTypes& types);
+
 class Encoding {
  public:
   /// Options that control encoding behavior during encode and decode.
@@ -155,6 +188,18 @@ class Encoding {
     /// Optional pool for Nimble Buffer scratch arenas used while encoding
     /// nested child streams.
     EncodingBufferPool* encodingBufferPool = nullptr;
+
+    /// Optional cache of the ALP parameter searches of the stream being
+    /// encoded. When set, a search of an input searched before returns the
+    /// remembered (exponent, factor) pair. Encoded bytes are unchanged.
+    AlpParameterCache* alpParameterCache = nullptr;
+
+    /// Optional FSST symbol table kept across the chunks of the stream being
+    /// encoded. When set, FSST compresses with the cached table while it fits
+    /// the input instead of training a table for each input, and caches the
+    /// tables it trains. Each encoding still stores the table that compressed
+    /// it, so readers need nothing new.
+    FsstSymbolTableCache* fsstSymbolTableCache = nullptr;
 
     /// FrequencyPartitionEncoding index type (cast to FreqPartIndexType).
     /// 0 = NoIndex (default, backward-compatible), 1 = PerTierBitmaps,
@@ -189,6 +234,28 @@ class Encoding {
     /// full value width. Only the writer reads this option: a reader looks
     /// indices up in the stored alphabet whatever its order.
     bool sortDictionaryAlphabet{false};
+
+    /// When true, MainlyConstantEncoding::estimateSize prices both children of
+    /// numeric streams as the nested selection in encode() picks them: as the
+    /// candidate with the lowest size times read factor. The is-common bitmap
+    /// is priced among SparseBool, Constant and Trivial. The other values are
+    /// priced over their own range and unique count among FixedBitWidth,
+    /// Constant, Trivial and, for integers, Dictionary. When false, it prices
+    /// the bitmap as SparseBool and the other values as FixedBitWidth over the
+    /// range of the whole stream. String streams always keep the default
+    /// estimate. Only the writer reads this option.
+    // TODO: Enable by default.
+    bool mainlyConstantNestedEstimate{false};
+
+    /// Value types ManualEncodingSelectionPolicy considers RLE for; every type
+    /// by default. When limited to integers and bools, as in DWRF and Parquet,
+    /// float, double and string streams with repeated values fall back to the
+    /// other candidates, such as Dictionary, whose integer indices can still
+    /// be run-length encoded. Encoding layouts that name RLE still write it.
+    /// Only the writer reads this option.
+    // TODO: This option could be temporary. Typed encoding selection, which
+    // picks candidates and read factors per value type, would cover it.
+    RleCandidateTypes rleCandidateTypes{};
 
     /// When true, FixedBitWidthEncoding stores eligible integer chunks as
     /// typed lanes: values in whole 16-, 32- or type-width lanes, handed to
@@ -240,6 +307,11 @@ class Encoding {
 
     /// Per-column decoding statistics for timing decompression.
     velox::dwio::common::DecodingStats* decodingStats = nullptr;
+
+    /// When true, a decoded encoding may prepare parts that some reads do not
+    /// need when it first uses them instead of when it is made. Only readers
+    /// set this option.
+    bool deferredDecoding{false};
 
     /// Direct alphabet for SharedDictionary encodings when the read path has
     /// already resolved the dictionary bound to this value stream.
@@ -681,7 +753,10 @@ void readDenseMaterializedIndices(
   outerNonNullRows.resize(numNonNulls);
   auto* rawOuterNonNullRows = outerNonNullRows.data();
   velox::simd::indicesOfSetBits(
-      rawNulls, readOffset, readOffset + numReadRows, rawOuterNonNullRows);
+      rawNulls,
+      readOffset,
+      readOffset + numReadRows,
+      outerNonNullRows.paddedData());
   for (auto& row : outerNonNullRows) {
     row = row - readOffset + valueOutputOffset;
   }
@@ -879,7 +954,7 @@ void readWithVisitorFast(
     }
     outerRows.resize(numRows);
     auto numNonNulls = velox::simd::indicesOfSetBits(
-        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.data());
+        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.paddedData());
     outerRows.resize(numNonNulls);
     if (outerRows.empty()) {
       if constexpr (kOutputNulls) {

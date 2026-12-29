@@ -1113,14 +1113,14 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
         std::move(readParams));
   }
 
-  void verifySlidingWindowMap(
+  void verifyMapWithOffsets(
       int deduplicatedMapCount,
       const std::vector<int32_t>& keys,
       const std::vector<float>& values,
       const std::vector<int32_t>& offsets,
       const std::vector<int32_t>& nulls = {}) {
     auto type = velox::ROW({
-        {"slidingWindowMap", velox::MAP(velox::INTEGER(), velox::REAL())},
+        {"mapWithOffsets", velox::MAP(velox::INTEGER(), velox::REAL())},
     });
 
     auto rowType = std::dynamic_pointer_cast<const velox::RowType>(type);
@@ -1128,7 +1128,7 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
     LOG(INFO) << "seed: " << seed;
 
     nimble::WriterOptions writerOptions;
-    writerOptions.deduplicatedMapColumns.insert("slidingWindowMap");
+    writerOptions.deduplicatedMapColumns.insert("mapWithOffsets");
     velox::test::VectorMaker vectorMaker{leafPool_.get()};
 
     auto iterations = 20;
@@ -1158,7 +1158,7 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
           rowType,
           [&](auto& /*type*/) {
             return vectorMaker.rowVector(
-                {"slidingWindowMap"},
+                {"mapWithOffsets"},
                 {
                     vectorMaker.mapVector(
                         offsets, keysVector, valuesVector, nulls),
@@ -2401,15 +2401,15 @@ TEST_P(BatchReaderTest, nullVectors) {
   ASSERT_FALSE(reader.next(1, result));
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapSizeOne) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsSizeOne) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2},
       /* values */ {0.1, 0.2},
       /* offsets */ {0});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2},
       /* values */ {0.1, 0.2},
@@ -2417,15 +2417,15 @@ TEST_P(BatchReaderTest, slidingWindowMapSizeOne) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapSizeTwo) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsSizeTwo) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2, 1, 2},
       /* values */ {0.1, 0.2, 0.1, 0.2},
       /* offsets */ {0, 2});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2, 1, 2},
       /* values */ {0.1, 0.2, 0.1, 0.2},
@@ -2433,21 +2433,21 @@ TEST_P(BatchReaderTest, slidingWindowMapSizeTwo) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapEmpty) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsEmpty) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
       /* offsets */ {0});
 
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
       /* offsets */ {0, 0, 0});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
@@ -2455,15 +2455,15 @@ TEST_P(BatchReaderTest, slidingWindowMapEmpty) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapMixedEmptyLength) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsMixedEmptyLength) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 5,
       /* keys */ {1, 2, 2, 1, 1, 2, 4, 4},
       /* values */ {0.1, 0.2, 0.2, 0.1, 0.1, 0.3, 0.4, 0.4},
       /* offsets */ {0, 2, 4, 4, 4, 6, 6, 6, 6, 7});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 5,
       /* keys */ {1, 2, 2, 1, 1, 2, 4, 4},
       /* values */ {0.1, 0.2, 0.2, 0.1, 0.1, 0.3, 0.4, 0.4},
@@ -5577,7 +5577,7 @@ TEST_P(BatchReaderTest, flatMapSkipAllTrueInMapStreamWithNulls) {
   }
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapNestedInFlatMap) {
+TEST_P(BatchReaderTest, mapWithOffsetsNestedInFlatMap) {
   auto type = velox::ROW({
       {"nested_map",
        velox::MAP(
@@ -6349,9 +6349,14 @@ class TestNimbleReaderFactory {
   velox::memory::MemoryPool* const pool_;
 };
 
+// With `withMap`, appends a MAP(INTEGER, BIGINT) column "m" whose rows cycle
+// through null, empty and non-empty maps, and some of whose values are null.
+// Its values are drawn from the rng only when it is appended, so a seed yields
+// the same vectors for callers without it.
 std::vector<velox::VectorPtr> createSkipSeekVectors(
-    velox::memory::MemoryPool& pool,
-    const std::vector<int>& rowsPerStripe) {
+    const std::vector<int>& rowsPerStripe,
+    bool withMap,
+    velox::memory::MemoryPool& pool) {
   uint32_t seed = FLAGS_reader_tests_seed > 0 ? FLAGS_reader_tests_seed
                                               : folly::Random::rand32();
   LOG(INFO) << "seed: " << seed;
@@ -6362,30 +6367,45 @@ std::vector<velox::VectorPtr> createSkipSeekVectors(
 
   for (auto i = 0; i < rowsPerStripe.size(); ++i) {
     std::string s;
-    vectors[i] = vectorMaker.rowVector(
-        {"a", "b", "dictionaryArray"},
-        {vectorMaker.flatVector<int32_t>(
-             rowsPerStripe[i],
-             /* valueAt */
-             [&rng](auto /* row */) { return folly::Random::rand32(rng); },
-             /* isNullAt */ [](auto row) { return row % 2 == 1; }),
-         vectorMaker.flatVector<velox::StringView>(
-             rowsPerStripe[i],
-             /* valueAt */
-             [&s, &rng](auto /* row */) {
-               s = "arf_" + folly::to<std::string>(folly::Random::rand32(rng));
-               return velox::StringView(s.data(), s.size());
-             },
-             /* isNullAt */ [](auto row) { return row % 2 == 1; }),
-         vectorMaker.arrayVector<int32_t>(
-             rowsPerStripe[i],
-             /* sizeAt */
-             [](auto /* row */) { return 1; },
-             /* valueAt */
-             [](auto row) {
-               /* duplicated values to check cache usage */
-               return row / 4;
-             })});
+    std::vector<std::string> names{"a", "b", "dictionaryArray"};
+    std::vector<velox::VectorPtr> children{
+        vectorMaker.flatVector<int32_t>(
+            rowsPerStripe[i],
+            /* valueAt */
+            [&rng](auto /* row */) { return folly::Random::rand32(rng); },
+            /* isNullAt */ [](auto row) { return row % 2 == 1; }),
+        vectorMaker.flatVector<velox::StringView>(
+            rowsPerStripe[i],
+            /* valueAt */
+            [&s, &rng](auto /* row */) {
+              s = "arf_" + folly::to<std::string>(folly::Random::rand32(rng));
+              return velox::StringView(s);
+            },
+            /* isNullAt */ [](auto row) { return row % 2 == 1; }),
+        vectorMaker.arrayVector<int32_t>(
+            rowsPerStripe[i],
+            /* sizeAt */
+            [](auto /* row */) { return 1; },
+            /* valueAt */
+            [](auto row) {
+              /* duplicated values to check cache usage */
+              return row / 4;
+            })};
+    if (withMap) {
+      names.emplace_back("m");
+
+      // A map holds at most three consecutive elements, so keying elements by
+      // index modulo 5 keeps each map's keys distinct.
+      children.push_back(vectorMaker.mapVector<int32_t, int64_t>(
+          rowsPerStripe[i],
+          /* sizeAt */ [](auto row) { return row % 4; },
+          /* keyAt */ [](auto index) { return index % 5 + 1; },
+          /* valueAt */
+          [&rng](auto /* index */) { return folly::Random::rand32(rng); },
+          /* isNullAt */ [](auto row) { return row % 3 == 2; },
+          /* valueIsNullAt */ [](auto index) { return index % 7 == 3; }));
+    }
+    vectors[i] = vectorMaker.rowVector(names, children);
   }
 
   return vectors;
@@ -6423,7 +6443,8 @@ void readAndVerifyContent(
 
 TEST_P(BatchReaderTest, readerSeekTest) {
   // Generate an Nimble file with 3 stripes and 10 rows each
-  auto vectors = createSkipSeekVectors(*leafPool_, {10, 10, 10});
+  auto vectors =
+      createSkipSeekVectors({10, 10, 10}, /*withMap=*/false, *leafPool_);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6522,7 +6543,8 @@ TEST_P(BatchReaderTest, readerSeekTest) {
 
 TEST_P(BatchReaderTest, readerSkipTest) {
   // Generate an Nimble file with 3 stripes and 10 rows each
-  auto vectors = createSkipSeekVectors(*leafPool_, {10, 10, 10});
+  auto vectors =
+      createSkipSeekVectors({10, 10, 10}, /*withMap=*/false, *leafPool_);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6745,7 +6767,7 @@ TEST_P(BatchReaderTest, readerSkipTest) {
 
 TEST_P(BatchReaderTest, readerSkipSingleStripeTest) {
   // Generate an Nimble file with 1 stripe and 12 rows
-  auto vectors = createSkipSeekVectors(*leafPool_, {12});
+  auto vectors = createSkipSeekVectors({12}, /*withMap=*/false, *leafPool_);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6798,7 +6820,7 @@ TEST_P(BatchReaderTest, readerSkipSingleStripeTest) {
 
 TEST_P(BatchReaderTest, readerSeekSingleStripeTest) {
   // Generate an Nimble file with 1 stripes and 11 rows
-  auto vectors = createSkipSeekVectors(*leafPool_, {11});
+  auto vectors = createSkipSeekVectors({11}, /*withMap=*/false, *leafPool_);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6832,7 +6854,8 @@ TEST_P(BatchReaderTest, readerSeekSingleStripeTest) {
 
 TEST_P(BatchReaderTest, readerSkipUnevenStripesTest) {
   // Generate an Nimble file with 4 stripes
-  auto vectors = createSkipSeekVectors(*leafPool_, {12, 15, 25, 18});
+  auto vectors =
+      createSkipSeekVectors({12, 15, 25, 18}, /*withMap=*/false, *leafPool_);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -6859,6 +6882,81 @@ TEST_P(BatchReaderTest, readerSkipUnevenStripesTest) {
     velox::VectorPtr result;
     EXPECT_FALSE(reader.next(1, result));
   }
+}
+
+TEST_P(BatchReaderTest, hybridFlatMapSkipsAndSeeksAcrossStripes) {
+  auto vectors =
+      createSkipSeekVectors({12, 15, 25, 18}, /*withMap=*/true, *leafPool_);
+  nimble::WriterOptions writerOptions;
+  writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
+  writerOptions.hybridFlatMapColumns.emplace(
+      "m",
+      nimble::test::makeHybridFlatMap(
+          nimble::ScalarKind::Int32,
+          {{"1", "2"}, {"4"}},
+          nimble::HybridFlatMap::KeyPresenceMode::kBitmap));
+
+  // Splits the group value streams into several chunks, so skips cross chunk
+  // boundaries. Key-presence and in-map streams are never chunked.
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.maxStreamChunkRawSize = 32;
+
+  TestNimbleReaderFactory readerFactory(
+      *leafPool_, *rootPool_, vectors, writerOptions);
+  auto reader = readerFactory.createReader();
+
+  // [Stripe# 0, Current Pos: 0], After skip [Stripe# 0, Current Pos: 5]
+  EXPECT_EQ(reader.skipRows(5), 5);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 4,
+      /* expectedNumberOfRows */ 4,
+      /* expectedStripe */ 0,
+      /* expectedRowInStripe */ 5);
+
+  // [Stripe# 0, Current Pos: 9], After skip [Stripe# 2, Current Pos: 7]
+  EXPECT_EQ(reader.skipRows(25), 25);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 10,
+      /* expectedNumberOfRows */ 10,
+      /* expectedStripe */ 2,
+      /* expectedRowInStripe */ 7);
+
+  // [Stripe# 2, Current Pos: 17], After skip [Stripe# 2, Current Pos: 20]
+  EXPECT_EQ(reader.skipRows(3), 3);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 10,
+      /* expectedNumberOfRows */ 5,
+      /* expectedStripe */ 2,
+      /* expectedRowInStripe */ 20);
+
+  // [Stripe# 3, Current Pos: 0], After seek [Stripe# 1, Current Pos: 8]
+  EXPECT_EQ(reader.seekToRow(20), 20);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 10,
+      /* expectedNumberOfRows */ 7,
+      /* expectedStripe */ 1,
+      /* expectedRowInStripe */ 8);
+
+  // [Stripe# 2, Current Pos: 0], After seek [Stripe# 3, Current Pos: 8]
+  EXPECT_EQ(reader.seekToRow(60), 60);
+  readAndVerifyContent(
+      reader,
+      vectors,
+      /* rowsToRead */ 20,
+      /* expectedNumberOfRows */ 10,
+      /* expectedStripe */ 3,
+      /* expectedRowInStripe */ 8);
+
+  velox::VectorPtr result;
+  EXPECT_FALSE(reader.next(1, result));
 }
 
 // this test is created to keep an eye on the default value for T() for
@@ -6900,7 +6998,8 @@ struct RangeTestParams {
 
 TEST_P(BatchReaderTest, rangeReads) {
   // Generate an Nimble file with 4 stripes
-  auto vectors = createSkipSeekVectors(*leafPool_, {10, 15, 25, 9});
+  auto vectors =
+      createSkipSeekVectors({10, 15, 25, 9}, /*withMap=*/false, *leafPool_);
   nimble::WriterOptions writerOptions;
   writerOptions.dictionaryArrayColumns.insert("dictionaryArray");
 
@@ -9376,6 +9475,79 @@ TEST_P(BatchReaderTest, attributesByColumnEmptyByDefault) {
   EXPECT_TRUE(rowSchema.childAt(1)->attributes().empty());
 }
 
+// In field-ID mode with required field IDs, the batch reader fails on a file
+// that it cannot bind by field ID instead of binding the file columns by name.
+TEST_P(BatchReaderTest, requireFieldIds) {
+  facebook::velox::test::VectorMaker vectorMaker(leafPool_.get());
+  // Stamps field IDs 1 to 3 on a, s and s.x, but none on s.y.
+  const auto file =
+      std::make_shared<velox::InMemoryReadFile>(nimble::test::createNimbleFile(
+          *rootPool_,
+          vectorMaker.rowVector(
+              {"a", "s"},
+              {vectorMaker.flatVector<int64_t>({1, 2}),
+               vectorMaker.rowVector(
+                   {"x", "y"},
+                   {vectorMaker.flatVector<int64_t>({3, 4}),
+                    vectorMaker.flatVector<int64_t>({5, 6})})}),
+          {.schemaAttributes = {
+               {1, {{"iceberg.id", "1"}}},
+               {2, {{"iceberg.id", "2"}}},
+               {3, {{"iceberg.id", "3"}}},
+           }}));
+  velox::dwio::common::ReaderOptions options(leafPool_.get(), nullptr);
+  options.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  options.setFileSchema(
+      velox::ROW({
+          {"a2", velox::BIGINT()},
+          {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+      }));
+  options.setFieldIds({{1, {}}, {2, {{3, {}}, {4, {}}}}});
+  options.setFieldIdAttributeKey("iceberg.id");
+  // By default, s.y keeps its file name.
+  EXPECT_EQ(
+      velox::nimble::detail::createBatchReader(options, file, {})
+          ->rowType()
+          ->toString(),
+      "ROW<a2:BIGINT,s2:ROW<x2:BIGINT,y:BIGINT>>");
+
+  options.setRequireFieldIds(true);
+  NIMBLE_ASSERT_USER_THROW(
+      velox::nimble::detail::createBatchReader(options, file, {}),
+      "File column must have a field ID in field-ID column mapping mode: "
+      "y in <InMemoryReadFile>");
+  {
+    auto noFieldIds = options;
+    noFieldIds.setFieldIds({});
+    NIMBLE_ASSERT_USER_THROW(
+        velox::nimble::detail::createBatchReader(noFieldIds, file, {}),
+        "Field-ID column mapping must have field IDs: <InMemoryReadFile>");
+  }
+  {
+    auto noKey = options;
+    noKey.setFieldIdAttributeKey("");
+    NIMBLE_ASSERT_USER_THROW(
+        velox::nimble::detail::createBatchReader(noKey, file, {}),
+        "Field-ID column mapping must have a field-ID attribute key: "
+        "<InMemoryReadFile>");
+  }
+  {
+    // a is a BIGINT in the file but a ROW in the table.
+    auto kindMismatch = options;
+    kindMismatch.setFileSchema(
+        velox::ROW({
+            {"a2", velox::ROW("z", velox::BIGINT())},
+            {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+        }));
+    kindMismatch.setFieldIds({{1, {{5, {}}}}, {2, {{3, {}}, {4, {}}}}});
+    NIMBLE_ASSERT_USER_THROW(
+        velox::nimble::detail::createBatchReader(kindMismatch, file, {}),
+        "File schema must match the table schema by field ID: "
+        "<InMemoryReadFile>");
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     FsstStringBatchReaderTestSuite,
     FsstStringBatchReaderTest,
@@ -9428,7 +9600,8 @@ class RecordingUnitLoaderFactory : public Factory {
 } // namespace
 
 TEST_P(BatchReaderTest, projectedStripePrefetchMatchesOnDemand) {
-  auto vectors = createSkipSeekVectors(*leafPool_, {80, 83, 81, 73});
+  auto vectors =
+      createSkipSeekVectors({80, 83, 81, 73}, /*withMap=*/false, *leafPool_);
   auto file = std::make_shared<velox::InMemoryReadFile>(
       nimble::test::createNimbleFile(*rootPool_, vectors));
   auto executor = std::make_shared<folly::ManualExecutor>();
@@ -9439,7 +9612,14 @@ TEST_P(BatchReaderTest, projectedStripePrefetchMatchesOnDemand) {
         FactoryKind::kParallel}) {
     SCOPED_TRACE(static_cast<int>(factoryKind));
     const bool prefetch = factoryKind == FactoryKind::kParallel;
-    velox::dwio::common::ReaderOptions options(leafPool_.get());
+    auto scanSpec = std::make_shared<velox::common::ScanSpec>("root");
+    for (int column = 0; column < 2; ++column) {
+      auto* field = scanSpec->getOrCreateChild(
+          velox::common::Subfield(column == 0 ? "a" : "b"));
+      field->setProjectOut(true);
+      field->setChannel(column);
+    }
+    velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
     auto reader = velox::nimble::detail::createBatchReader(options, file, {});
     size_t numPrefetchScheduled{0};
     size_t numBlockedOnIoCallbacks{0};
@@ -9464,14 +9644,6 @@ TEST_P(BatchReaderTest, projectedStripePrefetchMatchesOnDemand) {
         velox::checkedPointerCast<const velox::RowType>(vectors[0]->type()),
         std::vector<std::string>{"a", "b"});
     velox::dwio::common::RowReaderOptions rowOptions;
-    auto scanSpec = std::make_shared<velox::common::ScanSpec>("root");
-    for (int column = 0; column < 2; ++column) {
-      auto* field = scanSpec->getOrCreateChild(
-          velox::common::Subfield(column == 0 ? "a" : "b"));
-      field->setProjectOut(true);
-      field->setChannel(column);
-    }
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.select(selector);
     size_t numStripeCountCallbacks{0};
     rowOptions.setStripeCountCallback([&](auto) { ++numStripeCountCallbacks; });

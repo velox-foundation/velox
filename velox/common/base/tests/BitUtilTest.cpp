@@ -16,6 +16,7 @@
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Crc.h"
+#include "velox/common/base/SimdUtil.h"
 #include "velox/type/HugeInt.h"
 
 #include <cstring>
@@ -694,7 +695,9 @@ TEST_F(BitUtilTest, toString) {
 TEST_F(BitUtilTest, scatterBits) {
   constexpr int32_t kSize = 100;
   constexpr int32_t kNumBits = kSize * 64 - 2;
-  std::vector<uint64_t> mask(kSize);
+  // scatterBits reads and writes past the last bit, into this padding.
+  constexpr int32_t kPaddingWords = simd::kPadding / sizeof(uint64_t);
+  std::vector<uint64_t> mask(kSize + kPaddingWords);
   auto maskData = mask.data();
 
   // Ranges of tens of set and unset bits.
@@ -718,23 +721,43 @@ TEST_F(BitUtilTest, scatterBits) {
   }
 
   auto numInMask = bits::countBits(maskData, 0, kNumBits);
-  std::vector<uint64_t> source(kSize);
+  std::vector<uint64_t> source(kSize + kPaddingWords);
   uint64_t seed = 0x123456789abcdef0LL;
   for (auto& item : source) {
     item = seed;
     seed *= 0x5cdf;
   }
-  std::vector<char> test(kSize * 8);
-  std::vector<char> reference(kSize * 8);
+  // The padding holds a pattern that neither path may change.
+  constexpr char kPattern = 0x5a;
+  std::vector<char> test(kSize * 8 + simd::kPadding, kPattern);
+  std::vector<char> reference(kSize * 8 + simd::kPadding, kPattern);
   auto sourceAsChar = reinterpret_cast<char*>(source.data());
-  scatterBits(numInMask, kNumBits, sourceAsChar, maskData, test.data());
+  const auto paddedSource = Padded<const char>::assumePadded(sourceAsChar);
+  const auto paddedMask = Padded<const uint64_t>::assumePadded(maskData);
+  scatterBits(
+      numInMask,
+      kNumBits,
+      paddedSource,
+      paddedMask,
+      Padded<char>::assumePadded(test.data()));
   // Generate the reference output with the non-BMI implementation.
   FLAGS_bmi2 = false; // NOLINT
-  scatterBits(numInMask, kNumBits, sourceAsChar, maskData, reference.data());
+  scatterBits(
+      numInMask,
+      kNumBits,
+      paddedSource,
+      paddedMask,
+      Padded<char>::assumePadded(reference.data()));
   FLAGS_bmi2 = true; // NOLINT
   EXPECT_EQ(reference, test);
+  for (auto bit = kNumBits; bit < test.size() * 8; ++bit) {
+    EXPECT_EQ(
+        bits::isBitSet(test.data(), bit), bits::isBitSet(&kPattern, bit % 8))
+        << bit;
+  }
   // Repeat the same in place.
-  scatterBits(numInMask, kNumBits, sourceAsChar, maskData, sourceAsChar);
+  const auto inPlace = Padded<char>::assumePadded(sourceAsChar);
+  scatterBits(numInMask, kNumBits, inPlace, paddedMask, inPlace);
   for (int32_t i = kNumBits - 1; i >= 0; --i) {
     EXPECT_EQ(
         bits::isBitSet(reference.data(), i), bits::isBitSet(sourceAsChar, i));
@@ -915,6 +938,38 @@ TEST_F(BitUtilTest, roundUp) {
     SCOPED_TRACE(testData.debugString());
     ASSERT_EQ(
         bits::roundUp(testData.value, testData.factor), testData.expected);
+  }
+}
+
+TEST_F(BitUtilTest, roundDown) {
+  struct {
+    uint64_t value;
+    uint64_t factor;
+    uint64_t expected;
+
+    std::string debugString() const {
+      return fmt::format(
+          "value: {}, factor: {}, expected: {}", value, factor, expected);
+    }
+  } testSettings[] = {
+      {0, 8, 0},
+      {7, 8, 0},
+      {8, 8, 8},
+      {10, 1, 10},
+      {10, 3, 9},
+      {10, 4, 8},
+      {10, 10, 10},
+      {10, 11, 0},
+      {15, 8, 8},
+      {16, 8, 16},
+      {56, 8, 56},
+      {63, 8, 56},
+  };
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    ASSERT_EQ(
+        bits::roundDown(testData.value, testData.factor), testData.expected);
   }
 }
 

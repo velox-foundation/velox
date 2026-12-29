@@ -486,7 +486,8 @@ TEST_P(IndexScanCursorTest, returnsCallerScratchEncodingOptions) {
 
 TEST_P(IndexScanCursorTest, releasesSelectiveReaderStripeOwnership) {
   writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/1);
-  velox::dwio::common::ReaderOptions options(leafPool_.get());
+  velox::dwio::common::ReaderOptions options(
+      leafPool_.get(), /*scanSpec=*/nullptr);
   configureReaderOptions(
       options,
       /*setDataIoStats=*/true,
@@ -500,7 +501,7 @@ TEST_P(IndexScanCursorTest, releasesSelectiveReaderStripeOwnership) {
   auto readerBase = ReaderBase::create(std::move(input), options);
   std::weak_ptr<ReaderBase> owner = readerBase;
   {
-    facebook::nimble::StripeStreams selectiveStreams{readerBase};
+    facebook::nimble::FileStripeStreams selectiveStreams{readerBase};
     readerBase.reset();
     selectiveStreams.setStripe(0);
     auto cursor = makeCursor();

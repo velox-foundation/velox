@@ -16,6 +16,7 @@
 #include "velox/connectors/paimon/PaimonDataFileMeta.h"
 
 #include <fmt/format.h>
+#include <folly/json.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <sstream>
@@ -30,6 +31,7 @@ TEST(PaimonDataFileTest, serializeRoundTrip) {
   PaimonDataFile file;
   file.path = "data.parquet";
   file.fileFormat = dwio::common::FileFormat::PARQUET;
+  file.schemaId = 3;
   file.size = 4096;
   file.rowCount = 500;
   file.level = 1;
@@ -46,6 +48,7 @@ TEST(PaimonDataFileTest, serializeRoundTrip) {
 
   EXPECT_EQ(deserialized.path, "data.parquet");
   EXPECT_EQ(deserialized.fileFormat, dwio::common::FileFormat::PARQUET);
+  EXPECT_EQ(deserialized.schemaId, 3);
   EXPECT_EQ(deserialized.size, 4096);
   EXPECT_EQ(deserialized.rowCount, 500);
   EXPECT_EQ(deserialized.level, 1);
@@ -96,6 +99,8 @@ TEST(PaimonDataFileTest, serializeDefaultValues) {
   EXPECT_EQ(deserialized.source, PaimonDataFile::Source::kAppend);
   EXPECT_FALSE(deserialized.deletionFile.has_value());
   EXPECT_EQ(deserialized.fileFormat, dwio::common::FileFormat::ORC);
+  EXPECT_FALSE(deserialized.schemaId.has_value());
+  EXPECT_EQ(serialized.count("schemaId"), 0);
 }
 
 TEST(PaimonDataFileTest, serializeFileFormat) {
@@ -135,6 +140,31 @@ TEST(PaimonDataFileTest, serializeUnknownDeleteRowCount) {
   EXPECT_FALSE(PaimonDataFile::create(serialized).deleteRowCount.has_value());
 }
 
+TEST(PaimonDataFileTest, serializeKeyRange) {
+  PaimonDataFile file;
+  file.path = "data.orc";
+  file.fileFormat = dwio::common::FileFormat::ORC;
+  // The coordinator may not send the key range.
+  {
+    auto serialized = file.serialize();
+    EXPECT_EQ(serialized.count("minKey"), 0);
+    EXPECT_EQ(serialized.count("maxKey"), 0);
+    serialized["minKey"] = nullptr;
+    serialized["maxKey"] = nullptr;
+    const auto deserialized = PaimonDataFile::create(serialized);
+    EXPECT_FALSE(deserialized.minKey.has_value());
+    EXPECT_FALSE(deserialized.maxKey.has_value());
+  }
+  // Keys are binary, so they can hold bytes that are not valid in JSON strings.
+  // An empty key is not a missing one.
+  file.minKey = "";
+  file.maxKey = std::string("\x00\x00\x00\x01\xff\x80\"\n", 8);
+  const auto deserialized =
+      PaimonDataFile::create(folly::parseJson(folly::toJson(file.serialize())));
+  EXPECT_EQ(deserialized.minKey, file.minKey);
+  EXPECT_EQ(deserialized.maxKey, file.maxKey);
+}
+
 TEST(PaimonDataFileTest, toString) {
   PaimonDataFile file;
   file.path = "data.orc";
@@ -146,6 +176,7 @@ TEST(PaimonDataFileTest, toString) {
   auto str = file.toString();
   EXPECT_THAT(str, testing::HasSubstr("data.orc"));
   EXPECT_THAT(str, testing::HasSubstr("format=orc"));
+  EXPECT_THAT(str, testing::HasSubstr("schemaId=none"));
   EXPECT_THAT(str, testing::HasSubstr("size=1024"));
   EXPECT_THAT(str, testing::HasSubstr("rows=100"));
   EXPECT_THAT(str, testing::HasSubstr("level=0"));
@@ -160,11 +191,13 @@ TEST(PaimonDataFileTest, toStringChangelog) {
   file.size = 2048;
   file.rowCount = 200;
   file.level = 1;
+  file.schemaId = 7;
   file.type = PaimonDataFile::Type::kChangelog;
   file.source = PaimonDataFile::Source::kCompact;
   file.deletionFile = PaimonDeletionFile{"del.bin", 0, 64, 2};
 
   auto str = file.toString();
+  EXPECT_THAT(str, testing::HasSubstr("schemaId=7"));
   EXPECT_THAT(str, testing::HasSubstr("type=CHANGELOG"));
   EXPECT_THAT(str, testing::HasSubstr("source=COMPACT"));
   EXPECT_THAT(str, testing::HasSubstr("del.bin"));
@@ -175,6 +208,7 @@ TEST(PaimonDataFileTest, defaultValues) {
   PaimonDataFile file;
   EXPECT_TRUE(file.path.empty());
   EXPECT_EQ(file.fileFormat, dwio::common::FileFormat::UNKNOWN);
+  EXPECT_FALSE(file.schemaId.has_value());
   EXPECT_EQ(file.size, 0);
   EXPECT_EQ(file.rowCount, 0);
   EXPECT_EQ(file.level, 0);

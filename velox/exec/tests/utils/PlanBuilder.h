@@ -110,6 +110,11 @@ class PlanBuilder {
   explicit PlanBuilder(memory::MemoryPool* pool = nullptr)
       : PlanBuilder(std::make_shared<core::PlanNodeIdGenerator>(), pool) {}
 
+  /// How the plan's shuffles move data.  A plan uses one transport for all of
+  /// them.  Exchanges take the transport and serde; outputs take the
+  /// transport options too.
+  using ShuffleOptions = core::ShuffleOptions;
+
   /// Constructor that allows an initial plane node to be specified for testing
   /// this is useful when testing additional connectors that do not rely on the
   /// table scan node supported below.
@@ -124,8 +129,8 @@ class PlanBuilder {
   virtual ~PlanBuilder() = default;
 
   /// Returns an empty PlanBuilder that shares this builder's
-  /// PlanNodeIdGenerator, memory pool and parse options, to build another
-  /// input of the same plan, e.g. a join's build side.
+  /// PlanNodeIdGenerator, memory pool, parse options and shuffle options, to
+  /// build another input of the same plan, e.g. a join's build side.
   PlanBuilder newPlan() const;
 
   static constexpr const std::string_view kHiveDefaultConnectorId{"test-hive"};
@@ -377,6 +382,14 @@ class PlanBuilder {
       return *this;
     }
 
+    /// @param requiredSubfieldsComplete Forwarded into the HiveTableHandle. See
+    /// FileTableHandle::requiredSubfieldsComplete().
+    TableScanBuilder& requiredSubfieldsComplete(
+        bool requiredSubfieldsComplete) {
+      requiredSubfieldsComplete_ = requiredSubfieldsComplete;
+      return *this;
+    }
+
     /// Stop the TableScanBuilder.
     PlanBuilder& endTableScan() {
       planBuilder_.planNode_ = build(planBuilder_.nextPlanNodeId());
@@ -445,6 +458,7 @@ class PlanBuilder {
     RowTypePtr dataColumns_;
     std::vector<std::string> indexColumns_;
     std::vector<int32_t> dataColumnFieldIds_;
+    bool requiredSubfieldsComplete_{false};
     std::vector<connector::hive::HiveColumnHandlePtr> filterColumnHandles_;
     std::unordered_map<std::string, std::string> columnAliases_;
     connector::ConnectorTableHandlePtr tableHandle_;
@@ -793,13 +807,11 @@ class PlanBuilder {
   /// splits.
   ///
   /// @param outputType The type of the data coming in and out of the exchange.
-  /// @param serdeKind The kind of seralized data format.
-  /// @param transportKind The transport the data is received over; see
-  /// core::TransportKind.
+  /// @param shuffleOptions The serde and transport of the exchange.  Defaults
+  /// to the builder's.
   PlanBuilder& exchange(
       const RowTypePtr& outputType,
-      std::string serdeKind,
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Add a MergeExchangeNode using specified ORDER BY clauses.
   ///
@@ -809,11 +821,13 @@ class PlanBuilder {
   ///
   /// By default, uses ASC NULLS LAST sort order, e.g. column "a" above will use
   /// ASC NULLS LAST and column "b" will use DESC NULLS LAST.
+  ///
+  /// @param shuffleOptions The serde and transport of the exchange.  Defaults
+  /// to the builder's.
   PlanBuilder& mergeExchange(
       const RowTypePtr& outputType,
       const std::vector<std::string>& keys,
-      std::string serdeKind,
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Add a ProjectNode using specified SQL expressions.
   ///
@@ -1437,21 +1451,21 @@ class PlanBuilder {
   /// the input. Output columns may appear in different order from the input,
   /// some input columns may be missing in the output, some columns may be
   /// duplicated in the output.
+  /// @param shuffleOptions The serde and transport of the output.  Defaults
+  /// to the builder's.
   PlanBuilder& partitionedOutput(
       const std::vector<std::string>& keys,
       int numPartitions,
       bool replicateNullsAndAny,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Same as above, but assumes 'replicateNullsAndAny' is false.
   PlanBuilder& partitionedOutput(
       const std::vector<std::string>& keys,
       int numPartitions,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Same as above, but allows to provide custom partition function.
   PlanBuilder& partitionedOutput(
@@ -1460,8 +1474,14 @@ class PlanBuilder {
       bool replicateNullsAndAny,
       core::PartitionFunctionSpecPtr partitionFunctionSpec,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
+
+  /// Adds a PartitionedOutputNode that sends all input to one consumer.
+  PlanBuilder& gather(
+      const std::vector<std::string>& outputLayout = {},
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt) {
+    return partitionedOutput({}, 1, outputLayout, std::move(shuffleOptions));
+  }
 
   /// Adds a PartitionedOutputNode to broadcast the input data.
   ///
@@ -1471,14 +1491,12 @@ class PlanBuilder {
   /// duplicated in the output.
   PlanBuilder& partitionedOutputBroadcast(
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Adds a PartitionedOutputNode to put data into arbitrary buffer.
   PlanBuilder& partitionedOutputArbitrary(
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Adds a LocalPartitionNode to hash-partition the input on the specified
   /// keys using exec::HashPartitionFunction. Number of partitions is determined
@@ -1953,6 +1971,14 @@ class PlanBuilder {
     return *this;
   }
 
+  /// Sets the options of the plan's shuffles.  Every PartitionedOutput,
+  /// Exchange and MergeExchange this builder or a newPlan() of it adds
+  /// afterwards follows them, unless the call passes its own.
+  PlanBuilder& setShuffleOptions(const ShuffleOptions& options) {
+    shuffleOptions_ = options;
+    return *this;
+  }
+
   /// In a DistributedPlanBuilder, introduces a shuffle boundary. The plan so
   /// far is shuffled and subsequent nodes consume the shuffle. Arguments are as
   /// in partitionedOutput().
@@ -2092,6 +2118,7 @@ class PlanBuilder {
  protected:
   core::PlanNodePtr planNode_;
   parse::ParseOptions options_;
+  ShuffleOptions shuffleOptions_;
   // The Python environment URI and version pythonCall() uses.
   std::string pythonEnvironmentUri_;
   std::string pythonVersion_;

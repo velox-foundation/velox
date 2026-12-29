@@ -34,8 +34,11 @@ $STRINGIFY velox/experimental/wave/common/Scan.cuh >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/vector/Operand.h" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/exec/ErrorCode.h" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/exec/WaveCore.cuh" >>$JIT/Headers.h
+$STRINGIFY "velox/experimental/wave/exec/Varlen.cuh" >>$JIT/Headers.h
+$STRINGIFY "velox/experimental/wave/exec/VarlenFunctions.cuh" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/exec/ExprKernel.h" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/exec/Accumulators.cuh" >>$JIT/Headers.h
+$STRINGIFY "velox/experimental/wave/exec/ArrayAgg.cuh" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/exec/Join.cuh" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/common/HashTable.h" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/common/HashTable.cuh" >>$JIT/Headers.h
@@ -50,7 +53,8 @@ $STRINGIFY "velox/experimental/wave/common/IntSet.h" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/dwio/decode/DecodeOp.h" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/dwio/decode/DecodeOps.cuh" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/dwio/decode/ColumnOps.cuh" >>$JIT/Headers.h
-$STRINGIFY "velox/experimental/wave/dwio/decode/NimbleOps.cuh" >>$JIT/Headers.h
+$STRINGIFY "velox/experimental/wave/dwio/decode/EncodingOps.cuh" >>$JIT/Headers.h
+$STRINGIFY "velox/experimental/wave/dwio/decode/ParquetOps.cuh" >>$JIT/Headers.h
 cd velox/experimental/breeze || exit
 $STRINGIFY "breeze/platforms/cuda.cuh" >>../../../$JIT/Headers.h
 $STRINGIFY "breeze/platforms/specialization/cuda-ptx.cuh" >>../../../$JIT/Headers.h

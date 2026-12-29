@@ -290,7 +290,7 @@ std::vector<EncodingSpec> defaultEncodingSpecs() {
 struct ReaderContext {
   std::string fileData;
   std::shared_ptr<nimble::ReaderBase> readerBase;
-  std::unique_ptr<nimble::StripeStreams> streams;
+  std::unique_ptr<nimble::FileStripeStreams> streams;
   dwio::common::SplitStats stats{dwio::common::FileFormat::NIMBLE};
   std::unique_ptr<nimble::RowSizeTracker> rowSizeTracker;
   nimble::EncodingFactory encodingFactory;
@@ -319,7 +319,7 @@ std::unique_ptr<ReaderContext> makeReaderContext(
   ctx->fileData = nimble::test::createNimbleFile(pool, rowVector);
 
   auto readFile = std::make_shared<InMemoryReadFile>(ctx->fileData);
-  dwio::common::ReaderOptions readerOpts(&pool);
+  dwio::common::ReaderOptions readerOpts(&pool, nullptr);
   auto ioStats = std::make_shared<velox::io::IoStatistics>();
   readerOpts.setDataIoStats(ioStats);
   readerOpts.setMetadataIoStats(ioStats);
@@ -328,7 +328,7 @@ std::unique_ptr<ReaderContext> makeReaderContext(
           readFile, FileIoContext{.pool = &pool}),
       readerOpts);
 
-  ctx->streams = std::make_unique<nimble::StripeStreams>(ctx->readerBase);
+  ctx->streams = std::make_unique<nimble::FileStripeStreams>(ctx->readerBase);
   ctx->streams->setStripe(0);
 
   ctx->rowSizeTracker = std::make_unique<nimble::RowSizeTracker>(

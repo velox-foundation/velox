@@ -16,7 +16,10 @@
 
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
+#include "velox/common/base/Counters.h"
+#include "velox/common/base/StatsReporter.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/compression/Compression.h"
@@ -43,6 +46,9 @@ void ChunkedDecoder::ensureSharedDictionaryAlphabet() {
 
 void ChunkedDecoder::dropChunk() {
   encoding_ = nullptr;
+  chunkData_ = {};
+  chunkRowCount_ = 0;
+  chunkDeferred_ = false;
   currentStringBuffers_.clear();
   remainingValues_ = 0;
 }
@@ -62,6 +68,11 @@ void ChunkedDecoder::rebindStream(
 }
 
 void ChunkedDecoder::unbindStream() {
+  // FlatMapKeyNodePool::put() and then rebindStream() both unbind the in-map
+  // decoder of a kept key, so most calls find it already unbound.
+  if (input_ == nullptr) {
+    return;
+  }
   dropChunk();
   input_.reset();
   streamIndex_.reset();
@@ -118,26 +129,70 @@ bool ChunkedDecoder::loadNextChunk(const ChunkBoundaryCallback& onChunkLoaded) {
   if (uncompressedBuffer != nullptr) [[unlikely]] {
     currentStringBuffers_.push_back(std::move(uncompressedBuffer));
   }
-  auto stringBufferFactory = [&](uint32_t totalLength) {
+  const auto data = std::string_view(chunkData, chunkSize);
+
+  // dropChunk() released the encoding of the previous chunk, so a deferred
+  // chunk gets its own encoding on its first read.
+  NIMBLE_CHECK_NULL(encoding_, "The previous chunk's encoding must be dropped");
+  if (deferredDecoding_) {
+    // A chunk compressed as a whole (Zstd or Lz4 in its header) is
+    // decompressed above, when it loads, so 'data' is always the encoding and
+    // its prefix holds the row count. Deferral saves only the work of the
+    // encoding itself: decoding, and decompressing the payload of encodings
+    // that compress their values. The input buffer or the decompressed buffer
+    // keeps 'data' alive until the next chunk loads.
+    chunkData_ = data;
+    chunkRowCount_ = EncodingPrefix::readRowCount(
+        data, encodingFactory_->options().useVarintRowCount);
+    chunkDeferred_ = true;
+    remainingValues_ = chunkRowCount_;
+  } else {
+    encoding_ = createEncoding(data);
+    remainingValues_ = encoding_->rowCount();
+    VLOG(1) << encoding_->debugString();
+  }
+  NIMBLE_CHECK_GT(remainingValues_, 0);
+  return onChunkLoaded();
+}
+
+std::unique_ptr<Encoding> ChunkedDecoder::createEncoding(
+    std::string_view data) {
+  auto stringBufferFactory = [this](uint32_t totalLength) {
     auto& buffer = currentStringBuffers_.emplace_back(
         velox::AlignedBuffer::allocate<char>(totalLength, pool_));
     return buffer->asMutable<void>();
   };
-  auto data = std::string_view(chunkData, chunkSize);
   // Copy, not reference.
   auto options = encodingFactory_->options();
   options.decodingStats = decodingStats_;
+  options.deferredDecoding = deferredDecoding_;
   if (hasSharedDictionaryBinding()) {
     ensureSharedDictionaryAlphabet();
     NIMBLE_CHECK_NOT_NULL(dictionaryAlphabet_);
     options.sharedDictionaryAlphabet = dictionaryAlphabet_;
   }
-  encoding_ =
-      encodingFactory_->create(*pool_, data, stringBufferFactory, options);
-  remainingValues_ = encoding_->rowCount();
-  NIMBLE_CHECK_GT(remainingValues_, 0);
+  return encodingFactory_->create(*pool_, data, stringBufferFactory, options);
+}
+
+void ChunkedDecoder::makeDeferredEncoding() {
+  NIMBLE_CHECK(chunkDeferred_, "No chunk is open to read from");
+  NIMBLE_CHECK(!chunkData_.empty(), "A deferred chunk must keep its data");
+  encoding_ = createEncoding(chunkData_);
+  NIMBLE_CHECK_EQ(encoding_->rowCount(), chunkRowCount_);
   VLOG(1) << encoding_->debugString();
-  return onChunkLoaded();
+  chunkDeferred_ = false;
+
+  // Only skips consume rows of a chunk before its encoding is made, since a
+  // read makes the encoding first. A skip lowers remainingValues_ from
+  // chunkRowCount_ through advancePosition(), or sets it to 0 in
+  // skipWithoutIndex() if it ends at the end of the chunk. The encoding skips
+  // the same rows.
+  const int64_t rowsConsumed = chunkRowCount_ - remainingValues_;
+  NIMBLE_CHECK_GE(rowsConsumed, 0);
+  NIMBLE_CHECK_LE(rowsConsumed, chunkRowCount_);
+  if (rowsConsumed > 0) {
+    encoding_->skip(static_cast<uint32_t>(rowsConsumed));
+  }
 }
 
 bool ChunkedDecoder::ensureInput(int size) {
@@ -159,8 +214,13 @@ bool ChunkedDecoder::ensureInput(int size) {
       prepareInputBuffer(inputSize_ + len);
       // Append after the previous content.
       memcpy(const_cast<char*>(inputData_) + inputSize_, buf, len);
+      countInputCopy(len);
     }
     inputSize_ += len;
+  }
+  if (unreportedInputCopyBytes_ > 0) {
+    RECORD_METRIC_VALUE(kMetricNimbleInputCopyBytes, unreportedInputCopyBytes_);
+    unreportedInputCopyBytes_ = 0;
   }
   return true;
 }
@@ -172,6 +232,13 @@ bool ChunkedDecoder::ensureInputIncremental_hack(int size, const char*& pos) {
     pos = inputData_ + currentOffset;
   }
   return ensured;
+}
+
+void ChunkedDecoder::countInputCopy(int64_t bytes) {
+  unreportedInputCopyBytes_ += bytes;
+  if (decodingStats_ != nullptr) {
+    decodingStats_->inputCopyBytes.increment(bytes);
+  }
 }
 
 // After this function is called, we ensure these:
@@ -195,6 +262,7 @@ void ChunkedDecoder::prepareInputBuffer(int32_t size) {
     char* newInputData = inputBuffer_->asMutable<char>();
     if (inputSize_ > 0) {
       memmove(newInputData, inputData_, inputSize_);
+      countInputCopy(inputSize_);
     }
     inputData_ = newInputData;
   } else {
@@ -202,6 +270,7 @@ void ChunkedDecoder::prepareInputBuffer(int32_t size) {
     char* newInputData = newInputBuffer->asMutable<char>();
     if (inputSize_ > 0) {
       memcpy(newInputData, inputData_, inputSize_);
+      countInputCopy(inputSize_);
     }
     inputBuffer_ = std::move(newInputBuffer);
     inputData_ = newInputData;
@@ -219,20 +288,22 @@ void ChunkedDecoder::nextBools(
     for (int64_t i = 0; i < totalNumValues;) {
       if (remainingValues_ == 0) [[unlikely]] {
         loadNextChunk();
-        NIMBLE_CHECK_EQ(encoding_->dataType(), DataType::Bool);
+        NIMBLE_CHECK_EQ(ensureEncoding()->dataType(), DataType::Bool);
       }
       const auto numValues = std::min(totalNumValues - i, remainingValues_);
-      encoding_->materializeBoolsAsBits(numValues, data, i);
+      ensureEncoding()->materializeBoolsAsBits(numValues, data, i);
       advancePosition(numValues);
       i += numValues;
     }
     if (incomingNulls != nullptr) {
+      // 'data' and 'incomingNulls' are the reader's AlignedBuffers.
+      auto* bytes = reinterpret_cast<char*>(data);
       velox::bits::scatterBits(
           totalNumValues,
           count,
-          reinterpret_cast<char*>(data),
-          incomingNulls,
-          reinterpret_cast<char*>(data));
+          velox::Padded<const char>::assumePadded(bytes),
+          velox::Padded<const uint64_t>::assumePadded(incomingNulls),
+          velox::Padded<char>::assumePadded(bytes));
     }
   } else {
     // This is a temporary solution for array and map types, which only needs to
@@ -260,18 +331,20 @@ void ChunkedDecoder::nextNulls(
       loadNextChunk();
     }
     const auto chunkValues = std::min(numValues - offset, remainingValues_);
-    encoding_->readNulls(
+    ensureEncoding()->readNulls(
         static_cast<uint32_t>(chunkValues), nulls, static_cast<int>(offset));
     advancePosition(chunkValues);
     offset += chunkValues;
   }
   if (incomingNulls != nullptr) {
+    // 'nulls' and 'incomingNulls' are the reader's AlignedBuffers.
+    auto* bytes = reinterpret_cast<char*>(nulls);
     velox::bits::scatterBits(
         numValues,
         count,
-        reinterpret_cast<char*>(nulls),
-        incomingNulls,
-        reinterpret_cast<char*>(nulls));
+        velox::Padded<const char>::assumePadded(bytes),
+        velox::Padded<const uint64_t>::assumePadded(incomingNulls),
+        velox::Padded<char>::assumePadded(bytes));
   }
 }
 
@@ -279,15 +352,15 @@ void ChunkedDecoder::nextIndices(
     int32_t* data,
     int64_t count,
     const uint64_t* incomingNulls) {
-  velox::BufferPtr nullsBuffer;
+  uint64_t* rawNulls{nullptr};
   if (incomingNulls != nullptr) {
-    nullsBuffer = velox::allocateNulls(count, pool_, velox::bits::kNull);
+    // The encoding writes the nulls of the scattered values somewhere. They
+    // equal 'incomingNulls', so nothing reads them.
+    velox::dwio::common::ensureCapacity<bool>(indicesNulls_, count, pool_);
+    rawNulls = indicesNulls_->asMutable<uint64_t>();
   }
   decodeNullable(
-      incomingNulls ? nullsBuffer->asMutable<uint64_t>() : nullptr,
-      reinterpret_cast<uint32_t*>(data),
-      count,
-      incomingNulls);
+      rawNulls, reinterpret_cast<uint32_t*>(data), count, incomingNulls);
 }
 
 void ChunkedDecoder::skip(
@@ -312,7 +385,9 @@ void ChunkedDecoder::skipWithIndex(
   NIMBLE_CHECK_GT(numValues, 0);
   // If we can skip within the current chunk, do so without seeking.
   if (numValues <= remainingValues_) {
-    encoding_->skip(numValues);
+    if (encoding_ != nullptr) {
+      encoding_->skip(static_cast<uint32_t>(numValues));
+    }
     advancePosition(numValues);
     return;
   }
@@ -360,7 +435,9 @@ bool ChunkedDecoder::loadLazySeekChunk(
 
   const uint32_t rowsToSkipInChunk = targetRow - rowPosition_;
   NIMBLE_DCHECK_LT(rowsToSkipInChunk, remainingValues_);
-  encoding_->skip(rowsToSkipInChunk);
+  if (encoding_ != nullptr) {
+    encoding_->skip(rowsToSkipInChunk);
+  }
   advancePosition(rowsToSkipInChunk);
   return onChunkLoaded();
 }
@@ -373,7 +450,9 @@ void ChunkedDecoder::skipWithoutIndex(
       loadNextChunk(onChunkBoundary);
     }
     if (numValues < remainingValues_) {
-      encoding_->skip(numValues);
+      if (encoding_ != nullptr) {
+        encoding_->skip(static_cast<uint32_t>(numValues));
+      }
       advancePosition(numValues);
       break;
     }
@@ -403,7 +482,7 @@ void ChunkedDecoder::seekToChunk(
 std::optional<size_t> ChunkedDecoder::estimateRowCount() const {
   // Peek at the chunk header only at the stream start. With a chunk open, the
   // input is past its header, and after a skip it can be at the stream end.
-  if (encoding_ != nullptr || rowPosition_ != 0) {
+  if (hasChunk() || rowPosition_ != 0) {
     return rowCountEstimate_;
   }
   constexpr int kChunkCompressionTypeOffset = 4;
@@ -425,7 +504,7 @@ std::optional<size_t> ChunkedDecoder::estimateRowCount() const {
 }
 
 std::optional<size_t> ChunkedDecoder::estimateStringDataSize() const {
-  if (encoding_ || rowPosition_ != 0) {
+  if (hasChunk() || rowPosition_ != 0) {
     return stringDataSizeEstimate_;
   }
   constexpr int kChunkCompressionTypeOffset{4};
@@ -499,9 +578,9 @@ std::optional<size_t> ChunkedDecoder::estimateStringDataSize() const {
   return stringDataSizeEstimate_;
 }
 
-bool ChunkedDecoder::dictionaryConvertible() const {
-  NIMBLE_CHECK_NOT_NULL(
-      encoding_, "Call ensureLoaded() before dictionaryConvertible()");
-  return encoding_->dictionaryEnabled();
+bool ChunkedDecoder::dictionaryConvertible() {
+  NIMBLE_CHECK(
+      hasChunk(), "Call ensureLoaded() before dictionaryConvertible()");
+  return currentEncoding()->dictionaryEnabled();
 }
 } // namespace facebook::nimble

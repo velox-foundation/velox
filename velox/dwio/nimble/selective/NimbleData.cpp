@@ -34,9 +34,9 @@ void NimbleData::loadLazyInputStreams() {
 namespace {
 
 // Returns the descriptor of the stream that holds the nulls of a column of
-// 'type': the nulls stream of a row or flat map, or the lengths or offsets
-// stream of the other kinds. Returns nullptr for the kinds that decode their
-// nulls with their values.
+// 'type': the nulls stream of a row, flat map or Hybrid FlatMap, or the lengths
+// or offsets stream of the other kinds. Returns nullptr for the kinds that
+// decode their nulls with their values.
 const StreamDescriptor* nullsDescriptor(const Type& type) {
   switch (type.kind()) {
     case Kind::Scalar:
@@ -53,12 +53,14 @@ const StreamDescriptor* nullsDescriptor(const Type& type) {
       return &type.asMap().lengthsDescriptor();
     case Kind::ArrayWithOffsets:
       return &type.asArrayWithOffsets().offsetsDescriptor();
-    case Kind::SlidingWindowMap:
-      return &type.asSlidingWindowMap().offsetsDescriptor();
+    case Kind::MapWithOffsets:
+      return &type.asMapWithOffsets().offsetsDescriptor();
     case Kind::SlidingWindowArray:
       return &type.asSlidingWindowArray().offsetsDescriptor();
     case Kind::FlatMap:
       return &type.asFlatMap().nullsDescriptor();
+    case Kind::HybridFlatMap:
+      return &type.asHybridFlatMap().nullsDescriptor();
     default:
       NIMBLE_UNSUPPORTED("{}", toString(type.kind()));
   }
@@ -76,18 +78,20 @@ NimbleData::NimbleData(
     bool lazyColumnIo,
     velox::dwio::common::DecodingStats* decodingStats,
     bool dictionaryAwareReads,
-    bool scanFastPath)
+    bool scanFastPath,
+    bool deferredDecoding)
     : nimbleType_(nimbleType),
       nullsDescriptor_(nullsDescriptor(*nimbleType)),
       streams_(&streams),
       pool_(&memoryPool),
-      inMapDecoder_(inMapDecoder),
       encodingFactory_(&encodingFactory),
       lazyColumnIo_(lazyColumnIo),
       preserveDictionaryEncoding_(preserveDictionaryEncoding),
       decodingStats_(decodingStats),
       dictionaryAwareReads_(dictionaryAwareReads),
-      scanFastPath_(scanFastPath) {
+      scanFastPath_(scanFastPath),
+      deferredDecoding_(deferredDecoding),
+      inMapDecoder_(inMapDecoder) {
   nullsDecoder_ = makeNullsDecoder();
 
   // Nimble encodings hand out StringViews into decoder-owned buffers, which the
@@ -96,8 +100,21 @@ NimbleData::NimbleData(
 }
 
 void NimbleData::setNullsOnlyDecoder(ChunkedDecoder* decoder) {
-  if (scanFastPath_ && inMapDecoder_ == nullptr) {
+  NIMBLE_CHECK_NULL(
+      nullsDecoder_.get(),
+      "Nulls-only reads must not be enabled on a column with a nulls stream.");
+  if (scanFastPath_) {
     nullsOnlyDecoder_ = decoder;
+  }
+}
+
+void NimbleData::setInMapDecoder(ChunkedDecoder* inMapDecoder) {
+  inMapDecoder_ = inMapDecoder;
+
+  // Drops the in-map bits of the previous stripe. This stripe has the key in
+  // every row, so inMapBuffer() must return null, not the old bits.
+  if (inMapDecoder_ == nullptr) {
+    inMap_.reset();
   }
 }
 
@@ -126,19 +143,23 @@ void NimbleData::readNulls(
   }
   nulls->setSize(numBytes);
   auto* nullsPtr = nulls->asMutable<uint64_t>();
+  const uint64_t* inMap{nullptr};
+  if (inMapDecoder_ != nullptr) {
+    dwio::common::ensureCapacity<char>(inMap_, numBytes, pool_);
+    inMapDecoder_->nextBools(
+        inMap_->asMutable<uint64_t>(), numValues, incomingNulls);
+    inMap = inMap_->as<uint64_t>();
+  }
   if (readScalarNulls) {
-    nullsOnlyDecoder_->nextNulls(nullsPtr, numValues, incomingNulls);
-  } else if (inMapDecoder_) {
+    // Rows without the key have no entry in the value stream, and come out
+    // null.
+    nullsOnlyDecoder_->nextNulls(
+        nullsPtr, numValues, inMap != nullptr ? inMap : incomingNulls);
+  } else if (inMap != nullptr) {
     if (nullsDecoder_) {
-      dwio::common::ensureCapacity<char>(inMap_, numBytes, pool_);
-      inMapDecoder_->nextBools(
-          inMap_->asMutable<uint64_t>(), numValues, incomingNulls);
-      nullsDecoder_->nextBools(nullsPtr, numValues, inMap_->as<uint64_t>());
+      nullsDecoder_->nextBools(nullsPtr, numValues, inMap);
     } else {
-      dwio::common::ensureCapacity<char>(inMap_, numBytes, pool_);
-      inMapDecoder_->nextBools(
-          inMap_->asMutable<uint64_t>(), numValues, incomingNulls);
-      std::memcpy(nullsPtr, inMap_->as<uint64_t>(), numBytes);
+      std::memcpy(nullsPtr, inMap, numBytes);
     }
   } else if (nullsDecoder_) {
     nullsDecoder_->nextBools(nullsPtr, numValues, incomingNulls);
@@ -154,7 +175,10 @@ const velox::BufferPtr& NimbleData::getPreloadedValues() {
 
 uint64_t NimbleData::skipNulls(uint64_t numValues, bool nullsOnly) {
   if (nullsOnly && nullsOnlyDecoder_ != nullptr) {
-    nullsOnlyDecoder_->skip(static_cast<int64_t>(numValues));
+    // Skips the in-map stream, if any, and counts the rows with the key, which
+    // are the rows the value stream has an entry for.
+    const auto numRowsWithKey = skipNulls(numValues, /*nullsOnly=*/false);
+    nullsOnlyDecoder_->skip(static_cast<int64_t>(numRowsWithKey));
     return 0;
   }
   if (!nullsDecoder_ && !inMapDecoder_) {
@@ -189,19 +213,38 @@ uint64_t NimbleData::skipNulls(uint64_t numValues, bool nullsOnly) {
   return numValues;
 }
 
-ChunkedDecoder NimbleData::makeScalarDecoder() {
-  const auto streamId = nimbleType_->asScalar().scalarDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+const uint64_t* NimbleData::readSkippedNulls(velox::vector_size_t numValues) {
+  readNulls(
+      numValues, /*incomingNulls=*/nullptr, skippedNulls_, /*nullsOnly=*/false);
+  return skippedNulls_ != nullptr ? skippedNulls_->as<uint64_t>() : nullptr;
+}
+
+ChunkedDecoder NimbleData::makeStreamDecoder(
+    std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
+    uint32_t streamId,
+    bool decodeValuesWithNulls) const {
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
-      /*decodeValuesWithNulls=*/false,
+      streams_->streamIndex(streamId),
       encodingFactory_,
       pool_,
-      decodingStats_,
-      streams_->dictionaryAlphabetLoader(streamId),
-      dictionaryAwareReads_,
-      scanFastPath_);
+      ChunkedDecoder::Options{
+          .decodingStats = decodingStats_,
+          .dictionaryAlphabetLoader =
+              streams_->dictionaryAlphabetLoader(streamId),
+          .decodeValuesWithNulls = decodeValuesWithNulls,
+          .dictionaryAwareReads = dictionaryAwareReads_,
+          .scanFastPath = scanFastPath_,
+          .deferredDecoding = deferredDecoding_,
+      });
+}
+
+ChunkedDecoder NimbleData::makeScalarDecoder() {
+  const auto streamId = nimbleType_->asScalar().scalarDescriptor().offset();
+  return makeStreamDecoder(
+      streams_->enqueue(streamId, lazyColumnIo_),
+      streamId,
+      /*decodeValuesWithNulls=*/false);
 }
 
 void NimbleData::rebindNullsDecoder() {
@@ -232,16 +275,17 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeNullsDecoder() {
     return nullptr;
   }
 
-  // Rows and flat maps decode only their nulls. The other kinds decode their
-  // lengths or offsets with their nulls.
+  // Rows, flat maps and Hybrid FlatMaps decode only their nulls. The other
+  // kinds decode their lengths or offsets with their nulls.
   const auto kind = nimbleType_->kind();
   return makeDecoder(
       *nullsDescriptor_,
-      /*decodeValuesWithNulls=*/kind != Kind::Row && kind != Kind::FlatMap);
+      /*decodeValuesWithNulls=*/kind != Kind::Row && kind != Kind::FlatMap &&
+          kind != Kind::HybridFlatMap);
 }
 
 bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
 
   // The current stripe has no data in the stream, for example the elements
   // stream of an array column whose arrays in that stripe are all empty.
@@ -250,7 +294,7 @@ bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
   }
   decoder.rebindStream(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       streams_->dictionaryAlphabetLoader(streamId));
   return true;
 }
@@ -259,34 +303,20 @@ ChunkedDecoder NimbleData::makeMicrosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().microsDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
-  return ChunkedDecoder(
-      std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
-      /*decodeValuesWithNulls=*/false,
-      encodingFactory_,
-      pool_,
-      decodingStats_,
-      streams_->dictionaryAlphabetLoader(streamId),
-      dictionaryAwareReads_,
-      scanFastPath_);
+  return makeStreamDecoder(
+      streams_->enqueue(streamId, lazyColumnIo_),
+      streamId,
+      /*decodeValuesWithNulls=*/false);
 }
 
 ChunkedDecoder NimbleData::makeNanosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().nanosDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
-  return ChunkedDecoder(
-      std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
-      /*decodeValuesWithNulls=*/false,
-      encodingFactory_,
-      pool_,
-      decodingStats_,
-      streams_->dictionaryAlphabetLoader(streamId),
-      dictionaryAwareReads_,
-      scanFastPath_);
+  return makeStreamDecoder(
+      streams_->enqueue(streamId, lazyColumnIo_),
+      streamId,
+      /*decodeValuesWithNulls=*/false);
 }
 
 std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
@@ -299,9 +329,9 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
       return makeDecoder(
           nimbleType_->asSlidingWindowArray().lengthsDescriptor(),
           /*decodeValuesWithNulls=*/false);
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       return makeDecoder(
-          nimbleType_->asSlidingWindowMap().lengthsDescriptor(),
+          nimbleType_->asMapWithOffsets().lengthsDescriptor(),
           /*decodeValuesWithNulls=*/false);
     case Kind::Scalar:
     case Kind::TimestampMicroNano:
@@ -317,6 +347,12 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
       nimbleType_->kind());
 }
 
+std::unique_ptr<ChunkedDecoder> NimbleData::makeMetadataDecoder(
+    const StreamDescriptor& descriptor) {
+  NIMBLE_CHECK(nimbleType_->isHybridFlatMap());
+  return makeDecoder(descriptor, /*decodeValuesWithNulls=*/false);
+}
+
 std::unique_ptr<ChunkedDecoder> NimbleData::makeDecoder(
     const StreamDescriptor& descriptor,
     bool decodeValuesWithNulls) {
@@ -324,16 +360,11 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeDecoder(
   if (!input) {
     return nullptr;
   }
-  return std::make_unique<ChunkedDecoder>(
-      std::move(input),
-      streams_->streamIndex(descriptor.offset()),
-      decodeValuesWithNulls,
-      encodingFactory_,
-      pool_,
-      decodingStats_,
-      streams_->dictionaryAlphabetLoader(descriptor.offset()),
-      dictionaryAwareReads_,
-      scanFastPath_);
+
+  // Moves the decoder before it loads a chunk, so that no encoding holds a
+  // pointer to the moved-from decoder.
+  return std::make_unique<ChunkedDecoder>(makeStreamDecoder(
+      std::move(input), descriptor.offset(), decodeValuesWithNulls));
 }
 
 std::unique_ptr<velox::dwio::common::FormatData> NimbleParams::toFormatData(
@@ -355,7 +386,8 @@ std::unique_ptr<velox::dwio::common::FormatData> NimbleParams::toFormatData(
       lazyColumnIo_,
       decodingStats,
       dictionaryAwareReads_,
-      scanFastPath_);
+      scanFastPath_,
+      deferredDecoding_);
 }
 
 } // namespace facebook::nimble

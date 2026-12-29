@@ -21,6 +21,7 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/ArrayConstructor.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/vector/tests/TestingDictionaryArrayElementsFunction.h"
 
@@ -114,8 +115,9 @@ TEST_F(MapFromEntriesTest, nullKeys) {
       {variant::row({variant::null(TypeKind::INTEGER), 0})},
       {variant::row({1, 11})}};
   auto input = makeArrayOfRowVector(rowType, data);
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       evaluate("map_from_entries(c0)", makeRowVector({input})),
+      spark_error_code::kNullMapKey,
       "Cannot use null as map key!");
 }
 
@@ -252,14 +254,15 @@ TEST_F(MapFromEntriesTest, entriesKeepInputOrder) {
   }
 }
 
-TEST_F(MapFromEntriesTest, topLevelSignedZeroKeysStayDistinct) {
+TEST_F(MapFromEntriesTest, legacyTopLevelSignedZeroKeysStayDistinct) {
   auto input = makeArrayOfRowVector(
       ROW({DOUBLE(), INTEGER()}),
       {{variant::row({-0.0, 1}), variant::row({0.0, 2})}});
   auto data = makeRowVector({input});
   for (const bool throwOnDuplicate : {false, true}) {
     SCOPED_TRACE(fmt::format("throwOnDuplicate: {}", throwOnDuplicate));
-    setThrowExceptionOnDuplicateMapKeys(throwOnDuplicate);
+    setThrowExceptionOnDuplicateMapKeys(
+        throwOnDuplicate, /*legacyDisableMapKeyNormalization=*/true);
     EXPECT_THAT(
         elementBitPatterns(evaluate("map_keys(map_from_entries(c0))", data)),
         testing::ElementsAre(
@@ -267,6 +270,36 @@ TEST_F(MapFromEntriesTest, topLevelSignedZeroKeysStayDistinct) {
     assertEqualVectors(
         makeArrayVector<int32_t>({{1, 2}}),
         evaluate("map_values(map_from_entries(c0))", data));
+  }
+}
+
+TEST_F(MapFromEntriesTest, normalizedSignedZeroKeysAreOneKey) {
+  auto input = makeArrayOfRowVector(
+      ROW({DOUBLE(), INTEGER()}),
+      {{variant::row({-0.0, 1}), variant::row({0.0, 2})}});
+  auto data = makeRowVector({input});
+  setThrowExceptionOnDuplicateMapKeys(false);
+  EXPECT_THAT(
+      elementBitPatterns(evaluate("map_keys(map_from_entries(c0))", data)),
+      testing::ElementsAre(std::bit_cast<uint64_t>(0.0)));
+  assertEqualVectors(
+      makeArrayVector<int32_t>({{2}}),
+      evaluate("map_values(map_from_entries(c0))", data));
+
+  setThrowExceptionOnDuplicateMapKeys(true);
+  VELOX_ASSERT_THROW(
+      evaluate("map_from_entries(c0)", data), "Duplicate map key was found");
+
+  // map_from_entries normalizes the keys of every map, also without a
+  // repeated key.
+  auto single = makeRowVector({makeArrayOfRowVector(
+      ROW({DOUBLE(), INTEGER()}), {{variant::row({-0.0, 1})}})});
+  for (const bool throwOnDuplicate : {false, true}) {
+    SCOPED_TRACE(fmt::format("throwOnDuplicate: {}", throwOnDuplicate));
+    setThrowExceptionOnDuplicateMapKeys(throwOnDuplicate);
+    EXPECT_THAT(
+        elementBitPatterns(evaluate("map_keys(map_from_entries(c0))", single)),
+        testing::ElementsAre(std::bit_cast<uint64_t>(0.0)));
   }
 }
 

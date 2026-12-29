@@ -361,6 +361,18 @@ std::optional<std::string> stringFilterData(const common::Filter& filter) {
 }
 
 namespace {
+template <typename Bound>
+void setWideBound(Bound& bound, int128_t value) {
+  bound.high = static_cast<int64_t>(value >> 64);
+  bound.low = static_cast<uint64_t>(value);
+}
+
+template <typename Bound>
+void setWideBound(Bound& bound, const Timestamp& value) {
+  bound.high = value.getSeconds();
+  bound.low = value.getNanos();
+}
+
 void setFilter(GpuDecode* step, ColumnReader* reader, Stream* stream) {
   auto* veloxFilter = reader->scanSpec().filter();
   if (!veloxFilter) {
@@ -375,6 +387,14 @@ void setFilter(GpuDecode* step, ColumnReader* reader, Stream* stream) {
           reinterpret_cast<const common::BigintRange*>(veloxFilter)->lower();
       step->filter._.int64Range[1] =
           reinterpret_cast<const common::BigintRange*>(veloxFilter)->upper();
+      break;
+    }
+    case common::FilterKind::kBoolValue: {
+      // BOOLEAN values are 0 or 1 on the device.
+      const int64_t value = veloxFilter->testBool(true) ? 1 : 0;
+      step->filterKind = WaveFilterKind::kBigintRange;
+      step->filter._.int64Range[0] = value;
+      step->filter._.int64Range[1] = value;
       break;
     }
     case common::FilterKind::kIsNull:
@@ -430,6 +450,21 @@ void setFilter(GpuDecode* step, ColumnReader* reader, Stream* stream) {
         step->filter._.hashSet.size = static_cast<int32_t>(layout.numWords);
         step->filter._.hashSet.table = nullptr;
       }
+      break;
+    }
+    case common::FilterKind::kHugeintRange: {
+      const auto* range = static_cast<const common::HugeintRange*>(veloxFilter);
+      step->filterKind = WaveFilterKind::kHugeintRange;
+      setWideBound(step->filter._.wideRange[0], range->lower());
+      setWideBound(step->filter._.wideRange[1], range->upper());
+      break;
+    }
+    case common::FilterKind::kTimestampRange: {
+      const auto* range =
+          static_cast<const common::TimestampRange*>(veloxFilter);
+      step->filterKind = WaveFilterKind::kTimestampRange;
+      setWideBound(step->filter._.wideRange[0], range->lower());
+      setWideBound(step->filter._.wideRange[1], range->upper());
       break;
     }
     case common::FilterKind::kBytesRange:
@@ -535,8 +570,10 @@ std::unique_ptr<GpuDecode> FormatData::makeStep(
     if (blockIdx == 0) {
       VELOX_CHECK_GE(op.waveVector->size(), op.rows.size());
     }
-    step->result =
-        op.waveVector->values<char>() + kindSize * blockIdx * rowsPerBlock;
+    // A struct has only nulls.
+    step->result = op.waveVector->type()->isRow()
+        ? nullptr
+        : op.waveVector->values<char>() + kindSize * blockIdx * rowsPerBlock;
     step->resultNulls = op.waveVector->nulls()
         ? op.waveVector->nulls() + blockIdx * rowsPerBlock
         : nullptr;
@@ -575,8 +612,19 @@ std::unique_ptr<GpuDecode> FormatData::makeStep(
   return step;
 }
 
+int32_t StagedBuffers::addResident(char* device, WaveBufferPtr owner) {
+  Buffer buffer{Staging(nullptr, 0, common::Region{})};
+  buffer.device = device;
+  buffer.resident = true;
+  buffers_.push_back(std::move(buffer));
+  owners_.push_back(std::move(owner));
+  return static_cast<int32_t>(buffers_.size() - 1);
+}
+
 bool StagedBuffers::stage(SplitStaging& staging) {
-  if (buffers_.empty()) {
+  if (std::all_of(buffers_.begin(), buffers_.end(), [](const auto& buffer) {
+        return buffer.resident;
+      })) {
     return false;
   }
   if (staged_) {
@@ -587,6 +635,9 @@ bool StagedBuffers::stage(SplitStaging& staging) {
   }
   staged_ = true;
   for (auto& buffer : buffers_) {
+    if (buffer.resident) {
+      continue;
+    }
     buffer.id = staging.add(buffer.staging);
     staging.registerPointer(buffer.id, &buffer.device, true);
   }
@@ -677,7 +728,11 @@ void FormatData::startNestedOp(
     ResultStaging& deviceStaging,
     SplitStaging& staging,
     DecodePrograms& program,
-    ReadStream& /*stream*/) {
+    ReadStream& stream) {
+  if (nullBelowArray()) {
+    stream.fillNullElements(op, role_ == ColumnRole::kLengths);
+    return;
+  }
   if (role_ == ColumnRole::kStructNulls && !op.vector->nulls()) {
     // The struct and the structs above it up to the array have no nulls.
     return;

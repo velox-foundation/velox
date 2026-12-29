@@ -21,6 +21,7 @@
 #include <gmock/gmock.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -246,7 +247,10 @@ TEST_F(MapFromArraysTest, nullAndRepeatedKeysFailInKeyOrder) {
        encodings(makeArrayVectorFromJson<int64_t>({"[1, null, 1]"}))) {
     for (const bool throwOnDuplicate : {true, false}) {
       setThrowExceptionOnDuplicateMapKeys(throwOnDuplicate);
-      testMapFromArraysFails(keys, values, "Cannot use null as map key!");
+      VELOX_ASSERT_USER_THROW_CODE(
+          evaluate("map_from_arrays(c0, c1)", makeRowVector({keys, values})),
+          spark_error_code::kNullMapKey,
+          "Cannot use null as map key!");
     }
   }
 }
@@ -258,6 +262,41 @@ TEST_F(MapFromArraysTest, mismatchedArrayLengths) {
       keys,
       values,
       "The key array and value array of MapData must have the same length.");
+}
+
+TEST_F(MapFromArraysTest, constantKeysCheckLengthsBeforeKeys) {
+  const std::string lengthError =
+      "The key array and value array of MapData must have the same length.";
+  const auto constantKeys = [&](const std::string& json, vector_size_t size) {
+    return BaseVector::wrapInConstant(
+        size, 0, makeArrayVectorFromJson<int64_t>({json}));
+  };
+
+  // Like Spark, a length mismatch is reported before a bad key.
+  const auto shortValues = makeArrayVectorFromJson<int64_t>({"[10, 20]"});
+  for (const bool throwOnDuplicate : {true, false}) {
+    setThrowExceptionOnDuplicateMapKeys(throwOnDuplicate);
+    testMapFromArraysFails(
+        constantKeys("[1, null, 3]", 1), shortValues, lengthError);
+  }
+  setThrowExceptionOnDuplicateMapKeys(true);
+  testMapFromArraysFails(
+      constantKeys("[1, 1, 3]", 1), shortValues, lengthError);
+
+  // The bad key fails only the rows whose lengths match.
+  setThrowExceptionOnDuplicateMapKeys(false);
+  const auto keys = constantKeys("[1, null]", 2);
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate(
+          "map_from_arrays(c0, c1)",
+          makeRowVector(
+              {keys, makeArrayVectorFromJson<int64_t>({"[10, 20]", "[30]"})})),
+      spark_error_code::kNullMapKey,
+      "Cannot use null as map key!");
+  testMapFromArraysFails(
+      keys,
+      makeArrayVectorFromJson<int64_t>({"[10]", "[20, 30]"}),
+      lengthError);
 }
 
 TEST_F(MapFromArraysTest, complexTypeKeys) {
@@ -650,8 +689,9 @@ TEST_F(MapFromArraysTest, stringKeys) {
   testMapFromArrays(keys, values, expected);
 }
 
-TEST_F(MapFromArraysTest, floatingPointKeys) {
-  setThrowExceptionOnDuplicateMapKeys(false);
+TEST_F(MapFromArraysTest, legacyFloatingPointKeys) {
+  setThrowExceptionOnDuplicateMapKeys(
+      false, /*legacyDisableMapKeyNormalization=*/true);
 
   // Spark looks up top-level keys with Java's Double.equals: NaNs are equal to
   // each other, and negative zero is distinct from positive zero.
@@ -673,8 +713,114 @@ TEST_F(MapFromArraysTest, floatingPointKeys) {
           std::bit_cast<uint64_t>(1.5)));
 }
 
-TEST_F(MapFromArraysTest, throwPolicyFloatingPointKeys) {
-  setThrowExceptionOnDuplicateMapKeys(true);
+TEST_F(MapFromArraysTest, normalizedFloatingPointKeys) {
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const auto otherNaN =
+      std::bit_cast<double>(std::bit_cast<uint64_t>(kNaN) | uint64_t{1});
+  {
+    setThrowExceptionOnDuplicateMapKeys(false);
+    auto keys = makeArrayVector<double>({{-0.0, 0.0, otherNaN, kNaN}});
+    auto values = makeArrayVectorFromJson<int64_t>({"[1, 2, 3, 4]"});
+    auto data = makeRowVector({keys, values});
+    EXPECT_THAT(
+        elementBitPatterns(evaluate("map_keys(map_from_arrays(c0, c1))", data)),
+        testing::ElementsAre(
+            std::bit_cast<uint64_t>(0.0), std::bit_cast<uint64_t>(kNaN)));
+    ::facebook::velox::test::assertEqualVectors(
+        makeArrayVector<int64_t>({{2, 4}}),
+        evaluate("map_values(map_from_arrays(c0, c1))", data));
+  }
+
+  for (const bool throwOnDuplicate : {false, true}) {
+    SCOPED_TRACE(fmt::format("throwOnDuplicate: {}", throwOnDuplicate));
+    setThrowExceptionOnDuplicateMapKeys(throwOnDuplicate);
+    // Without a repeated key, the map keeps its keys, also on the zero-copy
+    // path under EXCEPTION.
+    auto keys = makeArrayVector<double>({{-0.0, 1.5}});
+    auto values = makeArrayVectorFromJson<int64_t>({"[1, 2]"});
+    EXPECT_THAT(
+        elementBitPatterns(evaluate(
+            "map_keys(map_from_arrays(c0, c1))",
+            makeRowVector({keys, values}))),
+        testing::ElementsAre(
+            std::bit_cast<uint64_t>(-0.0), std::bit_cast<uint64_t>(1.5)));
+  }
+  {
+    setThrowExceptionOnDuplicateMapKeys(true);
+    auto keys = makeArrayVector<double>({{-0.0, 0.0}});
+    auto values = makeArrayVectorFromJson<int64_t>({"[1, 2]"});
+    testMapFromArraysFails(keys, values, "Duplicate map key was found");
+  }
+}
+
+TEST_F(MapFromArraysTest, normalizedConstantEncodedFloatingPointKeys) {
+  setThrowExceptionOnDuplicateMapKeys(false);
+
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  auto keys = BaseVector::wrapInConstant(
+      2, 0, makeArrayVector<double>({{-0.0, 0.0, kNaN, kNaN}}));
+  auto values = makeArrayVectorFromJson<int64_t>({
+      "[1, 2, 3, 4]",
+      "[5, 6, 7, 8]",
+  });
+  EXPECT_THAT(
+      elementBitPatterns(evaluate(
+          "map_keys(map_from_arrays(c0, c1))", makeRowVector({keys, values}))),
+      testing::ElementsAre(
+          std::bit_cast<uint64_t>(0.0),
+          std::bit_cast<uint64_t>(kNaN),
+          std::bit_cast<uint64_t>(0.0),
+          std::bit_cast<uint64_t>(kNaN)));
+}
+
+TEST_F(MapFromArraysTest, failedRowKeepsSharedKeys) {
+  // Both rows share one key array without a repeated key. The first row fails,
+  // since its value array is shorter, and the second keeps its -0.0 key.
+  auto keyArrays = makeArrayVector<double>({{-0.0, 1.5}});
+  auto values = makeArrayVectorFromJson<int64_t>({"[1]", "[1, 2]"});
+  for (const auto& keys :
+       {BaseVector::wrapInConstant(2, 0, keyArrays),
+        BaseVector::wrapInDictionary(
+            nullptr, makeIndices({0, 0}), 2, keyArrays)}) {
+    for (const bool throwOnDuplicate : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, throwOnDuplicate: {}", keys->encoding(), throwOnDuplicate));
+      setThrowExceptionOnDuplicateMapKeys(throwOnDuplicate);
+      auto result = evaluate(
+          "try(map_keys(map_from_arrays(c0, c1)))",
+          makeRowVector({keys, values}));
+      EXPECT_TRUE(result->isNullAt(0));
+      EXPECT_THAT(
+          elementBitPatterns(result),
+          testing::ElementsAre(
+              std::bit_cast<uint64_t>(-0.0), std::bit_cast<uint64_t>(1.5)));
+    }
+  }
+}
+
+TEST_F(MapFromArraysTest, normalizedRealKeys) {
+  setThrowExceptionOnDuplicateMapKeys(false);
+
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const auto otherNaN =
+      std::bit_cast<float>(std::bit_cast<uint32_t>(kNaN) | uint32_t{1});
+  auto keys = makeArrayVector<float>({{-0.0f, 0.0f, otherNaN, kNaN}});
+  auto values = makeArrayVectorFromJson<int64_t>({"[1, 2, 3, 4]"});
+  auto data = makeRowVector({keys, values});
+  EXPECT_THAT(
+      elementBitPatterns<float>(
+          evaluate("map_keys(map_from_arrays(c0, c1))", data)),
+      testing::ElementsAre(
+          std::bit_cast<uint32_t>(0.0f), std::bit_cast<uint32_t>(kNaN)));
+  ::facebook::velox::test::assertEqualVectors(
+      makeArrayVector<int64_t>({{2, 4}}),
+      evaluate("map_values(map_from_arrays(c0, c1))", data));
+}
+
+TEST_F(MapFromArraysTest, legacyThrowPolicyFloatingPointKeys) {
+  setThrowExceptionOnDuplicateMapKeys(
+      true, /*legacyDisableMapKeyNormalization=*/true);
 
   {
     auto keys = makeArrayVector<double>({{0.0, -0.0}});
@@ -700,8 +846,9 @@ TEST_F(MapFromArraysTest, throwPolicyFloatingPointKeys) {
   }
 }
 
-TEST_F(MapFromArraysTest, constantEncodedFloatingPointKeys) {
-  setThrowExceptionOnDuplicateMapKeys(false);
+TEST_F(MapFromArraysTest, legacyConstantEncodedFloatingPointKeys) {
+  setThrowExceptionOnDuplicateMapKeys(
+      false, /*legacyDisableMapKeyNormalization=*/true);
 
   constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
   auto keys = BaseVector::wrapInConstant(

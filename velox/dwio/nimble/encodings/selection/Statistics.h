@@ -16,23 +16,55 @@
 #pragma once
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 #include "velox/dwio/nimble/common/Constants.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/StatsUtil.h"
 #include "velox/dwio/nimble/common/Types.h"
 
 #include "absl/container/flat_hash_map.h" // @manual=fbsource//third-party/abseil-cpp:container__flat_hash_map
+#include "folly/container/F14Set.h"
 
 namespace facebook::nimble {
+
+namespace detail {
+
+/// Hashes a string longer than StringValueHash::kMaxShortStringBytes with XXH3.
+uint64_t hashLongString(std::string_view value);
+
+/// Hashes the keys of a string map of unique values. absl::Hash is faster on
+/// short strings, while XXH3 hashes long ones several times faster, such as
+/// the 3 KB values of a VARBINARY vector column, which counting the unique
+/// values of a chunk hashes in full.
+struct StringValueHash {
+  static constexpr size_t kMaxShortStringBytes{64};
+
+  size_t operator()(std::string_view value) const {
+    if (value.size() <= kMaxShortStringBytes) {
+      return absl::Hash<std::string_view>{}(value);
+    }
+    return hashLongString(value);
+  }
+};
+
+/// The hash of the keys of a map of unique values of type T.
+template <typename T>
+using UniqueValueHash =
+    std::conditional_t<isStringType<T>(), StringValueHash, absl::Hash<T>>;
+
+} // namespace detail
 
 template <typename T, typename InputType = T>
 class UniqueValueCounts {
  public:
-  using MapType = absl::flat_hash_map<T, uint64_t>;
+  using MapType = absl::flat_hash_map<T, uint64_t, detail::UniqueValueHash<T>>;
 
   struct Iterator {
     using iterator_category = std::forward_iterator_tag;
@@ -110,6 +142,20 @@ class UniqueValueCounts {
     return mostFrequent_;
   }
 
+  /// Returns the smallest and the largest value other than mostFrequent(), or
+  /// std::nullopt when there is no other value. Also finds mostFrequent() when
+  /// it is not cached yet, in the same pass over the unique values.
+  std::optional<MinMax<T>> uncommonRange() const noexcept {
+    static_assert(nimble::isNumericType<T>());
+    if (uniqueCounts_.size() < 2) {
+      return std::nullopt;
+    }
+    if (!uncommonRange_.has_value()) {
+      populateUncommonRange();
+    }
+    return uncommonRange_;
+  }
+
   uint64_t uniqueStringBytes() const noexcept {
     static_assert(nimble::isStringType<T>());
     if (!uniqueStringBytes_.has_value()) {
@@ -141,8 +187,55 @@ class UniqueValueCounts {
       : uniqueCounts_{std::move(uniqueCounts)} {}
 
  private:
+  // Finds the range of the values other than the most frequent one, and the
+  // most frequent value itself, in one pass. Tracks the two smallest and the
+  // two largest values, since the most frequent value is known only at the end.
+  void populateUncommonRange() const noexcept {
+    NIMBLE_CHECK(
+        !uncommonRange_.has_value(), "The uncommon range is already computed");
+    NIMBLE_CHECK_GE(uniqueCounts_.size(), 2);
+    auto mostFrequentEntry = uniqueCounts_.cbegin();
+    T smallest = mostFrequentEntry->first;
+    T secondSmallest = mostFrequentEntry->first;
+    T largest = mostFrequentEntry->first;
+    T secondLargest = mostFrequentEntry->first;
+    for (auto it = std::next(mostFrequentEntry); it != uniqueCounts_.cend();
+         ++it) {
+      const T value = it->first;
+      if (it->second > mostFrequentEntry->second ||
+          (it->second == mostFrequentEntry->second &&
+           value < mostFrequentEntry->first)) {
+        mostFrequentEntry = it;
+      }
+      if (value < smallest) {
+        secondSmallest = smallest;
+        smallest = value;
+      } else if (secondSmallest == smallest || value < secondSmallest) {
+        secondSmallest = value;
+      }
+      if (value > largest) {
+        secondLargest = largest;
+        largest = value;
+      } else if (secondLargest == largest || value > secondLargest) {
+        secondLargest = value;
+      }
+    }
+    const auto& [mostFrequentValue, mostFrequentCount] = *mostFrequentEntry;
+    if (!mostFrequent_.has_value()) {
+      mostFrequent_.emplace(mostFrequentValue, mostFrequentCount);
+    }
+    uncommonRange_.emplace(
+        MinMax<T>{
+            .min = mostFrequentValue == smallest ? secondSmallest : smallest,
+            .max = mostFrequentValue == largest ? secondLargest : largest,
+        });
+  }
+
   MapType uniqueCounts_;
   mutable std::optional<std::pair<T, uint64_t>> mostFrequent_;
+  // Caches uncommonRange(). Unset until the first call with at least two
+  // unique values.
+  mutable std::optional<MinMax<T>> uncommonRange_;
   mutable std::optional<uint64_t> uniqueStringBytes_;
 };
 
@@ -303,6 +396,32 @@ class Statistics {
     return uniqueCounts_.value();
   }
 
+  /// Returns distinct values in first-occurrence order, matching the order of
+  /// the encoded dictionary alphabet. For floating-point input represented as
+  /// physical integers, distinctness is based on the original bit patterns.
+  /// The result is computed lazily and cached.
+  const std::vector<T>& uniqueValues() const {
+    if (uniqueValues_.has_value()) {
+      return uniqueValues_.value();
+    }
+    const auto& counts = uniqueCounts();
+    NIMBLE_CHECK(
+        counts.has_value(), "Unique values need the unique counts of the data");
+    const auto numUniqueValues = counts->size();
+    std::vector<T> values;
+    values.reserve(numUniqueValues);
+    folly::F14FastSet<T> seen;
+    seen.reserve(numUniqueValues);
+    for (size_t i = 0; i < data_.size() && values.size() < numUniqueValues;
+         ++i) {
+      const T value = data_[i];
+      if (seen.insert(value).second) {
+        values.push_back(value);
+      }
+    }
+    return uniqueValues_.emplace(std::move(values));
+  }
+
   /// Returns one value per consecutive run in input order. The sequence is
   /// computed lazily and cached independently from aggregate repeat metrics.
   const std::vector<T>& runValues() const {
@@ -402,6 +521,7 @@ class Statistics {
   mutable std::optional<std::optional<UniqueValueCounts<T, InputType>>>
       uniqueCounts_;
   mutable std::optional<std::vector<T>> runValues_;
+  mutable std::optional<std::vector<T>> uniqueValues_;
 };
 
 } // namespace facebook::nimble

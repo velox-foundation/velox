@@ -88,10 +88,8 @@ Generic Configuration
      - false
      - Selects whether to ignore a TIMESTAMP WITH TIME ZONE value's stored time zone label. If true, values render the
        UTC instant in the session time zone, so values that compare equal produce equal results. If false, each value
-       renders using its stored time zone label. Covers field extraction (except ``timezone_hour`` and
-       ``timezone_minute``, which report
-       the offset stored in the value), formatting, date arithmetic, and ``CAST`` to ``VARCHAR``, ``DATE``, ``TIME``
-       and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
+       renders using its stored time zone label. Covers field extraction, formatting, date arithmetic, and ``CAST`` to
+       ``VARCHAR``, ``DATE``, ``TIME`` and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
        SECOND`` operates on milliseconds and never consults a time zone. For ``CAST`` to ``TIMESTAMP``,
        ``adjust_timestamp_to_session_timezone=true`` returns the UTC instant. When that property is false, this
        property selects the session or stored time zone.
@@ -122,6 +120,7 @@ Generic Configuration
      - integer
      - 32MB
      - Used for backpressure to block local exchange producers when the local exchange buffer reaches or exceeds this size.
+       Must be at least 1.
    * - max_local_exchange_partition_count
      - integer
      - 2^32 - 1
@@ -134,7 +133,7 @@ Generic Configuration
      - 32MB
      - Size of buffer in the exchange client that holds data fetched from other nodes before it is processed.
        A larger buffer can increase network throughput for larger clusters and thus decrease query processing time
-       at the expense of reducing the amount of memory available for other usage.
+       at the expense of reducing the amount of memory available for other usage. Must be at least 1.
    * - min_exchange_output_batch_bytes
      - integer
      - 2MB
@@ -185,10 +184,16 @@ Generic Configuration
      - The maximum size in bytes for the task's buffered output.
        The producer Drivers are blocked when the buffered size exceeds this.
        The Drivers are resumed when the buffered size goes below OutputBufferManager::kContinuePct (90)% of this.
+       Must be at least 1.
    * - min_table_rows_for_parallel_join_build
      - integer
      - 1000
      - The minimum number of table rows that can trigger the parallel hash join table build.
+   * - nested_loop_join_finish_early_on_empty_build
+     - bool
+     - false
+     - If true, an inner nested loop join with no build rows finishes without
+       reading its probe side.
    * - hash_probe_dynamic_filter_pushdown_enabled
      - bool
      - true
@@ -221,6 +226,23 @@ Generic Configuration
      - Bypass the build-side Bloom filter if its acceptance percentage meets
        or exceeds this value. When set to 0, the Bloom filter is bypassed
        without sampling.
+   * - hash_probe_dictionary_build_max_rows
+     - integer
+     - 0
+     - Maximum number of build-side rows for which hash probe outputs the
+       build-side columns as dictionaries over vectors extracted once per hash
+       table, instead of copying the values into every output row.  This pays
+       off for a few large build-side rows matching many probe rows.  The build
+       rows must also average at least
+       ``hash_probe_dictionary_build_min_row_bytes``.  Does not apply when
+       spilling is enabled.  When set to 0, the build-side columns are always
+       copied.
+   * - hash_probe_dictionary_build_min_row_bytes
+     - integer
+     - 0
+     - Minimum average size in bytes of the build-side rows for hash probe to
+       output the build-side columns as dictionaries.  See
+       ``hash_probe_dictionary_build_max_rows``.
    * - debug.validate_output_from_operators
      - bool
      - false
@@ -261,6 +283,10 @@ Generic Configuration
      - integer
      - 16
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
+   * - prefixsort_packed_prefix_enabled
+     - boolean
+     - true
+     - Enables variable-length KeyEncoder prefix packing instead of fixed-width per-key slots in prefix-sort. When enabled, keys following a string key also normalize and string keys are bounded only by ``prefixsort_normalized_key_max_bytes`` (``prefixsort_max_string_prefix_length`` does not apply when column length stats are available).
    * - shuffle_compression_codec
      - string
      - none
@@ -634,6 +660,14 @@ Spilling
      - false
      - Enable the prefix sort or fallback to timsort in spill. The prefix sort is faster than std::sort but requires the
        memory to build normalized prefix keys, which might have potential risk of running out of server memory.
+   * - spill_prefixsort_max_bytes
+     - integer
+     - 268435456
+     - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
+   * - spill_parallel_merge_enabled
+     - bool
+     - false
+     - Enable parallel single-copy gatherCopy batches during ExternalSorter spill merge when a spill executor is configured.
    * - spiller_start_partition_bit
      - integer
      - 29
@@ -899,7 +933,8 @@ Common Options
      - bool
      - false
      - True if reading the source file column names as lower case, and planner should guarantee
-       the input column name and filter is also lower case to achive case-insensitive read. Session: ``file_column_names_read_as_lower_case``.
+       the input column name and filter is also lower case to achive case-insensitive read. DWRF, ORC and Parquet readers
+       apply it, while Nimble readers keep file column names as written. Session: ``file_column_names_read_as_lower_case``.
    * - ``partition_path_as_lower_case``
      - bool
      - true
@@ -1278,6 +1313,16 @@ Nimble Options (prefix ``hive.nimble.``)
        of the file to load the footer and nearby metadata in a single IO operation.
        Set to 0 for adaptive mode. Configure as ``nimble.footer-speculative-io-size``; do not prepend ``hive.``.
        Session: ``nimble_footer_speculative_io_size``.
+   * - ``index-lookup-encoding-view``
+     - bool
+     - false
+     - Decode the rows of index lookups without filters through the Nimble index projector and its
+       encoding views, straight into the output, instead of through column readers. Speeds up
+       lookups of FlatMap columns, most of all those that read a FlatMap as a struct of many keys.
+       The projector reads stripes from the file directly, not through the data cache. Lookups that
+       read a type other than the file's keep the column readers. A lookup fails on a stripe with an
+       encoding that has no view. Configure as ``nimble.index-lookup-encoding-view``; do not prepend
+       ``hive.``. Session: ``nimble_index_lookup_encoding_view``.
    * - ``lazy-column-io``
      - boolean
      - false
@@ -1627,6 +1672,16 @@ Spark-specific Configuration
        (via an intermediate string) for values that cannot be represented exactly by floating
        point arithmetic, aligning the result with Spark. Disabled by default due to the
        significant performance regression; users sensitive to precision loss can enable it.
+   * - spark.legacy_disable_map_key_normalization
+     - bool
+     - false
+     - If false, top-level ``REAL`` and ``DOUBLE`` map keys created by Spark map-building functions, including ``map``,
+       ``map_from_arrays``, ``map_from_entries``, and ``transform_keys``, are normalized before deduplication.
+       Specifically, ``-0.0`` is normalized to ``0.0``, and all NaN values are normalized to the canonical NaN.
+       ``map_from_entries`` always returns the normalized keys, and the other functions return them only for a map
+       that has a repeated key. If true, ``-0.0`` and ``0.0`` are distinct keys, and all NaN values are still one key.
+       The flag corresponds to Spark's ``spark.sql.legacy.disableMapKeyNormalization``. ``map_concat`` is not
+       covered: it uses the shared Presto implementation.
 
 Tracing
 --------
@@ -1747,7 +1802,7 @@ Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
 These configurations apply to the cuDF Hive connector (Parquet reader/writer via cuDF).
 Connector config is initialized on velox runtime startup and is shared among queries as the default config.
-Each query can override the config by setting the corresponding session property.
+A query can override settings that have a corresponding session property.
 Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_ (used with the chunked reader when applicable).
 
 .. list-table::
@@ -1779,6 +1834,11 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - bool
      - false
      - Whether to serialize I/O submission batches to prevent requests from concurrent splits from interleaving.
+   * - cudf.hive.parsed-footer-cache-bytes
+     - N/A
+     - integer
+     - 0
+     - Maximum estimated host bytes of parsed Parquet footers retained per cuDF Hive connector. Zero disables caching. No Velox memory pool tracks this memory. Only cacheable splits with a known file size and a positive modification time qualify. Custom open options, remote KvikIO reads and scans that ignore missing files bypass the cache. The cache does not apply to Iceberg.
    * - parquet.reader.use-pandas-metadata
      - parquet.reader.use_pandas_metadata
      - bool

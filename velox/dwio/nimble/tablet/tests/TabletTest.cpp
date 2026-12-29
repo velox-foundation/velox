@@ -1992,6 +1992,47 @@ TEST_P(TabletTest, duplicateStreamStats) {
   EXPECT_EQ(tabletWriter->stats().duplicateStreamBytes, data.size());
 }
 
+TEST_P(TabletTest, deduplicateStreamsOfSharedSize) {
+  // Streams 0 and 2 hold the same bytes, split into different chunks. Stream 1
+  // holds other bytes of their size, and streams 3 and 4 are the only streams
+  // of their sizes.
+  const std::vector<std::vector<std::string_view>> streamChunks{
+      {"abcdef"},
+      {"uvwxyz"},
+      {"ab", "cdef"},
+      {"only-size"},
+      {"x"},
+  };
+  std::vector<nimble::Stream> streams;
+  for (uint32_t offset = 0; offset < streamChunks.size(); ++offset) {
+    nimble::Chunk chunk;
+    chunk.content = streamChunks[offset];
+    streams.push_back({.offset = offset, .chunks = {std::move(chunk)}});
+  }
+
+  std::string file;
+  velox::InMemoryWriteFile writeFile(&file);
+  auto tabletWriter = nimble::TabletWriter::create(
+      &writeFile, *pool_, {.streamDeduplicationEnabled = true});
+  tabletWriter->writeStripe(10, std::move(streams));
+  tabletWriter->close();
+  writeFile.close();
+  EXPECT_EQ(tabletWriter->stats().duplicateStreamCount, 1);
+  EXPECT_EQ(tabletWriter->stats().duplicateStreamBytes, 6);
+
+  auto tablet = createTabletReader(file);
+  std::vector<uint32_t> streamIds(streamChunks.size());
+  std::iota(streamIds.begin(), streamIds.end(), 0);
+  const auto loaded = tablet->load(tablet->stripeIdentifier(0), streamIds);
+  ASSERT_EQ(loaded.size(), streamChunks.size());
+  for (uint32_t offset = 0; offset < streamChunks.size(); ++offset) {
+    SCOPED_TRACE(fmt::format("offset {}", offset));
+    ASSERT_NE(loaded[offset], nullptr);
+    EXPECT_EQ(
+        loaded[offset]->getStream(), folly::join("", streamChunks[offset]));
+  }
+}
+
 TEST_P(TabletTest, chunkContentSize) {
   nimble::Chunk chunk;
   EXPECT_EQ(chunk.contentSize(), 0);
@@ -7876,7 +7917,7 @@ TEST_P(TabletTest, configureOptionsDefaultsMetadataIoStats) {
   // The TabletReader constructor requires non-null metadata IO stats, but
   // ReaderOptions built through Velox's connector path arrive without them.
   // configureOptions must supply a default so every reader entry point works.
-  velox::dwio::common::ReaderOptions readerOptions(pool_.get());
+  velox::dwio::common::ReaderOptions readerOptions(pool_.get(), nullptr);
   ASSERT_EQ(readerOptions.metadataIoStats(), nullptr);
 
   auto opts = nimble::TabletReader::configureOptions(readerOptions);
@@ -7887,7 +7928,7 @@ TEST_P(TabletTest, configureOptionsDefaultsMetadataIoStats) {
   EXPECT_EQ(readerOptions.metadataIoStats(), nullptr);
 
   // A caller-supplied instance is preserved rather than replaced.
-  velox::dwio::common::ReaderOptions withStats(pool_.get());
+  velox::dwio::common::ReaderOptions withStats(pool_.get(), nullptr);
   withStats.setMetadataIoStats(metadataIoStats_);
   auto optsWithStats = nimble::TabletReader::configureOptions(withStats);
   ASSERT_TRUE(optsWithStats.ioOptions.has_value());
@@ -7903,7 +7944,7 @@ TEST_P(TabletTest, configureOptionsIndexFlags) {
     return std::find(sections.begin(), sections.end(), name) != sections.end();
   };
 
-  velox::dwio::common::ReaderOptions readerOptions(pool_.get());
+  velox::dwio::common::ReaderOptions readerOptions(pool_.get(), nullptr);
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
 
@@ -7963,12 +8004,12 @@ TEST_P(TabletTest, configureOptionsIndexFlags) {
 }
 
 TEST_P(TabletTest, configureOptionsClusterIndexName) {
-  velox::dwio::common::ReaderOptions readerOptions(pool_.get());
+  velox::dwio::common::ReaderOptions readerOptions(pool_.get(), nullptr);
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
-  EXPECT_EQ(
-      nimble::TabletReader::configureOptions(readerOptions).clusterIndexName,
-      nimble::index::kClusterIndexName);
+  EXPECT_TRUE(
+      nimble::TabletReader::configureOptions(readerOptions)
+          .clusterIndexName.empty());
 
   readerOptions.setClusterIndexName("custom.index");
   EXPECT_EQ(
@@ -7977,7 +8018,7 @@ TEST_P(TabletTest, configureOptionsClusterIndexName) {
 }
 
 TEST_P(TabletTest, configureOptionsCacheKeyEncodingViews) {
-  velox::dwio::common::ReaderOptions readerOptions(pool_.get());
+  velox::dwio::common::ReaderOptions readerOptions(pool_.get(), nullptr);
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
   EXPECT_FALSE(
@@ -7993,7 +8034,7 @@ TEST_P(TabletTest, configureOptionsCacheKeyEncodingViews) {
 }
 
 TEST_P(TabletTest, configureOptionsStripeGroupEncodingViewDeduplication) {
-  velox::dwio::common::ReaderOptions readerOptions(pool_.get());
+  velox::dwio::common::ReaderOptions readerOptions(pool_.get(), nullptr);
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
   EXPECT_FALSE(
@@ -8018,7 +8059,7 @@ TEST_P(TabletTest, configureOptionsCacheFields) {
 
   // Verify defaults are null.
   {
-    velox::dwio::common::ReaderOptions defaults(pool_.get());
+    velox::dwio::common::ReaderOptions defaults(pool_.get(), nullptr);
     defaults.setDataIoStats(std::make_shared<velox::io::IoStatistics>());
     defaults.setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
     auto opts = nimble::TabletReader::configureOptions(defaults);
@@ -8060,7 +8101,7 @@ TEST_P(TabletTest, configureOptionsCacheFields) {
   // Helper to create ReaderOptions with cache fields set.
   auto makeReaderOptions =
       [&](std::shared_ptr<velox::io::IoStatistics> metadataStats) {
-        velox::dwio::common::ReaderOptions opts(pool_.get());
+        velox::dwio::common::ReaderOptions opts(pool_.get(), nullptr);
         opts.setDataIoStats(std::make_shared<velox::io::IoStatistics>());
         opts.setMetadataIoStats(std::move(metadataStats));
         opts.setFileHandle(&fileHandle);
