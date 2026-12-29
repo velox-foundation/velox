@@ -102,6 +102,7 @@ class VarintV2Encoding final
       const Encoding::Options& options = {});
 
   ~VarintV2Encoding() override {
+    this->releaseVectorBuffer(decodeBuffer_);
     this->releaseBuffer(uncompressed_);
   }
 
@@ -119,9 +120,20 @@ class VarintV2Encoding final
   /// Decodes the next rowCount values into buffer.
   void materialize(uint32_t rowCount, void* buffer) final;
 
-  /// Reads rows selectively through visitor using the slow visitor path.
+  /// Reads rows selectively through visitor, taking the bulkScan fast path
+  /// when the visitor and output type are eligible.
   template <typename DecoderVisitor>
   void readWithVisitor(DecoderVisitor& visitor, ReadWithVisitorParams& params);
+
+  /// Decodes selected rows in bulk and applies visitor filtering, scattering,
+  /// or hook delivery. Invoked by detail::readWithVisitorFast.
+  template <bool kScatter, typename V>
+  void bulkScan(
+      V& visitor,
+      vector_size_t currentRow,
+      const vector_size_t* selectedRows,
+      vector_size_t numSelected,
+      const vector_size_t* scatterRows);
 
   /// Encodes values in VarintV2 format, optionally applying ZigZag coding and
   /// compressing the varint payload according to selection.compressionPolicy().
@@ -288,6 +300,14 @@ class VarintV2Encoding final
     return baseValue_ + value;
   }
 
+  // Lazily acquires decodeBuffer_ from the pool and resizes it to size.
+  void prepareDecodeBuffer(size_t size) {
+    if (decodeBuffer_.capacity() == 0) {
+      decodeBuffer_ = this->template getVectorBuffer<physicalType>();
+    }
+    decodeBuffer_.resize(size);
+  }
+
   // Parses the stream header, decompresses the payload if needed, validates
   // that rowCount complete varints exist, and resets the cursor.
   void bind(std::string_view data);
@@ -312,6 +332,9 @@ class VarintV2Encoding final
 
   // Owns the decompressed payload when the wire payload is compressed.
   velox::BufferPtr uncompressed_;
+
+  // Reusable staging buffer for bulkScan sparse gather and widening casts.
+  Vector<physicalType> decodeBuffer_;
 };
 
 //
@@ -421,7 +444,8 @@ VarintV2Encoding<T>::VarintV2Encoding(
     std::string_view data,
     const std::function<void*(uint32_t)>& /* stringBufferFactory */,
     const Encoding::Options& options)
-    : TypedEncoding<T, physicalType>(pool, data, options) {
+    : TypedEncoding<T, physicalType>(pool, data, options),
+      decodeBuffer_{&pool} {
   static_assert(
       sizeof(T) == 4 || sizeof(T) == 8,
       "VarintV2 encoding requires 4- or 8-byte data types.");
@@ -512,6 +536,28 @@ void VarintV2Encoding<T>::readWithVisitor(
     DecoderVisitor& visitor,
     ReadWithVisitorParams& params) {
   using OutputType = detail::ValueType<typename DecoderVisitor::DataType>;
+
+  // Same-size reads include nested physical uint32/uint64 streams carrying
+  // signed integers or IEEE-754 floats/doubles (e.g. Nullable<float>).
+  constexpr bool kIsSameSizeCompatible =
+      sizeof(OutputType) == sizeof(physicalType) &&
+      ((std::is_integral_v<OutputType> && std::is_signed_v<OutputType>) ||
+       std::is_floating_point_v<OutputType>);
+  constexpr bool kIsWideningIntegral =
+      sizeof(OutputType) > sizeof(physicalType) && std::is_integral_v<T> &&
+      std::is_integral_v<OutputType> && std::is_signed_v<OutputType>;
+  constexpr bool kIsWideningFloat = sizeof(OutputType) > sizeof(physicalType) &&
+      std::is_floating_point_v<T> && std::is_floating_point_v<OutputType>;
+  if constexpr (
+      kIsSameSizeCompatible || kIsWideningIntegral || kIsWideningFloat) {
+    auto* nulls = visitor.reader().rawNullsInReadRange();
+    if ((detail::bulkFastPathByDefault<DecoderVisitor>() ||
+         params.scanFastPath) &&
+        velox::dwio::common::useFastPath(visitor, nulls)) {
+      detail::readWithVisitorFast(*this, visitor, params, nulls);
+      return;
+    }
+  }
   detail::readWithVisitorSlow(
       visitor,
       params,
@@ -520,6 +566,91 @@ void VarintV2Encoding<T>::readWithVisitor(
       [&](physicalType physical, bool& atEnd) {
         visitor.process(convertPhysicalValue<OutputType>(physical), atEnd);
       });
+}
+
+template <typename T>
+template <bool kScatter, typename V>
+void VarintV2Encoding<T>::bulkScan(
+    V& visitor,
+    vector_size_t currentRow,
+    const vector_size_t* selectedRows,
+    vector_size_t numSelected,
+    const vector_size_t* scatterRows) {
+  using OutputType = detail::ValueType<typename V::DataType>;
+  if (numSelected == 0) {
+    return;
+  }
+
+  NIMBLE_DCHECK_GE(selectedRows[0], currentRow);
+  const auto numRows = visitor.numRows() - visitor.rowIndex();
+  auto* values = detail::mutableValues<OutputType>(visitor, numRows);
+
+  constexpr bool kSameSize = sizeof(physicalType) == sizeof(OutputType);
+
+  if constexpr (V::dense) {
+    const auto initialSkip =
+        static_cast<uint32_t>(selectedRows[0] - currentRow);
+    if (initialSkip > 0) {
+      skip(initialSkip);
+    }
+    if constexpr (kSameSize) {
+      // Same-size types share the physical bit pattern, so decode straight
+      // into the visitor output buffer without a staging copy.
+      materialize(static_cast<uint32_t>(numSelected), values);
+    } else {
+      prepareDecodeBuffer(static_cast<size_t>(numSelected));
+      materialize(static_cast<uint32_t>(numSelected), decodeBuffer_.data());
+      for (vector_size_t i = 0; i < numSelected; ++i) {
+        values[i] = convertPhysicalValue<OutputType>(decodeBuffer_[i]);
+      }
+    }
+  } else {
+    const auto spanStart = selectedRows[0];
+    const auto spanEnd = selectedRows[numSelected - 1];
+    const auto spanLength = static_cast<uint32_t>(spanEnd - spanStart + 1);
+
+    // Use bulk SIMD/BMI2 decode over the span when the span is large enough
+    // for bulk decode and at least 25% of rows in the span are selected.
+    // Otherwise skip gaps with SWAR bulkVarintSkip and decode selected rows.
+    constexpr uint32_t kMinBulkDecodeSpan = 8;
+    constexpr uint32_t kBulkDecodeInverseSelectivity = 4;
+    if (spanLength >= kMinBulkDecodeSpan &&
+        static_cast<uint64_t>(numSelected) * kBulkDecodeInverseSelectivity >=
+            spanLength) {
+      const auto initialSkip = static_cast<uint32_t>(spanStart - currentRow);
+      if (initialSkip > 0) {
+        skip(initialSkip);
+      }
+      prepareDecodeBuffer(spanLength);
+      materialize(spanLength, decodeBuffer_.data());
+      for (vector_size_t i = 0; i < numSelected; ++i) {
+        values[i] = convertPhysicalValue<OutputType>(
+            decodeBuffer_[selectedRows[i] - spanStart]);
+      }
+    } else {
+      vector_size_t previousRow = currentRow;
+      for (vector_size_t i = 0; i < numSelected; ++i) {
+        const auto targetRow = selectedRows[i];
+        const auto gap = static_cast<uint32_t>(targetRow - previousRow);
+        if (gap > 0) {
+          skip(gap);
+        }
+        values[i] = convertPhysicalValue<OutputType>(readSingleValue());
+        previousRow = targetRow + 1;
+      }
+    }
+  }
+
+  // Values are already in place when there is no scatter, filter, or hook.
+  if constexpr (!kScatter && !V::kHasFilter && !V::kHasHook) {
+    visitor.addNumValues(numRows);
+    visitor.setRowIndex(visitor.numRows());
+    return;
+  }
+
+  detail::applyFixedWidthRun<kScatter>(
+      visitor, selectedRows, numSelected, scatterRows, values, numRows);
+  visitor.setRowIndex(visitor.numRows());
 }
 
 template <typename T>
