@@ -21,8 +21,11 @@ add_executable(
   MetadataBufferTest.cpp
   SharedDictionaryReaderTest.cpp
   StripeGroupFlushPolicyTest.cpp
+  TabletReaderTest.cpp
   TabletTest.cpp
   TabletTestUtils.h
+  TabletWriterTest.cpp
+  TestTablets.h
 )
 
 add_test(nimble_tablet_tests nimble_tablet_tests)

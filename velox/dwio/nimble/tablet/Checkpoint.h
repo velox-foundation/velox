@@ -16,10 +16,12 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/tablet/MetadataBuffer.h"
 
 namespace facebook::nimble {
@@ -74,6 +76,29 @@ class Checkpoint {
 
     /// Location of the spilled builder state.
     MetadataSection state;
+  };
+
+  /// Describes the completed stripe groups of an existing tablet, for
+  /// TabletWriter::restore(). Resume builds it from the sections a reader
+  /// already consumes, not from the checkpoint section.
+  struct State {
+    /// Records the number of rows in each existing stripe.
+    std::vector<uint32_t> stripeRowCounts;
+
+    /// Records each stripe's absolute byte offset in the existing file.
+    std::vector<uint64_t> stripeOffsets;
+
+    /// Records each stripe's physical byte span, including stream trailers.
+    std::vector<uint32_t> stripeSizes;
+
+    /// Maps each stripe to its completed stripe group.
+    std::vector<uint32_t> stripeGroupIndices;
+
+    /// Locates the completed stripe groups without copying their metadata.
+    std::vector<MetadataSection> stripeGroups;
+
+    /// Holds a checksum already fed every byte of the existing file.
+    std::unique_ptr<Checksum> checksum;
   };
 
   /// Returns the format version of the checkpoint that was read.

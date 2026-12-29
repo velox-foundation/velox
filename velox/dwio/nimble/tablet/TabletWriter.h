@@ -21,6 +21,7 @@
 #include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/tablet/Checkpoint.h"
 #include "velox/dwio/nimble/tablet/Chunk.h"
 #include "velox/dwio/nimble/tablet/ChunkStatsWriter.h"
 #include "velox/dwio/nimble/tablet/FileProperties.h"
@@ -49,7 +50,7 @@ class LayoutPlanner {
 constexpr uint32_t kMetadataFlushThreshold = 8 * 1024 * 1024; // 8MB
 constexpr uint32_t kMetadataCompressionThreshold = 64 * 1024; // 64kB
 
-/// Writes a new nimble file.
+/// Writes stripes and footer metadata into a Nimble file.
 class TabletWriter {
  public:
   /// Called AFTER stripe group and chunk stats metadata are written.
@@ -142,6 +143,11 @@ class TabletWriter {
       velox::WriteFile* file,
       velox::memory::MemoryPool& pool,
       TabletWriter::Options options);
+
+  /// Continues a tablet whose stripes 'state' describes. Call before any other
+  /// write, with the file at the end of the bytes that the state's checksum
+  /// covers. Its stripes and stripe groups must lie inside those bytes.
+  void restore(Checkpoint::State state);
 
   // Writes out the footer. Remember that the underlying file is not readable
   // until the write file itself is closed.
@@ -295,7 +301,9 @@ class TabletWriter {
   velox::WriteFile* const file_;
   velox::memory::MemoryPool* const pool_;
   const Options options_;
-  const std::unique_ptr<Checksum> checksum_;
+  // Hashes every byte of the file. restore() replaces it with a checksum that
+  // already covers the existing bytes.
+  std::unique_ptr<Checksum> checksum_;
   // Separate accumulator for per-stream checksums. Cannot share checksum_,
   // which must accumulate the whole file uninterrupted for the postscript.
   // Null when stream checksums are disabled.
