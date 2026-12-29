@@ -17,9 +17,15 @@
 
 #include <map>
 
+#include <faiss/IndexFlat.h>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
+#include "velox/common/vectorindex/LocalVectorIndexAccelerator.h"
+#include "velox/core/QueryCtx.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/Task.h"
+#include "velox/exec/tests/VectorSearchTestAccelerator.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
@@ -32,13 +38,19 @@ namespace {
 
 using common::vectorindex::Embeddings;
 using common::vectorindex::FaissLocalVectorIndex;
+using common::vectorindex::LocalVectorIndexAccelerator;
 using common::vectorindex::LocalVectorIndexOptions;
+using common::vectorindex::VectorIndexKind;
 using common::vectorindex::VectorIndexMetric;
 
 using TrainStats = common::vectorindex::FaissLocalVectorIndex::TrainStats;
 
 class VectorIndexTrainTest : public AggregationTestBase {
  protected:
+  static void installTestAccelerator(exec::Task& task) {
+    exec::test::addVectorSearchTestAccelerator(*task.queryCtx());
+  }
+
   // Runs vector_index_train(c0, c1, 'numClusters', 'cosine', <no options>)
   // over 'data',
   // grouped by c2 if 'groupBy', in every plan shape AggregationTester covers.
@@ -59,6 +71,7 @@ class VectorIndexTrainTest : public AggregationTestBase {
                     : std::vector<std::string>{})
         .aggregates({aggregate(numClusters)})
         .assertResults([&](AssertQueryBuilder& builder) {
+          builder.beforeTaskStart(installTestAccelerator);
           std::shared_ptr<exec::Task> task;
           auto result = builder.copyResults(pool(), task);
           std::map<Variant, std::string> codecs;
@@ -107,6 +120,63 @@ class VectorIndexTrainTest : public AggregationTestBase {
   }
 };
 
+TEST_F(VectorIndexTrainTest, usesQueryAccelerator) {
+  class TestAccelerator final : public LocalVectorIndexAccelerator {
+   public:
+    std::unique_ptr<Index> load(VectorIndexKind, const faiss::Index&)
+        const override {
+      return nullptr;
+    }
+
+    bool build(
+        VectorIndexKind,
+        faiss::Index&,
+        const Embeddings&,
+        std::span<const int64_t>) const override {
+      return false;
+    }
+
+    std::optional<std::vector<float>> trainCentroids(
+        int64_t numEmbeddings,
+        int32_t dimension,
+        folly::FunctionRef<std::vector<float>(faiss::Index&)> train)
+        const override {
+      EXPECT_EQ(numEmbeddings, 3);
+      EXPECT_EQ(dimension, 2);
+      faiss::IndexFlatIP index(dimension);
+      EXPECT_THAT(train(index), testing::ElementsAre(1.0f, 0.0f));
+      // Distinguish the accelerator's result from the CPU fit.
+      return std::vector<float>{0, 1};
+    }
+  };
+
+  const auto data = makeRowVector({
+      makeArrayVector<float>({{1, 0}, {1, 0}, {1, 0}}),
+      makeFlatVector<int64_t>({10, 20, 30}),
+  });
+  const auto plan = PlanBuilder(pool())
+                        .values({data})
+                        .singleAggregation({}, {aggregate(1)})
+                        .planNode();
+  const auto train = [&](const std::shared_ptr<core::QueryCtx>& queryCtx) {
+    const auto result = AssertQueryBuilder(plan)
+                            .serialExecution(true)
+                            .queryCtx(queryCtx)
+                            .copyResults(pool());
+    const auto bytes =
+        result->childAt(0)->variantAt(0).value<TypeKind::VARBINARY>();
+    const FaissLocalVectorIndex index(bytes, VectorIndexMetric::kCosine, {});
+    return nearest(index, {1, 0}).second;
+  };
+
+  const auto optedIn = core::QueryCtx::create();
+  optedIn->setRegistry<LocalVectorIndexAccelerator>(
+      LocalVectorIndexAccelerator::kRegistryKey,
+      std::make_shared<TestAccelerator>());
+  EXPECT_FLOAT_EQ(train(optedIn), 0);
+  EXPECT_FLOAT_EQ(train(core::QueryCtx::create()), 1);
+}
+
 TEST_F(VectorIndexTrainTest, clusters) {
   // Two groups of directions. (3, 0) and (0, 5) normalize to (1, 0) and
   // (0, 1), so each cluster's centroid is exactly its direction. The same
@@ -150,13 +220,18 @@ TEST_F(VectorIndexTrainTest, manyEmbeddings) {
             [&](auto index) {
               const auto i = rowAt(index / 2);
               const float small = 0.001f * (i % 7);
-              return (index % 2 == 0) == (i % 2 == 0) ? 1.0f : small;
+              return index % 2 == i % 2 ? 1.0f : small;
             }),
         makeFlatVector<int64_t>(kSize, rowAt),
     });
   };
   const auto verify = [&](const auto&, const auto& clusters) {
     EXPECT_EQ(2, clusters.size());
+    const auto [x, xScore] = nearest(clusters, {1, 0});
+    const auto [y, yScore] = nearest(clusters, {0, 1});
+    EXPECT_NE(x, y);
+    EXPECT_NEAR(1, xScore, 1e-5);
+    EXPECT_NEAR(1, yScore, 1e-5);
   };
   EXPECT_EQ(
       testTrain(makeData(false), /*numClusters=*/2, /*groupBy=*/false, verify),
@@ -236,6 +311,7 @@ TEST_F(VectorIndexTrainTest, codecOptions) {
     std::shared_ptr<exec::Task> task;
     const auto result =
         AssertQueryBuilder(plan)
+            .beforeTaskStart(installTestAccelerator)
             .config(core::QueryConfig::kVectorIndexTrainThreads, numThreads)
             .copyResults(pool(), task);
     EXPECT_EQ(
