@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <limits>
 #include <optional>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
@@ -102,6 +103,47 @@ TEST_F(ArrayGetTest, getArrayItem) {
   VELOX_ASSERT_THROW(getArrayItem(3), "Array subscript index out of bounds");
   EXPECT_EQ((arrayGet<int32_t, int64_t>(arrayVector, -1)), std::nullopt);
   EXPECT_EQ((arrayGet<int32_t, int64_t>(arrayVector, 3)), std::nullopt);
+}
+
+TEST_F(ArrayGetTest, bigintIndex) {
+  // With ANSI mode off, get and get_array_item use only the low 32 bits of a
+  // BIGINT index.
+  auto input = makeRowVector({
+      makeArrayVectorFromJson<int32_t>(
+          std::vector<std::string>(7, "[1, null, 2]")),
+      makeFlatVector<int64_t>({
+          4'294'967'296,
+          4'294'967'297,
+          4'294'967'298,
+          -4'294'967'294,
+          std::numeric_limits<int64_t>::min(),
+          2'147'483'648,
+          std::numeric_limits<int64_t>::max(),
+      }),
+  });
+  auto expected = makeNullableFlatVector<int32_t>(
+      {1, std::nullopt, 2, 2, 1, std::nullopt, std::nullopt});
+  assertEqualVectors(expected, evaluate("get(c0, c1)", input));
+  assertEqualVectors(expected, evaluate("get_array_item(c0, c1)", input));
+
+  auto arrayVector = makeArrayVectorFromJson<int32_t>({"[1, null, 2]"});
+  auto getArrayItem = [&](int64_t index) {
+    return arrayGet<int32_t, int64_t>(arrayVector, index, "get_array_item");
+  };
+  EXPECT_EQ((arrayGet<int32_t, int64_t>(arrayVector, 4'294'967'298)), 2);
+  EXPECT_EQ(getArrayItem(-4'294'967'294), 2);
+  EXPECT_EQ(getArrayItem(2'147'483'648), std::nullopt);
+
+  // With ANSI mode on, get_array_item throws for an index outside the INTEGER
+  // range and reports the whole index.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
+  VELOX_ASSERT_THROW(
+      getArrayItem(4'294'967'296),
+      "Array subscript index out of bounds, Index: 4294967296 Array size: 3");
+  VELOX_ASSERT_THROW(
+      getArrayItem(-4'294'967'294),
+      "Array subscript index cannot be negative, Index: -4294967294");
 }
 } // namespace
 } // namespace facebook::velox::functions::sparksql::test

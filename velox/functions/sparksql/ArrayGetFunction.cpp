@@ -22,6 +22,28 @@ namespace facebook::velox::functions::sparksql {
 
 namespace {
 
+// Returns the BIGINT 'index' as INTEGER, keeping only its low 32 bits. For
+// example, 4294967298 becomes 2 and 2147483648 becomes -2147483648.
+VectorPtr truncateIndex(
+    const SelectivityVector& rows,
+    const VectorPtr& index,
+    exec::EvalCtx& context) {
+  exec::LocalDecodedVector decoded(context, *index, rows);
+  if (decoded->isConstantMapping()) {
+    return BaseVector::createConstant(
+        INTEGER(),
+        static_cast<int32_t>(decoded->valueAt<int64_t>(0)),
+        rows.end(),
+        context.pool());
+  }
+  auto truncated = BaseVector::create<FlatVector<int32_t>>(
+      INTEGER(), rows.end(), context.pool());
+  rows.applyToSelected([&](auto row) {
+    truncated->set(row, static_cast<int32_t>(decoded->valueAt<int64_t>(row)));
+  });
+  return truncated;
+}
+
 // get(array, index) and get_array_item(array, index) -> array[index]
 //
 // Both access the array at a 0-based index. Spark's get() never throws, and
@@ -38,6 +60,26 @@ class ArrayGetFunction : public SubscriptImpl<
  public:
   ArrayGetFunction()
       : SubscriptImpl<!failOnError, !failOnError, !failOnError, false>(false) {}
+
+  void apply(
+      const SelectivityVector& rows,
+      std::vector<VectorPtr>& args,
+      const TypePtr& outputType,
+      exec::EvalCtx& context,
+      VectorPtr& result) const override {
+    // Without failOnError, only the low 32 bits of a BIGINT index are used.
+    // With failOnError, the bounds check uses the whole index, so an index
+    // outside the INTEGER range throws.
+    if (failOnError || args[1]->typeKind() != TypeKind::BIGINT) {
+      SubscriptImpl<!failOnError, !failOnError, !failOnError, false>::apply(
+          rows, args, outputType, context, result);
+      return;
+    }
+    std::vector<VectorPtr> truncatedArgs{
+        args[0], truncateIndex(rows, args[1], context)};
+    SubscriptImpl<!failOnError, !failOnError, !failOnError, false>::apply(
+        rows, truncatedArgs, outputType, context, result);
+  }
 
   static std::vector<std::shared_ptr<exec::FunctionSignature>> signatures() {
     std::vector<std::shared_ptr<exec::FunctionSignature>> signatures;

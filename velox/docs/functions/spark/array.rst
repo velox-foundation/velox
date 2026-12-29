@@ -286,13 +286,15 @@ Array Functions
 
     Returns an element of the array at the specified 0-based ``index``.
     Returns NULL if ``index`` points outside of the array boundaries.
-    ``index`` must be of an integral type. ::
+    ``index`` must be of an integral type. Only the low 32 bits of a BIGINT
+    ``index`` are used. ::
 
         SELECT get(array(1, 2, 3), 0); -- 1
         SELECT get(array(1, 2, 3), 3); -- NULL
         SELECT get(array(1, 2, 3), -1); -- NULL
         SELECT get(array(1, 2, 3), NULL); -- NULL
         SELECT get(array(1, 2, NULL), 2); -- NULL
+        SELECT get(array(1, 2, 3), 4294967298); -- 3
 
 .. spark:function:: get_array_item(array(E), index) -> E
 
@@ -301,13 +303,18 @@ Array Functions
     ``array[index]``: when ``index`` is negative or points outside of the array
     boundaries, returns NULL, or throws an error if Spark ANSI mode is enabled
     (``spark.ansi_enabled``). Spark's ``get(array, index)`` never throws and
-    corresponds to :spark:func:`get`. ::
+    corresponds to :spark:func:`get`. If ANSI mode is disabled, only the low 32
+    bits of a BIGINT ``index`` are used; if it is enabled, a BIGINT ``index``
+    outside the INTEGER range throws an error. The error matches Spark 4.5 and
+    later; Spark 4.4 and earlier use only the low 32 bits in both modes. ::
 
         SELECT get_array_item(array(1, 2, 3), 0); -- 1
         SELECT get_array_item(array(1, 2, 3), 3); -- NULL, or error in ANSI mode
         SELECT get_array_item(array(1, 2, 3), -1); -- NULL, or error in ANSI mode
         SELECT get_array_item(array(1, 2, 3), NULL); -- NULL
         SELECT get_array_item(array(1, 2, NULL), 2); -- NULL
+        SELECT get_array_item(array(1, 2, 3), 4294967298); -- 3, or error in ANSI mode
+        SELECT get_array_item(array(1, 2, 3), 2147483648); -- NULL, or error in ANSI mode
 
 .. spark:function:: in(value, array(E)) -> boolean
 
