@@ -40,7 +40,11 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/mr/per_device_resource.hpp>
+
 #include <cuda.h>
+
+#include <exception>
 
 static const std::string kCudfAdapterName = "cuDF";
 
@@ -431,6 +435,51 @@ struct CudfDriverAdapter {
 
 static bool isCudfRegistered = false;
 
+namespace {
+using DeviceResource = cuda::mr::any_resource<cuda::mr::device_accessible>;
+struct InstalledResource {
+  int device;
+  std::optional<DeviceResource> previous;
+};
+std::optional<InstalledResource> installedResource;
+
+void releaseCudfResources() {
+  output_mr_.reset();
+  mr_.reset();
+  outputStatsMr_.reset();
+  statsMr_.reset();
+}
+
+void restoreCudfResources() {
+  if (!installedResource) {
+    return;
+  }
+  const auto callerDevice = rmm::get_current_cuda_device();
+  RMM_CUDA_TRY(cudaSetDevice(installedResource->device));
+  try {
+    if (installedResource->previous) {
+      {
+        auto current = rmm::mr::set_per_device_resource(
+            rmm::cuda_device_id{installedResource->device},
+            *installedResource->previous);
+        releaseCudfResources();
+      }
+      installedResource->previous.reset();
+    }
+  } catch (...) {
+    const auto primary = std::current_exception();
+    const auto status = cudaSetDevice(callerDevice.value());
+    if (status != cudaSuccess) {
+      LOG(ERROR) << "CUDA device restoration failed: "
+                 << cudaGetErrorString(status);
+    }
+    std::rethrow_exception(primary);
+  }
+  RMM_CUDA_TRY(cudaSetDevice(callerDevice.value()));
+  installedResource.reset();
+}
+} // namespace
+
 bool cudfIsRegistered() {
   return isCudfRegistered;
 }
@@ -439,6 +488,10 @@ void registerCudf() {
   if (cudfIsRegistered()) {
     return;
   }
+
+  VELOX_CHECK(
+      !installedResource,
+      "Pending cuDF resource cleanup requires unregisterCudf");
 
   // Register operator adapters
   registerAllOperatorAdapters();
@@ -465,47 +518,64 @@ void registerCudf() {
   const std::string mrMode = CudfConfig::getInstance().memoryResource;
   auto base = cudf_velox::createMemoryResource(
       mrMode, CudfConfig::getInstance().memoryPercent);
-  // Wrap the device resource in a statistics adaptor so that
-  // cudfAllocatedBytes() can report live device memory.
-  statsMr_.emplace(std::move(base));
-  mr_ = statsMr_.value();
-  cudf::set_current_device_resource(mr_.value());
+  try {
+    // Wrap the device resource in a statistics adaptor so that
+    // cudfAllocatedBytes() can report live device memory.
+    statsMr_.emplace(std::move(base));
+    mr_ = statsMr_.value();
+    installedResource.emplace(
+        InstalledResource{
+            contextDevice,
+            rmm::mr::set_per_device_resource(
+                rmm::cuda_device_id{contextDevice}, mr_.value())});
 
-  const auto& outputMrMode = CudfConfig::getInstance().outputMemoryResource;
-  if (!outputMrMode.empty() && outputMrMode != mrMode) {
-    outputStatsMr_.emplace(
-        cudf_velox::createMemoryResource(
-            outputMrMode, CudfConfig::getInstance().memoryPercent));
-    output_mr_ = outputStatsMr_.value();
-  } else {
-    output_mr_ = mr_;
-  }
+    const auto& outputMrMode = CudfConfig::getInstance().outputMemoryResource;
+    if (!outputMrMode.empty() && outputMrMode != mrMode) {
+      outputStatsMr_.emplace(
+          cudf_velox::createMemoryResource(
+              outputMrMode, CudfConfig::getInstance().memoryPercent));
+      output_mr_ = outputStatsMr_.value();
+    } else {
+      output_mr_ = mr_;
+    }
 
-  exec::Operator::registerOperator(
-      std::make_unique<CudfHashJoinBridgeTranslator>());
-  exec::Operator::registerOperator(
-      std::make_unique<CudfNestedLoopJoinBridgeTranslator>());
-  CudfDriverAdapter cda;
-  exec::DriverAdapter cudfAdapter{kCudfAdapterName, {}, cda};
-  exec::DriverFactory::registerAdapter(cudfAdapter);
+    exec::Operator::registerOperator(
+        std::make_unique<CudfHashJoinBridgeTranslator>());
+    exec::Operator::registerOperator(
+        std::make_unique<CudfNestedLoopJoinBridgeTranslator>());
+    CudfDriverAdapter cda;
+    exec::DriverAdapter cudfAdapter{kCudfAdapterName, {}, cda};
+    exec::DriverFactory::registerAdapter(cudfAdapter);
 
-  if (CudfConfig::getInstance().astExpressionEnabled) {
-    registerAstEvaluator(CudfConfig::getInstance().astExpressionPriority);
-  }
+    if (CudfConfig::getInstance().astExpressionEnabled) {
+      registerAstEvaluator(CudfConfig::getInstance().astExpressionPriority);
+    }
 
-  if (CudfConfig::getInstance().jitExpressionEnabled) {
-    registerJitEvaluator(CudfConfig::getInstance().jitExpressionPriority);
-  }
+    if (CudfConfig::getInstance().jitExpressionEnabled) {
+      registerJitEvaluator(CudfConfig::getInstance().jitExpressionPriority);
+    }
 
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
-  // Registered last, after the memory resources and driver adapter it relies
-  // on, so a registerCudf() that fails part way leaves no kUcx behind.
-  if (CudfConfig::getInstance().exchange) {
-    ucx_exchange::registerUcxTransports();
-  }
+    // Registered last, after the memory resources and driver adapter it relies
+    // on, so a registerCudf() that fails part way leaves no kUcx behind.
+    if (CudfConfig::getInstance().exchange) {
+      ucx_exchange::registerUcxTransports();
+    }
 #endif
 
-  isCudfRegistered = true;
+    isCudfRegistered = true;
+  } catch (...) {
+    const auto primary = std::current_exception();
+    try {
+      unregisterCudf();
+    } catch (const std::exception& cleanup) {
+      LOG(ERROR) << "cuDF registration resource rollback failed: "
+                 << cleanup.what();
+    } catch (...) {
+      LOG(ERROR) << "cuDF registration resource rollback failed";
+    }
+    std::rethrow_exception(primary);
+  }
 }
 
 void unregisterCudf() {
@@ -514,12 +584,6 @@ void unregisterCudf() {
   // CudfConfig::exchange was set when registerCudf() ran.
   ucx_exchange::unregisterUcxTransports();
 #endif
-  // Reset the any_resource copies before the adaptors they were copied from,
-  // so that the wrapped upstream resources are released here.
-  output_mr_.reset();
-  mr_.reset();
-  outputStatsMr_.reset();
-  statsMr_.reset();
   // Undo registerCudf()'s operator adapter registration.
   OperatorAdapterRegistry::getInstance().clear();
   exec::DriverFactory::adapters.erase(
@@ -530,8 +594,15 @@ void unregisterCudf() {
             return adapter.label == kCudfAdapterName;
           }),
       exec::DriverFactory::adapters.end());
-
+  // Unregister before releasing the resources: if restoring them throws, the
+  // pending cleanup makes registerCudf() fail until unregisterCudf() succeeds.
   isCudfRegistered = false;
+
+  // Restore the prior resource, then reset the any_resource copies before the
+  // adaptors they were copied from, so that the wrapped upstream resources are
+  // released here.
+  restoreCudfResources();
+  releaseCudfResources();
 }
 
 CudfConfig& CudfConfig::getInstance() {
