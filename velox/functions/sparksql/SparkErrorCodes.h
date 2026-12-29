@@ -38,9 +38,9 @@ inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 /// uses it when no try_* function can be suggested, e.g. negating an interval.
 inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
     "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
-inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 /// For decimal overflow, Spark suggests disabling ANSI mode to return NULL.
 inline constexpr std::string_view kNumericValueOutOfRangeWithSuggestion =
     "SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION";
+inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code

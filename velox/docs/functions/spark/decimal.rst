@@ -223,10 +223,10 @@ Arithmetic Functions
     ``pmod_deny_precision_loss`` is an alias with identical behavior and result
     type.
 
-    Wide-rescaling results match Spark versions with SPARK-61050. Spark versions
-    without SPARK-61050 can throw ``java.lang.ArithmeticException: Division impossible``
-    when the integral quotient exceeds their ``MathContext`` precision, even
-    when ANSI mode is disabled.
+    Velox computes the remainder exactly, even when the integer part of
+    ``x / y`` has more than 39 digits. In this case, Spark versions without
+    SPARK-61050 can throw ``java.lang.ArithmeticException: Division impossible``
+    even when ANSI mode is disabled.
 
     Examples with ``spark.ansi_enabled`` set to false: ::
 
