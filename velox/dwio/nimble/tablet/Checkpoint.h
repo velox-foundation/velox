@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -123,9 +124,16 @@ class Checkpoint {
     return dictionarySpills_;
   }
 
-  /// Deserializes the `columnar.checkpoint` optional section. Throws when the
-  /// section fails flatbuffers verification, or when it was written by a
-  /// newer format version than this build knows.
+  /// Serializes a checkpoint with 'nextStreamOffset', the progress of the
+  /// whole-file checksum, and no spills.
+  static std::string serialize(
+      uint32_t nextStreamOffset,
+      const std::array<uint64_t, 8>& checksumAccumulators,
+      uint64_t checksumAccumulatedSize);
+
+  /// Deserializes the `columnar.checkpoint` section. Throws CORRUPTED_FILE if
+  /// it is corrupt or has no version, and NOT_SUPPORTED if its version is
+  /// newer than this build supports.
   static Checkpoint deserialize(std::string_view data);
 
  private:

@@ -15,6 +15,12 @@
  */
 #include "velox/dwio/nimble/common/Checksum.h"
 #include <gtest/gtest.h>
+#include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
+
+#include <algorithm>
+#include <string>
+#include <string_view>
 
 using namespace facebook::nimble;
 
@@ -110,6 +116,49 @@ TEST(ChecksumTests, incrementalUpdateMatchesSingleUpdate) {
 
   EXPECT_EQ(
       incrementalChecksum->getChecksum64(), singleChecksum->getChecksum64());
+}
+
+// Restoring the saved accumulators and feeding the bytes from the accumulated
+// size on again must give the checksum of the whole input, wherever the state
+// was saved and however the input was split.
+TEST(ChecksumTests, setAccumulatorsContinuesChecksum) {
+  std::string data(12'000, '\0');
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<char>(i * 131);
+  }
+  const std::string_view input{data};
+  const auto expected =
+      ChecksumFactory::create(ChecksumType::XXH3_64)->computeChecksum64(input);
+
+  for (const size_t chunkSize : {100, 12'000}) {
+    for (const size_t savedSize :
+         {0, 1, 64, 256, 257, 1'024, 1'025, 1'280, 4'096, 10'000}) {
+      SCOPED_TRACE(
+          testing::Message()
+          << "chunk size " << chunkSize << ", saved size " << savedSize);
+      auto original = ChecksumFactory::create(ChecksumType::XXH3_64);
+      for (size_t offset = 0; offset < savedSize; offset += chunkSize) {
+        original->update(
+            input.substr(offset, std::min(chunkSize, savedSize - offset)));
+      }
+      const auto accumulatedSize = original->accumulatedSize();
+      EXPECT_EQ(accumulatedSize % 64, 0);
+      EXPECT_LE(accumulatedSize, savedSize);
+      EXPECT_LE(savedSize - accumulatedSize, 256);
+
+      auto resumed = ChecksumFactory::create(ChecksumType::XXH3_64);
+      resumed->setAccumulators(original->accumulators(), accumulatedSize);
+      resumed->update(input.substr(accumulatedSize));
+      EXPECT_EQ(resumed->getChecksum64(), expected);
+    }
+  }
+}
+
+TEST(ChecksumTests, setAccumulatorsRejectsPartialStripe) {
+  auto checksum = ChecksumFactory::create(ChecksumType::XXH3_64);
+  NIMBLE_ASSERT_FILE_THROW(
+      checksum->setAccumulators(/*accumulators=*/{}, /*accumulatedSize=*/100),
+      "Checksum accumulated size must be a multiple of the stripe size");
 }
 
 TEST(ChecksumTests, explicitResetMatchesResetOnRead) {

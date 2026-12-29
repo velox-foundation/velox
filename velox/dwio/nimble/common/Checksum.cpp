@@ -19,6 +19,9 @@
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
+#include <algorithm>
+#include <iterator>
+
 namespace facebook::nimble {
 
 namespace {
@@ -53,6 +56,34 @@ class Xxh3_64Checksum : public Checksum {
 
   uint32_t getChecksum32(bool reset) override {
     return narrow(getChecksum64(reset));
+  }
+
+  std::array<uint64_t, 8> accumulators() const override {
+    std::array<uint64_t, 8> result{};
+    std::copy(std::begin(state_->acc), std::end(state_->acc), result.begin());
+    return result;
+  }
+
+  uint64_t accumulatedSize() const override {
+    return state_->totalLen - state_->bufferedSize;
+  }
+
+  void setAccumulators(
+      const std::array<uint64_t, 8>& accumulators,
+      uint64_t accumulatedSize) override {
+    NIMBLE_CHECK_FILE_EQ(
+        accumulatedSize % XXH_STRIPE_LEN,
+        0,
+        "Checksum accumulated size must be a multiple of the stripe size.");
+    reset();
+    std::copy(
+        accumulators.begin(), accumulators.end(), std::begin(state_->acc));
+    state_->totalLen = accumulatedSize;
+
+    // The stripe's position in its block picks the secret for the next stripe
+    // and when the accumulators are next scrambled.
+    state_->nbStripesSoFar =
+        (accumulatedSize / XXH_STRIPE_LEN) % state_->nbStripesPerBlock;
   }
 
   uint64_t computeChecksum64(std::string_view data) override {

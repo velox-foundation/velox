@@ -167,6 +167,10 @@ class TabletWriter {
   // A stream's type must be the same across all stripes.
   void writeStripe(uint32_t rowCount, std::vector<Stream> streams);
 
+  /// Writes any stripes not yet in a stripe group as a new group, as close()
+  /// does, so that the bytes written next follow every group.
+  void flushStripeGroup();
+
   // TODO: with low memory budget, we might want to have a version of this for
   // a vector of content to be concatenated. Right now the Buffer class prevents
   // us from draining its content incrementally.
@@ -191,6 +195,12 @@ class TabletWriter {
   /// The number of bytes written so far.
   uint64_t size() const {
     return file_->size();
+  }
+
+  /// Returns the whole-file checksum, which has been fed every byte written so
+  /// far.
+  const Checksum& checksum() const {
+    return *checksum_;
   }
 
   Stats stats() const {

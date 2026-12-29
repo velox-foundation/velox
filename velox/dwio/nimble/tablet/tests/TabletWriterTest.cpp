@@ -22,7 +22,9 @@
 
 #include "velox/common/file/File.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
+#include "velox/dwio/nimble/index/tests/ClusterIndexTestUtils.h"
 #include "velox/dwio/nimble/tablet/MetadataBuffer.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/TabletWriter.h"
@@ -184,4 +186,48 @@ TEST_F(TabletWriterTest, restoreRejectsStripeGroupFlushCallback) {
       writer->restore(std::move(state)),
       "Continuing a tablet with a stripe group flush callback is not supported yet");
   EXPECT_TRUE(file.empty());
+}
+
+TEST_F(TabletWriterTest, flushStripeGroup) {
+  std::string file;
+  velox::InMemoryWriteFile writeFile{&file};
+
+  // A flush threshold that no stripe reaches, so only flushStripeGroup() and
+  // close() write stripe groups.
+  auto writer = nimble::TabletWriter::create(
+      &writeFile,
+      *pool_,
+      {.metadataFlushThreshold = std::numeric_limits<uint32_t>::max()});
+  nimble::Buffer buffer{*pool_};
+  const auto writeStripe = [&] {
+    writer->writeStripe(
+        /*rowCount=*/100,
+        {nimble::index::test::createStream(
+            buffer, {.offset = 0, .chunks = {{.rowCount = 100, .size = 8}}})});
+  };
+  writeStripe();
+  writeStripe();
+  const auto sizeBeforeFlush = writer->size();
+  writer->flushStripeGroup();
+  EXPECT_GT(writer->size(), sizeBeforeFlush);
+
+  // Without stripes to group, a flush writes nothing.
+  const auto sizeAfterFlush = writer->size();
+  writer->flushStripeGroup();
+  EXPECT_EQ(writer->size(), sizeAfterFlush);
+
+  writeStripe();
+  writer->close();
+  writeFile.close();
+  NIMBLE_ASSERT_USER_THROW(
+      writer->flushStripeGroup(), "TabletWriter is already closed");
+
+  const auto tablet = nimble::TabletReader::create(
+      std::make_shared<velox::InMemoryReadFile>(file),
+      pool_.get(),
+      nimble::test::makeTestTabletOptions(pool_.get()));
+  ASSERT_EQ(tablet->stripeCount(), 3);
+  EXPECT_EQ(tablet->stripeGroupIndex(0), 0);
+  EXPECT_EQ(tablet->stripeGroupIndex(1), 0);
+  EXPECT_EQ(tablet->stripeGroupIndex(2), 1);
 }

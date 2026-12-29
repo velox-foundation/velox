@@ -38,6 +38,7 @@ add_library(nimble_writer_test_utils WriterTestUtils.cpp WriterTestUtils.h)
 target_link_libraries(
   nimble_writer_test_utils
   nimble_batch_reader
+  nimble_tablet_reader
   nimble_velox_schema_reader
   nimble_common
   nimble_encodings_tests_utils
@@ -136,6 +137,7 @@ target_link_libraries(
   nimble_encodings_tests_utils
   nimble_random_encoding_selection_policy
   nimble_index_test_utils
+  nimble_vector_index
   velox_key_encoder
   velox_vector
   velox_vector_fuzzer
