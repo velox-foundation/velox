@@ -16,10 +16,26 @@
 
 #include "velox/dwio/nimble/index/TrieClusterIndex.h"
 
+#include "folly/json/json.h"
 #include "velox/common/io/Options.h"
 #include "velox/dwio/nimble/index/TrieKeyReader.h"
 
 namespace facebook::nimble::index {
+
+std::vector<SortOrder> trieSortOrders(const serialization::ClusterIndex& root) {
+  const auto* sortOrders = root.sort_orders();
+  NIMBLE_CHECK_FILE_NOT_NULL(
+      sortOrders, "Trie cluster index has no sort orders");
+  std::vector<SortOrder> result;
+  result.reserve(sortOrders->size());
+  for (const auto* sortOrder : *sortOrders) {
+    NIMBLE_CHECK_FILE_NOT_NULL(
+        sortOrder, "Trie cluster index has a null sort order");
+    result.emplace_back(
+        SortOrder::deserialize(folly::parseJson(sortOrder->string_view())));
+  }
+  return result;
+}
 
 std::unique_ptr<TrieClusterIndex> TrieClusterIndex::create(
     Section rootSection,
@@ -55,6 +71,7 @@ std::unique_ptr<TrieClusterIndex> TrieClusterIndex::create(
       createIndexMetadataInput(options),
       createIndexDataInput(options),
       options.keyStreamLocator,
+      trieSortOrders(*root),
       options.pinIndex,
       options.preloadIndex,
       options.cacheKeyEncodingViews,
@@ -67,6 +84,7 @@ TrieClusterIndex::TrieClusterIndex(
     std::shared_ptr<MetadataInput> metadataInput,
     std::shared_ptr<DataInput> dataInput,
     KeyStreamLocator keyStreamLocator,
+    std::vector<SortOrder> sortOrders,
     bool pinIndex,
     bool preloadIndex,
     bool cacheKeyEncodingViews,
@@ -77,7 +95,9 @@ TrieClusterIndex::TrieClusterIndex(
           std::move(dataInput),
           std::move(keyStreamLocator),
           /*auxIndexStreamIds=*/{},
-          [cacheKeyEncodingViews, keyCodec](
+          // Each chunk takes the sort orders of the index, which give the
+          // order of its string levels.
+          [cacheKeyEncodingViews, keyCodec, sortOrders = std::move(sortOrders)](
               std::string_view encodedKeys,
               std::function<void*(uint32_t)> stringBufferFactory,
               velox::memory::MemoryPool* keyPool) {
@@ -86,6 +106,7 @@ TrieClusterIndex::TrieClusterIndex(
                 stringBufferFactory,
                 cacheKeyEncodingViews,
                 keyCodec,
+                sortOrders,
                 keyPool);
           },
           keyCodec->keyComparator(),

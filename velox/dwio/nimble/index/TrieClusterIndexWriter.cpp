@@ -281,10 +281,6 @@ class TrieKeyChunkBuilder final : public KeyChunkBuilder {
       const auto kind = columnType->kind();
       if (kind == velox::TypeKind::VARCHAR ||
           kind == velox::TypeKind::VARBINARY) {
-        NIMBLE_USER_CHECK(
-            sortOrders_[level].ascending,
-            "Trie key string column must be ascending: '{}'.",
-            inputType->nameOf(columnIndex));
         levelWidths_.push_back(TrieKeyFormat::kStringLevelWidth);
         hasStringLevels_ = true;
       } else {
@@ -342,7 +338,7 @@ class TrieKeyChunkBuilder final : public KeyChunkBuilder {
       return keyCodec_->encodeKey(keyColumnsAt(row), levelWidths_);
     }
     return keyCodec_->encodeKey(
-        keyColumnsAt(row), stringsAt(row), levelWidths_);
+        keyColumnsAt(row), stringsAt(row), levelWidths_, sortOrders_);
   }
 
   std::string_view encode(size_t offset, uint32_t count, Buffer& buffer)
@@ -749,12 +745,22 @@ class TrieKeyChunkBuilder final : public KeyChunkBuilder {
     return formatKeyComponents(lastKey_->levels, strings, levelWidths_);
   }
 
+  // Returns the order of 'left' and 'right', the strings of string level
+  // 'level', in the order of the level: negative, zero or positive.
+  int32_t compareStrings(
+      size_t level,
+      std::string_view left,
+      std::string_view right) const {
+    const auto comparison = left.compare(right);
+    return sortOrders_[level].ascending ? comparison : -comparison;
+  }
+
   // Returns the order of the strings or the values of 'level' of 'leftRow' and
   // 'rightRow': negative, zero or positive.
   int32_t compareLevel(size_t level, size_t leftRow, size_t rightRow) const {
     if (isStringLevel(level)) {
       const auto& column = stringColumns_.at(level);
-      return column.at(leftRow).compare(column.at(rightRow));
+      return compareStrings(level, column.at(leftRow), column.at(rightRow));
     }
     const auto& keyColumn = keyColumns_.at(level);
     const auto leftValue = keyColumn[leftRow];
@@ -782,8 +788,8 @@ class TrieKeyChunkBuilder final : public KeyChunkBuilder {
     NIMBLE_CHECK_LT(row, size());
     for (size_t level = 0; level < keyColumns_.size(); ++level) {
       if (isStringLevel(level)) {
-        const auto comparison =
-            stringColumns_.at(level).at(row).compare(key.strings.at(level));
+        const auto comparison = compareStrings(
+            level, stringColumns_.at(level).at(row), key.strings.at(level));
         if (comparison != 0) {
           return comparison;
         }

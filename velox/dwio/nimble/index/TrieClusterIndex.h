@@ -15,10 +15,17 @@
  */
 #pragma once
 
+#include <vector>
+
 #include "velox/dwio/nimble/index/ClusterIndexBase.h"
+#include "velox/dwio/nimble/index/SortOrder.h"
 #include "velox/dwio/nimble/index/TrieClusterIndexFactory.h"
 
 namespace facebook::nimble::index {
+
+/// Returns the sort order of each key column of the cluster index 'root', which
+/// createTrieKeyReader() takes for the key chunks of the index.
+std::vector<SortOrder> trieSortOrders(const serialization::ClusterIndex& root);
 
 /// Cluster index whose key chunks use TrieKeyReader.
 class TrieClusterIndex final : public ClusterIndexBase {
@@ -41,6 +48,7 @@ class TrieClusterIndex final : public ClusterIndexBase {
       std::shared_ptr<MetadataInput> metadataInput,
       std::shared_ptr<DataInput> dataInput,
       KeyStreamLocator keyStreamLocator,
+      std::vector<SortOrder> sortOrders,
       bool pinIndex,
       bool preloadIndex,
       bool cacheKeyEncodingViews,

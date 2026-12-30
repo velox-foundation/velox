@@ -72,6 +72,11 @@ namespace facebook::nimble::index {
 /// VARBINARY key column. Its values are a String sequence, and the strings of
 /// each run ascend bytewise. The strings of the whole level need not: the runs
 /// ["b"] and ["a", "c"] of two parents make the values ["b", "a", "c"].
+///
+/// The strings of each run of a descending column descend instead, as in
+/// ["c", "a"]. The chunk does not record the order of a string level: the sort
+/// order of its column in the metadata of the index (ClusterIndex.sort_orders)
+/// gives it.
 class TrieKeyFormat final {
  public:
   TrieKeyFormat() = delete;

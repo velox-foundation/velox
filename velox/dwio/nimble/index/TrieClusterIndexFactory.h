@@ -25,6 +25,7 @@
 #include "velox/buffer/Buffer.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/dwio/nimble/index/ClusterIndexFactory.h"
+#include "velox/dwio/nimble/index/SortOrder.h"
 
 namespace facebook::nimble::index {
 
@@ -42,9 +43,23 @@ namespace facebook::nimble::index {
 /// as Velox's key encoding stores it, which velox::serializer::KeyString
 /// defines: the bytes of the string with each 00 and 01 byte escaped as 01
 /// followed by the byte, and a 00 terminator. For the levels [7, "a"], it is
-/// 00 00000007 00 61 00.
+/// 00 00000007 00 61 00. The string of a descending column has the bytes after
+/// its null indicator inverted, the escapes and the terminator included: for
+/// [7, "a"] with "a" descending, 00 00000007 00 9E FF.
 class TrieKeyCodec {
  public:
+  /// The levels of a seek target that parseKey() with 'strings' returns.
+  struct ParsedKey {
+    /// Number of leading levels of the target, whose values parseKey()
+    /// stores. Fewer than the levels of a key when the target sorts after
+    /// every key with these leading levels, as encodeKeyAfter() returns.
+    size_t numLevels{0};
+    /// Whether a seek starts past the keys with the parsed levels, as
+    /// parseKey() without 'strings' returns. Always true when 'numLevels' is
+    /// fewer than the levels of a key.
+    bool after{false};
+  };
+
   virtual ~TrieKeyCodec() = default;
 
   /// Returns the size of a key whose levels are 'levelWidths' bytes wide.
@@ -111,31 +126,52 @@ class TrieKeyCodec {
       std::span<const std::string_view> strings,
       std::span<const uint8_t> levelWidths) const;
 
-  /// Writes the key of 'levels' and 'strings', as for keySize() above, to the
-  /// keySize(levels, strings, levelWidths) bytes at 'key'.
+  /// Writes the key of 'levels' and 'strings', as for keySize() above, whose
+  /// levels sort in 'sortOrders', to the keySize(levels, strings, levelWidths)
+  /// bytes at 'key'.
   virtual void encodeKey(
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
       std::span<const uint8_t> levelWidths,
+      std::span<const SortOrder> sortOrders,
       char* key) const;
 
-  /// Returns the key of 'levels' and 'strings', as for keySize() above.
+  /// Returns the key of 'levels' and 'strings', as for encodeKey() above.
   std::string encodeKey(
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
-      std::span<const uint8_t> levelWidths) const;
+      std::span<const uint8_t> levelWidths,
+      std::span<const SortOrder> sortOrders) const;
+
+  /// Returns a seek target that sorts after every key whose leading levels are
+  /// 'levels' and 'strings', of widths 'levelWidths' and orders 'sortOrders',
+  /// and before every key after them. The leading levels can be fewer than the
+  /// levels of a key, as for the next key after a descending string, which
+  /// has no next string. A codec that supports string levels implements it.
+  ///
+  /// For Nimble's keys it is the key of the leading levels followed by 01, the
+  /// null indicator of a null, which sorts after every value.
+  virtual std::string encodeKeyAfter(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const uint8_t> levelWidths,
+      std::span<const SortOrder> sortOrders) const;
 
   /// Stores in 'levels' and 'strings' the levels of 'target', the key of a
-  /// seek, among keys whose levels are 'levelWidths' bytes wide, and returns
-  /// what parseKey() without 'strings' returns. Stores the value of each
-  /// string level in 'strings', which holds one entry per level, and leaves
-  /// the entries of integral levels and the 'levels' of string levels
-  /// unspecified. The strings point into 'target', or into 'buffer' when
-  /// 'target' does not hold their bytes as they are. 'buffer' is allocated from
-  /// 'pool' when a string needs it and it is null or too small.
-  virtual bool parseKey(
+  /// seek, among keys whose levels are 'levelWidths' bytes wide and sort in
+  /// 'sortOrders'. Stores the value of each string level in 'strings', which
+  /// holds one entry per level, and leaves the entries of integral levels and
+  /// the 'levels' of string levels unspecified. The strings point into
+  /// 'target', or into 'buffer' when 'target' does not hold their bytes as they
+  /// are. 'buffer' is allocated from 'pool' when a string needs it and it is
+  /// null or too small. Returns the number of leading levels that 'target'
+  /// holds, and whether the seek starts past the keys with those levels, as
+  /// parseKey() without 'strings' returns. A target of encodeKeyAfter() holds
+  /// its leading levels and starts past them.
+  virtual ParsedKey parseKey(
       std::string_view target,
       std::span<const uint8_t> levelWidths,
+      std::span<const SortOrder> sortOrders,
       velox::memory::MemoryPool* pool,
       std::span<uint64_t> levels,
       std::span<std::string_view> strings,
@@ -186,9 +222,12 @@ class TrieClusterIndexFactory : public ClusterIndexFactory {
   ///
   /// For a BIGINT key column, ascending, the values 5 and 6 are the levels
   /// 5 ^ 2^63 and 6 ^ 2^63, and an exclusive lower bound of 5 is the key of 6.
-  /// The next value of a string of an ascending VARCHAR or VARBINARY column is
-  /// the string followed by a zero byte, so a carry into the levels before
-  /// stops there.
+  /// The next value of a string of a VARCHAR or VARBINARY column is the string
+  /// followed by a zero byte, or for a descending column the string without its
+  /// last zero byte, so a carry into the levels before stops there. A
+  /// descending string that does not end with a zero byte has no next string,
+  /// so the key moves past every key with the levels up to the string, with
+  /// TrieKeyCodec::encodeKeyAfter(). Velox's key encoder fails on that bound.
   std::unique_ptr<IndexKeyEncoder> createKeyEncoder(
       const std::vector<std::string>& columns,
       const velox::RowTypePtr& inputType,

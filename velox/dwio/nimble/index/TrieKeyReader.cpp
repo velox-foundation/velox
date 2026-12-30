@@ -248,21 +248,23 @@ std::unique_ptr<KeySequence> createKeySequence(
 }
 
 // The strings of one string level, run after run, where the strings of a run
-// ascend bytewise. Its view always keeps the lookup structures of
-// Encoding::Options::cacheEncodingView, such as the offset of each string, as a
-// seek reads several strings of a run.
+// ascend bytewise, or descend for a descending level. Its view always keeps the
+// lookup structures of Encoding::Options::cacheEncodingView, such as the offset
+// of each string, as a seek reads several strings of a run.
 class StringSequence {
  public:
   // Opens the sequence 'data', which must hold 'expectedRows' strings.
   StringSequence(
       std::string_view data,
       uint32_t expectedRows,
+      bool descending,
       velox::memory::MemoryPool* pool)
       : view_{createKeyView<std::string_view>(
             *velox::checkedNotNull(pool),
             data,
             expectedRows,
-            /*cacheEncodingView=*/true)} {}
+            /*cacheEncodingView=*/true)},
+        descending_{descending} {}
 
   EncodingType encodingType() const {
     return view_->encodingType();
@@ -281,17 +283,30 @@ class StringSequence {
     view_->read(begin, static_cast<uint32_t>(strings.size()), strings.data());
   }
 
-  // Returns the index of the first string of the run [begin, end) that is at
-  // least 'value', or 'end', and whether that string is 'value'.
+  // Returns the index of the first string of the run [begin, end) that is at or
+  // after 'value' in the order of the level, or 'end', and whether that string
+  // is 'value'. The strings of a run are distinct.
   std::pair<uint32_t, bool>
   find(uint32_t begin, uint32_t end, std::string_view value) const {
-    std::string_view found;
-    const auto index = view_->lowerBound(begin, end, value, found);
-    return {index, index < end && found == value};
+    while (begin < end) {
+      const auto middle = begin + (end - begin) / 2;
+      const auto comparison = view_->readAt(middle).compare(value);
+      if (comparison == 0) {
+        return {middle, true};
+      }
+      const bool before = (comparison < 0) != descending_;
+      if (before) {
+        begin = middle + 1;
+      } else {
+        end = middle;
+      }
+    }
+    return {begin, false};
   }
 
  private:
   const std::unique_ptr<TypedEncodingView<std::string_view>> view_;
+  const bool descending_;
 };
 
 // Child offsets of one level: decoded values for a short sequence, the encoded
@@ -521,7 +536,10 @@ void TrieKeyReader::readSequences(
     const auto sequence = readSizedSequence(position, end);
     if (isStringLevel(level)) {
       levelStrings_.at(level) = std::make_unique<detail::StringSequence>(
-          sequence, levelCounts[level], pool);
+          sequence,
+          levelCounts[level],
+          /*descending=*/!sortOrders_.at(level).ascending,
+          pool);
       continue;
     }
     levelSequences_.at(level) = detail::createKeySequence(
@@ -547,9 +565,11 @@ TrieKeyReader::TrieKeyReader(
     std::string_view encodedData,
     bool cacheEncodingViews,
     std::shared_ptr<const TrieKeyCodec> keyCodec,
+    std::span<const SortOrder> sortOrders,
     velox::memory::MemoryPool* pool)
     : keyCodec_{velox::checkedNotNull(std::move(keyCodec))},
-      pool_{velox::checkedNotNull(pool)} {
+      pool_{velox::checkedNotNull(pool)},
+      sortOrders_{sortOrders.begin(), sortOrders.end()} {
   NIMBLE_CHECK_FILE_GE(
       encodedData.size(),
       TrieKeyFormat::kHeaderSize,
@@ -563,6 +583,10 @@ TrieKeyReader::TrieKeyReader(
       "Unsupported TrieKeyReader format version.");
   numLevels_ = encoding::read<uint8_t>(position);
   NIMBLE_CHECK_FILE_GT(numLevels_, 0, "TrieKeyReader needs a level.");
+  NIMBLE_CHECK_FILE_EQ(
+      numLevels_,
+      sortOrders_.size(),
+      "TrieKeyReader levels must match the sort orders of the index.");
   rowCount_ = encoding::readUint32(position);
   NIMBLE_CHECK_FILE_GT(rowCount_, 0, "TrieKeyReader has no rows.");
 
@@ -626,7 +650,8 @@ std::pair<uint32_t, bool> TrieKeyReader::findInRun(
 
 std::pair<uint32_t, uint32_t> TrieKeyReader::seekBounds(
     std::span<const uint64_t> levels,
-    std::span<const std::string_view> strings) const {
+    std::span<const std::string_view> strings,
+    size_t numTargetLevels) const {
   uint32_t parentIndex{0};
   for (uint32_t level = 0; level < numLevels_; ++level) {
     const auto numValues = numLevelValues(level);
@@ -641,6 +666,10 @@ std::pair<uint32_t, uint32_t> TrieKeyReader::seekBounds(
         runEnd,
         numValues,
         "TrieKeyReader child offset exceeds the next level.");
+    if (level == numTargetLevels) {
+      return {
+          startRowOfSubtree(level, runBegin), startRowOfSubtree(level, runEnd)};
+    }
     const auto [index, exact] =
         findInRun(level, runBegin, runEnd, levels, strings);
     if (!exact) {
@@ -776,15 +805,20 @@ std::span<std::string_view> stringSpanScratch(size_t numStrings) {
 
 } // namespace
 
-bool TrieKeyReader::parseKey(
+TrieKeyCodec::ParsedKey TrieKeyReader::parseKey(
     std::string_view target,
     std::span<uint64_t> levels,
     std::span<std::string_view> strings,
     velox::BufferPtr& buffer) const {
-  return hasStringLevels_
-      ? keyCodec_->parseKey(
-            target, levelWidths_, pool_, levels, strings, buffer)
-      : keyCodec_->parseKey(target, levelWidths_, levels);
+  if (!hasStringLevels_) {
+    return {
+        .numLevels = numLevels_,
+        .after = keyCodec_->parseKey(target, levelWidths_, levels)};
+  }
+  const auto parsed = keyCodec_->parseKey(
+      target, levelWidths_, sortOrders_, pool_, levels, strings, buffer);
+  NIMBLE_CHECK_LE(parsed.numLevels, numLevels_);
+  return parsed;
 }
 
 std::optional<uint32_t> TrieKeyReader::seek(
@@ -793,9 +827,9 @@ std::optional<uint32_t> TrieKeyReader::seek(
   const auto levels = levelScratch(/*numRows=*/1, numLevels_);
   const auto strings = stringScratch(/*numRows=*/1, numLevels_);
   velox::BufferPtr buffer;
-  const bool after = parseKey(value, levels, strings, buffer);
-  const auto [lower, upper] = seekBounds(levels, strings);
-  const auto row = inclusive && !after ? lower : upper;
+  const auto parsed = parseKey(value, levels, strings, buffer);
+  const auto [lower, upper] = seekBounds(levels, strings, parsed.numLevels);
+  const auto row = inclusive && !parsed.after ? lower : upper;
   return row == rowCount_ ? std::nullopt : std::optional<uint32_t>{row};
 }
 
@@ -803,13 +837,13 @@ RowRange TrieKeyReader::seek(std::string_view value) const {
   const auto levels = levelScratch(/*numRows=*/1, numLevels_);
   const auto strings = stringScratch(/*numRows=*/1, numLevels_);
   velox::BufferPtr buffer;
-  const bool pastLevels = parseKey(value, levels, strings, buffer);
+  const auto parsed = parseKey(value, levels, strings, buffer);
 
-  // A target past the keys of 'levels' is no key, so it has no rows.
-  if (pastLevels) {
+  // A target past the keys of its levels is no key, so it has no rows.
+  if (parsed.after) {
     return RowRange{};
   }
-  const auto [lower, upper] = seekBounds(levels, strings);
+  const auto [lower, upper] = seekBounds(levels, strings, parsed.numLevels);
   return RowRange(lower, upper);
 }
 
@@ -817,8 +851,9 @@ std::string TrieKeyReader::get(uint32_t row) const {
   const auto levels = levelScratch(/*numRows=*/1, numLevels_);
   const auto strings = stringScratch(/*numRows=*/1, numLevels_);
   levelsAt(row, levels, strings);
-  return hasStringLevels_ ? keyCodec_->encodeKey(levels, strings, levelWidths_)
-                          : keyCodec_->encodeKey(levels, levelWidths_);
+  return hasStringLevels_
+      ? keyCodec_->encodeKey(levels, strings, levelWidths_, sortOrders_)
+      : keyCodec_->encodeKey(levels, levelWidths_);
 }
 
 void TrieKeyReader::levelsOf(
@@ -970,6 +1005,7 @@ void TrieKeyReader::readStringKeys(
         levels.subspan(offset, numLevels_),
         strings.subspan(offset, numLevels_),
         levelWidths_,
+        sortOrders_,
         buffer);
     keys.emplace_back(buffer, keySizes[row]);
     buffer += keySizes[row];
@@ -1051,10 +1087,11 @@ std::unique_ptr<KeyReader> createTrieKeyReader(
     const std::function<void*(uint32_t)>& /*stringBufferFactory*/,
     bool cacheEncodingViews,
     std::shared_ptr<const TrieKeyCodec> keyCodec,
+    std::span<const SortOrder> sortOrders,
     velox::memory::MemoryPool* pool) {
   NIMBLE_CHECK_NOT_NULL(pool);
   return std::make_unique<TrieKeyReader>(
-      encodedKeys, cacheEncodingViews, std::move(keyCodec), pool);
+      encodedKeys, cacheEncodingViews, std::move(keyCodec), sortOrders, pool);
 }
 
 } // namespace facebook::nimble::index

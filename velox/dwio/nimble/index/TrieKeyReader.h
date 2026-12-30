@@ -26,6 +26,7 @@
 
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/index/KeyReader.h"
+#include "velox/dwio/nimble/index/SortOrder.h"
 #include "velox/dwio/nimble/index/TrieClusterIndexFactory.h"
 
 namespace facebook::nimble::index {
@@ -50,8 +51,9 @@ class StringSequence;
 ///   offsets:  [0, 2, 3]            child runs of the level-0 values
 ///   runs:     [0, 2, 3, 4]         rows covered by each leaf value
 ///
-/// A level of a string column holds its strings the same way, and a lookup
-/// compares strings there.
+/// A level of a string column holds its strings the same way, in the sort order
+/// of the column in the metadata of the index, and a lookup compares strings
+/// there.
 ///
 /// Reads speak the keys of the reader's codec: by default the packed key
 /// format that the rest of the index uses, one zero flag byte followed by the
@@ -64,11 +66,14 @@ class TrieKeyReader final : public KeyReader {
   /// 'cacheEncodingViews', every sequence's view keeps the lookup structures
   /// of Encoding::Options::cacheEncodingView, which suits a chunk that stays
   /// resident and serves many lookups. 'keyCodec' defines the keys that reads
-  /// take and return for the values of the levels.
+  /// take and return for the values of the levels. 'sortOrders' holds the sort
+  /// order of each level from the metadata of the index, which gives the order
+  /// of the string levels.
   TrieKeyReader(
       std::string_view data,
       bool cacheEncodingViews,
       std::shared_ptr<const TrieKeyCodec> keyCodec,
+      std::span<const SortOrder> sortOrders,
       velox::memory::MemoryPool* pool);
 
   ~TrieKeyReader() override;
@@ -143,17 +148,19 @@ class TrieKeyReader final : public KeyReader {
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings) const;
 
-  // Returns [startRow, endRow) for an exact match of the key whose levels are
-  // 'levels', and 'strings' for its string levels. A missing key returns
-  // [insertionRow, insertionRow).
+  // Returns the rows [startRow, endRow) of the keys whose first
+  // 'numTargetLevels' levels are those of 'levels', and of 'strings' for string
+  // levels. Returns [insertionRow, insertionRow) when no key has them.
   std::pair<uint32_t, uint32_t> seekBounds(
       std::span<const uint64_t> levels,
-      std::span<const std::string_view> strings) const;
+      std::span<const std::string_view> strings,
+      size_t numTargetLevels) const;
 
   // Stores the levels of 'target', the key of a seek, in 'levels', and those of
-  // its string levels in 'strings', which can point into 'buffer'. Returns what
-  // the codec's parseKey() returns.
-  bool parseKey(
+  // its string levels in 'strings', which can point into 'buffer'. Returns the
+  // number of leading levels that it holds, and whether the seek starts past the
+  // keys with them.
+  TrieKeyCodec::ParsedKey parseKey(
       std::string_view target,
       std::span<uint64_t> levels,
       std::span<std::string_view> strings,
@@ -189,6 +196,8 @@ class TrieKeyReader final : public KeyReader {
   const std::shared_ptr<const TrieKeyCodec> keyCodec_;
   // Allocates the strings of a seek target that do not point into the target.
   velox::memory::MemoryPool* const pool_;
+  // The sort order of each level from the metadata of the index.
+  const std::vector<SortOrder> sortOrders_;
 
   // Total source rows represented by the leaf values.
   uint32_t rowCount_{0};
@@ -210,13 +219,14 @@ class TrieKeyReader final : public KeyReader {
   std::vector<std::unique_ptr<detail::StringSequence>> levelStrings_;
 };
 
-/// Creates a TrieKeyReader; 'cacheEncodingViews' and 'keyCodec' are
-/// forwarded to it.
+/// Creates a TrieKeyReader; 'cacheEncodingViews', 'keyCodec' and
+/// 'sortOrders' are forwarded to it.
 std::unique_ptr<KeyReader> createTrieKeyReader(
     std::string_view encodedKeys,
     const std::function<void*(uint32_t)>& stringBufferFactory,
     bool cacheEncodingViews,
     std::shared_ptr<const TrieKeyCodec> keyCodec,
+    std::span<const SortOrder> sortOrders,
     velox::memory::MemoryPool* pool);
 
 } // namespace facebook::nimble::index

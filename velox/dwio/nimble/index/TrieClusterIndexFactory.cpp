@@ -15,6 +15,7 @@
  */
 #include "velox/dwio/nimble/index/TrieClusterIndexFactory.h"
 
+#include <algorithm>
 #include <limits>
 
 #include "folly/lang/Bits.h"
@@ -153,14 +154,6 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
         sortOrders_.size(),
         columns_.size(),
         "Trie index key encoder requires a sort order for each key column.");
-    for (size_t level = 0; level < columns_.size(); ++level) {
-      if (TrieKeyFormat::isStringLevel(levelWidths_[level])) {
-        NIMBLE_USER_CHECK(
-            sortOrders_[level].ascending,
-            "Trie key string column must be ascending: '{}'.",
-            columns_[level]);
-      }
-    }
   }
 
   void encode(
@@ -200,12 +193,18 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
       for (size_t row = 0; row < results.size(); ++row) {
         const auto rowLevels = levelsOfRow(levels, row);
         const auto rowStrings = stringsOfRow(row);
-        if (!lowerBound.inclusive) {
-          NIMBLE_USER_CHECK(
-              increment(rowLevels, rowStrings),
-              "Exclusive lower bound of a trie index has no next key.");
+        if (lowerBound.inclusive) {
+          results[row].lowerKey = encodeKey(rowLevels, rowStrings);
+          continue;
         }
-        results[row].lowerKey = encodeKey(rowLevels, rowStrings);
+        size_t afterLevel{0};
+        const auto nextKey = increment(rowLevels, rowStrings, afterLevel);
+        const bool hasNextKey = nextKey != NextKey::kNone;
+        NIMBLE_USER_CHECK(
+            hasNextKey,
+            "Exclusive lower bound of a trie index has no next key.");
+        results[row].lowerKey =
+            encodeNextKey(rowLevels, rowStrings, nextKey, afterLevel);
       }
     }
     if (indexBounds.upperBound.has_value()) {
@@ -214,18 +213,38 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
       for (size_t row = 0; row < results.size(); ++row) {
         const auto rowLevels = levelsOfRow(levels, row);
         const auto rowStrings = stringsOfRow(row);
-        // An inclusive upper bound on the last values of the levels bounds no
-        // key.
-        if (upperBound.inclusive && !increment(rowLevels, rowStrings)) {
+        if (!upperBound.inclusive) {
+          results[row].upperKey = encodeKey(rowLevels, rowStrings);
           continue;
         }
-        results[row].upperKey = encodeKey(rowLevels, rowStrings);
+        size_t afterLevel{0};
+        const auto nextKey = increment(rowLevels, rowStrings, afterLevel);
+        // An inclusive upper bound on the last values of the levels bounds no
+        // key.
+        if (nextKey == NextKey::kNone) {
+          continue;
+        }
+        results[row].upperKey =
+            encodeNextKey(rowLevels, rowStrings, nextKey, afterLevel);
       }
     }
     return results;
   }
 
  private:
+  // Where the next key after the levels of a row lies in the order of the
+  // index, as increment() finds it.
+  enum class NextKey {
+    // The moved levels of the row hold the next key.
+    kLevels,
+    // The next key follows every key whose leading levels, up to a descending
+    // string that does not end with a zero byte, are those of the row. Such a
+    // string has no next string.
+    kAfterLevels,
+    // No key follows: every level has its largest value.
+    kNone,
+  };
+
   // Writes the keys of the 'numRows' rows whose levels levelsOf() returned in
   // 'levels' and strings_, to one allocation of 'bufferAllocator'. A string
   // level makes the size of each key vary.
@@ -249,7 +268,11 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
     encodedKeys.reserve(numRows);
     for (size_t row = 0; row < numRows; ++row) {
       keyCodec_->encodeKey(
-          levelsOfRow(levels, row), stringsOfRow(row), levelWidths_, output);
+          levelsOfRow(levels, row),
+          stringsOfRow(row),
+          levelWidths_,
+          sortOrders_,
+          output);
       encodedKeys.emplace_back(output, keySizes_[row]);
       output += keySizes_[row];
     }
@@ -260,8 +283,32 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings) const {
     return hasStringLevels_
-        ? keyCodec_->encodeKey(levels, strings, levelWidths_)
+        ? keyCodec_->encodeKey(levels, strings, levelWidths_, sortOrders_)
         : keyCodec_->encodeKey(levels, levelWidths_);
+  }
+
+  // Returns the seek target of the next key after 'levels' and 'strings', the
+  // levels of a row that increment() moved to 'nextKey', with 'afterLevel'.
+  std::string encodeNextKey(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      NextKey nextKey,
+      size_t afterLevel) const {
+    switch (nextKey) {
+      case NextKey::kLevels:
+        return encodeKey(levels, strings);
+      case NextKey::kAfterLevels: {
+        const auto numLevels = afterLevel + 1;
+        return keyCodec_->encodeKeyAfter(
+            levels.first(numLevels),
+            strings.first(numLevels),
+            std::span<const uint8_t>{levelWidths_}.first(numLevels),
+            std::span<const SortOrder>{sortOrders_}.first(numLevels));
+      }
+      case NextKey::kNone:
+        break;
+    }
+    NIMBLE_UNREACHABLE("A row without a next key has no next key to encode.");
   }
 
   // Returns room for 'numValues' values of the levels. levels_ only grows, so
@@ -345,29 +392,44 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
         row * numLevels, numLevels);
   }
 
-  // Moves 'levels' and 'strings', the levels of a row, to the next values in
-  // the order of the index: the last level below the largest value of its
-  // width takes its next value, and the levels after it their smallest. The
-  // next value of a string level is the string followed by a zero byte, so the
-  // move always stops at a string level. Returns false when every level has
-  // its largest value.
-  bool increment(
+  // Moves 'levels' and 'strings', the levels of a row, to the next key in
+  // the order of the index, and returns where it lies: the last level below
+  // the largest value of its width takes its next value, and the levels after
+  // it their smallest. The next value of an ascending string is the string
+  // followed by a zero byte, and of a descending string the string without
+  // its last zero byte, as in Velox's key encoder. A descending string that
+  // does not end with a zero byte has no next string, so the next key follows
+  // every key with the levels up to it, which sets 'afterLevel' to its level.
+  // So the move always stops at a string level.
+  NextKey increment(
       std::span<uint64_t> levels,
-      std::span<std::string_view> strings) {
+      std::span<std::string_view> strings,
+      size_t& afterLevel) {
     for (auto level = levels.size(); level-- > 0;) {
-      if (TrieKeyFormat::isStringLevel(levelWidths_[level])) {
+      const auto width = levelWidths_[level];
+      const bool stringLevel = TrieKeyFormat::isStringLevel(width);
+      if (stringLevel && !sortOrders_[level].ascending) {
+        auto& value = strings[level];
+        if (!value.empty() && value.back() == '\0') {
+          value.remove_suffix(1);
+          return NextKey::kLevels;
+        }
+        afterLevel = level;
+        return NextKey::kAfterLevels;
+      }
+      if (stringLevel) {
         nextString_.assign(strings[level]);
         nextString_.push_back('\0');
         strings[level] = nextString_;
-        return true;
+        return NextKey::kLevels;
       }
-      if (levels[level] < maxLevelValue(levelWidths_[level])) {
+      if (levels[level] < maxLevelValue(width)) {
         ++levels[level];
-        return true;
+        return NextKey::kLevels;
       }
       levels[level] = 0;
     }
-    return false;
+    return NextKey::kNone;
   }
 
   // Writes the keys of the index.
@@ -438,7 +500,10 @@ uint64_t readIntegralLevel(const char* key, uint8_t width) {
 
 // Nimble's key encoding: for each level, a zero null indicator and the value
 // big-endian, which sorts bytewise. A string level holds its string as
-// KeyString encodes it. It takes only complete keys.
+// KeyString encodes it in the order of the level. Without string levels it
+// takes only complete keys. With them it also takes the targets of
+// encodeKeyAfter(): a null indicator of 01, a null, which sorts after every
+// value, or bytes after a complete key.
 class NimbleTrieKeyCodec final : public TrieKeyCodec {
  public:
   size_t keySize(std::span<const uint8_t> levelWidths) const override {
@@ -528,42 +593,69 @@ class NimbleTrieKeyCodec final : public TrieKeyCodec {
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
       std::span<const uint8_t> levelWidths,
+      std::span<const SortOrder> sortOrders,
       char* key) const override {
     NIMBLE_CHECK_EQ(levels.size(), levelWidths.size());
     NIMBLE_CHECK_EQ(strings.size(), levelWidths.size());
+    NIMBLE_CHECK_EQ(sortOrders.size(), levelWidths.size());
     for (size_t level = 0; level < levels.size(); ++level) {
       *key++ = '\0';
       const auto width = levelWidths[level];
       key = TrieKeyFormat::isStringLevel(width)
-          ? KeyString::encode(strings[level], /*descending=*/false, key)
+          ? KeyString::encode(
+                strings[level],
+                /*descending=*/!sortOrders[level].ascending,
+                key)
           : writeIntegralLevel(levels[level], width, key);
     }
   }
 
-  bool parseKey(
+  std::string encodeKeyAfter(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const uint8_t> levelWidths,
+      std::span<const SortOrder> sortOrders) const override {
+    std::string target(keySize(levels, strings, levelWidths) + 1, '\0');
+    encodeKey(levels, strings, levelWidths, sortOrders, target.data());
+    target.back() = kNullIndicator;
+    return target;
+  }
+
+  ParsedKey parseKey(
       std::string_view target,
       std::span<const uint8_t> levelWidths,
+      std::span<const SortOrder> sortOrders,
       velox::memory::MemoryPool* pool,
       std::span<uint64_t> levels,
       std::span<std::string_view> strings,
       velox::BufferPtr& buffer) const override {
     NIMBLE_CHECK_EQ(levels.size(), levelWidths.size());
     NIMBLE_CHECK_EQ(strings.size(), levelWidths.size());
+    NIMBLE_CHECK_EQ(sortOrders.size(), levelWidths.size());
     size_t offset{0};
     for (size_t level = 0; level < levelWidths.size(); ++level) {
       NIMBLE_CHECK_LT(
           offset,
           target.size(),
           "TrieKeyReader requires a complete encoded key.");
+      // A null sorts after every value, so the target sorts after every key
+      // with the levels before it, whatever follows.
+      if (target[offset] == kNullIndicator) {
+        return ParsedKey{.numLevels = level, .after = true};
+      }
       NIMBLE_CHECK_EQ(
           target[offset],
           0,
-          "TrieKeyReader requires non-null encoded key components.");
+          "TrieKeyReader requires a null indicator of 0 or 1 in a key.");
       ++offset;
       const auto width = levelWidths[level];
       if (TrieKeyFormat::isStringLevel(width)) {
         strings[level] = KeyString::decode(
-            target, /*descending=*/false, pool, offset, buffer);
+            target,
+            /*descending=*/!sortOrders[level].ascending,
+            pool,
+            offset,
+            buffer);
         continue;
       }
       NIMBLE_CHECK_LE(
@@ -573,12 +665,15 @@ class NimbleTrieKeyCodec final : public TrieKeyCodec {
       levels[level] = readIntegralLevel(target.data() + offset, width);
       offset += width;
     }
-    NIMBLE_CHECK_EQ(
-        offset,
-        target.size(),
-        "TrieKeyReader requires a complete encoded key.");
-    return false;
+    // Bytes after a complete key sort it after the key and before the keys
+    // after it, which no key starts with.
+    return ParsedKey{
+        .numLevels = levelWidths.size(), .after = offset < target.size()};
   }
+
+ private:
+  // The null indicator of a null in Velox's key encoding, nulls last.
+  static constexpr char kNullIndicator{'\1'};
 };
 
 } // namespace
@@ -622,6 +717,7 @@ void TrieKeyCodec::encodeKey(
     std::span<const uint64_t> /*levels*/,
     std::span<const std::string_view> /*strings*/,
     std::span<const uint8_t> /*levelWidths*/,
+    std::span<const SortOrder> /*sortOrders*/,
     char* /*key*/) const {
   NIMBLE_NOT_IMPLEMENTED("Trie key codec does not support string levels.");
 }
@@ -629,15 +725,25 @@ void TrieKeyCodec::encodeKey(
 std::string TrieKeyCodec::encodeKey(
     std::span<const uint64_t> levels,
     std::span<const std::string_view> strings,
-    std::span<const uint8_t> levelWidths) const {
+    std::span<const uint8_t> levelWidths,
+    std::span<const SortOrder> sortOrders) const {
   std::string key(keySize(levels, strings, levelWidths), '\0');
-  encodeKey(levels, strings, levelWidths, key.data());
+  encodeKey(levels, strings, levelWidths, sortOrders, key.data());
   return key;
 }
 
-bool TrieKeyCodec::parseKey(
+std::string TrieKeyCodec::encodeKeyAfter(
+    std::span<const uint64_t> /*levels*/,
+    std::span<const std::string_view> /*strings*/,
+    std::span<const uint8_t> /*levelWidths*/,
+    std::span<const SortOrder> /*sortOrders*/) const {
+  NIMBLE_NOT_IMPLEMENTED("Trie key codec does not support string levels.");
+}
+
+TrieKeyCodec::ParsedKey TrieKeyCodec::parseKey(
     std::string_view /*target*/,
     std::span<const uint8_t> /*levelWidths*/,
+    std::span<const SortOrder> /*sortOrders*/,
     velox::memory::MemoryPool* /*pool*/,
     std::span<uint64_t> /*levels*/,
     std::span<std::string_view> /*strings*/,
