@@ -440,7 +440,7 @@ class ArrayPositionFunction : public exec::VectorFunction {
     return {
         // array(T), T -> int64_t
         exec::FunctionSignatureBuilder()
-            .typeVariable("T")
+            .comparableTypeVariable("T")
             .returnType("bigint")
             .argumentType("array(T)")
             .argumentType("T")
@@ -448,7 +448,7 @@ class ArrayPositionFunction : public exec::VectorFunction {
 
         // array(T), T, int64_t -> int64_t
         exec::FunctionSignatureBuilder()
-            .typeVariable("T")
+            .comparableTypeVariable("T")
             .returnType("bigint")
             .argumentType("array(T)")
             .argumentType("T")

@@ -168,6 +168,8 @@ Expression Fuzzer supports a number of powerful command line arguments.
 
 * ``--velox_fuzzer_enable_complex_types``: Enable testing of function signatures with complex argument or return types. Default is false.
 
+* ``--velox_fuzzer_comparable_maps``: Whether type variables that require comparable types can bind to maps, including maps nested in other types. Default is true, except in spark_expression_fuzzer_test, where it is false.
+
 * ``--velox_fuzzer_enable_decimal_type``: Enable testing of function signatures with decimal argument or return type. Default is false.
 
 * ``--lazy_vector_generation_ratio``: Specifies the probability with which columns in the input row vector will be selected to be wrapped in lazy encoding (expressed as double from 0 to 1). Default is 0.0.

@@ -87,6 +87,10 @@ bool isTableScanSupported(const TypePtr& type);
 /// Concat two RowTypes.
 RowTypePtr concat(const RowTypePtr& a, const RowTypePtr& b);
 
+/// Returns true if 'type' or any of its children at any nesting level is of
+/// kind 'search'.
+bool containsTypeKind(const TypePtr& type, const TypeKind& search);
+
 /// Skip queries that use Timestamp, Varbinary, and IntervalDayTime types.
 /// DuckDB doesn't support nanosecond precision for timestamps or casting from
 /// Bigint to Interval.

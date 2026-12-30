@@ -308,7 +308,7 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> signatures() {
   // array(T) -> array(T)
   return std::vector<std::shared_ptr<exec::FunctionSignature>>{
       exec::FunctionSignatureBuilder()
-          .typeVariable("T")
+          .comparableTypeVariable("T")
           .returnType("array(T)")
           .argumentType("array(T)")
           .build(),

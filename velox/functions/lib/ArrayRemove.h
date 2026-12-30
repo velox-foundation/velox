@@ -61,9 +61,9 @@ struct ArrayRemoveFunction {
 
   // Generic implementation.
   void call(
-      out_type<Array<Generic<T1>>>& out,
-      const arg_type<Array<Generic<T1>>>& array,
-      const arg_type<Generic<T1>>& element) {
+      out_type<Array<Comparable<T1>>>& out,
+      const arg_type<Array<Comparable<T1>>>& array,
+      const arg_type<Comparable<T1>>& element) {
     static constexpr CompareFlags kFlags = CompareFlags::equality(
         throwOnNestedNull ? CompareFlags::NullHandlingMode::kNullAsIndeterminate
                           : CompareFlags::NullHandlingMode::kNullAsValue);

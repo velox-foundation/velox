@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/exec/fuzzer/FuzzerUtil.h"
 #include "velox/functions/prestosql/types/QDigestRegistration.h"
 #include "velox/functions/prestosql/types/QDigestType.h"
 #include "velox/functions/prestosql/types/SetDigestRegistration.h"
@@ -29,6 +30,18 @@ namespace facebook::velox::fuzzer::test {
 
 namespace {
 const uint32_t kMaxVariadicArgs = 5;
+
+// Returns whether argument types can be generated for 'signature' and
+// 'returnType'.
+bool canFuzzArgumentTypes(
+    const exec::FunctionSignature& signature,
+    const TypePtr& returnType,
+    bool comparableMaps) {
+  FuzzerGenerator rng{0};
+  ArgumentTypeFuzzer fuzzer{
+      signature, returnType, rng, velox::defaultScalarTypes(), comparableMaps};
+  return fuzzer.fuzzArgumentTypes(kMaxVariadicArgs);
+}
 } // namespace
 
 class ArgumentTypeFuzzerTest : public testing::Test {
@@ -417,6 +430,80 @@ TEST_F(ArgumentTypeFuzzerTest, orderableConstraint) {
              std::vector<TypePtr>{MAP(BIGINT(), BIGINT())}, BIGINT())});
 
     testFuzzingFailure(signature, ROW({BIGINT(), MAP(VARCHAR(), BIGINT())}));
+  }
+}
+
+TEST_F(ArgumentTypeFuzzerTest, comparableConstraint) {
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .comparableTypeVariable("T")
+                         .returnType("boolean")
+                         .argumentType("T")
+                         .build();
+
+    const auto countMaps = [&](bool comparableMaps) {
+      int numMaps{0};
+      for (size_t i = 0; i < 100; ++i) {
+        FuzzerGenerator rng(i);
+        ArgumentTypeFuzzer fuzzer{
+            *signature,
+            nullptr,
+            rng,
+            velox::defaultScalarTypes(),
+            comparableMaps};
+        EXPECT_TRUE(fuzzer.fuzzArgumentTypes(kMaxVariadicArgs));
+        if (exec::test::containsTypeKind(
+                fuzzer.argumentTypes()[0], TypeKind::MAP)) {
+          ++numMaps;
+        }
+      }
+      return numMaps;
+    };
+
+    EXPECT_GT(countMaps(/*comparableMaps=*/true), 0);
+    EXPECT_EQ(countMaps(/*comparableMaps=*/false), 0);
+  }
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .comparableTypeVariable("T")
+                         .returnType("array(T)")
+                         .argumentType("array(T)")
+                         .build();
+
+    const auto mapArray = ARRAY(MAP(VARCHAR(), BIGINT()));
+    EXPECT_TRUE(
+        canFuzzArgumentTypes(*signature, mapArray, /*comparableMaps=*/true));
+    EXPECT_FALSE(
+        canFuzzArgumentTypes(*signature, mapArray, /*comparableMaps=*/false));
+
+    const auto nestedMapArray = ARRAY(ROW({MAP(VARCHAR(), BIGINT())}));
+    EXPECT_TRUE(canFuzzArgumentTypes(
+        *signature, nestedMapArray, /*comparableMaps=*/true));
+    EXPECT_FALSE(canFuzzArgumentTypes(
+        *signature, nestedMapArray, /*comparableMaps=*/false));
+
+    EXPECT_TRUE(canFuzzArgumentTypes(
+        *signature, ARRAY(ROW({BIGINT()})), /*comparableMaps=*/false));
+  }
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .typeVariable("T")
+                         .comparableTypeVariable("U")
+                         .returnType("row(T,U)")
+                         .argumentType("T")
+                         .argumentType("U")
+                         .build();
+
+    EXPECT_TRUE(canFuzzArgumentTypes(
+        *signature,
+        ROW({MAP(BIGINT(), BIGINT()), BIGINT()}),
+        /*comparableMaps=*/false));
+    EXPECT_FALSE(canFuzzArgumentTypes(
+        *signature,
+        ROW({BIGINT(), MAP(BIGINT(), BIGINT())}),
+        /*comparableMaps=*/false));
   }
 }
 

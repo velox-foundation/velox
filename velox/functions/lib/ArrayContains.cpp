@@ -267,7 +267,7 @@ class ArrayContainsFunction : public exec::VectorFunction {
   static std::vector<std::shared_ptr<exec::FunctionSignature>> signatures() {
     // array(T), T -> boolean
     return {exec::FunctionSignatureBuilder()
-                .typeVariable("T")
+                .comparableTypeVariable("T")
                 .returnType("boolean")
                 .argumentType("array(T)")
                 .argumentType("T")
