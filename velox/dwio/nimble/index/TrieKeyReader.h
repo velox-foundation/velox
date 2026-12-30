@@ -100,6 +100,14 @@ class TrieKeyReader final : public KeyReader {
       std::vector<std::string_view>& keys,
       const KeyCursor::BufferAllocator& bufferAllocator) const;
 
+  /// Passes the levels of the 'numRows' rows from 'startRow' to 'consumer' in
+  /// one call, or in none for no rows, as KeyCursor::nextLevels() describes.
+  /// Walks the levels as readKeys() does, and encodes no key.
+  void readLevels(
+      uint32_t startRow,
+      uint32_t numRows,
+      const KeyCursor::LevelsConsumer& consumer) const;
+
   std::vector<std::string> materialize(uint32_t startRow, uint32_t count)
       const override;
 
@@ -165,6 +173,13 @@ class TrieKeyReader final : public KeyReader {
       std::span<uint64_t> levels,
       std::span<std::string_view> strings,
       velox::BufferPtr& buffer) const;
+
+  // Returns the levels of the 'numRows' rows from 'startRow', those of each row
+  // after those of the row before, and the strings of their string levels in
+  // the same order, which are empty without string levels. Both live in the
+  // scratch of the thread, which the next read of any trie chunk reuses.
+  std::pair<std::span<const uint64_t>, std::span<const std::string_view>>
+  levelsAndStringsOf(uint32_t startRow, uint32_t numRows) const;
 
   // Does readKeys() for a chunk with string levels, whose keys vary in size.
   void readStringKeys(

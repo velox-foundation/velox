@@ -979,14 +979,32 @@ void TrieKeyReader::readKeys(
   }
 }
 
+std::pair<std::span<const uint64_t>, std::span<const std::string_view>>
+TrieKeyReader::levelsAndStringsOf(uint32_t startRow, uint32_t numRows) const {
+  const auto levels = levelScratch(numRows, numLevels_);
+  const auto strings = hasStringLevels_ ? stringScratch(numRows, numLevels_)
+                                        : std::span<std::string_view>{};
+  levelsOf(startRow, numRows, levels, strings);
+  return {levels, strings};
+}
+
+void TrieKeyReader::readLevels(
+    uint32_t startRow,
+    uint32_t numRows,
+    const KeyCursor::LevelsConsumer& consumer) const {
+  if (numRows == 0) {
+    return;
+  }
+  const auto [levels, strings] = levelsAndStringsOf(startRow, numRows);
+  consumer(numRows, levels, strings);
+}
+
 void TrieKeyReader::readStringKeys(
     uint32_t startRow,
     uint32_t numRows,
     std::vector<std::string_view>& keys,
     const KeyCursor::BufferAllocator& bufferAllocator) const {
-  const auto levels = levelScratch(numRows, numLevels_);
-  const auto strings = stringScratch(numRows, numLevels_);
-  levelsOf(startRow, numRows, levels, strings);
+  const auto [levels, strings] = levelsAndStringsOf(startRow, numRows);
   const auto keySizes = keySizeScratch(numRows);
   size_t numBytes{0};
   for (uint32_t row = 0; row < numRows; ++row) {
@@ -1045,6 +1063,14 @@ class TrieKeyReaderCursor final : public KeyCursor {
         static_cast<uint32_t>(std::min<size_t>(maxKeys, rowCount_ - row_));
     encoding_.readKeys(row_, numRows, keys, bufferAllocator);
     row_ += numRows;
+  }
+
+  bool nextLevels(size_t maxKeys, const LevelsConsumer& consumer) override {
+    const auto numRows =
+        static_cast<uint32_t>(std::min<size_t>(maxKeys, rowCount_ - row_));
+    encoding_.readLevels(row_, numRows, consumer);
+    row_ += numRows;
+    return true;
   }
 
  private:

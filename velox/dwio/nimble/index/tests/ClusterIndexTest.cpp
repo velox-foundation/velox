@@ -2200,6 +2200,21 @@ TEST_P(ClusterIndexLookupTest, keyCursorMatchesKeyAtRow) {
   EXPECT_EQ(scanned, expected);
 }
 
+// The keys of a flat index have no levels, so the cursor stays at its row.
+TEST_P(ClusterIndexLookupTest, keyCursorWithoutLevels) {
+  const KeyCursor::LevelsConsumer rejectLevels =
+      [](size_t, std::span<const uint64_t>, std::span<const std::string_view>) {
+        ADD_FAILURE() << "A flat index has no levels to pass";
+      };
+  auto cursor = clusterIndex_->keyCursor(RowRange{2, 7});
+  // A call with no key to pass moves nothing either.
+  cursor->nextLevels(0, rejectLevels);
+  EXPECT_FALSE(cursor->nextLevels(5, rejectLevels));
+  EXPECT_EQ(cursor->next(), "key_c");
+  EXPECT_FALSE(cursor->nextLevels(5, rejectLevels));
+  EXPECT_EQ(cursor->next(), "key_d");
+}
+
 TEST_P(ClusterIndexLookupTest, keyCursorRowRange) {
   auto cursor = clusterIndex_->keyCursor(RowRange{2, 7});
   std::vector<std::string> scanned;

@@ -2582,6 +2582,64 @@ TEST_F(ClusterIndexWriterTest, trieMatchesFlatIndexOnStringKeys) {
       EXPECT_EQ(cursorKeys, keys);
     }
 
+    // The levels of the trie, which the cursor passes for ranges that lie in
+    // one key chunk or cross several, are those that the codec parses from the
+    // keys.
+    std::vector<uint8_t> levelWidths;
+    levelWidths.reserve(numColumns);
+    for (uint32_t column = 0; column < numColumns; ++column) {
+      levelWidths.push_back(
+          isString(column) ? TrieKeyFormat::kStringLevelWidth
+              : type->childAt(column)->kind() == velox::TypeKind::INTEGER
+              ? sizeof(int32_t)
+              : sizeof(int64_t));
+    }
+    for (const auto& rowRange :
+         {RowRange{0, numRows}, RowRange{35, 45}, RowRange{41, 60}}) {
+      for (const size_t maxKeys : {7, 1'000}) {
+        SCOPED_TRACE(
+            fmt::format("{}, maxKeys {}", rowRange.toString(), maxKeys));
+        const auto cursor = trieIndex->keyCursor(rowRange);
+        auto row = rowRange.startRow;
+        while (cursor->hasNext()) {
+          const auto batchStart = row;
+          ASSERT_TRUE(cursor->nextLevels(
+              maxKeys,
+              [&](size_t numKeys,
+                  std::span<const uint64_t> levels,
+                  std::span<const std::string_view> levelStrings) {
+                ASSERT_EQ(levels.size(), numKeys * numColumns);
+                ASSERT_EQ(levelStrings.size(), levels.size());
+                std::vector<uint64_t> keyLevels(numColumns);
+                std::vector<std::string_view> keyStrings(numColumns);
+                velox::BufferPtr buffer;
+                for (size_t key = 0; key < numKeys; ++key, ++row) {
+                  nimbleKeyCodec()->parseKey(
+                      keys.at(row),
+                      levelWidths,
+                      sortOrders,
+                      pool_.get(),
+                      keyLevels,
+                      keyStrings,
+                      buffer);
+                  for (uint32_t column = 0; column < numColumns; ++column) {
+                    const auto entry = key * numColumns + column;
+                    if (isString(column)) {
+                      EXPECT_EQ(levelStrings[entry], keyStrings[column]);
+                    } else {
+                      EXPECT_EQ(levels[entry], keyLevels[column]);
+                    }
+                  }
+                }
+              }));
+          EXPECT_EQ(
+              row - batchStart,
+              std::min<size_t>(maxKeys, rowRange.endRow - batchStart));
+        }
+        EXPECT_EQ(row, rowRange.endRow);
+      }
+    }
+
     // The smallest and the largest value of integral 'column'.
     const auto extremes = [&](uint32_t column) {
       return type->childAt(column)->kind() == velox::TypeKind::INTEGER

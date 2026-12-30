@@ -20,6 +20,7 @@
 #include <cstring>
 #include <numeric>
 #include <shared_mutex>
+#include <span>
 
 #include "folly/json/json.h"
 #include "velox/common/testutil/TestValue.h"
@@ -1282,6 +1283,10 @@ class ClusterIndexBase::IndexKeyCursor final : public KeyCursor {
       std::vector<std::string_view>& keys,
       const BufferAllocator& bufferAllocator) override;
 
+  // Passes the levels of the keys of each chunk that the batch crosses from the
+  // key cursor of the chunk.
+  bool nextLevels(size_t maxKeys, const LevelsConsumer& consumer) override;
+
   // Moves past the rows without reading their keys. Opens a key cursor of the
   // held chunk at the next row when the chunk holds it, which the chunk's
   // reader does without decoding the chunk again, and otherwise releases the
@@ -1449,6 +1454,37 @@ void ClusterIndexBase::IndexKeyCursor::next(
     nextRow_ += static_cast<uint32_t>(numRead);
     remainingKeys -= numRead;
   }
+}
+
+bool ClusterIndexBase::IndexKeyCursor::nextLevels(
+    size_t maxKeys,
+    const LevelsConsumer& consumer) {
+  auto remainingKeys = maxKeys;
+  while (remainingKeys > 0 && hasNext()) {
+    if (cursor_ == nullptr || !cursor_->hasNext()) {
+      openChunkAt(nextRow_, /*decodedChunk=*/nullptr);
+    }
+    size_t numRead{0};
+    const bool hasLevels = cursor_->nextLevels(
+        std::min<size_t>(remainingKeys, endRow_ - nextRow_),
+        [&](size_t numKeys,
+            std::span<const uint64_t> levels,
+            std::span<const std::string_view> strings) {
+          consumer(numKeys, levels, strings);
+          numRead += numKeys;
+        });
+    if (!hasLevels) {
+      // The chunks of an index share one key reader factory, so only the first
+      // chunk of a batch can tell that the keys have no levels.
+      NIMBLE_CHECK_EQ(
+          remainingKeys, maxKeys, "Key chunks of one index differ in levels");
+      return false;
+    }
+    NIMBLE_CHECK_GT(numRead, 0, "Cluster index key cursor returned no levels");
+    nextRow_ += static_cast<uint32_t>(numRead);
+    remainingKeys -= numRead;
+  }
+  return true;
 }
 
 void ClusterIndexBase::IndexKeyCursor::skip(size_t numKeys) {

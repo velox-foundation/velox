@@ -1770,6 +1770,75 @@ TEST_F(TrieKeyReaderChunkTest, readsNestedStringLevel) {
   }
 }
 
+// A cursor passes the levels of its keys in the batches that the caller asks
+// for.
+TEST_F(TrieKeyReaderChunkTest, cursorPassesLevels) {
+  struct Key {
+    uint64_t level;
+    std::string value;
+
+    bool operator==(const Key& other) const = default;
+  };
+  // 1 owns "b", and 2 owns "a" and "c".
+  const auto chunk = makeChunk(
+      3,
+      {values0_,
+       childOffsets_,
+       encodeTrivial<std::string_view>({"b", "a", "c"})},
+      {2, 3},
+      {sizeof(uint64_t), TrieKeyFormat::kStringLevelWidth});
+  const TrieKeyReader reader{
+      chunk,
+      /*cacheEncodingViews=*/false,
+      keyCodec_,
+      sortOrders_,
+      pool_.get()};
+  const std::vector<Key> expected{{1, "b"}, {2, "a"}, {2, "c"}};
+  for (uint32_t startRow = 0; startRow < 3; ++startRow) {
+    for (const size_t maxKeys : {1, 2, 3, 10}) {
+      SCOPED_TRACE(fmt::format("startRow {}, maxKeys {}", startRow, maxKeys));
+      const auto cursor = reader.cursor(startRow);
+      std::vector<Key> keys;
+      while (cursor->hasNext()) {
+        const auto numRemaining = expected.size() - startRow - keys.size();
+        size_t numPassed{0};
+        EXPECT_TRUE(cursor->nextLevels(
+            maxKeys,
+            [&](size_t numKeys,
+                std::span<const uint64_t> levels,
+                std::span<const std::string_view> strings) {
+              ASSERT_EQ(levels.size(), numKeys * 2);
+              ASSERT_EQ(strings.size(), numKeys * 2);
+              for (size_t key = 0; key < numKeys; ++key) {
+                keys.push_back(
+                    {levels[key * 2], std::string{strings[key * 2 + 1]}});
+              }
+              numPassed += numKeys;
+            }));
+        EXPECT_EQ(numPassed, std::min(maxKeys, numRemaining));
+      }
+      EXPECT_EQ(
+          keys, std::vector<Key>(expected.begin() + startRow, expected.end()));
+    }
+  }
+
+  // Keys of integral levels pass no strings.
+  const auto index = build({{1, 1, 2}, {3, 4, 5}});
+  const auto cursor = index->cursor(1);
+  EXPECT_TRUE(cursor->nextLevels(
+      10,
+      [](size_t numKeys,
+         std::span<const uint64_t> levels,
+         std::span<const std::string_view> strings) {
+        EXPECT_EQ(numKeys, 2);
+        EXPECT_EQ(
+            std::vector<uint64_t>(levels.begin(), levels.end()),
+            (std::vector<uint64_t>{1, 4, 2, 5}));
+        EXPECT_TRUE(strings.empty());
+      }));
+  EXPECT_FALSE(cursor->hasNext());
+}
+
 TEST_F(TrieKeyReaderChunkTest, readsTwoStringLevels) {
   // "a" owns "x", and "b" owns "" and "x".
   const auto chunk = makeChunk(

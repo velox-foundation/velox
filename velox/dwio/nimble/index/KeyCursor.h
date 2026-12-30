@@ -16,7 +16,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -50,6 +52,34 @@ class KeyCursor {
       size_t maxKeys,
       std::vector<std::string_view>& keys,
       const BufferAllocator& bufferAllocator) = 0;
+
+  /// Takes the levels of 'numKeys' consecutive keys, those of each key after
+  /// those of the key before, as TrieKeyCodec::parseKey() returns them for the
+  /// keys: 'levels' holds the value of each integral level, and 'strings' the
+  /// string of each string level. The entries of string levels in 'levels' and
+  /// of integral levels in 'strings' are unspecified, and 'strings' is empty
+  /// when no level holds strings. The spans and the strings are valid only
+  /// during the call, which must not read trie keys itself.
+  using LevelsConsumer = std::function<void(
+      size_t numKeys,
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings)>;
+
+  /// Passes the levels of up to 'maxKeys' keys from the current row to
+  /// 'consumer', advances past them, and returns true. A caller that needs the
+  /// parts of the keys then takes them without next() encoding each key and the
+  /// caller parsing it back. May call 'consumer' more than once, and passes
+  /// fewer keys only at the end of the cursor. Returns false, passes nothing
+  /// and stays at its row when its keys have no levels, as those of a flat
+  /// index, which only next() returns. Whether the keys have levels does not
+  /// change as the cursor advances. A call with no key to pass, because
+  /// 'maxKeys' is zero or the cursor is at its end, can return true for any
+  /// keys, as it reads none of them.
+  virtual bool nextLevels(
+      size_t /*maxKeys*/,
+      const LevelsConsumer& /*consumer*/) {
+    return false;
+  }
 
   /// Advances past up to 'numKeys' keys without returning them, and stops at
   /// the end of the cursor. The default reads the keys and drops them. A

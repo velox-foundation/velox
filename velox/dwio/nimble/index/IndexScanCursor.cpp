@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -77,6 +78,17 @@ class StripeKeyCursor final : public index::KeyCursor {
     scanKeyCursor_->next(
         std::min<size_t>(maxKeys, numRemaining_), keys, bufferAllocator);
     numRemaining_ -= static_cast<uint32_t>(keys.size() - numKeys);
+  }
+
+  bool nextLevels(size_t maxKeys, const LevelsConsumer& consumer) override {
+    return scanKeyCursor_->nextLevels(
+        std::min<size_t>(maxKeys, numRemaining_),
+        [&](size_t numKeys,
+            std::span<const uint64_t> levels,
+            std::span<const std::string_view> strings) {
+          consumer(numKeys, levels, strings);
+          numRemaining_ -= static_cast<uint32_t>(numKeys);
+        });
   }
 
   void skip(size_t numKeys) override {
