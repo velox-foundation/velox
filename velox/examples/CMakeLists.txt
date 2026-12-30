@@ -92,3 +92,22 @@ target_link_libraries(
   velox_parse_expression
   velox_vector_test_lib
 )
+
+if(
+  ${VELOX_ENABLE_PARSE}
+  AND ${VELOX_ENABLE_DUCKDB}
+  AND ${VELOX_ENABLE_PRESTO_FUNCTIONS}
+)
+  add_executable(velox_example_par_do_pipeline ParDoPipeline.cpp)
+  target_link_libraries(
+    velox_example_par_do_pipeline
+    velox_exec
+    velox_exec_pipeline
+    velox_exec_test_lib
+    velox_functions_prestosql
+    velox_memory
+    velox_parse_expression
+    velox_parse_utils
+    velox_vector_test_lib
+  )
+endif()
