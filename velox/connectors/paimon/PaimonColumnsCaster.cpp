@@ -112,13 +112,7 @@ RowTypePtr PaimonColumnsCaster::readType(const RowTypePtr& rowType) const {
 RowVectorPtr PaimonColumnsCaster::cast(
     const RowVector& input,
     memory::MemoryPool* pool) const {
-  const bool hasRowNumbers = input.childrenSize() == inputType_->size() + 1;
-  if (hasRowNumbers) {
-    VELOX_CHECK_EQ(
-        input.childAt(inputType_->size())->typeKind(), TypeKind::BIGINT);
-  } else {
-    VELOX_CHECK_EQ(input.childrenSize(), inputType_->size());
-  }
+  VELOX_CHECK_EQ(input.childrenSize(), inputType_->size());
   const auto numRows = input.size();
   std::vector<VectorPtr> children(
       input.children().begin(), input.children().begin() + outputType_->size());
@@ -136,17 +130,6 @@ RowVectorPtr PaimonColumnsCaster::cast(
       children[column.outputChannel] = std::move(values);
     }
   }
-  auto type = outputType_;
-  // Added before the wrap below, so that the row numbers stay aligned with the
-  // rows that pass the filters.
-  if (hasRowNumbers) {
-    auto names = outputType_->names();
-    auto types = outputType_->children();
-    names.push_back(input.rowType()->names().back());
-    types.push_back(input.rowType()->children().back());
-    type = ROW(std::move(names), std::move(types));
-    children.push_back(input.children().back());
-  }
   const auto numPassed = bits::countBits(passed.data(), 0, numRows);
   if (numPassed < numRows) {
     auto indices = allocateIndices(numPassed, pool);
@@ -161,7 +144,7 @@ RowVectorPtr PaimonColumnsCaster::cast(
     }
   }
   return std::make_shared<RowVector>(
-      pool, std::move(type), /*nulls=*/nullptr, numPassed, std::move(children));
+      pool, outputType_, /*nulls=*/nullptr, numPassed, std::move(children));
 }
 
 } // namespace facebook::velox::connector::paimon

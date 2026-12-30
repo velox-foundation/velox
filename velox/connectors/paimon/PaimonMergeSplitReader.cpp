@@ -230,8 +230,7 @@ void PaimonMergeSplitReader::mergeKeys(uint64_t batchSize) {
   auto streams = openMergeStreams(
       *paimonTableHandle_,
       ROW(std::vector<std::string>{}, std::vector<TypePtr>{}),
-      batchSize,
-      /*mergeNeedsFilePositions=*/true);
+      batchSize);
   // Allocated on the first row picked from a file, so a file of which the
   // merge picks no row, such as one that key filters skip, has no row
   // selection and is not read again.

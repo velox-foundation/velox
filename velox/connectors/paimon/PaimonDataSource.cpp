@@ -299,6 +299,12 @@ PaimonDataSource::createSplitReader() {
 void PaimonDataSource::setFromDataSource(
     std::unique_ptr<DataSource> sourceUnique) {
   auto* source = checkedPointerCast<PaimonDataSource>(sourceUnique.get());
+  // The first read opens the merge streams, which refer to the stats and the
+  // query context of the data source that reads.
+  VELOX_CHECK_EQ(
+      source->getCompletedRows(),
+      0,
+      "Paimon split must not be read before another data source takes it over");
   paimonSplit_ = std::move(source->paimonSplit_);
   connector::FileDataSource::setFromDataSource(std::move(sourceUnique));
   // Rebind the lazy reader's borrowed stats pointer after ownership transfer.

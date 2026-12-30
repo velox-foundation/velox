@@ -17,10 +17,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/connectors/paimon/PaimonSpecialFields.h"
-#include "velox/dwio/common/BufferUtil.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -184,33 +184,27 @@ PaimonMergeStream::PaimonMergeStream(
     size_t fileIndex,
     const PaimonDataFile& dataFile,
     std::unique_ptr<connector::FileSplitReader> reader,
-    bool maySkipRows,
-    bool readsRowNumbers,
     std::unique_ptr<PaimonDeletionVectorReader> deletionVectorReader,
     std::shared_ptr<const PaimonMergeLayout> layout,
+    bool filtered,
     uint64_t batchSize,
     dwio::common::RuntimeStats& runtimeStats,
     memory::MemoryPool* pool)
     : fileIndex_(fileIndex),
       dataFile_(dataFile),
       reader_(std::move(reader)),
-      maySkipRows_(maySkipRows),
-      readsRowNumbers_(readsRowNumbers),
       layout_(std::move(layout)),
+      filtered_(filtered),
       batchSize_(batchSize),
-      runtimeStats_(&runtimeStats),
+      runtimeStats_(runtimeStats),
       pool_(pool),
       compareValues_(makeCompareValues<CompareValues>(*layout_)),
-      deletionVectorReader_(std::move(deletionVectorReader)) {
-  // The stream counts the file positions of the rows of a read that skips none.
-  if (readsRowNumbers_) {
-    VELOX_CHECK(maySkipRows_);
-  }
-  // A deletion vector deletes rows by their file positions, which a read that
-  // skips rows returns only with row numbers.
-  if (maySkipRows_ && !readsRowNumbers_) {
-    VELOX_CHECK_NULL(deletionVectorReader_);
-  }
+      deletionVectorReader_(std::move(deletionVectorReader)),
+      deletedRows_(
+          deletionVectorReader_ == nullptr ? nullptr
+                                           : AlignedBuffer::allocate<uint64_t>(
+                                                 bits::nwords(batchSize_),
+                                                 pool_)) {
   // An empty split, such as a missing file the session ignores or a file the
   // key filters skip, has no row reader and adds no rows.
   atEnd_ = reader_->emptySplit();
@@ -350,117 +344,93 @@ bool PaimonMergeStream::isRetract() const {
   return paimon::isRetract(rowKind());
 }
 
-void PaimonMergeStream::rebind(
-    const ConnectorQueryCtx* connectorQueryCtx,
-    dwio::common::RuntimeStats& runtimeStats) {
-  reader_->setConnectorQueryCtx(connectorQueryCtx);
-  runtimeStats_ = &runtimeStats;
-}
-
 void PaimonMergeStream::skipDeletedRows() {
   for (;;) {
     if (row_ == numBatchRows_ && !loadBatch()) {
       atEnd_ = true;
-      reader_->updateRuntimeStats(*runtimeStats_);
+      reader_->updateRuntimeStats(runtimeStats_);
       return;
     }
     if (!hasDeletedRows_ ||
         !bits::isBitSet(
-            deletedRows_->as<uint64_t>(), fileRow() - batchStartRow_)) {
+            deletedRows_->as<uint64_t>(), fileRow() - fileRowAt(0))) {
       return;
     }
     ++row_;
-    ++numSkippedRows_;
   }
 }
 
-VectorPtr PaimonMergeStream::ensureOutputBatch() {
-  // batch_ shares the columns of readBatch_, so both are released before the
-  // next read, which can then reuse the columns.
-  VectorPtr output;
-  if (batch_ != nullptr && batch_.use_count() == 1) {
-    output = readsRowNumbers_ ? std::move(readBatch_) : std::move(batch_);
+void PaimonMergeStream::setBatch(const RowVectorPtr& output) {
+  numBatchRows_ = output->size();
+  auto columns = output->children();
+  if (filtered_) {
+    VELOX_CHECK_EQ(columns.size(), layout_->type->size() + 1);
+    // NOLINTNEXTLINE(facebook-hte-LocalUncheckedArrayBounds)
+    auto rowNumbers = std::move(columns.back());
+    columns.pop_back();
+    // The file readers return flat row numbers, which flattenVector() leaves as
+    // they are. PaimonColumnsCaster wraps them in a dictionary when it drops
+    // rows by the filter of a key that it casts.
+    BaseVector::flattenVector(rowNumbers);
+    rowNumbers_ =
+        std::dynamic_pointer_cast<FlatVector<int64_t>>(std::move(rowNumbers));
+    VELOX_CHECK_NOT_NULL(rowNumbers_);
   }
-  batch_ = nullptr;
-  readBatch_ = nullptr;
-  rowNumbers_ = nullptr;
-  if (output == nullptr) {
-    // The reader adds the row number column to a vector without one.
-    output = BaseVector::create(layout_->type, 0, pool_);
+  VELOX_USER_CHECK_LE(
+      fileRowAt(numBatchRows_ - 1) + 1,
+      dataFile_.rowCount,
+      "Paimon data file row count must match its metadata: {}",
+      dataFile_.path);
+  // The reader returns columns without a filter as LazyVectors, which can only
+  // load before its next read. Load them all now: the merge compares the merge
+  // columns right away, and a key whose rows span batches still needs the
+  // columns of its earlier rows after the next read.
+  for (auto& column : columns) {
+    column = BaseVector::loadedVectorShared(column);
   }
-  return output;
-}
-
-void PaimonMergeStream::prepareOutputBatch(VectorPtr output) {
-  numBatchRows_ = static_cast<vector_size_t>(output->size());
-  auto& children = output->asChecked<RowVector>()->children();
-  VELOX_CHECK_EQ(
-      children.size(), layout_->type->size() + (readsRowNumbers_ ? 1 : 0));
-  for (auto& child : children) {
-    child = BaseVector::loadedVectorShared(child);
-  }
-  if (readsRowNumbers_) {
-    rowNumbers_ = children.back()->asChecked<SimpleVector<int64_t>>();
-    batchStartRow_ = rowNumbers_->valueAt(0);
-    VELOX_USER_CHECK_LE(
-        static_cast<uint64_t>(rowNumbers_->valueAt(numBatchRows_ - 1)) + 1,
-        dataFile_.rowCount,
-        "Paimon data file row count must match its metadata: {}",
-        dataFile_.path);
-    batch_ = std::make_shared<RowVector>(
-        pool_,
-        layout_->type,
-        /*nulls=*/nullptr,
-        numBatchRows_,
-        std::vector<VectorPtr>(children.begin(), children.end() - 1));
-    readBatch_ = std::move(output);
-    return;
-  }
-  if (!maySkipRows_) {
-    VELOX_USER_CHECK_LE(
-        batchStartRow_ + numBatchRows_,
-        dataFile_.rowCount,
-        "Paimon data file row count must match its metadata: {}",
-        dataFile_.path);
-  }
-  batch_ = std::static_pointer_cast<RowVector>(output);
+  batch_ = std::make_shared<RowVector>(
+      pool_,
+      layout_->type,
+      /*nulls=*/nullptr,
+      numBatchRows_,
+      std::move(columns));
 }
 
 bool PaimonMergeStream::loadBatch() {
-  if (!maySkipRows_) {
-    batchStartRow_ += numBatchRows_;
-  }
   row_ = 0;
-  VectorPtr output = ensureOutputBatch();
-  // A read that skips rows can return none while rows remain.
+  // Reuses the previous batch unless the current key still refers to it. A
+  // filtered read adds the row numbers to it.
+  VectorPtr output = std::move(batch_);
+  if (output == nullptr || output.use_count() > 1) {
+    output = BaseVector::create(layout_->type, 0, pool_);
+  }
+  // A filtered read may return none of the rows it scans.
   // TODO: Return to the driver between reads that return no row, so that it can
   // yield. When the filters drop most rows of a large file, this loop can hold
   // the driver thread for long.
-  uint64_t numScannedRows{0};
+  uint64_t numRowsRead{0};
   do {
-    numScannedRows = reader_->next(batchSize_, output);
-    if (numScannedRows > 0) {
-      if (!maySkipRows_) {
-        VELOX_CHECK_EQ(numScannedRows, output->size());
-      }
-      numSkippedRows_ += numScannedRows - output->size();
-    }
-  } while (numScannedRows > 0 && output->size() == 0);
-  if (numScannedRows == 0) {
+    numRowsRead = reader_->next(batchSize_, output);
+    numScannedRows_ += numRowsRead;
+  } while (filtered_ && numRowsRead > 0 && output->size() == 0);
+  if (numRowsRead == 0) {
+    numBatchRows_ = 0;
     // The row count in the metadata of the file sizes its row selection, so the
-    // file must have as many rows. prepareOutputBatch() fails on a row past the
-    // count. A read that skips rows cannot tell a file with fewer rows.
-    if (!maySkipRows_) {
+    // file must have exactly that many rows. setBatch() fails on a row past the
+    // count. A filtered read cannot tell a file with fewer rows.
+    if (!filtered_) {
       VELOX_USER_CHECK_EQ(
-          batchStartRow_,
+          numScannedRows_,
           dataFile_.rowCount,
           "Paimon data file row count must match its metadata: {}",
           dataFile_.path);
     }
-    numBatchRows_ = 0;
     return false;
   }
-  prepareOutputBatch(std::move(output));
+  if (!filtered_) {
+    VELOX_CHECK_EQ(numRowsRead, output->size());
+  }
+  setBatch(std::static_pointer_cast<RowVector>(std::move(output)));
   checkMergeColumnsNotNull(*batch_, *layout_, dataFile_.path);
   // Loaded TINYINT vectors of any encoding are SimpleVector<int8_t>.
   const auto& rowKinds = *batch_->childAt(layout_->valueKindChannel());
@@ -494,19 +464,15 @@ void PaimonMergeStream::readDeletedRows() {
   if (!hasDeletedRows_) {
     return;
   }
-  // The deletion vector reads ranges of file rows, so cover every file row from
-  // the first to the last row of batch_.
-  const uint64_t numFileRows = rowNumbers_ == nullptr
-      ? numBatchRows_
-      : rowNumbers_->valueAt(numBatchRows_ - 1) - batchStartRow_ + 1;
-  dwio::common::ensureCapacity<uint64_t>(
-      deletedRows_,
-      bits::nwords(numFileRows),
-      pool_,
-      /*preserveOldData=*/false,
-      /*clearBits=*/true);
-  deletionVectorReader_->readDeletePositions(
-      batchStartRow_, numFileRows, deletedRows_);
+  // The rows of a batch lie among the rows that one read scans.
+  const auto firstRow = fileRowAt(0);
+  const auto numRows = fileRowAt(numBatchRows_ - 1) - firstRow + 1;
+  VELOX_CHECK_LE(numRows, batchSize_);
+  std::memset(
+      deletedRows_->asMutable<uint64_t>(),
+      0,
+      bits::nwords(numRows) * sizeof(uint64_t));
+  deletionVectorReader_->readDeletePositions(firstRow, numRows, deletedRows_);
 }
 
 } // namespace facebook::velox::connector::paimon

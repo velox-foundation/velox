@@ -36,7 +36,9 @@ class PaimonColumnsCaster {
  public:
   /// 'scanSpec' is the ScanSpec of the scan, which must outlive this object.
   /// 'outputType' is the type of the batches the reader returns, whose columns
-  /// have the channels of 'scanSpec'.
+  /// have the channels of 'scanSpec'. It can also have the column of the
+  /// positions of the rows in the file that the row reader returns, which the
+  /// casts keep.
   PaimonColumnsCaster(
       std::vector<PaimonSchemaEvolution::CastColumn> columns,
       common::ScanSpec& scanSpec,
@@ -61,10 +63,7 @@ class PaimonColumnsCaster {
   }
 
   /// Returns the rows of 'input', a batch of inputType(), that pass the filters
-  /// of the cast columns, in the output type, with the cast columns cast. If
-  /// 'input' has one more column than inputType(), the row numbers that
-  /// dwio::common::RowNumberColumnInfo adds, returns it after the output
-  /// columns.
+  /// of the cast columns, in the output type, with the cast columns cast.
   RowVectorPtr cast(const RowVector& input, memory::MemoryPool* pool) const;
 
  private:

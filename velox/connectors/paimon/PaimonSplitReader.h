@@ -192,7 +192,7 @@ class PaimonSplitReader : public PaimonFileReader {
 
   /// Rebinds the borrowed counters when the reader moves to another data
   /// source.
-  virtual void setRuntimeStats(dwio::common::RuntimeStats& runtimeStats) {
+  void setRuntimeStats(dwio::common::RuntimeStats& runtimeStats) {
     runtimeStats_ = &runtimeStats;
   }
 
@@ -229,19 +229,16 @@ class PaimonSplitReader : public PaimonFileReader {
   // a time. Leaves out files that are empty or that the filters skip, so it may
   // return no stream.
   //
-  // The streams apply the filters of 'tableHandle' that read only primary keys
-  // that are not partition columns, to skip files, row groups or stripes, and
-  // rows of keys the scan does not return. Their reads add to the stats of the
-  // split, also when the split reads its files again after the merge.
-  //
-  // 'mergeNeedsFilePositions' is true if the merge selects rows by
-  // PaimonMergeStream::fileRow(). Streams that skip rows then read the file
-  // positions.
+  // The streams apply the filters of the scan that read only primary keys that
+  // are not partition columns, to skip files, row groups or stripes, and rows
+  // of keys the scan does not return. These include the dynamic filters that
+  // the scan has received so far. The streams add the stats of their reads to
+  // those of the split, also when the split reads its files again after the
+  // merge.
   std::vector<std::unique_ptr<PaimonMergeStream>> openMergeStreams(
       const PaimonTableHandle& tableHandle,
       const RowTypePtr& valueColumns,
-      uint64_t batchSize,
-      bool mergeNeedsFilePositions);
+      uint64_t batchSize);
 
   // Returns mergeOptions().keepDeletes of the table: whether merges keep the
   // DELETE and UPDATE_BEFORE rows that they pick and that keys with a single

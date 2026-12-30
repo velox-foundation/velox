@@ -153,14 +153,6 @@ PaimonFieldMergeSplitReader::PaimonFieldMergeSplitReader(
           scanSpec->childByName(
               std::string(PaimonSpecialFields::kRowKindColumn)) != nullptr) {}
 
-void PaimonFieldMergeSplitReader::setRuntimeStats(
-    dwio::common::RuntimeStats& runtimeStats) {
-  PaimonSplitReader::setRuntimeStats(runtimeStats);
-  for (auto* stream : streams_) {
-    stream->rebind(connectorQueryCtx_, runtimeStats);
-  }
-}
-
 bool PaimonFieldMergeSplitReader::open(uint64_t batchSize) {
   // The merged rows take partition values from the split, as raw reads do,
   // and every other column of the scan from the files.
@@ -183,11 +175,8 @@ bool PaimonFieldMergeSplitReader::open(uint64_t batchSize) {
     childSpec->setConstantValue(nullptr);
   }
   scanSpec_->resetCachedValues(false);
-  auto streams = openMergeStreams(
-      *paimonTableHandle_,
-      valueColumns_,
-      batchSize,
-      /*mergeNeedsFilePositions=*/false);
+  auto streams =
+      openMergeStreams(*paimonTableHandle_, valueColumns_, batchSize);
   if (streams.empty()) {
     return false;
   }
@@ -215,7 +204,6 @@ uint64_t PaimonFieldMergeSplitReader::next(uint64_t size, VectorPtr& output) {
   output.reset();
   auto* merged = ensureMergeVector(maxRows);
   numOutputRows_ = 0;
-  uint64_t numMergedRows{0};
   for (;;) {
     auto* stream = merge_->next();
     if (stream == nullptr) {
@@ -238,15 +226,16 @@ uint64_t PaimonFieldMergeSplitReader::next(uint64_t size, VectorPtr& output) {
          .kind = stream->rowKind(),
          .fileIndex = stream->fileIndex()});
     stream->pop();
-    ++numMergedRows;
   }
   flushCopies(*merged);
-  // A call that merges no row may still count rows that the filters of the
-  // reads dropped, with no output row.
-  uint64_t numScannedRows{numMergedRows};
-  for (auto* stream : streams_) {
-    numScannedRows += stream->takeNumSkippedRows();
+  // The streams also consume the rows that the filters of the reads or the
+  // deletion vectors drop, so a call may count rows but merge none.
+  uint64_t numConsumedRows{0};
+  for (const auto* stream : streams_) {
+    numConsumedRows += stream->numConsumedRows();
   }
+  const auto numScannedRows = numConsumedRows - numConsumedRows_;
+  numConsumedRows_ = numConsumedRows;
   if (numScannedRows == 0) {
     return 0;
   }

@@ -64,11 +64,6 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   /// only at the end of the split.
   uint64_t next(uint64_t size, VectorPtr& output) override;
 
-  /// Also rebinds the open file streams, which report their reader stats at the
-  /// end of each file. Must be called after setConnectorQueryCtx(), since the
-  /// streams take the query context of this reader.
-  void setRuntimeStats(dwio::common::RuntimeStats& runtimeStats) override;
-
  private:
   // A row of the current key. Holding its batch keeps the row readable after
   // its stream moves on.
@@ -138,7 +133,10 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // Null until the first next().
   std::unique_ptr<TreeOfLosers<PaimonMergeStream>> merge_;
   // Streams of 'merge_', which owns them.
-  std::vector<PaimonMergeStream*> streams_;
+  std::vector<const PaimonMergeStream*> streams_;
+  // Number of file rows that the streams had consumed at the end of the last
+  // next().
+  uint64_t numConsumedRows_{0};
   bool atEnd_{false};
 
   std::vector<KeyRow> keyRows_;

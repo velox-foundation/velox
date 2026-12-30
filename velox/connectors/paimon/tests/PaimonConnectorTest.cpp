@@ -870,10 +870,15 @@ class PaimonConnectorTest : public exec::test::HiveConnectorTestBase {
       std::unordered_map<std::string, std::string> options,
       const std::string& remainingFilter,
       const std::vector<std::string>& primaryKeys = {"id"}) {
+    // SetUp() registers the selective Nimble reader. A query uses it by
+    // default, but here no operator sets that default in the context.
+    static constexpr const char* kEnabled = "true";
     TestSource result;
     result.queryCtx = core::QueryCtx::create();
     result.config = std::make_shared<config::ConfigBase>(
-        std::unordered_map<std::string, std::string>{});
+        std::unordered_map<std::string, std::string>{
+            {connector::FileConfig::kSelectiveNimbleReaderEnabledSession,
+             kEnabled}});
     result.context = queryContextBuilder(result.queryCtx.get())
                          .sessionProperties(result.config.get())
                          .build();
@@ -1152,10 +1157,10 @@ TEST_F(PaimonConnectorTest, takeoverRuntimeStatsAccumulate) {
   testTakeoverRuntimeStats(2, true);
 }
 
-// A field merge adds the stats of each file reader at the end of the file. A
-// data source that takes over the split between the ends of two files gets the
-// stats of both: the first from the donor and the second from the open reader.
-TEST_F(PaimonConnectorTest, takeoverRuntimeStatsDuringMerge) {
+// A data source that takes over a merge split opens the readers of its files,
+// so it gets the stats of all of them. It cannot take over a split that another
+// data source has read, whose open readers refer to that data source.
+TEST_F(PaimonConnectorTest, takeoverMergeSplit) {
   const auto rowType = ROW({"id", "value"}, BIGINT());
   const auto files = makeFilePaths(2);
   const std::vector<PaimonDataFile> dataFiles{
@@ -1176,25 +1181,22 @@ TEST_F(PaimonConnectorTest, takeoverRuntimeStatsDuringMerge) {
         {{"merge-engine", "partial-update"}},
         "id IN (2, 4)");
   };
-  // Reads one row at a time. The first call drops the first row of each file,
-  // returns the second row of the first file and reaches the end of that file.
-  auto donor = open();
-  ContinueFuture future = ContinueFuture::makeEmpty();
-  const auto first = donor.source->next(1, future);
-  ASSERT_TRUE(first.has_value());
-  ASSERT_NE(*first, nullptr);
-  test::assertEqualVectors(makeIdValues({2}, {20}), *first);
-  EXPECT_EQ(
-      sumStat(donor.source->getRuntimeStats(), dwio::common::kNumStripes), 1);
-
-  // The takeover replaces the split of the adopter, which has read nothing.
+  // The takeover replaces the split of the adopter. The donor and its query
+  // context are gone when the adopter reads.
   auto adopter = open();
-  adopter.source->setFromDataSource(std::move(donor.source));
+  adopter.source->setFromDataSource(open().source);
   ASSERT_TRUE(
       exec::test::assertEqualResults(
-          {makeIdValues({4}, {40})}, readAll(*adopter.source)));
+          {makeIdValues({2, 4}, {20, 40})}, readAll(*adopter.source)));
   EXPECT_EQ(
       sumStat(adopter.source->getRuntimeStats(), dwio::common::kNumStripes), 2);
+
+  auto donor = open();
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  ASSERT_TRUE(donor.source->next(1, future).has_value());
+  VELOX_ASSERT_THROW(
+      adopter.source->setFromDataSource(std::move(donor.source)),
+      "Paimon split must not be read before another data source takes it over");
 }
 
 TEST_F(PaimonConnectorTest, appendOnlySingleFile) {
@@ -4400,9 +4402,24 @@ TEST_F(PaimonConnectorTest, rowReaderStatsFieldMerge) {
        .numSkippedStrides = 3,
        .numProcessedStrides = 1,
        .filtersNimble = false},
-      // No statistics can test it, so the merge reads read every row.
+      // Statistics test 'sub = 1', which the inner condition implies.
+      {.remainingFilter = "id = 1 OR (sub = 1 AND id % 2 = 0)",
+       .expected = makeIdSubValues({1}, {10}),
+       .numCompletedRows = 1,
+       .numSkippedStrides = 3,
+       .numProcessedStrides = 1,
+       .filtersNimble = false},
+      // No statistics can test these, so the merge reads read every row.
       {.remainingFilter = "id % 2 = 0",
        .expected = makeIdSubValues({2, 4}, {21, 41}),
+       .numCompletedRows = 5,
+       .numProcessedStrides = 4},
+      {.remainingFilter = "id = sub",
+       .expected = makeIdSubValues({1, 2, 4}, {10, 21, 41}),
+       .numCompletedRows = 5,
+       .numProcessedStrides = 4},
+      {.remainingFilter = "id = 1 OR sub % 2 = 1",
+       .expected = makeIdSubValues({1}, {10}),
        .numCompletedRows = 5,
        .numProcessedStrides = 4},
   };
@@ -5192,6 +5209,64 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadCastSequenceField) {
                 : expected);
       }
     }
+  }
+}
+
+// A merge tests the filters on a primary key that a file of an older schema
+// stores in another type on the values that the key casts to, as the filters
+// test values in the type of the table. Schema 1 narrowed 'id' from BIGINT to
+// INTEGER. The older rows store 4'294'967'297 and 4'294'967'298, which cast
+// to 1 and 2, and the merge returns the older row of key 2.
+TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadKeyFilterCasts) {
+  const std::unordered_map<int64_t, Schema> schemas{
+      {0,
+       {.rowType = ROW({"id", "value"}, BIGINT()),
+        .fieldIds = {field(1), field(2)}}},
+      {1,
+       {.rowType = ROW({{"id", INTEGER()}, {"value", BIGINT()}}),
+        .fieldIds = {field(1), field(2)}}},
+  };
+  const auto older = makeIdValues({4'294'967'297, 4'294'967'298}, {10, 20});
+  const auto newer = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int32_t>({2}), makeFlatVector<int64_t>({21})});
+  const auto expected = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int32_t>({2}), makeFlatVector<int64_t>({20})});
+  const auto plan = makeScanPlan(
+      schemas.at(1).rowType,
+      makeTableHandle(
+          schemas.at(1),
+          PaimonTableType::kPrimaryKey,
+          /*primaryKeys=*/{"id"},
+          /*options=*/{},
+          makeRangeFilter("id", 2, 2),
+          schemas));
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(2);
+    // The older rows have the larger sequence numbers.
+    auto olderFile = writePrimaryKeyFile(
+        files[0]->getPath(),
+        older,
+        {2, 3},
+        format,
+        /*rowKinds=*/{},
+        {.fieldIds = schemas.at(0).fieldIds});
+    olderFile.schemaId = 0;
+    const auto newerFile = writePrimaryKeyFile(
+        files[1]->getPath(),
+        newer,
+        {1},
+        format,
+        /*rowKinds=*/{},
+        {.fieldIds = schemas.at(1).fieldIds});
+    exec::test::AssertQueryBuilder(plan)
+        .split(makePaimonSplit(
+            {olderFile, newerFile},
+            PaimonTableType::kPrimaryKey,
+            /*rawConvertible=*/false))
+        .assertResults({expected});
   }
 }
 
@@ -7058,8 +7133,8 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadFilters) {
   }
 }
 
-// A dynamic filter applies to merged rows, also when it is on the primary key:
-// the merge reads apply only the filters of the table handle.
+// A dynamic filter on a primary key that arrives before the merge applies to
+// the merge reads, and one on another column applies to the merged rows.
 TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadDynamicFilter) {
   const auto rowType = ROW({"id", "value"}, BIGINT());
   const auto older = makeIdValues({1, 2, 3}, {10, 20, 30});
@@ -7069,6 +7144,9 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadDynamicFilter) {
     column_index_t channel;
     std::shared_ptr<const common::Filter> filter;
     RowVectorPtr expected;
+    // Merge reads of files that their statistics rule out, and files that the
+    // merge picks no row of, which the scan does not read again.
+    int64_t numSkippedReads;
 
     std::string debugString() const {
       return fmt::format("channel {}, {}", channel, filter->toString());
@@ -7076,12 +7154,20 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadDynamicFilter) {
   };
   // The merged rows are (1, 11), (2, 21) and (3, 30).
   const std::vector<TestParam> testSettings{
+      // The merge picks no row of the older file.
       {0,
        std::make_shared<common::BigintRange>(2, 2, false),
-       makeIdValues({2}, {21})},
+       makeIdValues({2}, {21}),
+       1},
+      // The newer file has ids 1 and 2 only.
+      {0,
+       std::make_shared<common::BigintRange>(3, 3, false),
+       makeIdValues({3}, {30}),
+       2},
       {1,
        std::make_shared<common::BigintRange>(0, 20, false),
-       makeIdValues({1}, {11})},
+       makeIdValues({1}, {11}),
+       0},
   };
   for (auto format : fileFormats()) {
     SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
@@ -7097,6 +7183,9 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadDynamicFilter) {
       source.addDynamicFilter(testData.channel, testData.filter->clone());
       ASSERT_TRUE(
           exec::test::assertEqualResults({testData.expected}, readAll(source)));
+      EXPECT_EQ(
+          sumStat(source.getRuntimeStats(), dwio::common::kSkippedSplits),
+          testData.numSkippedReads);
     }
   }
 }
@@ -7162,8 +7251,7 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadDeletionVector) {
 // positions of the rows they read, past a stripe or row group the filter
 // skips. Key 5 is deleted from the older file. Key 6 returns its older row if
 // the newer one is deleted. The batch Nimble reader returns no file positions,
-// so it keeps the rows of a file that has a deletion vector, and filters those
-// of a file without one if the merge does not select rows by position.
+// so the merge reads that use it apply no filter.
 TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadKeyFiltersDeletionVector) {
   registerBatchNimbleReader();
   const auto rowType = ROW({"id", "value"}, BIGINT());
