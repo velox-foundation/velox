@@ -11,6 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+add_executable(velox_key_string_benchmark KeyStringBenchmark.cpp)
+
+target_link_libraries(
+  velox_key_string_benchmark
+  velox_key_encoder
+  velox_memory
+  Folly::folly
+  Folly::follybenchmark
+)
+
 add_executable(velox_row_serializer_benchmark RowSerializerBenchmark.cpp)
 
 target_link_libraries(
