@@ -79,3 +79,16 @@ target_link_libraries(
   velox_memory
   velox_vector_test_lib
 )
+
+add_executable(velox_example_par_do_function ParDoFunction.cpp)
+target_link_libraries(
+  velox_example_par_do_function
+  velox_type
+  velox_vector
+  velox_exec
+  velox_exec_test_lib
+  velox_expression
+  velox_memory
+  velox_parse_expression
+  velox_vector_test_lib
+)
