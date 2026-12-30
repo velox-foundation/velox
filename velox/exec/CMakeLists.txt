@@ -223,6 +223,7 @@ velox_add_library(
   OutputTransportRegistry.h
   ParDo.h
   ParDoRewrite.h
+  ParDoSimpleFunction.h
   ParallelProject.h
   PartitionFunction.h
   PartitionedOutput.h
