@@ -834,6 +834,63 @@ TEST_P(IndexLookupJoinTest, nullKeys) {
       /*maxDrivers=*/1);
 }
 
+// Verifies a join filter on a lookup column that drops some matches of a probe
+// batch with NULL keys. Each non-NULL probe key matches two table rows and the
+// filter keeps one of them.
+TEST_P(IndexLookupJoinTest, nullKeysWithFilter) {
+  const auto u0 = makeFlatVector<int64_t>({0, 0, 1, 1});
+  const auto u3 = makeFlatVector<int64_t>({0, 1, 2, 3});
+  const auto u5 = makeFlatVector<std::string>({"a", "b", "c", "d"});
+  createDuckDbTable(
+      "u",
+      {makeRowVector(
+          {"u0", "u1", "u2", "u3", "u4", "u5"}, {u0, u0, u0, u3, u3, u5})});
+  const auto indexTable = TestIndexTable::create(
+      /*numEqualJoinKeys=*/3,
+      makeRowVector({"u0", "u1", "u2"}, {u0, u0, u0}),
+      makeRowVector({"u3", "u4", "u5"}, {u3, u3, u5}),
+      *pool());
+
+  const auto t1 = makeFlatVector<int64_t>({0, 0, 1, 1});
+  const std::vector<RowVectorPtr> probeVectors{makeRowVector(
+      {"t0", "t1", "t2", "t3", "t4", "t5"},
+      {makeNullableFlatVector<int64_t>({0, std::nullopt, 1, std::nullopt}),
+       t1,
+       t1,
+       makeFlatVector<int64_t>({0, 1, 2, 3}),
+       makeArrayVector<int64_t>({{0}, {1}, {2}, {3}}),
+       makeFlatVector<std::string>({"a", "b", "c", "d"})})};
+  const auto probeFiles = createProbeFiles(probeVectors);
+  createDuckDbTable("t", probeVectors);
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto indexScanNode = makeIndexScanNode(
+      planNodeIdGenerator,
+      makeIndexTableHandle(
+          indexTable, GetParam().asyncLookup, GetParam().needsIndexSplit),
+      makeScanOutputType({"u0", "u1", "u2", "u3"}),
+      makeIndexColumnHandles({"u0", "u1", "u2", "u3"}));
+  const auto plan = makeLookupPlan(
+      planNodeIdGenerator,
+      indexScanNode,
+      {"t0", "t1", "t2"},
+      {"u0", "u1", "u2"},
+      {},
+      "u3 % 2 = 0",
+      /*hasMarker=*/false,
+      core::JoinType::kInner,
+      {"t3", "u3"});
+  runLookupQuery(
+      plan,
+      probeFiles,
+      GetParam().serialExecution,
+      GetParam().serialExecution,
+      32,
+      GetParam().numPrefetches,
+      GetParam().needsIndexSplit,
+      "SELECT t.c3, u.c3 FROM t, u WHERE t.c0 = u.c0 AND t.c1 = u.c1 AND t.c2 = u.c2 AND u.c3 % 2 = 0");
+}
+
 TEST_P(IndexLookupJoinTest, joinFuzzer) {
   IndexTableData tableData;
   generateIndexTableData({1024, 1, 1}, tableData, pool_);
