@@ -24,11 +24,13 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "velox/buffer/BufferPool.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/caching/FileHandle.h"
+#include "velox/common/file/Region.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/time/CpuWallTimer.h"
 #include "velox/dwio/nimble/common/Buffer.h"
@@ -480,6 +482,14 @@ class NimbleIndexProjector {
   /// be called while a request loads stripes.
   void setVerifyStreamChecksums(bool verifyStreamChecksums);
 
+  /// Opts into caching small groups of projected streams instead of whole
+  /// stripes. Use for stable, narrow projections. Changing the projected
+  /// columns may cache overlapping bytes at different offsets. The cache must
+  /// support different lengths at the same offset. Set before the first read.
+  void setCacheProjectedStreams(bool enabled) {
+    cacheProjectedStreams_ = enabled;
+  }
+
  private:
   // Applies a synchronous counter or timing update under the TSan guard.
   template <typename Update>
@@ -775,10 +785,9 @@ class NimbleIndexProjector {
   // at least one stripe. 0 takes every remaining stripe.
   size_t stripeBatchEnd(size_t beginOffset, uint64_t maxLoadBytes) const;
 
-  // Starts a load group for the stripe at 'stripeOffset' in the file, which
-  // spans 'stripeSize' bytes when DataInput is cached, and enqueues each of
-  // 'streams' that holds bytes, recording its enqueue index at the same
-  // position in 'dataInputIndices'.
+  // Enqueues present streams, retaining their projected positions in
+  // 'dataInputIndices'. Cached reads group the stripe at 'stripeOffset' as a
+  // whole unless the caller opts into smaller projected groups.
   void enqueueStripeStreams(
       uint64_t stripeOffset,
       uint64_t stripeSize,
@@ -856,6 +865,7 @@ class NimbleIndexProjector {
       streams.clear();
       presentIndices.clear();
       canonicalIndices.clear();
+      canonicalEnqueueToProjectedIndex.clear();
     }
 
     // Indexed by projected stream index; absent streams have empty views.
@@ -866,6 +876,9 @@ class NimbleIndexProjector {
     // Canonical projected index for each present stream. Populated only when
     // canonical streams are resolved.
     std::vector<std::optional<size_t>> canonicalIndices;
+    // Map stripe-local enqueue indices back to projected positions only when
+    // resolving a duplicate. A co-loaded key may leave a gap in the indices.
+    std::vector<size_t> canonicalEnqueueToProjectedIndex;
   };
 
   // Collects loaded stream views for one stripe. Optionally resolves source
@@ -929,6 +942,8 @@ class NimbleIndexProjector {
   // the cluster index stores its key chunks in stripes, as key streams that a
   // load can read with its stripe streams.
   const bool coLoadKeyStreams_{false};
+  // Keep whole-stripe caching unless the caller selects narrow groups.
+  bool cacheProjectedStreams_{false};
 
   const std::shared_ptr<const NimbleTypeProjection> projection_;
   // True when every emitted slice must preserve a native HFM batch boundary,
@@ -1004,6 +1019,10 @@ class NimbleIndexProjector {
     // projected streams. assignCoLoadedStreams() then turns it into the offsets
     // of the planned stripes and drops the key streams.
     std::vector<std::optional<uint32_t>> dataInputIndices;
+
+    // Reuse sorting and grouping buffers across stripes and point lookups.
+    std::vector<std::pair<size_t, velox::common::Region>> projectedRegions;
+    std::vector<velox::common::Region> mergedGroups;
     // Stripes whose projected streams coLoadStripes() loaded before planning
     // them, ascending. assignCoLoadedStreams() clears it once it has pointed
     // dataInputIndices at the streams of the planned stripes.

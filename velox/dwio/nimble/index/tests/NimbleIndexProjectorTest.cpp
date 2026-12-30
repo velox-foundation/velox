@@ -63,6 +63,7 @@
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/FileProperties.h"
 #include "velox/dwio/nimble/tablet/FilePropertiesGenerated.h"
+#include "velox/dwio/nimble/tablet/FooterGenerated.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 #include "velox/dwio/nimble/tablet/TabletWriter.h"
@@ -5169,6 +5170,317 @@ TEST_P(NimbleIndexProjectorTest, deduplicatedProjectedStreamsReadOnce) {
   expectVectorRows(
       deserializeProjectedSlice(*projector, result.responses[0].slices[0]),
       expected);
+}
+
+TEST_P(NimbleIndexProjectorTest, projectedGroupRejectsStripePastFileEnd) {
+  const auto batches = makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/1);
+  WriterOptions options;
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = index::KeyStreamLayout::kPartition;
+  writeBatches(batches, std::move(options));
+
+  // Keep the projected stream intact but declare the stripe one byte past EOF.
+  const auto section = openSinkTablet()->stripesMetadata();
+  ASSERT_TRUE(section.has_value());
+  ASSERT_EQ(section->compressionType(), CompressionType::Uncompressed);
+  const auto* stripes = flatbuffers::GetRoot<serialization::Stripes>(
+      sinkData_.data() + section->offset());
+  auto* sizes = const_cast<flatbuffers::Vector<uint32_t>*>(stripes->sizes());
+  ASSERT_EQ(sizes->size(), 1);
+  sizes->Mutate(0, sinkData_.size() - stripes->offsets()->Get(0) + 1);
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  auto projector = createProjectorWithFileHandle(
+      subfields,
+      makeFileHandle(),
+      /*setDataIoStats=*/true,
+      /*setMetadataIoStats=*/true,
+      /*setIndexIoStats=*/true,
+      /*cacheData=*/true);
+  projector->setCacheProjectedStreams(true);
+  const auto request =
+      index::IndexLookup::LookupRequest::rangeScan({makeRangeLookup(
+          batches.front()->rowType(), {"key"}, 0, 2 * kEvenKeyBatchRows)});
+  NIMBLE_ASSERT_FILE_THROW(
+      projectRows(*projector, *request, {}),
+      "Stripe extends past the end of the file");
+  EXPECT_EQ(dataIoStats_->read().count(), 0);
+}
+
+TEST_P(NimbleIndexProjectorTest, cachedPrefixAndFullStripeShareOffset) {
+  const auto batches = makeEvenKeyBatches(*vectorMaker_, /*numBatches=*/1);
+  const auto& batch = batches.front();
+
+  // Keep the index key chunks outside the stripe so a projected column starts
+  // at the stripe's cache key.
+  WriterOptions options;
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = index::KeyStreamLayout::kPartition;
+  options.enableStreamChecksums = true;
+  writeBatches(batches, std::move(options));
+
+  const auto tablet = openSinkTablet();
+  const auto stripe = tablet->stripeIdentifier(0);
+  const auto section = tablet->loadOptionalSection(std::string{kSchemaSection});
+  ASSERT_TRUE(section.has_value());
+  const auto schema =
+      SchemaDeserializer::deserialize(section->content().data());
+  const auto streamId = [&](size_t column) {
+    return schema->asRow()
+        .childAt(column)
+        ->asScalar()
+        .scalarDescriptor()
+        .offset();
+  };
+  const auto first = tablet->streamOffset(stripe, streamId(0)) == 0 ? 0 : 1;
+  ASSERT_EQ(tablet->streamOffset(stripe, streamId(first)), 0);
+  const auto trailerSize = tablet->properties().streamTrailerLayout().size();
+  const auto prefixSize =
+      tablet->streamSize(stripe, streamId(first)) + trailerSize;
+  const auto stripeSize = tablet->stripeSize(0);
+  ASSERT_LT(prefixSize * 5, stripeSize * 4);
+  ASSERT_EQ(
+      prefixSize + tablet->streamSize(stripe, streamId(1 - first)) +
+          trailerSize,
+      stripeSize);
+
+  const auto prefix = vectorMaker_->rowVector(
+      {batch->rowType()->nameOf(first)}, {batch->childAt(first)});
+  const auto fileHandle = makeFileHandle();
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(batch->rowType(), {"key"}, 0, 2 * kEvenKeyBatchRows)});
+  const auto check = [&](const RowVectorPtr& expected,
+                         bool hit,
+                         bool narrow = true) {
+    SCOPED_TRACE(expected->type()->toString());
+    std::vector<Subfield> subfields;
+    for (const auto& name : expected->rowType()->names()) {
+      subfields.emplace_back(name);
+    }
+    auto projector = createProjectorWithFileHandle(
+        subfields,
+        fileHandle,
+        /*setDataIoStats=*/true,
+        /*setMetadataIoStats=*/true,
+        /*setIndexIoStats=*/true,
+        /*cacheData=*/true,
+        /*verifyStreamChecksums=*/true);
+    if (narrow) {
+      projector->setCacheProjectedStreams(true);
+    }
+    const auto rows = projectRows(*projector, *request, {});
+    velox::test::assertEqualVectors(expected, rows.values);
+    const auto bytes = narrow && expected == prefix ? prefixSize : stripeSize;
+    EXPECT_EQ(dataIoStats_->read().count(), hit ? 0 : 1);
+    EXPECT_EQ(dataIoStats_->ramHit().sum(), hit ? bytes : 0);
+    io::IoStatistics probeStats;
+    const auto entry = blockCache_->find(
+        fileHandle.uuid.id(), tablet->stripeOffset(0), probeStats);
+    ASSERT_FALSE(entry.empty());
+    EXPECT_EQ(entry.size(), hit ? stripeSize : bytes);
+  };
+
+  // Without opt-in even a one-column projection fills the whole stripe.
+  check(prefix, /*hit=*/false, /*narrow=*/false);
+  check(batch, /*hit=*/true, /*narrow=*/false);
+  dataCache()->clear();
+
+  // Replace a short entry on a wider miss, but reuse a long entry as a prefix.
+  check(prefix, /*hit=*/false);
+  check(batch, /*hit=*/false);
+  check(batch, /*hit=*/true);
+  dataCache()->clear();
+  check(batch, /*hit=*/false);
+  check(prefix, /*hit=*/true);
+}
+
+TEST_P(NimbleIndexProjectorTest, fragmentedProjectionUsesWholeStripe) {
+  constexpr vector_size_t kRows{64};
+  const auto column = [&](int64_t scale) {
+    return vectorMaker_->flatVector<int64_t>(
+        kRows, [scale](auto row) { return row * scale; });
+  };
+  const auto batch = vectorMaker_->rowVector(
+      {"key", "a", "b", "c", "d", "e"},
+      {column(1), column(2), column(3), column(4), column(5), column(6)});
+  WriterOptions options;
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = index::KeyStreamLayout::kPartition;
+  writeBatches({batch}, std::move(options));
+  const auto tablet = openSinkTablet();
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(batch->rowType(), {"key"}, 0, kRows)});
+
+  auto tempFile = velox::common::testutil::TempFilePath::create();
+  {
+    velox::LocalWriteFile file(
+        tempFile->getPath(),
+        /*shouldCreateParentDirectories=*/false,
+        /*shouldThrowOnFileAlreadyExists=*/false);
+    file.append(sinkData_);
+    file.close();
+  }
+  for (bool buffered : {true, false}) {
+    SCOPED_TRACE(buffered);
+    auto file = std::make_shared<velox::LocalReadFile>(
+        tempFile->getPath(),
+        /*executor=*/nullptr,
+        buffered,
+        /*useIoUring=*/false);
+    const auto handle = makeFileHandle(file, file->getName());
+
+    // Three disjoint groups cost three lookups. Even two groups can miss
+    // on the same page and issue overlapping direct reads.
+    std::vector<std::string> names{"key", "b"};
+    if (buffered) {
+      names.emplace_back("d");
+    }
+    std::vector<Subfield> fields;
+    std::vector<VectorPtr> children;
+    for (const auto& name : names) {
+      fields.emplace_back(name);
+      children.push_back(batch->childAt(name));
+    }
+    dataCache()->clear();
+    auto projector = createProjectorWithFileHandle(
+        fields,
+        handle,
+        /*setDataIoStats=*/true,
+        /*setMetadataIoStats=*/true,
+        /*setIndexIoStats=*/true,
+        /*cacheData=*/true);
+    projector->setCacheProjectedStreams(true);
+    const auto rows = projectRows(*projector, *request, {});
+    velox::test::assertEqualVectors(
+        vectorMaker_->rowVector(names, children), rows.values);
+    EXPECT_EQ(dataIoStats_->read().count(), 1);
+    io::IoStatistics stats;
+    auto entry =
+        blockCache_->find(handle.uuid.id(), tablet->stripeOffset(0), stats);
+    ASSERT_FALSE(entry.empty());
+    EXPECT_EQ(entry.size(), tablet->stripeSize(0));
+  }
+}
+
+TEST_P(NimbleIndexProjectorTest, narrowCachedProjectionOutOfOrderDuplicates) {
+  constexpr vector_size_t kNumRows{512};
+  const auto keys =
+      vectorMaker_->flatVector<int64_t>(kNumRows, [](auto row) { return row; });
+  const auto first = vectorMaker_->flatVector<int32_t>(
+      kNumRows, [](auto row) { return row * 3 + 1; });
+  const auto second = vectorMaker_->flatVector<int32_t>(
+      kNumRows, [](auto row) { return row * 7 + 5; });
+  constexpr size_t kPayloadSize{100};
+  const auto payload = vectorMaker_->flatVector<std::string>(
+      kNumRows,
+      [&](auto row) { return fmt::format("{:0{}}", row, kPayloadSize); });
+  const auto padding = vectorMaker_->flatVector<std::string>(
+      kNumRows,
+      [&](auto row) { return fmt::format("{:x>{}}", row, kPayloadSize); });
+  const auto batch = vectorMaker_->rowVector(
+      {"key",
+       "first",
+       "second",
+       "firstCopy",
+       "secondCopy",
+       "firstAgain",
+       "payload",
+       "payloadCopy",
+       "padding"},
+      {keys, first, second, first, second, first, payload, payload, padding});
+
+  // Use deterministic encodings so copies share physical extents.
+  WriterOptions options;
+  options.encodingSelectionPolicyCreator =
+      [factory = ManualEncodingSelectionPolicyFactory{
+           {{EncodingType::Trivial, 1.0f}},
+           /*compressionOptions=*/std::nullopt}](DataType dataType) {
+        return factory.createPolicy(dataType);
+      };
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = GetParam().keyStreamLayout;
+  options.enableStreamDeduplication = true;
+  options.enableStreamChecksums = true;
+  writeBatches({batch}, std::move(options));
+
+  const auto tablet = openSinkTablet();
+  const auto section = tablet->loadOptionalSection(std::string{kSchemaSection});
+  ASSERT_TRUE(section.has_value());
+  const auto schema =
+      SchemaDeserializer::deserialize(section->content().data());
+  const auto stripe = tablet->stripeIdentifier(0);
+  const auto offset = [&](const std::string& name) {
+    const auto& column =
+        schema->asRow().childAt(batch->rowType()->getChildIdx(name));
+    return tablet->streamOffset(
+        stripe, column->asScalar().scalarDescriptor().offset());
+  };
+  ASSERT_NE(offset("first"), offset("second"));
+  ASSERT_EQ(offset("first"), offset("firstCopy"));
+  ASSERT_EQ(offset("first"), offset("firstAgain"));
+  ASSERT_EQ(offset("second"), offset("secondCopy"));
+  const auto threshold = tablet->stripeSize(0) * 4 / 5;
+  const auto fileHandle = makeFileHandle();
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(batch->rowType(), {"key"}, 0, kNumRows)});
+  const auto check = [&](const std::vector<std::string>& names,
+                         bool coLoadKeyStreams) {
+    SCOPED_TRACE(::testing::PrintToString(names));
+    std::vector<Subfield> subfields;
+    std::vector<VectorPtr> children;
+    for (const auto& name : names) {
+      subfields.emplace_back(name);
+      children.push_back(batch->childAt(name));
+    }
+    const auto expected = vectorMaker_->rowVector(names, children);
+    auto projector = createProjectorWithFileHandle(
+        subfields,
+        fileHandle,
+        /*setDataIoStats=*/true,
+        /*setMetadataIoStats=*/true,
+        /*setIndexIoStats=*/true,
+        /*cacheData=*/true,
+        /*verifyStreamChecksums=*/true,
+        coLoadKeyStreams);
+    projector->setCacheProjectedStreams(true);
+    const auto readsBefore = dataIoStats_->read().count();
+    const auto rows = projectRows(*projector, *request, {});
+    velox::test::assertEqualVectors(expected, rows.values);
+    EXPECT_LT(dataIoStats_->read().sum(), threshold);
+
+    const auto reads = dataIoStats_->read().count();
+    // The two adjacent integer streams and their aliases need one read.
+    if (!coLoadKeyStreams && names.size() == 4) {
+      EXPECT_EQ(reads - readsBefore, 1);
+    }
+    const auto hits = dataIoStats_->ramHit().sum();
+    const auto result = projector->projectStreams(*request, {});
+    EXPECT_EQ(dataIoStats_->read().count(), reads);
+    EXPECT_GT(dataIoStats_->ramHit().sum(), hits);
+    ASSERT_EQ(result.responses.size(), 1);
+    ASSERT_EQ(result.responses[0].slices.size(), 1);
+    expectVectorRows(
+        deserializeProjectedSlice(*projector, result.responses[0].slices[0]),
+        expected);
+    EXPECT_EQ(projector->loadStripeStreams(0, 1).size(), 1);
+  };
+
+  // Run the cold read before either adjacent extent has been cached.
+  check(
+      {"first", "second", "firstCopy", "secondCopy"},
+      /*coLoadKeyStreams=*/false);
+
+  // Project the later extent first, then two aliases of the earlier one.
+  if (offset("first") < offset("second")) {
+    check({"second", "firstCopy", "firstAgain"}, /*coLoadKeyStreams=*/true);
+  } else {
+    check({"first", "second", "secondCopy"}, /*coLoadKeyStreams=*/true);
+  }
+
+  // Counting the shared payload twice would put it above the 80% threshold.
+  ASSERT_GT(2 * kNumRows * kPayloadSize, threshold);
+  check({"payload", "payloadCopy"}, /*coLoadKeyStreams=*/false);
 }
 
 TEST_P(NimbleIndexProjectorTest, projectedNullableDataDeserializes) {

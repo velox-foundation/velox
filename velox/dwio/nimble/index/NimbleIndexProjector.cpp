@@ -36,6 +36,7 @@
 #include "velox/dwio/nimble/serializer/StreamDataWriter.h"
 #include "velox/dwio/nimble/serializer/StreamReader.h"
 #include "velox/dwio/nimble/serializer/StreamSlicer.h"
+#include "velox/dwio/nimble/tablet/IoAlignment.h"
 
 namespace facebook::nimble {
 
@@ -237,6 +238,30 @@ std::unique_ptr<DataInput> createDataInput(
   dataInputOptions.maxCoalesceDistance = options.maxCoalesceDistance();
   dataInputOptions.maxCoalesceBytes = options.maxCoalesceBytes();
   return std::make_unique<DirectDataInput>(fileHandle.file, dataInputOptions);
+}
+
+// Allow one run of values and a separate key stream. More groups multiply
+// cache probes, and even two misses can read the same aligned pages twice.
+// A single group can save cache space even when it reads the same pages.
+bool useProjectedGroups(
+    const velox::ReadFile& file,
+    velox::common::Region stripe,
+    std::span<const velox::common::Region> groups) {
+  if (groups.empty() || groups.size() > 2) {
+    return false;
+  }
+
+  // Require more than 20% savings to justify separate cache entries.
+  if (groups.size() == 1) {
+    return groups.front().length * 5 < stripe.length * 4;
+  }
+  const auto alignment = readAlignment(file);
+  const auto fileSize = file.size();
+  const auto readBytes = [&](velox::common::Region region) {
+    return alignedRegion(region, alignment, fileSize).length;
+  };
+  return (readBytes(groups[0]) + readBytes(groups[1])) * 5 <
+      readBytes(stripe) * 4;
 }
 
 void freeDataHandle(void* /*buf*/, void* userData) {
@@ -1986,6 +2011,82 @@ void NimbleIndexProjector::enqueueStripeStreams(
     std::span<const StripeGroup::StreamMetadata> streams,
     std::span<std::optional<uint32_t>> dataInputIndices) {
   NIMBLE_CHECK_EQ(dataInputIndices.size(), streams.size());
+  if (cacheProjectedStreams_ && dataInput_->cached()) {
+    const auto fileSize = file_->size();
+    NIMBLE_CHECK_FILE_LE(
+        stripeOffset, fileSize, "Stripe starts past the end of the file");
+    NIMBLE_CHECK_FILE_LE(
+        stripeSize,
+        fileSize - stripeOffset,
+        "Stripe extends past the end of the file");
+    auto& projectedRegions = ctx_.projectedRegions;
+    projectedRegions.clear();
+    projectedRegions.reserve(streams.size());
+    for (size_t streamIndex = 0; streamIndex < streams.size(); ++streamIndex) {
+      const auto& stream = streams[streamIndex];
+      if (stream.size == 0) {
+        continue;
+      }
+      const uint64_t length = uint64_t{stream.size} + streamTrailerSize_;
+      NIMBLE_CHECK_FILE_LE(
+          uint64_t{stream.offset} + length,
+          stripeSize,
+          "Projected stream extends beyond its stripe");
+      projectedRegions.emplace_back(
+          streamIndex,
+          velox::common::Region{stripeOffset + stream.offset, length});
+    }
+    std::sort(
+        projectedRegions.begin(),
+        projectedRegions.end(),
+        [](const auto& lhs, const auto& rhs) {
+          if (lhs.second.offset != rhs.second.offset) {
+            return lhs.second.offset < rhs.second.offset;
+          }
+          if (lhs.second.length != rhs.second.length) {
+            return lhs.second.length > rhs.second.length;
+          }
+          // Enqueue the first projected alias first, even in file order.
+          return lhs.first < rhs.first;
+        });
+
+    // Merge overlapping and adjacent extents. Aliases count once and adjacent
+    // misses share one aligned read. A projection starting inside a cached
+    // group can still miss because cache keys use the group's start offset.
+    auto& mergedGroups = ctx_.mergedGroups;
+    mergedGroups.clear();
+    mergedGroups.reserve(projectedRegions.size());
+    for (const auto& [_, region] : projectedRegions) {
+      const uint64_t regionEnd = region.offset + region.length;
+      if (mergedGroups.empty() ||
+          region.offset >
+              mergedGroups.back().offset + mergedGroups.back().length) {
+        mergedGroups.push_back(region);
+      } else {
+        auto& back = mergedGroups.back();
+        const uint64_t mergedEnd =
+            std::max(back.offset + back.length, regionEnd);
+        back.length = mergedEnd - back.offset;
+      }
+    }
+    if (useProjectedGroups(*file_, {stripeOffset, stripeSize}, mergedGroups)) {
+      size_t groupIndex{0};
+      bool groupStarted{false};
+      for (const auto& [streamIndex, region] : projectedRegions) {
+        while (region.offset >= mergedGroups[groupIndex].offset +
+                   mergedGroups[groupIndex].length) {
+          ++groupIndex;
+          groupStarted = false;
+        }
+        if (!groupStarted) {
+          dataInput_->startGroup(mergedGroups[groupIndex]);
+          groupStarted = true;
+        }
+        dataInputIndices[streamIndex] = dataInput_->enqueue(region);
+      }
+      return;
+    }
+  }
   if (dataInput_->cached()) {
     dataInput_->startGroup(velox::common::Region{stripeOffset, stripeSize});
   } else {
@@ -2416,6 +2517,7 @@ NimbleIndexProjector::collectStripeStreamViews(
   auto& loadedStreams = ctx_.streamViewsScratch;
   loadedStreams.clear();
   loadedStreams.streams.assign(numProjectedStreams, {});
+  uint32_t firstEnqueue{0};
   if (resolveCanonicalStreams) {
     loadedStreams.presentIndices.reserve(ctx_.plan.numStreams[stripeOffset]);
     loadedStreams.canonicalIndices.resize(numProjectedStreams);
@@ -2430,7 +2532,6 @@ NimbleIndexProjector::collectStripeStreamViews(
   // plus a per-call state check, paid ~numProjectedStreams times per stripe.
   const auto bufferRefs = dataInput_->bufferRefs();
 
-  uint32_t streamEnqueueBase{0};
   const auto dataInputBase = stripeOffset * numProjectedStreams;
   for (size_t i = 0; i < numProjectedStreams; ++i) {
     if (projectedStreams[i].size == 0) {
@@ -2440,9 +2541,6 @@ NimbleIndexProjector::collectStripeStreamViews(
         ctx_.dataInputIndices[dataInputBase + i].has_value(),
         "Present projected stream must have an enqueued data input index");
     const auto enqueueIndex = *ctx_.dataInputIndices[dataInputBase + i];
-    if (loadedStreams.presentIndices.empty()) {
-      streamEnqueueBase = enqueueIndex;
-    }
     // Extract the three BufferRef fields to registers up front. Otherwise the
     // compiler is forced to re-load them across the intervening writes to
     // loadedStreams.presentIndices/streams (opaque calls like emplace_back
@@ -2464,26 +2562,38 @@ NimbleIndexProjector::collectStripeStreamViews(
     }
     loadedStreams.presentIndices.emplace_back(i);
 
-    size_t canonicalProjectedIndex = i;
-    if (bufCanonical != enqueueIndex) {
-      NIMBLE_CHECK_GE(
-          bufCanonical,
-          streamEnqueueBase,
-          "Duplicate stream must refer to the current stripe");
-      const auto canonicalIndexOffset = bufCanonical - streamEnqueueBase;
-      NIMBLE_CHECK_LT(
-          canonicalIndexOffset,
-          loadedStreams.presentIndices.size(),
-          "Duplicate stream must refer to an earlier stream in the stripe");
-      canonicalProjectedIndex =
-          loadedStreams.presentIndices[canonicalIndexOffset];
-    }
-    loadedStreams.canonicalIndices[i] = canonicalProjectedIndex;
-
-    if (canonicalProjectedIndex != i) {
-      loadedStreams.streams[i] = loadedStreams.streams[canonicalProjectedIndex];
+    if (bufCanonical == enqueueIndex) {
+      loadedStreams.canonicalIndices[i] = i;
       continue;
     }
+
+    // Build the inverse permutation only for stripes that share streams.
+    // Co-loading may leave one hole where the key stream was removed.
+    auto& positions = loadedStreams.canonicalEnqueueToProjectedIndex;
+    if (positions.empty()) {
+      const auto indices = std::span{ctx_.dataInputIndices}.subspan(
+          dataInputBase, numProjectedStreams);
+      firstEnqueue = enqueueIndex;
+      for (const auto& index : indices) {
+        firstEnqueue = std::min(firstEnqueue, index.value_or(firstEnqueue));
+      }
+      positions.assign(numProjectedStreams + 1, numProjectedStreams);
+      for (size_t j = 0; j < indices.size(); ++j) {
+        if (indices[j].has_value()) {
+          const auto position = *indices[j] - firstEnqueue;
+          NIMBLE_CHECK_LT(position, positions.size());
+          positions[position] = j;
+        }
+      }
+    }
+    NIMBLE_CHECK_GE(bufCanonical, firstEnqueue);
+    NIMBLE_CHECK_LT(bufCanonical - firstEnqueue, positions.size());
+    const auto canonical = positions[bufCanonical - firstEnqueue];
+    NIMBLE_CHECK_LT(canonical, i, "Expected an earlier projected alias");
+    NIMBLE_CHECK_EQ(projectedStreams[canonical].offset, streamLocation.offset);
+    NIMBLE_CHECK_EQ(projectedStreams[canonical].size, streamLocation.size);
+    loadedStreams.canonicalIndices[i] = canonical;
+    loadedStreams.streams[i] = loadedStreams.streams[canonical];
   }
   return loadedStreams;
 }
