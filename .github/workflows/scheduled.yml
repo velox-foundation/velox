@@ -189,6 +189,16 @@ jobs:
           git config --global --add safe.directory ${GITHUB_WORKSPACE}/velox
           git config --global --add safe.directory ${GITHUB_WORKSPACE}/velox_main
 
+      # The thrift compiler needs Folly's shared library from /usr/local/lib,
+      # which the loader of this image does not search.
+      # TODO: Remove this step once the image is rebuilt. Its Dockerfile now
+      # registers these directories.
+      - name: Register /usr/local with the loader
+        working-directory: ${{ github.workspace }}
+        run: |
+          printf '%s\n' /usr/local/lib /usr/local/lib64 > /etc/ld.so.conf.d/velox_deps.conf
+          ldconfig
+
       - name: Ensure Stash Dirs Exists
         working-directory: ${{ github.workspace }}
         run: |
@@ -593,6 +603,17 @@ jobs:
         if: ${{ steps.get-baseline.outputs.stash-hit != 'true' }}
         working-directory: ${{ github.workspace }}
         run: git config --global --add safe.directory ${GITHUB_WORKSPACE}/velox_main
+
+      # The thrift compiler needs Folly's shared library from /usr/local/lib,
+      # which the loader of this image does not search.
+      # TODO: Remove this step once the image is rebuilt. Its Dockerfile now
+      # registers these directories.
+      - name: Register /usr/local with the loader
+        if: ${{ steps.get-baseline.outputs.stash-hit != 'true' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          printf '%s\n' /usr/local/lib /usr/local/lib64 > /etc/ld.so.conf.d/velox_deps.conf
+          ldconfig
 
       - name: Ensure Stash Dirs Exists
         if: ${{ steps.get-baseline.outputs.stash-hit != 'true' }}

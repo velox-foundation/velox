@@ -243,7 +243,7 @@ jobs:
           # Strip ANSI escape sequences before grepping — the build uses
           # -fdiagnostics-color=always which embeds SGR and erase (ESC[K)
           # codes that prevent matching literal ': error:'.
-          BUILD_ERRORS=$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/build-output.log | grep -E ' (error|fatal error):' | head -50 || true)
+          BUILD_ERRORS=$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/build-output.log | grep -E ' (error|fatal error):|undefined reference to' | head -50 || true)
           if [[ -n $BUILD_ERRORS ]]; then
             {
               echo 'build-failure-details<<EOF'
@@ -1019,7 +1019,7 @@ jobs:
           # Strip ANSI escape sequences before grepping — the build uses
           # -fdiagnostics-color=always which embeds SGR and erase (ESC[K)
           # codes that prevent matching literal ': error:'.
-          BUILD_ERRORS=$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/build-output.log | grep -E ' (error|fatal error):' | head -50 || true)
+          BUILD_ERRORS=$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/build-output.log | grep -E ' (error|fatal error):|undefined reference to' | head -50 || true)
           if [[ -n $BUILD_ERRORS ]]; then
             {
               echo 'build-failure-details<<EOF'
@@ -1161,6 +1161,16 @@ jobs:
         # Usually actions/checkout does this but as we run in a container
         # it doesn't work
         run: git config --global --add safe.directory ${GITHUB_WORKSPACE}
+
+      # The thrift compiler needs Folly's shared library from /usr/local/lib,
+      # which the loader of this image does not search.
+      # TODO: Remove this step once the image is rebuilt. Its Dockerfile now
+      # registers these directories.
+      - name: Register /usr/local with the loader
+        working-directory: ${{ github.workspace }}
+        run: |
+          printf '%s\n' /usr/local/lib /usr/local/lib64 > /etc/ld.so.conf.d/velox_deps.conf
+          ldconfig
 
       - name: Install Dependencies
         env:
@@ -1393,7 +1403,7 @@ jobs:
         id: build-errors
         if: failure() && steps.build.outcome == 'failure'
         run: |
-          BUILD_ERRORS=$(grep -E '^.*:(error|fatal error):' /tmp/build-output.log | head -50 || true)
+          BUILD_ERRORS=$(grep -E '^.*:(error|fatal error):|undefined reference to' /tmp/build-output.log | head -50 || true)
           if [[ -n $BUILD_ERRORS ]]; then
             {
               echo 'build-failure-details<<EOF'
