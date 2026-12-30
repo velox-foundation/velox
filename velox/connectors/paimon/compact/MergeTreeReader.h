@@ -45,6 +45,8 @@ namespace facebook::velox::connector::paimon::compact {
 /// unless 'dropDelete', as Paimon Java's DropDeleteReader drops them.
 ///
 /// Reads one section at a time, and the files of a section all at once.
+/// Compares and returns timestamps with all their digits, whatever precision
+/// the session reads them with.
 class MergeTreeReader {
  public:
   /// 'tableHandle' is the handle of a primary-key table, without filters or

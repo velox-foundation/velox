@@ -229,7 +229,11 @@ bool MergeTreeReader::openSection() {
           /*infoColumns=*/{},
           /*specialColumns=*/{},
           /*disableStatsBasedFilterReorder=*/false,
-          connectorQueryCtx_->memoryPool()));
+          connectorQueryCtx_->memoryPool()),
+      // Merges must tell apart keys that differ below the precision of the
+      // session, and the rewritten files must keep every digit of their
+      // timestamps.
+      TimestampPrecision::kNanoseconds);
   reader_->initialize(/*randomSkip=*/nullptr, /*remainingFilterColumns=*/{});
   reader_->prepareSplit(/*metadataFilter=*/nullptr, runtimeStats_);
   return true;

@@ -101,7 +101,8 @@ class PaimonFieldMergeSplitReaderTest : public PaimonMergeReaderTestBase {
         std::make_shared<IoStats>(),
         &fileHandleFactory_,
         /*executor=*/nullptr,
-        scanSpec);
+        scanSpec,
+        /*timestampPrecision=*/std::nullopt);
     reader.initialize(/*randomSkip=*/nullptr, /*remainingFilterColumns=*/{});
     dwio::common::RuntimeStats runtimeStats;
     reader.prepareSplit(/*metadataFilter=*/nullptr, runtimeStats);

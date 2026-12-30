@@ -31,7 +31,8 @@ namespace facebook::velox::connector::paimon::compact {
 /// Reads the rows of the data files of a bucket of an append-only table that a
 /// compaction rewrites, in the order of the files, as Paimon Java's
 /// RawFileSplitRead reads them for its compactions. Leaves out the rows that
-/// the deletion files of the files delete.
+/// the deletion files of the files delete. Returns timestamps with all their
+/// digits, whatever precision the session reads them with.
 class AppendFileReader {
  public:
   /// 'tableHandle' is the handle of an append-only table, whose filters the

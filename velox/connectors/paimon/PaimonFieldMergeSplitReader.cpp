@@ -126,7 +126,8 @@ PaimonFieldMergeSplitReader::PaimonFieldMergeSplitReader(
     const std::shared_ptr<IoStats>& ioStats,
     FileHandleFactory* fileHandleFactory,
     folly::Executor* executor,
-    const std::shared_ptr<common::ScanSpec>& scanSpec)
+    const std::shared_ptr<common::ScanSpec>& scanSpec,
+    std::optional<TimestampPrecision> timestampPrecision)
     : PaimonSplitReader(
           paimonSplit,
           tableHandle,
@@ -139,7 +140,8 @@ PaimonFieldMergeSplitReader::PaimonFieldMergeSplitReader(
           ioStats,
           fileHandleFactory,
           executor,
-          scanSpec),
+          scanSpec,
+          timestampPrecision),
       paimonSplit_(std::move(paimonSplit)),
       valueColumns_(makeValueColumns(
           *scanSpec,

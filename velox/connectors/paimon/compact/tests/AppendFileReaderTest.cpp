@@ -235,6 +235,21 @@ TEST_F(AppendFileReaderTest, partitionColumns) {
   velox::test::assertEqualVectors(rows, batches[0]);
 }
 
+// Returns timestamps with all their digits, whatever precision the session
+// reads them with: milliseconds here, the default.
+TEST_F(AppendFileReaderTest, timestamps) {
+  const auto rows = makeRowVector(
+      {"ts"},
+      {makeFlatVector<Timestamp>(
+          {Timestamp(1, 123'456'789), Timestamp(2, 1'000)})});
+  const auto batches = read(
+      makeAppendTableHandle(rows->rowType()),
+      {writeFile(rows)},
+      /*batchSize=*/10);
+  ASSERT_EQ(batches.size(), 1);
+  velox::test::assertEqualVectors(rows, batches[0]);
+}
+
 // Reads a file that was written before the table changed its schema in the
 // current one: casts the columns whose types changed, and reads the columns
 // that the file lacks as null.

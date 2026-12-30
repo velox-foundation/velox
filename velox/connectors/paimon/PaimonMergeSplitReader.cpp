@@ -206,7 +206,8 @@ PaimonMergeSplitReader::PaimonMergeSplitReader(
           ioStats,
           fileHandleFactory,
           executor,
-          scanSpec),
+          scanSpec,
+          /*timestampPrecision=*/std::nullopt),
       paimonSplit_(std::move(paimonSplit)) {}
 
 uint64_t PaimonMergeSplitReader::next(uint64_t size, VectorPtr& output) {

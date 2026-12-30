@@ -86,7 +86,9 @@ AppendFileReader::AppendFileReader(
           /*infoColumns=*/{},
           /*specialColumns=*/{},
           /*disableStatsBasedFilterReorder=*/false,
-          pool_));
+          pool_),
+      // The rewritten files must keep every digit of their timestamps.
+      TimestampPrecision::kNanoseconds);
   reader_->initialize(/*randomSkip=*/nullptr, /*remainingFilterColumns=*/{});
   reader_->prepareSplit(/*metadataFilter=*/nullptr, runtimeStats_);
 }

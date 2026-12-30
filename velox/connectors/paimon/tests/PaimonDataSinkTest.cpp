@@ -975,7 +975,8 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
 
   // Reads the rows of the data file 'path' of 'format' as the columns
   // 'rowType', which the reader matches with the columns of the file by their
-  // field IDs 'fieldIds'.
+  // field IDs 'fieldIds'. Reads timestamps with all their digits rather than
+  // the default milliseconds.
   RowVectorPtr readDataFile(
       const std::string& path,
       dwio::common::FileFormat format,
@@ -990,6 +991,8 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
             .build();
     return exec::test::AssertQueryBuilder(
                scanPlan(/*schemaId=*/3, rowType, fieldIds))
+        .connectorSessionProperty(
+            kPaimonConnectorId, PaimonConfig::kReadTimestampUnitSession, "9")
         .split(split)
         .copyResults(pool());
   }
@@ -2180,6 +2183,63 @@ TEST_F(PaimonDataSinkTest, appendCompaction) {
   }
 }
 
+// Compactions of append-only tables rewrite timestamps with all their digits,
+// whatever precision the session reads them with. The second write compacts
+// the file of the first write and its own file into one file.
+TEST_F(PaimonDataSinkTest, appendCompactionTimestamps) {
+  const auto rowType =
+      ROW({{"id", BIGINT()}, {"ts6", TIMESTAMP()}, {"ts9", TIMESTAMP()}});
+  const auto makeTableHandle =
+      [&](std::unordered_map<std::string, std::string> options,
+          PaimonWriteRestore::Bucket bucket) {
+        options.insert({{"bucket", "1"}, {"bucket-key", "id"}});
+        return makeHandle({
+            .rowType = rowType,
+            .timestampPrecisions = {{"ts6", 6}, {"ts9", 9}},
+            .options = std::move(options),
+            .restore =
+                std::make_shared<RecordingWriteRestore>(std::move(bucket)),
+        });
+      };
+  const auto existingFiles =
+      write(
+          makeTableHandle({{"write-only", "true"}}, {}),
+          {makeRowVector(
+              rowType->names(),
+              {makeFlatVector<int64_t>({0}),
+               makeFlatVector<Timestamp>({Timestamp(1, 123'456'000)}),
+               makeFlatVector<Timestamp>({Timestamp(1, 123'456'789)})})})
+          .messages.at(0)
+          .dataIncrement.newFiles;
+  const auto written = write(
+      makeTableHandle(
+          {{"compaction.min.file-num", "2"}},
+          {.totalBuckets = 1,
+           .maxSequenceNumber = 0,
+           .dataFiles = existingFiles}),
+      {makeRowVector(
+          rowType->names(),
+          {makeFlatVector<int64_t>({1}),
+           makeFlatVector<Timestamp>({Timestamp(-1, 999'999'000)}),
+           makeFlatVector<Timestamp>({Timestamp(-1, 999'999'999)})})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& compacted = written.messages[0].compactIncrement.filesToAdd;
+  ASSERT_EQ(compacted.size(), 1);
+  velox::test::assertEqualVectors(
+      makeRowVector(
+          rowType->names(),
+          {makeFlatVector<int64_t>({0, 1}),
+           makeFlatVector<Timestamp>(
+               {Timestamp(1, 123'456'000), Timestamp(-1, 999'999'000)}),
+           makeFlatVector<Timestamp>(
+               {Timestamp(1, 123'456'789), Timestamp(-1, 999'999'999)})}),
+      readDataFile(
+          written.paths.at(compacted[0].fileName),
+          dwio::common::FileFormat::PARQUET,
+          rowType,
+          makeFieldIds(*rowType)));
+}
+
 // Writes do not support the compactions of Paimon Java that read the files
 // without the rows that deletion vectors delete, or that sort the files of a
 // bucket by the clustering columns.
@@ -3130,6 +3190,52 @@ TEST_F(PaimonDataSinkTest, primaryKeyCompactionSections) {
       makeFlatVector<int64_t>({-5, 4, 300, 301}), rows->childAt("id"));
   velox::test::assertEqualVectors(
       makeFlatVector<int64_t>({2, 3, 0, 1}), rows->childAt("_SEQUENCE_NUMBER"));
+}
+
+// Compactions of primary-key tables merge keys and rewrite rows with all the
+// digits of their timestamps, whatever precision the session reads them with:
+// keys 1 microsecond apart stay apart. The compaction merges the files of the
+// 2 batches, whose keys overlap.
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionTimestamps) {
+  const auto rowType = ROW({"ts", "v"}, TIMESTAMP());
+  const auto written = write(
+      makeHandle({
+          .rowType = rowType,
+          .timestampPrecisions = {{"ts", 6}, {"v", 9}},
+          .primaryKeys = {"ts"},
+          .options =
+              {{"bucket", "1"},
+               {"write-buffer-size", "1 b"},
+               {"num-sorted-run.compaction-trigger", "2"},
+               {"compaction.max-size-amplification-percent", "0"}},
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{}),
+      }),
+      {makeRowVector(
+           rowType->names(),
+           {makeFlatVector<Timestamp>(
+                {Timestamp(1, 1'000), Timestamp(1, 2'000)}),
+            makeFlatVector<Timestamp>(
+                {Timestamp(10, 123'456'789), Timestamp(20, 1)})}),
+       makeRowVector(
+           rowType->names(),
+           {makeFlatVector<Timestamp>({Timestamp(1, 1'000)}),
+            makeFlatVector<Timestamp>({Timestamp(30, 999'999'999)})})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& compacted = written.messages[0].compactIncrement.filesToAdd;
+  ASSERT_EQ(compacted.size(), 1);
+  velox::test::assertEqualVectors(
+      makeRowVector(
+          rowType->names(),
+          {makeFlatVector<Timestamp>(
+               {Timestamp(1, 1'000), Timestamp(1, 2'000)}),
+           makeFlatVector<Timestamp>(
+               {Timestamp(30, 999'999'999), Timestamp(20, 1)})}),
+      readDataFile(
+          written.paths.at(compacted[0].fileName),
+          dwio::common::FileFormat::PARQUET,
+          rowType,
+          makeFieldIds(*rowType)));
 }
 
 TEST_F(PaimonDataSinkTest, primaryKeyCompactionWithMaxTrigger) {

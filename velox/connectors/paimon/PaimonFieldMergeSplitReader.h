@@ -43,6 +43,9 @@ namespace facebook::velox::connector::paimon {
 /// rows then take every filter, sampling and partition values of the scan.
 class PaimonFieldMergeSplitReader : public PaimonSplitReader {
  public:
+  /// @param timestampPrecision Precision of the TIMESTAMP values that the
+  /// merge reads and returns, or nullopt for the precision of the session
+  /// property 'reader.timestamp_unit'.
   PaimonFieldMergeSplitReader(
       std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
       const std::shared_ptr<const PaimonTableHandle>& tableHandle,
@@ -56,7 +59,8 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
       const std::shared_ptr<IoStats>& ioStats,
       FileHandleFactory* fileHandleFactory,
       folly::Executor* executor,
-      const std::shared_ptr<common::ScanSpec>& scanSpec);
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      std::optional<TimestampPrecision> timestampPrecision);
 
   /// Merges up to 'size' keys and returns their rows that pass the filters in
   /// 'output'. Returns the number of file rows the reads scanned: those merged

@@ -43,11 +43,15 @@ class PaimonFileReader : public connector::FileSplitReader {
   /// @param fileColumns Columns to read from the file, which the reader binds
   ///        to the columns of the file by their field IDs.
   /// @param fieldIds Field IDs of 'fileColumns', one per column.
+  /// @param timestampPrecision Precision of the TIMESTAMP values that the
+  ///        reader returns, or nullopt for the precision of the session
+  ///        property 'reader.timestamp_unit'.
   PaimonFileReader(
       const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
       const connector::FileTableHandlePtr& tableHandle,
       RowTypePtr fileColumns,
       std::vector<PaimonFieldId> fieldIds,
+      std::optional<TimestampPrecision> timestampPrecision,
       const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
           partitionKeys,
       const ConnectorQueryCtx* connectorQueryCtx,
@@ -102,6 +106,16 @@ class PaimonFileReader : public connector::FileSplitReader {
   // Binds the columns of the file to 'fileColumns_' by their field IDs.
   void configureBaseReaderOptions() override;
 
+  // Sets the precision in which the row reader returns TIMESTAMP values, if the
+  // reader has one. The base class sets that of the session, milliseconds by
+  // default, in which the files that a compaction rewrites would lose digits
+  // for good. Only the options of the row reader, which decodes the values,
+  // have a precision. Those that configureBaseReaderOptions() sets, for opening
+  // the file, do not.
+  void configureBaseRowReaderOptions(
+      std::shared_ptr<common::MetadataFilter> metadataFilter,
+      RowTypePtr rowType) override;
+
   // Opens the file of the split and its row reader, which reads the columns of
   // the scan, the cast ones in the types that prepareFileColumns() planned.
   // Reads as null the rows that Paimon Java reads as null in the file. Calls
@@ -136,6 +150,10 @@ class PaimonFileReader : public connector::FileSplitReader {
   // them to the columns of the file.
   const std::vector<PaimonFieldId> fieldIds_;
 
+  // Precision of the TIMESTAMP values that the reader returns, or nullopt for
+  // that of the session.
+  const std::optional<TimestampPrecision> timestampPrecision_;
+
   // Casts the columns of the current file that read in other types, or null if
   // there are none. The row reader reads them in those types.
   std::unique_ptr<PaimonColumnsCaster> columnsCaster_;
@@ -160,6 +178,9 @@ class PaimonSplitReader : public PaimonFileReader {
   /// @param paimonSplit Complete logical split of data files.
   /// @param partitionKeys Borrowed partition-column handles for the scan,
   ///        distinct from the partition values in paimonSplit.
+  /// @param timestampPrecision Precision of the TIMESTAMP values that the
+  ///        reader returns, or nullopt for the precision of the session
+  ///        property 'reader.timestamp_unit'.
   PaimonSplitReader(
       std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
       const std::shared_ptr<const PaimonTableHandle>& tableHandle,
@@ -173,7 +194,8 @@ class PaimonSplitReader : public PaimonFileReader {
       const std::shared_ptr<IoStats>& ioStats,
       FileHandleFactory* fileHandleFactory,
       folly::Executor* executor,
-      const std::shared_ptr<common::ScanSpec>& scanSpec);
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      std::optional<TimestampPrecision> timestampPrecision);
 
   ~PaimonSplitReader() override = default;
 

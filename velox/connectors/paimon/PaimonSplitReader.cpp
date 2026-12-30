@@ -287,6 +287,7 @@ class MergeFileReader final : public PaimonFileReader {
       const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
       const connector::FileTableHandlePtr& tableHandle,
       std::vector<PaimonFieldId> fieldIds,
+      std::optional<TimestampPrecision> timestampPrecision,
       const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
           partitionKeys,
       const ConnectorQueryCtx* connectorQueryCtx,
@@ -304,6 +305,7 @@ class MergeFileReader final : public PaimonFileReader {
             tableHandle,
             /*fileColumns=*/layout->type,
             std::move(fieldIds),
+            timestampPrecision,
             partitionKeys,
             connectorQueryCtx,
             fileConfig,
@@ -489,6 +491,7 @@ PaimonFileReader::PaimonFileReader(
     const connector::FileTableHandlePtr& tableHandle,
     RowTypePtr fileColumns,
     std::vector<PaimonFieldId> fieldIds,
+    std::optional<TimestampPrecision> timestampPrecision,
     const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
         partitionKeys,
     const ConnectorQueryCtx* connectorQueryCtx,
@@ -514,7 +517,8 @@ PaimonFileReader::PaimonFileReader(
           executor,
           scanSpec),
       fileColumns_(std::move(fileColumns)),
-      fieldIds_(std::move(fieldIds)) {}
+      fieldIds_(std::move(fieldIds)),
+      timestampPrecision_(timestampPrecision) {}
 
 PaimonFileReader::~PaimonFileReader() {
   baseRowReader_.reset();
@@ -638,6 +642,16 @@ void PaimonFileReader::configureBaseReaderOptions() {
   setFieldIdOptions(*fileColumns_, fieldIds_, baseReaderOpts_);
 }
 
+void PaimonFileReader::configureBaseRowReaderOptions(
+    std::shared_ptr<common::MetadataFilter> metadataFilter,
+    RowTypePtr rowType) {
+  connector::FileSplitReader::configureBaseRowReaderOptions(
+      std::move(metadataFilter), std::move(rowType));
+  if (timestampPrecision_.has_value()) {
+    baseRowReaderOpts_.setTimestampPrecision(*timestampPrecision_);
+  }
+}
+
 // static
 VectorPtr PaimonFileReader::rowKindStrings(
     const BaseVector& valueKinds,
@@ -688,12 +702,14 @@ PaimonSplitReader::PaimonSplitReader(
     const std::shared_ptr<IoStats>& ioStats,
     FileHandleFactory* fileHandleFactory,
     folly::Executor* executor,
-    const std::shared_ptr<common::ScanSpec>& scanSpec)
+    const std::shared_ptr<common::ScanSpec>& scanSpec,
+    std::optional<TimestampPrecision> timestampPrecision)
     : PaimonFileReader(
           /*fileSplit=*/nullptr,
           tableHandle,
           fileColumns(*tableHandle, *scanSpec),
           fileFieldIds(*tableHandle, *fileColumns(*tableHandle, *scanSpec)),
+          timestampPrecision,
           partitionKeys,
           connectorQueryCtx,
           fileConfig,
@@ -937,6 +953,7 @@ PaimonSplitReader::openMergeStreams(
             makeFileConnectorSplit(*paimonSplit_, dataFile),
             mergeTableHandle,
             fieldIds,
+            timestampPrecision_,
             partitionKeys_,
             connectorQueryCtx_,
             fileConfig_,

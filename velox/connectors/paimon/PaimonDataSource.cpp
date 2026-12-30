@@ -264,7 +264,8 @@ PaimonDataSource::createSplitReader() {
           ioStats_,
           fileHandleFactory_,
           ioExecutor_,
-          fileScanState_->scanSpec);
+          fileScanState_->scanSpec,
+          /*timestampPrecision=*/std::nullopt);
     }
     return std::make_unique<PaimonMergeSplitReader>(
         paimonSplit_,
@@ -293,7 +294,8 @@ PaimonDataSource::createSplitReader() {
       ioStats_,
       fileHandleFactory_,
       ioExecutor_,
-      fileScanState_->scanSpec);
+      fileScanState_->scanSpec,
+      /*timestampPrecision=*/std::nullopt);
 }
 
 void PaimonDataSource::setFromDataSource(
