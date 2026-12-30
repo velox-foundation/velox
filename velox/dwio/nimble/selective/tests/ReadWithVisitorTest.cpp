@@ -9135,5 +9135,543 @@ TEST_F(ReadWithVisitorTest, encodingLevelSubIntSplitDeltaVisitor) {
   }
 }
 
+TEST_F(ReadWithVisitorTest, columnReaderVarintV2AcrossChunks) {
+  enum class Filter { kNone, kRejectNulls, kAcceptNulls };
+  constexpr vector_size_t kNumRows{4'096};
+  constexpr int64_t kLower{-500};
+  constexpr int64_t kUpper{500};
+
+  for (const auto compression :
+       {CompressionType::Uncompressed, CompressionType::Zstd}) {
+    for (const bool nullable : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "compression={} nullable={}", toString(compression), nullable));
+      const auto isNullAt = nullEvery(17);
+      std::vector<std::optional<int64_t>> data(kNumRows);
+      for (vector_size_t row = 0; row < kNumRows; ++row) {
+        if (!nullable || !isNullAt(row)) {
+          const int64_t value = static_cast<int64_t>((row % 1'000) - 400);
+          data[row] = (row % 19 == 0) ? ((int64_t{1} << 50) + row) : value;
+        }
+      }
+      auto input = makeRowVector({makeFlatVector<int64_t>(
+          kNumRows,
+          [&](vector_size_t row) { return data[row].value_or(0); },
+          nullable ? isNullAt : std::function<bool(vector_size_t)>{})});
+      auto rowType = asRowType(input->type());
+      auto writerOptions = makeSingleColumnWriterOptions(
+          EncodingLayout{EncodingType::VarintV2, {}, compression});
+      writerOptions.compressionOptions.compressionType = compression;
+      if (compression == CompressionType::Zstd) {
+        writerOptions.compressionOptions.zstdMinCompressionSize = 0;
+      }
+      writerOptions.minStreamChunkRawSize = 1;
+      writerOptions.maxStreamChunkRawSize = 1'024;
+
+      {
+        auto fileContext = makeFileContext(input, writerOptions);
+        ASSERT_GT(countFirstColumnChunks(*fileContext), 1);
+        const auto captured = captureFirstColumnEncoding(*fileContext);
+        ASSERT_TRUE(captured.has_value());
+        ASSERT_EQ(captured->encodingType(), EncodingType::VarintV2);
+      }
+
+      for (const bool scanFastPath : {false, true}) {
+        for (const vector_size_t rowStep : {1, 3, 50}) {
+          std::vector<vector_size_t> rowNumbers;
+          for (vector_size_t row = 0; row < kNumRows; row += rowStep) {
+            rowNumbers.push_back(row);
+          }
+
+          for (const auto filter :
+               {Filter::kNone, Filter::kRejectNulls, Filter::kAcceptNulls}) {
+            SCOPED_TRACE(
+                fmt::format(
+                    "scanFastPath={} rowStep={} filter={}",
+                    scanFastPath,
+                    rowStep,
+                    static_cast<int>(filter)));
+            std::vector<vector_size_t> expectedRows;
+            for (const auto row : rowNumbers) {
+              const auto& value = data[row];
+              const bool passes = filter == Filter::kNone ||
+                  (value.has_value() ? *value >= kLower && *value <= kUpper
+                                     : filter == Filter::kAcceptNulls);
+              if (passes) {
+                expectedRows.push_back(row);
+              }
+            }
+
+            auto fileContext = makeFileContext(input, writerOptions);
+            auto scanSpec = std::make_shared<common::ScanSpec>("root");
+            scanSpec->addAllChildFields(*rowType);
+            if (filter != Filter::kNone) {
+              scanSpec->childByName("c0")->setFilter(
+                  std::make_unique<common::BigintRange>(
+                      kLower, kUpper, filter == Filter::kAcceptNulls));
+            }
+            auto root =
+                buildReader(*fileContext, rowType, *scanSpec, scanFastPath);
+            fileContext->rowSizeTracker->finalizeProjection();
+            root->read(
+                0, RowSet(rowNumbers.data(), rowNumbers.size()), nullptr);
+
+            ASSERT_EQ(root->outputRows().size(), expectedRows.size());
+            EXPECT_TRUE(
+                std::equal(
+                    expectedRows.begin(),
+                    expectedRows.end(),
+                    root->outputRows().begin()));
+            VectorPtr result = BaseVector::create(rowType, 0, pool());
+            root->getValues(root->outputRows(), &result);
+            const auto column = BaseVector::loadedVectorShared(
+                result->as<RowVector>()->childAt(0));
+            ASSERT_EQ(column->size(), expectedRows.size());
+            auto* values = column->as<SimpleVector<int64_t>>();
+            for (vector_size_t i = 0; i < column->size(); ++i) {
+              const auto& expected = data[expectedRows[i]];
+              ASSERT_EQ(column->isNullAt(i), !expected.has_value());
+              if (expected.has_value()) {
+                EXPECT_EQ(values->valueAt(i), *expected);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(ReadWithVisitorTest, encodingLevelVarintV2NullableHookUsesBulkPath) {
+  for (const auto compression :
+       {CompressionType::Uncompressed, CompressionType::Zstd}) {
+    SCOPED_TRACE(toString(compression));
+    verifyNullableIntHookUsesBulkPath([&](const auto& values, auto& buffer) {
+      return createFromCustomLayout<int32_t>(
+          EncodingLayout{EncodingType::VarintV2, {}, compression},
+          values,
+          *pool(),
+          buffer);
+    });
+  }
+}
+
+TEST_F(ReadWithVisitorTest, encodingLevelVarintV2BulkScanUpcastInt32ToInt64) {
+  // Exercises sign-extending widening cast in both bulkScan (kHasBulkPath=true)
+  // and readWithVisitorSlow (kHasBulkPath=false) across dense,
+  // high-selectivity sparse, low-selectivity sparse, and tiny sparse reads.
+  constexpr int kRows = 1'024;
+  std::vector<int32_t> data(kRows);
+  for (int i = 0; i < kRows; ++i) {
+    if (i == 0) {
+      data[i] = std::numeric_limits<int32_t>::min();
+    } else if (i == 1) {
+      data[i] = std::numeric_limits<int32_t>::max();
+    } else if (i == 2) {
+      data[i] = -5;
+    } else {
+      data[i] = (i % 3 == 0) ? -(i * 7) : (i * 5);
+    }
+  }
+
+  auto input = makeRowVector({makeFlatVector<int64_t>(
+      kRows, [&](auto i) { return static_cast<int64_t>(data[i]); })});
+  auto rowType = asRowType(input->type());
+  auto fileContext = makeFileContext(input);
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*rowType);
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::AlwaysTrue>());
+
+  const auto expectReads = [&](auto isDense,
+                               auto hasBulkPath,
+                               std::vector<vector_size_t> rowNumbers,
+                               CompressionType compression) {
+    constexpr bool kIsDense = decltype(isDense)::value;
+    constexpr bool kHasBulkPath = decltype(hasBulkPath)::value;
+    auto root = buildReader(
+        *fileContext, rowType, *scanSpec, /*scanFastPath=*/kHasBulkPath);
+    auto* structReader =
+        dynamic_cast<dwio::common::SelectiveStructColumnReaderBase*>(
+            root.get());
+    auto* reader = static_cast<IntegerColumnReaderTestAccessor*>(
+        dynamic_cast<IntegerColumnReader*>(structReader->children()[0]));
+    ASSERT_NE(reader, nullptr);
+
+    RowSet rows(rowNumbers.data(), rowNumbers.size());
+    reader->doPrepareRead<int64_t>(0, rows, nullptr);
+
+    Buffer buffer(*pool());
+    auto encoding = createFromCustomLayout<int32_t>(
+        EncodingLayout{EncodingType::VarintV2, {}, compression},
+        data,
+        *pool(),
+        buffer);
+    ASSERT_EQ(encoding->encodingType(), EncodingType::VarintV2);
+
+    common::AlwaysTrue filter;
+    dwio::common::ExtractToReader extractValues(reader);
+    velox::dwio::common::ColumnVisitor<
+        int64_t,
+        common::AlwaysTrue,
+        dwio::common::ExtractToReader,
+        kIsDense,
+        kHasBulkPath>
+        visitor(filter, reader, rows, extractValues);
+    auto params = makeReadWithVisitorParams(visitor, rows, pool());
+    params.scanFastPath = kHasBulkPath;
+    static_cast<VarintV2Encoding<int32_t>&>(*encoding).readWithVisitor(
+        visitor, params);
+
+    ASSERT_EQ(
+        reader->numValues(), static_cast<vector_size_t>(rowNumbers.size()));
+    auto values = getValues<int64_t>(reader);
+    for (size_t i = 0; i < rowNumbers.size(); ++i) {
+      EXPECT_EQ(values[i], static_cast<int64_t>(data[rowNumbers[i]]))
+          << "row " << rowNumbers[i] << " hasBulkPath=" << kHasBulkPath;
+    }
+  };
+
+  for (const auto compression :
+       {CompressionType::Uncompressed, CompressionType::Zstd}) {
+    SCOPED_TRACE(toString(compression));
+    auto runModes = [&](auto hasBulkPath) {
+      {
+        SCOPED_TRACE("dense");
+        std::vector<vector_size_t> rowNumbers(kRows);
+        std::iota(rowNumbers.begin(), rowNumbers.end(), 0);
+        expectReads(
+            std::true_type{}, hasBulkPath, std::move(rowNumbers), compression);
+      }
+      {
+        SCOPED_TRACE("high-selectivity sparse");
+        std::vector<vector_size_t> rowNumbers;
+        for (int i = 0; i < kRows; i += 3) {
+          rowNumbers.push_back(i);
+        }
+        expectReads(
+            std::false_type{}, hasBulkPath, std::move(rowNumbers), compression);
+      }
+      {
+        SCOPED_TRACE("low-selectivity sparse");
+        std::vector<vector_size_t> rowNumbers;
+        for (int i = 0; i < kRows; i += 50) {
+          rowNumbers.push_back(i);
+        }
+        expectReads(
+            std::false_type{}, hasBulkPath, std::move(rowNumbers), compression);
+      }
+      {
+        SCOPED_TRACE("tiny sparse");
+        expectReads(
+            std::false_type{}, hasBulkPath, {100, 102, 105}, compression);
+      }
+    };
+    runModes(std::true_type{});
+    runModes(std::false_type{});
+  }
+}
+
+TEST_F(ReadWithVisitorTest, encodingLevelVarintV2UpcastFloatToDouble) {
+  // Exercises float -> double widening on both bulkScan (kHasBulkPath=true)
+  // and readWithVisitorSlow (kHasBulkPath=false), plus callReadWithVisitor on
+  // a nested DataType::Uint32 stream carrying float bit patterns.
+  constexpr int kRows = 512;
+  std::vector<float> data(kRows);
+  for (int i = 0; i < kRows; ++i) {
+    data[i] =
+        (i % 7 == 0) ? -0.0f : static_cast<float>((i % 200) - 100) * 0.25f;
+  }
+
+  auto input = makeRowVector({makeFlatVector<double>(
+      kRows, [&](auto i) { return static_cast<double>(data[i]); })});
+  auto rowType = asRowType(input->type());
+  auto fileContext = makeFileContext(input);
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*rowType);
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::AlwaysTrue>());
+
+  const auto expectFloatToDouble = [&](auto isDense,
+                                       auto hasBulkPath,
+                                       std::vector<vector_size_t> rowNumbers) {
+    constexpr bool kIsDense = decltype(isDense)::value;
+    constexpr bool kHasBulkPath = decltype(hasBulkPath)::value;
+    auto root = buildReader(
+        *fileContext, rowType, *scanSpec, /*scanFastPath=*/kHasBulkPath);
+    auto* structReader =
+        dynamic_cast<dwio::common::SelectiveStructColumnReaderBase*>(
+            root.get());
+    auto* reader = static_cast<FloatingPointColumnReaderTestAccessor<double>*>(
+        dynamic_cast<FloatingPointColumnReader<double, double>*>(
+            structReader->children()[0]));
+    ASSERT_NE(reader, nullptr);
+
+    RowSet rows(rowNumbers.data(), rowNumbers.size());
+    reader->doPrepareRead(0, rows, nullptr);
+
+    Buffer buffer(*pool());
+    auto encoding = createFromCustomLayout<float>(
+        EncodingLayout{EncodingType::VarintV2, {}, CompressionType::Zstd},
+        data,
+        *pool(),
+        buffer);
+    ASSERT_EQ(encoding->encodingType(), EncodingType::VarintV2);
+
+    common::AlwaysTrue filter;
+    dwio::common::ExtractToReader extractValues(reader);
+    velox::dwio::common::ColumnVisitor<
+        double,
+        common::AlwaysTrue,
+        dwio::common::ExtractToReader,
+        kIsDense,
+        kHasBulkPath>
+        visitor(filter, reader, rows, extractValues);
+    auto params = makeReadWithVisitorParams(visitor, rows, pool());
+    params.scanFastPath = kHasBulkPath;
+    static_cast<VarintV2Encoding<float>&>(*encoding).readWithVisitor(
+        visitor, params);
+
+    ASSERT_EQ(
+        reader->numValues(), static_cast<vector_size_t>(rowNumbers.size()));
+    auto values = getValues<double>(reader);
+    for (size_t i = 0; i < rowNumbers.size(); ++i) {
+      EXPECT_EQ(values[i], static_cast<double>(data[rowNumbers[i]]))
+          << "row " << rowNumbers[i] << " hasBulkPath=" << kHasBulkPath;
+    }
+  };
+
+  std::vector<vector_size_t> denseRows(kRows);
+  std::iota(denseRows.begin(), denseRows.end(), 0);
+  std::vector<vector_size_t> sparseRows;
+  for (int i = 0; i < kRows; i += 5) {
+    sparseRows.push_back(i);
+  }
+  expectFloatToDouble(std::true_type{}, std::true_type{}, denseRows);
+  expectFloatToDouble(std::true_type{}, std::false_type{}, denseRows);
+  expectFloatToDouble(std::false_type{}, std::true_type{}, sparseRows);
+  expectFloatToDouble(std::false_type{}, std::false_type{}, sparseRows);
+
+  // Also verify callReadWithVisitor dispatches a physical DataType::Uint32
+  // VarintV2 stream (as emitted under Nullable<float>) cleanly to
+  // VarintV2Encoding<uint32_t> without sibling static_cast UB.
+  {
+    auto floatInput = makeRowVector(
+        {makeFlatVector<float>(kRows, [&](auto i) { return data[i]; })});
+    auto floatRowType = asRowType(floatInput->type());
+    auto floatFileContext = makeFileContext(floatInput);
+    auto floatSpec = std::make_shared<common::ScanSpec>("root");
+    floatSpec->addAllChildFields(*floatRowType);
+    floatSpec->childByName("c0")->setFilter(
+        std::make_unique<common::AlwaysTrue>());
+    auto root = buildReader(*floatFileContext, floatRowType, *floatSpec, true);
+    auto* structReader =
+        dynamic_cast<dwio::common::SelectiveStructColumnReaderBase*>(
+            root.get());
+    auto* reader = static_cast<FloatingPointColumnReaderTestAccessor<float>*>(
+        dynamic_cast<FloatingPointColumnReader<float, float>*>(
+            structReader->children()[0]));
+    ASSERT_NE(reader, nullptr);
+
+    std::vector<uint32_t> physicalBits(kRows);
+    std::memcpy(physicalBits.data(), data.data(), kRows * sizeof(uint32_t));
+    Buffer buffer(*pool());
+    auto encoding = createFromCustomLayout<uint32_t>(
+        EncodingLayout{
+            EncodingType::VarintV2, {}, CompressionType::Uncompressed},
+        physicalBits,
+        *pool(),
+        buffer);
+    ASSERT_EQ(encoding->dataType(), DataType::Uint32);
+
+    RowSet rows(sparseRows.data(), sparseRows.size());
+    reader->doPrepareRead(0, rows, nullptr);
+    common::AlwaysTrue filter;
+    dwio::common::ExtractToReader extractValues(reader);
+    DecoderVisitor<
+        float,
+        common::AlwaysTrue,
+        dwio::common::ExtractToReader,
+        /*kIsDense=*/false>
+        visitor(filter, reader, rows, extractValues);
+    auto params = makeReadWithVisitorParams(visitor, rows, pool());
+    params.scanFastPath = true;
+    callReadWithVisitor(*encoding, visitor, params);
+
+    ASSERT_EQ(
+        reader->numValues(), static_cast<vector_size_t>(sparseRows.size()));
+    auto values = getValues<float>(reader);
+    for (size_t i = 0; i < sparseRows.size(); ++i) {
+      EXPECT_EQ(values[i], data[sparseRows[i]]);
+    }
+  }
+}
+
+TEST_F(ReadWithVisitorTest, columnReaderVarintV2FloatingPointAndDictionary) {
+  constexpr vector_size_t kNumRows{2'048};
+
+  // Exercises bulkScan on float and double streams with filters and nulls.
+  const auto verifyFloatColumn = [&]<typename FloatType>() {
+    SCOPED_TRACE(sizeof(FloatType) == 4 ? "float" : "double");
+    const auto isNullAt = nullEvery(13);
+    std::vector<std::optional<FloatType>> data(kNumRows);
+    for (vector_size_t row = 0; row < kNumRows; ++row) {
+      if (!isNullAt(row)) {
+        data[row] = (row % 11 == 0)
+            ? static_cast<FloatType>(-0.0)
+            : static_cast<FloatType>((row % 400) - 200) *
+                static_cast<FloatType>(0.5);
+      }
+    }
+    auto input = makeRowVector({makeFlatVector<FloatType>(
+        kNumRows,
+        [&](vector_size_t row) { return data[row].value_or(FloatType{0}); },
+        isNullAt)});
+    auto rowType = asRowType(input->type());
+    auto writerOptions = makeSingleColumnWriterOptions(
+        EncodingLayout{EncodingType::VarintV2, {}, CompressionType::Zstd});
+    writerOptions.compressionOptions.compressionType = CompressionType::Zstd;
+    writerOptions.compressionOptions.zstdMinCompressionSize = 0;
+    writerOptions.minStreamChunkRawSize = 1;
+    writerOptions.maxStreamChunkRawSize = 1'024;
+
+    {
+      auto fileContext = makeFileContext(input, writerOptions);
+      const auto captured = captureFirstColumnEncoding(*fileContext);
+      ASSERT_TRUE(captured.has_value());
+      ASSERT_EQ(captured->encodingType(), EncodingType::VarintV2);
+    }
+
+    for (const bool scanFastPath : {false, true}) {
+      for (const vector_size_t rowStep : {1, 3, 40}) {
+        for (const bool filtered : {false, true}) {
+          SCOPED_TRACE(
+              fmt::format(
+                  "scanFastPath={} rowStep={} filtered={}",
+                  scanFastPath,
+                  rowStep,
+                  filtered));
+          std::vector<vector_size_t> rowNumbers;
+          std::vector<vector_size_t> expectedRows;
+          for (vector_size_t row = 0; row < kNumRows; row += rowStep) {
+            rowNumbers.push_back(row);
+            const bool passes = !filtered ||
+                (data[row].has_value() &&
+                 *data[row] >= static_cast<FloatType>(-25.0) &&
+                 *data[row] <= static_cast<FloatType>(25.0));
+            if (passes) {
+              expectedRows.push_back(row);
+            }
+          }
+          auto fileContext = makeFileContext(input, writerOptions);
+          auto scanSpec = std::make_shared<common::ScanSpec>("root");
+          scanSpec->addAllChildFields(*rowType);
+          if (filtered) {
+            scanSpec->childByName("c0")->setFilter(
+                std::make_unique<common::FloatingPointRange<FloatType>>(
+                    static_cast<FloatType>(-25.0),
+                    /*lowerUnbounded=*/false,
+                    /*lowerExclusive=*/false,
+                    static_cast<FloatType>(25.0),
+                    /*upperUnbounded=*/false,
+                    /*upperExclusive=*/false,
+                    /*nullAllowed=*/false));
+          }
+          auto root =
+              buildReader(*fileContext, rowType, *scanSpec, scanFastPath);
+          fileContext->rowSizeTracker->finalizeProjection();
+          root->read(0, RowSet(rowNumbers.data(), rowNumbers.size()), nullptr);
+
+          ASSERT_EQ(root->outputRows().size(), expectedRows.size());
+          VectorPtr result = BaseVector::create(rowType, 0, pool());
+          root->getValues(root->outputRows(), &result);
+          const auto column = BaseVector::loadedVectorShared(
+              result->as<RowVector>()->childAt(0));
+          ASSERT_EQ(column->size(), expectedRows.size());
+          auto* values = column->as<SimpleVector<FloatType>>();
+          for (vector_size_t i = 0; i < column->size(); ++i) {
+            const auto& expected = data[expectedRows[i]];
+            ASSERT_EQ(column->isNullAt(i), !expected.has_value());
+            if (expected.has_value()) {
+              EXPECT_EQ(values->valueAt(i), *expected);
+            }
+          }
+        }
+      }
+    }
+  };
+  verifyFloatColumn.template operator()<float>();
+  verifyFloatColumn.template operator()<double>();
+
+  // Exercises DictionaryEncoding wrapping VarintV2 indices (hits bulkScan via
+  // DictionaryIndicesHook::kBulkFastPath).
+  {
+    SCOPED_TRACE("dictionary with VarintV2 indices");
+    auto input = makeRowVector({makeFlatVector<int32_t>(
+        kNumRows, [](vector_size_t row) { return (row % 29) * 100 - 1'000; })});
+    auto rowType = asRowType(input->type());
+    auto writerOptions = makeSingleColumnWriterOptions(
+        EncodingLayout{
+            EncodingType::Dictionary,
+            {},
+            CompressionType::Uncompressed,
+            {EncodingLayout{
+                 EncodingType::Trivial, {}, CompressionType::Uncompressed},
+             EncodingLayout{
+                 EncodingType::VarintV2, {}, CompressionType::Uncompressed}}});
+    writerOptions.minStreamChunkRawSize = 1;
+    writerOptions.maxStreamChunkRawSize = 1'024;
+
+    {
+      auto fileContext = makeFileContext(input, writerOptions);
+      const auto captured = captureFirstColumnEncoding(*fileContext);
+      ASSERT_TRUE(captured.has_value());
+      ASSERT_EQ(captured->encodingType(), EncodingType::Dictionary);
+      const auto indices =
+          captured->child(EncodingIdentifiers::Dictionary::Indices);
+      ASSERT_TRUE(indices.has_value());
+      ASSERT_EQ(indices->encodingType(), EncodingType::VarintV2);
+    }
+
+    for (const bool scanFastPath : {false, true}) {
+      for (const vector_size_t rowStep : {1, 3, 40}) {
+        SCOPED_TRACE(
+            fmt::format("scanFastPath={} rowStep={}", scanFastPath, rowStep));
+        std::vector<vector_size_t> rowNumbers;
+        for (vector_size_t row = 0; row < kNumRows; row += rowStep) {
+          rowNumbers.push_back(row);
+        }
+        auto fileContext = makeFileContext(input, writerOptions);
+        auto scanSpec = std::make_shared<common::ScanSpec>("root");
+        scanSpec->addAllChildFields(*rowType);
+        scanSpec->childByName("c0")->setFilter(
+            std::make_unique<common::BigintRange>(
+                -300, 500, /*nullAllowed=*/false));
+        auto root = buildReader(*fileContext, rowType, *scanSpec, scanFastPath);
+        fileContext->rowSizeTracker->finalizeProjection();
+        root->read(0, RowSet(rowNumbers.data(), rowNumbers.size()), nullptr);
+
+        std::vector<vector_size_t> expectedRows;
+        for (const auto row : rowNumbers) {
+          const int32_t value = (row % 29) * 100 - 1'000;
+          if (value >= -300 && value <= 500) {
+            expectedRows.push_back(row);
+          }
+        }
+        ASSERT_EQ(root->outputRows().size(), expectedRows.size());
+        VectorPtr result = BaseVector::create(rowType, 0, pool());
+        root->getValues(root->outputRows(), &result);
+        const auto column =
+            BaseVector::loadedVectorShared(result->as<RowVector>()->childAt(0));
+        auto* values = column->as<SimpleVector<int32_t>>();
+        for (vector_size_t i = 0; i < column->size(); ++i) {
+          EXPECT_EQ(values->valueAt(i), (expectedRows[i] % 29) * 100 - 1'000);
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 } // namespace facebook::nimble
