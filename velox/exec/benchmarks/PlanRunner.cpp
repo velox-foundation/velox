@@ -25,6 +25,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/exec/Cursor.h"
+#include "velox/exec/ParDoRewrite.h"
 
 namespace facebook::velox::exec {
 namespace {
@@ -116,6 +117,20 @@ void printPlanRun(
       stats.cpuMs,
       stats.firstOutputMs,
       static_cast<double>(stats.peakBytes) / (1024.0 * 1024.0));
+}
+
+void compareUnnestAndParDo(
+    std::string_view scenario,
+    const core::UnnestNodePtr& unnest,
+    int32_t repeats) {
+  const auto parDo = rewriteUnnestToParDo(unnest);
+  VELOX_CHECK_NOT_NULL(
+      std::dynamic_pointer_cast<const core::ParDoNode>(parDo),
+      "UNNEST was not rewritten to ParDo; see rewriteUnnestToParDo for when "
+      "it applies: {}",
+      scenario);
+  printPlanRun(scenario, "function+unnest", measurePlan(unnest, repeats));
+  printPlanRun(scenario, "pardo", measurePlan(parDo, repeats));
 }
 
 } // namespace facebook::velox::exec

@@ -30,9 +30,8 @@
 
 #include "velox/common/memory/Memory.h"
 #include "velox/exec/ParDo.h"
-#include "velox/exec/ParDoRewrite.h"
 #include "velox/exec/benchmarks/PlanRunner.h"
-#include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/exec/tests/utils/ParDoTestUtil.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/Registerer.h"
 #include "velox/parse/TypeResolver.h"
@@ -107,23 +106,6 @@ std::vector<RowVectorPtr> makeInput(
   return input;
 }
 
-// SQL "SELECT id, c FROM t CROSS JOIN UNNEST(expand_candidates(features,
-// num_candidates)) AS u(c)".
-std::shared_ptr<const core::UnnestNode> functionPlan(
-    const std::vector<RowVectorPtr>& input) {
-  return std::dynamic_pointer_cast<const core::UnnestNode>(
-      exec::test::PlanBuilder()
-          .values(input)
-          .project(
-              {"id",
-               "expand_candidates(features, num_candidates) AS candidates"})
-          .unnest(
-              {"id"},
-              {"candidates"},
-              std::vector<std::optional<std::string>>{"candidate"})
-          .planNode());
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -147,19 +129,16 @@ int main(int argc, char** argv) {
   for (const auto numKeys : parseList<int32_t>(FLAGS_keys)) {
     for (const auto numRows : parseList<vector_size_t>(FLAGS_rows)) {
       for (const auto numCandidates : parseList<int64_t>(FLAGS_candidates)) {
-        const auto input = makeInput(maker, numRows, numCandidates, numKeys);
-        const auto unnest = functionPlan(input);
-        const auto parDo = exec::rewriteUnnestToParDo(unnest);
-        VELOX_CHECK_NOT_NULL(
-            std::dynamic_pointer_cast<const core::ParDoNode>(parDo));
-        const auto scenario =
-            fmt::format("K{}_R{}_C{}", numKeys, numRows, numCandidates);
-        exec::printPlanRun(
-            scenario,
-            "function+unnest",
-            exec::measurePlan(unnest, FLAGS_repeats));
-        exec::printPlanRun(
-            scenario, "pardo", exec::measurePlan(parDo, FLAGS_repeats));
+        // SQL "SELECT id, rows FROM t CROSS JOIN
+        // UNNEST(expand_candidates(features, num_candidates)) AS u(rows)".
+        const auto unnest = exec::test::unnestFunctionPlan(
+            makeInput(maker, numRows, numCandidates, numKeys),
+            "expand_candidates(features, num_candidates)",
+            {"id"});
+        exec::compareUnnestAndParDo(
+            fmt::format("K{}_R{}_C{}", numKeys, numRows, numCandidates),
+            unnest,
+            FLAGS_repeats);
       }
     }
   }
