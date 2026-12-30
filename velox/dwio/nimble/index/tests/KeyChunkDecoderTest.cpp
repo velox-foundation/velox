@@ -75,6 +75,19 @@ class KeyChunkDecoderTest : public ::testing::TestWithParam<EncodingType> {
     };
   }
 
+  // Returns many sorted keys sharing a long prefix so the encoded blob is
+  // compressible and ChunkedStreamWriter actually emits a Zstd chunk header (it
+  // falls back to Uncompressed when compression would not shrink the payload).
+  static std::vector<std::string> compressibleKeys() {
+    const std::string prefix(64, 'a');
+    std::vector<std::string> keys;
+    keys.reserve(2'000);
+    for (int i = 0; i < 2'000; ++i) {
+      keys.push_back(fmt::format("{}{:05d}", prefix, i));
+    }
+    return keys;
+  }
+
   // Decodes 'chunk', whose bytes 'handle' keeps alive.
   std::shared_ptr<DecodedKeyChunk> decode(
       std::string_view chunk,
@@ -178,18 +191,8 @@ TEST_P(KeyChunkDecoderTest, materializeAfterMoveAssign) {
 }
 
 TEST_P(KeyChunkDecoderTest, roundTripsCompressedKeyChunk) {
-  // Many sorted keys sharing a long prefix so the encoded blob is compressible
-  // and ChunkedStreamWriter actually emits a Zstd chunk header (it falls back
-  // to Uncompressed when compression would not shrink the payload).
-  const std::string prefix(64, 'a');
-  std::vector<std::string> storage;
-  std::vector<std::string_view> keys;
-  storage.reserve(2000);
-  keys.reserve(2000);
-  for (int i = 0; i < 2000; ++i) {
-    storage.push_back(fmt::format("{}{:05d}", prefix, i));
-    keys.emplace_back(storage.back());
-  }
+  const auto storage = compressibleKeys();
+  const std::vector<std::string_view> keys{storage.begin(), storage.end()};
 
   for (const auto compressionType :
        {CompressionType::Zstd, CompressionType::Lz4}) {
@@ -241,6 +244,42 @@ TEST_P(KeyChunkDecoderTest, keepsHandleOfUncompressedChunk) {
 
   result.reset();
   EXPECT_TRUE(weakHandle.expired());
+}
+
+// Decoding a copy leaves nothing that points into the chunk. Only the bytes of
+// an uncompressed chunk are copied, into the copy of the chunk before when they
+// fit, as the uncompressed bytes of a compressed chunk are its own.
+TEST_P(KeyChunkDecoderTest, decodesCopy) {
+  const auto storage = compressibleKeys();
+  const std::vector<std::string_view> keys{storage.begin(), storage.end()};
+  const auto decodeCopy = [&](CompressionType compressionType,
+                              DecodedKeyChunk& result) {
+    auto chunk =
+        std::make_unique<std::string>(encodeChunk(keys, compressionType));
+    decodeKeyChunkCopy(*chunk, flatKeyReaderFactory(), leafPool_.get(), result);
+    // The bytes of the chunk go away before the keys are read.
+    std::fill(chunk->begin(), chunk->end(), '\xff');
+    chunk.reset();
+    EXPECT_EQ(
+        result.reader->materialize(0, static_cast<uint32_t>(keys.size())),
+        storage);
+  };
+
+  DecodedKeyChunk result;
+  decodeCopy(CompressionType::Uncompressed, result);
+  ASSERT_NE(result.chunkCopy, nullptr);
+  const auto* const copy = result.chunkCopy->as<char>();
+  result.stringBuffers.clear();
+  decodeCopy(CompressionType::Uncompressed, result);
+  EXPECT_EQ(result.chunkCopy->as<char>(), copy);
+
+  for (const auto compressionType :
+       {CompressionType::Zstd, CompressionType::Lz4}) {
+    SCOPED_TRACE(toString(compressionType));
+    DecodedKeyChunk compressed;
+    decodeCopy(compressionType, compressed);
+    EXPECT_EQ(compressed.chunkCopy, nullptr);
+  }
 }
 
 // Decoding a key chunk that a caller read only reads the chunk. The decoded

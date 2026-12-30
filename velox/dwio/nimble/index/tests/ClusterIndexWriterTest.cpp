@@ -2582,6 +2582,24 @@ TEST_F(ClusterIndexWriterTest, trieMatchesFlatIndexOnStringKeys) {
       EXPECT_EQ(cursorKeys, keys);
     }
 
+    // A lookup reuses a chunk that nothing holds any more, not one that a
+    // cursor still reads: cursors over every chunk stay valid while lookups
+    // decode the other chunks.
+    for (const auto* index : {trieIndex.get(), flatIndex.get()}) {
+      std::vector<std::unique_ptr<KeyCursor>> cursors;
+      for (uint32_t row = 0; row < numRows; row += 25) {
+        cursors.push_back(index->keyCursor(RowRange{row, numRows}));
+        EXPECT_EQ(cursors.back()->next(), keys[row]);
+      }
+      for (uint32_t row = 0; row < numRows; ++row) {
+        EXPECT_EQ(
+            index->keyAtRow((row * 37) % numRows), keys[(row * 37) % numRows]);
+      }
+      for (size_t i = 0; i < cursors.size(); ++i) {
+        EXPECT_EQ(cursors[i]->next(), keys[i * 25 + 1]);
+      }
+    }
+
     // The levels of the trie, which the cursor passes for ranges that lie in
     // one key chunk or cross several, are those that the codec parses from the
     // keys.

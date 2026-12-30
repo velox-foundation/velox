@@ -38,6 +38,10 @@ struct DecodedKeyChunk {
   std::unique_ptr<KeyReader> reader;
 
   std::vector<velox::BufferPtr> stringBuffers;
+
+  // The copy of the chunk that the reader reads, when decodeKeyChunkCopy() made
+  // one. The next chunk that reuses this one copies into it when it fits.
+  velox::BufferPtr chunkCopy;
 };
 
 using KeyReaderFactory = std::function<std::unique_ptr<KeyReader>(
@@ -59,6 +63,26 @@ std::shared_ptr<DecodedKeyChunk> decodeKeyChunk(
     DataInput::Handle handle,
     const KeyReaderFactory& readerFactory,
     velox::memory::MemoryPool* pool);
+
+/// Does the same into 'result', and moves the reader that it holds to the chunk
+/// when the reader supports KeyReader::rebind(). 'result' must hold no
+/// 'stringBuffers', stay at its address while its reader lives, and be
+/// destroyed when this throws.
+void decodeKeyChunk(
+    std::string_view chunk,
+    DataInput::Handle handle,
+    const KeyReaderFactory& readerFactory,
+    velox::memory::MemoryPool* pool,
+    DecodedKeyChunk& result);
+
+/// Does the same for a 'chunk' whose bytes may go away after the call: the
+/// reader reads an uncompressed payload from a copy that 'result' holds. A
+/// compressed payload takes no copy, as 'result' holds its uncompressed bytes.
+void decodeKeyChunkCopy(
+    std::string_view chunk,
+    const KeyReaderFactory& readerFactory,
+    velox::memory::MemoryPool* pool,
+    DecodedKeyChunk& result);
 
 /// Decodes 'keyChunk', a key chunk that a caller read itself, as
 /// decodeKeyChunk() above decodes its data. Only reads 'keyChunk': the returned

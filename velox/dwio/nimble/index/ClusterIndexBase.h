@@ -327,6 +327,11 @@ class ClusterIndexBase : public IndexLookup {
   }
 
  private:
+  // Keeps one decoded chunk that nothing uses any more, so that the next chunk
+  // the index decodes reuses its memory. The chunks share it, as one that a
+  // cursor holds can outlive the index.
+  class IdleKeyChunk;
+
   // The decoded key chunk that the lower bound of a seek resolved in, which
   // holds the first row of its range. The upper bound of a key is usually in
   // the same chunk, so the lookup decodes it once, and the key cursor of seek()
@@ -342,8 +347,8 @@ class ClusterIndexBase : public IndexLookup {
   // index keeps its key bytes alive on its own, so each cached entry is fully
   // self-contained. It holds them in its stringBuffers, or holds the handle of
   // the bytes it reads in place, such as the pin of a block cache entry. A
-  // chunk decoded from a key chunk that a caller gave holds the dataHandle of
-  // the key chunk instead, and is never cached.
+  // chunk decoded from a key chunk that a caller gave holds a copy of its
+  // bytes.
   struct DecodedChunk {
     // Position of the chunk in its partition. Tells which chunk the single
     // scratch slot of an unpinned index holds. Chunk offsets cannot tell it:
@@ -600,6 +605,14 @@ class ClusterIndexBase : public IndexLookup {
       const ChunkLocation& chunkLocation,
       const std::optional<KeyChunk>& keyChunk) const;
 
+  // Returns the chunk at 'chunkLocation' decoded from 'keyChunk' when it is the
+  // key chunk of the same stripe, and from the file otherwise. Reuses an idle
+  // chunk.
+  std::shared_ptr<DecodedKeyChunk> decodeChunk(
+      const IndexPartitionBase& partition,
+      const ChunkLocation& chunkLocation,
+      const std::optional<KeyChunk>& keyChunk) const;
+
   // Seeks the key of 'bound' within a chunk's decoded encoding.
   // @param keyChunk The key chunk to decode from, as getDecodedChunk() takes
   //        it.
@@ -681,6 +694,8 @@ class ClusterIndexBase : public IndexLookup {
   // When true, every decoded chunk stays pinned in IndexPartitionBase::
   // decodedChunks_. When false, decodedChunks_ holds at most one entry.
   const bool pinIndex_;
+  // Null when the index pins its chunks, which then never become idle.
+  const std::shared_ptr<IdleKeyChunk> idleKeyChunk_;
 
   // --- Mutable state ---
 

@@ -115,6 +115,10 @@ class TrieKeyReader final : public KeyReader {
 
   uint32_t rowCount() const override;
 
+  /// Reuses the views of the previous chunk for the levels that keep their
+  /// width and encoding.
+  bool rebind(std::string_view encodedKeys) override;
+
   /// Returns the number of key columns.
   uint32_t numLevels() const;
 
@@ -122,6 +126,11 @@ class TrieKeyReader final : public KeyReader {
   EncodingType testingValuesEncodingType(uint32_t level) const;
 
  private:
+  // Opens the chunk 'encodedData' over the state of the previous chunk, if any.
+  // 'reusable' keeps the views that only the next bind() needs, which a reader
+  // that stays on its chunk should not hold.
+  void bind(std::string_view encodedData, bool reusable);
+
   // Reads the byte width of each level.
   void readLevelWidths(const char*& position, const char* end);
 
@@ -132,8 +141,7 @@ class TrieKeyReader final : public KeyReader {
       const char*& position,
       const char* end,
       std::span<const uint32_t> levelCounts,
-      velox::memory::MemoryPool* pool,
-      bool cacheEncodingViews);
+      bool reusable);
 
   // Returns the first source row covered by a component subtree.
   // 'componentIndex' may be one past the level's last value, which returns
@@ -166,8 +174,8 @@ class TrieKeyReader final : public KeyReader {
 
   // Stores the levels of 'target', the key of a seek, in 'levels', and those of
   // its string levels in 'strings', which can point into 'buffer'. Returns the
-  // number of leading levels that it holds, and whether the seek starts past the
-  // keys with them.
+  // number of leading levels that it holds, and whether the seek starts past
+  // the keys with them.
   TrieKeyCodec::ParsedKey parseKey(
       std::string_view target,
       std::span<uint64_t> levels,
@@ -209,7 +217,11 @@ class TrieKeyReader final : public KeyReader {
 
   // Defines the keys that reads take and return for the values of the levels.
   const std::shared_ptr<const TrieKeyCodec> keyCodec_;
-  // Allocates the strings of a seek target that do not point into the target.
+  // Whether the views keep the structures of
+  // Encoding::Options::cacheEncodingView.
+  const bool cacheEncodingViews_;
+  // Allocates the views, and the strings of a seek target that do not point
+  // into the target.
   velox::memory::MemoryPool* const pool_;
   // The sort order of each level from the metadata of the index.
   const std::vector<SortOrder> sortOrders_;
@@ -226,11 +238,11 @@ class TrieKeyReader final : public KeyReader {
   // Maps each value to its child range. The leaf level maps complete keys to
   // their source-row ranges and is the identity when every key is distinct.
   std::vector<detail::ChildOffsets> childOffsets_;
-  // Holds the values sequence of each integral level, and null for each string
-  // level.
+  // Holds the values sequence of each integral level. The entry of a string
+  // level is not used.
   std::vector<std::unique_ptr<detail::KeySequence>> levelSequences_;
-  // Holds the strings of each string level, and null for each integral level.
-  // Empty without string levels.
+  // Holds the strings of each string level. The entry of an integral level is
+  // not used. Empty without string levels.
   std::vector<std::unique_ptr<detail::StringSequence>> levelStrings_;
 };
 

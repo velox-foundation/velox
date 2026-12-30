@@ -1839,6 +1839,153 @@ TEST_F(TrieKeyReaderChunkTest, cursorPassesLevels) {
   EXPECT_FALSE(cursor->hasNext());
 }
 
+// A reader that moves from one chunk to another reads the same as a new reader
+// of the other chunk, whatever state the first chunk leaves.
+TEST_F(TrieKeyReaderChunkTest, rebinds) {
+  // More values than the reader keeps decoded offsets for.
+  constexpr uint32_t kNumParents{100};
+  std::vector<uint64_t> parents(kNumParents);
+  std::iota(parents.begin(), parents.end(), 1);
+  std::vector<uint32_t> manyOffsets(kNumParents + 1);
+  std::iota(manyOffsets.begin(), manyOffsets.end(), 0);
+  std::vector<std::string> strings;
+  strings.reserve(kNumParents);
+  for (uint32_t i = 0; i < kNumParents; ++i) {
+    strings.push_back(fmt::format("string{:03}", i));
+  }
+  const std::vector<std::string_view> manyStrings{
+      strings.rbegin(), strings.rend()};
+  const std::array<uint8_t, 2> stringLeaf{
+      sizeof(uint64_t), TrieKeyFormat::kStringLevelWidth};
+
+  struct TestParam {
+    std::string name;
+    std::string chunk;
+  };
+  const std::vector<TestParam> chunks{
+      {"integers", makeChunk(3, {values0_, childOffsets_, values1_})},
+      {"other values",
+       makeChunk(
+           3,
+           {encodeTrivial<uint64_t>({8, 9}),
+            encodeTrivial<uint32_t>({0, 2, 3}),
+            encodeTrivial<uint64_t>({1, 4, 2})})},
+      {"repeated keys",
+       makeChunk(
+           6,
+           {values0_,
+            childOffsets_,
+            values1_,
+            encodeTrivial<uint32_t>({0, 1, 4, 6})})},
+      {"other encodings",
+       makeChunk(
+           3,
+           {encode<uint64_t>({3, 4}, EncodingType::FixedBitWidth),
+            encode<uint32_t>({0, 1, 3}, EncodingType::FixedBitWidth),
+            encode<uint64_t>({5, 5, 6}, EncodingType::RLE)})},
+      {"other widths",
+       makeChunk(
+           3,
+           {encodeTrivial<uint32_t>({1, 2}),
+            childOffsets_,
+            encodeTrivial<uint8_t>({5, 6, 7})},
+           {2, 3},
+           {sizeof(uint32_t), sizeof(uint8_t)})},
+      {"encoded offsets",
+       makeChunk(
+           kNumParents,
+           {encodeTrivial(parents),
+            encodeTrivial(manyOffsets),
+            encodeTrivial(parents)},
+           {kNumParents, kNumParents})},
+      {"string root",
+       makeStringChunk(encodeTrivial<std::string_view>({"a", "b"}))},
+      {"string leaf",
+       makeChunk(
+           3,
+           {values0_,
+            childOffsets_,
+            encodeTrivial<std::string_view>({"b", "", "cc"})},
+           {2, 3},
+           stringLeaf)},
+      {"long string leaf",
+       makeChunk(
+           kNumParents,
+           {encodeTrivial(parents),
+            encodeTrivial(manyOffsets),
+            encodeTrivial(manyStrings)},
+           {kNumParents, kNumParents},
+           stringLeaf)},
+  };
+  for (const bool cacheEncodingViews : {false, true}) {
+    const auto open = [&](const std::string& chunk) {
+      return std::make_unique<TrieKeyReader>(
+          chunk, cacheEncodingViews, keyCodec_, sortOrders_, pool_.get());
+    };
+    for (const auto& from : chunks) {
+      for (const auto& to : chunks) {
+        SCOPED_TRACE(
+            fmt::format(
+                "from {} to {}, cacheEncodingViews {}",
+                from.name,
+                to.name,
+                cacheEncodingViews));
+        const auto expected = open(to.chunk);
+        const auto numRows = expected->rowCount();
+        const auto keys = expected->materialize(0, numRows);
+        const auto reader = open(from.chunk);
+        // Moves away and back too, so that the reader reuses what the first
+        // rebind() kept.
+        for (const auto* chunk : {&to.chunk, &from.chunk, &to.chunk}) {
+          ASSERT_TRUE(reader->rebind(*chunk));
+        }
+        ASSERT_EQ(reader->rowCount(), numRows);
+        EXPECT_EQ(reader->materialize(0, numRows), keys);
+        EXPECT_EQ(readBatches(*reader, 0, numRows), keys);
+        for (const auto& key : keys) {
+          EXPECT_EQ(reader->seek(key), expected->seek(key));
+          EXPECT_EQ(
+              reader->seek(key, /*inclusive=*/false),
+              expected->seek(key, /*inclusive=*/false));
+        }
+      }
+    }
+  }
+}
+
+// rebind() checks the chunk as opening it does.
+TEST_F(TrieKeyReaderChunkTest, rebindRejectsMalformedChunks) {
+  const auto chunk = makeChunk(3, {values0_, childOffsets_, values1_});
+  const auto open = [&]() {
+    return std::make_unique<TrieKeyReader>(
+        chunk,
+        /*cacheEncodingViews=*/false,
+        keyCodec_,
+        sortOrders_,
+        pool_.get());
+  };
+  {
+    SCOPED_TRACE("truncated");
+    NIMBLE_ASSERT_FILE_THROW(
+        open()->rebind(std::string_view{chunk}.substr(0, 4)),
+        "Truncated TrieKeyReader metadata.");
+  }
+  {
+    SCOPED_TRACE("trailing data");
+    const auto longChunk = chunk + "x";
+    NIMBLE_ASSERT_FILE_THROW(
+        open()->rebind(longChunk), "TrieKeyReader contains trailing data.");
+  }
+  {
+    SCOPED_TRACE("row count of another chunk");
+    const auto otherChunk = makeChunk(
+        3, {values0_, encodeTrivial<uint32_t>({0, 1, 2, 3}), values1_});
+    NIMBLE_ASSERT_FILE_THROW(
+        open()->rebind(otherChunk),
+        "TrieKeyReader child row count does not match its directory.");
+  }
+}
+
 TEST_F(TrieKeyReaderChunkTest, readsTwoStringLevels) {
   // "a" owns "x", and "b" owns "" and "x".
   const auto chunk = makeChunk(

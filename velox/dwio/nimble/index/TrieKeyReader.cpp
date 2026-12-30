@@ -26,7 +26,6 @@
 
 #include "velox/common/Casts.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
-#include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
@@ -88,15 +87,17 @@ std::string_view readSizedSequence(const char*& position, const char* end) {
 
 namespace detail {
 
-// Opens a view whose values have type T after checking the sequence's prefix,
-// physical type and row count. With 'cacheEncodingView' the view keeps the
-// lookup structures of Encoding::Options::cacheEncodingView.
+// Returns 'view' rebound to 'data', or a new view when 'view' is null or does
+// not rebind. The view's values have type T. Rebinds after checking the
+// sequence's prefix, physical type and row count. With 'cacheEncodingView' the
+// view keeps the lookup structures of Encoding::Options::cacheEncodingView.
 template <typename T>
-std::unique_ptr<TypedEncodingView<T>> createKeyView(
-    velox::memory::MemoryPool& pool,
+std::unique_ptr<TypedEncodingView<T>> bindKeyView(
+    std::unique_ptr<TypedEncodingView<T>> view,
     std::string_view data,
     uint32_t expectedRows,
-    bool cacheEncodingView) {
+    bool cacheEncodingView,
+    velox::memory::MemoryPool* pool) {
   NIMBLE_CHECK_FILE_GE(
       data.size(),
       EncodingPrefix::kFixedPrefixSize,
@@ -109,21 +110,27 @@ std::unique_ptr<TypedEncodingView<T>> createKeyView(
       EncodingPrefix::readRowCount(data, /*useVarint=*/false),
       expectedRows,
       "TrieKeyReader child row count does not match its directory.");
-  return nimble::detail::createTypedEncodingView<T>(
-      data, &pool, {.cacheEncodingView = cacheEncodingView});
+  return nimble::detail::rebindTypedEncodingView<T>(
+      std::move(view), data, pool, {.cacheEncodingView = cacheEncodingView});
 }
 
 // Type-erases physical widths so one trie can hold mixed-width sequences.
 class KeySequence {
  public:
-  explicit KeySequence(EncodingType encodingType)
-      : encodingType_{encodingType} {}
-
   virtual ~KeySequence() = default;
 
-  EncodingType encodingType() const {
-    return encodingType_;
-  }
+  // Returns the physical type of the values.
+  virtual DataType dataType() const = 0;
+
+  virtual EncodingType encodingType() const = 0;
+
+  // Moves to the sequence 'data', which must hold 'expectedRows' values of
+  // dataType(). A new sequence must be bound before any other call.
+  virtual void bind(
+      std::string_view data,
+      uint32_t expectedRows,
+      bool cacheEncodingView,
+      velox::memory::MemoryPool* pool) = 0;
 
   virtual uint32_t rowCount() const = 0;
   virtual uint64_t valueAt(uint32_t row) const = 0;
@@ -141,9 +148,6 @@ class KeySequence {
       uint32_t end,
       uint64_t value,
       uint64_t& found) const = 0;
-
- private:
-  const EncodingType encodingType_;
 };
 
 // Returns room for 'numValues' values of a level narrower than 64 bits, which a
@@ -159,10 +163,23 @@ std::span<T> narrowValuesScratch(size_t numValues) {
 template <typename T>
 class TypedKeySequence final : public KeySequence {
  public:
-  explicit TypedKeySequence(std::unique_ptr<TypedEncodingView<T>> view)
-      : KeySequence{velox::checkedNotNull(view.get())->encodingType()},
-        view_{std::move(view)},
-        rowCount_{view_->rowCount()} {}
+  DataType dataType() const override {
+    return TypeTraits<T>::dataType;
+  }
+
+  EncodingType encodingType() const override {
+    return view_->encodingType();
+  }
+
+  void bind(
+      std::string_view data,
+      uint32_t expectedRows,
+      bool cacheEncodingView,
+      velox::memory::MemoryPool* pool) override {
+    view_ = bindKeyView<T>(
+        std::move(view_), data, expectedRows, cacheEncodingView, pool);
+    rowCount_ = view_->rowCount();
+  }
 
   uint32_t rowCount() const override {
     return rowCount_;
@@ -205,16 +222,19 @@ class TypedKeySequence final : public KeySequence {
   }
 
  private:
-  const std::unique_ptr<TypedEncodingView<T>> view_;
-  const uint32_t rowCount_;
+  std::unique_ptr<TypedEncodingView<T>> view_;
+  uint32_t rowCount_{0};
 };
 
-std::unique_ptr<KeySequence> createKeySequence(
-    velox::memory::MemoryPool& pool,
+// Returns 'sequence' bound to 'data', or a new sequence when 'sequence' is null
+// or has another width.
+std::unique_ptr<KeySequence> bindKeySequence(
+    std::unique_ptr<KeySequence> sequence,
     std::string_view data,
     uint32_t expectedRows,
     uint8_t keyValueBytes,
-    bool cacheEncodingView) {
+    bool cacheEncodingView,
+    velox::memory::MemoryPool* pool) {
   const auto expectedDataType = [&] {
     switch (keyValueBytes) {
       case sizeof(uint8_t):
@@ -230,21 +250,20 @@ std::unique_ptr<KeySequence> createKeySequence(
             "Unsupported TrieKeyReader key value width: {}", keyValueBytes);
     }
   }();
-  if (expectedDataType == DataType::Uint8) {
-    return std::make_unique<TypedKeySequence<uint8_t>>(
-        createKeyView<uint8_t>(pool, data, expectedRows, cacheEncodingView));
+  if (sequence == nullptr || sequence->dataType() != expectedDataType) {
+    if (expectedDataType == DataType::Uint8) {
+      sequence = std::make_unique<TypedKeySequence<uint8_t>>();
+    } else if (expectedDataType == DataType::Uint16) {
+      sequence = std::make_unique<TypedKeySequence<uint16_t>>();
+    } else if (expectedDataType == DataType::Uint32) {
+      sequence = std::make_unique<TypedKeySequence<uint32_t>>();
+    } else {
+      NIMBLE_CHECK_EQ(expectedDataType, DataType::Uint64);
+      sequence = std::make_unique<TypedKeySequence<uint64_t>>();
+    }
   }
-  if (expectedDataType == DataType::Uint16) {
-    return std::make_unique<TypedKeySequence<uint16_t>>(
-        createKeyView<uint16_t>(pool, data, expectedRows, cacheEncodingView));
-  }
-  if (expectedDataType == DataType::Uint32) {
-    return std::make_unique<TypedKeySequence<uint32_t>>(
-        createKeyView<uint32_t>(pool, data, expectedRows, cacheEncodingView));
-  }
-  NIMBLE_CHECK_EQ(expectedDataType, DataType::Uint64);
-  return std::make_unique<TypedKeySequence<uint64_t>>(
-      createKeyView<uint64_t>(pool, data, expectedRows, cacheEncodingView));
+  sequence->bind(data, expectedRows, cacheEncodingView, pool);
+  return sequence;
 }
 
 // The strings of one string level, run after run, where the strings of a run
@@ -253,18 +272,22 @@ std::unique_ptr<KeySequence> createKeySequence(
 // of each string, as a seek reads several strings of a run.
 class StringSequence {
  public:
-  // Opens the sequence 'data', which must hold 'expectedRows' strings.
-  StringSequence(
+  // The strings descend in each run when 'descending'.
+  explicit StringSequence(bool descending) : descending_{descending} {}
+
+  // Moves to the sequence 'data', which must hold 'expectedRows' strings. A new
+  // sequence must be bound before any other call.
+  void bind(
       std::string_view data,
       uint32_t expectedRows,
-      bool descending,
-      velox::memory::MemoryPool* pool)
-      : view_{createKeyView<std::string_view>(
-            *velox::checkedNotNull(pool),
-            data,
-            expectedRows,
-            /*cacheEncodingView=*/true)},
-        descending_{descending} {}
+      velox::memory::MemoryPool* pool) {
+    view_ = bindKeyView<std::string_view>(
+        std::move(view_),
+        data,
+        expectedRows,
+        /*cacheEncodingView=*/true,
+        pool);
+  }
 
   EncodingType encodingType() const {
     return view_->encodingType();
@@ -305,8 +328,9 @@ class StringSequence {
   }
 
  private:
-  const std::unique_ptr<TypedEncodingView<std::string_view>> view_;
   const bool descending_;
+
+  std::unique_ptr<TypedEncodingView<std::string_view>> view_;
 };
 
 // Child offsets of one level: decoded values for a short sequence, the encoded
@@ -318,20 +342,28 @@ class StringSequence {
 // the entries of a read increase.
 class ChildOffsets {
  public:
-  ChildOffsets() = default;
+  // Reads and validates the encoded child offsets of 'numValues' values at one
+  // level. Decoded offsets keep the view that decoded them for the next bind()
+  // only when 'reusable'.
+  void bind(
+      const char*& position,
+      const char* end,
+      uint32_t numValues,
+      uint32_t expectedEnd,
+      std::string_view description,
+      bool cacheEncodingView,
+      bool reusable,
+      velox::memory::MemoryPool* pool);
 
-  explicit ChildOffsets(Vector<uint32_t> decoded)
-      : decoded_{std::move(decoded)} {}
-
-  ChildOffsets(
-      std::unique_ptr<TypedEncodingView<uint32_t>> encoded,
-      uint32_t maxEntry)
-      : encoded_{std::move(encoded)}, maxEntry_{maxEntry} {}
+  // Makes every value its own child, as when no offsets are stored.
+  void bindIdentity() {
+    layout_ = Layout::kIdentity;
+  }
 
   // Returns entry 'index': the first child of value 'index' at the next level
   // or, for leaf row offsets, its first source row.
   uint32_t at(uint32_t index) const {
-    if (encoded_ != nullptr) {
+    if (layout_ == Layout::kEncoded) {
       const auto entry = encoded_->readAt(index);
       NIMBLE_CHECK_FILE_LE(
           entry,
@@ -339,33 +371,33 @@ class ChildOffsets {
           "TrieKeyReader child offset exceeds the next level.");
       return entry;
     }
-    if (!decoded_.has_value()) {
+    if (layout_ == Layout::kIdentity) {
       return index;
     }
-    NIMBLE_DCHECK_LT(index, decoded_->size());
-    return (*decoded_)[index];
+    NIMBLE_DCHECK_LT(index, decoded_.size());
+    return decoded_[index];
   }
 
   // Stores in 'entries' the entries from 'begin', which a scan reads together
   // rather than one by one with at().
   void read(uint32_t begin, std::span<uint32_t> entries) const {
-    if (encoded_ != nullptr) {
+    if (layout_ == Layout::kEncoded) {
       encoded_->read(
           begin, static_cast<uint32_t>(entries.size()), entries.data());
       checkEntries(begin, entries);
       return;
     }
-    if (!decoded_.has_value()) {
+    if (layout_ == Layout::kIdentity) {
       std::iota(entries.begin(), entries.end(), begin);
       return;
     }
-    NIMBLE_DCHECK_LE(begin + entries.size(), decoded_->size());
-    std::copy_n(decoded_->data() + begin, entries.size(), entries.begin());
+    NIMBLE_DCHECK_LE(begin + entries.size(), decoded_.size());
+    std::copy_n(decoded_.data() + begin, entries.size(), entries.begin());
   }
 
   // Returns the offset range containing `position`.
   uint32_t containingRange(uint32_t position) const {
-    if (encoded_ != nullptr) {
+    if (layout_ == Layout::kEncoded) {
       // The search assumes increasing entries, which the open does not check,
       // so the range it finds is checked to contain 'position'.
       uint32_t found;
@@ -378,14 +410,23 @@ class ChildOffsets {
           "TrieKeyReader child offsets do not increase.");
       return upper - 1;
     }
-    if (!decoded_.has_value()) {
+    if (layout_ == Layout::kIdentity) {
       return position;
     }
-    return index::containingRange(
-        {decoded_->data(), decoded_->size()}, position);
+    return index::containingRange({decoded_.data(), decoded_.size()}, position);
   }
 
  private:
+  // Where the entries come from.
+  enum class Layout : uint8_t {
+    // Entry 'index' is 'index'.
+    kIdentity,
+    // 'decoded_' holds them.
+    kDecoded,
+    // Reads go to 'encoded_'.
+    kEncoded,
+  };
+
   // Checks that the encoded 'entries' read from 'begin' increase, from the
   // entry before them, and stay within the next level.
   void checkEntries(uint32_t begin, std::span<const uint32_t> entries) const {
@@ -407,45 +448,54 @@ class ChildOffsets {
         "TrieKeyReader child offset exceeds the next level.");
   }
 
-  std::optional<Vector<uint32_t>> decoded_;
+  Layout layout_{Layout::kIdentity};
+  // The entries of a short sequence, at most kMaxDecodedOffsets.
+  std::vector<uint32_t> decoded_;
+  // The view of the last encoded sequence. Other layouts keep it only for the
+  // next bind().
   std::unique_ptr<TypedEncodingView<uint32_t>> encoded_;
   // The largest entry of encoded offsets: the value count of the next level,
   // or the row count for leaf row offsets.
   uint32_t maxEntry_{0};
 };
 
-// Reads and validates the encoded child offsets of 'numValues' values at one
-// level.
-ChildOffsets readEncodedOffsets(
+void ChildOffsets::bind(
     const char*& position,
     const char* end,
     uint32_t numValues,
     uint32_t expectedEnd,
     std::string_view description,
-    velox::memory::MemoryPool& pool,
-    bool cacheEncodingView) {
+    bool cacheEncodingView,
+    bool reusable,
+    velox::memory::MemoryPool* pool) {
   // Keep short offset sets decoded. They sit at the upper levels, which every
   // seek reads, so reading them through a view would slow every seek for
   // little memory saved.
   // TODO: Read every offset set through its view once view reads cost no
   // more than a decoded lookup.
   constexpr size_t kMaxDecodedOffsets{64};
-  auto encodedOffsets = createKeyView<uint32_t>(
-      pool, readSizedSequence(position, end), numValues + 1, cacheEncodingView);
-  const auto numOffsets = encodedOffsets->rowCount();
+  encoded_ = bindKeyView<uint32_t>(
+      std::move(encoded_),
+      readSizedSequence(position, end),
+      numValues + 1,
+      cacheEncodingView,
+      pool);
+  maxEntry_ = expectedEnd;
+  const auto numOffsets = encoded_->rowCount();
   if (numOffsets > kMaxDecodedOffsets) {
     // Reads of the offsets check the entries they return.
     NIMBLE_CHECK_FILE_EQ(
-        encodedOffsets->readAt(0),
+        encoded_->readAt(0),
         0,
         "TrieKeyReader offsets must start at zero: {}.",
         description);
     NIMBLE_CHECK_FILE_EQ(
-        encodedOffsets->readAt(numOffsets - 1),
+        encoded_->readAt(numOffsets - 1),
         expectedEnd,
         "TrieKeyReader has an invalid final offset: {}.",
         description);
-    return ChildOffsets{std::move(encodedOffsets), expectedEnd};
+    layout_ = Layout::kEncoded;
+    return;
   }
   // Validates in fixed batches, so a compact sequence that claims a huge row
   // count fails without a matching allocation.
@@ -454,7 +504,7 @@ ChildOffsets readEncodedOffsets(
   for (uint32_t begin = 0; begin < numOffsets; begin += batch.size()) {
     const auto length =
         std::min(static_cast<uint32_t>(batch.size()), numOffsets - begin);
-    encodedOffsets->read(begin, length, batch.data());
+    encoded_->read(begin, length, batch.data());
     for (uint32_t i = 0; i < length; ++i) {
       if (begin + i == 0) {
         NIMBLE_CHECK_FILE_EQ(
@@ -477,15 +527,20 @@ ChildOffsets readEncodedOffsets(
       expectedEnd,
       "TrieKeyReader has an invalid final offset: {}.",
       description);
-  Vector<uint32_t> decodedOffsets{&pool, numOffsets};
-  encodedOffsets->read(0, numOffsets, decodedOffsets.data());
-  return ChildOffsets{std::move(decodedOffsets)};
+  // One batch holds every entry.
+  static_assert(kMaxDecodedOffsets <= std::tuple_size_v<decltype(batch)>);
+  decoded_.assign(batch.begin(), batch.begin() + numOffsets);
+  layout_ = Layout::kDecoded;
+  if (!reusable) {
+    encoded_.reset();
+  }
 }
 
 } // namespace detail
 
 void TrieKeyReader::readLevelWidths(const char*& position, const char* end) {
-  NIMBLE_CHECK(levelWidths_.empty());
+  levelWidths_.clear();
+  hasStringLevels_ = false;
   NIMBLE_CHECK_FILE_GE(
       remainingBytes(position, end),
       numLevels_,
@@ -510,54 +565,53 @@ void TrieKeyReader::readSequences(
     const char*& position,
     const char* end,
     std::span<const uint32_t> levelCounts,
-    velox::memory::MemoryPool* pool,
-    bool cacheEncodingViews) {
-  NIMBLE_CHECK(childOffsets_.empty(), "Trie child offsets are already read.");
-  NIMBLE_CHECK(
-      levelSequences_.empty(), "Trie level sequences are already read.");
+    bool reusable) {
   NIMBLE_CHECK_EQ(levelCounts.size(), numLevels_);
-  auto& memoryPool = *velox::checkedNotNull(pool);
   childOffsets_.resize(numLevels_);
   levelSequences_.resize(numLevels_);
-  if (hasStringLevels_) {
-    levelStrings_.resize(numLevels_);
-  }
+  levelStrings_.resize(hasStringLevels_ ? numLevels_ : 0);
   for (uint32_t level = 0; level < numLevels_; ++level) {
     if (level > 0) {
-      childOffsets_.at(level - 1) = detail::readEncodedOffsets(
+      childOffsets_.at(level - 1).bind(
           position,
           end,
           levelCounts[level - 1],
           levelCounts[level],
           "child offsets",
-          memoryPool,
-          cacheEncodingViews);
+          cacheEncodingViews_,
+          reusable,
+          pool_);
     }
     const auto sequence = readSizedSequence(position, end);
     if (isStringLevel(level)) {
-      levelStrings_.at(level) = std::make_unique<detail::StringSequence>(
-          sequence,
-          levelCounts[level],
-          /*descending=*/!sortOrders_.at(level).ascending,
-          pool);
+      auto& strings = levelStrings_.at(level);
+      if (strings == nullptr) {
+        strings = std::make_unique<detail::StringSequence>(
+            /*descending=*/!sortOrders_.at(level).ascending);
+      }
+      strings->bind(sequence, levelCounts[level], pool_);
       continue;
     }
-    levelSequences_.at(level) = detail::createKeySequence(
-        memoryPool,
+    levelSequences_.at(level) = detail::bindKeySequence(
+        std::move(levelSequences_.at(level)),
         sequence,
         levelCounts[level],
         levelWidths_.at(level),
-        cacheEncodingViews);
+        cacheEncodingViews_,
+        pool_);
   }
   if (rowCount_ > levelCounts.back()) {
-    childOffsets_.back() = detail::readEncodedOffsets(
+    childOffsets_.back().bind(
         position,
         end,
         levelCounts.back(),
         rowCount_,
         "leaf row offsets",
-        memoryPool,
-        cacheEncodingViews);
+        cacheEncodingViews_,
+        reusable,
+        pool_);
+  } else {
+    childOffsets_.back().bindIdentity();
   }
 }
 
@@ -568,8 +622,18 @@ TrieKeyReader::TrieKeyReader(
     std::span<const SortOrder> sortOrders,
     velox::memory::MemoryPool* pool)
     : keyCodec_{velox::checkedNotNull(std::move(keyCodec))},
+      cacheEncodingViews_{cacheEncodingViews},
       pool_{velox::checkedNotNull(pool)},
       sortOrders_{sortOrders.begin(), sortOrders.end()} {
+  bind(encodedData, /*reusable=*/false);
+}
+
+bool TrieKeyReader::rebind(std::string_view encodedKeys) {
+  bind(encodedKeys, /*reusable=*/true);
+  return true;
+}
+
+void TrieKeyReader::bind(std::string_view encodedData, bool reusable) {
   NIMBLE_CHECK_FILE_GE(
       encodedData.size(),
       TrieKeyFormat::kHeaderSize,
@@ -611,7 +675,7 @@ TrieKeyReader::TrieKeyReader(
       levelCounts.back(),
       "TrieKeyReader has fewer rows than distinct keys.");
 
-  readSequences(position, end, levelCounts, pool_, cacheEncodingViews);
+  readSequences(position, end, levelCounts, reusable);
   NIMBLE_CHECK_FILE_EQ(
       remainingBytes(position, end),
       0,

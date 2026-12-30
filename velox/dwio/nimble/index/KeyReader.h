@@ -31,7 +31,7 @@ namespace facebook::nimble::index {
 class KeyComparator;
 class KeyEncoding;
 
-/// Immutable random-access reader for one decoded key chunk.
+/// Random-access reader for one decoded key chunk. Only rebind() changes it.
 class KeyReader {
  public:
   virtual ~KeyReader() = default;
@@ -60,6 +60,18 @@ class KeyReader {
 
   /// Returns the number of encoded keys.
   virtual uint32_t rowCount() const = 0;
+
+  /// Moves the reader to 'encodedKeys', the uncompressed keys of another chunk
+  /// of the same index, and returns true. Reuses the memory of the reader, so
+  /// opening a chunk like the previous one allocates little. Returns false and
+  /// changes nothing when the reader does not support it, which is the default.
+  ///
+  /// Only an owner that nothing shares the reader with can call this, and it
+  /// ends the cursors of the reader. A reader whose rebind() throws can only be
+  /// destroyed.
+  virtual bool rebind(std::string_view /*encodedKeys*/) {
+    return false;
+  }
 };
 
 /// Adapts a flat packed-key encoding to the key reader interface.

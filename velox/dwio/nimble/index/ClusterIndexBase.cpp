@@ -17,6 +17,7 @@
 #include "velox/dwio/nimble/index/ClusterIndexBase.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <numeric>
 #include <shared_mutex>
@@ -281,6 +282,38 @@ std::vector<uint32_t> getPartitionRows(
 
 ClusterIndexBase::~ClusterIndexBase() = default;
 
+class ClusterIndexBase::IdleKeyChunk {
+ public:
+  IdleKeyChunk() = default;
+
+  IdleKeyChunk(const IdleKeyChunk&) = delete;
+  IdleKeyChunk& operator=(const IdleKeyChunk&) = delete;
+  IdleKeyChunk(IdleKeyChunk&&) = delete;
+  IdleKeyChunk& operator=(IdleKeyChunk&&) = delete;
+
+  ~IdleKeyChunk() {
+    delete chunk_.load(std::memory_order_acquire);
+  }
+
+  // Returns the idle chunk, or null when there is none.
+  std::unique_ptr<DecodedKeyChunk> take() {
+    return std::unique_ptr<DecodedKeyChunk>{
+        chunk_.exchange(nullptr, std::memory_order_acquire)};
+  }
+
+  // Keeps 'chunk' in place of the chunk it holds. Releases the bytes of the
+  // file that 'chunk' reads, such as a block cache pin, but not its copy.
+  void put(std::unique_ptr<DecodedKeyChunk> chunk) {
+    chunk->handle.reset();
+    chunk->stringBuffers.clear();
+    delete chunk_.exchange(chunk.release(), std::memory_order_acq_rel);
+  }
+
+ private:
+  // Owned. Atomic, as the last user of a chunk can release it on any thread.
+  std::atomic<DecodedKeyChunk*> chunk_{nullptr};
+};
+
 ClusterIndexBase::ClusterIndexBase(
     Section rootSection,
     std::shared_ptr<MetadataInput> metadataInput,
@@ -316,6 +349,7 @@ ClusterIndexBase::ClusterIndexBase(
       keyComparator_{keyComparator},
       pool_{pool},
       pinIndex_{pinIndex},
+      idleKeyChunk_{pinIndex ? nullptr : std::make_shared<IdleKeyChunk>()},
       partitions_(numPartitions_) {
   // Only the Stripe layout locates key streams, in the stripes of the file.
   if (keyStreamLayout_ == KeyStreamLayout::kStripe) {
@@ -1060,27 +1094,39 @@ ClusterIndexBase::Layout ClusterIndexBase::layout(bool detail) const {
 // ClusterIndexBase::DecodedChunk
 // ---------------------------------------------------------------------------
 
-namespace {
-
-// Decodes a copy of the bytes of 'keyChunk' in a buffer from 'pool', so that a
-// cached chunk holds only the bytes of the chunk instead of the caller's whole
-// load, and never reads bytes that the caller frees.
-std::shared_ptr<DecodedKeyChunk> decodeKeyChunkCopy(
-    const IndexLookup::KeyChunk& keyChunk,
-    const KeyReaderFactory& readerFactory,
-    velox::memory::MemoryPool* pool) {
-  auto copy = velox::AlignedBuffer::allocate<char>(keyChunk.data.size(), pool);
-  std::memcpy(
-      copy->asMutable<char>(), keyChunk.data.data(), keyChunk.data.size());
-  const std::string_view chunk{copy->as<char>(), copy->size()};
-  return decodeKeyChunk(
-      chunk,
-      std::make_shared<velox::BufferPtr>(std::move(copy)),
-      readerFactory,
-      pool);
+std::shared_ptr<DecodedKeyChunk> ClusterIndexBase::decodeChunk(
+    const IndexPartitionBase& partition,
+    const ChunkLocation& chunkLocation,
+    const std::optional<KeyChunk>& keyChunk) const {
+  auto decoded = idleKeyChunk_ == nullptr ? nullptr : idleKeyChunk_->take();
+  if (decoded == nullptr) {
+    decoded = std::make_unique<DecodedKeyChunk>();
+  }
+  // Only a Stripe layout index takes a key chunk, so the chunk has a stripe.
+  if (keyChunk.has_value() &&
+      keyChunk->stripe == partition.chunkStripe(chunkLocation.chunkIndex)) {
+    NIMBLE_CHECK_EQ(
+        keyChunk->data.size(),
+        chunkLocation.chunkSize,
+        "The given key chunk of stripe {} is not the key stream of the stripe",
+        keyChunk->stripe);
+    // Decodes a copy, so that a cached chunk holds only the bytes of the chunk
+    // instead of the caller's whole load, and never reads bytes that the caller
+    // frees.
+    decodeKeyChunkCopy(keyChunk->data, keyReaderFactory_, pool_, *decoded);
+  } else {
+    auto [chunk, handle] =
+        dataInput_->read(partition.chunkStreamRegion(chunkLocation));
+    decodeKeyChunk(
+        chunk, std::move(handle), keyReaderFactory_, pool_, *decoded);
+  }
+  if (idleKeyChunk_ == nullptr) {
+    return decoded;
+  }
+  return {decoded.release(), [idle = idleKeyChunk_](DecodedKeyChunk* chunk) {
+            idle->put(std::unique_ptr<DecodedKeyChunk>{chunk});
+          }};
 }
-
-} // namespace
 
 ClusterIndexBase::DecodedChunk ClusterIndexBase::getDecodedChunk(
     const IndexPartitionBase* partition,
@@ -1102,22 +1148,7 @@ ClusterIndexBase::DecodedChunk ClusterIndexBase::getDecodedChunk(
   // Decode outside the lock to avoid blocking concurrent readers.
   DecodedChunk decodedChunk;
   decodedChunk.chunkIndex = chunkLocation.chunkIndex;
-  // Only a Stripe layout index takes a key chunk, so the chunk has a stripe.
-  const bool fromKeyChunk = keyChunk.has_value() &&
-      keyChunk->stripe == loadedPartition.chunkStripe(chunkLocation.chunkIndex);
-  if (fromKeyChunk) {
-    NIMBLE_CHECK_EQ(
-        keyChunk->data.size(),
-        chunkLocation.chunkSize,
-        "The given key chunk of stripe {} is not the key stream of the stripe",
-        keyChunk->stripe);
-    decodedChunk.data = decodeKeyChunkCopy(*keyChunk, keyReaderFactory_, pool_);
-  } else {
-    auto [chunk, handle] =
-        dataInput_->read(loadedPartition.chunkStreamRegion(chunkLocation));
-    decodedChunk.data =
-        decodeKeyChunk(chunk, std::move(handle), keyReaderFactory_, pool_);
-  }
+  decodedChunk.data = decodeChunk(loadedPartition, chunkLocation, keyChunk);
 
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::index::ClusterIndexBase::getDecodedChunk",
