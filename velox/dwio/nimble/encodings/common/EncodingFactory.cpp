@@ -49,6 +49,7 @@
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingTypeDispatch.h"
@@ -133,6 +134,10 @@ FOLLY_ALWAYS_INLINE std::unique_ptr<Encoding> createEncoding(
     }
     case EncodingType::Varint: {
       RETURN_ENCODING_BY_VARINT_TYPE(VarintEncoding, dataType);
+    }
+    case EncodingType::VarintV2: {
+      // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+      RETURN_ENCODING_BY_VARINT_TYPE(VarintV2Encoding, dataType);
     }
     case EncodingType::Constant: {
       RETURN_ENCODING_BY_DATA_TYPE(ConstantEncoding, dataType);
@@ -424,6 +429,16 @@ std::string_view EncodingFactory::encode(
       }
       NIMBLE_INCOMPATIBLE_ENCODING(
           "Varint encoding can only be selected for large numeric data types.");
+    }
+    case EncodingType::VarintV2: {
+      if constexpr (
+          isNumericType<physicalType>() &&
+          (sizeof(physicalType) == 4 || sizeof(physicalType) == 8)) {
+        return VarintV2Encoding<T>::encode(
+            selection, castedValues, buffer, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "VarintV2 encoding can only be selected for 32- and 64-bit numeric data types.");
     }
     case EncodingType::MainlyConstant: {
       if constexpr (!std::is_same<T, bool>::value) {

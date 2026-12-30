@@ -44,6 +44,7 @@
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
 
 namespace facebook::nimble {
@@ -162,6 +163,13 @@ struct EncodingSizeEstimation {
           return std::nullopt;
         }
       }
+      case EncodingType::VarintV2: {
+        if constexpr (isIntegralType<physicalType>() && sizeof(T) >= 4) {
+          return VarintV2Encoding<T>::estimateSize(statistics);
+        } else {
+          return std::nullopt;
+        }
+      }
       case EncodingType::PFOR: {
         if constexpr (isIntegralType<physicalType>()) {
           return PFOREncoding<physicalType>::estimateSize(
@@ -268,6 +276,13 @@ struct EncodingSizeEstimation {
         if constexpr (isIntegralType<T>()) {
           return ReversedEncoding<T>::estimateSize(
               values, statistics, nestedEncodingReadFactors, options);
+        } else {
+          return std::nullopt;
+        }
+      }
+      case EncodingType::VarintV2: {
+        if constexpr (isIntegralType<physicalType>() && sizeof(T) >= 4) {
+          return VarintV2Encoding<T>::estimateSize(values, statistics);
         } else {
           return std::nullopt;
         }

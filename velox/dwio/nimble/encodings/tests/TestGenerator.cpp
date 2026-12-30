@@ -961,6 +961,66 @@ int main(int argc, char* argv[]) {
       writeFile<nimble::VarintEncoding<double>>(
           rng, FLAGS_output_dir, rowCount);
     }
+    if (match("VarintV2")) {
+      writeFile<nimble::VarintV2Encoding<int32_t>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<uint32_t>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<int64_t>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<uint64_t>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<float>>(
+          rng, FLAGS_output_dir, rowCount);
+      writeFile<nimble::VarintV2Encoding<double>>(
+          rng, FLAGS_output_dir, rowCount);
+      if (rowCount > 0) {
+        // Mixed-sign small values mixed with a large positive outlier force
+        // kFlagZigZag in VarintV2Encoding::encode().
+        writeFile<nimble::VarintV2Encoding<int32_t>, std::mt19937&>(
+            rng,
+            FLAGS_output_dir,
+            rowCount,
+            [](std::mt19937&, nimble::Buffer& buffer, int count) {
+              nimble::Vector<int32_t> data{&buffer.getMemoryPool()};
+              data.reserve(count);
+              for (int i = 0; i < count; ++i) {
+                if (i == 0) {
+                  data.push_back(std::numeric_limits<int32_t>::min());
+                } else if (i == 1) {
+                  data.push_back(std::numeric_limits<int32_t>::max());
+                } else {
+                  data.push_back(i % 3 == 0 ? -(i * 5 + 1) : (i * 3));
+                }
+              }
+              return data;
+            },
+            "zigzag");
+        writeFile<nimble::VarintV2Encoding<int64_t>, std::mt19937&>(
+            rng,
+            FLAGS_output_dir,
+            rowCount,
+            [](std::mt19937&, nimble::Buffer& buffer, int count) {
+              nimble::Vector<int64_t> data{&buffer.getMemoryPool()};
+              data.reserve(count);
+              for (int i = 0; i < count; ++i) {
+                if (i == 0) {
+                  data.push_back(std::numeric_limits<int64_t>::min());
+                } else if (i == 1) {
+                  data.push_back(std::numeric_limits<int64_t>::max());
+                } else if (i % 13 == 0) {
+                  data.push_back((int64_t{1} << 60) + i);
+                } else {
+                  data.push_back(
+                      i % 3 == 0 ? -static_cast<int64_t>(i * 7 + 1)
+                                 : static_cast<int64_t>(i * 5));
+                }
+              }
+              return data;
+            },
+            "zigzag");
+      }
+    }
   }
 
   return 0;
