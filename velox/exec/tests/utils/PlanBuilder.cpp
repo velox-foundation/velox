@@ -22,6 +22,7 @@
 #include "velox/duckdb/conversion/DuckParser.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/HashPartitionFunction.h"
+#include "velox/exec/ParDo.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/exec/TableWriter.h"
 #include "velox/exec/WindowFunction.h"
@@ -2693,6 +2694,28 @@ PlanBuilder& PlanBuilder::unnest(
       markerName,
       planNode_);
   VELOX_CHECK(planNode_->supportsBarrier());
+  return *this;
+}
+
+PlanBuilder& PlanBuilder::parDo(
+    const std::string& functionName,
+    const std::vector<std::string>& inputs,
+    const std::vector<std::string>& replicateColumns,
+    const std::vector<std::string>& outputNames) {
+  VELOX_CHECK_NOT_NULL(planNode_, "ParDo cannot be the source node");
+  std::vector<core::TypedExprPtr> typedInputs;
+  typedInputs.reserve(inputs.size());
+  for (const auto& input : inputs) {
+    typedInputs.push_back(
+        parseExpr(input, planNode_->outputType(), options_, pool_));
+  }
+  planNode_ = exec::makeParDoNode(
+      nextPlanNodeId(),
+      functionName,
+      std::move(typedInputs),
+      replicateColumns,
+      outputNames,
+      planNode_);
   return *this;
 }
 
