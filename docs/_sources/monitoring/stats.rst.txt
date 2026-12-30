@@ -506,9 +506,9 @@ These stats are reported only by connector data or index sources.
      -
      - The total number of read segments across all stripes during index lookup.
        A read segment is a contiguous row range within a stripe that needs to be
-       read. When filters are present, overlapping request ranges are split at
-       boundaries to enable per-request output tracking. Without filters,
-       overlapping ranges are merged to minimize I/O.
+       read. Overlapping and adjacent request ranges are merged so that each row
+       is read once. With filters, each request takes the rows of its range
+       that pass.
    * - numIndexLookupRequests
      -
      - The number of index lookup requests submitted in startLookup(). Each

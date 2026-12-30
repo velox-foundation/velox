@@ -725,9 +725,9 @@ converted to leverage file index structures for row pruning.</p></td>
 <td></td>
 <td><p>The total number of read segments across all stripes during index lookup.
 A read segment is a contiguous row range within a stripe that needs to be
-read. When filters are present, overlapping request ranges are split at
-boundaries to enable per-request output tracking. Without filters,
-overlapping ranges are merged to minimize I/O.</p></td>
+read. Overlapping and adjacent request ranges are merged so that each row
+is read once. With filters, each request takes the rows of its range
+that pass.</p></td>
 </tr>
 <tr class="row-odd"><td><p>numIndexLookupRequests</p></td>
 <td></td>
