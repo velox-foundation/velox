@@ -197,10 +197,8 @@ class SparkQueryRunnerToSqlPlanNodeVisitor
   void visit(const core::ValuesNode& node, core::PlanNodeVisitorContext& ctx)
       const override;
 
-  void visit(const core::WindowNode&, core::PlanNodeVisitorContext&)
-      const override {
-    VELOX_NYI();
-  }
+  void visit(const core::WindowNode& node, core::PlanNodeVisitorContext& ctx)
+      const override;
 
   // Used to visit custom PlanNodes that extend the set provided by Velox.
   void visit(const core::PlanNode&, core::PlanNodeVisitorContext&)
