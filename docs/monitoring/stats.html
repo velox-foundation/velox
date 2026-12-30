@@ -839,9 +839,10 @@ Use <code class="docutils literal notranslate"><span class="pre">storageReadByte
 <p>The reads that merge the keys apply the filters that read only primary keys
 that are not partition columns. Such a filter keeps every row of a key or none.
 A filter on another column could drop the latest row of a key and return an
-older one, so it applies after the merge, as do dynamic filters. That holds even
-for files whose key ranges overlap no other file, to which Paimon Java and
-Paimon C++ apply every filter.</p>
+older one, so it applies after the merge. That holds even for files whose key
+ranges overlap no other file, to which Paimon Java and Paimon C++ apply every
+filter. A dynamic filter on a key applies to these reads if it arrives before
+the merge of the split starts, and to the merged rows otherwise.</p>
 <ul class="simple">
 <li><p>Single-column filters such as <code class="docutils literal notranslate"><span class="pre">id</span> <span class="pre">=</span> <span class="pre">1</span></code> and <code class="docutils literal notranslate"><span class="pre">id</span> <span class="pre">IN</span> <span class="pre">(1,</span> <span class="pre">2)</span></code> can prune
 files, DWRF and ORC strides, Parquet row groups, and Nimble stripes and chunks
@@ -863,9 +864,9 @@ in <code class="docutils literal notranslate"><span class="pre">chunkSkippedRows
 index.</p>
 <p>With <code class="docutils literal notranslate"><span class="pre">selective_nimble_reader_enabled</span></code> set to false, the Nimble batch reader
 uses no statistics, so it prunes no files, stripes or chunks, and only filters
-the rows it has read. It does not return the file positions of rows, which
-<code class="docutils literal notranslate"><span class="pre">deduplicate</span></code>, <code class="docutils literal notranslate"><span class="pre">first-row</span></code> and deletion vectors need, so the merge reads
-that need them apply no key filters.</p>
+the rows it has read. It does not return the file positions of rows, which a
+merge needs from reads that filter rows, so the merge reads that use it apply no
+key filters.</p>
 <table class="docutils align-default">
 <colgroup>
 <col style="width: 40.0%" />

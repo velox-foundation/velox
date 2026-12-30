@@ -607,9 +607,10 @@ Use ``storageReadBytes`` to measure physical reads.
 The reads that merge the keys apply the filters that read only primary keys
 that are not partition columns. Such a filter keeps every row of a key or none.
 A filter on another column could drop the latest row of a key and return an
-older one, so it applies after the merge, as do dynamic filters. That holds even
-for files whose key ranges overlap no other file, to which Paimon Java and
-Paimon C++ apply every filter.
+older one, so it applies after the merge. That holds even for files whose key
+ranges overlap no other file, to which Paimon Java and Paimon C++ apply every
+filter. A dynamic filter on a key applies to these reads if it arrives before
+the merge of the split starts, and to the merged rows otherwise.
 
 - Single-column filters such as ``id = 1`` and ``id IN (1, 2)`` can prune
   files, DWRF and ORC strides, Parquet row groups, and Nimble stripes and chunks
@@ -632,9 +633,9 @@ index.
 
 With ``selective_nimble_reader_enabled`` set to false, the Nimble batch reader
 uses no statistics, so it prunes no files, stripes or chunks, and only filters
-the rows it has read. It does not return the file positions of rows, which
-``deduplicate``, ``first-row`` and deletion vectors need, so the merge reads
-that need them apply no key filters.
+the rows it has read. It does not return the file positions of rows, which a
+merge needs from reads that filter rows, so the merge reads that use it apply no
+key filters.
 
 .. list-table::
    :widths: 50 25 50
