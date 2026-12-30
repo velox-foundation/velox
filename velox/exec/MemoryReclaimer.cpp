@@ -56,6 +56,16 @@ void MemoryReclaimer::leaveArbitration() noexcept {
   driver->task()->leaveSuspended(driver->state());
 }
 
+// The arbitration hooks only suspend and resume the calling driver; subclasses
+// that override them (e.g. to skip suspension) get the same behavior here.
+void MemoryReclaimer::enterSuspendedSection() {
+  enterArbitration();
+}
+
+void MemoryReclaimer::leaveSuspendedSection() noexcept {
+  leaveArbitration();
+}
+
 void MemoryReclaimer::abort(
     memory::MemoryPool* pool,
     const std::exception_ptr& error) {

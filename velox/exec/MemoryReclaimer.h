@@ -31,6 +31,10 @@ class MemoryReclaimer : public memory::MemoryReclaimer {
 
   void leaveArbitration() noexcept override;
 
+  void enterSuspendedSection() override;
+
+  void leaveSuspendedSection() noexcept override;
+
   void abort(memory::MemoryPool* pool, const std::exception_ptr& error)
       override;
 
