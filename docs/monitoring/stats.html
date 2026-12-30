@@ -725,9 +725,9 @@ converted to leverage file index structures for row pruning.</p></td>
 <td></td>
 <td><p>The total number of read segments across all stripes during index lookup.
 A read segment is a contiguous row range within a stripe that needs to be
-read. Overlapping and adjacent request ranges are merged so that each row
-is read once. With filters, each request takes the rows of its range
-that pass.</p></td>
+read. When filters are present, overlapping request ranges are split at
+boundaries to enable per-request output tracking. Without filters,
+overlapping ranges are merged to minimize I/O.</p></td>
 </tr>
 <tr class="row-odd"><td><p>numIndexLookupRequests</p></td>
 <td></td>
@@ -818,15 +818,55 @@ format-specific stats are prefixed with the file format name
 reported per column using <code class="docutils literal notranslate"><span class="pre">column_&lt;nodeId&gt;</span></code> and the column type. For example,
 <code class="docutils literal notranslate"><span class="pre">parquet.pageLoadTimeNanos</span></code> aggregates all Parquet columns, while
 <code class="docutils literal notranslate"><span class="pre">parquet.column_2.BIGINT.pageLoadTimeNanos</span></code> identifies one column.</p>
-<p>The Paimon connector reports the same stats. A Paimon split can hold several
-files, and its reader stats, such as <code class="docutils literal notranslate"><span class="pre">skippedStrides</span></code> and <code class="docutils literal notranslate"><span class="pre">numStripes</span></code>, sum
-those of its files. A primary-key split is merged on read when it is not
-<code class="docutils literal notranslate"><span class="pre">rawConvertible</span></code>, or when one of its files, written by an older Paimon
-version, has no <code class="docutils literal notranslate"><span class="pre">deleteRowCount</span></code>. Under the deduplicate and first-row merge
-engines, a merged split reads each file twice: once to merge the keys and once
-to return the merged rows. Both reads add to the IO stats, and only the second
-adds to the reader stats. Under the partial-update and aggregation merge
-engines, a merged split reads each file once and reports only IO stats.</p>
+<p>The Paimon connector sums reader stats such as <code class="docutils literal notranslate"><span class="pre">skippedStrides</span></code> and
+<code class="docutils literal notranslate"><span class="pre">numStripes</span></code> across all file reads in a split. It merges primary-key splits
+on read when <code class="docutils literal notranslate"><span class="pre">rawConvertible</span></code> is false or an older file lacks
+<code class="docutils literal notranslate"><span class="pre">deleteRowCount</span></code>.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">partial-update</span></code> and <code class="docutils literal notranslate"><span class="pre">aggregation</span></code> read each file once. The raw input rows
+of the scan include those that this read drops by filters or deletion vectors.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">deduplicate</span></code> and <code class="docutils literal notranslate"><span class="pre">first-row</span></code> first select the winning rows, then read
+the files containing those rows. Both passes contribute to IO and reader
+stats. A file read in both passes counts twice in <code class="docutils literal notranslate"><span class="pre">processedSplits</span></code>. The
+raw input rows of the scan are those that the second pass reads.</p></li>
+</ul>
+<p>When file statistics rule out a file, <code class="docutils literal notranslate"><span class="pre">skippedSplitBytes</span></code> includes its size
+on storage. The second pass skips files with no selected rows and adds their
+size from the split metadata, or zero if unknown. For example, if statistics
+rule out a 10 MB file in the first pass and the metadata also reports 10 MB,
+the two passes add 2 to <code class="docutils literal notranslate"><span class="pre">skippedSplits</span></code> and 20 MB to <code class="docutils literal notranslate"><span class="pre">skippedSplitBytes</span></code>.
+Use <code class="docutils literal notranslate"><span class="pre">storageReadBytes</span></code> to measure physical reads.</p>
+<p>The reads that merge the keys apply the filters that read only primary keys
+that are not partition columns. Such a filter keeps every row of a key or none.
+A filter on another column could drop the latest row of a key and return an
+older one, so it applies after the merge. That holds even for files whose key
+ranges overlap no other file, to which Paimon Java and Paimon C++ apply every
+filter. A dynamic filter on a key applies to these reads if it arrives before
+the merge of the split starts, and to the merged rows otherwise.</p>
+<ul class="simple">
+<li><p>Single-column filters such as <code class="docutils literal notranslate"><span class="pre">id</span> <span class="pre">=</span> <span class="pre">1</span></code> and <code class="docutils literal notranslate"><span class="pre">id</span> <span class="pre">IN</span> <span class="pre">(1,</span> <span class="pre">2)</span></code> can prune
+files, DWRF and ORC strides, Parquet row groups, and Nimble stripes and chunks
+using statistics. They can also filter individual rows.</p></li>
+<li><p>The conjuncts of an <code class="docutils literal notranslate"><span class="pre">AND</span></code> apply separately, so <code class="docutils literal notranslate"><span class="pre">id</span> <span class="pre">=</span> <span class="pre">1</span> <span class="pre">AND</span> <span class="pre">sub</span> <span class="pre">=</span> <span class="pre">1</span></code> is
+two single-column filters.</p></li>
+<li><p>Other filters on several key columns, such as <code class="docutils literal notranslate"><span class="pre">id</span> <span class="pre">=</span> <span class="pre">1</span> <span class="pre">OR</span> <span class="pre">sub</span> <span class="pre">=</span> <span class="pre">1</span></code>, can
+prune DWRF and ORC strides and Parquet row groups using statistics. They prune
+nothing in Nimble files. The scan evaluates them in full on the merged rows.</p></li>
+<li><p>Filters that no statistics can test, such as <code class="docutils literal notranslate"><span class="pre">id</span> <span class="pre">%</span> <span class="pre">2</span> <span class="pre">=</span> <span class="pre">0</span></code>, apply only after
+the merge.</p></li>
+</ul>
+<p>Skipping a stride increments <code class="docutils literal notranslate"><span class="pre">skippedStrides</span></code>. It saves decoding, but not
+always IO: DWRF and ORC readers load a stripe before they test its strides, so
+they can read its data even if they then skip every stride in it. The selective
+Nimble reader uses V2 chunk statistics to skip stripes and chunks. It counts
+skipped stripes in <code class="docutils literal notranslate"><span class="pre">skippedStrides</span></code> and the rows of skipped stripes and chunks
+in <code class="docutils literal notranslate"><span class="pre">chunkSkippedRows</span></code>. Paimon merge reads do not load the Nimble cluster
+index.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">selective_nimble_reader_enabled</span></code> set to false, the Nimble batch reader
+uses no statistics, so it prunes no files, stripes or chunks, and only filters
+the rows it has read. It does not return the file positions of rows, which a
+merge needs from reads that filter rows, so the merge reads that use it apply no
+key filters.</p>
 <table class="docutils align-default">
 <colgroup>
 <col style="width: 40.0%" />
@@ -842,7 +882,9 @@ engines, a merged split reads each file once and reports only IO stats.</p>
 <tbody>
 <tr class="row-even"><td><p>skippedSplits</p></td>
 <td></td>
-<td><p>The number of splits skipped based on file statistics.</p></td>
+<td><p>The number of splits skipped based on file statistics. A Paimon split
+counts each read of a file skipped this way, and each file of which a
+merge picks no row.</p></td>
 </tr>
 <tr class="row-odd"><td><p>processedSplits</p></td>
 <td></td>
@@ -850,7 +892,9 @@ engines, a merged split reads each file once and reports only IO stats.</p>
 </tr>
 <tr class="row-even"><td><p>skippedSplitBytes</p></td>
 <td><p>bytes</p></td>
-<td><p>The total bytes in splits skipped based on file statistics.</p></td>
+<td><p>Logical bytes skipped across the reads counted by <code class="docutils literal notranslate"><span class="pre">skippedSplits</span></code>.
+For a split skipped using file statistics, only bytes within the file
+count.</p></td>
 </tr>
 <tr class="row-odd"><td><p>skippedStrides</p></td>
 <td></td>
