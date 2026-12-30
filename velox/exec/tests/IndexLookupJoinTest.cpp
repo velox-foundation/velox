@@ -356,6 +356,21 @@ TEST_F(IndexLookupJoinTest, joinCondition) {
 TEST_P(IndexLookupJoinTest, planNodeAndSerde) {
   TestIndexTableHandle::registerSerDe();
 
+  {
+    const TestIndexTableHandle handle(
+        kTestIndexConnectorName,
+        nullptr,
+        /*asyncLookup=*/false,
+        /*needsIndexSplit=*/false,
+        "lookup");
+    ASSERT_EQ(handle.name(), "lookup");
+    ASSERT_EQ(
+        ISerializable::deserialize<connector::ConnectorTableHandle>(
+            handle.serialize())
+            ->name(),
+        "lookup");
+  }
+
   auto indexConnectorHandle =
       makeIndexTableHandle(nullptr, true, GetParam().needsIndexSplit);
 
