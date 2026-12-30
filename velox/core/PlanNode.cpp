@@ -2071,13 +2071,20 @@ IndexLookupJoinNode::IndexLookupJoinNode(
   }
 
   auto numOutputColumns = outputType_->size();
+  // A left semi project join emits each probe row once with its match flag,
+  // the marker column.
+  VELOX_USER_CHECK(
+      joinType_ != JoinType::kLeftSemiProject || hasMarker_,
+      "An index lookup left semi project join needs its match column");
   if (hasMarker_) {
     VELOX_USER_CHECK(
-        isLeftJoin(),
-        "Index join match column can only present for {} but not {}",
-        JoinTypeName::toName(JoinType::kLeft),
+        isLeftJoin() || joinType_ == JoinType::kLeftSemiProject,
+        "Index lookup join match column is only supported for left and left semi project joins: {}",
         JoinTypeName::toName(joinType_));
-    // Last output column must be a boolean 'match'.
+    VELOX_USER_CHECK_GT(
+        numOutputColumns,
+        0,
+        "Index lookup join output must include the match column");
     --numOutputColumns;
     VELOX_USER_CHECK_EQ(
         outputType_->childAt(numOutputColumns),
@@ -2089,6 +2096,14 @@ IndexLookupJoinNode::IndexLookupJoinNode(
     const auto& name = outputType_->nameOf(numOutputColumns);
     VELOX_USER_CHECK(!leftType->containsChild(name));
     VELOX_USER_CHECK(!rightType->containsChild(name));
+  }
+  if (isLeftSemiFilterJoin() || isLeftSemiProjectJoin() || isAntiJoin()) {
+    for (auto i = 0; i < numOutputColumns; ++i) {
+      VELOX_USER_CHECK(
+          leftType->containsChild(outputType_->nameOf(i)),
+          "Index lookup semi or anti join output must come from the left side: {}",
+          outputType_->nameOf(i));
+    }
   }
 
   checkJoinOutput(leftType, rightType, outputType_, numOutputColumns);
@@ -2208,6 +2223,12 @@ bool IndexLookupJoinNode::isSupported(JoinType joinType) {
     case JoinType::kInner:
       [[fallthrough]];
     case JoinType::kLeft:
+      [[fallthrough]];
+    case JoinType::kLeftSemiFilter:
+      [[fallthrough]];
+    case JoinType::kLeftSemiProject:
+      [[fallthrough]];
+    case JoinType::kAnti:
       return true;
     default:
       return false;

@@ -2284,6 +2284,543 @@ TEST_P(IndexLookupJoinTest, prefixKeysEqualJoin) {
   }
 }
 
+TEST_P(IndexLookupJoinTest, semiFilterJoin) {
+  // Each probe row is emitted once when any lookup hit passes the filter,
+  // whatever the number of hits; probe rows without a passing hit are dropped.
+  struct {
+    std::string filter;
+    std::string duckDbVerifySql;
+    bool needsLookupColumns{true};
+  } testSettings[] = {
+      {"",
+       "SELECT t.c0, t.c3 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0)",
+       false},
+      {"t3 % 2 = 0",
+       "SELECT t.c0, t.c3 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND t.c3 % 2 = 0)",
+       false},
+      {"any_match(array[t0], x -> x = u1)",
+       "SELECT t.c0, t.c3 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND t.c0 = u.c1)"},
+      {"u3 % 2 = 0",
+       "SELECT t.c0, t.c3 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND u.c3 % 2 = 0)"},
+      {"u3 > t3",
+       "SELECT t.c0, t.c3 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND u.c3 > t.c3)"},
+      {"u3 < 0",
+       "SELECT t.c0, t.c3 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND u.c3 < 0)"}};
+
+  IndexTableData tableData;
+  generateIndexTableData({100, 5, 1}, tableData, pool_);
+  auto probeVectors = generateProbeInput(
+      5,
+      100,
+      1,
+      tableData,
+      pool_,
+      {"t0"},
+      GetParam().hasNullKeys,
+      {},
+      {},
+      /*equalMatchPct=*/80);
+  std::vector<std::shared_ptr<TempFilePath>> probeFiles =
+      createProbeFiles(probeVectors);
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", {tableData.tableVectors});
+  const auto indexTable = TestIndexTable::create(
+      /*numEqualJoinKeys=*/1,
+      tableData.keyVectors,
+      tableData.valueVectors,
+      *pool());
+  const auto indexTableHandle = makeIndexTableHandle(
+      indexTable, GetParam().asyncLookup, GetParam().needsIndexSplit);
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.filter);
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto indexScanNode = makeIndexScanNode(
+        planNodeIdGenerator,
+        indexTableHandle,
+        makeScanOutputType({"u0", "u1", "u2", "u3", "u5"}),
+        makeIndexColumnHandles({"u0", "u1", "u2", "u3", "u5"}));
+    auto plan = makeLookupPlan(
+        planNodeIdGenerator,
+        indexScanNode,
+        {"t0"},
+        {"u0"},
+        {},
+        testData.filter,
+        /*hasMarker=*/false,
+        core::JoinType::kLeftSemiFilter,
+        {"t0", "t3"});
+    auto task = runLookupQuery(
+        plan,
+        probeFiles,
+        GetParam().serialExecution,
+        GetParam().serialExecution,
+        32,
+        GetParam().numPrefetches,
+        GetParam().needsIndexSplit,
+        testData.duckDbVerifySql);
+    const auto stats =
+        PlanNodeStats::extract(task->taskStats(), indexScanNodeId_);
+    EXPECT_GT(stats.outputRows, 0);
+    EXPECT_EQ(stats.outputBytes > 0, testData.needsLookupColumns);
+  }
+}
+
+TEST_P(IndexLookupJoinTest, semiFilterJoinHitsAcrossChunks) {
+  // Each probe key has 100 lookup hits, produced 8 at a time, and probe keys
+  // repeat within and across input batches. Whether one hit passes or several
+  // in different chunks with filtered-out chunks between, each probe row is
+  // emitted exactly once.
+  IndexTableData tableData;
+  generateIndexTableData({3, 100, 1}, tableData, pool_);
+  auto probeVectors = generateProbeInput(
+      4,
+      20,
+      1,
+      tableData,
+      pool_,
+      {"t0"},
+      GetParam().hasNullKeys,
+      {},
+      {},
+      /*equalMatchPct=*/100);
+  std::vector<std::shared_ptr<TempFilePath>> probeFiles =
+      createProbeFiles(probeVectors);
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", {tableData.tableVectors});
+  const auto indexTable = TestIndexTable::create(
+      /*numEqualJoinKeys=*/1,
+      tableData.keyVectors,
+      tableData.valueVectors,
+      *pool());
+  const auto indexTableHandle = makeIndexTableHandle(
+      indexTable, GetParam().asyncLookup, GetParam().needsIndexSplit);
+
+  const std::vector<std::pair<std::string, std::string>> filters = {
+      {"u1 = 50", "u.c1 = 50"},
+      {"u1 = 1 OR u1 = 50", "u.c1 = 1 OR u.c1 = 50"},
+      {"u1 = 2 OR u1 = 51 OR u1 = 99", "u.c1 = 2 OR u.c1 = 51 OR u.c1 = 99"}};
+  for (const auto& [filter, duckDbFilter] : filters) {
+    SCOPED_TRACE(filter);
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto indexScanNode = makeIndexScanNode(
+        planNodeIdGenerator,
+        indexTableHandle,
+        makeScanOutputType({"u0", "u1", "u2", "u3"}),
+        makeIndexColumnHandles({"u0", "u1", "u2", "u3"}));
+    auto plan = makeLookupPlan(
+        planNodeIdGenerator,
+        indexScanNode,
+        {"t0"},
+        {"u0"},
+        {},
+        filter,
+        /*hasMarker=*/false,
+        core::JoinType::kLeftSemiFilter,
+        {"t0", "t3"});
+    AssertQueryBuilder queryBuilder(duckDbQueryRunner_);
+    queryBuilder.plan(plan)
+        .config(
+            core::QueryConfig::kIndexLookupJoinMaxPrefetchBatches,
+            std::to_string(GetParam().numPrefetches))
+        .config(core::QueryConfig::kPreferredOutputBatchRows, "8")
+        .config(core::QueryConfig::kMaxOutputBatchRows, "8")
+        .config(
+            core::QueryConfig::kPreferredOutputBatchBytes,
+            std::to_string(1ULL << 30))
+        .config(core::QueryConfig::kIndexLookupJoinSplitOutput, "true")
+        .splits(probeScanNodeId_, makeHiveConnectorSplits(probeFiles))
+        .serialExecution(GetParam().serialExecution)
+        .barrierExecution(GetParam().serialExecution);
+    if (GetParam().needsIndexSplit) {
+      queryBuilder.split(
+          indexScanNodeId_,
+          Split(
+              std::make_shared<TestIndexConnectorSplit>(
+                  kTestIndexConnectorName)));
+    }
+    queryBuilder.assertResults(
+        fmt::format(
+            "SELECT t.c0, t.c3 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND ({}))",
+            duckDbFilter));
+  }
+}
+
+TEST_F(IndexLookupJoinTest, semiFilterJoinRejectsMarker) {
+  IndexTableData tableData;
+  generateIndexTableData({10, 1, 1}, tableData, pool_);
+  const auto indexTable = TestIndexTable::create(
+      1, tableData.keyVectors, tableData.valueVectors, *pool());
+  const auto indexTableHandle = makeIndexTableHandle(indexTable, false, false);
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto indexScanNode = makeIndexScanNode(
+      planNodeIdGenerator,
+      indexTableHandle,
+      makeScanOutputType({"u0", "u1"}),
+      makeIndexColumnHandles({"u0", "u1"}));
+  VELOX_ASSERT_THROW(
+      makeLookupPlan(
+          planNodeIdGenerator,
+          indexScanNode,
+          {"t0"},
+          {"u0"},
+          {},
+          "",
+          /*hasMarker=*/true,
+          core::JoinType::kLeftSemiFilter,
+          {"t0"}),
+      "Index lookup join match column is only supported for left and left semi project joins: LEFT SEMI (FILTER)");
+}
+
+TEST_P(IndexLookupJoinTest, antiFilterJoin) {
+  // Each probe row without a lookup hit that passes the filter is emitted
+  // once, including rows with null keys; rows with a passing hit are dropped.
+  struct {
+    std::string filter;
+    std::string duckDbVerifySql;
+  } testSettings[] = {
+      {"",
+       "SELECT t.c0, t.c3 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0)"},
+      {"u3 % 2 = 0",
+       "SELECT t.c0, t.c3 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND u.c3 % 2 = 0)"},
+      {"u3 > t3",
+       "SELECT t.c0, t.c3 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND u.c3 > t.c3)"},
+      {"u3 < 0",
+       "SELECT t.c0, t.c3 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND u.c3 < 0)"}};
+
+  IndexTableData tableData;
+  generateIndexTableData({100, 5, 1}, tableData, pool_);
+  auto probeVectors = generateProbeInput(
+      5,
+      100,
+      1,
+      tableData,
+      pool_,
+      {"t0"},
+      GetParam().hasNullKeys,
+      {},
+      {},
+      /*equalMatchPct=*/80);
+  std::vector<std::shared_ptr<TempFilePath>> probeFiles =
+      createProbeFiles(probeVectors);
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", {tableData.tableVectors});
+  const auto indexTable = TestIndexTable::create(
+      /*numEqualJoinKeys=*/1,
+      tableData.keyVectors,
+      tableData.valueVectors,
+      *pool());
+  const auto indexTableHandle = makeIndexTableHandle(
+      indexTable, GetParam().asyncLookup, GetParam().needsIndexSplit);
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.filter);
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto indexScanNode = makeIndexScanNode(
+        planNodeIdGenerator,
+        indexTableHandle,
+        makeScanOutputType({"u0", "u1", "u2", "u3", "u5"}),
+        makeIndexColumnHandles({"u0", "u1", "u2", "u3", "u5"}));
+    auto plan = makeLookupPlan(
+        planNodeIdGenerator,
+        indexScanNode,
+        {"t0"},
+        {"u0"},
+        {},
+        testData.filter,
+        /*hasMarker=*/false,
+        core::JoinType::kAnti,
+        {"t0", "t3"});
+    runLookupQuery(
+        plan,
+        probeFiles,
+        GetParam().serialExecution,
+        GetParam().serialExecution,
+        32,
+        GetParam().numPrefetches,
+        GetParam().needsIndexSplit,
+        testData.duckDbVerifySql);
+  }
+}
+
+TEST_P(IndexLookupJoinTest, antiFilterJoinHitsAcrossChunks) {
+  // Each probe key has 100 lookup hits, produced 8 at a time when the output
+  // is split, and probe keys repeat within and across input batches. A probe
+  // row is emitted once, and only after every chunk of its hits is filtered:
+  // a passing hit in a late chunk drops it.
+  IndexTableData tableData;
+  generateIndexTableData({3, 100, 1}, tableData, pool_);
+  auto probeVectors = generateProbeInput(
+      4,
+      20,
+      1,
+      tableData,
+      pool_,
+      {"t0"},
+      GetParam().hasNullKeys,
+      {},
+      {},
+      /*equalMatchPct=*/100);
+  std::vector<std::shared_ptr<TempFilePath>> probeFiles =
+      createProbeFiles(probeVectors);
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", {tableData.tableVectors});
+  const auto indexTable = TestIndexTable::create(
+      /*numEqualJoinKeys=*/1,
+      tableData.keyVectors,
+      tableData.valueVectors,
+      *pool());
+  const auto indexTableHandle = makeIndexTableHandle(
+      indexTable, GetParam().asyncLookup, GetParam().needsIndexSplit);
+
+  const std::vector<std::pair<std::string, std::string>> filters = {
+      {"u1 = 50", "u.c1 = 50"},
+      {"u1 = 1 OR u1 = 50", "u.c1 = 1 OR u.c1 = 50"},
+      {"u1 = 2 OR u1 = 51 OR u1 = 99", "u.c1 = 2 OR u.c1 = 51 OR u.c1 = 99"},
+      {"u1 = 99 AND u3 % 2 = 0", "u.c1 = 99 AND u.c3 % 2 = 0"},
+      {"u1 > 1000", "u.c1 > 1000"}};
+  for (const auto& [filter, duckDbFilter] : filters) {
+    for (const auto* splitOutput : {"true", "false"}) {
+      SCOPED_TRACE(fmt::format("{} split {}", filter, splitOutput));
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      const auto indexScanNode = makeIndexScanNode(
+          planNodeIdGenerator,
+          indexTableHandle,
+          makeScanOutputType({"u0", "u1", "u2", "u3"}),
+          makeIndexColumnHandles({"u0", "u1", "u2", "u3"}));
+      auto plan = makeLookupPlan(
+          planNodeIdGenerator,
+          indexScanNode,
+          {"t0"},
+          {"u0"},
+          {},
+          filter,
+          /*hasMarker=*/false,
+          core::JoinType::kAnti,
+          {"t0", "t3"});
+      AssertQueryBuilder queryBuilder(duckDbQueryRunner_);
+      queryBuilder.plan(plan)
+          .config(
+              core::QueryConfig::kIndexLookupJoinMaxPrefetchBatches,
+              std::to_string(GetParam().numPrefetches))
+          .config(core::QueryConfig::kPreferredOutputBatchRows, "8")
+          .config(core::QueryConfig::kMaxOutputBatchRows, "8")
+          .config(
+              core::QueryConfig::kPreferredOutputBatchBytes,
+              std::to_string(1ULL << 30))
+          .config(core::QueryConfig::kIndexLookupJoinSplitOutput, splitOutput)
+          .splits(probeScanNodeId_, makeHiveConnectorSplits(probeFiles))
+          .serialExecution(GetParam().serialExecution)
+          .barrierExecution(GetParam().serialExecution);
+      if (GetParam().needsIndexSplit) {
+        queryBuilder.split(
+            indexScanNodeId_,
+            Split(
+                std::make_shared<TestIndexConnectorSplit>(
+                    kTestIndexConnectorName)));
+      }
+      queryBuilder.assertResults(
+          fmt::format(
+              "SELECT t.c0, t.c3 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND ({}))",
+              duckDbFilter));
+    }
+  }
+}
+
+TEST_P(IndexLookupJoinTest, semiProjectJoinHitsAcrossChunks) {
+  // Each probe row is emitted once, in order, with whether any of its lookup
+  // hits -- produced 8 at a time when the output is split, its probe keys
+  // repeating within and across batches -- passes the filter.
+  IndexTableData tableData;
+  generateIndexTableData({3, 100, 1}, tableData, pool_);
+  auto probeVectors = generateProbeInput(
+      4,
+      20,
+      1,
+      tableData,
+      pool_,
+      {"t0"},
+      GetParam().hasNullKeys,
+      {},
+      {},
+      /*equalMatchPct=*/70);
+  std::vector<std::shared_ptr<TempFilePath>> probeFiles =
+      createProbeFiles(probeVectors);
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", {tableData.tableVectors});
+  const auto indexTable = TestIndexTable::create(
+      /*numEqualJoinKeys=*/1,
+      tableData.keyVectors,
+      tableData.valueVectors,
+      *pool());
+  const auto indexTableHandle = makeIndexTableHandle(
+      indexTable, GetParam().asyncLookup, GetParam().needsIndexSplit);
+
+  const std::vector<std::pair<std::string, std::string>> filters = {
+      {"", "true"},
+      {"u1 = 50", "u.c1 = 50"},
+      {"u1 = 2 OR u1 = 51 OR u1 = 99", "u.c1 = 2 OR u.c1 = 51 OR u.c1 = 99"},
+      {"u1 > 1000", "u.c1 > 1000"}};
+  for (const auto& [filter, duckDbFilter] : filters) {
+    for (const auto* splitOutput : {"true", "false"}) {
+      SCOPED_TRACE(fmt::format("{} split {}", filter, splitOutput));
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      const auto indexScanNode = makeIndexScanNode(
+          planNodeIdGenerator,
+          indexTableHandle,
+          makeScanOutputType({"u0", "u1", "u2", "u3"}),
+          makeIndexColumnHandles({"u0", "u1", "u2", "u3"}));
+      auto plan = makeLookupPlan(
+          planNodeIdGenerator,
+          indexScanNode,
+          {"t0"},
+          {"u0"},
+          {},
+          filter,
+          /*hasMarker=*/true,
+          core::JoinType::kLeftSemiProject,
+          {"t0", "t3"});
+      AssertQueryBuilder queryBuilder(duckDbQueryRunner_);
+      queryBuilder.plan(plan)
+          .config(
+              core::QueryConfig::kIndexLookupJoinMaxPrefetchBatches,
+              std::to_string(GetParam().numPrefetches))
+          .config(core::QueryConfig::kPreferredOutputBatchRows, "8")
+          .config(core::QueryConfig::kMaxOutputBatchRows, "8")
+          .config(
+              core::QueryConfig::kPreferredOutputBatchBytes,
+              std::to_string(1ULL << 30))
+          .config(core::QueryConfig::kIndexLookupJoinSplitOutput, splitOutput)
+          .splits(probeScanNodeId_, makeHiveConnectorSplits(probeFiles))
+          .serialExecution(GetParam().serialExecution)
+          .barrierExecution(GetParam().serialExecution);
+      if (GetParam().needsIndexSplit) {
+        queryBuilder.split(
+            indexScanNodeId_,
+            Split(
+                std::make_shared<TestIndexConnectorSplit>(
+                    kTestIndexConnectorName)));
+      }
+      queryBuilder.assertResults(
+          fmt::format(
+              "SELECT t.c0, t.c3, EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND ({})) FROM t",
+              duckDbFilter));
+    }
+  }
+}
+
+TEST_P(IndexLookupJoinTest, antiFilterJoinLongGap) {
+  // 1000 probe rows of which only row 900 has lookup hits (100 of them, 8 per
+  // chunk when the output is split), with 32-row output batches: the 999 rows
+  // without a passing hit are emitted across many output batches before the
+  // hit row is consumed, and row 900 only when no hit passes.
+  IndexTableData tableData;
+  generateIndexTableData({10, 100, 1}, tableData, pool_);
+  const auto hitKey =
+      tableData.keyVectors->childAt(0)->asFlatVector<int64_t>()->valueAt(0);
+  constexpr vector_size_t kRows = 1000;
+  const auto probe = makeRowVector(
+      {"t0", "t1", "t2", "t3", "t4", "t5"},
+      {makeFlatVector<int64_t>(
+           kRows,
+           [&](auto row) { return row == 900 ? hitKey : 1'000'000 + row; }),
+       makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<int64_t>(kRows, [](auto row) { return row % 7; }),
+       makeArrayVector<int64_t>(
+           kRows, [](auto) { return 1; }, [](auto row) { return row; }),
+       makeFlatVector<std::string>(
+           kRows, [](auto row) { return std::to_string(row); })});
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", {tableData.tableVectors});
+  const auto indexTable = TestIndexTable::create(
+      /*numEqualJoinKeys=*/1,
+      tableData.keyVectors,
+      tableData.valueVectors,
+      *pool());
+  const auto indexTableHandle = makeIndexTableHandle(
+      indexTable, GetParam().asyncLookup, GetParam().needsIndexSplit);
+
+  const std::vector<std::pair<std::string, std::string>> filters = {
+      {"", "TRUE"},
+      {"t1 > 0", "t.c1 > 0"},
+      {"u1 = 99", "u.c1 = 99"},
+      {"u1 > 1000", "u.c1 > 1000"}};
+  for (const auto& [filter, duckDbFilter] : filters) {
+    for (const auto* splitOutput : {"true", "false"}) {
+      SCOPED_TRACE(fmt::format("{} split {}", filter, splitOutput));
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      const auto indexScanNode = makeIndexScanNode(
+          planNodeIdGenerator,
+          indexTableHandle,
+          makeScanOutputType({"u0", "u1", "u2", "u3"}),
+          makeIndexColumnHandles({"u0", "u1", "u2", "u3"}));
+      // A values probe keeps all 1000 rows in one input batch.
+      auto plan = PlanBuilder(planNodeIdGenerator, pool_.get())
+                      .values({probe})
+                      .startIndexLookupJoin()
+                      .leftKeys({"t0"})
+                      .rightKeys({"u0"})
+                      .indexSource(indexScanNode)
+                      .filter(filter)
+                      .outputLayout({"t1", "t3"})
+                      .joinType(core::JoinType::kAnti)
+                      .endIndexLookupJoin()
+                      .planNode();
+      AssertQueryBuilder queryBuilder(duckDbQueryRunner_);
+      queryBuilder.plan(plan)
+          .config(
+              core::QueryConfig::kIndexLookupJoinMaxPrefetchBatches,
+              std::to_string(GetParam().numPrefetches))
+          .config(core::QueryConfig::kPreferredOutputBatchRows, "32")
+          .config(core::QueryConfig::kMaxOutputBatchRows, "32")
+          .config(
+              core::QueryConfig::kPreferredOutputBatchBytes,
+              std::to_string(1ULL << 30))
+          .config(core::QueryConfig::kIndexLookupJoinSplitOutput, splitOutput)
+          .serialExecution(GetParam().serialExecution)
+          .barrierExecution(GetParam().serialExecution);
+      if (GetParam().needsIndexSplit) {
+        queryBuilder.split(
+            indexScanNodeId_,
+            Split(
+                std::make_shared<TestIndexConnectorSplit>(
+                    kTestIndexConnectorName)));
+      }
+      queryBuilder.assertResults(
+          fmt::format(
+              "SELECT t.c1, t.c3 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE t.c0 = u.c0 AND ({}))",
+              duckDbFilter));
+    }
+  }
+}
+
+TEST_F(IndexLookupJoinTest, antiFilterJoinRejectsMarker) {
+  IndexTableData tableData;
+  generateIndexTableData({10, 1, 1}, tableData, pool_);
+  const auto indexTable = TestIndexTable::create(
+      1, tableData.keyVectors, tableData.valueVectors, *pool());
+  const auto indexTableHandle = makeIndexTableHandle(indexTable, false, false);
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto indexScanNode = makeIndexScanNode(
+      planNodeIdGenerator,
+      indexTableHandle,
+      makeScanOutputType({"u0", "u1"}),
+      makeIndexColumnHandles({"u0", "u1"}));
+  VELOX_ASSERT_THROW(
+      makeLookupPlan(
+          planNodeIdGenerator,
+          indexScanNode,
+          {"t0"},
+          {"u0"},
+          {},
+          "",
+          /*hasMarker=*/true,
+          core::JoinType::kAnti,
+          {"t0"}),
+      "Index lookup join match column is only supported for left and left semi project joins: ANTI");
+}
+
 TEST_P(IndexLookupJoinTest, prefixKeysbetweenJoinCondition) {
   struct {
     std::vector<int> keyCardinalities;
