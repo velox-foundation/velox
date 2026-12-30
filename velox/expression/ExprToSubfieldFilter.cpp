@@ -486,7 +486,7 @@ core::CallTypedExprPtr replaceInputs(
     const core::CallTypedExpr* call,
     std::vector<core::TypedExprPtr>&& inputs) {
   return std::make_shared<core::CallTypedExpr>(
-      call->type(), std::move(inputs), call->name());
+      call->type(), std::move(inputs), call->name(), call->tag());
 }
 
 core::TypedExprPtr extractFilters(

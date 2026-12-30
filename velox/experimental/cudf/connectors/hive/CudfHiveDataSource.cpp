@@ -49,6 +49,8 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <limits>
 #include <span>
@@ -488,7 +490,8 @@ CudfHiveDataSource::CudfHiveDataSource(
     facebook::velox::FileHandleFactory* fileHandleFactory,
     folly::Executor* executor,
     const ConnectorQueryCtx* connectorQueryCtx,
-    const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig)
+    const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
+    std::shared_ptr<ParquetFooterCache> footerCache)
     : CudfHiveDataSource(
           outputType,
           tableHandle,
@@ -497,7 +500,9 @@ CudfHiveDataSource::CudfHiveDataSource(
           executor,
           connectorQueryCtx,
           cudfHiveConfig,
-          PartitionKeySource::kDataSource) {}
+          PartitionKeySource::kDataSource) {
+  footerCache_ = std::move(footerCache);
+}
 
 CudfHiveDataSource::CudfHiveDataSource(
     const RowTypePtr& outputType,
@@ -804,6 +809,13 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   }
 
   cudfSplitReader_ = createCudfSplitReader();
+  if (footerCache_ && split->cacheable) {
+    const auto* hiveSplit =
+        dynamic_cast<const HiveConnectorSplit*>(split.get());
+    if (!hiveSplit || !hiveSplit->extraFileInfo) {
+      cudfSplitReader_->setFooterCache(footerCache_);
+    }
+  }
 
   // No row of the split can pass the filter, so open nothing.
   if (remainingFilterRejectsAllRows_) {
@@ -867,7 +879,7 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   cudfSplitReader_->prepareSplit(runtimeStats_);
   cudfStatsTestedStrides_ += cudfSplitReader_->statsTestedStrides();
 
-  // An ignored missing file leaves nothing to read.
+  // Missing files and splits covering no rows need no partition scalars.
   if (cudfSplitReader_->emptySplit()) {
     return;
   }
@@ -1223,7 +1235,7 @@ std::vector<std::unique_ptr<cudf::column>>
 CudfHiveDataSource::makePartitionKeyColumns(
     cudf::size_type numRows,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const {
+    cuda::mr::device_resource_ref mr) const {
   VELOX_CHECK_EQ(
       partitionKeyScalars_.size(),
       partitionKeyNames_.size(),

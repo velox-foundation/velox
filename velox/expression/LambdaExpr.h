@@ -33,7 +33,8 @@ class LambdaExpr : public SpecialForm {
       RowTypePtr&& signature,
       std::vector<std::shared_ptr<FieldReference>>&& capture,
       std::shared_ptr<Expr>&& body,
-      bool trackCpuUsage);
+      bool trackCpuUsage,
+      std::string tag);
 
   bool isConstantExpr() const override {
     return false;

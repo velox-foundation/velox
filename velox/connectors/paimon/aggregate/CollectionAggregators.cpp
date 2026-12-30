@@ -26,6 +26,7 @@
 #include "velox/connectors/paimon/PaimonHashMap.h"
 #include "velox/connectors/paimon/aggregate/AggregatorErrors.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
+#include "velox/functions/lib/Utf8Utils.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -281,16 +282,13 @@ std::string writeBinaryRow(
     const auto& keyType = types[i];
     const auto& type = *keyType.type;
     const auto& field = fields[i];
-    if (keyType.longDecimal) {
-      std::optional<int128_t> unscaled;
-      if (!field.isNull()) {
-        unscaled = valueAt<int128_t>(field);
-      }
-      writer.writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
+    if (field.isNull()) {
+      writer.setNullField(pos, type, /*timestampPrecision=*/0);
       continue;
     }
-    if (field.isNull()) {
-      writer.setNullAt(pos);
+    if (keyType.longDecimal) {
+      writer.writeDecimal(
+          pos, valueAt<int128_t>(field), getDecimalPrecisionScale(type).first);
       continue;
     }
     if (keyType.shortDecimal) {
@@ -918,60 +916,10 @@ class MergeMapAggregator final : public MapAggregator {
 // one U+FFFD the longest prefix of a character that is cut short, a byte that
 // starts no character, and a 3-byte character that encodes a surrogate.
 char32_t nextCodePoint(std::string_view text, size_t& position) {
-  constexpr char32_t kReplacement{0xFFFD};
-  const auto byteAt = [&](size_t index) {
-    return static_cast<uint8_t>(text[index]);
-  };
-  const auto lead = byteAt(position);
-  if (lead < 0x80) {
-    ++position;
-    return lead;
-  }
-  size_t length;
-  // Bounds of the second byte, which exclude overlong encodings and code
-  // points above U+10FFFF.
-  uint8_t secondMin{0x80};
-  uint8_t secondMax{0xBF};
-  if (lead >= 0xC2 && lead <= 0xDF) {
-    length = 2;
-  } else if (lead >= 0xE0 && lead <= 0xEF) {
-    length = 3;
-    if (lead == 0xE0) {
-      secondMin = 0xA0;
-    }
-  } else if (lead >= 0xF0 && lead <= 0xF4) {
-    length = 4;
-    if (lead == 0xF0) {
-      secondMin = 0x90;
-    } else if (lead == 0xF4) {
-      secondMax = 0x8F;
-    }
-  } else {
-    ++position;
-    return kReplacement;
-  }
-  // Counts the bytes after the lead byte that continue the character.
-  size_t numContinuations{0};
-  while (numContinuations + 1 < length &&
-         position + numContinuations + 1 < text.size()) {
-    const auto byte = byteAt(position + numContinuations + 1);
-    const auto min = numContinuations == 0 ? secondMin : uint8_t{0x80};
-    const auto max = numContinuations == 0 ? secondMax : uint8_t{0xBF};
-    if (byte < min || byte > max) {
-      break;
-    }
-    ++numContinuations;
-  }
-  if (numContinuations + 1 < length) {
-    position += numContinuations + 1;
-    return kReplacement;
-  }
-  char32_t codePoint = lead & (0x7F >> length);
-  for (size_t i = 1; i < length; ++i) {
-    codePoint = (codePoint << 6) | (byteAt(position + i) & 0x3F);
-  }
-  position += length;
-  return codePoint >= 0xD800 && codePoint <= 0xDFFF ? kReplacement : codePoint;
+  int32_t codePoint;
+  position += functions::decodeUtf8CodePointOrReplacement(
+      text.data() + position, text.size() - position, codePoint);
+  return codePoint;
 }
 
 // Compares UTF-8 strings as Java's String.compareTo compares the strings that
@@ -1271,18 +1219,21 @@ class NestedPartialUpdateAggregator final : public PaimonFieldAggregator {
     auto* array = output.asUnchecked<ArrayVector>();
     auto* elements = array->elements()->asUnchecked<RowVector>();
     const auto offset = elements->size();
-    const auto numRows = static_cast<vector_size_t>(rows_->size());
+    const auto& rows = *rows_;
+    const auto numRows = static_cast<vector_size_t>(rows.size());
     elements->resize(offset + numRows);
     for (vector_size_t i = 0; i < numRows; ++i) {
-      const auto& nestedRow = (*rows_)[i];
-      if (!nestedRow.has_value()) {
-        elements->setNull(offset + i, true);
-        continue;
-      }
-      elements->setNull(offset + i, false);
-      for (column_index_t field = 0; field < nestedRow->size(); ++field) {
-        copyValue((*nestedRow)[field], offset + i, *elements->childAt(field));
-      }
+      elements->setNull(offset + i, !rows[i].has_value());
+    }
+    // Copies each field of the rows. The fields of a null row are null.
+    for (column_index_t field = 0; field < elements->childrenSize(); ++field) {
+      copyValues(
+          numRows,
+          [&](vector_size_t i) -> ValueRef {
+            return rows[i].has_value() ? (*rows[i])[field] : ValueRef{};
+          },
+          offset,
+          *elements->childAt(field));
     }
     array->setOffsetAndSize(row, offset, numRows);
     array->setNull(row, false);

@@ -28,17 +28,19 @@
 #include <folly/Synchronized.h>
 #include <folly/concurrency/UnboundedQueue.h>
 #include <folly/io/IOBuf.h>
+#include "velox/common/EnumDeclare.h"
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/exec/BlockingReason.h"
 #include "velox/exec/ExchangeSink.h"
-#include "velox/exec/Operator.h"
 
 namespace facebook::velox::exec {
 
 /// Shared buffer between materialized output operators and an ExchangeSink.
-/// Appenders enqueue without locking. A CAS-elected flusher serializes sink
-/// appends for each partition, while cooperative high/low-watermark
-/// backpressure bounds the total queued bytes.
+/// Appenders enqueue without locking. For each partition, the appender that
+/// wins a compare-and-swap on the partition's flushing flag becomes its
+/// flusher, so one thread at a time appends the partition's data to the sink.
+/// Cooperative high/low-watermark backpressure bounds the total queued bytes.
 class MaterializedOutputBuffer {
  public:
   enum class State : uint8_t {
@@ -48,8 +50,27 @@ class MaterializedOutputBuffer {
     kAborted,
   };
 
-  /// Returns the name of the buffer state.
-  static std::string stateName(State state);
+  VELOX_DECLARE_EMBEDDED_ENUM_NAME(State);
+
+  /// The data a task committed to one partition: what the sink committed,
+  /// and the rows and bytes the buffer wrote to the partition.
+  struct PartitionOutput {
+    /// Backend-specific location of the data; see
+    /// ExchangeSink::CommittedPartition::location.
+    std::string location;
+
+    /// Number of rows written to the partition.
+    int64_t numRows{0};
+
+    /// Size of the serialized rows before compression.
+    int64_t rawBytes{0};
+
+    /// Size the sink stored after compression; std::nullopt when the sink
+    /// does not report it.
+    std::optional<int64_t> compressedBytes;
+
+    bool operator==(const PartitionOutput&) const = default;
+  };
 
   static constexpr int64_t kDefaultDrainThreshold = 128L * 1024;
 
@@ -62,8 +83,11 @@ class MaterializedOutputBuffer {
 
   ~MaterializedOutputBuffer();
 
-  /// Enqueues a serialized RowGroup for a partition.
-  void enqueue(int32_t partition, std::unique_ptr<folly::IOBuf> rowGroup);
+  /// Enqueues a serialized RowGroup of 'numRows' rows for a partition.
+  void enqueue(
+      int32_t partition,
+      std::unique_ptr<folly::IOBuf> rowGroup,
+      int64_t numRows);
 
   /// Drains at the high watermark, then parks until below the low watermark.
   BlockingReason isBlocked(ContinueFuture* future);
@@ -113,12 +137,11 @@ class MaterializedOutputBuffer {
   /// Returns sink and buffer runtime counters.
   folly::F14FastMap<std::string, int64_t> stats() const;
 
-  /// Returns the committed output locations, by partition, once the output
-  /// has committed; std::nullopt before that, or if the output was aborted
-  /// before it committed.  An abort after commit keeps the locations.  A
-  /// partition
-  /// with no rows has no location.
-  std::optional<folly::F14FastMap<int32_t, std::string>> outputLocations()
+  /// Returns the output of each partition, by partition, once the output has
+  /// committed; std::nullopt before that, or if the output was aborted before
+  /// it committed. An abort after commit keeps the output. A partition with no
+  /// rows has no entry.
+  std::optional<folly::F14FastMap<int32_t, PartitionOutput>> committedOutput()
       const;
 
   /// Allocates a RowGroup IOBuf tracked by the configured memory pool.
@@ -137,7 +160,11 @@ class MaterializedOutputBuffer {
         MaterializedOutputBuffer* buffer);
 
     /// Lock-free append that opportunistically drains above the threshold.
-    int64_t enqueue(std::unique_ptr<folly::IOBuf> rowGroup);
+    int64_t enqueue(std::unique_ptr<folly::IOBuf> rowGroup, int64_t numRows);
+
+    /// Sets the number of rows and raw bytes of 'output' to those enqueued so
+    /// far.
+    void fillCounts(PartitionOutput& output) const;
 
    private:
     friend class MaterializedOutputBuffer;
@@ -154,6 +181,8 @@ class MaterializedOutputBuffer {
 
     folly::UMPMCQueue<std::unique_ptr<folly::IOBuf>, false> rowGroupsQueue_;
     std::atomic_int64_t bufferedBytes_{0};
+    std::atomic_int64_t numRows_{0};
+    std::atomic_int64_t rawBytes_{0};
     std::atomic<bool> flushing_{false};
     std::atomic<bool> closed_{false};
     const int32_t partition_;
@@ -210,7 +239,7 @@ class MaterializedOutputBuffer {
   folly::Synchronized<std::vector<ContinuePromise>> blockedPromises_;
 
   mutable std::mutex lifecycleMutex_;
-  std::optional<CommittedExchangeOutput> output_;
+  std::optional<folly::F14FastMap<int32_t, PartitionOutput>> output_;
 
   std::mutex driverMutex_;
   uint32_t numDrivers_{0};
@@ -219,14 +248,6 @@ class MaterializedOutputBuffer {
 
 } // namespace facebook::velox::exec
 
-template <>
-struct fmt::formatter<facebook::velox::exec::MaterializedOutputBuffer::State>
-    : formatter<std::string> {
-  auto format(
-      facebook::velox::exec::MaterializedOutputBuffer::State state,
-      format_context& context) const {
-    return formatter<std::string>::format(
-        facebook::velox::exec::MaterializedOutputBuffer::stateName(state),
-        context);
-  }
-};
+VELOX_EMBEDDED_ENUM_FORMATTER(
+    facebook::velox::exec::MaterializedOutputBuffer,
+    State);

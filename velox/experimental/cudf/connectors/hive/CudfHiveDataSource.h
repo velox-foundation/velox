@@ -34,6 +34,8 @@
 
 #include <cudf/ast/expressions.hpp>
 
+#include <cuda/memory_resource>
+
 #include <mutex>
 #include <optional>
 #include <string>
@@ -90,7 +92,8 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
       facebook::velox::FileHandleFactory* fileHandleFactory,
       folly::Executor* executor,
       const ConnectorQueryCtx* connectorQueryCtx,
-      const std::shared_ptr<CudfHiveConfig>& CudfHiveConfig);
+      const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
+      std::shared_ptr<ParquetFooterCache> footerCache = nullptr);
 
   void addSplit(std::shared_ptr<ConnectorSplit> split) override;
 
@@ -161,6 +164,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
       tableHandle_;
 
   const std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
+  std::shared_ptr<ParquetFooterCache> footerCache_;
   facebook::velox::FileHandleFactory* const fileHandleFactory_;
   folly::Executor* const executor_;
   const ConnectorQueryCtx* const connectorQueryCtx_;
@@ -225,7 +229,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   std::vector<std::unique_ptr<cudf::column>> makePartitionKeyColumns(
       cudf::size_type numRows,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const;
+      cuda::mr::device_resource_ref mr) const;
 
   // Returns whether TIMESTAMP partition values are read as local time.
   bool readTimestampPartitionValueAsLocalTime() const;

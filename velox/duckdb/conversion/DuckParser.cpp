@@ -20,6 +20,7 @@
 #include "velox/type/Variant.h"
 
 #include <algorithm>
+#include <string_view>
 
 #include <duckdb.hpp> // @manual
 #include <duckdb/parser/expression/between_expression.hpp> // @manual
@@ -33,6 +34,7 @@
 #include <duckdb/parser/expression/operator_expression.hpp> // @manual
 #include <duckdb/parser/expression/parameter_expression.hpp> // @manual
 #include <duckdb/parser/expression/window_expression.hpp> // @manual
+#include <duckdb/parser/parsed_expression_iterator.hpp> // @manual
 #include <duckdb/parser/parser.hpp> // @manual
 #include <duckdb/parser/parser_options.hpp> // @manual
 #include <fmt/format.h>
@@ -120,7 +122,7 @@ std::string toFullFunctionName(
     const std::string& prefix) {
   // Special forms are registered without a prefix.
   static const std::unordered_set<std::string> specialForms{
-      "cast", "and", "coalesce", "if", "or", "switch", "try"};
+      "cast", "and", "case", "coalesce", "if", "or", "switch", "try"};
   if (specialForms.count(functionName)) {
     return functionName;
   }
@@ -132,10 +134,27 @@ std::optional<std::string> getAlias(const ParsedExpression& expr) {
   return alias.empty() ? std::optional<std::string>() : alias;
 }
 
+// Parser::ParseExpressionList() parses "SELECT " followed by the expression
+// list, so ParsedExpression::query_location counts from the start of that
+// query rather than from the start of the expression.
+constexpr std::string_view kSelectPrefix = "SELECT ";
+
+// Returns the tag for the IExpr built from 'expr': the offset of 'expr' in the
+// expression text if DuckDB recorded one, empty otherwise.
+std::string getTag(const ParsedExpression& expr) {
+  if (expr.query_location == ::duckdb::DConstants::INVALID_INDEX) {
+    return {};
+  }
+  VELOX_CHECK_GE(expr.query_location, kSelectPrefix.size());
+  return std::to_string(expr.query_location - kSelectPrefix.size());
+}
+
+// Returns a call with the alias and tag of 'expr', the DuckDB node it is built
+// from.
 std::shared_ptr<const core::CallExpr> callExpr(
     std::string name,
     std::vector<core::ExprPtr> params,
-    std::optional<std::string> alias,
+    const ParsedExpression& expr,
     const ParseOptions& options) {
   // DuckDB parser requires IF to have 3 arguments: condition, then-clause, and
   // else-clause. For example, `IF(a > b, 10)` doesn't parse correctly and must
@@ -150,19 +169,17 @@ std::shared_ptr<const core::CallExpr> callExpr(
   return std::make_shared<const core::CallExpr>(
       toFullFunctionName(name, options.functionPrefix),
       std::move(params),
-      std::move(alias));
+      getAlias(expr),
+      getTag(expr));
 }
 
 std::shared_ptr<const core::CallExpr> callExpr(
     std::string name,
     const core::ExprPtr& param,
-    std::optional<std::string> alias,
+    const ParsedExpression& expr,
     const ParseOptions& options) {
-  std::vector<core::ExprPtr> params = {param};
-  return std::make_shared<const core::CallExpr>(
-      toFullFunctionName(name, options.functionPrefix),
-      std::move(params),
-      std::move(alias));
+  return callExpr(
+      std::move(name), std::vector<core::ExprPtr>{param}, expr, options);
 }
 
 // Parse a constant (1, 99.8, "string", etc).
@@ -196,13 +213,14 @@ core::ExprPtr parseColumnRefExpr(
   const auto& colRefExpr = dynamic_cast<ColumnRefExpression&>(expr);
   if (!colRefExpr.IsQualified()) {
     return std::make_shared<const core::FieldAccessExpr>(
-        colRefExpr.GetColumnName(), getAlias(expr));
+        colRefExpr.GetColumnName(), getAlias(expr), getTag(expr));
   }
   return std::make_shared<const core::FieldAccessExpr>(
       colRefExpr.GetColumnName(),
       getAlias(expr),
       std::vector<core::ExprPtr>{std::make_shared<const core::FieldAccessExpr>(
-          colRefExpr.GetTableName(), std::nullopt)});
+          colRefExpr.GetTableName(), std::nullopt, getTag(expr))},
+      getTag(expr));
 }
 
 namespace {
@@ -430,10 +448,11 @@ core::ExprPtr parseFunctionExpr(
   if (func == "notlike") {
     auto likeParams = params;
     params.clear();
-    params.emplace_back(callExpr("like", std::move(likeParams), {}, options));
+    params.emplace_back(
+        callExpr("like", std::move(likeParams), expr, options)->dropAlias());
     func = "not";
   }
-  return callExpr(func, std::move(params), getAlias(expr), options);
+  return callExpr(func, std::move(params), expr, options);
 }
 
 // Parse a comparison (a > b, a = b, etc).
@@ -446,7 +465,7 @@ core::ExprPtr parseComparisonExpr(
   return callExpr(
       normalizeFuncName(ExpressionTypeToOperator(expr.GetExpressionType())),
       std::move(params),
-      getAlias(expr),
+      expr,
       options);
 }
 
@@ -460,7 +479,7 @@ core::ExprPtr parseBetweenExpr(
       {parseExpr(*betweenExpr.input, options),
        parseExpr(*betweenExpr.lower, options),
        parseExpr(*betweenExpr.upper, options)},
-      getAlias(expr),
+      expr,
       options);
 }
 
@@ -496,7 +515,7 @@ core::ExprPtr parseConjunctionExpr(
       params.emplace_back(current);
       params.emplace_back(parseExpr(*conjExpr.children[i], options));
     }
-    current = callExpr(conjName, std::move(params), getAlias(expr), options);
+    current = callExpr(conjName, std::move(params), expr, options);
   }
   return current;
 }
@@ -580,8 +599,7 @@ core::ExprPtr parseArrayConstructorExpr(
   for (const auto& child : operExpr.children) {
     params.emplace_back(parseExpr(*child, options));
   }
-  return callExpr(
-      "array_constructor", std::move(params), getAlias(expr), options);
+  return callExpr("array_constructor", std::move(params), expr, options);
 }
 
 // Parses an IN or NOT IN predicate. With 'parseInListAsArray' the value list is
@@ -632,11 +650,12 @@ core::ExprPtr parseInExpr(ParsedExpression& expr, const ParseOptions& options) {
     }
   }
 
-  auto inExpr = callExpr("in", std::move(params), getAlias(expr), options);
-  // Translate COMPARE_NOT_IN into NOT(IN()).
-  return (expr.GetExpressionType() == ExpressionType::COMPARE_IN)
-      ? inExpr
-      : callExpr("not", inExpr, std::nullopt, options);
+  auto inExpr = callExpr("in", std::move(params), expr, options);
+  if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
+    return inExpr;
+  }
+  // Translate COMPARE_NOT_IN into NOT(IN()). The alias names the result.
+  return callExpr("not", inExpr->dropAlias(), expr, options);
 }
 
 // Parses an operator expression: array literals, IN / NOT IN, STRUCT_EXTRACT,
@@ -673,7 +692,7 @@ core::ExprPtr parseOperatorExpr(
       auto fieldName = constantExpr->value().value<std::string>();
 
       return std::make_shared<const core::FieldAccessExpr>(
-          fieldName, getAlias(expr), std::move(input));
+          fieldName, getAlias(expr), std::move(input), getTag(expr));
     } else {
       VELOX_UNSUPPORTED("STRUCT_EXTRACT field name must be constant");
     }
@@ -682,15 +701,15 @@ core::ExprPtr parseOperatorExpr(
   if (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
     return callExpr(
         "not",
-        callExpr("is_null", std::move(params), std::nullopt, options),
-        getAlias(expr),
+        callExpr("is_null", std::move(params), expr, options)->dropAlias(),
+        expr,
         options);
   }
 
   return callExpr(
       duckOperatorToVelox(expr.GetExpressionType()),
       std::move(params),
-      getAlias(expr),
+      expr,
       options);
 }
 
@@ -720,7 +739,7 @@ core::ExprPtr parseCaseExpr(
         parseExpr(*check.then_expr, options),
         parseExpr(*caseExpr.else_expr, options),
     };
-    return callExpr("if", std::move(params), getAlias(expr), options);
+    return callExpr("if", std::move(params), expr, options);
   }
 
   // Detect simple CASE: DuckDB rewrites `CASE subject WHEN val THEN res` into
@@ -780,7 +799,7 @@ core::ExprPtr parseCaseExpr(
       if (!isNullConstant(elseExpr)) {
         inputs.emplace_back(elseExpr);
       }
-      return callExpr("case", std::move(inputs), getAlias(expr), options);
+      return callExpr("case", std::move(inputs), expr, options);
     }
   }
 
@@ -797,7 +816,7 @@ core::ExprPtr parseCaseExpr(
     inputs.emplace_back(elseExpr);
   }
 
-  return callExpr("switch", std::move(inputs), getAlias(expr), options);
+  return callExpr("switch", std::move(inputs), expr, options);
 }
 
 // Parse an CAST expression.
@@ -885,7 +904,7 @@ core::ExprPtr parseCastExpr(
 
   const bool isTryCast = castExpr.try_cast;
   return std::make_shared<const core::CastExpr>(
-      targetType, params[0], isTryCast, getAlias(expr));
+      targetType, params[0], isTryCast, getAlias(expr), getTag(expr));
 }
 
 core::ExprPtr parseLambdaExpr(
@@ -920,7 +939,7 @@ core::ExprPtr parseLambdaExpr(
   }
 
   return std::make_shared<const core::LambdaExpr>(
-      std::move(names), std::move(body));
+      std::move(names), std::move(body), getTag(expr));
 }
 
 core::ExprPtr parseExpr(ParsedExpression& expr, const ParseOptions& options) {
@@ -1046,6 +1065,23 @@ bool isNullsFirst(
 }
 } // namespace
 
+namespace {
+// Parser::ParseOrderList() parses "SELECT * FROM tbl ORDER BY " followed by
+// the ORDER BY clause. Moves the locations in 'expr' and its inputs to count
+// from kSelectPrefix instead, as getTag() expects.
+void moveOrderByLocations(ParsedExpression& expr) {
+  constexpr auto kShift =
+      std::string_view("SELECT * FROM tbl ORDER BY ").size() -
+      kSelectPrefix.size();
+  if (expr.query_location != ::duckdb::DConstants::INVALID_INDEX) {
+    VELOX_CHECK_GE(expr.query_location, kShift);
+    expr.query_location -= kShift;
+  }
+  ::duckdb::ParsedExpressionIterator::EnumerateChildren(
+      expr, [](ParsedExpression& child) { moveOrderByLocations(child); });
+}
+} // namespace
+
 parse::OrderByClause parseOrderByExpr(const std::string& exprString) {
   ParserOptions options;
   ParseOptions parseOptions;
@@ -1057,7 +1093,8 @@ parse::OrderByClause parseOrderByExpr(const std::string& exprString) {
       "Expected exactly one expression: {}.",
       exprString);
 
-  const auto& orderByNode = orderByNodes[0];
+  auto& orderByNode = orderByNodes[0];
+  moveOrderByLocations(*orderByNode.expression);
 
   const bool ascending = isAscending(orderByNode.type, exprString);
   const bool nullsFirst = isNullsFirst(orderByNode.null_order, exprString);

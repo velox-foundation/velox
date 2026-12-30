@@ -3363,11 +3363,7 @@ void Task::addOperatorStats(Operator& op) {
   auto stats = op.stats(true);
   stats.numDrivers = 1;
 
-  // This driver's CPU time for the operator. Aggregated across drivers, the
-  // max is the CPU time of the longest running driver.
-  const uint64_t operatorCpuNanos = stats.addInputTiming.cpuNanos +
-      stats.getOutputTiming.cpuNanos + stats.finishTiming.cpuNanos +
-      stats.isBlockedTiming.cpuNanos;
+  const uint64_t operatorCpuNanos = stats.driverTiming().cpuNanos;
   if (operatorCpuNanos > 0) {
     stats.runtimeStats[std::string(OperatorStats::kDriverCpuTime)] =
         RuntimeMetric(operatorCpuNanos, RuntimeCounter::Unit::kNanos);

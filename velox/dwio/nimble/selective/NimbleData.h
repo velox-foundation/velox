@@ -41,7 +41,8 @@ class NimbleData : public velox::dwio::common::FormatData {
       bool lazyColumnIo = false,
       velox::dwio::common::DecodingStats* decodingStats = nullptr,
       bool dictionaryAwareReads = false,
-      bool scanFastPath = false);
+      bool scanFastPath = false,
+      bool deferredDecoding = false);
 
   /// Read internal node nulls. For leaf nodes, we only copy `incomingNulls' if
   /// it exists. A nulls-only read of a scalar column reads its nulls from the
@@ -98,9 +99,9 @@ class NimbleData : public velox::dwio::common::FormatData {
   /// earlier stripe had it, as a column made for the new stripe would. Scalar
   /// columns decode their nulls with their values and own no such decoder. The
   /// columns of a reader tree share one StripeStreams. The caller moves it to
-  /// the new stripe once for all of them with StripeStreams::setStripe()
+  /// the new stripe once for all of them with FileStripeStreams::setStripe()
   /// before this call, and loads the streams enqueued with
-  /// StripeStreams::load() after it (see rebindColumnReader()).
+  /// FileStripeStreams::load() after it (see rebindColumnReader()).
   void rebindNullsDecoder();
 
   /// Drops the stream of the decoder that rebindNullsDecoder() rebinds, and
@@ -110,7 +111,7 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   /// Points 'decoder', which makeScalarDecoder() made for an earlier stripe, at
   /// this column's scalar stream in the current stripe. Call it between
-  /// StripeStreams::setStripe() and StripeStreams::load(), like
+  /// FileStripeStreams::setStripe() and FileStripeStreams::load(), like
   /// rebindNullsDecoder(). Returns false, having enqueued no stream, if the
   /// current stripe has no such stream.
   bool rebindScalarDecoder(ChunkedDecoder& decoder);
@@ -187,6 +188,14 @@ class NimbleData : public velox::dwio::common::FormatData {
   void loadLazyInputStreams() override;
 
  private:
+  // Makes the decoder of stream 'streamId' of the current stripe, which
+  // 'input' reads, with the options of this column. 'decodeValuesWithNulls' is
+  // set for the streams that encode nulls with their lengths or offsets.
+  ChunkedDecoder makeStreamDecoder(
+      std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
+      uint32_t streamId,
+      bool decodeValuesWithNulls) const;
+
   std::unique_ptr<ChunkedDecoder> makeDecoder(
       const StreamDescriptor& descriptor,
       bool decodeValuesWithNulls);
@@ -218,6 +227,10 @@ class NimbleData : public velox::dwio::common::FormatData {
   velox::dwio::common::DecodingStats* const decodingStats_{nullptr};
   const bool dictionaryAwareReads_{false};
   const bool scanFastPath_{false};
+
+  // Makes the decoders of this column defer the encoding of each chunk to its
+  // first read.
+  const bool deferredDecoding_{false};
 
   // In-map decoder of the current stripe. Null if the stripe has no in-map
   // stream, which means every row has the key.
@@ -252,7 +265,8 @@ class NimbleParams : public velox::dwio::common::FormatParams {
       bool dictionaryAwareReads = false,
       bool scanFastPath = false,
       FlatMapKeyNodePool* flatMapKeyNodePool = nullptr,
-      bool generateLazyChildren = true)
+      bool generateLazyChildren = true,
+      bool deferredDecoding = false)
       : FormatParams(pool, stats),
         nimbleType_(nimbleType),
         streams_(&streams),
@@ -265,6 +279,7 @@ class NimbleParams : public velox::dwio::common::FormatParams {
         scanFastPath_{scanFastPath},
         flatMapKeyNodePool_{flatMapKeyNodePool},
         generateLazyChildren_{generateLazyChildren},
+        deferredDecoding_{deferredDecoding},
         lazyColumnIo_(lazyColumnIo) {}
 
   /// Rejects a temporary 'nimbleType', which the params would refer to after
@@ -297,7 +312,8 @@ class NimbleParams : public velox::dwio::common::FormatParams {
         dictionaryAwareReads_,
         scanFastPath_,
         flatMapKeyNodePool_,
-        generateLazyChildren_);
+        generateLazyChildren_,
+        deferredDecoding_);
     return childParams;
   }
 
@@ -374,6 +390,12 @@ class NimbleParams : public velox::dwio::common::FormatParams {
     return generateLazyChildren_;
   }
 
+  /// Returns true if the decoders of the readers built with these params make
+  /// the encoding of each chunk on its first read instead of when it loads.
+  bool deferredDecoding() const {
+    return deferredDecoding_;
+  }
+
  private:
   // Refers to a type of the file schema, which outlives the params like
   // 'streams_' and 'encodingFactory_' do. Holds no reference count, because
@@ -397,6 +419,11 @@ class NimbleParams : public velox::dwio::common::FormatParams {
   // derived from them, read their top-level fields eagerly, which suits a
   // reader that copies every row that it reads right away.
   const bool generateLazyChildren_{true};
+
+  // When true, the decoders of the readers built with these params, or with
+  // params derived from them, defer the encoding of each chunk to its first
+  // read.
+  const bool deferredDecoding_{false};
 
   // When true, enqueue() routes to the lazy input clone instead of the
   // main eager input. Set for lazy columns; propagated to children via

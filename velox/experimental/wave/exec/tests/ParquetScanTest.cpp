@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h> // @manual
 #include <fmt/format.h>
+#include <gflags/gflags.h>
 #include <filesystem>
 #include <fstream>
 
@@ -28,14 +29,19 @@
 #include "velox/dwio/parquet/reader/ParquetReader.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/dwio/parquet/writer/Writer.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/experimental/wave/dwio/parquet/ParquetDeviceRowGroup.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetSplitReader.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
 #include "velox/experimental/wave/exec/tests/utils/FileFormat.h"
+#include "velox/experimental/wave/exec/tests/utils/ReadRecorder.h"
 
+DECLARE_bool(wave_parquet_device_pages);
+DECLARE_double(wave_parquet_compact_fraction);
 DECLARE_int32(wave_max_reader_batch_rows);
 DECLARE_int32(wave_reader_rows_per_tb);
 
@@ -111,6 +117,14 @@ class ParquetScanTest : public HiveConnectorTestBase {
     dwio::common::WriterOptions options;
     options.memoryPool = rootPool_.get();
     options.compressionKind = config.compression;
+    // The device path rejects codecs that the device does not decompress.
+    // When the tests run with --wave_parquet_device_pages, the files of these
+    // codecs are written with zstd, so that the tests cover the device path.
+    if (remapHostCodecs_ && FLAGS_wave_parquet_device_pages &&
+        config.compression != common::CompressionKind_NONE &&
+        config.compression != common::CompressionKind_ZSTD) {
+      options.compressionKind = common::CompressionKind_ZSTD;
+    }
     options.flushPolicyFactory = []() {
       return std::make_unique<parquet::LambdaFlushPolicy>(
           parquet::DefaultFlushPolicy::kDefaultRowsInGroup,
@@ -231,8 +245,123 @@ class ParquetScanTest : public HiveConnectorTestBase {
     return wave::ParquetSplitReader::numDeviceChunks() - before;
   }
 
+  // Makes 3 vectors of 2'000 rows of a struct with a nullable BIGINT and a
+  // VARCHAR, a nullable array of DOUBLE, an array of arrays and a row number.
+  std::vector<RowVectorPtr> makeStructAndArrayVectors() {
+    std::vector<RowVectorPtr> vectors;
+    constexpr int32_t kVectorSize = 2'000;
+    for (auto i = 0; i < 3; ++i) {
+      const int64_t first = i * kVectorSize;
+      auto innerArrays = makeArrayVector<int32_t>(
+          kVectorSize * 2,
+          [&](auto k) { return (first + k) % 3; },
+          [&](auto e) { return static_cast<int32_t>(e); },
+          [&](auto k) { return k % 5 == 0; });
+      vectors.push_back(makeRowVector(
+          {"st", "arr", "aarr", "rn"},
+          {makeRowVector(
+               {"a", "b"},
+               {makeFlatVector<int64_t>(
+                    kVectorSize,
+                    [&](auto j) { return first + j; },
+                    [&](auto j) { return (first + j) % 3 == 0; }),
+                makeFlatVector<std::string>(
+                    kVectorSize,
+                    [&](auto j) {
+                      return fmt::format("b{}", (first + j) % 7);
+                    })},
+               [&](auto j) { return (first + j) % 5 == 0; }),
+           makeArrayVector<double>(
+               kVectorSize,
+               [&](auto j) { return (first + j) % 4; },
+               [&](auto e) { return e * 0.5; },
+               [&](auto j) { return (first + j) % 6 == 0; }),
+           makeArrayVector(
+               [&]() {
+                 std::vector<vector_size_t> offsets(kVectorSize);
+                 for (auto j = 0; j < kVectorSize; ++j) {
+                   offsets[j] = 2 * j;
+                 }
+                 return offsets;
+               }(),
+               innerArrays,
+               {3, 17}),
+           makeFlatVector<int64_t>(
+               kVectorSize, [&](auto j) { return first + j; })}));
+    }
+    return vectors;
+  }
+  // Makes 3 vectors of 40 BIGINT columns.
+  std::vector<RowVectorPtr> makeWideVectors() {
+    constexpr int32_t kVectorSize = 2'500;
+    std::vector<RowVectorPtr> vectors;
+    for (auto i = 0; i < 3; ++i) {
+      std::vector<std::string> names;
+      std::vector<VectorPtr> columns;
+      for (auto column = 0; column < 40; ++column) {
+        names.push_back(fmt::format("c{}", column));
+        columns.push_back(makeFlatVector<int64_t>(kVectorSize, [&](auto j) {
+          return static_cast<int64_t>(
+              folly::hasher<int64_t>()((i * kVectorSize + j) * 40 + column));
+        }));
+      }
+      vectors.push_back(makeRowVector(names, columns));
+    }
+    return vectors;
+  }
+
+  // Scans some columns of 'split', a file of makeWideVectors() with 3 stripes,
+  // without a cache and checks the results and the reads of the file: columns
+  // that are next to each other share a read and the columns between those that
+  // are far apart are not read.
+  void expectCoalescedReads(
+      const std::shared_ptr<connector::ConnectorSplit>& split) {
+    constexpr int32_t kMaxGap = 4'096;
+    const auto type = ROW({"c0", "c1", "c10", "c20", "c39"}, BIGINT());
+    wave::test::ReadRecorder recorder;
+    core::PlanNodeId scanId;
+    auto plan = PlanBuilder(pool_.get())
+                    .tableScan(type)
+                    .capturePlanNodeId(scanId)
+                    .planNode();
+    auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .queryCtx(
+                core::QueryCtx::create(
+                    executor_.get(), core::QueryConfig({}), {}, nullptr))
+            .connectorSessionProperty(
+                kHiveConnectorId,
+                connector::hive::HiveConfig::kMaxCoalescedDistanceSession,
+                fmt::format("{}B", kMaxGap))
+            .split(split)
+            .assertResults("SELECT c0, c1, c10, c20, c39 FROM tmp");
+    auto reads = recorder.reads();
+    // The read to the end of the file is for the footer.
+    std::erase_if(reads, [&](const auto& read) {
+      return read.end() == files_.back()->fileSize();
+    });
+    ASSERT_EQ(reads.size(), 3 * 4);
+    int64_t streamBytes = 0;
+    int64_t gapBytes = 0;
+    for (const auto& read : reads) {
+      streamBytes += read.streamBytes;
+      gapBytes += read.gapBytes;
+      EXPECT_LT(read.maxGap, kMaxGap);
+    }
+    const auto span =
+        static_cast<int64_t>(reads.back().end() - reads.front().offset);
+    EXPECT_LT(streamBytes + gapBytes, span / 4);
+    const auto planStats = exec::toPlanStats(task->taskStats());
+    const auto rawInputBytes = planStats.at(scanId).rawInputBytes;
+    EXPECT_GE(rawInputBytes, streamBytes);
+    LOG(INFO) << "raw input " << rawInputBytes << " streams " << streamBytes
+              << " gaps " << gapBytes << " span " << span;
+  }
+
   std::vector<RowVectorPtr> vectors_;
   std::vector<std::shared_ptr<common::testutil::TempFilePath>> files_;
+  // See writeFile().
+  bool remapHostCodecs_{true};
 };
 
 // Reads all scalar types over the writer options that change the pages:
@@ -536,6 +665,273 @@ TEST_F(ParquetScanTest, filtersAndProjections) {
   }
 }
 
+// Structs with nulls at two levels, arrays with null and empty arrays and
+// null elements, arrays of arrays, arrays of structs and maps.
+TEST_F(ParquetScanTest, nested) {
+  constexpr int32_t kVectorSize = 2'000;
+  int64_t row = 0;
+  for (auto i = 0; i < 6; ++i) {
+    const int64_t first = row;
+    auto bigints = [this, first](int64_t scale, int32_t nullEvery) {
+      return [this, first, scale, nullEvery](vector_size_t n) {
+        return makeFlatVector<int64_t>(
+            n,
+            [&](auto k) { return (first + k) * scale; },
+            [&](auto k) { return (first + k) % nullEvery == 0; });
+      };
+    };
+    auto inner = makeRowVector(
+        {"x", "y"},
+        {bigints(3, 7)(kVectorSize),
+         makeFlatVector<std::string>(
+             kVectorSize,
+             [&](auto j) { return fmt::format("y{}", (first + j) % 50); },
+             [&](auto j) { return (first + j) % 6 == 0; })},
+        [&](auto j) { return (first + j) % 10 == 0; });
+    auto isOuterNull = [&](auto j) { return (first + j) % 8 == 0; };
+    auto outer = makeRowVector(
+        {"a", "sub"}, {bigints(5, 11)(kVectorSize), inner}, isOuterNull);
+    auto rowNumbers =
+        makeFlatVector<int64_t>(kVectorSize, [&](auto j) { return first + j; });
+    auto arrays = makeArrayVector<int64_t>(
+        kVectorSize,
+        [&](auto j) { return (first + j) % 5; },
+        [&](auto k) { return first * 10 + k; },
+        [&](auto j) { return (first + j) % 9 == 0; },
+        [&](auto k) { return k % 4 == 0; });
+    auto stringArrays = makeArrayVector<std::string>(
+        kVectorSize,
+        [&](auto j) { return (first + j) % 4; },
+        [&](auto j, auto k) { return fmt::format("e{}", (j + k) % 30); },
+        [&](auto j) { return (first + j) % 7 == 0; });
+    auto innerArrays = makeArrayVector<int32_t>(
+        kVectorSize * 2,
+        [&](auto j) { return j % 3; },
+        [&](auto j, auto k) { return static_cast<int32_t>(j * 3 + k); },
+        [&](auto j) { return j % 5 == 0; });
+    auto arrayOfArrays = makeArrayVector(
+        [&]() {
+          std::vector<vector_size_t> offsets(kVectorSize);
+          for (auto j = 0; j < kVectorSize; ++j) {
+            offsets[j] = 2 * j;
+          }
+          return offsets;
+        }(),
+        innerArrays,
+        {3, 17});
+    auto structElements = makeRowVector(
+        {"p", "q"},
+        {bigints(2, 5)(kVectorSize * 3),
+         makeFlatVector<std::string>(
+             kVectorSize * 3,
+             [&](auto k) { return fmt::format("q{}", k % 9); })},
+        [&](auto k) { return k % 11 == 0; });
+    auto arrayOfStructs = makeArrayVector(
+        [&]() {
+          std::vector<vector_size_t> offsets(kVectorSize);
+          for (auto j = 0; j < kVectorSize; ++j) {
+            offsets[j] = 3 * j;
+          }
+          return offsets;
+        }(),
+        structElements,
+        {4, 21});
+    auto maps = makeMapVector<int32_t, int64_t>(
+        kVectorSize,
+        [&](auto j) { return (first + j) % 4; },
+        [&](auto k) { return static_cast<int32_t>(k % 1'000); },
+        [&](auto k) { return k * 7; },
+        [&](auto j) { return (first + j) % 6 == 0; },
+        [&](auto k) { return k % 5 == 0; });
+    // Arrays of structs of arrays: a struct between two arrays.
+    auto structArrays = makeArrayVector<int64_t>(
+        kVectorSize * 2,
+        [&](auto k) { return (first + k) % 4; },
+        [&](auto e) { return first * 100 + e; },
+        [&](auto k) { return k % 7 == 3; },
+        [&](auto e) { return e % 6 == 0; });
+    auto structsOfArrays = makeRowVector(
+        {"f", "g"},
+        {structArrays, bigints(3, 4)(kVectorSize * 2)},
+        [&](auto k) { return k % 9 == 4; });
+    auto arrayOfStructsOfArrays = makeArrayVector(
+        [&]() {
+          std::vector<vector_size_t> offsets(kVectorSize);
+          for (auto j = 0; j < kVectorSize; ++j) {
+            offsets[j] = 2 * j;
+          }
+          return offsets;
+        }(),
+        structsOfArrays,
+        {5, 6, 40});
+    vectors_.push_back(makeRowVector(
+        {"st", "arr", "sarr", "aarr", "astr", "m", "asa", "rn"},
+        {outer,
+         arrays,
+         stringArrays,
+         arrayOfArrays,
+         arrayOfStructs,
+         maps,
+         arrayOfStructsOfArrays,
+         rowNumbers}));
+    row += kVectorSize;
+  }
+  createDuckDbTable(vectors_);
+  const auto type = asRowType(vectors_[0]->type());
+  for (const auto& config :
+       {WriteConfig{},
+        WriteConfig{
+            .dictionary = false,
+            .pageSize = 4'096,
+            .compression = common::CompressionKind_SNAPPY,
+            .dataPageV2 = true}}) {
+    SCOPED_TRACE(config.toString());
+    auto split = writeFile(vectors_, config, 2);
+    // The leaves of 3 row groups are decoded on the device: 3 of 'st', the
+    // elements of 'arr', 'sarr' and 'aarr', 2 of 'astr', the keys and values
+    // of 'm', 2 of 'asa' and 'rn'.
+    const auto numDeviceChunks = assertQuery(
+        PlanBuilder(pool_.get())
+            .tableScan(type)
+            .project(
+                {"st.a",
+                 "(st.sub).x",
+                 "(st.sub).y",
+                 "arr",
+                 "sarr",
+                 "aarr",
+                 "astr",
+                 "m",
+                 "asa",
+                 "rn"})
+            .planNode(),
+        split,
+        "SELECT st.a, st.sub.x, st.sub.y, arr, sarr, aarr, astr, m, asa, rn "
+        "FROM tmp");
+    EXPECT_EQ(numDeviceChunks, 13 * 3);
+    // Only the inner arrays of 'asa' are read, so the nulls of its structs
+    // and outer arrays come from the levels of the inner elements.
+    assertQuery(
+        PlanBuilder(pool_.get())
+            .tableScan(
+                ROW(
+                    {{"asa", ARRAY(ROW({{"f", ARRAY(BIGINT())}}))},
+                     {"rn", BIGINT()}}),
+                {},
+                "",
+                type)
+            .planNode(),
+        split,
+        "SELECT list_transform(asa, x -> CASE WHEN x IS NULL THEN NULL ELSE "
+        "struct_pack(f := x.f) END), rn FROM tmp");
+    // Only 'st.sub.y' is read, so the nulls of 'st' and 'st.sub' come from
+    // its levels.
+    for (const auto& [name, where] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"st", "st IS NULL"}, {"st.sub", "st.sub IS NOT NULL"}}) {
+      SCOPED_TRACE(where);
+      PushdownConfig pushdown;
+      pushdown.subfieldFiltersMap[common::Subfield(name)] = name == "st"
+          ? common::FilterPtr(std::make_shared<common::IsNull>())
+          : common::FilterPtr(std::make_shared<common::IsNotNull>());
+      assertQuery(
+          PlanBuilder(pool_.get())
+              .tableScanWithPushDown(type, pushdown)
+              .project({"(st.sub).y", "rn"})
+              .planNode(),
+          split,
+          fmt::format("SELECT st.sub.y, rn FROM tmp WHERE {}", where));
+    }
+  }
+}
+
+// Reads a whole struct column into a struct result: a struct of a struct of a
+// struct, with nulls at each level and in the leaves, alone and after a filter
+// that wraps it.
+TEST_F(ParquetScanTest, wholeStructs) {
+  constexpr int32_t kVectorSize = 3'000;
+  for (int64_t first = 0; first < 3 * kVectorSize; first += kVectorSize) {
+    auto isNull = [first](int32_t every) {
+      return [first, every](auto j) { return (first + j) % every == 0; };
+    };
+    auto bigints = [&](int64_t scale, int32_t nullEvery) {
+      return makeFlatVector<int64_t>(
+          kVectorSize,
+          [first, scale](auto j) { return (first + j) * scale; },
+          isNull(nullEvery));
+    };
+    auto deepest = makeRowVector({"w"}, {bigints(7, 5)}, isNull(13));
+    auto inner = makeRowVector(
+        {"x", "y", "z"},
+        {bigints(3, 7),
+         makeFlatVector<std::string>(
+             kVectorSize,
+             [first](auto j) { return fmt::format("y{}", (first + j) % 50); },
+             isNull(6)),
+         deepest},
+        isNull(10));
+    auto outer =
+        makeRowVector({"a", "sub"}, {bigints(5, 11), inner}, isNull(8));
+    vectors_.push_back(makeRowVector(
+        {"st", "rn"},
+        {outer, makeFlatVector<int64_t>(kVectorSize, [first](auto j) {
+           return first + j;
+         })}));
+  }
+  createDuckDbTable(vectors_);
+  const auto type = asRowType(vectors_[0]->type());
+  for (const auto& config :
+       {WriteConfig{},
+        WriteConfig{
+            .dictionary = false,
+            .pageSize = 4'096,
+            .compression = common::CompressionKind_SNAPPY,
+            .dataPageV2 = true}}) {
+    SCOPED_TRACE(config.toString());
+    auto split = writeFile(vectors_, config, 2);
+    assertQuery(
+        PlanBuilder(pool_.get()).tableScan(type).planNode(),
+        split,
+        "SELECT * FROM tmp");
+    assertQuery(
+        PlanBuilder(pool_.get())
+            .tableScan(type)
+            .filter("rn % 3 = 0")
+            .planNode(),
+        split,
+        "SELECT * FROM tmp WHERE rn % 3 = 0");
+  }
+}
+
+// Filters on arrays and maps fail instead of giving wrong results.
+TEST_F(ParquetScanTest, arrayFilterNotSupported) {
+  vectors_ = {makeRowVector(
+      {"arr", "rn"},
+      {makeArrayVector<int32_t>(
+           1'000,
+           [](auto j) { return j % 4; },
+           [](auto e) { return static_cast<int32_t>(e); },
+           [](auto j) { return j % 6 == 0; }),
+       makeFlatVector<int64_t>(1'000, [](auto j) { return j; })})};
+  const auto type = asRowType(vectors_[0]->type());
+  auto split = writeFile(vectors_, {}, 1);
+  for (const auto& projections :
+       {std::vector<std::string>{"rn"},
+        std::vector<std::string>{"arr", "rn"}}) {
+    PushdownConfig pushdown;
+    pushdown.subfieldFiltersMap[common::Subfield("arr")] =
+        std::make_shared<common::IsNotNull>();
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(PlanBuilder(pool_.get())
+                               .tableScanWithPushDown(type, pushdown)
+                               .project(projections)
+                               .planNode())
+            .split(wave::test::copySplit(split))
+            .copyResults(pool_.get()),
+        "Filters on arrays and maps are not supported in the Wave reader: arr");
+  }
+}
+
 // Keeps the NaNs of a DOUBLE column that pass a filter in the row groups and
 // pages that the statistics would prune. Parquet statistics leave out NaN,
 // which is greater than all other values in filters.
@@ -572,71 +968,235 @@ TEST_F(ParquetScanTest, nanNotPruned) {
   pushdown.subfieldFiltersMap[common::Subfield("d")] =
       std::make_shared<common::DoubleRange>(
           0, false, true, 0, true, false, false);
-  auto result = AssertQueryBuilder(PlanBuilder(pool_.get())
-                                       .tableScanWithPushDown(type, pushdown)
-                                       .project({"rn"})
-                                       .planNode())
-                    .split(wave::test::copySplit(split))
-                    .copyResults(pool_.get());
-  facebook::velox::test::assertEqualVectors(
-      makeFlatVector<int64_t>(expected), result->childAt(0));
+  // Wave returns the row groups in the order in which they finish.
+  AssertQueryBuilder(PlanBuilder(pool_.get())
+                         .tableScanWithPushDown(type, pushdown)
+                         .project({"rn"})
+                         .planNode())
+      .split(wave::test::copySplit(split))
+      .assertResults(
+          makeRowVector({"rn"}, {makeFlatVector<int64_t>(expected)}));
 }
 
-// Reads uncompressed column chunks from the file directly to pinned memory
-// when the query has no cache, and compressed ones through a BufferedInput.
+// Reads the column chunks from the file directly to pinned memory when the
+// query has no cache, for all codecs.
 TEST_F(ParquetScanTest, readWithoutCache) {
-  constexpr int32_t kVectorSize = 2'000;
-  for (auto i = 0; i < 3; ++i) {
-    const int64_t first = i * kVectorSize;
-    vectors_.push_back(makeRowVector(
-        {"a", "b", "d", "rn"},
-        {makeFlatVector<int64_t>(
-             kVectorSize,
-             [&](auto j) { return first + j; },
-             [&](auto j) { return (first + j) % 3 == 0; }),
-         makeFlatVector<std::string>(
-             kVectorSize,
-             [&](auto j) { return fmt::format("b{}", (first + j) % 7); }),
-         makeFlatVector<double>(
-             kVectorSize,
-             [&](auto j) { return (first + j) * 0.5; },
-             [&](auto j) { return (first + j) % 6 == 0; }),
-         makeFlatVector<int64_t>(
-             kVectorSize, [&](auto j) { return first + j; })}));
-  }
+  vectors_ = makeStructAndArrayVectors();
   createDuckDbTable(vectors_);
   const auto type = asRowType(vectors_[0]->type());
-  for (const auto& [config, direct] : std::vector<std::pair<WriteConfig, bool>>{
-           {WriteConfig{.pageSize = 4'096}, true},
-           {WriteConfig{.compression = common::CompressionKind_SNAPPY},
-            false}}) {
+  for (const auto& config :
+       {WriteConfig{.pageSize = 4'096},
+        WriteConfig{.compression = common::CompressionKind_SNAPPY}}) {
     SCOPED_TRACE(config.toString());
     auto split = writeFile(vectors_, config, 1);
     const auto before = wave::ParquetSplitReader::numDirectRowGroups();
     AssertQueryBuilder(
-        PlanBuilder(pool_.get()).tableScan(type).planNode(), duckDbQueryRunner_)
+        PlanBuilder(pool_.get())
+            .tableScan(type)
+            .project({"(st).a", "(st).b", "arr", "aarr", "rn"})
+            .planNode(),
+        duckDbQueryRunner_)
         .queryCtx(
             core::QueryCtx::create(
                 executor_.get(), core::QueryConfig({}), {}, nullptr))
         .split(wave::test::copySplit(split))
-        .assertResults("SELECT * FROM tmp");
-    EXPECT_EQ(
-        wave::ParquetSplitReader::numDirectRowGroups() - before,
-        direct ? 3 : 0);
+        .assertResults("SELECT st.a, st.b, arr, aarr, rn FROM tmp");
+    EXPECT_EQ(wave::ParquetSplitReader::numDirectRowGroups() - before, 3);
   }
 }
 
-// Reads columns without non-null values. Their dictionaries are empty.
+TEST_F(ParquetScanTest, coalescedReads) {
+  gflags::FlagSaver saver;
+  vectors_ = makeWideVectors();
+  createDuckDbTable(vectors_);
+  for (const auto compression :
+       {common::CompressionKind_NONE, common::CompressionKind_ZSTD}) {
+    writeFile(
+        vectors_,
+        {.dictionary = false, .pageSize = 4'096, .compression = compression},
+        1);
+    auto split = connector::hive::HiveConnectorSplitBuilder(
+                     fmt::format("faulty:{}", files_.back()->getPath()))
+                     .connectorId(kHiveConnectorId)
+                     .fileFormat(dwio::common::FileFormat::PARQUET)
+                     .build();
+    for (const bool onDevice : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{} {}", common::compressionKindToString(compression), onDevice));
+      FLAGS_wave_parquet_device_pages = onDevice;
+      expectCoalescedReads(wave::test::copySplit(split));
+    }
+  }
+}
+
+// Finds, decompresses and checks the pages of each row group on the device.
+// The struct has nulls, the strings are PLAIN, the arrays have repetition
+// levels in pages v1, and 'rn' is DELTA_BINARY_PACKED. Compressed row groups
+// keep or compact their copy on the device depending on the compact fraction.
+// Snappy row groups are rejected, since the device does not decompress them
+// and the host keeps no copy of the row group.
+TEST_F(ParquetScanTest, devicePages) {
+  gflags::FlagSaver saver;
+  FLAGS_wave_parquet_device_pages = true;
+  vectors_ = makeStructAndArrayVectors();
+  createDuckDbTable(vectors_);
+  const auto type = asRowType(vectors_[0]->type());
+  const std::unordered_map<std::string, parquet::arrow::Encoding::type>
+      encodings = {{"rn", parquet::arrow::Encoding::kDeltaBinaryPacked}};
+  struct Case {
+    WriteConfig config;
+    double compactFraction;
+    wave::DeviceStripePolicy policy;
+  };
+  const auto kUncompressed = wave::DeviceStripePolicy::kUncompressed;
+  const auto kKeepCopy = wave::DeviceStripePolicy::kKeepCopy;
+  const auto kCompact = wave::DeviceStripePolicy::kCompact;
+  for (const auto& [config, compactFraction, policy] : std::vector<Case>{
+           {{.dictionary = false,
+             .pageSize = 4'096,
+             .columnEncodings = encodings},
+            0.5,
+            kUncompressed},
+           {{.compression = common::CompressionKind_ZSTD}, 0.5, kCompact},
+           {{.dictionary = false,
+             .pageSize = 4'096,
+             .compression = common::CompressionKind_ZSTD,
+             .columnEncodings = encodings},
+            2.0,
+            kKeepCopy},
+           {{.dictionary = false,
+             .compression = common::CompressionKind_ZSTD,
+             .dataPageV2 = true},
+            0.5,
+            kCompact},
+       }) {
+    SCOPED_TRACE(fmt::format("{} {}", config.toString(), compactFraction));
+    FLAGS_wave_parquet_compact_fraction = compactFraction;
+    auto split = writeFile(vectors_, config, 1);
+    auto& stats = wave::parquetDeviceStats();
+    stats.clear();
+    assertQuery(
+        PlanBuilder(pool_.get())
+            .tableScan(type)
+            .project({"(st).a", "(st).b", "arr", "aarr", "rn"})
+            .planNode(),
+        split,
+        "SELECT st.a, st.b, arr, aarr, rn FROM tmp");
+    LOG(INFO) << stats.toString();
+    EXPECT_EQ(stats.numRowGroups, 3);
+    switch (policy) {
+      case wave::DeviceStripePolicy::kUncompressed:
+        EXPECT_EQ(stats.numUncompressed, 3);
+        EXPECT_EQ(stats.numZstdPages, 0);
+        break;
+      case wave::DeviceStripePolicy::kKeepCopy:
+        EXPECT_EQ(stats.numKeepCopy, 3);
+        EXPECT_GT(stats.numZstdPages, 0);
+        break;
+      case wave::DeviceStripePolicy::kCompact:
+        EXPECT_EQ(stats.numCompact, 3);
+        EXPECT_GT(stats.numZstdPages, 0);
+        break;
+    }
+  }
+
+  remapHostCodecs_ = false;
+  auto split = writeFile(
+      vectors_, WriteConfig{.compression = common::CompressionKind_SNAPPY}, 1);
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(
+          PlanBuilder(pool_.get()).tableScan(type).project({"rn"}).planNode())
+          .split(wave::test::copySplit(split))
+          .copyResults(pool_.get()),
+      "Parquet compression not decompressible on GPU: snappy");
+}
+
+// Reads maps of arrays and arrays of maps, which the DuckDB test runner does
+// not compare, so the results are compared with the written vectors.
+TEST_F(ParquetScanTest, mapsAndArraysNested) {
+  constexpr int32_t kVectorSize = 1'500;
+  for (auto i = 0; i < 3; ++i) {
+    const int64_t first = i * kVectorSize;
+    auto mapValues = makeArrayVector<int64_t>(
+        kVectorSize * 2,
+        [&](auto k) { return (first + k) % 4; },
+        [&](auto e) { return first * 10 + e; },
+        [&](auto k) { return k % 5 == 1; },
+        [&](auto e) { return e % 7 == 0; });
+    auto mapsOfArrays = makeMapVector(
+        [&]() {
+          std::vector<vector_size_t> offsets(kVectorSize);
+          for (auto j = 0; j < kVectorSize; ++j) {
+            offsets[j] = 2 * j;
+          }
+          return offsets;
+        }(),
+        makeFlatVector<int32_t>(kVectorSize * 2, [](auto k) { return k % 2; }),
+        mapValues,
+        {2, 30});
+    auto innerMaps = makeMapVector<int32_t, double>(
+        kVectorSize * 3,
+        [&](auto k) { return (first + k) % 3; },
+        [&](auto e) { return static_cast<int32_t>(e % 10); },
+        [&](auto e) { return e * 0.5; },
+        [&](auto k) { return k % 8 == 2; },
+        [&](auto e) { return e % 9 == 0; });
+    auto arraysOfMaps = makeArrayVector(
+        [&]() {
+          std::vector<vector_size_t> offsets(kVectorSize);
+          for (auto j = 0; j < kVectorSize; ++j) {
+            offsets[j] = 3 * j;
+          }
+          return offsets;
+        }(),
+        innerMaps,
+        {7, 11});
+    vectors_.push_back(makeRowVector(
+        {"ma", "am", "rn"},
+        {mapsOfArrays,
+         arraysOfMaps,
+         makeFlatVector<int64_t>(
+             kVectorSize, [&](auto j) { return first + j; })}));
+  }
+  const auto type = asRowType(vectors_[0]->type());
+  for (const auto& config :
+       {WriteConfig{},
+        WriteConfig{
+            .dictionary = false, .pageSize = 4'096, .dataPageV2 = true}}) {
+    SCOPED_TRACE(config.toString());
+    auto split = writeFile(vectors_, config, 3);
+    const auto before = wave::ParquetSplitReader::numDeviceChunks();
+    AssertQueryBuilder(PlanBuilder(pool_.get()).tableScan(type).planNode())
+        .split(wave::test::copySplit(split))
+        .assertResults(vectors_);
+    // The keys and values of 'ma' and 'am' and 'rn'.
+    EXPECT_EQ(wave::ParquetSplitReader::numDeviceChunks() - before, 5);
+  }
+}
+
+// Reads columns without non-null values. Their dictionaries are empty and
+// their maps have only null lengths.
 TEST_F(ParquetScanTest, allNull) {
   constexpr int32_t kVectorSize = 1'000;
   auto isNull = [](auto /*row*/) { return true; };
   for (auto i = 0; i < 2; ++i) {
     vectors_.push_back(makeRowVector(
-        {"n", "s", "rn"},
+        {"n", "st", "m", "rn"},
         {makeFlatVector<int64_t>(
              kVectorSize, [](auto j) { return j; }, isNull),
-         makeFlatVector<std::string>(
-             kVectorSize, [](auto j) { return std::to_string(j); }, isNull),
+         makeRowVector(
+             {"a", "b"},
+             {makeFlatVector<int32_t>(
+                  kVectorSize, [](auto j) { return j; }, isNull),
+              makeFlatVector<int64_t>(
+                  kVectorSize, [](auto j) { return j % 3; })}),
+         makeMapVector<int32_t, int64_t>(
+             kVectorSize,
+             [](auto /*j*/) { return 1; },
+             [](auto k) { return k; },
+             [](auto k) { return k; },
+             isNull),
          makeFlatVector<int64_t>(
              kVectorSize, [&](auto j) { return i * kVectorSize + j; })}));
   }
@@ -645,27 +1205,166 @@ TEST_F(ParquetScanTest, allNull) {
   assertQuery(
       PlanBuilder(pool_.get())
           .tableScan(asRowType(vectors_[0]->type()))
+          .project({"n", "st.a", "st.b", "m", "rn"})
           .planNode(),
       split,
-      "SELECT * FROM tmp");
+      "SELECT n, st.a, st.b, m, rn FROM tmp");
 }
 
-// Fails on structs, arrays and maps, which are not read yet.
-TEST_F(ParquetScanTest, nestedNotSupported) {
-  constexpr int32_t kVectorSize = 100;
+// Reads a struct whose field has a filter that no row passes.
+TEST_F(ParquetScanTest, structFieldFilterWithoutHits) {
+  constexpr int32_t kVectorSize = 2'000;
+  for (auto i = 0; i < 3; ++i) {
+    vectors_.push_back(makeRowVector(
+        {"st"},
+        {makeRowVector(
+            {"s"}, {makeFlatVector<std::string>(kVectorSize, [&](auto j) {
+              return fmt::format("s{}", (i * kVectorSize + j) % 40);
+            })})}));
+  }
+  createDuckDbTable(vectors_);
+  const auto type = asRowType(vectors_[0]->type());
+  auto split = writeFile(vectors_, {}, 1);
+  PushdownConfig pushdown;
+  pushdown.subfieldFiltersMap[common::Subfield("st.s")] =
+      std::make_shared<common::BytesValues>(
+          std::vector<std::string>{"none"}, false);
+  pushdown.subfieldFiltersMap[common::Subfield("st")] =
+      std::make_shared<common::IsNotNull>();
+  assertQuery(
+      PlanBuilder(pool_.get())
+          .tableScanWithPushDown(type, pushdown)
+          .project({"(st).s"})
+          .planNode(),
+      split,
+      "SELECT st.s FROM tmp WHERE st IS NOT NULL AND st.s = 'none'");
+}
+
+// Reads a struct of arrays. The nulls of the struct come from a leaf below an
+// array, which has more entries than the struct has rows.
+TEST_F(ParquetScanTest, structOfArrays) {
+  constexpr int32_t kVectorSize = 1'500;
+  for (auto i = 0; i < 2; ++i) {
+    const int64_t first = i * kVectorSize;
+    vectors_.push_back(makeRowVector(
+        {"st", "rn"},
+        {makeRowVector(
+             {"a", "s"},
+             {makeArrayVector<int64_t>(
+                  kVectorSize,
+                  [&](auto j) { return (first + j) % 4; },
+                  [&](auto k) { return k * 3; },
+                  [&](auto j) { return (first + j) % 9 == 0; }),
+              makeArrayVector<std::string>(
+                  kVectorSize,
+                  [&](auto j) { return (first + j) % 3; },
+                  [&](auto j, auto k) { return fmt::format("s{}", j + k); })},
+             [&](auto j) { return (first + j) % 5 == 0; }),
+         makeFlatVector<int64_t>(
+             kVectorSize, [&](auto j) { return first + j; })}));
+  }
+  createDuckDbTable(vectors_);
+  const auto type = asRowType(vectors_[0]->type());
+  auto split = writeFile(vectors_, {}, 1);
+  EXPECT_EQ(
+      assertQuery(
+          PlanBuilder(pool_.get())
+              .tableScan(type)
+              .project({"(st).a", "(st).s", "rn"})
+              .planNode(),
+          split,
+          "SELECT st.a, st.s, rn FROM tmp"),
+      3 * 2);
+  PushdownConfig pushdown;
+  pushdown.subfieldFiltersMap[common::Subfield("st")] =
+      std::make_shared<common::IsNotNull>();
+  assertQuery(
+      PlanBuilder(pool_.get())
+          .tableScanWithPushDown(type, pushdown)
+          .project({"rn"})
+          .planNode(),
+      split,
+      "SELECT rn FROM tmp WHERE st IS NOT NULL");
+}
+
+// Reads arrays of structs where most arrays are null, so most pages have
+// only a few elements.
+TEST_F(ParquetScanTest, sparseArraysOfStructs) {
+  constexpr int32_t kVectorSize = 3'000;
+  for (auto i = 0; i < 4; ++i) {
+    const int64_t first = i * kVectorSize;
+    auto elements = makeRowVector(
+        {"f0", "f1"},
+        {makeFlatVector<int8_t>(
+             kVectorSize * 3, [&](auto k) { return (first + k) % 7 - 3; }),
+         makeFlatVector<std::string>(
+             kVectorSize * 3,
+             [&](auto k) { return fmt::format("v{}", first + k); },
+             [](auto k) { return k % 2 == 0; })});
+    std::vector<vector_size_t> offsets(kVectorSize);
+    for (auto j = 0; j < kVectorSize; ++j) {
+      offsets[j] = 3 * j;
+    }
+    std::vector<vector_size_t> nulls;
+    for (auto j = 0; j < kVectorSize; ++j) {
+      if ((first + j) % 100 != 0) {
+        nulls.push_back(j);
+      }
+    }
+    vectors_.push_back(makeRowVector(
+        {"a", "rn"},
+        {makeArrayVector(offsets, elements, nulls),
+         makeFlatVector<int64_t>(
+             kVectorSize, [&](auto j) { return first + j; })}));
+  }
+  createDuckDbTable(vectors_);
+  const auto type = asRowType(vectors_[0]->type());
+  for (const auto& config :
+       {WriteConfig{.pageSize = 4'096},
+        WriteConfig{
+            .pageSize = 4'096,
+            .compression = common::CompressionKind_ZSTD,
+            .dataPageV2 = true}}) {
+    SCOPED_TRACE(config.toString());
+    auto split = writeFile(vectors_, config, 2);
+    assertQuery(
+        PlanBuilder(pool_.get()).tableScan(type).planNode(),
+        split,
+        "SELECT * FROM tmp");
+  }
+}
+
+// Reads struct fields that are not in the file as nulls.
+TEST_F(ParquetScanTest, missingFields) {
+  constexpr int32_t kVectorSize = 1'000;
   vectors_ = {makeRowVector(
       {"st", "rn"},
       {makeRowVector(
-           {makeFlatVector<int64_t>(kVectorSize, [](auto j) { return j; })}),
+           {"a"},
+           {makeFlatVector<int64_t>(
+               kVectorSize,
+               [](auto j) { return j * 3; },
+               [](auto j) { return j % 7 == 0; })},
+           [](auto j) { return j % 5 == 0; }),
        makeFlatVector<int64_t>(kVectorSize, [](auto j) { return j; })})};
   auto split = writeFile(vectors_, {}, 1);
-  VELOX_ASSERT_THROW(
-      AssertQueryBuilder(PlanBuilder(pool_.get())
-                             .tableScan(asRowType(vectors_[0]->type()))
-                             .planNode())
-          .split(wave::test::copySplit(split))
-          .copyResults(pool()),
-      "Parquet structs, arrays and maps are not supported in the Wave Parquet reader: st");
+  createDuckDbTable(vectors_);
+  const auto readType = ROW(
+      {{"st",
+        ROW(
+            {{"a", BIGINT()},
+             {"b", DOUBLE()},
+             {"d", DECIMAL(30, 2)},
+             {"t", TIMESTAMP()}})},
+       {"rn", BIGINT()}});
+  assertQuery(
+      PlanBuilder(pool_.get())
+          .tableScan(readType, {}, "", readType)
+          .project({"(st).a", "(st).b", "(st).d", "(st).t", "rn"})
+          .planNode(),
+      split,
+      "SELECT st.a, CAST(NULL AS DOUBLE), CAST(NULL AS DECIMAL(30, 2)), "
+      "CAST(NULL AS TIMESTAMP), rn FROM tmp");
 }
 
 // Reads the scalar columns of a file that also has an array column.

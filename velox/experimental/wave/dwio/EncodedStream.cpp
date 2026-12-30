@@ -103,12 +103,18 @@ const FormatEncoding* FOLLY_NULLABLE formatEncoding(uint8_t code) {
 
 std::string EncodedStream::prepareFunction(int32_t nodeIdx) const {
   if (nodeIdx == GpuDecode::Encoded::kLengths) {
+    if (!lengthsPrepareFunction.empty()) {
+      return lengthsPrepareFunction;
+    }
     return fmt::format("prepareLengths, {}", accessorList());
   }
   if (nodeIdx == GpuDecode::Encoded::kArrayOffsets) {
     return fmt::format("prepareArrayOffsets, {}", accessorList());
   }
   if (nodeIdx == GpuDecode::Encoded::kStructNulls) {
+    if (!structNullsPrepareFunction.empty()) {
+      return structNullsPrepareFunction;
+    }
     return "prepareStructNulls";
   }
   VELOX_CHECK_LT(nodeIdx, nodes.size());
@@ -199,8 +205,11 @@ int32_t EncodedStream::auxBytes(const EncodingNode& node) const {
         sizeof(uint64_t));
   }
   if (isEncoding(node, WaveEncoding::kDeltaBlock)) {
-    // The values and a number per block.
-    return static_cast<int32_t>((node.numRows + node.extra) * sizeof(uint64_t));
+    // The values, a number per block, then the base, payload offset and bit
+    // width of each block.
+    return static_cast<int32_t>(
+        (node.numRows + 4 * static_cast<int64_t>(node.extra)) *
+        sizeof(uint64_t));
   }
   if (isEncoding(node, WaveEncoding::kDictionary)) {
     // A bit per alphabet entry, written 32 bits per warp.
@@ -291,6 +300,7 @@ EncodedStream::allNull(WaveDataType dataType, bool isNulls, int32_t numRows) {
       ChunkDesc{.firstRow = 0, .root = 0, .shape = 0, .padding = 0});
   stream.numRows = numRows;
   stream.hasNulls = true;
+  stream.allNullValues = !isNulls;
   return stream;
 }
 

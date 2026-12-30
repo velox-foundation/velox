@@ -726,7 +726,8 @@ class MetadataCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       const TypePtr& /*type*/,
       std::vector<exec::ExprPtr>&& /*compiledChildren*/,
       bool /*trackCpuUsage*/,
-      const core::QueryConfig& /*config*/) override {
+      const core::QueryConfig& /*config*/,
+      std::string_view /*tag*/) override {
     VELOX_UNREACHABLE();
   }
 
@@ -833,6 +834,92 @@ TEST_F(FunctionRegistryTest, getFunctionSignaturesAndMetadata) {
     EXPECT_FALSE(metadata.companionFunction);
     EXPECT_TRUE(metadata.owner.empty());
   }
+}
+
+template <typename T>
+struct DecimalOwnerTestFunction {
+  template <typename Result, typename Input>
+  void call(Result& result, Input input) {
+    result = input;
+  }
+};
+
+TEST_F(
+    FunctionRegistryTest,
+    implementationMetadataIncludesEveryPhysicalImplementation) {
+  const std::string name{"physical_implementation_owners"};
+  registerFunction<
+      DecimalOwnerTestFunction,
+      ShortDecimal<P1, S1>,
+      ShortDecimal<P1, S1>>({name}, {}, true, "owned-team");
+  registerFunction<
+      DecimalOwnerTestFunction,
+      LongDecimal<P1, S1>,
+      LongDecimal<P1, S1>>({name});
+
+  const auto& registry = exec::simpleFunctions();
+  ASSERT_EQ(registry.getFunctionSignatures(name).size(), 1);
+  const auto signaturesAndMetadata =
+      registry.getFunctionSignaturesAndMetadata(name);
+  ASSERT_EQ(signaturesAndMetadata.size(), 1);
+  EXPECT_EQ(signaturesAndMetadata[0].first.owner, "owned-team");
+  const auto implementations = registry.getFunctionImplementationMetadata(name);
+  ASSERT_EQ(implementations.size(), 2);
+  EXPECT_EQ(implementations[0].second, signaturesAndMetadata[0].second);
+  EXPECT_EQ(implementations[1].second, signaturesAndMetadata[0].second);
+  EXPECT_THAT(
+      implementations,
+      testing::ElementsAre(
+          testing::Pair(
+              testing::Field(
+                  &exec::VectorFunctionMetadata::owner,
+                  testing::StrEq("owned-team")),
+              testing::_),
+          testing::Pair(
+              testing::Field(
+                  &exec::VectorFunctionMetadata::owner, testing::IsEmpty()),
+              testing::_)));
+}
+
+template <typename T>
+struct NonDeterministicDecimalOwnerTestFunction : DecimalOwnerTestFunction<T> {
+  static constexpr bool is_deterministic = false;
+};
+
+TEST_F(
+    FunctionRegistryTest,
+    logicalMetadataRetainsRepresentativeAfterPhysicalOverwrite) {
+  const std::string name{"logical_metadata_after_overwrite"};
+  registerFunction<
+      DecimalOwnerTestFunction,
+      ShortDecimal<P1, S1>,
+      ShortDecimal<P1, S1>>({name});
+  registerFunction<
+      DecimalOwnerTestFunction,
+      LongDecimal<P1, S1>,
+      LongDecimal<P1, S1>>({name});
+  registerFunction<
+      NonDeterministicDecimalOwnerTestFunction,
+      ShortDecimal<P1, S1>,
+      ShortDecimal<P1, S1>>({name});
+
+  const auto& registry = exec::simpleFunctions();
+  EXPECT_EQ(isDeterministic(name), true);
+  EXPECT_EQ(isDefaultNullBehavior(name), true);
+  const auto logicalMetadata = registry.getFunctionSignaturesAndMetadata(name);
+  ASSERT_EQ(logicalMetadata.size(), 1);
+  EXPECT_TRUE(logicalMetadata[0].first.deterministic);
+  EXPECT_THAT(
+      registry.getFunctionImplementationMetadata(name),
+      testing::ElementsAre(
+          testing::Pair(
+              testing::Field(
+                  &exec::VectorFunctionMetadata::deterministic, true),
+              testing::_),
+          testing::Pair(
+              testing::Field(
+                  &exec::VectorFunctionMetadata::deterministic, false),
+              testing::_)));
 }
 
 std::string simpleFunctionOwner(const std::string& name) {

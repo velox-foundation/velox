@@ -47,6 +47,9 @@ struct ParseOptions {
 
 /// Parses SQL expressions using DuckDB SQL dialect:
 /// https://duckdb.org/docs/stable/sql/dialect/overview
+/// The tag of each expression is the 0-based byte offset that DuckDB records
+/// for it in the expression text. An expression DuckDB records no offset for
+/// gets no tag. See core::IExpr::tag().
 class DuckSqlExpressionsParser : public SqlExpressionsParser {
  public:
   DuckSqlExpressionsParser(const ParseOptions& options = {});

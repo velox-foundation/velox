@@ -229,6 +229,10 @@ Array Functions
 
         SELECT arrays_zip(ARRAY[1, 2], ARRAY['1b', null, '3b']); -- [ROW(1, '1b'), ROW(2, null), ROW(null, '3b')]
 
+.. spark:function:: cardinality(array(E), legacySizeOfNull) -> integer (ANSI compliant)
+
+    This is an alias for :spark:func:`size`.
+
 .. spark:function:: concat(array1, array2, ..., arrayN) -> array
 
     Concatenates the arrays ``array1``, ``array2``, ..., ``arrayN``. All parameters have the same type.
@@ -295,7 +299,8 @@ Array Functions
     Returns an element of the array at the specified 0-based ``index``.
     ``index`` must be of an integral type. Corresponds to Spark's
     ``array[index]``: when ``index`` is negative or points outside of the array
-    boundaries, returns NULL, or throws an error if Spark ANSI mode is enabled
+    boundaries, returns NULL, or throws an error with the error code
+    ``SPARK:INVALID_ARRAY_INDEX`` if Spark ANSI mode is enabled
     (``spark.ansi_enabled``). Spark's ``get(array, index)`` never throws and
     corresponds to :spark:func:`get`. ::
 
@@ -311,6 +316,10 @@ Array Functions
     Supports BOOLEAN, REAL, DOUBLE, BIGINT, VARCHAR, TIMESTAMP, TIMESTAMP_UTC, DATE,
     DECIMAL input types. The array must be constant.
 
+.. spark:function:: reduce(array(E), start, merge, finish) -> array(E)
+
+    This is an alias for :spark:func:`aggregate`.
+
 .. spark:function:: sequence(start, stop) -> array(T)
                     sequence(start, stop, step) -> array(T)
 
@@ -320,11 +329,23 @@ Array Functions
     Supports tinyint, smallint, integer, and bigint types for start, stop, and
     step, preserving the input type in the result array. Also supports date
     inputs with day-to-second or year-to-month interval step, and timestamp
-    inputs with interval step. ::
+    inputs with interval step.
+
+    Throws an error with the error code ``SPARK:_LEGACY_ERROR_TEMP_3243`` if
+    ``step`` does not lead from ``start`` to ``stop``, including a ``step`` of
+    0 when ``start != stop``. Throws an error without an error code if ``step``
+    is 0 and ``start == stop``, for which Spark returns ``[start]``. Throws an
+    error with the error code ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER``
+    if the result has more than 2147483632 (INT_MAX - 15) elements, Spark's
+    limit. Throws an error without an error code if the result has more
+    elements than ``max_elements_size_in_repeat_and_sequence`` but no more than
+    Spark's limit. ::
 
         SELECT sequence(1, 5); -- [1, 2, 3, 4, 5]
         SELECT sequence(5, 1); -- [5, 4, 3, 2, 1]
         SELECT sequence(1, 10, 3); -- [1, 4, 7, 10]
+        SELECT sequence(1, 5, 0); -- error: Illegal sequence boundaries: 1 to 5 by 0
+        SELECT sequence(5, 5, 0); -- error: step must not be zero
 
 .. spark:function:: shuffle(array(E), seed) -> array(E)
 
@@ -354,14 +375,15 @@ Array Functions
     Returns a subarray starting at 1-based index ``start`` or from end if negative, with ``length`` elements.
     Returns elements between ``start`` and the end of the array if ``start + length`` is outside of the array.
     Returns empty array if ``start`` point outside of the array or ``length`` is 0.
-    Throws exception if ``start`` is 0 or ``length`` is negative. ::
+    Throws an error with the error code ``SPARK:INVALID_PARAMETER_VALUE.START`` if ``start`` is 0.
+    Throws an error with the error code ``SPARK:INVALID_PARAMETER_VALUE.LENGTH`` if ``length`` is negative. ::
 
         SELECT slice(array(1, 2, 3, 4), 2, 2); -- [2, 3]
         SELECT slice(array(1, 2, 3, 4), -2, 2); -- [3, 4]
         SELECT slice(array(1, 2, 3, 4), 5, 1); -- []
         SELECT slice(array(1, 2, 3, 4), 2, 5); -- [2, 3, 4]
         SELECT slice(array(1, 2, 3, 4), 2, 0); -- []
-        SELECT slice(array(1, 2, 3, 4), 1, -1); -- error: The value of length argument of slice() function should not be negative
+        SELECT slice(array(1, 2, 3, 4), 1, -1); -- error: The value of length argument of slice() function should not be negative, but got -1
         SELECT slice(array(1, 2, 3, 4), 0, 1); -- error: SQL array indices start at 1
 
 .. spark:function:: sort_array(array(E)) -> array(E)

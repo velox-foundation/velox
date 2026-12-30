@@ -2014,6 +2014,84 @@ TEST_F(TableScanTest, preloadingSplitClose) {
   latch.wait();
 }
 
+// The scan takes the second split once its preload is done, at which point the
+// task stops tracking the split, and then fails before taking the split's data
+// source. Only the scan can then close the data source, which references the
+// split and holds memory from the query's pools.
+DEBUG_ONLY_TEST_F(TableScanTest, failAfterTakingPreloadedSplit) {
+  const auto vectors = makeVectors(2, 100);
+  const auto filePaths = writeToFiles(vectors);
+  const auto plan = tableScanNode();
+  const auto scanNodeId = plan->id();
+  auto firstSplit = makeHiveSplit(filePaths[0]->getPath());
+  auto secondSplit = makeHiveSplit(filePaths[1]->getPath());
+  const std::weak_ptr<connector::ConnectorSplit> weakSecondSplit =
+      secondSplit.connectorSplit;
+
+  // Holds the driver until both splits are queued, so that its first split
+  // request preloads both.
+  std::atomic_bool driverStarted{false};
+  folly::Baton<> driverWaiting;
+  folly::Baton<> splitsAdded;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::TableScan::getSplit",
+      std::function<void(const TableScan*)>([&](const TableScan* /*scan*/) {
+        if (driverStarted.exchange(true)) {
+          return;
+        }
+        driverWaiting.post();
+        splitsAdded.wait();
+      }));
+
+  folly::Baton<> secondSplitPrepared;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::AsyncSource::makeItem::afterNotify",
+      std::function<void(void*)>([&](void* source) {
+        const auto split = weakSecondSplit.lock();
+        if (split != nullptr && split->dataSource.get() == source) {
+          secondSplitPrepared.post();
+        }
+      }));
+
+  std::atomic_int numSplits{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::TableScan::getOutput::gotSplit",
+      std::function<void(const TableScan*)>([&](const TableScan* /*scan*/) {
+        if (++numSplits == 1) {
+          // Lets the next split request take the second split ready.
+          secondSplitPrepared.wait();
+          return;
+        }
+        VELOX_FAIL("Injected failure");
+      }));
+
+  std::weak_ptr<Task> weakTask;
+  std::weak_ptr<memory::MemoryPool> weakQueryPool;
+  std::thread queryThread([&]() {
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan)
+            .maxDrivers(1)
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+            .beforeTaskStart([&](Task& task) {
+              weakTask = task.shared_from_this();
+              weakQueryPool = task.queryCtx()->pool()->shared_from_this();
+            })
+            .copyResults(pool()),
+        "Injected failure");
+  });
+  driverWaiting.wait();
+  {
+    const auto task = weakTask.lock();
+    task->addSplit(scanNodeId, std::move(firstSplit));
+    task->addSplit(scanNodeId, std::move(secondSplit));
+    task->noMoreSplits(scanNodeId);
+  }
+  splitsAdded.post();
+  queryThread.join();
+  TaskMonitor::waitForAllTasksDeleted();
+  EXPECT_TRUE(weakQueryPool.expired());
+}
+
 TEST_F(TableScanTest, waitForSplit) {
   auto vectors = makeVectors(10, 1'000);
   auto filePaths = writeToFiles(vectors);
@@ -4638,6 +4716,78 @@ TEST_F(TableScanTest, aggregationPushdownSchemaEvolution) {
       BIGINT(),
       {"min", "max", "sum", "bitwise_and_agg", "bitwise_or_agg"});
   test(REAL(), DOUBLE(), {"min", "max", "sum"});
+}
+
+TEST_F(TableScanTest, aggregationPushdownRleV1) {
+  // ORC 0.11 encodes integers with RLEv1. Spark wrote rlev1.orc as one zlib
+  // file with orc.write.format=0.11 from: SELECT id % 10 AS c0, id AS c1,
+  // id AS c2, IF(id % 7 = 0, NULL, id) AS c3, IF(id % 2 = 0, id, -id) AS c4,
+  // IF(id % 7 = 0, NULL, IF(id % 2 = 0, id, -id)) AS c5 FROM range(10000).
+  constexpr int32_t kSize = 10'000;
+  auto alternate = [](auto row) { return row % 2 == 0 ? row : -row; };
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row % 10; }),
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(
+          kSize, [](auto row) { return row; }, nullEvery(7)),
+      makeFlatVector<int64_t>(kSize, alternate),
+      makeFlatVector<int64_t>(kSize, alternate, nullEvery(7)),
+  });
+  createDuckDbTable({data});
+  const auto filePath = facebook::velox::test::getDataFilePath(
+      "velox/exec/tests", "data/rlev1.orc");
+
+  // The writer stores c2 and c3 as repeat runs, and c4 and c5 as literal runs
+  // because their deltas change at every row. RleDecoderV1 passes values to
+  // the hook on separate paths for columns with and without nulls. Each value
+  // of c1 is unique, so each group has one row, and a value passed to the hook
+  // for the wrong row or for a null changes the result. The filter on c0
+  // leaves sparse rows to load. The scan reads all rows at once, or 999 rows
+  // at a time. With 999 rows, runs continue from one read to the next.
+  for (const auto* column : {"c2", "c3", "c4", "c5"}) {
+    for (const auto* function : {"sum", "max"}) {
+      for (const bool filter : {false, true}) {
+        for (const int32_t batchRows : {kSize, 999}) {
+          const auto aggregate = fmt::format("{}({})", function, column);
+          SCOPED_TRACE(
+              fmt::format(
+                  "{}, filter: {}, batchRows: {}",
+                  aggregate,
+                  filter,
+                  batchRows));
+          auto plan = PlanBuilder()
+                          .tableScan(
+                              data->rowType(),
+                              filter ? std::vector<std::string>{"c0 < 5"}
+                                     : std::vector<std::string>{})
+                          .singleAggregation({"c1"}, {aggregate})
+                          .planNode();
+          auto task =
+              AssertQueryBuilder(plan, duckDbQueryRunner_)
+                  .split(
+                      exec::test::HiveConnectorSplitBuilder(filePath)
+                          .fileFormat(dwio::common::FileFormat::ORC)
+                          .build())
+                  .config(
+                      QueryConfig::kTableScanOutputBatchRowsOverride, batchRows)
+                  .assertResults(
+                      fmt::format(
+                          "SELECT c1, {} FROM tmp {} GROUP BY 1",
+                          aggregate,
+                          filter ? "WHERE c0 < 5" : ""));
+          const auto aggregationStatistics =
+              PlanNodeStats::extract(task->taskStats(), plan->id());
+          EXPECT_EQ(
+              aggregationStatistics.customSum("loadedToValueHook"),
+              filter ? kSize / 2 : kSize);
+          EXPECT_EQ(
+              aggregationStatistics.inputVectors,
+              (kSize + batchRows - 1) / batchRows);
+        }
+      }
+    }
+  }
 }
 
 TEST_F(TableScanTest, structLazy) {

@@ -166,8 +166,8 @@ struct EncodingNode {
   /// per block.
   int64_t value;
   /// Offset of the payload from the start of the stream. DeltaBlock: offset
-  /// of a table made by the host with the base value, the payload offset and
-  /// the bit width of each block as 64 bit numbers.
+  /// of the varint rows per block after the encoding prefix. The prepare op
+  /// reads the block header from there.
   int64_t dataOffset;
   int32_t numRows;
   /// Indices of child nodes in the node array of the stream, -1 if none.
@@ -190,7 +190,8 @@ struct EncodingNode {
   /// the node of the is-restatement flags. DeltaBlock: number of blocks.
   int32_t extra;
   /// Bit width of FixedBitWidth, Trivial and SimdForBitpack values.
-  /// BlockBitPacking: bits of the physical type, the width of a raw block.
+  /// BlockBitPacking and DeltaBlock: bits of the physical type, the width of
+  /// a raw block.
   uint8_t bitWidth;
   /// WaveEncoding, or an encoding that a format adds, e.g. ParquetEncoding.
   uint8_t encoding;
@@ -211,6 +212,10 @@ struct EncodingNodeFlags {
   /// each run. A bit per run that passes follows the run ends in the aux
   /// data.
   static constexpr uint8_t kRunFilter = 4;
+  /// DeltaBlock: the bases of the blocks are of a signed type in the
+  /// toOrdered() form, whose sign bit is flipped. The encoding's own type
+  /// decides this, not 'dataType', which may be that of the column.
+  static constexpr uint8_t kSignedBases = 8;
 };
 
 /// Codes of Parquet encodings in EncodingNode::encoding, from
@@ -231,6 +236,11 @@ struct ParquetEncoding {
   /// value from the start of the column data to 'aux', then the offset after
   /// the next length of the last value.
   static constexpr uint8_t kPlainByteArray = 101;
+  /// The levels of a page of a leaf below an array or map, for the lengths or
+  /// nulls of the array, map or struct above. 'children' are the kRleBp
+  /// repetition and definition levels, 'numRows' the number of entries.
+  /// 'value' is LevelRules::pack(). See prepareLevelLengths().
+  static constexpr uint8_t kLevelLengths = 102;
   /// DELTA_BINARY_PACKED integers. 'dataOffset' is the header, 'extra' the
   /// end of the page, 'numRows' a bound on the number of values, 'bitWidth'
   /// 32 for INT32 and 64 for INT64. The prepare op writes each value as 64
@@ -258,6 +268,11 @@ struct WaveTimestamp {
 
   WAVE_DEVICE_HOST WaveTimestamp(int64_t seconds, uint64_t nanos)
       : seconds(seconds), nanos(nanos) {}
+
+  /// From the integer of a Constant encoding, e.g. of a column that is not in
+  /// the file, whose rows are all null.
+  WAVE_DEVICE_HOST explicit WaveTimestamp(int64_t seconds)
+      : seconds(seconds), nanos(0) {}
 };
 
 /// A HUGEINT result. The same layout as int128_t on little-endian machines.
@@ -269,6 +284,54 @@ struct WaveInt128 {
 
   WAVE_DEVICE_HOST WaveInt128(uint64_t low, int64_t high)
       : low(low), high(high) {}
+
+  /// From the integer of a Constant encoding, e.g. of a column that is not in
+  /// the file, whose rows are all null.
+  WAVE_DEVICE_HOST explicit WaveInt128(int64_t value)
+      : low(static_cast<uint64_t>(value)), high(value < 0 ? -1 : 0) {}
+};
+
+/// Where the rows and elements of a struct, array or map start in the levels
+/// of a leaf below it, as in ParquetColumn. The 'value' of a
+/// ParquetEncoding::kLevelLengths node.
+///
+/// Each entry of repetition level at most 'rowRepeat' starts a row, and the
+/// rows are numbered in the order of these entries. This includes the
+/// entries of null or empty arrays and maps and null structs above, which
+/// make rows that no array above refers to. So all leaves below an array or
+/// map number its elements alike, and the rows of the innermost one are the
+/// entries of the leaf. Below no array or map, the rows are the top rows.
+struct LevelRules {
+  int32_t rowRepeat;
+  /// The row is not null if the definition level of its first entry is at
+  /// least 'nonNullDefine'.
+  int32_t nonNullDefine;
+  /// Arrays and maps: the elements are numbered like the rows of the column
+  /// below, by the entries of repetition level at most 'elementRepeat'. A row
+  /// has elements if the definition level of its first entry is at least
+  /// 'elementDefine'.
+  int32_t elementRepeat;
+  int32_t elementDefine;
+
+  /// Bits 0-15 'nonNullDefine', 16-31 'elementDefine', 32-39 'rowRepeat',
+  /// 40-47 'elementRepeat'.
+  WAVE_DEVICE_HOST int64_t pack() const {
+    return static_cast<int64_t>(
+        static_cast<uint64_t>(nonNullDefine) |
+        (static_cast<uint64_t>(elementDefine) << 16) |
+        (static_cast<uint64_t>(rowRepeat) << 32) |
+        (static_cast<uint64_t>(elementRepeat) << 40));
+  }
+
+  WAVE_DEVICE_HOST static LevelRules unpack(int64_t value) {
+    const auto bits = static_cast<uint64_t>(value);
+    LevelRules rules{};
+    rules.nonNullDefine = static_cast<int32_t>(bits & 0xffff);
+    rules.elementDefine = static_cast<int32_t>((bits >> 16) & 0xffff);
+    rules.rowRepeat = static_cast<int32_t>((bits >> 32) & 0xff);
+    rules.elementRepeat = static_cast<int32_t>((bits >> 40) & 0xff);
+    return rules;
+  }
 };
 
 /// Flags of a ParquetEncoding::kRleBp node. Disjoint from EncodingNodeFlags.
@@ -280,6 +343,9 @@ struct RleBpFlags {
   static constexpr uint8_t kLengthPrefix = 8;
   /// The runs follow a byte with the bit width, as dictionary indices.
   static constexpr uint8_t kBitWidthByte = 16;
+  /// With kLengthPrefix: only sets the 'dataOffset' of 'children[0]', e.g.
+  /// to skip the repetition levels of a data page v1. Makes no run table.
+  static constexpr uint8_t kSkipOnly = 32;
 };
 
 /// Returns the size of the run table of a ParquetEncoding::kRleBp node with

@@ -313,7 +313,7 @@ WaveDriver::WaveDriver(
       operands_(runtime_->operands),
       states_(runtime_->states) {
   VELOX_CHECK(!waveOperators.empty());
-  deviceArena_ = std::make_unique<GpuArena>(
+  deviceArena_ = std::make_shared<GpuArena>(
       100000000, getDeviceAllocator(getDevice()), 400000000);
   pipelines_.emplace_back();
   for (auto& op : waveOperators) {
@@ -339,6 +339,24 @@ bool WaveDriver::shouldYield(exec::StopReason taskStopReason) const {
       operatorCtx()->driverCtx()->driver->shouldYield() ||
       ((getOutputTimeLimitMs_ != 0) &&
        getOutputWatch_.elapsed().count() >= getOutputTimeLimitMs_);
+}
+
+exec::BlockingReason WaveDriver::isBlocked(ContinueFuture* future) {
+  if (blockingFuture_.valid()) {
+    *future = std::move(blockingFuture_);
+    return blockingReason_;
+  }
+  if (outputSink_ != nullptr && !finished_) {
+    return outputSink_->isBlocked(future);
+  }
+  return exec::BlockingReason::kNotBlocked;
+}
+
+void WaveDriver::finishSink() {
+  if (outputSink_ != nullptr && !sinkFinished_) {
+    sinkFinished_ = true;
+    outputSink_->finish();
+  }
 }
 
 RowVectorPtr WaveDriver::getOutput() {
@@ -386,7 +404,8 @@ RowVectorPtr WaveDriver::advancePipelines() {
         case Advance::kResult:
           if (i == last) {
             if (pipelines_[i].makesHostResult) {
-              return result_;
+              // Not kept here, so that the consumer can free the batch.
+              return std::move(result_);
             } else {
               break;
             }
@@ -412,6 +431,7 @@ RowVectorPtr WaveDriver::advancePipelines() {
               break;
             } else {
               // Last finished.
+              finishSink();
               finished_ = true;
               updateStats();
               if (maybeWaitForPeers()) {
@@ -430,6 +450,7 @@ RowVectorPtr WaveDriver::advancePipelines() {
     setError();
     throw;
   }
+  finishSink();
   finished_ = true;
   updateStats();
   return nullptr;
@@ -824,6 +845,8 @@ Advance WaveDriver::advance(int pipelineIdx) {
         arrived->throwIfError(interpretError);
         TR(pipeline.running[i], "arrived");
         moveTo(pipeline.running, i, pipeline.arrived);
+        // The varlen state of the launches comes back with their statuses.
+        arrived->refreshHostControls();
         bool anyRetry = false;
         for (auto& pipelineOp : pipeline.operators) {
           anyRetry |= pipelineOp->needsRetry(*arrived);
@@ -839,6 +862,17 @@ Advance WaveDriver::advance(int pipelineIdx) {
             return Advance::kResult;
           }
           --i;
+          if (outputSink_ != nullptr) {
+            ContinueFuture sinkFuture;
+            const auto reason = outputSink_->isBlocked(&sinkFuture);
+            if (reason != exec::BlockingReason::kNotBlocked) {
+              blockingReason_ = reason;
+              blockingFuture_ = std::move(sinkFuture);
+              totalWaitLoops += waitLoops;
+              waveStats_.waitTime.micros += waitUs;
+              return Advance::kBlocked;
+            }
+          }
         }
       } else if (!isWaiting) {
         waitingSince = WaveTime::getMicro();
@@ -857,7 +891,7 @@ Advance WaveDriver::advance(int pipelineIdx) {
           (FLAGS_max_streams_per_driver * operatorCtx_->driverCtx()->driverId);
       auto stream = std::make_unique<WaveStream>(
           arena_,
-          *deviceArena_,
+          deviceArena_,
           &operands(),
           &barrier_->stateMap(),
           &driverStateMap_,
@@ -867,6 +901,40 @@ Advance WaveDriver::advance(int pipelineIdx) {
       stream->setState(WaveStream::State::kHost);
       pipeline.arrived.push_back(std::move(stream));
     }
+  }
+}
+
+void WaveDriver::addConstantResults(WaveDeviceResult& batch) {
+  if (constantResults_.empty()) {
+    return;
+  }
+  if (constantVectors_.empty()) {
+    for (const auto& [index, value] : constantResults_) {
+      constantVectors_.push_back(
+          WaveVector::createFromValue(
+              *BaseVector::createConstant(
+                  outputType_->childAt(index), value, 1, operatorCtx_->pool()),
+              0,
+              *arena_));
+    }
+    constantZeros_ = arena_->allocate<int32_t>(kBlockSize);
+    memset(constantZeros_->as<int32_t>(), 0, sizeof(int32_t) * kBlockSize);
+  }
+  const auto bytes = sizeof(int32_t*) * batch.numBlocks;
+  if (!constantIndices_ || constantIndices_->size() < bytes) {
+    constantIndices_ = arena_->allocate<int32_t*>(batch.numBlocks);
+    std::fill_n(
+        constantIndices_->as<int32_t*>(),
+        batch.numBlocks,
+        constantZeros_->as<int32_t>());
+  }
+  // 'constantResults_' is in ascending order of index.
+  for (size_t i = 0; i < constantResults_.size(); ++i) {
+    const auto index = constantResults_[i].first;
+    batch.vectors.insert(
+        batch.vectors.begin() + index, constantVectors_[i].get());
+    batch.indices.insert(
+        batch.indices.begin() + index, constantIndices_->as<int32_t*>());
   }
 }
 
@@ -887,6 +955,12 @@ RowVectorPtr WaveDriver::makeResult(
     if (!isConstant[i]) {
       computed.push_back(resultOrder_[i]);
     }
+  }
+  if (outputSink_ != nullptr) {
+    auto batch = stream.getDeviceOutput(operatorId, computed);
+    addConstantResults(batch);
+    outputSink_->addBatch(batch);
+    return nullptr;
   }
   std::vector<VectorPtr> computedChildren(computed.size());
   int32_t numRows = stream.getOutput(

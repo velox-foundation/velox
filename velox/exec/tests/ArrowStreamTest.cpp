@@ -16,20 +16,18 @@
 
 #include "velox/vector/arrow/Bridge.h"
 
+#include <cerrno>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 
-using namespace facebook::velox;
-using namespace facebook::velox::exec::test;
-
+namespace facebook::velox::exec {
 namespace {
-enum class ErrorCode { kNoError, kGetNextFailed, kGetSchemaFailed };
-} // namespace
 
-class ArrowStreamTest : public OperatorTestBase {
+class ArrowStreamTest : public test::OperatorTestBase {
  protected:
-  /// A mock Arrow reader returns an Arrow array for each call of getNext.
+  // A mock Arrow reader returns an Arrow array for each call of getNext.
   class ArrowReader {
    public:
     ArrowReader(
@@ -37,14 +35,19 @@ class ArrowStreamTest : public OperatorTestBase {
         const std::vector<RowVectorPtr>& vectors,
         const TypePtr& type,
         bool failGetNext = false,
-        bool failGetSchema = false)
+        bool failGetSchema = false,
+        bool writeOutputOnFailure = true)
         : pool_(pool),
           vectors_(vectors),
           type_(type),
           failGetNext_(failGetNext),
-          failGetSchema_(failGetSchema) {}
+          failGetSchema_(failGetSchema),
+          writeOutputOnFailure_(writeOutputOnFailure) {}
 
     int getNext(struct ArrowArray* outArray) {
+      if (failGetNext_ && !writeOutputOnFailure_) {
+        return EIO;
+      }
       if (vectorIndex_ < vectors_.size()) {
         exportToArrow(vectors_[vectorIndex_], *outArray, pool_.get(), options_);
         vectorIndex_ += 1;
@@ -52,14 +55,15 @@ class ArrowStreamTest : public OperatorTestBase {
         // End of stream. Mark the array released.
         outArray->release = nullptr;
       }
-      return failGetNext_ ? (int)ErrorCode::kGetNextFailed
-                          : (int)ErrorCode::kNoError;
+      return failGetNext_ ? EIO : 0;
     }
 
     int getArrowSchema(ArrowSchema& out) {
+      if (failGetSchema_ && !writeOutputOnFailure_) {
+        return EINVAL;
+      }
       exportToArrow(BaseVector::create(type_, 0, pool_.get()), out, options_);
-      return failGetSchema_ ? (int)ErrorCode::kGetSchemaFailed
-                            : (int)ErrorCode::kNoError;
+      return failGetSchema_ ? EINVAL : 0;
     }
 
    private:
@@ -69,10 +73,13 @@ class ArrowStreamTest : public OperatorTestBase {
     const TypePtr type_;
     const bool failGetNext_;
     const bool failGetSchema_;
+    // Whether a failing call exports to its output before returning the
+    // error. The C stream interface leaves the output unspecified on error.
+    const bool writeOutputOnFailure_;
     int vectorIndex_ = 0;
   };
 
-  /// For the export from Arrow reader to Arrow array stream.
+  // For the export from Arrow reader to Arrow array stream.
   class ExportedArrayStream {
    public:
     ExportedArrayStream() = delete;
@@ -82,14 +89,14 @@ class ArrowStreamTest : public OperatorTestBase {
           : reader_(std::move(reader)) {}
 
       int getSchema(struct ArrowSchema* outSchema) {
-        auto errorCode = reader_->getArrowSchema(*outSchema);
-        lastError_ = toErrorMessage(static_cast<ErrorCode>(errorCode));
+        const int errorCode = reader_->getArrowSchema(*outSchema);
+        lastError_ = errorCode == 0 ? "" : "get_schema failed.";
         return errorCode;
       }
 
       int getNext(struct ArrowArray* outArray) {
-        auto errorCode = reader_->getNext(outArray);
-        lastError_ = toErrorMessage(static_cast<ErrorCode>(errorCode));
+        const int errorCode = reader_->getNext(outArray);
+        lastError_ = errorCode == 0 ? "" : "get_next failed.";
         return errorCode;
       }
 
@@ -132,19 +139,6 @@ class ArrowStreamTest : public OperatorTestBase {
    private:
     static PrivateData* privateData(struct ArrowArrayStream* stream) {
       return reinterpret_cast<PrivateData*>(stream->private_data);
-    }
-
-    static std::string toErrorMessage(ErrorCode errorCode) {
-      switch (errorCode) {
-        case ErrorCode::kNoError:
-          return "";
-        case ErrorCode::kGetNextFailed:
-          return "get_next failed.";
-        case ErrorCode::kGetSchemaFailed:
-          return "get_schema failed.";
-        default:
-          return "failed.";
-      }
     }
   };
 
@@ -211,24 +205,76 @@ TEST_F(ArrowStreamTest, error) {
   }
   auto type = asRowType(vectors[0]->type());
 
-  // Assert getNext error message.
-  struct ArrowArrayStream arrowStream;
-  exportArrowStream(
-      std::make_shared<ArrowReader>(pool_, vectors, type, true, false),
-      &arrowStream);
-  auto plan = std::make_shared<core::ArrowStreamNode>(
-      "0", type, std::make_shared<ArrowArrayStream>(arrowStream));
-  VELOX_ASSERT_THROW(
-      AssertQueryBuilder(plan).copyResults(pool_.get()),
-      "Failed to call get_next on ArrowStream: get_next failed.");
+  auto makeStream =
+      [&](bool failGetNext, bool failGetSchema, bool writeOutputOnFailure) {
+        struct ArrowArrayStream arrowStream;
+        exportArrowStream(
+            std::make_shared<ArrowReader>(
+                pool_,
+                vectors,
+                type,
+                failGetNext,
+                failGetSchema,
+                writeOutputOnFailure),
+            &arrowStream);
+        return arrowStream;
+      };
 
-  // Assert getSchema error message.
-  exportArrowStream(
-      std::make_shared<ArrowReader>(pool_, vectors, type, false, true),
-      &arrowStream);
-  plan = std::make_shared<core::ArrowStreamNode>(
-      "0", type, std::make_shared<ArrowArrayStream>(arrowStream));
-  VELOX_ASSERT_THROW(
-      AssertQueryBuilder(plan).copyResults(pool_.get()),
-      "Failed to call get_schema on ArrowStream: get_schema failed.");
+  auto runPlan = [&](const struct ArrowArrayStream& arrowStream) {
+    auto plan = std::make_shared<core::ArrowStreamNode>(
+        "0", type, std::make_shared<ArrowArrayStream>(arrowStream));
+    return test::AssertQueryBuilder(plan).countResults();
+  };
+
+  for (bool writeOutputOnFailure : {true, false}) {
+    SCOPED_TRACE(fmt::format("writeOutputOnFailure: {}", writeOutputOnFailure));
+
+    VELOX_ASSERT_THROW(
+        runPlan(makeStream(
+            /*failGetNext=*/true,
+            /*failGetSchema=*/false,
+            writeOutputOnFailure)),
+        "Failed to call get_next on ArrowStream: get_next failed.");
+
+    VELOX_ASSERT_THROW(
+        runPlan(makeStream(
+            /*failGetNext=*/false,
+            /*failGetSchema=*/true,
+            writeOutputOnFailure)),
+        "Failed to call get_schema on ArrowStream: get_schema failed.");
+  }
+
+  // A stream may provide no error message, as either null or an empty string.
+  // The error code describes the failure instead.
+  auto nullMessage = +[](ArrowArrayStream*) -> const char* { return nullptr; };
+  auto emptyMessage = +[](ArrowArrayStream*) -> const char* { return ""; };
+
+  for (auto getLastError : {nullMessage, emptyMessage}) {
+    SCOPED_TRACE(
+        getLastError == nullMessage ? "Null message" : "Empty message");
+    {
+      auto arrowStream = makeStream(
+          /*failGetNext=*/true,
+          /*failGetSchema=*/false,
+          /*writeOutputOnFailure=*/false);
+      arrowStream.get_last_error = getLastError;
+      VELOX_ASSERT_THROW(
+          runPlan(arrowStream),
+          "Failed to call get_next on ArrowStream: Input/output error");
+    }
+
+    {
+      auto arrowStream = makeStream(
+          /*failGetNext=*/false,
+          /*failGetSchema=*/true,
+          /*writeOutputOnFailure=*/false);
+      arrowStream.get_last_error = getLastError;
+      VELOX_ASSERT_THROW(
+          runPlan(arrowStream),
+          "Failed to call get_schema on ArrowStream: Invalid argument");
+    }
+  }
 }
+
+} // namespace
+} // namespace facebook::velox::exec

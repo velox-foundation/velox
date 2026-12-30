@@ -48,8 +48,16 @@ inline constexpr std::string_view kCannotParseTimestamp =
 /// invalid parameter value and for an array that cannot be initialized.
 inline constexpr std::string_view kCollectionSizeLimitExceededFunction =
     "SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION";
+/// PARAMETER is a sub-condition of COLLECTION_SIZE_LIMIT_EXCEEDED. Spark raises
+/// it when sequence would create an array with more than
+/// ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH (2147483632) elements.
+inline constexpr std::string_view kCollectionSizeLimitExceededParameter =
+    "SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER";
 inline constexpr std::string_view kDatetimeFieldOutOfBoundsWithoutSuggestion =
     "SPARK:DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION";
+/// Spark raises it when a datetime operation overflows, such as building a
+/// timestamp from seconds or milliseconds.
+inline constexpr std::string_view kDatetimeOverflow = "SPARK:DATETIME_OVERFLOW";
 inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 inline constexpr std::string_view kIllegalDayOfWeek =
     "SPARK:ILLEGAL_DAY_OF_WEEK";
@@ -57,11 +65,37 @@ inline constexpr std::string_view kIllegalDayOfWeek =
 /// uses it when no try_* function can be suggested, e.g. negating an interval.
 inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
     "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
+/// Spark raises INVALID_ARRAY_INDEX from
+/// QueryExecutionErrors.invalidArrayIndexError, e.g. for elt with an index out
+/// of range in ANSI mode. element_at raises INVALID_ARRAY_INDEX_IN_ELEMENT_AT
+/// instead.
+inline constexpr std::string_view kInvalidArrayIndex =
+    "SPARK:INVALID_ARRAY_INDEX";
 inline constexpr std::string_view kInvalidFractionOfSecond =
     "SPARK:INVALID_FRACTION_OF_SECOND";
 inline constexpr std::string_view kInvalidIndexOfZero =
     "SPARK:INVALID_INDEX_OF_ZERO";
+inline constexpr std::string_view kInvalidParameterValueBitPositionRange =
+    "SPARK:INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE";
+/// LENGTH and START are sub-conditions of INVALID_PARAMETER_VALUE. Spark raises
+/// them when slice has a negative length or a start of 0.
+inline constexpr std::string_view kInvalidParameterValueLength =
+    "SPARK:INVALID_PARAMETER_VALUE.LENGTH";
+inline constexpr std::string_view kInvalidParameterValueStart =
+    "SPARK:INVALID_PARAMETER_VALUE.START";
 inline constexpr std::string_view kInvalidTimezone = "SPARK:INVALID_TIMEZONE";
+/// Spark raises _LEGACY_ERROR_TEMP_3243 as a SparkIllegalArgumentException
+/// when the step of a sequence does not lead from start to stop, e.g. a step
+/// of 0 with start != stop.
+inline constexpr std::string_view kLegacyErrorTemp3243 =
+    "SPARK:_LEGACY_ERROR_TEMP_3243";
+inline constexpr std::string_view kNullMapKey = "SPARK:NULL_MAP_KEY";
+/// WITHOUT_SUGGESTION is a sub-condition of NUMERIC_VALUE_OUT_OF_RANGE. Spark
+/// raises it from Decimal.set when round, ceil or floor with a negative scale
+/// produce a value that does not fit the result precision. No ANSI config is
+/// suggested because the error does not depend on ANSI mode.
+inline constexpr std::string_view kNumericValueOutOfRangeWithoutSuggestion =
+    "SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION";
 inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code

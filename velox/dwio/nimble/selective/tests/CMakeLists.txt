@@ -13,7 +13,9 @@
 # limitations under the License.
 add_executable(
   nimble_velox_selective_tests
+  ../../../../expression/tests/Main.cpp
   ChunkedDecoderTest.cpp
+  ChunkPrunerTest.cpp
   ColumnReaderTest.cpp
   CustomColumnDecoderTest.cpp
   EncodedColumnReaderTest.cpp
@@ -29,6 +31,7 @@ add_executable(
   FlatMapKeyNodeTest.cpp
   FloatingPointColumnReaderTest.cpp
   HybridFlatMapColumnReaderTest.cpp
+  LoadedStripeStreamsTest.cpp
   NimbleDataTest.cpp
   NullColumnReaderTest.cpp
   ReadWithVisitorTest.cpp
@@ -56,7 +59,6 @@ target_link_libraries(
   # velox_dwio_common_test_utils
   gmock
   gtest
-  gtest_main
   Folly::folly
 )
 

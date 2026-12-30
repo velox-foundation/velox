@@ -30,6 +30,9 @@ struct ExpressionExceptionProperties : public ExceptionContextProperties {
   std::string functionName;
   /// The string form of the expression that threw (Expr::toString()).
   std::string expression;
+  /// The tag of the expression that threw (core::ITypedExpr::tag()); empty
+  /// when the expression has none.
+  std::string tag;
 };
 
 } // namespace facebook::velox

@@ -29,6 +29,14 @@ namespace {
 constexpr std::string_view kExchangeOutputFilePrefix{"file-exchange-commit:"};
 constexpr std::string_view kExchangeSplitPrefix{"file-exchange:"};
 
+// Sorts object keys so equal values always serialize to the same string.
+// folly::dynamic objects iterate in no fixed order.
+std::string toSortedJson(const folly::dynamic& value) {
+  folly::json::serialization_opts opts;
+  opts.sort_keys = true;
+  return folly::json::serialize(value, opts);
+}
+
 folly::dynamic toDynamic(const ExchangeOutputFile& file) {
   VELOX_CHECK(!file.path.empty(), "Exchange output file path cannot be empty");
   VELOX_CHECK_LE(file.size, std::numeric_limits<int64_t>::max());
@@ -72,7 +80,7 @@ parse(std::string_view value, std::string_view prefix, std::string_view what) {
 
 std::string ExchangeOutputFile::serialize() const {
   return std::string{kExchangeOutputFilePrefix} +
-      folly::toJson(toDynamic(*this));
+      toSortedJson(toDynamic(*this));
 }
 
 bool ExchangeOutputFile::serialized(std::string_view value) {
@@ -91,7 +99,7 @@ std::string ExchangeSplit::serialize() const {
   for (const auto& file : files) {
     serializedFiles.push_back(toDynamic(file));
   }
-  return std::string{kExchangeSplitPrefix} + folly::toJson(serializedFiles);
+  return std::string{kExchangeSplitPrefix} + toSortedJson(serializedFiles);
 }
 
 bool ExchangeSplit::serialized(std::string_view value) {

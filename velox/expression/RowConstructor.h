@@ -27,7 +27,8 @@ class RowConstructorCallToSpecialForm : public FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      std::string_view tag) override;
 
   VectorFunctionMetadata metadata() const override;
 

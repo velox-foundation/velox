@@ -35,15 +35,15 @@ core::TypedExprPtr tryConstantFold(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool,
-    const MakeFailExpr& makeFailExpr) {
+    const MakeTaggedFailExpr& makeFailExpr) {
   try {
     if (auto results =
             exec::tryEvaluateConstantExpression(expr, pool, queryCtx, false)) {
-      return std::make_shared<core::ConstantTypedExpr>(results);
+      return std::make_shared<core::ConstantTypedExpr>(results, expr->tag());
     }
   } catch (VeloxUserError& e) {
     if (makeFailExpr != nullptr) {
-      const auto result = makeFailExpr(e.message(), expr->type());
+      const auto result = makeFailExpr(e.message(), expr->type(), expr->tag());
       VELOX_USER_CHECK(
           *result->type() == *expr->type(),
           "makeFailExpr returned expression: {} of type: {}, which does not match type: {} of failing expression: {}",
@@ -75,7 +75,7 @@ core::TypedExprPtr optimizeInputs(
       return expr;
     }
     return std::make_shared<core::LambdaTypedExpr>(
-        lambdaExpr->signature(), std::move(foldedBody));
+        lambdaExpr->signature(), std::move(foldedBody), lambdaExpr->tag());
   }
 
   // Optimize every input.
@@ -107,7 +107,7 @@ core::TypedExprPtr optimizeNode(
     OptimizeMemo& optimize,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool,
-    const MakeFailExpr& makeFailExpr) {
+    const MakeTaggedFailExpr& makeFailExpr) {
   auto result = expr;
   // cast(1 AS BIGINT) -> 1.
   // cast(a AS BIGINT) -> a ; when type(a) == BIGINT.
@@ -151,7 +151,7 @@ core::TypedExprPtr optimize(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool,
-    const MakeFailExpr& makeFailExpr) {
+    const MakeTaggedFailExpr& makeFailExpr) {
   // Each shared subexpression is optimized once and stays shared.
   OptimizeMemo memo(
       [&](const core::TypedExprPtr& node, OptimizeMemo& optimize) {

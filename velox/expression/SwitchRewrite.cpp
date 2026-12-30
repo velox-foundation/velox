@@ -90,7 +90,7 @@ core::TypedExprPtr SwitchRewrite::rewrite(const core::TypedExprPtr& expr) {
   }
 
   return std::make_shared<core::CallTypedExpr>(
-      expr->type(), std::move(optimizedInputs), callExpr->name());
+      expr->type(), std::move(optimizedInputs), callExpr->name(), expr->tag());
 }
 
 void SwitchRewrite::registerRewrite() {

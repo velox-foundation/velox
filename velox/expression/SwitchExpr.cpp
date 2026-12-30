@@ -35,14 +35,16 @@ TypePtr resolveTypeInt(const std::vector<TypePtr>& argTypes) {
 SwitchExpr::SwitchExpr(
     TypePtr type,
     const std::vector<ExprPtr>& inputs,
-    bool inputsSupportFlatNoNullsFastPath)
+    bool inputsSupportFlatNoNullsFastPath,
+    std::string tag)
     : CaseExprBase(
           SpecialFormKind::kSwitch,
           std::move(type),
           inputs,
           expression::kSwitch,
           /*hasSubject=*/false,
-          inputsSupportFlatNoNullsFastPath) {
+          inputsSupportFlatNoNullsFastPath,
+          std::move(tag)) {
   std::vector<TypePtr> inputTypes;
   inputTypes.reserve(inputs_.size());
   std::transform(
@@ -173,11 +175,15 @@ ExprPtr SwitchCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool /* trackCpuUsage */,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    std::string_view tag) {
   bool inputsSupportFlatNoNullsFastPath =
       Expr::allSupportFlatNoNullsFastPath(compiledChildren);
   return std::make_shared<SwitchExpr>(
-      type, std::move(compiledChildren), inputsSupportFlatNoNullsFastPath);
+      type,
+      std::move(compiledChildren),
+      inputsSupportFlatNoNullsFastPath,
+      std::string(tag));
 }
 
 TypePtr IfCallToSpecialForm::resolveType(const std::vector<TypePtr>& argTypes) {

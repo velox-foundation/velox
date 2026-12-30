@@ -19,8 +19,6 @@
 #include <string>
 #include <vector>
 
-#include "velox/exec/ExchangeSink.h"
-
 namespace facebook::velox::exec {
 
 /// An exchange of the file test transport, which works the way a production
@@ -28,11 +26,11 @@ namespace facebook::velox::exec {
 /// requires. The object is the exchange's owner:
 ///  - The owner hands outputOptions() to the exchange's producers, which
 ///    write with them and report commit records to the owner.
-///  - finish() turns the commit records into the splits FileExchangeSource
-///    reads, and ends writes. Only finish() makes commit records readable.
+///  - finish() ends writes. makeSplits() then turns commit records into the
+///    splits FileExchangeSource reads.
 ///  - FileExchangeSink requires a live exchange, from construction until
 ///    finish() or close(), when the sink is created and when it commits.
-///  - finish() is free to combine the files of several producers into one
+///  - makeSplits() is free to combine the files of several producers into one
 ///    split. A split of a sorted exchange must be sorted, so combining sorted
 ///    files means merging them; this transport keeps each sorted file a split
 ///    of its own instead.
@@ -40,8 +38,9 @@ namespace facebook::velox::exec {
 ///   FileExchange exchange(directory, numPartitions, /*sorted=*/false);
 ///   // Producers write with exchange.outputOptions() and report commit
 ///   // records to the owner.
-///   const auto splits = exchange.finish(commits);
-///   // Consumers read their partition's splits.
+///   exchange.finish();
+///   // Consumers read the splits of their partition's commit records.
+///   const auto splits = exchange.makeSplits(partition, records);
 ///   exchange.close();
 class FileExchange {
  public:
@@ -59,12 +58,16 @@ class FileExchange {
     return outputOptions_;
   }
 
-  /// Ends writes and turns the producers' 'commits' into the splits
-  /// consumers read each partition through, by partition: up to two files
-  /// each, or one file each for a sorted exchange. Callable once, before
-  /// close().
-  std::vector<std::vector<std::string>> finish(
-      const std::vector<CommittedExchangeOutput>& commits);
+  /// Ends writes. Callable once, before close().
+  void finish();
+
+  /// Returns the splits that read 'records', any of the commit records of
+  /// 'partition': up to two files each, or one file each for a sorted
+  /// exchange. Fails when the exchange is live: only finish() makes commit
+  /// records readable.
+  std::vector<std::string> makeSplits(
+      int32_t partition,
+      const std::vector<std::string>& records) const;
 
   /// Ends the exchange and removes its files.
   void close();
@@ -79,7 +82,7 @@ class FileExchange {
   // The number of partitions producers write.
   const int32_t numPartitions_;
 
-  // Whether finish() keeps each file a split of its own.
+  // Whether makeSplits() keeps each file a split of its own.
   const bool sorted_;
 
   // Names 'directory_' to the producers' sinks.

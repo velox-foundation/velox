@@ -435,7 +435,7 @@ class ReadWithVisitorTest : public ::testing::Test,
   struct FileContext {
     std::string fileData;
     std::shared_ptr<ReaderBase> readerBase;
-    std::unique_ptr<StripeStreams> streams;
+    std::unique_ptr<FileStripeStreams> streams;
     dwio::common::SplitStats stats{dwio::common::FileFormat::NIMBLE};
     std::unique_ptr<RowSizeTracker> rowSizeTracker;
     EncodingFactory encodingFactory;
@@ -459,7 +459,7 @@ class ReadWithVisitorTest : public ::testing::Test,
             readFile, FileIoContext{.pool = pool()}),
         readerOpts);
 
-    ctx->streams = std::make_unique<StripeStreams>(ctx->readerBase);
+    ctx->streams = std::make_unique<FileStripeStreams>(ctx->readerBase);
     ctx->streams->setStripe(0);
 
     ctx->rowSizeTracker =
@@ -818,9 +818,9 @@ class ReadWithVisitorTest : public ::testing::Test,
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
-        false,
         factory.get(),
-        pool());
+        pool(),
+        ChunkedDecoder::Options{});
     uint32_t selectedExceptions = 0;
     uint32_t skippedExceptions = 0;
     for (vector_size_t offset = 0; offset < numRows;) {
@@ -1095,9 +1095,9 @@ class ReadWithVisitorTest : public ::testing::Test,
             std::make_unique<dwio::common::SeekableArrayInputStream>(
                 streamData.data(), streamData.size()),
             nullptr,
-            false,
             &ctx->encodingFactory,
-            pool());
+            pool(),
+            ChunkedDecoder::Options{});
         decoder.readWithVisitor(visitor);
       } else {
         auto params = makeReadWithVisitorParams(visitor, selectedRows, pool());
@@ -2186,13 +2186,9 @@ class ReadWithVisitorTest : public ::testing::Test,
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
-        false,
         &ctx->encodingFactory,
         pool(),
-        /*decodingStats=*/nullptr,
-        /*dictionaryAlphabetLoader=*/nullptr,
-        /*dictionaryAwareReads=*/false,
-        scanFastPath);
+        ChunkedDecoder::Options{.scanFastPath = scanFastPath});
     constexpr vector_size_t kBatchSize{53};
     for (vector_size_t offset = 0; offset < totalRows; offset += kBatchSize) {
       SCOPED_TRACE(fmt::format("offset={}", offset));

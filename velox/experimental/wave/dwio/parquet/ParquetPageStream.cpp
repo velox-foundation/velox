@@ -176,29 +176,89 @@ std::string valueAccessor(
   return width == 8 ? "NFbw<uint64_t>" : "NFbw<uint32_t>";
 }
 
-// Lays out the pages of a column chunk and makes their encoding trees.
+using parquet_pages::PageCheck;
+using parquet_pages::PageCheckFlags;
+using parquet_pages::PageHeaders;
+using parquet_pages::PageRecord;
+using parquet_pages::PageType;
+using parquet_pages::ValueCheck;
+
+// Returns the fields of 'header' that the reader uses. The body of the page
+// starts at 'bodyOffset' in the chunk.
+PageRecord toPageRecord(const thrift::PageHeader& header, int64_t bodyOffset) {
+  PageRecord record{};
+  record.bodyOffset = bodyOffset;
+  record.compressedSize = *header.compressed_page_size();
+  record.uncompressedSize = *header.uncompressed_page_size();
+  record.type = static_cast<uint8_t>(*header.type());
+  record.isCompressed = 1;
+  if (header.data_page_header().has_value()) {
+    const auto& data = *header.data_page_header();
+    record.headers |= PageHeaders::kData;
+    record.numValues = *data.num_values();
+    record.encoding = static_cast<uint8_t>(*data.encoding());
+    record.definitionEncoding =
+        static_cast<uint8_t>(*data.definition_level_encoding());
+    record.repetitionEncoding =
+        static_cast<uint8_t>(*data.repetition_level_encoding());
+  }
+  if (header.dictionary_page_header().has_value()) {
+    const auto& dictionary = *header.dictionary_page_header();
+    record.headers |= PageHeaders::kDictionary;
+    record.numValues = *dictionary.num_values();
+    record.encoding = static_cast<uint8_t>(*dictionary.encoding());
+  }
+  if (header.data_page_header_v2().has_value()) {
+    const auto& data = *header.data_page_header_v2();
+    record.headers |= PageHeaders::kDataV2;
+    record.numValues = *data.num_values();
+    record.numNulls = *data.num_nulls();
+    record.encoding = static_cast<uint8_t>(*data.encoding());
+    record.definitionBytes = *data.definition_levels_byte_length();
+    record.repetitionBytes = *data.repetition_levels_byte_length();
+    record.isCompressed = data.is_compressed().value_or(true);
+  }
+  return record;
+}
+
+PageType pageType(const PageRecord& record) {
+  return static_cast<PageType>(record.type);
+}
+
+// Lays out the pages of a column chunk and makes their encoding trees. The
+// pages come from the headers in host memory, laid out and checked on the
+// host, or from the device, which found, decompressed and checked them.
 class DeviceChunkBuilder {
  public:
+  // 'data' and 'pool' are for the pages in host memory, empty and nullptr for
+  // pages from the device.
   DeviceChunkBuilder(
       const ParquetColumn& column,
       std::string_view data,
       int64_t numEntries,
       common::CompressionKind codec,
-      memory::MemoryPool& pool)
+      bool readValues,
+      memory::MemoryPool* pool)
       : column_(column),
         data_(data),
         numEntries_(numEntries),
         codec_(codec),
+        readValues_(readValues),
         pool_(pool),
         maxDefine_(static_cast<int32_t>(column.type->maxDefine_)),
+        maxRepeat_(static_cast<int32_t>(column.type->maxRepeat_)),
         width_(fixedWidth(*column.type)),
         dataType_(valueDataType(*column.type)),
         valueAccessor_(valueAccessor(*column.type, dataType_, width_)),
         timestampUnitsPerSecond_(timestampUnitsPerSecond(*column.type)) {
-    VELOX_CHECK(width_ > 0 || dataType_ == WaveDataType::kString);
+    VELOX_CHECK(
+        !readValues_ || width_ > 0 || dataType_ == WaveDataType::kString);
+    stream_.topRows = true;
     result_.source = data;
   }
 
+  // Parses the page headers of the chunk in host memory, decompresses the
+  // compressed pages and checks the pages.
   ParquetDeviceChunk build() {
     int64_t offset = 0;
     while (offset < data_.size() && numPageEntries_ < numEntries_) {
@@ -209,32 +269,87 @@ class DeviceChunkBuilder {
       VELOX_USER_CHECK_GE(compressedSize, 0, "Invalid Parquet page size");
       VELOX_USER_CHECK_LE(
           offset + compressedSize, data_.size(), "Truncated Parquet page");
-      switch (*header.type()) {
-        case thrift::PageType::DICTIONARY_PAGE:
-          addDictionaryPage(header, offset);
-          break;
-        case thrift::PageType::DATA_PAGE:
-        case thrift::PageType::DATA_PAGE_V2:
-          addDataPage(header, offset);
-          break;
-        case thrift::PageType::INDEX_PAGE:
-          // Index pages carry no data.
-          break;
+      sourcePageEnd_ = offset + compressedSize;
+      const auto record = toPageRecord(header, offset);
+      if (pageType(record) != PageType::kIndex) {
+        // Index pages carry no data.
+        addPage(layOutOnHost(record));
       }
       offset += compressedSize;
     }
+    return finish(static_cast<int64_t>(data_.size()));
+  }
+
+  // Makes the trees of 'pages', which the device found and checked, in the
+  // 'streamSize' bytes of the stream on the device.
+  ParquetDeviceChunk buildChecked(
+      const std::vector<ParquetPage>& pages,
+      int64_t streamSize) {
+    for (const auto& page : pages) {
+      if (pageType(page.header) != PageType::kIndex) {
+        addPage(page);
+      }
+    }
+    return finish(streamSize);
+  }
+
+  // Returns the check of 'page' on the device, where the stream is at 'base'.
+  PageCheck pageCheck(const ParquetPage& page, const uint8_t* base) const {
+    const auto& header = page.header;
+    PageCheck check{};
+    check.base = base;
+    check.levelsOffset = page.definitionBegin;
+    check.levelsEnd = page.definitionEnd;
+    check.valuesOffset = page.valuesOffset;
+    check.pageEnd = page.pageEnd;
+    check.numEntries = header.numValues;
+    check.maxDefine = maxDefine_;
+    check.definitionBitWidth = levelBitWidth(maxDefine_);
+    check.plainBitWidth = static_cast<uint8_t>(
+        dataType_ == WaveDataType::kString ? 0 : plainBitWidth());
+    check.valueCheck = static_cast<uint8_t>(ValueCheck::kNone);
+    if (pageType(header) == PageType::kDictionary) {
+      if (readValues_) {
+        check.valueCheck = static_cast<uint8_t>(ValueCheck::kPlain);
+      }
+      return check;
+    }
+    if (page.levelsInBody) {
+      check.flags |= PageCheckFlags::kLengthPrefix;
+      if (maxRepeat_ > 0) {
+        check.flags |= PageCheckFlags::kRepetition;
+      }
+    }
+    if (!readValues_) {
+      return check;
+    }
+    const auto encoding = static_cast<thrift::Encoding>(header.encoding);
+    if (isDeltaInts(encoding) || isDeltaStrings(encoding)) {
+      check.valueCheck = static_cast<uint8_t>(ValueCheck::kDelta);
+    } else if (encoding == thrift::Encoding::PLAIN) {
+      check.valueCheck = static_cast<uint8_t>(ValueCheck::kPlain);
+      if (page.levelsInBody || hasNulls(header)) {
+        check.flags |= PageCheckFlags::kCountNonNulls;
+      }
+    }
+    return check;
+  }
+
+ private:
+  // Checks the entries and pads the bytes after all pages are added.
+  ParquetDeviceChunk finish(int64_t streamSize) {
     VELOX_CHECK_EQ(
         numPageEntries_,
         numEntries_,
         "Parquet column chunk has fewer entries than its metadata: {}",
         column_.type->name_);
-    stream_.streamSize = static_cast<int64_t>(data_.size());
+    stream_.streamSize = streamSize;
     if (!result_.appended.empty()) {
       // Bit unpacking may read a few bytes past the end.
       result_.appended.resize(result_.appended.size() + 8, 0);
     }
     // The decoders address the stream with 32-bit offsets.
-    if (data_.size() + result_.appended.size() >
+    if (streamSize + static_cast<int64_t>(result_.appended.size()) >
         std::numeric_limits<int32_t>::max()) {
       VELOX_NYI(
           "Parquet column chunks of 2GB or more are not supported in the Wave reader: {}",
@@ -244,7 +359,6 @@ class DeviceChunkBuilder {
     return std::move(result_);
   }
 
- private:
   // Returns the offset in the result bytes of the 'uncompressedSize' bytes of
   // the page body at 'bodyOffset' with 'compressedSize' bytes: the body
   // itself if 'compressed' is false, else its decompressed copy.
@@ -253,10 +367,12 @@ class DeviceChunkBuilder {
       int32_t compressedSize,
       int32_t uncompressedSize,
       bool compressed) {
+    VELOX_USER_CHECK_GE(uncompressedSize, 0, "Invalid Parquet page size");
     if (!compressed || codec_ == common::CompressionKind_NONE) {
+      VELOX_USER_CHECK_LE(
+          uncompressedSize, compressedSize, "Truncated Parquet page");
       return bodyOffset;
     }
-    VELOX_CHECK_GE(uncompressedSize, 0);
     auto& appended = result_.appended;
     const auto start = static_cast<int64_t>(bits::roundUp(appended.size(), 8));
     // Bit unpacking may read a few bytes past the end.
@@ -267,11 +383,113 @@ class DeviceChunkBuilder {
         static_cast<uint32_t>(compressedSize),
         appended.data() + start,
         static_cast<uint32_t>(uncompressedSize),
-        pool_,
+        *pool_,
         [&]() {
           return fmt::format("Wave Parquet column {}", column_.type->name_);
         });
     return result_.appendedOffset() + start;
+  }
+
+  // Checks the fields of the header of a page that the reader needs.
+  // Checks the sizes of the levels of a V2 page, which come from the file.
+  static void checkLevelBytes(const PageRecord& header) {
+    VELOX_USER_CHECK_GE(
+        header.repetitionBytes, 0, "Invalid Parquet repetition levels");
+    VELOX_USER_CHECK_GE(
+        header.definitionBytes, 0, "Invalid Parquet definition levels");
+    const auto levelBytes =
+        static_cast<int64_t>(header.repetitionBytes) + header.definitionBytes;
+    VELOX_USER_CHECK_LE(
+        levelBytes, header.compressedSize, "Truncated Parquet levels");
+    VELOX_USER_CHECK_LE(
+        levelBytes, header.uncompressedSize, "Truncated Parquet levels");
+  }
+
+  void checkHeader(const PageRecord& header) const {
+    switch (pageType(header)) {
+      case PageType::kDictionary:
+        VELOX_CHECK(
+            header.headers & PageHeaders::kDictionary,
+            "Missing Parquet dictionary page header");
+        break;
+      case PageType::kData: {
+        VELOX_CHECK(
+            header.headers & PageHeaders::kData,
+            "Missing Parquet data page header");
+        const auto definitionEncoding =
+            static_cast<thrift::Encoding>(header.definitionEncoding);
+        const auto repetitionEncoding =
+            static_cast<thrift::Encoding>(header.repetitionEncoding);
+        if ((maxDefine_ > 0 && definitionEncoding != thrift::Encoding::RLE) ||
+            (maxRepeat_ > 0 && repetitionEncoding != thrift::Encoding::RLE)) {
+          VELOX_NYI(
+              "Parquet level encoding not supported in the Wave Parquet reader: {} {}",
+              static_cast<int32_t>(definitionEncoding),
+              static_cast<int32_t>(repetitionEncoding));
+        }
+        break;
+      }
+      case PageType::kDataV2:
+        VELOX_CHECK(
+            header.headers & PageHeaders::kDataV2,
+            "Missing Parquet V2 data page header");
+        checkLevelBytes(header);
+        break;
+      case PageType::kIndex:
+        break;
+    }
+  }
+
+  // Returns where the parts of the page with 'header' are in the result bytes.
+  // Decompresses compressed bodies.
+  ParquetPage layOutOnHost(const PageRecord& header) {
+    ParquetPage page;
+    page.header = header;
+    const auto type = pageType(header);
+    if (type == PageType::kDictionary && !readValues_) {
+      return page;
+    }
+    checkHeader(header);
+    if (type == PageType::kDictionary || type == PageType::kData) {
+      const auto body = bodyBytes(
+          header.bodyOffset,
+          header.compressedSize,
+          header.uncompressedSize,
+          true);
+      page.valuesOffset = body;
+      page.pageEnd = body + header.uncompressedSize;
+      if (type == PageType::kData) {
+        page.repetitionBegin = body;
+        page.repetitionEnd = page.pageEnd;
+        page.definitionBegin = body;
+        page.definitionEnd = page.pageEnd;
+        page.levelsInBody = maxDefine_ > 0;
+      }
+      return page;
+    }
+    const auto levelBytes = header.repetitionBytes + header.definitionBytes;
+    page.repetitionBegin = header.bodyOffset;
+    page.repetitionEnd = header.bodyOffset + header.repetitionBytes;
+    page.definitionBegin = page.repetitionEnd;
+    page.definitionEnd = page.definitionBegin + header.definitionBytes;
+    const auto valuesSize = header.uncompressedSize - levelBytes;
+    page.valuesOffset = readValues_ ? bodyBytes(
+                                          page.definitionEnd,
+                                          header.compressedSize - levelBytes,
+                                          valuesSize,
+                                          header.isCompressed != 0)
+                                    : 0;
+    page.pageEnd = page.valuesOffset + valuesSize;
+    return page;
+  }
+
+  void addPage(const ParquetPage& page) {
+    checkHeader(page.header);
+    if (pageType(page.header) == PageType::kDictionary) {
+      addDictionaryPage(page);
+    } else {
+      addDataPage(page);
+    }
   }
 
   int32_t addNode(const EncodingNode& node, std::string accessor) {
@@ -342,6 +560,19 @@ class DeviceChunkBuilder {
     return dataType_ == WaveDataType::kBool ? 1 : width_ * 8;
   }
 
+  // True if a data page with 'header' may have nulls. The writer of a page v2
+  // counts only the nulls of the leaf, not the entries below a null struct or
+  // a null or empty array, so a count of 0 rules out nulls only in a top level
+  // leaf.
+  bool hasNulls(const PageRecord& header) const {
+    if (pageType(header) == PageType::kData) {
+      return maxDefine_ > 0;
+    }
+    return maxDefine_ > 0 &&
+        (header.numNulls > 0 || column_.parent != 0 || maxDefine_ > 1 ||
+         maxRepeat_ > 0);
+  }
+
   // Adds the node of PLAIN values at ['offset', 'end') with at most
   // 'numValues' values. Strings get a prepare op in 'stage' that finds where
   // each value starts.
@@ -368,15 +599,14 @@ class DeviceChunkBuilder {
   }
 
   // Returns the checked page bytes, whether in the source or decompressed.
-  folly::StringPiece
-  pageBytes(int64_t offset, int64_t end, int64_t sourcePageEnd) const {
+  folly::StringPiece pageBytes(int64_t offset, int64_t end) const {
     std::string_view bytes = data_;
     if (offset >= result_.appendedOffset()) {
       bytes = result_.appended;
       offset -= result_.appendedOffset();
       end -= result_.appendedOffset();
     } else {
-      VELOX_USER_CHECK_LE(end, sourcePageEnd, "Truncated Parquet page");
+      VELOX_USER_CHECK_LE(end, sourcePageEnd_, "Truncated Parquet page");
     }
     VELOX_USER_CHECK_GE(offset, 0, "Invalid Parquet page offset");
     VELOX_USER_CHECK_GE(end, offset, "Invalid Parquet page size");
@@ -385,18 +615,25 @@ class DeviceChunkBuilder {
     return {bytes.data() + offset, static_cast<size_t>(end - offset)};
   }
 
-  static folly::StringPiece takeDefinitionLevels(folly::StringPiece& values) {
+  static folly::StringPiece takeLevelRun(folly::StringPiece& page) {
     constexpr auto kLengthSize = sizeof(uint32_t);
-    VELOX_USER_CHECK_GE(
-        values.size(), kLengthSize, "Truncated Parquet definition levels");
+    VELOX_USER_CHECK_GE(page.size(), kLengthSize, "Truncated Parquet levels");
     const auto length =
-        folly::Endian::little(folly::loadUnaligned<uint32_t>(values.data()));
-    values.advance(kLengthSize);
-    VELOX_USER_CHECK_LE(
-        length, values.size(), "Truncated Parquet definition levels");
-    const auto levels = values.subpiece(0, length);
-    values.advance(length);
+        folly::Endian::little(folly::loadUnaligned<uint32_t>(page.data()));
+    page.advance(kLengthSize);
+    VELOX_USER_CHECK_LE(length, page.size(), "Truncated Parquet levels");
+    const auto levels = page.subpiece(0, length);
+    page.advance(length);
     return levels;
+  }
+
+  // Returns the definition levels of the body of a page v1 and advances
+  // 'page' past them and the repetition levels before them.
+  folly::StringPiece takeLevels(folly::StringPiece& page) const {
+    if (maxRepeat_ > 0) {
+      takeLevelRun(page);
+    }
+    return takeLevelRun(page);
   }
 
   int32_t countNonNulls(folly::StringPiece levels, int32_t numRows) const {
@@ -426,16 +663,20 @@ class DeviceChunkBuilder {
     return numNonNulls;
   }
 
+  // The GPU stores a sentinel offset one length field past the last value.
+  static void checkPlainStringsEnd(int64_t pageEnd) {
+    VELOX_USER_CHECK_LE(
+        pageEnd,
+        std::numeric_limits<int32_t>::max() - sizeof(uint32_t),
+        "Parquet PLAIN BYTE_ARRAY offsets exceed the GPU decoder limit");
+  }
+
   static void validatePlainStrings(
       folly::StringPiece values,
       int32_t numValues,
       int64_t pageEnd) {
     constexpr int32_t kLengthSize = sizeof(uint32_t);
-    // The GPU stores a sentinel offset one length field past the last value.
-    VELOX_USER_CHECK_LE(
-        pageEnd,
-        std::numeric_limits<int32_t>::max() - kLengthSize,
-        "Parquet PLAIN BYTE_ARRAY offsets exceed the GPU decoder limit");
+    checkPlainStringsEnd(pageEnd);
     for (auto i = 0; i < numValues; ++i) {
       VELOX_USER_CHECK_GE(
           values.size(),
@@ -467,25 +708,27 @@ class DeviceChunkBuilder {
         (numBits + 7) / 8, values.size(), "Truncated Parquet PLAIN values");
   }
 
-  void addDictionaryPage(const thrift::PageHeader& header, int64_t bodyOffset) {
-    VELOX_CHECK(
-        header.dictionary_page_header().has_value(),
-        "Missing Parquet dictionary page header");
-    const auto& dictionaryHeader = *header.dictionary_page_header();
-    checkValueEncoding(*dictionaryHeader.encoding());
-    const auto offset = bodyBytes(
-        bodyOffset,
-        *header.compressed_page_size(),
-        *header.uncompressed_page_size(),
-        true);
-    const auto numValues = *dictionaryHeader.num_values();
-    const auto pageEnd = offset + *header.uncompressed_page_size();
-    VELOX_USER_CHECK_GE(numValues, 0, "Invalid Parquet dictionary size");
+  // Checks the PLAIN values of 'page', unless the device checked them.
+  void checkPlainValues(const ParquetPage& page, int32_t numValues) const {
+    if (page.numNonNulls >= 0) {
+      if (dataType_ == WaveDataType::kString) {
+        checkPlainStringsEnd(page.pageEnd);
+      }
+      return;
+    }
     validatePlainValues(
-        pageBytes(offset, pageEnd, bodyOffset + *header.compressed_page_size()),
-        numValues,
-        pageEnd);
-    alphabet_ = addPlainValues(offset, pageEnd, numValues, 0);
+        pageBytes(page.valuesOffset, page.pageEnd), numValues, page.pageEnd);
+  }
+
+  void addDictionaryPage(const ParquetPage& page) {
+    if (!readValues_) {
+      return;
+    }
+    checkValueEncoding(static_cast<thrift::Encoding>(page.header.encoding));
+    const auto numValues = page.header.numValues;
+    VELOX_USER_CHECK_GE(numValues, 0, "Invalid Parquet dictionary size");
+    checkPlainValues(page, numValues);
+    alphabet_ = addPlainValues(page.valuesOffset, page.pageEnd, numValues, 0);
   }
 
   void validateDeltaPage(
@@ -493,7 +736,7 @@ class DeviceChunkBuilder {
       bool afterLevels,
       int32_t numRows) const {
     if (afterLevels) {
-      takeDefinitionLevels(header);
+      takeLevels(header);
     }
 
     const auto blockSize = folly::tryDecodeVarint(header);
@@ -563,74 +806,48 @@ class DeviceChunkBuilder {
     }
   }
 
-  void addDataPage(const thrift::PageHeader& header, int64_t bodyOffset) {
-    const bool isV1 = *header.type() == thrift::PageType::DATA_PAGE;
-    int32_t numEntries;
-    thrift::Encoding encoding;
-    // Where the def levels start and end, and where the values start. For a
-    // v1 page with levels, the device finds where the values start.
-    const auto sourcePageEnd = bodyOffset + *header.compressed_page_size();
-    int64_t levelsOffset = 0;
-    int64_t levelsEnd = 0;
-    int64_t valuesOffset;
-    int64_t pageEnd;
-    bool hasNulls = maxDefine_ > 0;
-    if (isV1) {
-      VELOX_CHECK(
-          header.data_page_header().has_value(),
-          "Missing Parquet data page header");
-      const auto& dataHeader = *header.data_page_header();
-      numEntries = *dataHeader.num_values();
-      encoding = *dataHeader.encoding();
-      if (maxDefine_ > 0 &&
-          *dataHeader.definition_level_encoding() != thrift::Encoding::RLE) {
-        VELOX_NYI(
-            "Parquet level encoding not supported in the Wave Parquet reader: {}",
-            static_cast<int32_t>(*dataHeader.definition_level_encoding()));
-      }
-      const auto body = bodyBytes(
-          bodyOffset,
-          *header.compressed_page_size(),
-          *header.uncompressed_page_size(),
-          true);
-      pageEnd = body + *header.uncompressed_page_size();
-      levelsOffset = body;
-      levelsEnd = pageEnd;
-      valuesOffset = body;
-    } else {
-      VELOX_CHECK(
-          header.data_page_header_v2().has_value(),
-          "Missing Parquet V2 data page header");
-      const auto& dataHeader = *header.data_page_header_v2();
-      numEntries = *dataHeader.num_values();
-      encoding = *dataHeader.encoding();
-      const auto repetitionSize = *dataHeader.repetition_levels_byte_length();
-      const auto definitionSize = *dataHeader.definition_levels_byte_length();
-      VELOX_CHECK_LE(
-          repetitionSize + definitionSize,
-          *header.compressed_page_size(),
-          "Truncated Parquet levels");
-      levelsOffset = bodyOffset + repetitionSize;
-      levelsEnd = levelsOffset + definitionSize;
-      const auto valuesSize =
-          *header.uncompressed_page_size() - repetitionSize - definitionSize;
-      valuesOffset = bodyBytes(
-          levelsEnd,
-          *header.compressed_page_size() - repetitionSize - definitionSize,
-          valuesSize,
-          dataHeader.is_compressed().value_or(true));
-      pageEnd = valuesOffset + valuesSize;
-      hasNulls = maxDefine_ > 0 && *dataHeader.num_nulls() > 0;
+  // Returns the number of PLAIN values of the data page 'page', which has
+  // 'numEntries' entries, and checks that they are in the page.
+  int32_t plainValueCount(const ParquetPage& page, int32_t numEntries) const {
+    if (page.numNonNulls >= 0) {
+      checkPlainValues(page, page.numNonNulls);
+      return page.numNonNulls;
     }
+    auto values = pageBytes(page.valuesOffset, page.pageEnd);
+    auto numValues = numEntries;
+    if (page.levelsInBody) {
+      numValues = countNonNulls(takeLevels(values), numEntries);
+    } else if (hasNulls(page.header)) {
+      numValues = countNonNulls(
+          pageBytes(page.definitionBegin, page.definitionEnd), numEntries);
+    }
+    validatePlainValues(values, numValues, page.pageEnd);
+    return numValues;
+  }
+
+  void addDataPage(const ParquetPage& page) {
+    const auto& header = page.header;
+    const int32_t numEntries = header.numValues;
+    const auto encoding = static_cast<thrift::Encoding>(header.encoding);
+    const bool pageHasNulls = hasNulls(header);
+    const int64_t valuesOffset = page.valuesOffset;
+    const int64_t pageEnd = page.pageEnd;
     VELOX_USER_CHECK_GE(numEntries, 0, "Invalid Parquet page row count");
     numPageEntries_ += numEntries;
+    if (!readValues_) {
+      if (maxDefine_ > 0) {
+        addPageLevels(page);
+      }
+      return;
+    }
     checkValueEncoding(encoding);
 
-    // In a page v1, the definition levels come before the values. The prepare
-    // op of the levels finds where the values start, so the values are
-    // prepared in the next stage.
-    const bool afterLevels = isV1 && maxDefine_ > 0;
-    const int32_t valuesStage = afterLevels ? 1 : 0;
+    // When the levels of a page v1 are not found yet, the repetition levels
+    // come first, then the definition levels, then the values. The prepare op
+    // of each finds where the next starts, so they run in consecutive stages.
+    const bool afterLevels = page.levelsInBody;
+    const int32_t levelStage = afterLevels && maxRepeat_ > 0 ? 1 : 0;
+    const int32_t valuesStage = afterLevels ? levelStage + 1 : 0;
 
     // The node that holds the first value of the page: the values of a PLAIN
     // page, the indices of a dictionary page.
@@ -658,10 +875,10 @@ class DeviceChunkBuilder {
       accessor = fmt::format("NDict<NRleBp<uint32_t>, {}>", valueAccessor_);
       root = addNode(dictionary, accessor);
     } else if (isDeltaInts(encoding) || isDeltaStrings(encoding)) {
-      validateDeltaPage(
-          pageBytes(valuesOffset, pageEnd, sourcePageEnd),
-          afterLevels,
-          numEntries);
+      if (page.numNonNulls < 0) {
+        validateDeltaPage(
+            pageBytes(valuesOffset, pageEnd), afterLevels, numEntries);
+      }
       const bool strings = isDeltaStrings(encoding);
       auto values = makeNode(
           strings ? ParquetEncoding::kDeltaLengthByteArray
@@ -700,18 +917,14 @@ class DeviceChunkBuilder {
       valuesNode = addNode(values, accessor);
       root = valuesNode;
     } else {
-      auto values = pageBytes(valuesOffset, pageEnd, sourcePageEnd);
-      auto numValues = numEntries;
-      if (afterLevels) {
-        numValues = countNonNulls(takeDefinitionLevels(values), numEntries);
-      } else if (hasNulls) {
-        numValues = countNonNulls(
-            pageBytes(levelsOffset, levelsEnd, sourcePageEnd), numEntries);
-      }
-      validatePlainValues(values, numValues, pageEnd);
+      const auto numValues = plainValueCount(page, numEntries);
       accessor = valueAccessor_;
-      valuesNode =
-          addPlainValues(valuesOffset, pageEnd, numEntries, valuesStage);
+      // The string offsets are made for the values that the page has.
+      valuesNode = addPlainValues(
+          valuesOffset,
+          pageEnd,
+          dataType_ == WaveDataType::kString ? numValues : numEntries,
+          valuesStage);
       root = valuesNode;
     }
     if (timestampUnitsPerSecond_ > 0) {
@@ -722,21 +935,37 @@ class DeviceChunkBuilder {
       accessor = fmt::format("NTimestamp<{}>", accessor);
       root = addNode(timestamps, accessor);
     }
-    if (hasNulls || afterLevels) {
+    if (maxDefine_ > 0) {
+      addPageLevels(page);
+    }
+    if (pageHasNulls || afterLevels) {
       auto levels = makeNode(
           ParquetEncoding::kRleBp,
           WaveDataType::kUint8,
-          levelsOffset,
+          page.definitionBegin,
           numEntries);
       levels.bitWidth = levelBitWidth(maxDefine_);
       levels.value = maxDefine_;
-      levels.extra = static_cast<int32_t>(levelsEnd);
-      if (isV1) {
+      levels.extra = static_cast<int32_t>(page.definitionEnd);
+      if (afterLevels) {
         levels.flags = RleBpFlags::kLengthPrefix;
         levels.children[0] = valuesNode;
       }
       const auto levelsNode = addNode(levels, "NLevelBits");
-      stream_.pagePrepareNodes.emplace_back(levelsNode, 0);
+      stream_.pagePrepareNodes.emplace_back(levelsNode, levelStage);
+      if (levelStage > 0) {
+        // Finds where the definition levels start.
+        auto repetition = makeNode(
+            ParquetEncoding::kRleBp,
+            WaveDataType::kUint8,
+            page.definitionBegin,
+            0);
+        repetition.flags = RleBpFlags::kLengthPrefix | RleBpFlags::kSkipOnly;
+        repetition.extra = static_cast<int32_t>(page.definitionEnd);
+        repetition.children[0] = levelsNode;
+        stream_.pagePrepareNodes.emplace_back(
+            addNode(repetition, "NLevelBits"), 0);
+      }
       auto nullable = makeNode(
           static_cast<uint8_t>(WaveEncoding::kNullable),
           dataType_,
@@ -746,7 +975,7 @@ class DeviceChunkBuilder {
       nullable.children[1] = levelsNode;
       accessor = fmt::format("NNullable<{}>", accessor);
       root = addNode(nullable, accessor);
-      stream_.pagePrepareNodes.emplace_back(root, 1);
+      stream_.pagePrepareNodes.emplace_back(root, levelStage + 1);
       stream_.hasNulls = true;
     }
     if (isDictionaryEncoding(encoding) || isRleBooleans(encoding)) {
@@ -758,6 +987,17 @@ class DeviceChunkBuilder {
     chunk.shape = shapeOf(accessor);
     stream_.chunks.push_back(chunk);
     stream_.numRows += numEntries;
+  }
+
+  void addPageLevels(const ParquetPage& page) {
+    result_.levels.push_back(
+        ParquetDeviceChunk::PageLevels{
+            .repetitionOffset = page.repetitionBegin,
+            .repetitionEnd = page.repetitionEnd,
+            .definitionOffset = page.definitionBegin,
+            .definitionEnd = page.definitionEnd,
+            .numEntries = page.header.numValues,
+            .lengthPrefix = page.levelsInBody});
   }
 
   // Returns the position of 'accessor' in the distinct accessors of the
@@ -777,13 +1017,17 @@ class DeviceChunkBuilder {
   const std::string_view data_;
   const int64_t numEntries_;
   const common::CompressionKind codec_;
-  memory::MemoryPool& pool_;
+  const bool readValues_;
+  memory::MemoryPool* const pool_;
   const int32_t maxDefine_;
+  const int32_t maxRepeat_;
   const int32_t width_;
   const WaveDataType dataType_;
   const std::string valueAccessor_;
   // Units per second of INT64 TIMESTAMP values, 0 for other columns.
   const int64_t timestampUnitsPerSecond_;
+  // End of the bytes in 'data_' of the page being added.
+  int64_t sourcePageEnd_{0};
   // Node of the dictionary page, -1 if none so far.
   int32_t alphabet_{-1};
   // Entries of the data pages so far.
@@ -803,6 +1047,169 @@ bool isDeviceLeaf(const ParquetSchema& schema, int32_t column) {
   return fixedWidth(type) > 0 || isString(type);
 }
 
+namespace {
+
+uint32_t readU32(const uint8_t* bytes) {
+  return bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) |
+      (static_cast<uint32_t>(bytes[3]) << 24);
+}
+
+// The byte ranges of the repetition and definition levels of a page.
+struct LevelRanges {
+  int64_t repetitionBegin{0};
+  int64_t repetitionEnd{0};
+  int64_t definitionBegin{0};
+  int64_t definitionEnd{0};
+};
+
+// Returns where the levels of 'page' are in 'bytes'. For a data page v1,
+// reads their lengths.
+LevelRanges levelRanges(
+    const ParquetDeviceChunk& chunk,
+    const ParquetDeviceChunk::PageLevels& page,
+    const parquet::ParquetTypeWithId& leaf) {
+  if (!page.lengthPrefix) {
+    return {
+        page.repetitionOffset,
+        page.repetitionEnd,
+        page.definitionOffset,
+        page.definitionEnd};
+  }
+  const auto levels = chunk.bytesAt(page.definitionOffset, page.definitionEnd);
+  const auto* data =
+      reinterpret_cast<const uint8_t*>(levels.data()) - page.definitionOffset;
+  LevelRanges ranges;
+  int64_t position = page.definitionOffset;
+  auto next = [&](int64_t& begin, int64_t& end) {
+    VELOX_USER_CHECK_LE(
+        position + 4, page.definitionEnd, "Truncated Parquet levels");
+    const auto length = readU32(data + position);
+    begin = position + 4;
+    end = begin + length;
+    VELOX_USER_CHECK_LE(end, page.definitionEnd, "Truncated Parquet levels");
+    position = end;
+  };
+  if (leaf.maxRepeat_ > 0) {
+    next(ranges.repetitionBegin, ranges.repetitionEnd);
+  }
+  next(ranges.definitionBegin, ranges.definitionEnd);
+  return ranges;
+}
+
+// Adds a kRleBp node over bytes [begin, end) of the leaf chunk with
+// 'numEntries' levels of 'bitWidth' and 'value' to 'stream'. Returns the node.
+int32_t addLevels(
+    int64_t begin,
+    int64_t end,
+    int32_t numEntries,
+    uint8_t bitWidth,
+    int64_t value,
+    EncodedStream& stream) {
+  EncodingNode node{};
+  node.encoding = ParquetEncoding::kRleBp;
+  node.dataType = static_cast<uint8_t>(WaveDataType::kUint8);
+  node.dataOffset = begin;
+  node.numRows = numEntries;
+  node.bitWidth = bitWidth;
+  node.value = value;
+  node.children[0] = -1;
+  node.children[1] = -1;
+  node.aux = -1;
+  node.extra = static_cast<int32_t>(end);
+  stream.nodes.push_back(node);
+  stream.nodeAccessors.emplace_back("NLevelBits");
+  const auto nodeIdx = static_cast<int32_t>(stream.nodes.size() - 1);
+  stream.pagePrepareNodes.emplace_back(nodeIdx, 0);
+  return nodeIdx;
+}
+
+// Adds a chunk of 'numEntries' rows with root 'root' to 'stream'.
+void addChunk(EncodedStream& stream, int32_t root, int32_t numEntries) {
+  ChunkDesc chunk{};
+  chunk.firstRow = stream.numRows;
+  chunk.root = root;
+  stream.chunks.push_back(chunk);
+  stream.numRows += numEntries;
+}
+
+// Adds a kLevelLengths chunk with 'rules' per page of 'leafChunk' to
+// 'stream'. Returns the number of entries.
+int32_t addLevelLengthsPages(
+    const ParquetColumn& leaf,
+    const ParquetDeviceChunk& leafChunk,
+    const LevelRules& rules,
+    EncodedStream& stream) {
+  const auto repetitionWidth =
+      levelBitWidth(static_cast<int32_t>(leaf.type->maxRepeat_));
+  const auto definitionWidth =
+      levelBitWidth(static_cast<int32_t>(leaf.type->maxDefine_));
+  int32_t numEntries = 0;
+  for (const auto& page : leafChunk.levels) {
+    const auto ranges = levelRanges(leafChunk, page, *leaf.type);
+    EncodingNode node{};
+    node.encoding = ParquetEncoding::kLevelLengths;
+    node.numRows = page.numEntries;
+    node.children[0] = addLevels(
+        ranges.repetitionBegin,
+        ranges.repetitionEnd,
+        page.numEntries,
+        repetitionWidth,
+        0,
+        stream);
+    node.children[1] = addLevels(
+        ranges.definitionBegin,
+        ranges.definitionEnd,
+        page.numEntries,
+        definitionWidth,
+        0,
+        stream);
+    node.value = rules.pack();
+    node.aux = -1;
+    stream.nodes.push_back(node);
+    stream.nodeAccessors.emplace_back("NLevelLengths");
+    ChunkDesc chunk{};
+    chunk.firstRow = numEntries;
+    chunk.root = static_cast<int32_t>(stream.nodes.size() - 1);
+    stream.chunks.push_back(chunk);
+    numEntries += page.numEntries;
+  }
+  return numEntries;
+}
+
+// Returns the level rules of the rows of 'column'.
+LevelRules rowRules(const ParquetColumn& column) {
+  VELOX_CHECK_LE(column.elementDefine, 0xffff);
+  VELOX_CHECK_LE(column.elementRepeat, 0xff);
+  return LevelRules{
+      .rowRepeat = column.rowRepeat,
+      .nonNullDefine = column.nonNullDefine,
+      .elementRepeat = column.elementRepeat,
+      .elementDefine = column.elementDefine};
+}
+
+// Sets the stream of 'result', which addresses the bytes of 'leafChunk'.
+void finish(
+    const ParquetDeviceChunk& leafChunk,
+    ParquetDeviceChunk& result,
+    EncodedStream stream) {
+  stream.streamSize = leafChunk.stream->streamSize;
+  result.levelsOfLeaf = true;
+  result.stream = std::make_shared<EncodedStream>(std::move(stream));
+}
+
+} // namespace
+
+std::string_view ParquetDeviceChunk::bytesAt(int64_t begin, int64_t end) const {
+  VELOX_CHECK_LE(begin, end);
+  if (end <= static_cast<int64_t>(source.size())) {
+    return source.substr(begin, end - begin);
+  }
+  const auto offset = appendedOffset();
+  VELOX_CHECK_GE(begin, offset);
+  VELOX_CHECK_LE(end - offset, static_cast<int64_t>(appended.size()));
+  return std::string_view(appended).substr(begin - offset, end - begin);
+}
+
 void ParquetDeviceChunk::copyTo(char* out) const {
   memcpy(out, source.data(), source.size());
   if (!appended.empty()) {
@@ -810,6 +1217,68 @@ void ParquetDeviceChunk::copyTo(char* out) const {
     memset(out + source.size(), 0, offset - source.size());
     memcpy(out + offset, appended.data(), appended.size());
   }
+}
+
+ParquetDeviceChunk makeDeviceStructNulls(
+    const ParquetColumn& structColumn,
+    const ParquetColumn& leaf,
+    const ParquetDeviceChunk& leafChunk,
+    int32_t numRows) {
+  ParquetDeviceChunk result;
+  if (leafChunk.levels.empty()) {
+    return result;
+  }
+  EncodedStream stream;
+  stream.topRows = true;
+  stream.hasNulls = true;
+  stream.structNullsPrepareFunction = "prepareLevelStructNulls";
+  const auto bitWidth =
+      levelBitWidth(static_cast<int32_t>(leaf.type->maxDefine_));
+  if (leaf.type->maxRepeat_ > structColumn.type->maxRepeat_) {
+    // The leaf is below an array or map that the struct is not. The rows are
+    // numbered by the entries where they start.
+    const auto numEntries =
+        addLevelLengthsPages(leaf, leafChunk, rowRules(structColumn), stream);
+    // The rows below an array or map are its elements, at most the entries.
+    stream.numRows = structColumn.rowRepeat == 0 ? numRows : numEntries;
+    finish(leafChunk, result, std::move(stream));
+    return result;
+  }
+  for (const auto& page : leafChunk.levels) {
+    const auto ranges = levelRanges(leafChunk, page, *leaf.type);
+    const auto node = addLevels(
+        ranges.definitionBegin,
+        ranges.definitionEnd,
+        page.numEntries,
+        bitWidth,
+        structColumn.nonNullDefine,
+        stream);
+    addChunk(stream, node, page.numEntries);
+  }
+  finish(leafChunk, result, std::move(stream));
+  return result;
+}
+
+ParquetDeviceChunk makeDeviceLengths(
+    const ParquetColumn& arrayColumn,
+    const ParquetColumn& leaf,
+    const ParquetDeviceChunk& leafChunk,
+    int32_t numRows) {
+  VELOX_CHECK_GE(leaf.type->maxRepeat_, arrayColumn.elementRepeat);
+  VELOX_CHECK(!leafChunk.levels.empty());
+  ParquetDeviceChunk result;
+  EncodedStream stream;
+  stream.topRows = true;
+  stream.levelLengths = true;
+  stream.lengthsPrepareFunction = "prepareLevelLengths";
+  stream.hasNulls = true;
+  const auto numEntries =
+      addLevelLengthsPages(leaf, leafChunk, rowRules(arrayColumn), stream);
+  // The rows are the rows of the row group, or the elements of an array or
+  // map above, at most the entries. The chunks are pages of entries.
+  stream.numRows = arrayColumn.rowRepeat == 0 ? numRows : numEntries;
+  finish(leafChunk, result, std::move(stream));
+  return result;
 }
 
 namespace {
@@ -875,11 +1344,41 @@ ParquetDeviceChunk makeDeviceChunk(
     std::string_view data,
     int64_t numEntries,
     common::CompressionKind codec,
+    bool readValues,
     memory::MemoryPool& pool) {
   // The readers of the chunk look up the prepare ops of its nodes.
   static const bool registered = (registerParquetEncodings(), true);
   (void)registered;
-  return DeviceChunkBuilder(column, data, numEntries, codec, pool).build();
+  return DeviceChunkBuilder(column, data, numEntries, codec, readValues, &pool)
+      .build();
+}
+
+ParquetDeviceChunk makeCheckedDeviceChunk(
+    const ParquetColumn& column,
+    const std::vector<ParquetPage>& pages,
+    int64_t streamSize,
+    int64_t numEntries,
+    bool readValues) {
+  static const bool registered = (registerParquetEncodings(), true);
+  (void)registered;
+  return DeviceChunkBuilder(
+             column,
+             {},
+             numEntries,
+             common::CompressionKind_NONE,
+             readValues,
+             nullptr)
+      .buildChecked(pages, streamSize);
+}
+
+parquet_pages::PageCheck makePageCheck(
+    const ParquetColumn& column,
+    bool readValues,
+    const ParquetPage& page,
+    const uint8_t* base) {
+  return DeviceChunkBuilder(
+             column, {}, 0, common::CompressionKind_NONE, readValues, nullptr)
+      .pageCheck(page, base);
 }
 
 } // namespace facebook::velox::wave

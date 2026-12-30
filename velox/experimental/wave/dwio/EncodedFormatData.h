@@ -64,7 +64,17 @@ class EncodedFormatData : public FormatData {
   /// True if the column has nulls in its stream or an enclosing struct has
   /// nulls.
   bool hasNulls() const override {
-    return stream_.hasNulls || !levels_.empty();
+    return stream_.hasNulls || !levels_.empty() || nullBelowArray_;
+  }
+
+  bool nullBelowArray() const override {
+    return nullBelowArray_;
+  }
+
+  /// Makes the column, which is below an array or map and bound without a
+  /// stream, null. See FormatData::nullBelowArray().
+  void setNullBelowArray() {
+    nullBelowArray_ = true;
   }
 
   /// Number of rows in the stream.
@@ -75,6 +85,12 @@ class EncodedFormatData : public FormatData {
   int32_t totalRows() const override {
     return totalRows_;
   }
+
+  /// Returns the sum of the lengths of an array or map, i.e. the number of
+  /// rows of its elements. For lengths over the levels of a leaf, this is
+  /// the number of entries of the leaf. A format whose lengths are encoded
+  /// otherwise decodes them on the host.
+  virtual int64_t sumOfLengths(memory::MemoryPool& pool) const;
 
   /// Adds a prepare op for each node that needs aux data: run ends, rank
   /// bitmaps of nulls and of MainlyConstant, and the alphabet filter bitmap.
@@ -156,6 +172,12 @@ class EncodedFormatData : public FormatData {
   // for an array with offsets, element ends of the rows of a lengths stream.
   int32_t lengthsAuxBytes() const;
 
+  // True if the lengths have the end of the elements of each row: for an
+  // array with offsets or lengths over the levels of a leaf.
+  bool hasEnds() const {
+    return arrayLengths_ != nullptr || stream_.levelLengths;
+  }
+
   // Sets 'pointer' to the device address of the data of the stream.
   void setDataPointer(const char*& pointer, SplitStaging& staging) const;
 
@@ -206,6 +228,8 @@ class EncodedFormatData : public FormatData {
   StagedBuffers buffers_;
   // Offset of the aux data of 'arrayLengths_' in the aux data of 'this'.
   int32_t arrayLengthsAux_{0};
+  // See setNullBelowArray().
+  bool nullBelowArray_{false};
 };
 
 } // namespace facebook::velox::wave

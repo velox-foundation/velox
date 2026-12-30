@@ -22,6 +22,7 @@
 #include "velox/common/memory/tests/SharedArbitratorTestUtil.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/Options.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/encryption/TestProvider.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
@@ -29,7 +30,6 @@
 #include "velox/dwio/dwrf/common/Config.h"
 #include "velox/dwio/dwrf/reader/ColumnReader.h"
 #include "velox/dwio/dwrf/reader/DwrfReader.h"
-#include "velox/dwio/dwrf/test/OrcTest.h"
 #include "velox/dwio/dwrf/test/utils/E2EWriterTestUtil.h"
 #include "velox/dwio/dwrf/writer/StatisticsBuilder.h"
 #include "velox/type/fbhive/HiveTypeParser.h"
@@ -113,7 +113,8 @@ class E2EWriterTest : public testing::Test {
 
     writer.close();
 
-    dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
+    dwio::common::ReaderOptions readerOpts(
+        leafPool_.get(), ScanSpec::allFieldsRoot(*type));
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     RowReaderOptions rowReaderOpts;
@@ -178,7 +179,8 @@ class E2EWriterTest : public testing::Test {
 
     writer.close();
 
-    dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
+    dwio::common::ReaderOptions readerOpts(
+        leafPool_.get(), ScanSpec::allFieldsRoot(*type));
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     RowReaderOptions rowReaderOpts;
@@ -189,6 +191,7 @@ class E2EWriterTest : public testing::Test {
     bool preload = true;
 
     auto typeWithId = TypeWithId::create(type);
+    ColumnSelector selector(reader->rowType());
     for (auto mapColumn : mapColumnIds) {
       folly::F14FastMap<KeyInfo, uint64_t, folly::transparent<KeyInfoHash>>
           featureStreamSizes;
@@ -200,7 +203,7 @@ class E2EWriterTest : public testing::Test {
         dwrf::StripeStreamsImpl stripeStreams(
             std::make_shared<dwrf::StripeReadState>(
                 dwrfRowReader->readerBaseShared(), std::move(stripeMetadata)),
-            &dwrfRowReader->getColumnSelector(),
+            &selector,
             nullptr,
             rowReaderOpts,
             currentStripeInfo.offset(),
@@ -315,7 +318,8 @@ RowTypePtr readWithFieldIds(
   writer.write(BatchMaker::createBatch(fileSchema, 10, *leafPool, nullptr, 0));
   writer.close();
 
-  dwio::common::ReaderOptions readerOpts(leafPool, nullptr);
+  dwio::common::ReaderOptions readerOpts(
+      leafPool, std::make_shared<ScanSpec>("root"));
   readerOpts.setColumnMappingMode(dwio::common::ColumnMappingMode::kFieldId);
   readerOpts.setFileSchema(tableSchema);
   readerOpts.setFieldIds(fieldIds);
@@ -583,9 +587,9 @@ TEST_F(E2EWriterTest, DISABLED_testFileCreation) {
       "binary_val:binary,"
       "timestamp_val:timestamp,"
       "array_val:array<float>,"
-      "map_val:map<int,double>,"
-      "map_val:map<bigint,double>," /* this is column 12 */
-      "map_val:map<bigint,map<string, int>>," /* this is column 13 */
+      "map_int_double:map<int,double>,"
+      "map_bigint_double:map<bigint,double>," /* this is column 12 */
+      "map_nested:map<bigint,map<string, int>>," /* this is column 13 */
       "struct_val:struct<a:float,b:double>"
       ">");
 
@@ -646,9 +650,9 @@ TEST_F(E2EWriterTest, e2e) {
       "binary_val:binary,"
       "timestamp_val:timestamp,"
       "array_val:array<float>,"
-      "map_val:map<int,double>,"
-      "map_val:map<bigint,double>," /* this is column 12 */
-      "map_val:map<bigint,map<string, int>>," /* this is column 13 */
+      "map_int_double:map<int,double>,"
+      "map_bigint_double:map<bigint,double>," /* this is column 12 */
+      "map_nested:map<bigint,map<string, int>>," /* this is column 13 */
       "struct_val:struct<a:float,b:double>"
       ">");
 
@@ -679,11 +683,11 @@ TEST_F(E2EWriterTest, flatMapDictionaryEncoding) {
   HiveTypeParser parser;
   auto type = parser.parse(
       "struct<"
-      "map_val:map<int,double>,"
-      "map_val:map<bigint,double>,"
-      "map_val:map<bigint,map<string, int>>,"
-      "map_val:map<int, string>,"
-      "map_val:map<bigint,map<int, string>>"
+      "map_int_double:map<int,double>,"
+      "map_bigint_double:map<bigint,double>,"
+      "map_bigint_nested_string_int:map<bigint,map<string, int>>,"
+      "map_int_string:map<int, string>,"
+      "map_bigint_nested_int_string:map<bigint,map<int, string>>"
       ">");
 
   auto config = std::make_shared<dwrf::Config>();
@@ -769,7 +773,8 @@ TEST_F(E2EWriterTest, presentStreamIsSuppressedOnFlatMap) {
       config,
       dwrf::E2EWriterTestUtil::simpleFlushPolicyFactory(true));
 
-  dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
+  dwio::common::ReaderOptions readerOpts(
+      leafPool_.get(), ScanSpec::allFieldsRoot(*type));
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   RowReaderOptions rowReaderOpts;
@@ -1036,7 +1041,8 @@ TEST_F(E2EWriterTest, flatMapVectorIntoMapColumn) {
     writer.write(maker.rowVector({"m"}, {input}));
     writer.close();
 
-    dwio::common::ReaderOptions readerOptions(leafPool_.get(), nullptr);
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), ScanSpec::allFieldsRoot(*type));
     auto reader = createReader(*sinkPtr, readerOptions);
     auto rowReader = reader->createRowReader(RowReaderOptions{});
     auto* dwrfRowReader = dynamic_cast<dwrf::DwrfRowReader*>(rowReader.get());
@@ -1058,7 +1064,8 @@ TEST_F(E2EWriterTest, flatMapVectorIntoMapColumn) {
 
     VectorPtr result = BaseVector::create(type, 0, leafPool_.get());
     ASSERT_TRUE(rowReader->next(100, result));
-    auto resultMap = result->as<RowVector>()->childAt(0);
+    auto resultMap =
+        BaseVector::loadedVectorShared(result->as<RowVector>()->childAt(0));
     ASSERT_EQ(resultMap->encoding(), VectorEncoding::Simple::MAP);
     assertEqualVectors(expected, resultMap);
     ASSERT_FALSE(rowReader->next(100, result));
@@ -1129,10 +1136,10 @@ TEST_F(E2EWriterTest, flatMapConfigMixedMaps) {
   HiveTypeParser parser;
   auto type = parser.parse(
       "struct<"
-      "map_val:map<bigint,map<string,float>>,"
-      "map_val:map<bigint,float>,"
-      "map_val:map<bigint,map<string,float>>,"
-      "map_val:map<bigint,double>,"
+      "map_nested_0:map<bigint,map<string,float>>,"
+      "map_float_1:map<bigint,float>,"
+      "map_nested_2:map<bigint,map<string,float>>,"
+      "map_double_3:map<bigint,double>,"
       ">");
 
   testFlatMapConfig(type, {2, 3}, {9, 14});
@@ -1154,12 +1161,12 @@ TEST_F(E2EWriterTest, mapStatsSingleStride) {
   HiveTypeParser parser;
   auto type = parser.parse(
       "struct<"
-      "map_val:map<bigint,int>,"
-      "map_val:map<bigint,double>,"
-      "map_val:map<bigint,map<bigint,bigint>>,"
-      "map_val:map<bigint,map<bigint,double>>,"
-      "map_val:map<bigint,array<bigint>>,"
-      "map_val:map<bigint,map<string,float>>,"
+      "map_bigint_int:map<bigint,int>,"
+      "map_bigint_double:map<bigint,double>,"
+      "map_bigint_nested_bigint:map<bigint,map<bigint,bigint>>,"
+      "map_bigint_nested_double:map<bigint,map<bigint,double>>,"
+      "map_bigint_array:map<bigint,array<bigint>>,"
+      "map_bigint_nested_string_float:map<bigint,map<string,float>>,"
       ">");
 
   // Single column
@@ -1174,12 +1181,12 @@ TEST_F(E2EWriterTest, mapStatsMultiStrides) {
   HiveTypeParser parser;
   auto type = parser.parse(
       "struct<"
-      "map_val:map<bigint,int>,"
-      "map_val:map<bigint,double>,"
-      "map_val:map<bigint,map<bigint,bigint>>,"
-      "map_val:map<bigint,map<bigint,double>>,"
-      "map_val:map<bigint,array<bigint>>,"
-      "map_val:map<bigint,map<string,float>>,"
+      "map_bigint_int:map<bigint,int>,"
+      "map_bigint_double:map<bigint,double>,"
+      "map_bigint_nested_bigint:map<bigint,map<bigint,bigint>>,"
+      "map_bigint_nested_double:map<bigint,map<bigint,double>>,"
+      "map_bigint_array:map<bigint,array<bigint>>,"
+      "map_bigint_nested_string_float:map<bigint,map<string,float>>,"
       ">");
 
   // Single column
@@ -1240,7 +1247,8 @@ TEST_F(E2EWriterTest, partialStride) {
   writer.write(batch);
   writer.close();
 
-  dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
+  dwio::common::ReaderOptions readerOpts(
+      leafPool_.get(), std::make_shared<ScanSpec>("root"));
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   RowReaderOptions rowReaderOpts;
@@ -1401,13 +1409,10 @@ class E2EEncryptionTest : public E2EWriterTest {
  protected:
   E2EEncryptionTest() : E2EWriterTest() {}
 
-  std::unique_ptr<::facebook::velox::dwrf::DwrfReader> writeAndRead(
+  RowTypePtr writeEncryptedFile(
       const std::string& schema,
-      const std::shared_ptr<EncryptionSpecification>& spec,
-      std::shared_ptr<DecrypterFactory> decrypterFactory =
-          std::make_shared<TestDecrypterFactory>()) {
-    HiveTypeParser parser;
-    auto type = parser.parse(schema);
+      const std::shared_ptr<EncryptionSpecification>& spec) {
+    auto type = asRowType(HiveTypeParser().parse(schema));
 
     // write file to memory
     auto config = std::make_shared<::facebook::velox::dwrf::Config>();
@@ -1442,12 +1447,18 @@ class E2EEncryptionTest : public E2EWriterTest {
       }
     }
     writer_->close();
+    return type;
+  }
 
-    // read it back for compare
-    dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
+  std::unique_ptr<::facebook::velox::dwrf::DwrfReader> writeAndRead(
+      const std::string& schema,
+      const std::shared_ptr<EncryptionSpecification>& spec) {
+    const auto type = writeEncryptedFile(schema, spec);
+    dwio::common::ReaderOptions readerOpts(
+        leafPool_.get(), ScanSpec::allFieldsRoot(*type));
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
-    readerOpts.setDecrypterFactory(decrypterFactory);
+    readerOpts.setDecrypterFactory(std::make_shared<TestDecrypterFactory>());
     return createReader(*sink_, readerOpts);
   }
 
@@ -1462,7 +1473,7 @@ class E2EEncryptionTest : public E2EWriterTest {
     auto rowReader = reader.createRowReader(rowReaderOpts);
     // make sure size estimate works
     ASSERT_GT(rowReader->estimatedRowSize(), 0);
-    VectorPtr batch;
+    VectorPtr batch = BaseVector::create(reader.rowType(), 0, leafPool_.get());
     for (auto& expected : batches_) {
       ASSERT_TRUE(rowReader->next(batchSize_, batch));
       compareBatches(batch, expected);
@@ -1655,31 +1666,11 @@ TEST_F(E2EEncryptionTest, readWithoutKey) {
       "a:int,"
       // encrypted
       "b:float>";
-  HiveTypeParser parser;
-  auto type = std::dynamic_pointer_cast<const RowType>(parser.parse(schema));
-  auto reader = writeAndRead(schema, spec, nullptr);
-
-  // reading unencrypted column should not fail
-  {
-    RowReaderOptions rowReaderOpts;
-    rowReaderOpts.select(
-        std::make_shared<ColumnSelector>(type, std::vector<uint64_t>{0}));
-    auto rowReader = reader->createRowReader(rowReaderOpts);
-    VectorPtr batch;
-    ASSERT_TRUE(rowReader->next(1, batch));
-  }
-
-  // fail when reading encrypted column
-  {
-    RowReaderOptions rowReaderOpts;
-    rowReaderOpts.select(
-        std::make_shared<ColumnSelector>(type, std::vector<uint64_t>{1}));
-    VELOX_ASSERT_THROW(reader->createRowReader(rowReaderOpts), "");
-  }
+  const auto type = writeEncryptedFile(schema, spec);
 
   // Read the unencrypted column with a ScanSpec.
   {
-    auto scanSpec = std::make_shared<facebook::velox::common::ScanSpec>("root");
+    auto scanSpec = std::make_shared<ScanSpec>("root");
     scanSpec->addFieldRecursively("a", *type->childAt(0), 0);
     dwio::common::ReaderOptions readerOpts(leafPool_.get(), scanSpec);
     RowReaderOptions rowReaderOpts;
@@ -1692,7 +1683,7 @@ TEST_F(E2EEncryptionTest, readWithoutKey) {
 
   // Reject the encrypted column selected by a ScanSpec.
   {
-    auto scanSpec = std::make_shared<facebook::velox::common::ScanSpec>("root");
+    auto scanSpec = std::make_shared<ScanSpec>("root");
     scanSpec->addFieldRecursively("b", *type->childAt(1), 0);
     dwio::common::ReaderOptions readerOpts(leafPool_.get(), scanSpec);
     RowReaderOptions rowReaderOpts;

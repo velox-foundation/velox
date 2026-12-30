@@ -18,6 +18,8 @@
 
 #include <atomic>
 
+#include <gflags/gflags.h>
+
 #include "velox/common/Casts.h"
 #include "velox/connectors/common/BufferedInputBuilder.h"
 #include "velox/connectors/common/FileSplitReader.h"
@@ -25,8 +27,16 @@
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/experimental/wave/dwio/StructColumnReader.h"
+#include "velox/experimental/wave/dwio/parquet/ParquetDeviceRowGroup.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetFormatReader.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetPageStream.h"
+
+DEFINE_bool(
+    wave_parquet_device_pages,
+    false,
+    "Copy Parquet row groups to the device when prefetched and find, "
+    "decompress and check their pages there instead of on the host. A row "
+    "group with a codec other than zstd or with an invalid page is rejected");
 
 namespace facebook::velox::wave {
 
@@ -42,7 +52,7 @@ std::atomic<int64_t> numRowsSkipped{0};
 
 std::atomic<int64_t> numRowGroupsReadDirect{0};
 
-// A top level leaf with a filter.
+// A leaf with a filter, not below an array or map.
 struct LeafFilter {
   const common::Filter* filter;
   const parquet::ParquetTypeWithId* type;
@@ -61,8 +71,7 @@ bool passesUncountedNan(const common::Filter& filter, const Type& type) {
   return false;
 }
 
-// Adds the leaves of struct 'type' with filters of 'spec' to 'filters'. The
-// leaves below a struct, array or map are not added.
+// Adds the leaves of struct 'type' with filters of 'spec' to 'filters'.
 void addLeafFilters(
     const common::ScanSpec& spec,
     const parquet::ParquetTypeWithId& type,
@@ -78,7 +87,13 @@ void addLeafFilters(
     }
     const auto& childType =
         static_cast<const parquet::ParquetTypeWithId&>(*type.childAt(*index));
-    if (child->filter() != nullptr && childType.size() == 0 &&
+    if (childType.maxRepeat_ > 0) {
+      continue;
+    }
+    if (childType.type()->isRow()) {
+      addLeafFilters(*child, childType, filters);
+    } else if (
+        child->filter() != nullptr && childType.size() == 0 &&
         !passesUncountedNan(*child->filter(), *childType.type())) {
       filters.push_back({child->filter(), &childType});
     }
@@ -347,10 +362,11 @@ ParquetSplitReader::ParquetSplitReader(
   fileInfo_.file = fileHandle_->file.get();
   fileInfo_.fileId = &fileHandle_->uuid;
   fileInfo_.cache = queryCtx->cache();
+  setReadParams(fileHandle_->file, readerOptions);
 }
 
 ParquetSplitReader::~ParquetSplitReader() {
-  // The read uses the schema and input of 'this'.
+  // The read uses the schema, input and read parameters of 'this'.
   waitForPrefetch();
 }
 
@@ -376,7 +392,7 @@ const ParquetStreamPlan& ParquetSplitReader::plan() {
     plan_ = schema_->plan(streamIds());
     for (const auto& leaf : plan_->leaves) {
       const auto& type = *schema_->columns()[leaf.column].type;
-      if (!isDeviceLeaf(*schema_, leaf.column)) {
+      if (leaf.values && !isDeviceLeaf(*schema_, leaf.column)) {
         VELOX_NYI(
             "Parquet column not supported in the Wave Parquet reader: {} {}",
             type.name_,
@@ -400,18 +416,17 @@ struct ChunkRead {
   common::CompressionKind codec;
 };
 
-// Reads all of 'input' into 'out'.
+// Reads all of 'input' into the 'size' bytes at 'out'.
 void readAll(
     dwio::common::SeekableInputStream& input,
     int64_t size,
-    raw_vector<char>& out) {
-  out.resize(size);
+    char* out) {
   int64_t copied = 0;
   const void* data;
   int32_t numBytes;
   while (copied < size && input.Next(&data, &numBytes)) {
     const auto toCopy = std::min<int64_t>(numBytes, size - copied);
-    memcpy(out.data() + copied, data, toCopy);
+    memcpy(out + copied, data, toCopy);
     copied += toCopy;
   }
   VELOX_CHECK_EQ(copied, size, "Short read of Parquet column chunk");
@@ -424,124 +439,278 @@ int64_t slotSize(int64_t size) {
       bits::roundUp(size + HostStripe::kStreamPadding, sizeof(int64_t)));
 }
 
-// Lays out 'reads' as the streams of 'plan' and returns them in a
-// HostStripe, in one pinned buffer that goes to the device in one transfer.
-// If 'file' is set, the column chunks, which are not compressed, are read from
-// it to the pinned buffer and are the streams of the leaves. Otherwise the
-// column chunks are read through their input streams and the streams are
-// copied to the pinned buffer after they are made.
-std::unique_ptr<HostStripe> makeRowGroupStripe(
+// The column chunks of a row group in one pinned buffer.
+struct LoadedChunks {
+  WaveBufferPtr pinned;
+  // Bytes of 'pinned' with chunks.
+  int64_t size{0};
+  // Offset of each chunk, by the index of its ChunkRead.
+  std::vector<int64_t> offsets;
+  // Bytes from the start of 'pinned' with the chunks that are not compressed,
+  // which come first.
+  int64_t uncompressedSize{0};
+};
+
+// Allocates one pinned buffer for the chunks of 'reads' and sets their offsets
+// in it. The chunks that are not compressed come first. Each chunk has its
+// slotSize() bytes.
+LoadedChunks layoutChunks(const std::vector<ChunkRead>& reads) {
+  LoadedChunks loaded;
+  loaded.offsets.resize(reads.size());
+  for (const bool compressed : {false, true}) {
+    for (auto i = 0; i < reads.size(); ++i) {
+      if ((reads[i].codec != common::CompressionKind_NONE) != compressed) {
+        continue;
+      }
+      loaded.offsets[i] = loaded.size;
+      loaded.size += slotSize(reads[i].size);
+    }
+    if (!compressed) {
+      loaded.uncompressedSize = loaded.size;
+    }
+  }
+  if (loaded.size > 0) {
+    loaded.pinned = getTransferArena().allocate<char>(loaded.size);
+  }
+  return loaded;
+}
+
+// Zeros the bytes after each chunk of 'reads' up to its slotSize().
+void zeroPadding(
+    const std::vector<ChunkRead>& reads,
+    const LoadedChunks& loaded) {
+  for (auto i = 0; i < reads.size(); ++i) {
+    memset(
+        loaded.pinned->as<char>() + loaded.offsets.at(i) + reads[i].size,
+        0,
+        slotSize(reads[i].size) - reads[i].size);
+  }
+}
+
+// Where the bytes of a stream are for the device.
+struct StreamPlace {
+  std::shared_ptr<StagedBuffers> buffers;
+  int64_t offset{0};
+  // The bytes in host memory, empty if they are only on the device.
+  std::string_view data;
+};
+
+// Makes the streams of the struct nulls and the array and map lengths of
+// 'plan' from the levels of the chunks of their leaves in 'deviceChunks'.
+void addLevelStreams(
     const ParquetSchema& schema,
     const ParquetStreamPlan& plan,
-    std::vector<ChunkRead>& reads,
     int32_t numRows,
-    const ReadFile* file,
+    folly::F14FastMap<int32_t, ParquetDeviceChunk>& deviceChunks) {
+  for (const auto& [id, source] : plan.levelSources) {
+    const auto& column = schema.columns()[id];
+    const auto kind = column.type->type()->kind();
+    deviceChunks[static_cast<int32_t>(id)] =
+        kind == TypeKind::ARRAY || kind == TypeKind::MAP
+        ? makeDeviceLengths(
+              column,
+              schema.columns()[source],
+              deviceChunks.at(source),
+              numRows)
+        : makeDeviceStructNulls(
+              column,
+              schema.columns()[source],
+              deviceChunks.at(source),
+              numRows);
+  }
+}
+
+// Adds the streams of 'plan' to 'stripe'. A leaf stream is at the place of
+// its chunk in 'places'. A stream made from levels is at the place of the
+// chunk of its leaf.
+void addStreams(
+    const ParquetStreamPlan& plan,
+    const folly::F14FastMap<int32_t, StreamPlace>& places,
+    folly::F14FastMap<int32_t, ParquetDeviceChunk>& deviceChunks,
+    HostStripe& stripe) {
+  for (const auto id : plan.streamIds) {
+    auto& chunk = deviceChunks.at(static_cast<int32_t>(id));
+    if (chunk.stream == nullptr) {
+      continue;
+    }
+    const auto it = plan.levelSources.find(id);
+    const auto& place = places.at(
+        it != plan.levelSources.end() ? it->second : static_cast<int32_t>(id));
+    stripe.streams[id] = StreamBytes{
+        .data = place.data,
+        .pinned = !place.data.empty(),
+        .stripeBuffers = place.buffers,
+        .stripeOffset = place.offset,
+        .encoded = std::move(chunk.stream)};
+  }
+}
+
+// Returns a StagedBuffers with the 'size' bytes of pinned memory at 'data'.
+std::shared_ptr<StagedBuffers> stagePinned(char* data, int64_t size) {
+  Staging staging(data, static_cast<int32_t>(size), common::Region{});
+  staging.pinned = true;
+  auto buffers = std::make_shared<StagedBuffers>();
+  buffers->add(staging);
+  return buffers;
+}
+
+// Lays out 'reads', which are in 'loaded', as the streams of 'plan' with the
+// pages checked and compressed pages decompressed on the host. The chunks
+// that are not compressed go to the device from 'loaded'. The others, with
+// their decompressed pages, are copied to another pinned buffer. The streams
+// made from levels are over the bytes of the chunks of their leaves.
+std::unique_ptr<HostStripe> makeHostRowGroupStripe(
+    const ParquetSchema& schema,
+    const ParquetStreamPlan& plan,
+    const std::vector<ChunkRead>& reads,
+    int32_t numRows,
+    LoadedChunks loaded,
     memory::MemoryPool& pool) {
   auto stripe = std::make_unique<HostStripe>();
   stripe->numRows = numRows;
-  // Offset of the chunk of each leaf in the pinned buffer if read from 'file'.
-  folly::F14FastMap<int32_t, int64_t> leafOffsets;
-  int64_t leafBytes = 0;
-  int64_t capacity = 0;
-  char* data = nullptr;
-  if (file != nullptr && !reads.empty()) {
-    for (const auto& read : reads) {
-      leafOffsets[read.leaf.column] = leafBytes;
-      leafBytes += slotSize(read.size);
-    }
-    capacity = leafBytes;
-    stripe->pinned = getTransferArena().allocate<char>(capacity);
-    data = stripe->pinned->as<char>();
-    std::vector<DirectRead> directReads;
-    directReads.reserve(reads.size());
-    for (const auto& read : reads) {
-      directReads.push_back(
-          {read.fileOffset,
-           read.size,
-           data + leafOffsets.at(read.leaf.column)});
-    }
-    readDirect(*file, directReads);
-    ++numRowGroupsReadDirect;
-    for (const auto& read : reads) {
-      const auto offset = leafOffsets.at(read.leaf.column);
-      memset(data + offset + read.size, 0, slotSize(read.size) - read.size);
-    }
-  }
-  std::vector<raw_vector<char>> bytes(file != nullptr ? 0 : reads.size());
-  folly::F14FastMap<int32_t, ParquetDeviceChunk> deviceChunks;
-  for (auto i = 0; i < reads.size(); ++i) {
-    auto& read = reads[i];
-    std::string_view chunkBytes;
-    if (file != nullptr) {
-      chunkBytes =
-          std::string_view(data + leafOffsets.at(read.leaf.column), read.size);
-    } else {
-      readAll(*read.input, read.size, bytes[i]);
-      chunkBytes = std::string_view(bytes[i].data(), bytes[i].size());
-    }
-    deviceChunks[read.leaf.column] = makeDeviceChunk(
-        schema.columns()[read.leaf.column],
-        chunkBytes,
-        read.numEntries,
-        read.codec,
-        pool);
-    ++numDeviceChunksRead;
-  }
-  if (file == nullptr) {
-    for (const auto id : plan.streamIds) {
-      if (const auto size = deviceChunks.at(static_cast<int32_t>(id)).size();
-          size > 0) {
-        capacity += slotSize(size);
-      }
-    }
-    if (capacity == 0) {
-      return stripe;
-    }
-    stripe->pinned = getTransferArena().allocate<char>(capacity);
-    data = stripe->pinned->as<char>();
-  }
-  // The stream id, offset and size of each stream in the pinned buffer.
-  struct Placed {
-    uint32_t id;
-    int64_t offset;
-    int64_t size;
-  };
-  std::vector<Placed> placed;
-  int64_t end = leafBytes;
-  for (const auto id : plan.streamIds) {
-    auto& chunk = deviceChunks.at(static_cast<int32_t>(id));
-    const auto size = chunk.size();
-    if (size == 0) {
-      continue;
-    }
-    if (auto it = leafOffsets.find(static_cast<int32_t>(id));
-        it != leafOffsets.end()) {
-      VELOX_CHECK(chunk.appended.empty());
-      placed.push_back({id, it->second, size});
-      continue;
-    }
-    VELOX_CHECK_LE(end + slotSize(size), capacity);
-    chunk.copyTo(data + end);
-    memset(data + end + size, 0, slotSize(size) - size);
-    placed.push_back({id, end, size});
-    end += slotSize(size);
-  }
-  if (end == 0) {
+  if (loaded.size == 0) {
     return stripe;
   }
-  Staging stripeStaging(data, static_cast<int32_t>(end), common::Region{});
-  stripeStaging.pinned = true;
-  auto stripeBuffers = std::make_shared<StagedBuffers>();
-  stripeBuffers->add(stripeStaging);
-  for (const auto& [id, offset, size] : placed) {
-    stripe->streams[id] = StreamBytes{
-        .data = std::string_view(data + offset, size),
-        .pinned = true,
-        .stripeBuffers = stripeBuffers,
-        .stripeOffset = offset,
-        .encoded = std::move(deviceChunks.at(static_cast<int32_t>(id)).stream)};
+  char* data = loaded.pinned->as<char>();
+  folly::F14FastMap<int32_t, ParquetDeviceChunk> deviceChunks;
+  int64_t appendedSize = 0;
+  for (auto i = 0; i < reads.size(); ++i) {
+    const auto& read = reads[i];
+    auto& chunk = deviceChunks[read.leaf.column];
+    chunk = makeDeviceChunk(
+        schema.columns()[read.leaf.column],
+        std::string_view(data + loaded.offsets[i], read.size),
+        read.numEntries,
+        read.codec,
+        read.leaf.values,
+        pool);
+    if (read.leaf.values) {
+      ++numDeviceChunksRead;
+    }
+    if (read.codec != common::CompressionKind_NONE) {
+      appendedSize += slotSize(chunk.size());
+    }
   }
+  addLevelStreams(schema, plan, numRows, deviceChunks);
+  folly::F14FastMap<int32_t, StreamPlace> places;
+  if (loaded.uncompressedSize > 0) {
+    auto buffers = stagePinned(data, loaded.uncompressedSize);
+    for (auto i = 0; i < reads.size(); ++i) {
+      if (reads[i].codec == common::CompressionKind_NONE) {
+        places[reads[i].leaf.column] = {
+            buffers,
+            loaded.offsets[i],
+            std::string_view(
+                data + loaded.offsets[i], static_cast<size_t>(reads[i].size))};
+      }
+    }
+  }
+  if (appendedSize > 0) {
+    // The compressed chunks, each followed by its pages decompressed on the
+    // host.
+    auto appended = getTransferArena().allocate<char>(appendedSize);
+    char* target = appended->as<char>();
+    auto buffers = stagePinned(target, appendedSize);
+    int64_t offset = 0;
+    for (const auto& read : reads) {
+      if (read.codec == common::CompressionKind_NONE) {
+        continue;
+      }
+      const auto& chunk = deviceChunks.at(read.leaf.column);
+      const auto size = chunk.size();
+      chunk.copyTo(target + offset);
+      memset(target + offset + size, 0, slotSize(size) - size);
+      places[read.leaf.column] = {
+          buffers,
+          offset,
+          std::string_view(target + offset, static_cast<size_t>(size))};
+      offset += slotSize(size);
+    }
+    stripe->extraPinned.push_back(std::move(appended));
+  }
+  addStreams(plan, places, deviceChunks, *stripe);
+  stripe->pinned = std::move(loaded.pinned);
   return stripe;
+}
+
+// Lays out 'reads', which are in 'loaded', as the streams of 'plan' on the
+// device: the device walks the page headers, decompresses the zstd pages and
+// checks the pages. The pinned memory of 'loaded' is freed after the walk.
+// The host makes the encoding trees from the page records without reading
+// page bytes. Throws if the device cannot read the row group.
+std::unique_ptr<HostStripe> makeDeviceRowGroupStripe(
+    const ParquetSchema& schema,
+    const ParquetStreamPlan& plan,
+    const std::vector<ChunkRead>& reads,
+    int32_t numRows,
+    LoadedChunks loaded) {
+  std::vector<DeviceChunkInput> inputs;
+  inputs.reserve(reads.size());
+  for (auto i = 0; i < reads.size(); ++i) {
+    inputs.push_back(
+        {&schema.columns()[reads[i].leaf.column],
+         loaded.offsets.at(i),
+         reads[i].size,
+         reads[i].numEntries,
+         reads[i].codec,
+         reads[i].leaf.values});
+  }
+  auto device =
+      prepareRowGroupOnDevice(std::move(loaded.pinned), loaded.size, inputs);
+  auto stripe = std::make_unique<HostStripe>();
+  stripe->numRows = numRows;
+  std::shared_ptr<StagedBuffers> copyBuffers;
+  if (device.copy != nullptr) {
+    copyBuffers = std::make_shared<StagedBuffers>();
+    copyBuffers->addResident(device.copy->as<char>(), device.copy);
+  }
+  std::shared_ptr<StagedBuffers> decompressedBuffers;
+  if (device.decompressed != nullptr) {
+    decompressedBuffers = std::make_shared<StagedBuffers>();
+    decompressedBuffers->addResident(
+        device.decompressed->as<char>(), device.decompressed);
+  }
+  folly::F14FastMap<int32_t, ParquetDeviceChunk> deviceChunks;
+  folly::F14FastMap<int32_t, StreamPlace> places;
+  for (auto i = 0; i < reads.size(); ++i) {
+    const auto& read = reads[i];
+    const auto& chunk = device.chunks[i];
+    deviceChunks[read.leaf.column] = makeCheckedDeviceChunk(
+        schema.columns()[read.leaf.column],
+        chunk.pages,
+        chunk.size,
+        read.numEntries,
+        read.leaf.values);
+    if (read.leaf.values) {
+      ++numDeviceChunksRead;
+    }
+    places[read.leaf.column] = {
+        chunk.inDecompressed ? decompressedBuffers : copyBuffers,
+        chunk.offset,
+        {}};
+  }
+  addLevelStreams(schema, plan, numRows, deviceChunks);
+  addStreams(plan, places, deviceChunks, *stripe);
+  return stripe;
+}
+
+// Makes the HostStripe of 'reads', the column chunks of a row group, which are
+// in 'loaded', laid out as the streams of 'plan'. The pages are prepared on the
+// device or the host according to --wave_parquet_device_pages.
+std::unique_ptr<HostStripe> makeRowGroupStripe(
+    const ParquetSchema& schema,
+    const ParquetStreamPlan& plan,
+    const std::vector<ChunkRead>& reads,
+    int32_t numRows,
+    LoadedChunks loaded,
+    memory::MemoryPool& pool) {
+  zeroPadding(reads, loaded);
+  if (FLAGS_wave_parquet_device_pages && loaded.size > 0) {
+    return makeDeviceRowGroupStripe(
+        schema, plan, reads, numRows, std::move(loaded));
+  }
+  return makeHostRowGroupStripe(
+      schema, plan, reads, numRows, std::move(loaded), pool);
 }
 
 } // namespace
@@ -550,15 +719,10 @@ folly::Future<std::unique_ptr<HostStripe>> ParquetSplitReader::readStripe(
     int32_t index) {
   const auto& plan = this->plan();
   const auto rowGroup = reader_->fileMetaData().rowGroup(rowGroups_[index]);
-  // Without a cache, uncompressed column chunks are read from the file
-  // directly to pinned memory. Otherwise they are read through a
-  // BufferedInput of the row group.
-  bool direct = fileInfo_.cache == nullptr && fileInfo_.file != nullptr;
-  for (const auto& leaf : plan.leaves) {
-    const auto chunk = rowGroup.columnChunk(
-        static_cast<int32_t>(schema_->columns()[leaf.column].type->column()));
-    direct = direct && chunk.compression() == common::CompressionKind_NONE;
-  }
+  // Without a cache, the column chunks are read from the file directly to
+  // pinned memory with several reads in parallel. Otherwise they are read
+  // through a BufferedInput of the row group.
+  const bool direct = fileInfo_.cache == nullptr && fileInfo_.file != nullptr;
   std::shared_ptr<dwio::common::BufferedInput> input;
   if (!direct) {
     input = input_->clone();
@@ -585,22 +749,45 @@ folly::Future<std::unique_ptr<HostStripe>> ParquetSplitReader::readStripe(
          chunk.compression()});
   }
   const auto numRows = static_cast<int32_t>(rowGroup.numRows());
-  auto load = [input = std::move(input),
-               reads = std::move(reads),
-               schema = schema_.get(),
-               &plan,
-               numRows,
-               file = direct ? fileInfo_.file : nullptr,
-               pool = pool_]() mutable {
+  auto load =
+      [this,
+       input = std::move(input),
+       reads = std::move(reads),
+       &plan,
+       numRows =
+           numRows]() mutable -> folly::Future<std::unique_ptr<HostStripe>> {
+    auto loaded = layoutChunks(reads);
     if (input != nullptr) {
       input->load(dwio::common::LogType::STREAM);
+      for (auto i = 0; i < reads.size(); ++i) {
+        readAll(
+            *reads[i].input,
+            reads[i].size,
+            loaded.pinned->as<char>() + loaded.offsets[i]);
+      }
+      return makeRowGroupStripe(
+          *schema_, plan, reads, numRows, std::move(loaded), *pool_);
     }
-    return makeRowGroupStripe(*schema, plan, reads, numRows, file, *pool);
+    std::vector<StreamRead> streams;
+    streams.reserve(reads.size());
+    for (auto i = 0; i < reads.size(); ++i) {
+      streams.push_back(
+          {reads[i].fileOffset,
+           reads[i].size,
+           loaded.pinned->as<char>() + loaded.offsets[i]});
+    }
+    return readStreams(std::move(streams))
+        .thenValue([this,
+                    reads = std::move(reads),
+                    loaded = std::move(loaded),
+                    &plan,
+                    numRows = numRows](folly::Unit) mutable {
+          ++numRowGroupsReadDirect;
+          return makeRowGroupStripe(
+              *schema_, plan, reads, numRows, std::move(loaded), *pool_);
+        });
   };
-  if (params_.executor == nullptr) {
-    return folly::makeFutureWith(std::move(load));
-  }
-  return folly::via(params_.executor, std::move(load));
+  return startLoad(std::move(load));
 }
 
 std::string ParquetSplitReader::treeKey() {

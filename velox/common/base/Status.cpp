@@ -68,11 +68,20 @@ Status::Status(StatusCode code, std::string msg) {
   state_->msg = std::move(msg);
 }
 
-Status Status::withErrorCode(std::string errorCode) && {
+Status Status::withErrorCode(std::string_view errorCode) && {
   if (ok()) [[unlikely]] {
     throw std::invalid_argument("Cannot attach error code to ok status");
   }
-  state_->errorCode = std::move(errorCode);
+  state_->errorCode = errorCode;
+  return std::move(*this);
+}
+
+Status Status::withFailingExpression(std::string failingExpression) && {
+  if (ok()) [[unlikely]] {
+    throw std::invalid_argument(
+        "Cannot attach failing expression to ok status");
+  }
+  state_->failingExpression = std::move(failingExpression);
   return std::move(*this);
 }
 
@@ -104,6 +113,10 @@ std::string Status::toString() const {
   }
   result += ": ";
   result += state_->msg;
+  if (!state_->failingExpression.empty()) {
+    result += "\nExpression: ";
+    result += state_->failingExpression;
+  }
   return result;
 }
 
@@ -126,21 +139,6 @@ void Status::warn() const {
 
 void Status::warn(const std::string_view& message) const {
   LOG(WARNING) << message << ": " << toString();
-}
-
-std::string internal::generateError(std::string message, std::string exprStr) {
-  std::string elaborateMessage;
-  if (!message.empty()) {
-    elaborateMessage += "Reason: ";
-    elaborateMessage += message;
-    elaborateMessage += '\n';
-  }
-  if (!exprStr.empty()) {
-    elaborateMessage += "Expression: ";
-    elaborateMessage += exprStr;
-    elaborateMessage += '\n';
-  }
-  return elaborateMessage;
 }
 
 } // namespace facebook::velox

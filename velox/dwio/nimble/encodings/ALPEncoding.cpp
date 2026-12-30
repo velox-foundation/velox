@@ -31,6 +31,8 @@ namespace facebook::nimble {
 
 namespace {
 
+using detail::alp::SelectedParameters;
+
 // Describes how a sample encodes under one (exponent, factor) pair.
 struct EncodedSampleStats {
   // Values the pair cannot represent exactly.
@@ -128,6 +130,36 @@ std::optional<EncodedSampleStats> exponentFactorStats(
   return stats;
 }
 
+// Estimated bits per value by which the pair selected among reused candidates
+// may exceed the full search that found them. Beyond it the data has changed,
+// and a full search replaces the candidates.
+constexpr double kReusedCandidatesSlackBitsPerValue{1.0};
+
+// Returns the pair of 'pairs' with the fewest estimated bits on 'samples',
+// pricing each exception at 'exceptionBits'. Equal bits keep the smaller
+// exponent, then factor.
+template <typename T>
+SelectedParameters selectAmongPairs(
+    std::span<const T> samples,
+    std::span<const AlpParameterCache::Parameters> pairs,
+    uint64_t exceptionBits) {
+  const auto* physicalValues =
+      EncodingPhysicalType<T>::asEncodingPhysicalTypeSpan(samples).data();
+  const auto numValues = static_cast<uint32_t>(samples.size());
+  SelectedParameters best;
+  for (const auto& pair : pairs) {
+    const auto stats = exponentFactorStats<T>(
+        samples, physicalValues, pair.exponent, pair.factor, /*bound=*/nullptr);
+    const uint64_t numBits = estimateBits(*stats, numValues, exceptionBits);
+    if (std::tie(numBits, pair.exponent, pair.factor) <
+        std::tie(
+            best.numBits, best.parameters.exponent, best.parameters.factor)) {
+      best = {.parameters = pair, .numBits = numBits};
+    }
+  }
+  return best;
+}
+
 } // namespace
 
 template <typename T>
@@ -158,20 +190,60 @@ std::pair<uint8_t, uint8_t> ALPEncoding<T>::findBestExponentFactor(
 
   auto* cache = options.alpParameterCache;
   if (cache == nullptr) {
-    return searchExponentFactor(samples, exceptionBits);
+    const auto selected =
+        searchExponentFactor(samples, exceptionBits).selected.parameters;
+    return {selected.exponent, selected.factor};
   }
   const auto sampleBytes = std::as_bytes(std::span<const cppDataType>{samples});
   if (const auto remembered = cache->find(sampleBytes, exceptionBits)) {
     return {remembered->exponent, remembered->factor};
   }
-  const auto [exponent, factor] = searchExponentFactor(samples, exceptionBits);
-  cache->add(
-      sampleBytes, exceptionBits, {.exponent = exponent, .factor = factor});
-  return {exponent, factor};
+  const auto selected =
+      selectExponentFactor(samples, rowCount, exceptionBits, *cache);
+  cache->add(sampleBytes, exceptionBits, selected);
+  return {selected.exponent, selected.factor};
 }
 
 template <typename T>
-std::pair<uint8_t, uint8_t> ALPEncoding<T>::searchExponentFactor(
+AlpParameterCache::Parameters ALPEncoding<T>::selectExponentFactor(
+    std::span<const cppDataType> samples,
+    uint32_t rowCount,
+    uint64_t exceptionBits,
+    AlpParameterCache& cache) {
+  const auto* cached = cache.candidates();
+  // Dictionary alphabets and RLE run values can have fewer rows and a
+  // different exception cost. Preserve the larger stream's candidates and
+  // budget while searching those inputs.
+  if (cached != nullptr &&
+      (rowCount < cached->rowCount ||
+       (rowCount == cached->rowCount &&
+        exceptionBits != cached->exceptionBits))) {
+    return searchExponentFactor(samples, exceptionBits).selected.parameters;
+  }
+  if (cached != nullptr && rowCount == cached->rowCount) {
+    if (const auto* reused = cache.reuseCandidates()) {
+      const auto selected =
+          selectAmongPairs<cppDataType>(samples, reused->pairs, exceptionBits);
+      if (selected.numBits <=
+          (reused->bitsPerValue + kReusedCandidatesSlackBitsPerValue) *
+              samples.size()) {
+        return selected.parameters;
+      }
+    }
+  }
+  auto search = searchExponentFactor(samples, exceptionBits);
+  const auto selected = search.selected;
+  cache.setCandidates({
+      .pairs = std::move(search.candidates),
+      .bitsPerValue = static_cast<double>(selected.numBits) / samples.size(),
+      .rowCount = rowCount,
+      .exceptionBits = exceptionBits,
+  });
+  return selected.parameters;
+}
+
+template <typename T>
+typename ALPEncoding<T>::ParameterSearch ALPEncoding<T>::searchExponentFactor(
     std::span<const cppDataType> samples,
     uint64_t exceptionBits) {
   const auto sampleSize = static_cast<uint32_t>(samples.size());
@@ -258,22 +330,15 @@ std::pair<uint8_t, uint8_t> ALPEncoding<T>::searchExponentFactor(
       });
   candidates.resize(numCandidates);
 
-  // Equal bits on the whole sample keep the smaller exponent, then factor.
-  Candidate best;
+  ParameterSearch search;
+  search.candidates.reserve(numCandidates);
   for (const auto& candidate : candidates) {
-    const auto stats = exponentFactorStats<cppDataType>(
-        samples,
-        physicalValues(samples),
-        candidate.exponent,
-        candidate.factor,
-        /*bound=*/nullptr);
-    const uint64_t numBits = estimateBits(*stats, sampleSize, exceptionBits);
-    if (std::tie(numBits, candidate.exponent, candidate.factor) <
-        std::tie(best.numBits, best.exponent, best.factor)) {
-      best = {numBits, candidate.exponent, candidate.factor};
-    }
+    search.candidates.push_back(
+        {.exponent = candidate.exponent, .factor = candidate.factor});
   }
-  return {best.exponent, best.factor};
+  search.selected =
+      selectAmongPairs<cppDataType>(samples, search.candidates, exceptionBits);
+  return search;
 }
 
 template <typename T>

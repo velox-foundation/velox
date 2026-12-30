@@ -53,38 +53,37 @@ FileExchange::FileExchange(
   fileSystem->mkdir(liveMarker(directory_));
 }
 
-std::vector<std::vector<std::string>> FileExchange::finish(
-    const std::vector<CommittedExchangeOutput>& commits) {
+void FileExchange::finish() {
   VELOX_CHECK(
       isLive(directory_),
       "File exchange must be live to finish: {}",
       directory_);
-  std::vector<std::vector<file_exchange::ExchangeOutputFile>> files(
-      numPartitions_);
-  for (const auto& commit : commits) {
-    for (const auto& [partition, record] : commit.locations) {
-      VELOX_CHECK_GE(partition, 0);
-      VELOX_CHECK_LT(partition, numPartitions_);
-      files[partition].push_back(
-          file_exchange::ExchangeOutputFile::deserialize(record));
-    }
-  }
   filesystems::getFileSystem(directory_, nullptr)
       ->rmdir(liveMarker(directory_));
+}
+
+std::vector<std::string> FileExchange::makeSplits(
+    int32_t partition,
+    const std::vector<std::string>& records) const {
+  VELOX_CHECK_GE(partition, 0);
+  VELOX_CHECK_LT(partition, numPartitions_);
+  VELOX_CHECK(
+      !isLive(directory_),
+      "File exchange must be finished to make splits: {}",
+      directory_);
   const size_t maxFilesPerSplit = sorted_ ? 1 : kMaxFilesPerSplit;
-  std::vector<std::vector<std::string>> splits(numPartitions_);
-  for (int32_t partition = 0; partition < numPartitions_; ++partition) {
-    file_exchange::ExchangeSplit split;
-    for (auto& file : files[partition]) {
-      split.files.push_back(std::move(file));
-      if (split.files.size() == maxFilesPerSplit) {
-        splits[partition].push_back(split.serialize());
-        split.files.clear();
-      }
+  std::vector<std::string> splits;
+  file_exchange::ExchangeSplit split;
+  for (const auto& record : records) {
+    split.files.push_back(
+        file_exchange::ExchangeOutputFile::deserialize(record));
+    if (split.files.size() == maxFilesPerSplit) {
+      splits.push_back(split.serialize());
+      split.files.clear();
     }
-    if (!split.files.empty()) {
-      splits[partition].push_back(split.serialize());
-    }
+  }
+  if (!split.files.empty()) {
+    splits.push_back(split.serialize());
   }
   return splits;
 }

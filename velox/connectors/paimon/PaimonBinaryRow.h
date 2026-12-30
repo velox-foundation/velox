@@ -25,6 +25,12 @@
 #include "velox/type/HugeInt.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
+#include "velox/vector/TypeAliases.h"
+
+namespace facebook::velox {
+class DecodedVector;
+class Variant;
+} // namespace facebook::velox
 
 namespace facebook::velox::connector::paimon {
 
@@ -123,6 +129,37 @@ class PaimonBinaryWriter {
 
   /// Writes the nested row, array or map 'bytes'.
   void writeNested(int32_t pos, std::string_view bytes);
+
+  /// Sets field 'pos' of a row, a field of 'type', to null as Paimon Java's
+  /// BinaryRowWriter writes a null field. A DECIMAL of precision over 18 and a
+  /// TIMESTAMP of 'timestampPrecision' over 3 still take their bytes of the
+  /// variable-length part, and fields of other types only set their null bit.
+  /// 'timestampPrecision' is the Paimon precision of a TIMESTAMP, which
+  /// Velox's TIMESTAMP type does not have.
+  void setNullField(int32_t pos, const Type& type, int32_t timestampPrecision);
+
+  /// Writes field 'pos' of a row from row 'row' of 'decoded', as Paimon Java
+  /// writes the fields of rows: a null field is setNullField(). 'type' is the
+  /// type of 'decoded': BOOLEAN, TINYINT,
+  /// SMALLINT, INTEGER, BIGINT, REAL, DOUBLE, DATE, DECIMAL, VARCHAR,
+  /// VARBINARY or TIMESTAMP. 'timestampPrecision' is the Paimon precision of a
+  /// TIMESTAMP, which Velox's TIMESTAMP type does not have.
+  void writeField(
+      int32_t pos,
+      const DecodedVector& decoded,
+      vector_size_t row,
+      const Type& type,
+      int32_t timestampPrecision);
+
+  /// Writes field 'pos' of a row from 'value' of 'type', as writeField() of a
+  /// vector writes a value: a null 'value' is setNullField(). A DECIMAL is the
+  /// BIGINT or HUGEINT of its unscaled value, and a DATE the INTEGER of its
+  /// days, as BaseVector::variantAt() returns them.
+  void writeField(
+      int32_t pos,
+      const Variant& value,
+      const Type& type,
+      int32_t timestampPrecision);
 
   /// Returns the row or array. It stays valid until the next write or reset().
   std::string_view complete() const {
@@ -276,6 +313,26 @@ class PaimonBinaryReader {
   const int32_t firstNullBit_;
   // Offset of the slot of field or element 0.
   const int32_t slotsOffset_;
+};
+
+/// The schemaless serialized form of BinaryRows, as Paimon Java's
+/// SerializationUtils.serializeBinaryRow and deserializeBinaryRow handle it:
+/// the number of fields of the row as a big-endian int, then the BinaryRow.
+/// Commit messages and data file metadata hold partition values and the min
+/// and max keys of files in this form.
+class PaimonBinaryRow {
+ public:
+  /// Returns the serialized form of the BinaryRow 'row' of 'numFields'
+  /// fields.
+  static std::string serialize(int32_t numFields, std::string_view row);
+
+  /// Returns the BinaryRow in 'serialized', the serialized form of a row of
+  /// 'numFields' fields. Throws a user error if 'serialized', which comes from
+  /// outside, is shorter than its header or holds a row of another number of
+  /// fields.
+  static std::string_view deserialize(
+      std::string_view serialized,
+      int32_t numFields);
 };
 
 } // namespace facebook::velox::connector::paimon

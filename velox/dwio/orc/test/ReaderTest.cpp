@@ -19,6 +19,7 @@
 #include "velox/common/base/RandomUtil.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/Mutation.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/dwrf/common/Common.h"
 #include "velox/dwio/dwrf/reader/DwrfReader.h"
 #include "velox/dwio/dwrf/test/OrcTest.h"
@@ -39,6 +40,21 @@ class OrcReaderTest : public testing::Test, public VectorTestBase {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
   }
 
+  std::unique_ptr<DwrfReader> openReader(
+      const std::string& path,
+      std::shared_ptr<random::RandomSkipTracker> randomSkip = nullptr) {
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    dwio::common::ReaderOptions options(pool(), scanSpec);
+    options.setDataIoStats(dataIoStats_);
+    options.setMetadataIoStats(metadataIoStats_);
+    options.setFileFormat(FileFormat::ORC);
+    options.setRandomSkip(std::move(randomSkip));
+    auto reader = DwrfReader::create(
+        createFileBufferedInput(path, options.memoryPool()), options);
+    scanSpec->addAllChildFields(*reader->rowType());
+    return reader;
+  }
+
   std::shared_ptr<io::IoStatistics> dataIoStats_ =
       std::make_shared<io::IoStatistics>();
   std::shared_ptr<io::IoStatistics> metadataIoStats_ =
@@ -54,23 +70,17 @@ inline std::string getExamplesFilePath(const std::string& fileName) {
 TEST_F(OrcReaderTest, testOrcReaderSimple) {
   const std::string simpleTest(
       getExamplesFilePath("TestStringDictionary.testRowIndex.orc"));
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  // To make DwrfReader reads ORC file, setFileFormat to FileFormat::ORC
-  readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(simpleTest, readerOpts.memoryPool()), readerOpts);
+  auto reader = openReader(simpleTest);
 
-  RowReaderOptions rowReaderOptions;
-  auto rowReader = reader->createRowReader(rowReaderOptions);
+  auto rowReader = reader->createRowReader();
 
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(reader->rowType(), 0, pool());
   const std::string stringPrefix{"row "};
   size_t rowNumber = 0;
   while (rowReader->next(500, batch)) {
     auto rowVector = batch->as<RowVector>();
-    auto strings = rowVector->childAt(0)->as<SimpleVector<StringView>>();
+    auto strings =
+        rowVector->childAt(0)->loadedVector()->as<SimpleVector<StringView>>();
     for (size_t i = 0; i < rowVector->size(); ++i) {
       std::stringstream stream;
       stream << std::setfill('0') << std::setw(6) << rowNumber;
@@ -93,18 +103,12 @@ TEST_F(OrcReaderTest, testOrcReaderComplexTypes) {
          g:map<string,struct<\
            h:struct<\
              i:array<double>>>>>>"));
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(icebergOrc, readerOpts.memoryPool()), readerOpts);
+  auto reader = openReader(icebergOrc);
   auto rowType = reader->rowType();
   EXPECT_TRUE(rowType->equivalent(*expectedType));
 
-  RowReaderOptions rowReaderOptions;
-  auto rowReader = reader->createRowReader(rowReaderOptions);
-  VectorPtr batch;
+  auto rowReader = reader->createRowReader();
+  VectorPtr batch = BaseVector::create(reader->rowType(), 0, pool());
 
   while (rowReader->next(500, batch)) {
     auto rowVector = batch->as<RowVector>();
@@ -114,22 +118,18 @@ TEST_F(OrcReaderTest, testOrcReaderComplexTypes) {
 
 TEST_F(OrcReaderTest, testOrcReaderVarchar) {
   const std::string varcharOrc(getExamplesFilePath("orc_index_int_string.orc"));
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(varcharOrc, readerOpts.memoryPool()), readerOpts);
+  auto reader = openReader(varcharOrc);
 
-  RowReaderOptions rowReaderOptions;
-  auto rowReader = reader->createRowReader(rowReaderOptions);
+  auto rowReader = reader->createRowReader();
 
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(reader->rowType(), 0, pool());
   int counter = 0;
   while (rowReader->next(500, batch)) {
     auto rowVector = batch->as<RowVector>();
-    auto ints = rowVector->childAt(0)->as<SimpleVector<int32_t>>();
-    auto strings = rowVector->childAt(1)->as<SimpleVector<StringView>>();
+    auto ints =
+        rowVector->childAt(0)->loadedVector()->as<SimpleVector<int32_t>>();
+    auto strings =
+        rowVector->childAt(1)->loadedVector()->as<SimpleVector<StringView>>();
     for (size_t i = 0; i < rowVector->size(); ++i) {
       counter++;
       EXPECT_EQ(counter, ints->valueAt(i));
@@ -147,21 +147,16 @@ TEST_F(OrcReaderTest, testOrcReaderVarchar) {
 TEST_F(OrcReaderTest, testOrcReaderDate) {
   const std::string dateOrc(
       getExamplesFilePath("TestOrcFile.testDate1900.orc"));
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(dateOrc, readerOpts.memoryPool()), readerOpts);
+  auto reader = openReader(dateOrc);
 
-  RowReaderOptions rowReaderOptions;
-  auto rowReader = reader->createRowReader(rowReaderOptions);
+  auto rowReader = reader->createRowReader();
 
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(reader->rowType(), 0, pool());
   int year = 1900;
   while (rowReader->next(1000, batch)) {
     auto rowVector = batch->as<RowVector>();
-    auto dates = rowVector->childAt(1)->as<SimpleVector<int32_t>>();
+    auto dates =
+        rowVector->childAt(1)->loadedVector()->as<SimpleVector<int32_t>>();
 
     std::stringstream stream;
     stream << year << "-12-25";
@@ -194,34 +189,40 @@ TEST_F(OrcReaderTest, testOrcReaderDate) {
 // ) with (format = 'ORC');
 TEST_F(OrcReaderTest, testOrcReadAllType) {
   const std::string dateOrc(getExamplesFilePath("orc_all_type.orc"));
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(dateOrc, readerOpts.memoryPool()), readerOpts);
+  auto reader = openReader(dateOrc);
 
-  RowReaderOptions rowReaderOptions;
-  auto rowReader = reader->createRowReader(rowReaderOptions);
+  auto rowReader = reader->createRowReader();
 
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(reader->rowType(), 0, pool());
   while (rowReader->next(500, batch)) {
     auto rowVector = batch->as<RowVector>();
-    auto integerCol = rowVector->childAt(0)->as<SimpleVector<int32_t>>();
-    auto bigintCol = rowVector->childAt(1)->as<SimpleVector<int64_t>>();
-    auto tinyintCol = rowVector->childAt(2)->as<SimpleVector<int8_t>>();
-    auto smallintCol = rowVector->childAt(3)->as<SimpleVector<int16_t>>();
-    auto realCol = rowVector->childAt(4)->as<SimpleVector<float>>();
-    auto doubleCol = rowVector->childAt(5)->as<SimpleVector<double>>();
-    auto varcharCol = rowVector->childAt(6)->as<SimpleVector<StringView>>();
-    auto booleanCol = rowVector->childAt(7)->as<SimpleVector<bool>>();
-    auto longDecimalCol = rowVector->childAt(8)->as<SimpleVector<int128_t>>();
-    auto shortDecimalCol = rowVector->childAt(9)->as<SimpleVector<int64_t>>();
-    auto dateCol = rowVector->childAt(10)->as<SimpleVector<int32_t>>();
-    auto timestampCol = rowVector->childAt(11)->as<SimpleVector<Timestamp>>();
-    auto arrayCol = rowVector->childAt(12)->as<ArrayVector>();
-    auto mapCol = rowVector->childAt(13)->as<MapVector>();
-    auto structCol = rowVector->childAt(14)->as<RowVector>();
+    auto integerCol =
+        rowVector->childAt(0)->loadedVector()->as<SimpleVector<int32_t>>();
+    auto bigintCol =
+        rowVector->childAt(1)->loadedVector()->as<SimpleVector<int64_t>>();
+    auto tinyintCol =
+        rowVector->childAt(2)->loadedVector()->as<SimpleVector<int8_t>>();
+    auto smallintCol =
+        rowVector->childAt(3)->loadedVector()->as<SimpleVector<int16_t>>();
+    auto realCol =
+        rowVector->childAt(4)->loadedVector()->as<SimpleVector<float>>();
+    auto doubleCol =
+        rowVector->childAt(5)->loadedVector()->as<SimpleVector<double>>();
+    auto varcharCol =
+        rowVector->childAt(6)->loadedVector()->as<SimpleVector<StringView>>();
+    auto booleanCol =
+        rowVector->childAt(7)->loadedVector()->as<SimpleVector<bool>>();
+    auto longDecimalCol =
+        rowVector->childAt(8)->loadedVector()->as<SimpleVector<int128_t>>();
+    auto shortDecimalCol =
+        rowVector->childAt(9)->loadedVector()->as<SimpleVector<int64_t>>();
+    auto dateCol =
+        rowVector->childAt(10)->loadedVector()->as<SimpleVector<int32_t>>();
+    auto timestampCol =
+        rowVector->childAt(11)->loadedVector()->as<SimpleVector<Timestamp>>();
+    auto arrayCol = rowVector->childAt(12)->loadedVector()->as<ArrayVector>();
+    auto mapCol = rowVector->childAt(13)->loadedVector()->as<MapVector>();
+    auto structCol = rowVector->childAt(14)->loadedVector()->as<RowVector>();
 
     EXPECT_EQ(1, rowVector->size());
     EXPECT_EQ(integerCol->valueAt(0), 111);
@@ -390,7 +391,8 @@ TEST_P(
     OrcReaderTestP,
     dwrfReaderFetchesOrcMetadataExpectCorrectFooterAndMetadata) {
   const std::string dateOrc(getFilename());
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
+  dwio::common::ReaderOptions readerOpts{
+      pool(), std::make_shared<common::ScanSpec>("root")};
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
@@ -410,9 +412,6 @@ TEST_P(
   EXPECT_EQ(GetParam().rowIndexStride, reader->getFooter().rowIndexStride());
   EXPECT_EQ(GetParam().contentLength, reader->getFooter().contentLength());
   EXPECT_EQ(GetParam().userMeta.size(), reader->getMetadataKeys().size());
-
-  RowReaderOptions rowReaderOptions;
-  auto rowReader = reader->createRowReader(rowReaderOptions);
 
   for (std::map<std::string, std::string>::const_iterator itr =
            GetParam().userMeta.cbegin();
@@ -499,25 +498,16 @@ INSTANTIATE_TEST_SUITE_P(
       return filename;
     });
 
-// A file without a row index (10 stripes of 5,000 rows, row index stride 0)
-// reads the same through the selective reader, including from the middle of a
-// stripe.
+// In a file without a row index, reading from the middle of a stripe
+// returns the corresponding rows from a full scan.
 TEST_F(OrcReaderTest, selectiveReadWithoutRowIndex) {
-  auto createReader = [&](const std::shared_ptr<common::ScanSpec>& scanSpec) {
-    dwio::common::ReaderOptions readerOpts{pool(), scanSpec};
-    readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
-    return DwrfReader::create(
-        createFileBufferedInput(
-            getExamplesFilePath("TestOrcFile.testWithoutIndex.orc"),
-            readerOpts.memoryPool()),
-        readerOpts);
-  };
-  auto reader = createReader(nullptr);
+  auto reader =
+      openReader(getExamplesFilePath("TestOrcFile.testWithoutIndex.orc"));
   ASSERT_EQ(reader->getFooter().rowIndexStride(), 0);
   const auto schema = reader->rowType();
 
-  auto read = [&](DwrfReader& fileReader, const RowReaderOptions& options) {
-    auto rowReader = fileReader.createRowReader(options);
+  auto read = [&](const RowReaderOptions& options) {
+    auto rowReader = reader->createRowReader(options);
     auto result = BaseVector::create<RowVector>(schema, 0, pool());
     VectorPtr batch = BaseVector::create(schema, 0, pool());
     while (rowReader->next(700, batch) > 0) {
@@ -528,57 +518,29 @@ TEST_F(OrcReaderTest, selectiveReadWithoutRowIndex) {
     return result;
   };
   RowReaderOptions options;
-  const auto expected = read(*reader, options);
+  const auto expected = read(options);
   ASSERT_EQ(expected->size(), 50'000);
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto selectiveReader = createReader(spec);
-  test::assertEqualVectors(expected, read(*selectiveReader, options));
 
   // Starting mid-stripe seeks within the stripe.
   options.setSplitRowRange(
       SplitRowRange{.firstRow = 12'345, .numRows = 20'000});
-  test::assertEqualVectors(
-      expected->slice(12'345, 20'000), read(*selectiveReader, options));
+  test::assertEqualVectors(expected->slice(12'345, 20'000), read(options));
 }
 
 namespace {
 
 // Reads ORC files with a split row range and compares the rows with the
 // same rows of a full read.
-class OrcSplitRowRangeTest : public OrcReaderTest,
-                             public testing::WithParamInterface<bool> {
+class OrcSplitRowRangeTest : public OrcReaderTest {
  protected:
   static constexpr uint64_t kAll{std::numeric_limits<uint64_t>::max()};
 
   void open(const std::string& fileName) {
-    fileName_ = fileName;
-    reader_ = createReader(nullptr);
+    path_ = getExamplesFilePath(fileName);
+    reader_ = openReader(path_);
     schema_ = reader_->rowType();
-    if (GetParam()) {
-      reader_ = createReader(makeScanSpec());
-    }
     expected_ = read(RowReaderOptions{});
     ASSERT_EQ(expected_->size(), reader_->numberOfRows().value());
-  }
-
-  std::shared_ptr<common::ScanSpec> makeScanSpec() const {
-    auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
-    scanSpec->addAllChildFields(*schema_);
-    return scanSpec;
-  }
-
-  // Opens the file, sampling its rows with 'randomSkip' if set.
-  std::unique_ptr<DwrfReader> createReader(
-      const std::shared_ptr<common::ScanSpec>& scanSpec,
-      std::shared_ptr<random::RandomSkipTracker> randomSkip = nullptr) {
-    dwio::common::ReaderOptions readerOpts{pool(), scanSpec};
-    readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
-    readerOpts.setRandomSkip(std::move(randomSkip));
-    return DwrfReader::create(
-        createFileBufferedInput(
-            getExamplesFilePath(fileName_), readerOpts.memoryPool()),
-        readerOpts);
   }
 
   // Reads all rows in batches of 700 into one vector.
@@ -646,7 +608,7 @@ class OrcSplitRowRangeTest : public OrcReaderTest,
             seed));
     random::setSeed(seed);
     auto randomSkip = std::make_shared<random::RandomSkipTracker>(sampleRate);
-    auto reader = createReader(makeScanSpec(), randomSkip);
+    auto reader = openReader(path_, randomSkip);
     RowReaderOptions options;
     options.setSplitRowRange(range);
     dwio::common::Mutation mutation;
@@ -676,7 +638,7 @@ class OrcSplitRowRangeTest : public OrcReaderTest,
     }
   }
 
-  std::string fileName_;
+  std::string path_;
   std::unique_ptr<DwrfReader> reader_;
   RowTypePtr schema_;
   RowVectorPtr expected_;
@@ -684,17 +646,9 @@ class OrcSplitRowRangeTest : public OrcReaderTest,
 
 } // namespace
 
-INSTANTIATE_TEST_SUITE_P(
-    OrcSplitRowRangeTests,
-    OrcSplitRowRangeTest,
-    testing::Bool(),
-    [](const testing::TestParamInfo<bool>& info) {
-      return info.param ? "selective" : "nonSelective";
-    });
-
 // 5 stripes of 5,000, 5,000, 5,000, 5,000 and 1,000 rows, with a row index
 // stride of 1,000.
-TEST_P(OrcSplitRowRangeTest, withRowIndex) {
+TEST_F(OrcSplitRowRangeTest, withRowIndex) {
   open("TestOrcFile.columnProjection.orc");
   ASSERT_EQ(reader_->getFooter().stripesSize(), 5);
   ASSERT_EQ(reader_->getFooter().rowIndexStride(), 1'000);
@@ -716,7 +670,7 @@ TEST_P(OrcSplitRowRangeTest, withRowIndex) {
 }
 
 // 10 stripes of 5,000 rows and no row index.
-TEST_P(OrcSplitRowRangeTest, withoutRowIndex) {
+TEST_F(OrcSplitRowRangeTest, withoutRowIndex) {
   open("TestOrcFile.testWithoutIndex.orc");
   ASSERT_EQ(reader_->getFooter().stripesSize(), 10);
   ASSERT_EQ(reader_->getFooter().rowIndexStride(), 0);
@@ -729,10 +683,7 @@ TEST_P(OrcSplitRowRangeTest, withoutRowIndex) {
 
 // The low sample rates skip whole stripes, including the range's partial first
 // and last stripes.
-TEST_P(OrcSplitRowRangeTest, randomSampling) {
-  if (!GetParam()) {
-    GTEST_SKIP() << "Only the selective reader samples rows";
-  }
+TEST_F(OrcSplitRowRangeTest, randomSampling) {
   for (const auto& fileName :
        {"TestOrcFile.columnProjection.orc",
         "TestOrcFile.testWithoutIndex.orc"}) {
@@ -752,7 +703,7 @@ TEST_P(OrcSplitRowRangeTest, randomSampling) {
 }
 
 // One stripe of 32,768 strings with a row index stride of 4,096.
-TEST_P(OrcSplitRowRangeTest, oneStripe) {
+TEST_F(OrcSplitRowRangeTest, oneStripe) {
   open("TestStringDictionary.testRowIndex.orc");
   ASSERT_EQ(reader_->getFooter().stripesSize(), 1);
   verify({4'095, 2});

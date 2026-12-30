@@ -1613,7 +1613,9 @@ struct LevenshteinDistanceFunction {
         " the code points size of left is {}, code points size of right is {}",
         leftCodePointsSize,
         rightCodePointsSize);
-    if (leftCodePointsSize - rightCodePointsSize > threshold) {
+    // Compare as signed values so that a negative threshold returns -1.
+    if (static_cast<int64_t>(leftCodePointsSize - rightCodePointsSize) >
+        threshold) {
       result = -1;
       return;
     }

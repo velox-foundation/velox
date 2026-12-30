@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
+#include <gmock/gmock.h>
 #include <optional>
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
@@ -97,11 +99,64 @@ TEST_F(ArrayGetTest, getArrayItem) {
   // ANSI enabled: throws. get keeps returning NULL.
   queryCtx_->testingOverrideConfigUnsafe(
       {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
-  VELOX_ASSERT_THROW(
-      getArrayItem(-1), "Array subscript index cannot be negative");
-  VELOX_ASSERT_THROW(getArrayItem(3), "Array subscript index out of bounds");
+  VELOX_ASSERT_USER_THROW_CODE(
+      getArrayItem(-1),
+      spark_error_code::kInvalidArrayIndex,
+      "Array subscript index cannot be negative, Index: -1");
+  VELOX_ASSERT_USER_THROW_CODE(
+      getArrayItem(3),
+      spark_error_code::kInvalidArrayIndex,
+      "Array subscript index out of bounds, Index: 3 Array size: 3");
+  VELOX_ASSERT_USER_THROW_CODE(
+      (arrayGet<int32_t, int8_t>(arrayVector, 5, "get_array_item")),
+      spark_error_code::kInvalidArrayIndex,
+      "Array subscript index out of bounds, Index: 5 Array size: 3");
   EXPECT_EQ((arrayGet<int32_t, int64_t>(arrayVector, -1)), std::nullopt);
   EXPECT_EQ((arrayGet<int32_t, int64_t>(arrayVector, 3)), std::nullopt);
+
+  // Without error details, e.g. under TRY, no message or code is attached.
+  {
+    ScopedThreadSkipErrorDetails skipErrorDetails;
+    for (const auto index : {-1, 3}) {
+      EXPECT_THAT(
+          [&] { getArrayItem(index); },
+          ::testing::Throws<VeloxUserError>(::testing::AllOf(
+              ::testing::Property(
+                  &VeloxUserError::message, ::testing::IsEmpty()),
+              ::testing::Property(
+                  &VeloxUserError::errorCode,
+                  ::testing::Eq(error_code::kInvalidArgument)))))
+          << "index " << index;
+    }
+  }
+
+  // Non-constant index.
+  auto input = makeRowVector({
+      makeArrayVector<int32_t>({{1, 2, 3}, {1, 2}, {1}}),
+      makeFlatVector<int32_t>({0, 1, -2}),
+  });
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate("get_array_item(c0, c1)", input),
+      spark_error_code::kInvalidArrayIndex,
+      "Array subscript index cannot be negative, Index: -2");
+  assertEqualVectors(
+      makeNullableFlatVector<int32_t>({1, 2, std::nullopt}),
+      evaluate("try(get_array_item(c0, c1))", input));
+
+  // The error reports the array size of the failing row.
+  input = makeRowVector({
+      makeArrayVector<int32_t>({{1, 2, 3}, {1, 2}}),
+      makeFlatVector<int32_t>({0, 5}),
+  });
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate("get_array_item(c0, c1)", input),
+      spark_error_code::kInvalidArrayIndex,
+      "Array subscript index out of bounds, Index: 5 Array size: 2");
+
+  // TRY returns NULL for the failing rows.
+  assertEqualVectors(
+      makeNullableFlatVector<int32_t>({1, std::nullopt}),
+      evaluate("try(get_array_item(c0, c1))", input));
 }
 } // namespace
 } // namespace facebook::velox::functions::sparksql::test

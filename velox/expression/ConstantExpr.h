@@ -20,14 +20,15 @@
 namespace facebook::velox::exec {
 class ConstantExpr : public SpecialForm {
  public:
-  explicit ConstantExpr(VectorPtr value)
+  ConstantExpr(VectorPtr value, std::string tag)
       : SpecialForm(
             SpecialFormKind::kConstant,
             value->type(),
             std::vector<ExprPtr>(),
             "literal",
             !value->isNullAt(0) /* supportsFlatNoNullsFastPath */,
-            false /* trackCpuUsage */),
+            false /* trackCpuUsage */,
+            std::move(tag)),
         needToSetIsAscii_{value->type()->isVarchar()} {
     VELOX_CHECK_EQ(value->encoding(), VectorEncoding::Simple::CONSTANT);
     sharedConstantValue_ = std::move(value);

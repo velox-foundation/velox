@@ -24,27 +24,31 @@ class FieldReference : public SpecialForm {
   FieldReference(
       TypePtr type,
       const std::vector<ExprPtr>& inputs,
-      const std::string& field)
+      const std::string& field,
+      std::string tag)
       : SpecialForm(
             SpecialFormKind::kFieldAccess,
             std::move(type),
             inputs,
             field,
             inputs.empty() ? true : false,
-            false /* trackCpuUsage */),
+            false /* trackCpuUsage */,
+            std::move(tag)),
         field_(field) {}
 
   FieldReference(
       TypePtr type,
       const std::vector<ExprPtr>& inputs,
-      int32_t index)
+      int32_t index,
+      std::string tag)
       : SpecialForm(
             SpecialFormKind::kFieldAccess,
             std::move(type),
             inputs,
             inputs.at(0)->type()->asRow().nameOf(index),
             false, /* supportsFlatNoNullsFastPath */
-            false /* trackCpuUsage */),
+            false /* trackCpuUsage */,
+            std::move(tag)),
         field_(inputs.at(0)->type()->asRow().nameOf(index)),
         index_(index),
         isOrdinalReference_(true) {}

@@ -186,15 +186,12 @@ struct DateFormatFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
+      const std::vector<TypePtr>& inputTypes,
       const core::QueryConfig& config,
-      const arg_type<TimestampWithTimezone>* /*timestamp*/,
+      const arg_type<TimestampWithTimezone>* timestamp,
       const arg_type<Varchar>* formatString) {
+    initialize(inputTypes, config, timestamp, formatString, /*zone=*/nullptr);
     this->initializeTimeZoneSupport(config);
-    if (formatString != nullptr) {
-      setFormatter(*formatString);
-      isConstFormat_ = true;
-    }
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
@@ -202,13 +199,10 @@ struct DateFormatFunction : public TimestampWithTimezoneSupport<T> {
       const core::QueryConfig& /*config*/,
       const arg_type<TimestampWithTimezone>* /*timestamp*/,
       const arg_type<Varchar>* formatString,
-      const arg_type<Varchar>* zone) {
+      const arg_type<Varchar>* /*zone*/) {
     if (formatString != nullptr) {
       setFormatter(*formatString);
       isConstFormat_ = true;
-    }
-    if (zone != nullptr) {
-      zone_ = tz::locateZone(std::string_view(*zone));
     }
   }
 
@@ -234,11 +228,8 @@ struct DateFormatFunction : public TimestampWithTimezoneSupport<T> {
       out_type<Varchar>& result,
       const arg_type<TimestampWithTimezone>& timestampWithTimezone,
       const arg_type<Varchar>& formatString,
-      const arg_type<Varchar>& /*zone*/) {
-    if (!isConstFormat_) {
-      setFormatter(formatString);
-    }
-    format(unpackTimestampUtc(*timestampWithTimezone), zone_, result);
+      const arg_type<Varchar>& zone) {
+    call(result, this->toTimestamp(timestampWithTimezone, zone), formatString);
   }
 
  private:
@@ -266,8 +257,6 @@ struct DateFormatFunction : public TimestampWithTimezoneSupport<T> {
   std::shared_ptr<DateTimeFormatter> mysqlDateTime_;
   uint32_t maxResultSize_;
   bool isConstFormat_ = false;
-  // Constant zone argument, located once in initialize().
-  const tz::TimeZone* zone_{nullptr};
 };
 
 template <typename T>
@@ -406,15 +395,12 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
+      const std::vector<TypePtr>& inputTypes,
       const core::QueryConfig& config,
-      const arg_type<TimestampWithTimezone>* /*timestamp*/,
+      const arg_type<TimestampWithTimezone>* timestamp,
       const arg_type<Varchar>* formatString) {
+    initialize(inputTypes, config, timestamp, formatString, /*zone=*/nullptr);
     this->initializeTimeZoneSupport(config);
-    if (formatString != nullptr) {
-      setFormatter(*formatString);
-      isConstFormat_ = true;
-    }
   }
 
   FOLLY_ALWAYS_INLINE void call(
@@ -422,12 +408,10 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
       const arg_type<TimestampWithTimezone>& timestampWithTimezone,
       const arg_type<Varchar>& formatString) {
     ensureFormatter(formatString);
-
-    const auto timestamp = unpackTimestampUtc(*timestampWithTimezone);
-    const auto* timezonePtr = this->renderZone(timestampWithTimezone);
-
-    const auto maxResultSize = jodaDateTime_->maxResultSize(timezonePtr);
-    format(timestamp, timezonePtr, maxResultSize, result);
+    formatInZone(
+        *timestampWithTimezone,
+        this->renderZone(timestampWithTimezone),
+        result);
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
@@ -435,13 +419,10 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
       const core::QueryConfig& /*config*/,
       const arg_type<TimestampWithTimezone>* /*timestamp*/,
       const arg_type<Varchar>* formatString,
-      const arg_type<Varchar>* zone) {
+      const arg_type<Varchar>* /*zone*/) {
     if (formatString != nullptr) {
       setFormatter(*formatString);
       isConstFormat_ = true;
-    }
-    if (zone != nullptr) {
-      zone_ = tz::locateZone(std::string_view(*zone));
     }
   }
 
@@ -450,13 +431,9 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
       out_type<Varchar>& result,
       const arg_type<TimestampWithTimezone>& timestampWithTimezone,
       const arg_type<Varchar>& formatString,
-      const arg_type<Varchar>& /*zone*/) {
+      const arg_type<Varchar>& zone) {
     ensureFormatter(formatString);
-    format(
-        unpackTimestampUtc(*timestampWithTimezone),
-        zone_,
-        jodaDateTime_->maxResultSize(zone_),
-        result);
+    formatInZone(*timestampWithTimezone, this->renderZone(zone), result);
   }
 
  private:
@@ -488,12 +465,22 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
     result.resize(resultSize);
   }
 
+  // Formats the instant of 'timestampWithTimezone' as read in 'timeZone'.
+  void formatInZone(
+      int64_t timestampWithTimezone,
+      const tz::TimeZone* timeZone,
+      out_type<Varchar>& result) const {
+    format(
+        unpackTimestampUtc(timestampWithTimezone),
+        timeZone,
+        jodaDateTime_->maxResultSize(timeZone),
+        result);
+  }
+
   const tz::TimeZone* sessionTimeZone_ = nullptr;
   std::shared_ptr<DateTimeFormatter> jodaDateTime_;
   uint32_t maxResultSize_;
   bool isConstFormat_ = false;
-  // Constant zone argument, located once in initialize().
-  const tz::TimeZone* zone_{nullptr};
 };
 
 template <typename T>
@@ -658,6 +645,16 @@ struct ToISO8601Function : public TimestampWithTimezoneSupport<T> {
     const auto* timeZone = this->renderZone(timestampWithTimezone);
 
     toIso8601(timestamp, timeZone, result);
+  }
+
+  FOLLY_ALWAYS_INLINE void call(
+      out_type<Varchar>& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& zone) {
+    toIso8601(
+        unpackTimestampUtc(*timestampWithTimezone),
+        this->renderZone(zone),
+        result);
   }
 
  private:

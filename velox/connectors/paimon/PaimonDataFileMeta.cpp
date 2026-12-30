@@ -16,8 +16,24 @@
 #include "velox/connectors/paimon/PaimonDataFileMeta.h"
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/encode/Base64.h"
 
 namespace facebook::velox::connector::paimon {
+namespace {
+
+// Returns the bytes of 'obj' at 'key', which serialize() writes in Base64, or
+// nullopt if 'obj' has none.
+std::optional<std::string> createBytes(
+    const folly::dynamic& obj,
+    std::string_view key) {
+  const auto* value = obj.get_ptr(key);
+  if (value == nullptr || value->isNull()) {
+    return std::nullopt;
+  }
+  return encoding::Base64::decode(value->asString());
+}
+
+} // namespace
 
 // static
 std::string PaimonDataFile::typeString(Type type) {
@@ -69,10 +85,11 @@ PaimonDataFile::Source PaimonDataFile::sourceFromString(
 
 std::string PaimonDataFile::toString() const {
   return fmt::format(
-      "{{path={}, format={}, size={}, rows={}, level={}, type={}, source={}, "
-      "deletionFile={}}}",
+      "{{path={}, format={}, schemaId={}, size={}, rows={}, level={}, type={}, "
+      "source={}, deletionFile={}}}",
       path,
       fileFormat,
+      schemaId.has_value() ? std::to_string(*schemaId) : "none",
       size,
       rowCount,
       level,
@@ -85,11 +102,20 @@ folly::dynamic PaimonDataFile::serialize() const {
   folly::dynamic obj = folly::dynamic::object;
   obj["filePath"] = path;
   obj["fileFormat"] = dwio::common::FileFormatName::toName(fileFormat);
+  if (schemaId.has_value()) {
+    obj["schemaId"] = *schemaId;
+  }
   obj["fileSize"] = size;
   obj["rowCount"] = rowCount;
   obj["level"] = level;
   obj["minSequenceNumber"] = minSequenceNumber;
   obj["maxSequenceNumber"] = maxSequenceNumber;
+  if (minKey.has_value()) {
+    obj["minKey"] = encoding::Base64::encode(*minKey);
+  }
+  if (maxKey.has_value()) {
+    obj["maxKey"] = encoding::Base64::encode(*maxKey);
+  }
   if (deleteRowCount.has_value()) {
     obj["deleteRowCount"] = *deleteRowCount;
   }
@@ -113,11 +139,17 @@ PaimonDataFile PaimonDataFile::create(const folly::dynamic& obj) {
       dwio::common::FileFormat::UNKNOWN,
       "Unknown Paimon data file format: {}",
       formatName);
+  if (const auto* schemaId = obj.get_ptr("schemaId");
+      schemaId != nullptr && !schemaId->isNull()) {
+    file.schemaId = schemaId->asInt();
+  }
   file.size = static_cast<uint64_t>(obj["fileSize"].asInt());
   file.rowCount = static_cast<uint64_t>(obj["rowCount"].asInt());
   file.level = static_cast<int32_t>(obj["level"].asInt());
   file.minSequenceNumber = obj["minSequenceNumber"].asInt();
   file.maxSequenceNumber = obj["maxSequenceNumber"].asInt();
+  file.minKey = createBytes(obj, "minKey");
+  file.maxKey = createBytes(obj, "maxKey");
   if (const auto* deleteRowCount = obj.get_ptr("deleteRowCount");
       deleteRowCount != nullptr && !deleteRowCount->isNull()) {
     file.deleteRowCount = deleteRowCount->asInt();

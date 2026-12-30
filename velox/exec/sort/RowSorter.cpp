@@ -119,18 +119,20 @@ NormalizedKeyLayout makeLayout(
       compareFlags,
       config.maxNormalizedKeyBytes,
       config.maxStringPrefixLength,
-      maxStringLengths);
+      maxStringLengths,
+      config.packedPrefixEnabled);
 }
 
 // Compares the keys of two rows that the normalized keys of 'layout' do not
-// decide, starting at its 'firstTieBreakKey'.
+// decide, starting at 'firstKey'.
 FOLLY_ALWAYS_INLINE int compareTieBreakKeys(
     const RowContainer& data,
     const NormalizedKeyLayout& layout,
+    uint32_t firstKey,
     const char* leftRow,
     const char* rightRow) {
   int result = 0;
-  for (auto i = layout.firstTieBreakKey; i < layout.numKeys; ++i) {
+  for (auto i = firstKey; i < layout.numKeys; ++i) {
     result = data.compare(leftRow, rightRow, i, layout.compareFlags[i]);
     if (result != 0) {
       return result;
@@ -245,7 +247,6 @@ void RowSorter::sortNormalizedKeys(
     std::span<char*> rows,
     const folly::CancellationToken& cancellationToken) const {
   const auto numRows = rows.size();
-  const auto entrySize = layout.entrySize;
   const auto checkCancellation = [&](size_t row) {
     if (cancellationToken.canBeCancelled() &&
         row % CancellationChecker::kCheckInterval == 0 &&
@@ -269,15 +270,26 @@ void RowSorter::sortNormalizedKeys(
         buffer.entryAt(start));
   }
 
-  // Sort the entries. Unless the normalized keys hold all keys in full, entries
-  // that tie on them compare the remaining keys in the container. A sort that
-  // can be cancelled checks the token as it compares.
-  {
-    const auto swapBuffer = AlignedBuffer::allocate<char>(entrySize, pool_);
-    EntryQuickSort quickSort(entrySize, swapBuffer->asMutable<char>());
-    addThreadLocalRuntimeStat(
-        kNumPrefixSortKeys,
-        RuntimeCounter(layout.numNormalizedKeys, RuntimeCounter::Unit::kNone));
+  // Sort the entries, with the entry size known at compile time when there is
+  // an instance for it. Unless the normalized keys hold all keys in full,
+  // entries that tie on them compare the remaining keys in the container. A
+  // sort that can be cancelled checks the token as it compares.
+  addThreadLocalRuntimeStat(
+      kNumPrefixSortKeys,
+      RuntimeCounter(layout.numNormalizedKeys, RuntimeCounter::Unit::kNone));
+  const bool mayTie = layout.hasNonNormalizedKey ||
+      layout.firstTieBreakKey < layout.numNormalizedKeys;
+  withEntrySize(layout.entrySize, [&](auto fixedSize) {
+    constexpr uint32_t kEntrySize = decltype(fixedSize)::value;
+
+    // Only the run-time size swaps entries through a buffer.
+    BufferPtr swapBuffer;
+    if constexpr (kEntrySize == 0) {
+      swapBuffer = AlignedBuffer::allocate<char>(layout.entrySize, pool_);
+    }
+    BasicEntryQuickSort<kEntrySize> quickSort(
+        layout.entrySize,
+        swapBuffer != nullptr ? swapBuffer->asMutable<char>() : nullptr);
     const auto sortEntries = [&](const auto& compare) {
       if (!cancellationToken.canBeCancelled()) {
         quickSort.quickSort(buffer.begin(), buffer.end(), compare);
@@ -290,21 +302,42 @@ void RowSorter::sortNormalizedKeys(
             return compare(left, right);
           });
     };
-    if (layout.hasNonNormalizedKey ||
-        layout.firstTieBreakKey < layout.numNormalizedKeys) {
+    if (layout.hasCompleteKeysFooter) {
       sortEntries([&](char* left, char* right) {
-        if (const auto result = buffer.compareKeys(left, right)) {
+        // Every key encoding is self-delimiting, so entries that differ in
+        // payload bytes are already ordered before the trailing footer byte,
+        // and tied payloads have identical complete-keys counts. Thus the
+        // footer byte never changes the order of unmasked compareKeys().
+        if (const auto result = buffer.compareKeys<kEntrySize>(left, right)) {
+          return result;
+        }
+        const auto completeKeys = layout.completeKeysAt(left);
+        VELOX_DCHECK_LE(completeKeys, layout.numNormalizedKeys);
+        return compareTieBreakKeys(
+            *rowContainer_,
+            layout,
+            completeKeys,
+            buffer.rowAt(left),
+            buffer.rowAt(right));
+      });
+    } else if (mayTie) {
+      sortEntries([&](char* left, char* right) {
+        if (const auto result = buffer.compareKeys<kEntrySize>(left, right)) {
           return result;
         }
         return compareTieBreakKeys(
-            *rowContainer_, layout, buffer.rowAt(left), buffer.rowAt(right));
+            *rowContainer_,
+            layout,
+            layout.firstTieBreakKey,
+            buffer.rowAt(left),
+            buffer.rowAt(right));
       });
     } else {
       sortEntries([&](char* left, char* right) {
-        return buffer.compareKeys(left, right);
+        return buffer.compareKeys<kEntrySize>(left, right);
       });
     }
-  }
+  });
 
   // Write the row pointers back in entry order.
   for (size_t i = 0; i < numRows; ++i) {
@@ -315,7 +348,13 @@ void RowSorter::sortNormalizedKeys(
 
 uint64_t RowSorter::maxNormalizedKeysBytes(
     const NormalizedKeyLayout& layout) const {
-  return NormalizedKeyBuffer::requiredBytes(layout, rowContainer_->numRows()) +
+  // The entries, and the swap buffer of the run-time entry size.
+  const auto entriesBytes =
+      NormalizedKeyBuffer::requiredBytes(layout, rowContainer_->numRows());
+  if (hasCompileTimeEntrySize(layout.entrySize)) {
+    return entriesBytes;
+  }
+  return entriesBytes +
       pool_->preferredSize(
           checkedPlus<size_t>(layout.entrySize, AlignedBuffer::kPaddedSize)) +
       2 * pool_->alignment();

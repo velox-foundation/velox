@@ -16,13 +16,17 @@
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 
 #include <folly/Portability.h>
+#include <folly/lang/Bits.h>
 #include <cmath>
 #include <cstring>
 #include <limits>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/type/DecimalUtil.h"
+#include "velox/type/Variant.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -31,10 +35,6 @@ static_assert(
     folly::kIsLittleEndian,
     "Paimon BinaryRows are read and written on little-endian hosts only.");
 
-// Highest precision of a decimal that Paimon stores in a slot.
-constexpr int32_t kMaxCompactDecimalPrecision{18};
-// Highest precision of a timestamp that Paimon stores in a slot.
-constexpr int32_t kMaxCompactTimestampPrecision{3};
 // Size of the variable-length part of a decimal of higher precision.
 constexpr int32_t kDecimalSize{16};
 // Longest string or binary value that Paimon stores in a slot.
@@ -297,6 +297,131 @@ void PaimonBinaryWriter::writeNested(int32_t pos, std::string_view bytes) {
   writeVariableLength(pos, bytes);
 }
 
+void PaimonBinaryWriter::setNullField(
+    int32_t pos,
+    const Type& type,
+    int32_t timestampPrecision) {
+  if (type.isLongDecimal()) {
+    writeDecimal(pos, std::nullopt, getDecimalPrecisionScale(type).first);
+    return;
+  }
+  if (type.isTimestamp() &&
+      timestampPrecision > kMaxCompactTimestampPrecision) {
+    writeTimestamp(pos, std::nullopt, timestampPrecision);
+    return;
+  }
+  setNullAt(pos);
+}
+
+void PaimonBinaryWriter::writeField(
+    int32_t pos,
+    const DecodedVector& decoded,
+    vector_size_t row,
+    const Type& type,
+    int32_t timestampPrecision) {
+  if (decoded.isNullAt(row)) {
+    setNullField(pos, type, timestampPrecision);
+    return;
+  }
+  if (type.isDecimal()) {
+    const int128_t unscaled = type.isShortDecimal()
+        ? decoded.valueAt<int64_t>(row)
+        : decoded.valueAt<int128_t>(row);
+    writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
+    return;
+  }
+  switch (type.kind()) {
+    case TypeKind::BOOLEAN:
+      writeBoolean(pos, decoded.valueAt<bool>(row));
+      return;
+    case TypeKind::TINYINT:
+      writeByte(pos, decoded.valueAt<int8_t>(row));
+      return;
+    case TypeKind::SMALLINT:
+      writeShort(pos, decoded.valueAt<int16_t>(row));
+      return;
+    case TypeKind::INTEGER:
+      writeInt(pos, decoded.valueAt<int32_t>(row));
+      return;
+    case TypeKind::BIGINT:
+      writeLong(pos, decoded.valueAt<int64_t>(row));
+      return;
+    case TypeKind::REAL:
+      writeFloat(pos, decoded.valueAt<float>(row));
+      return;
+    case TypeKind::DOUBLE:
+      writeDouble(pos, decoded.valueAt<double>(row));
+      return;
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY: {
+      // An inline StringView holds its bytes.
+      const auto value = decoded.valueAt<StringView>(row);
+      writeBinary(pos, value);
+      return;
+    }
+    case TypeKind::TIMESTAMP:
+      writeTimestamp(pos, decoded.valueAt<Timestamp>(row), timestampPrecision);
+      return;
+    default:
+      VELOX_FAIL(
+          "Type of a Paimon BinaryRow field is not supported: {}",
+          type.toString());
+  }
+}
+
+void PaimonBinaryWriter::writeField(
+    int32_t pos,
+    const Variant& value,
+    const Type& type,
+    int32_t timestampPrecision) {
+  if (value.isNull()) {
+    setNullField(pos, type, timestampPrecision);
+    return;
+  }
+  if (type.isDecimal()) {
+    const int128_t unscaled = type.isShortDecimal() ? value.value<int64_t>()
+                                                    : value.value<int128_t>();
+    writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
+    return;
+  }
+  switch (type.kind()) {
+    case TypeKind::BOOLEAN:
+      writeBoolean(pos, value.value<bool>());
+      return;
+    case TypeKind::TINYINT:
+      writeByte(pos, value.value<int8_t>());
+      return;
+    case TypeKind::SMALLINT:
+      writeShort(pos, value.value<int16_t>());
+      return;
+    case TypeKind::INTEGER:
+      writeInt(pos, value.value<int32_t>());
+      return;
+    case TypeKind::BIGINT:
+      writeLong(pos, value.value<int64_t>());
+      return;
+    case TypeKind::REAL:
+      writeFloat(pos, value.value<float>());
+      return;
+    case TypeKind::DOUBLE:
+      writeDouble(pos, value.value<double>());
+      return;
+    case TypeKind::VARCHAR:
+      writeBinary(pos, value.value<TypeKind::VARCHAR>());
+      return;
+    case TypeKind::VARBINARY:
+      writeBinary(pos, value.value<TypeKind::VARBINARY>());
+      return;
+    case TypeKind::TIMESTAMP:
+      writeTimestamp(pos, value.value<Timestamp>(), timestampPrecision);
+      return;
+    default:
+      VELOX_FAIL(
+          "Type of a Paimon BinaryRow field is not supported: {}",
+          type.toString());
+  }
+}
+
 int32_t PaimonBinaryWriter::slotOffset(int32_t pos) const {
   VELOX_CHECK_GE(pos, 0);
   VELOX_CHECK_LT(pos, size_);
@@ -529,6 +654,34 @@ std::string_view PaimonBinaryReader::variableLength(
       offset,
       size);
   return bytes_.substr(offset, size);
+}
+
+std::string PaimonBinaryRow::serialize(
+    int32_t numFields,
+    std::string_view row) {
+  VELOX_CHECK_GE(numFields, 0);
+  const auto header = folly::Endian::big(numFields);
+  std::string serialized;
+  serialized.reserve(sizeof(header) + row.size());
+  serialized.append(reinterpret_cast<const char*>(&header), sizeof(header));
+  serialized.append(row);
+  return serialized;
+}
+
+std::string_view PaimonBinaryRow::deserialize(
+    std::string_view serialized,
+    int32_t numFields) {
+  int32_t header;
+  VELOX_USER_CHECK_GE(
+      serialized.size(),
+      sizeof(header),
+      "Serialized BinaryRow is too short for its number of fields.");
+  std::memcpy(&header, serialized.data(), sizeof(header));
+  VELOX_USER_CHECK_EQ(
+      folly::Endian::big(header),
+      numFields,
+      "Serialized BinaryRow must have the expected number of fields.");
+  return serialized.substr(sizeof(header));
 }
 
 } // namespace facebook::velox::connector::paimon
