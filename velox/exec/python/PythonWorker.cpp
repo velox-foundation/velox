@@ -478,7 +478,7 @@ PythonWorker::ProcessStats PythonWorker::processStats() {
     }
   }
   lastStats_.busyWallNanos = busyWallNanos;
-  lastStats_.residentMemoryBytes = 0;
+  lastStats_.privateMemoryBytes = 0;
   const auto pid = pid_.load();
   if (pid == 0) {
     return lastStats_;
@@ -491,7 +491,7 @@ PythonWorker::ProcessStats PythonWorker::processStats() {
   }
   std::string status;
   if (folly::readFile(fmt::format("/proc/{}/status", pid).c_str(), status)) {
-    lastStats_.residentMemoryBytes = statusBytes(status, "VmRSS:").value_or(0);
+    lastStats_.privateMemoryBytes = statusBytes(status, "RssAnon:").value_or(0);
     if (const auto peak = statusBytes(status, "VmHWM:")) {
       lastStats_.peakMemoryBytes = peak.value();
     }

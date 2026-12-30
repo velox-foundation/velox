@@ -24,7 +24,6 @@
 
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/TestValue.h"
-#include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/Task.h"
 
@@ -321,11 +320,6 @@ void PythonCall::initialize() {
   addRuntimeStat(
       PythonCallStatNames::kNumFunctions,
       RuntimeCounter(workerOptions_.functions.size()));
-  // Charges the worker's memory next to the operator's own allocations.
-  workerPool_ = pool()->parent()->addLeafChild(
-      fmt::format("{}.pythonWorker", pool()->name()),
-      /*threadSafe=*/true,
-      exec::MemoryReclaimer::create());
 }
 
 bool PythonCall::needsInput() const {
@@ -396,14 +390,14 @@ void PythonCall::accountForWorker() {
   common::testutil::TestValue::adjust(
       "facebook::velox::exec::PythonCall::accountForWorker", &stats);
   recordWorkerTime(stats);
-  // The worker's memory and the results buffered from it, which live outside
-  // any pool.
+  // The worker's private memory and the results buffered from it, which live
+  // outside any pool.
   const auto workerBytes =
-      folly::to<int64_t>(stats.residentMemoryBytes + worker_->bufferedBytes());
+      folly::to<int64_t>(stats.privateMemoryBytes + worker_->bufferedBytes());
   if (workerBytes > workerMemoryBytes_) {
-    workerPool_->reportExternalAllocation(workerBytes - workerMemoryBytes_);
+    pool()->reportExternalAllocation(workerBytes - workerMemoryBytes_);
   } else if (workerBytes < workerMemoryBytes_) {
-    workerPool_->reportExternalFree(workerMemoryBytes_ - workerBytes);
+    pool()->reportExternalFree(workerMemoryBytes_ - workerBytes);
   }
   workerMemoryBytes_ = workerBytes;
 }
@@ -509,10 +503,9 @@ void PythonCall::close() {
   pending_.clear();
   workerResults_ = nullptr;
   if (workerMemoryBytes_ > 0) {
-    workerPool_->reportExternalFree(workerMemoryBytes_);
+    pool()->reportExternalFree(workerMemoryBytes_);
     workerMemoryBytes_ = 0;
   }
-  workerPool_.reset();
   Operator::close();
 }
 

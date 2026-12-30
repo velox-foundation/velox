@@ -100,7 +100,7 @@ class PythonWorker {
     uint64_t functionWallNanos{0};
   };
 
-  /// CPU time, busy time and resident memory of the worker process.
+  /// CPU time, busy time and memory of the worker process.
   struct ProcessStats {
     /// User and system CPU time.
     uint64_t cpuNanos{0};
@@ -113,8 +113,11 @@ class PythonWorker {
     /// Peak resident memory.
     uint64_t peakMemoryBytes{0};
 
-    /// Current resident memory. Zero when no worker process is running.
-    uint64_t residentMemoryBytes{0};
+    /// Current private memory: the resident anonymous pages, which are the
+    /// worker's own. Leaves out file pages, such as the interpreter's code
+    /// and libraries, of which the workers of an environment share one copy.
+    /// Zero when no worker process is running.
+    uint64_t privateMemoryBytes{0};
   };
 
   /// Starts the worker in the background and returns without waiting.

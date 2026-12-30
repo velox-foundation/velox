@@ -114,9 +114,7 @@ class PythonCall : public Operator {
   // The worker's CPU and busy time added to 'backgroundTiming' so far.
   uint64_t recordedWorkerCpuNanos_{0};
   uint64_t recordedWorkerWallNanos_{0};
-  // Tracks memory outside the operator's own allocations.
-  std::shared_ptr<memory::MemoryPool> workerPool_;
-  // The outstanding external-memory charge in 'workerPool_'.
+  // The outstanding external-memory charge in the operator's pool.
   int64_t workerMemoryBytes_{0};
 };
 

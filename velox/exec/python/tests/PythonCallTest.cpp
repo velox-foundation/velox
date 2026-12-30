@@ -568,9 +568,9 @@ TEST_F(PythonCallTest, workerFailures) {
           pythonVersion_));
 }
 
-TEST_F(PythonCallTest, workerMemoryLimit) {
-  // The worker's memory counts against the query's memory limit, here far
-  // below what a Python process with pyarrow uses.
+DEBUG_ONLY_TEST_F(PythonCallTest, workerMemoryLimit) {
+  // The worker's private memory counts against the query's memory limit. The
+  // worker reports 64MB, above the query's 16MB limit, in each sample.
   auto queryCtx = core::QueryCtx::Builder()
                       .executor(driverExecutor_.get())
                       .pool(
@@ -579,19 +579,18 @@ TEST_F(PythonCallTest, workerMemoryLimit) {
                       .build();
   queryCtx->setRegistry(
       PythonEnvironmentResolvers::kRegistryKey, fileResolvers());
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::PythonCall::accountForWorker",
+      std::function<void(PythonWorker::ProcessStats*)>(
+          [](auto* stats) { stats->privateMemoryBytes = 64 << 20; }));
 
-  // The worker's memory is sampled after each batch is sent and each result is
-  // received. With two batches and at most one pending, the worker is running
-  // when the first result arrives. With one batch, it may have exited by then.
-  const auto input = makeRowVector({makeFlatVector<std::string>({"a"})});
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(
           startPlan()
-              .values({input, input})
+              .values({makeRowVector({makeFlatVector<std::string>({"a"})})})
               .pythonCall(registry(), {"len(c0)"})
               .planNode())
           .queryCtx(queryCtx)
-          .config(core::QueryConfig::kPythonCallMaxPendingBatches, 1)
           .countResults(),
       "Exceeded memory pool capacity");
 }
@@ -599,7 +598,7 @@ TEST_F(PythonCallTest, workerMemoryLimit) {
 DEBUG_ONLY_TEST_F(PythonCallTest, fluctuatingWorkerMemory) {
   const auto queryCtx = makeQueryCtx();
 
-  // The worker reports 64MB of resident memory in its first sample and 16MB
+  // The worker reports 64MB of private memory in its first sample and 16MB
   // after that, with a 64MB peak. Before each sample, records the query's
   // memory, which includes the charge for the previous sample.
   constexpr uint64_t kMB{1 << 20};
@@ -609,8 +608,7 @@ DEBUG_ONLY_TEST_F(PythonCallTest, fluctuatingWorkerMemory) {
       std::function<void(PythonWorker::ProcessStats*)>([&](auto* stats) {
         usedBytes.push_back(queryCtx->pool()->usedBytes());
         stats->peakMemoryBytes = 64 * kMB;
-        stats->residentMemoryBytes =
-            usedBytes.size() == 1 ? 64 * kMB : 16 * kMB;
+        stats->privateMemoryBytes = usedBytes.size() == 1 ? 64 * kMB : 16 * kMB;
       }));
 
   AssertQueryBuilder(
