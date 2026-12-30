@@ -104,7 +104,7 @@ AbfsWriteFile::AbfsWriteFile(
 
 AbfsWriteFile::~AbfsWriteFile() {}
 
-void AbfsWriteFile::close() {
+void AbfsWriteFile::close(bool /*seal*/) {
   impl_->close();
 }
 

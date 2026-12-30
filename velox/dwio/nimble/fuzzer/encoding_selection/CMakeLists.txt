@@ -61,8 +61,10 @@ target_link_libraries(
   nimble_velox_hybrid_flat_map
   nimble_velox_selective
   nimble_writer
+  nimble_writer_resume
   velox_file_connector
   velox_memory
+  velox_test_util
   velox_vector_fuzzer
   gflags::gflags
   glog::glog
@@ -71,7 +73,11 @@ target_link_libraries(
 
 # Each of these defines its own main() through folly::Init, so they link gtest
 # without gtest_main.
-add_executable(nimble_writer_fuzzer_test NimbleWriterFuzzerTest.cpp)
+add_executable(
+  nimble_writer_fuzzer_test
+  NimbleWriterFuzzerRunnerTest.cpp
+  NimbleWriterFuzzerTest.cpp
+)
 
 target_link_libraries(
   nimble_writer_fuzzer_test

@@ -40,8 +40,8 @@ class GcsWriteFile : public WriteFile {
   /// Flushs the data.
   void flush() override;
 
-  /// Closes the file.
-  void close() override;
+  /// Closes the file. This backend ignores the seal flag.
+  void close(bool seal = true) override;
 
   /// Gets the file size.
   uint64_t size() const override;

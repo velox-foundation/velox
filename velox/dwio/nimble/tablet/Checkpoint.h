@@ -15,11 +15,15 @@
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/tablet/MetadataBuffer.h"
 
 namespace facebook::nimble {
@@ -76,6 +80,29 @@ class Checkpoint {
     MetadataSection state;
   };
 
+  /// Describes the completed stripe groups of an existing tablet, for
+  /// TabletWriter::restore(). Resume builds it from the sections a reader
+  /// already consumes, not from the checkpoint section.
+  struct State {
+    /// Records the number of rows in each existing stripe.
+    std::vector<uint32_t> stripeRowCounts;
+
+    /// Records each stripe's absolute byte offset in the existing file.
+    std::vector<uint64_t> stripeOffsets;
+
+    /// Records each stripe's physical byte span, including stream trailers.
+    std::vector<uint32_t> stripeSizes;
+
+    /// Maps each stripe to its completed stripe group.
+    std::vector<uint32_t> stripeGroupIndices;
+
+    /// Locates the completed stripe groups without copying their metadata.
+    std::vector<MetadataSection> stripeGroups;
+
+    /// Holds a checksum already fed every byte of the existing file.
+    std::unique_ptr<Checksum> checksum;
+  };
+
   /// Returns the format version of the checkpoint that was read.
   uint32_t version() const {
     return version_;
@@ -98,9 +125,28 @@ class Checkpoint {
     return dictionarySpills_;
   }
 
-  /// Deserializes the `columnar.checkpoint` optional section. Throws when the
-  /// section fails flatbuffers verification, or when it was written by a
-  /// newer format version than this build knows.
+  /// Returns the accumulators of the whole-file checksum, or std::nullopt if
+  /// the checkpoint has none. See Checksum::accumulators().
+  const std::optional<std::array<uint64_t, 8>>& checksumAccumulators() const {
+    return checksumAccumulators_;
+  }
+
+  /// Returns the number of bytes at the start of the file that
+  /// checksumAccumulators() cover.
+  uint64_t checksumAccumulatedSize() const {
+    return checksumAccumulatedSize_;
+  }
+
+  /// Serializes a checkpoint with 'nextStreamOffset', the progress of the
+  /// whole-file checksum, and no spills.
+  static std::string serialize(
+      uint32_t nextStreamOffset,
+      const std::array<uint64_t, 8>& checksumAccumulators,
+      uint64_t checksumAccumulatedSize);
+
+  /// Deserializes the `columnar.checkpoint` section. Throws CORRUPTED_FILE if
+  /// it is corrupt or has no version, and NOT_SUPPORTED if its version is
+  /// newer than this build supports.
   static Checkpoint deserialize(std::string_view data);
 
  private:
@@ -110,6 +156,8 @@ class Checkpoint {
   std::vector<IndexSpill> indexSpills_;
   uint32_t nextStreamOffset_{0};
   std::vector<DictionarySpill> dictionarySpills_;
+  std::optional<std::array<uint64_t, 8>> checksumAccumulators_;
+  uint64_t checksumAccumulatedSize_{0};
 };
 
 } // namespace facebook::nimble

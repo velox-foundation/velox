@@ -443,6 +443,68 @@ TEST(FilePropertiesTest, zeroBytesRequireNoFeatures) {
   }
 }
 
+TEST(FilePropertiesTest, equality) {
+  const auto makeProperties =
+      [](bool compactRowCountEncoding,
+         std::vector<std::string> omittedColumns,
+         StreamTrailerLayout streamTrailerLayout,
+         bool hasTopLevelNulls,
+         std::vector<RequiredFeature> requiredFeatures) {
+        const bool storageOmitted = !omittedColumns.empty();
+        return FileProperties{
+            compactRowCountEncoding,
+            storageOmitted,
+            std::move(omittedColumns),
+            std::move(streamTrailerLayout),
+            hasTopLevelNulls,
+            std::move(requiredFeatures)};
+      };
+  const auto properties = makeProperties(
+      /*compactRowCountEncoding=*/true,
+      /*omittedColumns=*/{"key"},
+      StreamTrailerLayout::defaultLayout(),
+      /*hasTopLevelNulls=*/true,
+      /*requiredFeatures=*/{});
+  EXPECT_EQ(
+      properties,
+      makeProperties(
+          true, {"key"}, StreamTrailerLayout::defaultLayout(), true, {}));
+
+  // Every property takes part.
+  EXPECT_NE(
+      properties,
+      makeProperties(
+          false, {"key"}, StreamTrailerLayout::defaultLayout(), true, {}));
+  EXPECT_NE(
+      properties,
+      makeProperties(true, {}, StreamTrailerLayout::defaultLayout(), true, {}));
+  EXPECT_NE(
+      properties,
+      makeProperties(
+          true, {"other"}, StreamTrailerLayout::defaultLayout(), true, {}));
+  EXPECT_NE(properties, makeProperties(true, {"key"}, {}, true, {}));
+  EXPECT_NE(
+      properties,
+      makeProperties(
+          true, {"key"}, StreamTrailerLayout::defaultLayout(), false, {}));
+  EXPECT_NE(
+      properties,
+      makeProperties(
+          true,
+          {"key"},
+          StreamTrailerLayout::defaultLayout(),
+          true,
+          {static_cast<RequiredFeature>(1)}));
+}
+
+TEST(FilePropertiesTest, streamTrailerLayoutEquality) {
+  EXPECT_EQ(
+      StreamTrailerLayout::defaultLayout(),
+      StreamTrailerLayout::defaultLayout());
+  EXPECT_EQ(StreamTrailerLayout{}, StreamTrailerLayout{});
+  EXPECT_NE(StreamTrailerLayout::defaultLayout(), StreamTrailerLayout{});
+}
+
 // Every RequiredFeature ever assigned, by enumerator name and in bit order.
 // Files on disk depend on these numbers: append only; never change or remove an
 // entry.

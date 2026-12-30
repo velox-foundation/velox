@@ -52,7 +52,7 @@ HdfsWriteFile::~HdfsWriteFile() {
   }
 }
 
-void HdfsWriteFile::close() {
+void HdfsWriteFile::close(bool /*seal*/) {
   int success = driver_->CloseFile(hdfsClient_, hdfsFile_);
   common::testutil::TestValue::adjust(
       "facebook::velox::connectors::hive::HdfsWriteFile::close", &success);

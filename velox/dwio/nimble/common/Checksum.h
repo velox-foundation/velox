@@ -17,6 +17,7 @@
 
 #include "velox/dwio/nimble/common/Types.h"
 
+#include <array>
 #include <memory>
 #include <string>
 
@@ -48,6 +49,25 @@ class Checksum {
   /// The narrowing is persisted on disk, so an implementation must never
   /// change it once files exist.
   virtual uint32_t getChecksum32(bool reset = false) = 0;
+
+  /// Returns the running state that update() builds: the 8 XXH3
+  /// accumulators, which every 64-byte stripe of input updates. With
+  /// accumulatedSize(), they let setAccumulators() continue this checksum in
+  /// another instance, such as a writer that reopens a file.
+  virtual std::array<uint64_t, 8> accumulators() const = 0;
+
+  /// Returns the number of bytes folded into accumulators(). It is a multiple
+  /// of 64. The bytes fed after them, at most 256, are still buffered.
+  virtual uint64_t accumulatedSize() const = 0;
+
+  /// Restores the state that accumulators() and accumulatedSize() returned,
+  /// without the buffered bytes. Feed every byte from 'accumulatedSize' on to
+  /// update() again. Feed at least 64 bytes before reading the checksum,
+  /// which takes its last 64 bytes from the buffer. Throws CORRUPTED_FILE if
+  /// 'accumulatedSize' is not a multiple of 64.
+  virtual void setAccumulators(
+      const std::array<uint64_t, 8>& accumulators,
+      uint64_t accumulatedSize) = 0;
 
   /// Returns the checksum of `data` alone, independent of anything previously
   /// accumulated. Discards accumulated state.

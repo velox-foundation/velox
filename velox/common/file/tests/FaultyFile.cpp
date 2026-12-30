@@ -138,8 +138,8 @@ std::unordered_map<std::string, std::string> FaultyWriteFile::getAttributes()
   return delegatedFile_->getAttributes();
 }
 
-void FaultyWriteFile::close() {
-  delegatedFile_->close();
+void FaultyWriteFile::close(bool seal) {
+  delegatedFile_->close(seal);
 }
 
 uint64_t FaultyWriteFile::size() const {

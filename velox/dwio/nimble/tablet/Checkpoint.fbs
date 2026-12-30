@@ -88,11 +88,23 @@ table Checkpoint {
   /// and never used would be missing, since hasUsedDictionary() drops those
   /// from the catalog. Getting that derivation wrong collides stream ids,
   /// which reads back clean and returns wrong data.
+  /// Recorded before close() adds placeholder children for empty flat maps.
+  /// Their stream offsets are at or above this value.
   next_stream_offset:uint32;
 
   /// Partially built file-scope shared dictionaries. Finalization converts
   /// them into the serving-ready `columnar.dictionaries` catalog.
   dictionary_spills:[DictionarySpill];
+
+  /// The 8 XXH3 accumulators of the whole-file checksum, saved right after
+  /// the last stripe group, before the first tail section. A resumed writer
+  /// restores the checksum from them and rehashes only the bytes from
+  /// checksum_accumulated_size on.
+  checksum_accumulators:[uint64];
+
+  /// Number of bytes at the start of the file that checksum_accumulators
+  /// cover. A multiple of 64.
+  checksum_accumulated_size:uint64;
 }
 
 root_type Checkpoint;

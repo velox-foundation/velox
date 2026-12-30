@@ -258,8 +258,9 @@ class WriteFile {
     VELOX_NYI("{} is not implemented", __FUNCTION__);
   }
 
-  /// Closes the file. Any cleanup (disk flush, etc.) will be done here.
-  virtual void close() = 0;
+  /// Closes the file and seals it by default. Pass false only on backends
+  /// that support reopening the file for append.
+  virtual void close(bool seal = true) = 0;
 
   /// Current file size, i.e. the sum of all previous Appends.  No flush should
   /// be needed to get the exact size written, and this should be able to be
@@ -347,7 +348,7 @@ class InMemoryWriteFile final : public WriteFile {
   void append(std::string_view data) final;
   void append(std::unique_ptr<folly::IOBuf> data) final;
   void flush() final {}
-  void close() final {}
+  void close(bool /*seal*/ = true) final {}
   uint64_t size() const final;
 
  private:

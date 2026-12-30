@@ -65,8 +65,8 @@ class S3WriteFile : public WriteFile {
   /// No-op. Append handles the flush.
   void flush() override;
 
-  /// Close the file. Any cleanup (disk flush, etc.) will be done here.
-  void close() override;
+  /// Closes the file. This backend ignores the seal flag.
+  void close(bool seal = true) override;
 
   /// Current file size, i.e. the sum of all previous Appends.
   uint64_t size() const override;

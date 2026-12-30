@@ -292,7 +292,7 @@ void S3WriteFile::flush() {
   impl_->flush();
 }
 
-void S3WriteFile::close() {
+void S3WriteFile::close(bool /*seal*/) {
   impl_->close();
 }
 
