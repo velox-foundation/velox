@@ -22,6 +22,8 @@
 #include <string_view>
 #include <vector>
 
+#include "velox/buffer/Buffer.h"
+#include "velox/common/memory/MemoryPool.h"
 #include "velox/dwio/nimble/index/ClusterIndexFactory.h"
 
 namespace facebook::nimble::index {
@@ -36,6 +38,11 @@ namespace facebook::nimble::index {
 /// that format.
 ///
 /// For the levels [7, 1] of widths [4, 1], Nimble's key is 00 00000007 00 01.
+/// Nimble's key of a string level is a zero null indicator and then the string
+/// as Velox's key encoding stores it, which velox::serializer::KeyString
+/// defines: the bytes of the string with each 00 and 01 byte escaped as 01
+/// followed by the byte, and a 00 terminator. For the levels [7, "a"], it is
+/// 00 00000007 00 61 00.
 class TrieKeyCodec {
  public:
   virtual ~TrieKeyCodec() = default;
@@ -89,6 +96,50 @@ class TrieKeyCodec {
       std::string_view target,
       std::span<const uint8_t> levelWidths,
       std::span<uint64_t> levels) const = 0;
+
+  /// Returns the size of the key of 'levels' and 'strings', whose widths are
+  /// 'levelWidths'. A level of width TrieKeyFormat::kStringLevelWidth is a
+  /// string level, the level of a VARCHAR or VARBINARY key column, whose value
+  /// is a string rather than an integer. 'strings' holds one entry per level:
+  /// the value of each string level, and nothing that is read at an integral
+  /// level, whose value is in 'levels'.
+  ///
+  /// Keys with string levels go through this overload and those below with
+  /// 'strings'. A codec that does not override them throws for such keys.
+  virtual size_t keySize(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const uint8_t> levelWidths) const;
+
+  /// Writes the key of 'levels' and 'strings', as for keySize() above, to the
+  /// keySize(levels, strings, levelWidths) bytes at 'key'.
+  virtual void encodeKey(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const uint8_t> levelWidths,
+      char* key) const;
+
+  /// Returns the key of 'levels' and 'strings', as for keySize() above.
+  std::string encodeKey(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const uint8_t> levelWidths) const;
+
+  /// Stores in 'levels' and 'strings' the levels of 'target', the key of a
+  /// seek, among keys whose levels are 'levelWidths' bytes wide, and returns
+  /// what parseKey() without 'strings' returns. Stores the value of each
+  /// string level in 'strings', which holds one entry per level, and leaves
+  /// the entries of integral levels and the 'levels' of string levels
+  /// unspecified. The strings point into 'target', or into 'buffer' when
+  /// 'target' does not hold their bytes as they are. 'buffer' is allocated from
+  /// 'pool' when a string needs it and it is null or too small.
+  virtual bool parseKey(
+      std::string_view target,
+      std::span<const uint8_t> levelWidths,
+      velox::memory::MemoryPool* pool,
+      std::span<uint64_t> levels,
+      std::span<std::string_view> strings,
+      velox::BufferPtr& buffer) const;
 
   /// Returns the order of the keys, or null when they sort bytewise. The
   /// comparator lives as long as the codec.

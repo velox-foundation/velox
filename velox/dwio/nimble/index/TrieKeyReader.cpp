@@ -247,6 +247,53 @@ std::unique_ptr<KeySequence> createKeySequence(
       createKeyView<uint64_t>(pool, data, expectedRows, cacheEncodingView));
 }
 
+// The strings of one string level, run after run, where the strings of a run
+// ascend bytewise. Its view always keeps the lookup structures of
+// Encoding::Options::cacheEncodingView, such as the offset of each string, as a
+// seek reads several strings of a run.
+class StringSequence {
+ public:
+  // Opens the sequence 'data', which must hold 'expectedRows' strings.
+  StringSequence(
+      std::string_view data,
+      uint32_t expectedRows,
+      velox::memory::MemoryPool* pool)
+      : view_{createKeyView<std::string_view>(
+            *velox::checkedNotNull(pool),
+            data,
+            expectedRows,
+            /*cacheEncodingView=*/true)} {}
+
+  EncodingType encodingType() const {
+    return view_->encodingType();
+  }
+
+  uint32_t rowCount() const {
+    return view_->rowCount();
+  }
+
+  std::string_view at(uint32_t index) const {
+    return view_->readAt(index);
+  }
+
+  // Stores in 'strings' as many strings of the level from 'begin'.
+  void read(uint32_t begin, std::span<std::string_view> strings) const {
+    view_->read(begin, static_cast<uint32_t>(strings.size()), strings.data());
+  }
+
+  // Returns the index of the first string of the run [begin, end) that is at
+  // least 'value', or 'end', and whether that string is 'value'.
+  std::pair<uint32_t, bool>
+  find(uint32_t begin, uint32_t end, std::string_view value) const {
+    std::string_view found;
+    const auto index = view_->lowerBound(begin, end, value, found);
+    return {index, index < end && found == value};
+  }
+
+ private:
+  const std::unique_ptr<TypedEncodingView<std::string_view>> view_;
+};
+
 // Child offsets of one level: decoded values for a short sequence, the encoded
 // sequence otherwise, or the identity when none are stored, as for the leaf row
 // offsets of distinct keys. Opening a chunk validates decoded offsets in full,
@@ -432,10 +479,14 @@ void TrieKeyReader::readLevelWidths(const char*& position, const char* end) {
   levelWidths_.reserve(numLevels_);
   for (uint32_t level = 0; level < numLevels_; ++level) {
     const auto width = encoding::read<uint8_t>(position);
-    NIMBLE_CHECK_FILE(
-        TrieKeyFormat::isSupportedKeyValueBytes(width),
-        "Unsupported TrieKeyReader key value width: {}.",
-        width);
+    if (TrieKeyFormat::isStringLevel(width)) {
+      hasStringLevels_ = true;
+    } else {
+      NIMBLE_CHECK_FILE(
+          TrieKeyFormat::isSupportedKeyValueBytes(width),
+          "Unsupported TrieKeyReader key value width: {}.",
+          width);
+    }
     levelWidths_.push_back(width);
   }
 }
@@ -452,7 +503,10 @@ void TrieKeyReader::readSequences(
   NIMBLE_CHECK_EQ(levelCounts.size(), numLevels_);
   auto& memoryPool = *velox::checkedNotNull(pool);
   childOffsets_.resize(numLevels_);
-  levelSequences_.reserve(numLevels_);
+  levelSequences_.resize(numLevels_);
+  if (hasStringLevels_) {
+    levelStrings_.resize(numLevels_);
+  }
   for (uint32_t level = 0; level < numLevels_; ++level) {
     if (level > 0) {
       childOffsets_.at(level - 1) = detail::readEncodedOffsets(
@@ -464,13 +518,18 @@ void TrieKeyReader::readSequences(
           memoryPool,
           cacheEncodingViews);
     }
-    levelSequences_.push_back(
-        detail::createKeySequence(
-            memoryPool,
-            readSizedSequence(position, end),
-            levelCounts[level],
-            levelWidths_.at(level),
-            cacheEncodingViews));
+    const auto sequence = readSizedSequence(position, end);
+    if (isStringLevel(level)) {
+      levelStrings_.at(level) = std::make_unique<detail::StringSequence>(
+          sequence, levelCounts[level], pool);
+      continue;
+    }
+    levelSequences_.at(level) = detail::createKeySequence(
+        memoryPool,
+        sequence,
+        levelCounts[level],
+        levelWidths_.at(level),
+        cacheEncodingViews);
   }
   if (rowCount_ > levelCounts.back()) {
     childOffsets_.back() = detail::readEncodedOffsets(
@@ -489,8 +548,8 @@ TrieKeyReader::TrieKeyReader(
     bool cacheEncodingViews,
     std::shared_ptr<const TrieKeyCodec> keyCodec,
     velox::memory::MemoryPool* pool)
-    : keyCodec_{velox::checkedNotNull(std::move(keyCodec))} {
-  NIMBLE_CHECK_NOT_NULL(pool);
+    : keyCodec_{velox::checkedNotNull(std::move(keyCodec))},
+      pool_{velox::checkedNotNull(pool)} {
   NIMBLE_CHECK_FILE_GE(
       encodedData.size(),
       TrieKeyFormat::kHeaderSize,
@@ -528,7 +587,7 @@ TrieKeyReader::TrieKeyReader(
       levelCounts.back(),
       "TrieKeyReader has fewer rows than distinct keys.");
 
-  readSequences(position, end, levelCounts, pool, cacheEncodingViews);
+  readSequences(position, end, levelCounts, pool_, cacheEncodingViews);
   NIMBLE_CHECK_FILE_EQ(
       remainingBytes(position, end),
       0,
@@ -537,33 +596,58 @@ TrieKeyReader::TrieKeyReader(
 
 EncodingType TrieKeyReader::testingValuesEncodingType(uint32_t level) const {
   NIMBLE_CHECK_LT(level, numLevels_, "Level is out of range.");
-  return levelSequences_.at(level)->encodingType();
+  return isStringLevel(level) ? levelStrings_[level]->encodingType()
+                              : levelSequences_[level]->encodingType();
+}
+
+bool TrieKeyReader::isStringLevel(uint32_t level) const {
+  return TrieKeyFormat::isStringLevel(levelWidths_[level]);
+}
+
+uint32_t TrieKeyReader::numLevelValues(uint32_t level) const {
+  return isStringLevel(level) ? levelStrings_[level]->rowCount()
+                              : levelSequences_[level]->rowCount();
+}
+
+std::pair<uint32_t, bool> TrieKeyReader::findInRun(
+    uint32_t level,
+    uint32_t runBegin,
+    uint32_t runEnd,
+    std::span<const uint64_t> levels,
+    std::span<const std::string_view> strings) const {
+  if (isStringLevel(level)) {
+    return levelStrings_[level]->find(runBegin, runEnd, strings[level]);
+  }
+  uint64_t found;
+  const auto index = levelSequences_[level]->lowerBound(
+      runBegin, runEnd, levels[level], found);
+  return {index, index < runEnd && found == levels[level]};
 }
 
 std::pair<uint32_t, uint32_t> TrieKeyReader::seekBounds(
-    std::span<const uint64_t> target) const {
+    std::span<const uint64_t> levels,
+    std::span<const std::string_view> strings) const {
   uint32_t parentIndex{0};
   for (uint32_t level = 0; level < numLevels_; ++level) {
-    const auto& sequence = *levelSequences_.at(level);
+    const auto numValues = numLevelValues(level);
     const auto runBegin =
         level == 0 ? 0 : childOffsets_.at(level - 1).at(parentIndex);
     const auto runEnd = level == 0
-        ? sequence.rowCount()
+        ? numValues
         : childOffsets_.at(level - 1).at(parentIndex + 1);
     NIMBLE_CHECK_FILE_LT(
         runBegin, runEnd, "TrieKeyReader child offsets do not increase.");
     NIMBLE_CHECK_FILE_LE(
         runEnd,
-        sequence.rowCount(),
+        numValues,
         "TrieKeyReader child offset exceeds the next level.");
-    uint64_t found;
-    const auto componentIndex =
-        sequence.lowerBound(runBegin, runEnd, target[level], found);
-    if (componentIndex == runEnd || found != target[level]) {
-      const auto row = startRowOfSubtree(level, componentIndex);
+    const auto [index, exact] =
+        findInRun(level, runBegin, runEnd, levels, strings);
+    if (!exact) {
+      const auto row = startRowOfSubtree(level, index);
       return {row, row};
     }
-    parentIndex = componentIndex;
+    parentIndex = index;
   }
   // Sorted input makes duplicate keys contiguous. The leaf row offsets store
   // one start row per distinct key plus a rowCount sentinel, so adjacent
@@ -574,16 +658,21 @@ std::pair<uint32_t, uint32_t> TrieKeyReader::seekBounds(
       childOffsets_.back().at(parentIndex + 1)};
 }
 
-void TrieKeyReader::levelsAt(uint32_t row, std::span<uint64_t> levels) const {
+void TrieKeyReader::levelsAt(
+    uint32_t row,
+    std::span<uint64_t> levels,
+    std::span<std::string_view> strings) const {
   NIMBLE_CHECK_LT(row, rowCount_);
   NIMBLE_CHECK_EQ(levels.size(), numLevels_);
-  auto componentIndex = childOffsets_.back().containingRange(row);
-  for (uint32_t level = numLevels_; level-- > 1;) {
-    levels[level] = levelSequences_.at(level)->valueAt(componentIndex);
-    componentIndex =
-        childOffsets_.at(level - 1).containingRange(componentIndex);
+  auto componentIndex = row;
+  for (uint32_t level = numLevels_; level-- > 0;) {
+    componentIndex = childOffsets_.at(level).containingRange(componentIndex);
+    if (isStringLevel(level)) {
+      strings[level] = levelStrings_[level]->at(componentIndex);
+    } else {
+      levels[level] = levelSequences_[level]->valueAt(componentIndex);
+    }
   }
-  levels[0] = levelSequences_.at(0)->valueAt(componentIndex);
 }
 
 uint32_t TrieKeyReader::startRowOfSubtree(
@@ -605,6 +694,23 @@ namespace {
 std::span<uint64_t> levelScratch(uint32_t numRows, uint32_t numLevels) {
   thread_local std::vector<uint64_t> levels;
   return growScratch(levels, static_cast<size_t>(numRows) * numLevels);
+}
+
+// Returns room for the strings of the levels of 'numRows' rows of 'numLevels'
+// levels, which point into the chunk, its views or a seek target, per thread
+// like levelScratch().
+std::span<std::string_view> stringScratch(
+    uint32_t numRows,
+    uint32_t numLevels) {
+  thread_local std::vector<std::string_view> strings;
+  return growScratch(strings, static_cast<size_t>(numRows) * numLevels);
+}
+
+// Returns room for the key sizes of 'numRows' rows, per thread like
+// levelScratch().
+std::span<size_t> keySizeScratch(uint32_t numRows) {
+  thread_local std::vector<size_t> keySizes;
+  return growScratch(keySizes, numRows);
 }
 
 // The values of one level that the rows of a batch span, from the value that
@@ -661,40 +767,65 @@ std::span<uint32_t> childOffsetsSpanScratch(size_t numValues) {
   return growScratch(childOffsets, numValues);
 }
 
+// Returns room for the 'numStrings' strings of the span of one string level,
+// per thread like levelScratch().
+std::span<std::string_view> stringSpanScratch(size_t numStrings) {
+  thread_local std::vector<std::string_view> strings;
+  return growScratch(strings, numStrings);
+}
+
 } // namespace
+
+bool TrieKeyReader::parseKey(
+    std::string_view target,
+    std::span<uint64_t> levels,
+    std::span<std::string_view> strings,
+    velox::BufferPtr& buffer) const {
+  return hasStringLevels_
+      ? keyCodec_->parseKey(
+            target, levelWidths_, pool_, levels, strings, buffer)
+      : keyCodec_->parseKey(target, levelWidths_, levels);
+}
 
 std::optional<uint32_t> TrieKeyReader::seek(
     std::string_view value,
     bool inclusive) const {
   const auto levels = levelScratch(/*numRows=*/1, numLevels_);
-  const bool after = keyCodec_->parseKey(value, levelWidths_, levels);
-  const auto [lower, upper] = seekBounds(levels);
+  const auto strings = stringScratch(/*numRows=*/1, numLevels_);
+  velox::BufferPtr buffer;
+  const bool after = parseKey(value, levels, strings, buffer);
+  const auto [lower, upper] = seekBounds(levels, strings);
   const auto row = inclusive && !after ? lower : upper;
   return row == rowCount_ ? std::nullopt : std::optional<uint32_t>{row};
 }
 
 RowRange TrieKeyReader::seek(std::string_view value) const {
   const auto levels = levelScratch(/*numRows=*/1, numLevels_);
-  const bool pastLevels = keyCodec_->parseKey(value, levelWidths_, levels);
+  const auto strings = stringScratch(/*numRows=*/1, numLevels_);
+  velox::BufferPtr buffer;
+  const bool pastLevels = parseKey(value, levels, strings, buffer);
 
   // A target past the keys of 'levels' is no key, so it has no rows.
   if (pastLevels) {
     return RowRange{};
   }
-  const auto [lower, upper] = seekBounds(levels);
+  const auto [lower, upper] = seekBounds(levels, strings);
   return RowRange(lower, upper);
 }
 
 std::string TrieKeyReader::get(uint32_t row) const {
   const auto levels = levelScratch(/*numRows=*/1, numLevels_);
-  levelsAt(row, levels);
-  return keyCodec_->encodeKey(levels, levelWidths_);
+  const auto strings = stringScratch(/*numRows=*/1, numLevels_);
+  levelsAt(row, levels, strings);
+  return hasStringLevels_ ? keyCodec_->encodeKey(levels, strings, levelWidths_)
+                          : keyCodec_->encodeKey(levels, levelWidths_);
 }
 
 void TrieKeyReader::levelsOf(
     uint32_t startRow,
     uint32_t numRows,
-    std::span<uint64_t> levels) const {
+    std::span<uint64_t> levels,
+    std::span<std::string_view> strings) const {
   NIMBLE_CHECK_LE(startRow, rowCount_);
   NIMBLE_CHECK_LE(numRows, rowCount_ - startRow);
   NIMBLE_CHECK_EQ(levels.size(), static_cast<size_t>(numRows) * numLevels_);
@@ -730,7 +861,13 @@ void TrieKeyReader::levelsOf(
     const size_t numValues = span.lastIndex - span.startIndex + 1;
     span.levelValues = levelValues.subspan(offset, numValues);
     span.childOffsets = childOffsets.subspan(offset, numValues);
-    levelSequences_[level]->read(span.startIndex, span.levelValues);
+    if (isStringLevel(level)) {
+      // The walk stores where the string of each row lies in the span, and the
+      // strings are read after it.
+      std::iota(span.levelValues.begin(), span.levelValues.end(), 0);
+    } else {
+      levelSequences_[level]->read(span.startIndex, span.levelValues);
+    }
     childOffsets_[level].read(span.startIndex + 1, span.childOffsets);
     offset += numValues;
   }
@@ -764,6 +901,22 @@ void TrieKeyReader::levelsOf(
       *output++ = spans[level].currentValue();
     }
   }
+
+  if (!hasStringLevels_) {
+    return;
+  }
+  NIMBLE_CHECK_EQ(strings.size(), levels.size());
+  for (uint32_t level = 0; level < numLevels_; ++level) {
+    if (!isStringLevel(level)) {
+      continue;
+    }
+    const auto& span = spans[level];
+    const auto spanStrings = stringSpanScratch(span.levelValues.size());
+    levelStrings_[level]->read(span.startIndex, spanStrings);
+    for (size_t i = level; i < levels.size(); i += numLevels_) {
+      strings[i] = spanStrings[levels[i]];
+    }
+  }
 }
 
 void TrieKeyReader::readKeys(
@@ -774,16 +927,52 @@ void TrieKeyReader::readKeys(
   if (numRows == 0) {
     return;
   }
+  if (hasStringLevels_) {
+    readStringKeys(startRow, numRows, keys, bufferAllocator);
+    return;
+  }
   const auto keySize = keyCodec_->keySize(levelWidths_);
   auto* const buffer = static_cast<char*>(
       bufferAllocator(static_cast<size_t>(numRows) * keySize));
   NIMBLE_CHECK_NOT_NULL(buffer);
   const auto levels = levelScratch(numRows, numLevels_);
-  levelsOf(startRow, numRows, levels);
+  levelsOf(startRow, numRows, levels, /*strings=*/{});
   keyCodec_->encodeKeys(levels, levelWidths_, buffer);
   keys.reserve(keys.size() + numRows);
   for (uint32_t row = 0; row < numRows; ++row) {
     keys.emplace_back(buffer + static_cast<size_t>(row) * keySize, keySize);
+  }
+}
+
+void TrieKeyReader::readStringKeys(
+    uint32_t startRow,
+    uint32_t numRows,
+    std::vector<std::string_view>& keys,
+    const KeyCursor::BufferAllocator& bufferAllocator) const {
+  const auto levels = levelScratch(numRows, numLevels_);
+  const auto strings = stringScratch(numRows, numLevels_);
+  levelsOf(startRow, numRows, levels, strings);
+  const auto keySizes = keySizeScratch(numRows);
+  size_t numBytes{0};
+  for (uint32_t row = 0; row < numRows; ++row) {
+    const auto offset = static_cast<size_t>(row) * numLevels_;
+    const auto rowLevels = levels.subspan(offset, numLevels_);
+    const auto rowStrings = strings.subspan(offset, numLevels_);
+    keySizes[row] = keyCodec_->keySize(rowLevels, rowStrings, levelWidths_);
+    numBytes += keySizes[row];
+  }
+  auto* buffer = static_cast<char*>(bufferAllocator(numBytes));
+  NIMBLE_CHECK_NOT_NULL(buffer);
+  keys.reserve(keys.size() + numRows);
+  for (uint32_t row = 0; row < numRows; ++row) {
+    const auto offset = static_cast<size_t>(row) * numLevels_;
+    keyCodec_->encodeKey(
+        levels.subspan(offset, numLevels_),
+        strings.subspan(offset, numLevels_),
+        levelWidths_,
+        buffer);
+    keys.emplace_back(buffer, keySizes[row]);
+    buffer += keySizes[row];
   }
 }
 
