@@ -134,6 +134,7 @@ set(
   HashTableCacheTest.cpp
   HashTableTest.cpp
   RowNumberTest.cpp
+  ParDoTest.cpp
   UnnestTest.cpp
   PlanNodeSerdeTest.cpp
   HashJoinBridgeTest.cpp
