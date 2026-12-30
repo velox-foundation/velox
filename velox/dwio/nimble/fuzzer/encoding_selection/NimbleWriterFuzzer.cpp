@@ -85,11 +85,13 @@ using ::facebook::velox::fuzzer::FuzzerGenerator;
 // The unfiltered random policy also omits these; this list keeps the repair
 // phase and coverage gate from adding them back. This is not a global
 // unsupported-encoding list.
-// TODO: Remove BlockBitPackingV2 once readers have fully rolled out support for
-// it, in the same change that adds it to
+// TODO: Remove BlockBitPackingV2 and VarintV2 once readers have fully rolled
+// out support for them, in the same change that adds them to
 // RandomEncodingSelectionPolicyFactory::defaultEncodingChoices().
-constexpr auto kExcludedFuzzerCandidateEncodings =
-    std::to_array({EncodingType::SubIntSplit, EncodingType::BlockBitPackingV2});
+constexpr auto kExcludedFuzzerCandidateEncodings = std::to_array(
+    {EncodingType::SubIntSplit,
+     EncodingType::BlockBitPackingV2,
+     EncodingType::VarintV2});
 
 // Scalar types the Nimble writer round-trips with type identity.
 // FieldWriter::create dispatches on the physical TypeKind, so DATE, TIME,
@@ -1559,7 +1561,8 @@ bool isTypeCompatible(EncodingType encodingType, DataType dataType) {
   // Varint's gate is isIntegralType<physicalType>() && sizeof(T) >= 4, so the
   // narrow integers are excluded while float and double are not -- their
   // physical types are integral and already 4 or 8 bytes wide.
-  if (encodingType == EncodingType::Varint) {
+  if (encodingType == EncodingType::Varint ||
+      encodingType == EncodingType::VarintV2) {
     return logicalTypeSize(dataType) >= 4;
   }
   return isNumericCompatible(encodingType);

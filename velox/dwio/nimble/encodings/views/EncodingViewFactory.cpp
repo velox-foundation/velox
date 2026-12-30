@@ -44,6 +44,7 @@
 #include "velox/dwio/nimble/encodings/views/SubIntSplitEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/TrivialEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/VarintEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/VarintV2EncodingView.h"
 
 namespace facebook::nimble {
 namespace detail {
@@ -226,6 +227,16 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
           "Varint encoding only supports 32- and 64-bit numeric data types, "
           "got {}.",
           TypeTraits<T>::dataType);
+    case EncodingType::VarintV2:
+      if constexpr (
+          isNumericType<physicalType>() &&
+          (sizeof(physicalType) == 4 || sizeof(physicalType) == 8)) {
+        return std::make_unique<VarintV2EncodingView<T>>(data, pool, options);
+      }
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "VarintV2 encoding only supports 32- and 64-bit numeric data types, "
+          "got {}.",
+          TypeTraits<T>::dataType);
     case EncodingType::Fsst:
       if constexpr (std::is_same_v<T, std::string_view>) {
         return std::make_unique<FsstEncodingView>(data, pool, options);
@@ -306,6 +317,7 @@ bool supportsEncodingView(EncodingType encodingType) {
       EncodingType::BlockBitPackingV2,
       EncodingType::SubIntSplit,
       EncodingType::Varint,
+      EncodingType::VarintV2,
       EncodingType::Fsst};
   return std::find(
              kViewableEncodings.begin(),

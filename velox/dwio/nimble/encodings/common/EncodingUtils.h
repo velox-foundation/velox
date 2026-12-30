@@ -44,6 +44,7 @@
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/SortedPositionSlots.h"
 #include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
 
@@ -164,6 +165,40 @@ auto encodingTypeDispatchNonString(Encoding& encoding, F&& f) {
       }
       NIMBLE_UNREACHABLE(
           "Varint encoding only supports 32- and 64-bit numeric data types, got {}.",
+          encoding.dataType());
+    case EncodingType::VarintV2:
+      // Dispatch by the stream's serialized DataType because nested streams
+      // (e.g. Nullable<float>, Dictionary indices) carry Uint32/Uint64 even
+      // when the visitor expects float/double or signed integers.
+      if constexpr (sizeof(T) == 4) {
+        switch (encoding.dataType()) {
+          case DataType::Int32:
+            return f(static_cast<VarintV2Encoding<int32_t>&>(encoding));
+          case DataType::Uint32:
+            return f(static_cast<VarintV2Encoding<uint32_t>&>(encoding));
+          case DataType::Float:
+            return f(static_cast<VarintV2Encoding<float>&>(encoding));
+          default:
+            NIMBLE_UNREACHABLE(
+                "Unexpected 4-byte VarintV2 data type: {}.",
+                encoding.dataType());
+        }
+      } else if constexpr (sizeof(T) == 8) {
+        switch (encoding.dataType()) {
+          case DataType::Int64:
+            return f(static_cast<VarintV2Encoding<int64_t>&>(encoding));
+          case DataType::Uint64:
+            return f(static_cast<VarintV2Encoding<uint64_t>&>(encoding));
+          case DataType::Double:
+            return f(static_cast<VarintV2Encoding<double>&>(encoding));
+          default:
+            NIMBLE_UNREACHABLE(
+                "Unexpected 8-byte VarintV2 data type: {}.",
+                encoding.dataType());
+        }
+      }
+      NIMBLE_UNREACHABLE(
+          "VarintV2 encoding only supports 32- and 64-bit numeric data types, got {}.",
           encoding.dataType());
     case EncodingType::Constant:
       return f(static_cast<ConstantEncoding<T>&>(encoding));
