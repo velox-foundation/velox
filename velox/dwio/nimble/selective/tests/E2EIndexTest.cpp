@@ -433,6 +433,38 @@ class E2EIndexTestBase : public ::testing::Test {
     return factory->createReader(std::move(input), readerOptions);
   }
 
+  // Returns every row of the written file that a row reader with 'scanSpec'
+  // returns as 'outputType'. Reads a FlatMap read as a struct with the MAP type
+  // of the file, as index readers do, and returns the struct of its scan spec.
+  RowVectorPtr scanRows(
+      const RowTypePtr& outputType,
+      const std::shared_ptr<ScanSpec>& scanSpec) {
+    dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
+    auto reader = createReader(readerOptions);
+    std::vector<TypePtr> requestedTypes;
+    requestedTypes.reserve(outputType->size());
+    for (column_index_t i = 0; i < outputType->size(); ++i) {
+      const auto& name = outputType->nameOf(i);
+      requestedTypes.push_back(
+          scanSpec->childByName(name)->isFlatMapAsStruct()
+              ? reader->rowType()->findChild(name)
+              : outputType->childAt(i));
+    }
+    RowReaderOptions rowReaderOptions;
+    rowReaderOptions.setRequestedType(
+        ROW(outputType->names(), std::move(requestedTypes)));
+    auto rowReader = reader->createRowReader(rowReaderOptions);
+    auto rows = BaseVector::create<RowVector>(outputType, 0, leafPool_.get());
+    VectorPtr batch = BaseVector::create(outputType, 0, leafPool_.get());
+    while (rowReader->next(1'000, batch) > 0) {
+      batch->loadedVector();
+      const auto numRows = rows->size();
+      rows->resize(numRows + batch->size());
+      rows->copy(batch.get(), numRows, 0, batch->size());
+    }
+    return rows;
+  }
+
   // Override to customize reader options (e.g., pinMetadata).
   virtual void setUpReaderOptions(dwio::common::ReaderOptions& /*opts*/) {}
 
@@ -6212,6 +6244,41 @@ std::shared_ptr<ScanSpec> makeScanSpec(const RowTypePtr& rowType) {
   return scanSpec;
 }
 
+// Returns the rows that lookups of keys [lowerKeys[i], upperKeys[i]], one
+// request i per range, return from 'rows', the rows of a file in key order
+// with BIGINT column "key": the rows of each range in key order, up to
+// 'maxRowsPerRequest' rows when it is not 0.
+LookupRows expectedLookupRows(
+    const RowVectorPtr& rows,
+    const std::vector<int64_t>& lowerKeys,
+    const std::vector<int64_t>& upperKeys,
+    vector_size_t maxRowsPerRequest,
+    memory::MemoryPool* pool) {
+  VELOX_CHECK_EQ(lowerKeys.size(), upperKeys.size());
+  const auto* keys = rows->childAt("key")->as<SimpleVector<int64_t>>();
+  auto output = BaseVector::create<RowVector>(rows->type(), 0, pool);
+  LookupRows expected;
+  for (size_t request = 0; request < lowerKeys.size(); ++request) {
+    vector_size_t numRequestRows{0};
+    for (vector_size_t row = 0; row < rows->size(); ++row) {
+      const auto key = keys->valueAt(row);
+      if (key < lowerKeys[request] || key > upperKeys[request]) {
+        continue;
+      }
+      if (maxRowsPerRequest > 0 && numRequestRows == maxRowsPerRequest) {
+        break;
+      }
+      const auto outputRow = output->size();
+      output->resize(outputRow + 1);
+      output->copy(rows.get(), outputRow, row, 1);
+      expected.requests.push_back(static_cast<vector_size_t>(request));
+      ++numRequestRows;
+    }
+  }
+  expected.outputs.push_back(std::move(output));
+  return expected;
+}
+
 } // namespace
 
 // Lookups through encoding views return the rows that column readers return:
@@ -6601,6 +6668,177 @@ TEST_F(E2EIndexTestBase, encodingViewLookupsOfRangesMatchColumnReaders) {
     expectSameLookupRows(expected, actual);
     EXPECT_GT(
         actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 0);
+  }
+}
+
+// A lookup with filters reads each run of overlapping or adjacent request
+// ranges of a stripe once, as a lookup without filters does, and gives each
+// request the rows of its range that pass: single-row requests of a stripe read
+// one segment. The requests return the rows that a scan with the same filters
+// returns for their ranges, also with duplicate keys, overlapping ranges and
+// maxRowsPerRequest, and with a request that maxRowsPerRequest fills before
+// the end of its range.
+TEST_F(E2EIndexTestBase, filteredIndexLookupsReadMergedRanges) {
+  constexpr int32_t kNumStripes{3};
+  constexpr int32_t kRowsPerStripe{6};
+  auto rowType = ROW({
+      {"key", BIGINT()},
+      {"ids", ARRAY(BIGINT())},
+      {"score", DOUBLE()},
+  });
+  std::vector<RowVectorPtr> batches;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    std::vector<int64_t> keys;
+    std::vector<std::optional<std::vector<std::optional<int64_t>>>> ids;
+    std::vector<std::optional<double>> scores;
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      const int64_t key = stripe * 10 + row;
+      keys.push_back(key);
+      if ((stripe + row) % 3 == 1) {
+        ids.emplace_back(std::nullopt);
+      } else {
+        ids.emplace_back(
+            std::vector<std::optional<int64_t>>(row % 3, key * 100));
+      }
+      scores.push_back(
+          row == 4 ? std::nullopt
+                   : std::optional<double>(static_cast<double>(key) / 2));
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        rowType->names(),
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->arrayVectorNullable<int64_t>(ids),
+         vectorMaker_->flatVectorNullable<double>(scores)}));
+  }
+  {
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        indexedStripePerBatchOptions());
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+  }
+
+  std::vector<int64_t> allKeys;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      allKeys.push_back(stripe * 10 + row);
+    }
+  }
+  const auto idsNotNull = [](ScanSpec& spec) {
+    spec.childByName("ids")->setFilter(std::make_shared<IsNotNull>());
+  };
+  const auto idsAndScoreNotNull = [&](ScanSpec& spec) {
+    idsNotNull(spec);
+    spec.childByName("score")->setFilter(std::make_shared<IsNotNull>());
+  };
+  // A filter that every row passes.
+  const auto everyKey = [](ScanSpec& spec) {
+    spec.childByName("key")->setFilter(
+        std::make_shared<BigintRange>(
+            0, std::numeric_limits<int64_t>::max(), /*nullAllowed=*/false));
+  };
+
+  struct TestParam {
+    std::string name;
+    std::function<void(ScanSpec&)> configureSpec;
+    std::vector<int64_t> lowerKeys;
+    std::vector<int64_t> upperKeys;
+    vector_size_t maxRowsPerRequest;
+    // Read segments that the lookup reads, or nullopt to not check.
+    std::optional<int64_t> numSegments;
+
+    std::string debugString() const {
+      return fmt::format("{}, maxRowsPerRequest {}", name, maxRowsPerRequest);
+    }
+  };
+  std::vector<TestParam> testSettings;
+  for (const auto& [filterName, filter] :
+       std::vector<std::pair<std::string, std::function<void(ScanSpec&)>>>{
+           {"ids not null", idsNotNull},
+           {"ids and score not null", idsAndScoreNotNull}}) {
+    testSettings.push_back(
+        {fmt::format("single-row keys in row order, {}", filterName),
+         filter,
+         allKeys,
+         allKeys,
+         0,
+         kNumStripes});
+    for (const auto maxRowsPerRequest : {0, 1, 2}) {
+      testSettings.push_back(
+          {fmt::format("duplicate keys, {}", filterName),
+           filter,
+           {12, 0, 1, 2, 12, 99, 25, 20},
+           {12, 0, 1, 2, 12, 99, 25, 20},
+           maxRowsPerRequest,
+           std::nullopt});
+      testSettings.push_back(
+          {fmt::format("overlapping ranges, {}", filterName),
+           filter,
+           {0, 2, 11, 3, 20, 4},
+           {5, 13, 21, 3, 99, 14},
+           maxRowsPerRequest,
+           std::nullopt});
+    }
+  }
+  // Request 0 takes its one row in the rows that it shares with request 1, and
+  // none of the rows after them, which only request 0 covers.
+  testSettings.push_back(
+      {"a request that is full before the end of its range",
+       everyKey,
+       {0, 0},
+       {5, 1},
+       1,
+       std::nullopt});
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto makeScanSpecOf = [&]() {
+      auto scanSpec = makeScanSpec(rowType);
+      testData.configureSpec(*scanSpec);
+      return scanSpec;
+    };
+    serializer::IndexBounds bounds;
+    bounds.indexColumns = {"key"};
+    bounds.set(
+        serializer::IndexBound{
+            vectorMaker_->rowVector(
+                {"key"},
+                {vectorMaker_->flatVector<int64_t>(testData.lowerKeys)}),
+            /*inclusive=*/true},
+        serializer::IndexBound{
+            vectorMaker_->rowVector(
+                {"key"},
+                {vectorMaker_->flatVector<int64_t>(testData.upperKeys)}),
+            /*inclusive=*/true});
+    dwio::common::ReaderOptions lookupOptions(
+        leafPool_.get(), makeScanSpecOf());
+    auto lookupReader = createReader(lookupOptions);
+    RowReaderOptions indexReaderOptions;
+    indexReaderOptions.setRequestedType(rowType);
+    auto indexReader = lookupReader->createIndexReader(indexReaderOptions);
+    NIMBLE_CHECK_NOT_NULL(indexReader);
+    const auto actual = readLookup(
+        bounds,
+        {.maxRowsPerRequest = testData.maxRowsPerRequest},
+        /*maxOutputRows=*/1'000,
+        *indexReader);
+    expectSameLookupRows(
+        expectedLookupRows(
+            scanRows(rowType, makeScanSpecOf()),
+            testData.lowerKeys,
+            testData.upperKeys,
+            testData.maxRowsPerRequest,
+            leafPool_.get()),
+        actual);
+    if (testData.numSegments.has_value()) {
+      EXPECT_EQ(
+          actual.statSum(
+              dwio::common::IndexReader::kNumIndexLookupReadSegments),
+          testData.numSegments.value());
+    }
   }
 }
 

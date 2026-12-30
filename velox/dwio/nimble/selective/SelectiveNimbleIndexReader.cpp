@@ -80,6 +80,32 @@ Encoding::Options encodingOptions(
   return options;
 }
 
+// Returns the positions [first, end) in 'passingRows' of the rows that fall in
+// 'range'. The two count rows from different starts: 'passingRows' are the
+// rows of a read segment that pass the filters, ascending and counted from the
+// start of the segment, and 'range' is a request range that the segment holds,
+// counted from the start of the stripe. 'segmentStartRow', the stripe row at
+// which the segment starts, converts between them. For example, in a segment
+// that starts at stripe row 100 and has passing rows {1, 3, 4}, range
+// [102, 106) is rows [2, 6) of the segment and gives positions [1, 3).
+std::pair<vector_size_t, vector_size_t> passingRowsInRange(
+    const RowSet& passingRows,
+    const RowRange& range,
+    uint32_t segmentStartRow) {
+  NIMBLE_DCHECK_LE(segmentStartRow, range.startRow);
+  const auto first = std::lower_bound(
+      passingRows.begin(),
+      passingRows.end(),
+      static_cast<vector_size_t>(range.startRow - segmentStartRow));
+  const auto end = std::lower_bound(
+      first,
+      passingRows.end(),
+      static_cast<vector_size_t>(range.endRow - segmentStartRow));
+  return {
+      static_cast<vector_size_t>(first - passingRows.begin()),
+      static_cast<vector_size_t>(end - passingRows.begin())};
+}
+
 // Converts nimble SortOrders to velox::core::SortOrders.
 std::vector<velox::core::SortOrder> toVeloxSortOrders(
     const std::vector<SortOrder>& sortOrders,
@@ -691,11 +717,7 @@ void SelectiveNimbleIndexReader::prepareStripeReading(uint32_t stripeIndex) {
 
 void SelectiveNimbleIndexReader::buildStripeReadSegments(
     const std::vector<std::pair<vector_size_t, RowRange>>& requestRanges) {
-  if (!hasFilters_) {
-    mergeStripeRowRanges(requestRanges);
-  } else {
-    splitStripeRowRanges(requestRanges);
-  }
+  mergeStripeRowRanges(requestRanges);
   NIMBLE_CHECK(!readSegments_.empty());
   addStat(
       dwio::common::IndexReader::kNumIndexLookupReadSegments,
@@ -707,9 +729,9 @@ void SelectiveNimbleIndexReader::buildStripeReadSegments(
 
 void SelectiveNimbleIndexReader::mergeStripeRowRanges(
     const std::vector<std::pair<vector_size_t, RowRange>>& requestRanges) {
-  NIMBLE_CHECK(!hasFilters_);
-  // No filter case: merge row ranges for efficient reading with seek.
-  // Each request will reference the appropriate portion of the merged read.
+  // Merges row ranges to read each row of the stripe once. Each request takes
+  // the rows of its range from the read of the merged range: all of them
+  // without filters, and those that pass with filters.
 
   // Sort ranges by start row.
   std::vector<RowRange> sortedRanges;
@@ -753,48 +775,6 @@ void SelectiveNimbleIndexReader::mergeStripeRowRanges(
         "Merged range [{}, {}) has no contained requests",
         mergedRange.startRow,
         mergedRange.endRow);
-    readSegments_.push_back(std::move(segment));
-  }
-}
-
-void SelectiveNimbleIndexReader::splitStripeRowRanges(
-    const std::vector<std::pair<vector_size_t, RowRange>>& requestRanges) {
-  NIMBLE_CHECK(hasFilters_);
-  // Filter case: split overlapping ranges into non-overlapping segments.
-  // Example: [0,100) and [50,150) -> [0,50), [50,100), [100,150)
-  // Each segment is read separately, and requests reference their segments.
-
-  // Collect all unique boundary points.
-  std::vector<uint32_t> boundaries;
-  boundaries.reserve(requestRanges.size() * 2);
-  for (const auto& [_, range] : requestRanges) {
-    boundaries.push_back(range.startRow);
-    boundaries.push_back(range.endRow);
-  }
-  std::sort(boundaries.begin(), boundaries.end());
-  boundaries.erase(
-      std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
-
-  // Create segments from consecutive boundary points.
-  for (size_t i = 0; i + 1 < boundaries.size(); ++i) {
-    RowRange segmentRange{boundaries[i], boundaries[i + 1]};
-    NIMBLE_CHECK(!segmentRange.empty());
-
-    // Find which requests contain this segment.
-    std::vector<vector_size_t> segmentRequestIndices;
-    for (const auto& [requestIdx, range] : requestRanges) {
-      if (range.contains(segmentRange)) {
-        segmentRequestIndices.push_back(requestIdx);
-      }
-    }
-
-    // Skip segments in gaps between non-overlapping request ranges.
-    if (segmentRequestIndices.empty()) {
-      continue;
-    }
-    ReadSegment segment;
-    segment.rowRange = segmentRange;
-    segment.requestIndices = std::move(segmentRequestIndices);
     readSegments_.push_back(std::move(segment));
   }
 }
@@ -954,23 +934,32 @@ void SelectiveNimbleIndexReader::trackStripeSegmentOutputRefs(
           requestIdx);
     }
   } else {
-    // With filter: outputRows <= readRows. Each request in the segment
-    // gets the filtered output. Apply truncation if
-    // requestOptions_.maxRowsPerRequest is set.
+    // With filter: outputRows <= readRows. Each request in the segment takes
+    // the rows of its range that pass, truncated to
+    // requestOptions_.maxRowsPerRequest if it is set.
     NIMBLE_CHECK_LE(outputRows, readRows);
+    // The column reader holds the rows of its last read until next() moves it
+    // to the next segment, after the output of this one is tracked.
+    const RowSet passingRows = columnReader_->outputRows();
+    NIMBLE_CHECK_EQ(passingRows.size(), outputRows);
 
     for (vector_size_t requestIdx : segment.requestIndices) {
       auto& state = requestStates_[requestIdx];
+      const auto [firstRow, endRow] =
+          passingRowsInRange(passingRows, state.stripeRowRange, startRow);
 
       // Calculate how many rows to add, respecting the limit.
-      auto rowsToAdd = outputRows;
+      auto rowsToAdd = endRow - firstRow;
+      if (rowsToAdd == 0) {
+        continue;
+      }
       if (requestOptions_.maxRowsPerRequest > 0) {
         if (requestOptions_.maxRowsPerRequest == state.outputRows) {
           continue;
         }
         const auto remainingRows =
             requestOptions_.maxRowsPerRequest - state.outputRows;
-        if (outputRows >= static_cast<vector_size_t>(remainingRows)) {
+        if (rowsToAdd >= remainingRows) {
           rowsToAdd = remainingRows;
           removeRequestFromSubsequentStripes(requestIdx, stripeIndex_ + 1);
         }
@@ -978,7 +967,10 @@ void SelectiveNimbleIndexReader::trackStripeSegmentOutputRefs(
 
       state.outputRefs.emplace_back(
           RequestState::OutputReference{
-              outputIndex, RowRange{0, static_cast<uint32_t>(rowsToAdd)}});
+              outputIndex,
+              RowRange{
+                  static_cast<uint32_t>(firstRow),
+                  static_cast<uint32_t>(firstRow + rowsToAdd)}});
       outputSegments_[outputIndex].addRef();
       state.outputRows += rowsToAdd;
     }

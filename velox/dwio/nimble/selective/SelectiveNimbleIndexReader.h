@@ -224,21 +224,18 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   // @param stripeIndex The index of the stripe to prepare.
   void prepareStripeReading(uint32_t stripeIndex);
 
-  // Builds read segments from request ranges based on filter presence.
-  // Dispatches to mergeStripeRowRanges or splitStripeRowRanges.
+  // Builds the read segments of the current stripe from the row ranges of its
+  // requests with mergeStripeRowRanges(), and moves the column reader to the
+  // first one.
   void buildStripeReadSegments(
       const std::vector<std::pair<velox::vector_size_t, RowRange>>&
           requestRanges);
 
-  // Builds read segments by merging overlapping row ranges.
-  // Used when no filters are present for efficient reading with seek.
+  // Builds one read segment per run of overlapping or adjacent request row
+  // ranges, which lists the requests whose ranges it holds. Each segment is
+  // read once, with or without filters: a lookup with filters gives each
+  // request the rows of its range that pass.
   void mergeStripeRowRanges(
-      const std::vector<std::pair<velox::vector_size_t, RowRange>>&
-          requestRanges);
-
-  // Builds read segments by splitting overlapping row ranges into
-  // non-overlapping segments. Used when filters are present.
-  void splitStripeRowRanges(
       const std::vector<std::pair<velox::vector_size_t, RowRange>>&
           requestRanges);
 
