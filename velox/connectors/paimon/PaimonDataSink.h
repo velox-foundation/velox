@@ -146,8 +146,9 @@ class PaimonDataSink : public hive::FileDataSink {
       const std::optional<std::string>& partition,
       std::optional<uint32_t> bucketId) const override;
 
-  // Returns false: the PaimonRecordWriter of a bucket rolls its files over
-  // itself.
+  // Returns false: each bucket has a PaimonAppendOnlyWriter or, in a
+  // primary-key table, a PaimonMergeTreeWriter. Both roll their data files over
+  // themselves.
   bool canRotate() const override;
 
  private:
@@ -246,12 +247,6 @@ class PaimonDataSink : public hive::FileDataSink {
   std::unique_ptr<dwio::common::Writer> createDataFileWriter(
       size_t writerIndex,
       PaimonRecordWriter::DataFileCallback onClose);
-
-  // Returns how the writer 'writerIndex' of a bucket of a primary-key table
-  // compacts the bucket, or nullopt if the writes do not compact. The writer
-  // takes the restored files of the bucket.
-  std::optional<compact::InlineCompactor::Options> makeCompaction(
-      size_t writerIndex);
 
   const std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle_;
   const std::shared_ptr<const PaimonConfig> paimonConfig_;

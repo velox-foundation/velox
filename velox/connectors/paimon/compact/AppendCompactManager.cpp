@@ -24,10 +24,10 @@ namespace facebook::velox::connector::paimon::compact {
 
 AppendCompactManager::AppendCompactManager(
     const std::vector<DataFilePtr>& existingFiles,
-    RewriteFn rewriteFn,
+    std::unique_ptr<Rewriter> rewriter,
     const Options& options)
-    : options_(options), rewriteFn_(std::move(rewriteFn)) {
-  VELOX_CHECK_NOT_NULL(rewriteFn_);
+    : options_(options), rewriter_(std::move(rewriter)) {
+  VELOX_CHECK_NOT_NULL(rewriter_);
   for (const auto& file : existingFiles) {
     addNewFile(file);
   }
@@ -55,7 +55,7 @@ std::optional<CompactionResult> AppendCompactManager::compact(
   if (filesToRewrite.empty()) {
     return std::nullopt;
   }
-  auto newFiles = rewriteFn_(filesToRewrite);
+  auto newFiles = rewriter_->rewrite(filesToRewrite);
   // The new files take the place of the rewritten ones, which are in a row, so
   // that the next compaction finds the current files of the bucket in order.
   const auto first =

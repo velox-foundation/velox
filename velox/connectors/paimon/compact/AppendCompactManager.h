@@ -15,7 +15,7 @@
  */
 #pragma once
 
-#include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -45,15 +45,23 @@ namespace facebook::velox::connector::paimon::compact {
 /// except for a small last one. Only the next writer considers them again.
 class AppendCompactManager final : public CompactManager {
  public:
-  /// Rewrites the rows of 'files', in order, into new files, and returns them.
-  using RewriteFn = std::function<std::vector<DataFilePtr>(
-      const std::vector<DataFilePtr>& files)>;
+  /// Writes the new files of the compactions, as Paimon Java's
+  /// BucketedAppendCompactManager.CompactRewriter does.
+  class Rewriter {
+   public:
+    virtual ~Rewriter() = default;
+
+    /// Rewrites the rows of 'files', in order, into new files, and returns
+    /// them.
+    virtual std::vector<DataFilePtr> rewrite(
+        const std::vector<DataFilePtr>& files) = 0;
+  };
 
   /// 'existingFiles' are the files of the bucket before the write, and
-  /// 'rewriteFn' writes the new files of the compactions.
+  /// 'rewriter' writes the new files of the compactions.
   AppendCompactManager(
       const std::vector<DataFilePtr>& existingFiles,
-      RewriteFn rewriteFn,
+      std::unique_ptr<Rewriter> rewriter,
       const Options& options);
 
   void addNewFile(const DataFilePtr& file) override;
@@ -85,7 +93,7 @@ class AppendCompactManager final : public CompactManager {
 
   const Options options_;
   // Writes the new files of the compactions.
-  const RewriteFn rewriteFn_;
+  const std::unique_ptr<Rewriter> rewriter_;
   // Files of the bucket, with the results of the compactions so far, in the
   // order of their sequence numbers.
   std::vector<DataFilePtr> files_;

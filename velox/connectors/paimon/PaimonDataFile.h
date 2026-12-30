@@ -38,12 +38,11 @@ PaimonDataFile toPaimonDataFile(
     std::string path);
 
 /// Deletes 'file', a data file at 'path' that no commit lists, and its extra
-/// files, which are next to it. 'fileSystem' is the file system of 'path',
-/// which a caller that deletes several files of a bucket gets once. Deletes one
-/// file at a time, as file systems have no batch delete. Logs failures, as
-/// Paimon Java's FileIO.deleteQuietly() does: such a file is only an orphan.
-/// Paimon Java's KeyValueFileWriterFactory.deleteFile() leaves the extra files
-/// behind as orphans.
+/// files, which are next to it. 'fileSystem' is the file system of 'path'.
+/// Deletes one file at a time, as file systems have no batch delete. Logs
+/// failures, as Paimon Java's FileIO.deleteQuietly() does: such a file is only
+/// an orphan. Paimon Java's KeyValueFileWriterFactory.deleteFile() leaves the
+/// extra files behind as orphans.
 void deleteDataFile(
     const std::string& path,
     const PaimonCommitMessage::DataFile& file,

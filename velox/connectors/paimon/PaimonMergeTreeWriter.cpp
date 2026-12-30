@@ -192,9 +192,9 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
                     *handle_,
                     std::move(*compactionOptions),
                     [this](
-                        const RowVector& rows,
+                        const RowVectorPtr& rows,
                         const DataFileCallback& onClose) {
-                      writeDataFile(toKeyValueRows(rows), onClose);
+                      writeDataFile(toDataFileRows(*rows), onClose);
                     },
                     [this]() { closeDataFile(); })
               : nullptr),
@@ -438,7 +438,7 @@ void PaimonMergeTreeWriter::copyRow(const KeyRow& keyRow) {
   ++numOutputRows_;
 }
 
-RowVectorPtr PaimonMergeTreeWriter::toKeyValueRows(
+RowVectorPtr PaimonMergeTreeWriter::toDataFileRows(
     const RowVector& rows) const {
   // A data file has the key columns twice unless thin mode drops the first:
   // as _KEY_ columns and as columns of the table.
@@ -469,7 +469,7 @@ void PaimonMergeTreeWriter::writeOutput() {
   const auto rows = std::move(output_);
   numOutputRows_ = 0;
   writeDataFile(
-      toKeyValueRows(*rows), [this](PaimonCommitMessage::DataFile file) {
+      toDataFileRows(*rows), [this](PaimonCommitMessage::DataFile file) {
         addNewFile(std::move(file));
       });
 }

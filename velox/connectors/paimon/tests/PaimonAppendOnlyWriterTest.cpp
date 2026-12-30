@@ -150,11 +150,9 @@ class PaimonAppendOnlyWriterTest : public PaimonMergeReaderTestBase {
         {PaimonTableOptions::kBucket, "1"},
         {PaimonTableOptions::kBucketKey, "id"},
     });
-    std::optional<PaimonAppendOnlyWriter::CompactionOptions> compactionOptions;
+    std::optional<compact::InlineCompactor::Options> compactionOptions;
     if (existingFiles.has_value()) {
-      compactionOptions = PaimonAppendOnlyWriter::CompactionOptions{
-          .existingFiles = std::move(*existingFiles),
-          .bucketDirectory = bucketDirectory_->getPath(),
+      compactionOptions = compact::InlineCompactor::Options{
           .tableHandle = std::make_shared<PaimonTableHandle>(
               "test-paimon",
               "paimon_table",
@@ -162,6 +160,8 @@ class PaimonAppendOnlyWriterTest : public PaimonMergeReaderTestBase {
               rowType_,
               makeFieldIds(*rowType_),
               PaimonTableType::kAppendOnly),
+          .existingFiles = std::move(*existingFiles),
+          .bucketDirectory = bucketDirectory_->getPath(),
           .connectorQueryCtx = connectorQueryCtx_.get(),
           .fileConfig = fileConfig_,
           .fileHandleFactory = &fileHandleFactory_,

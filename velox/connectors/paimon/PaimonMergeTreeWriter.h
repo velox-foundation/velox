@@ -89,8 +89,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   /// level and the source of the files of compactions.
   /// @param getDataFileBytesFn Returns the number of bytes written to the
   /// current data file.
-  /// @param compactionOptions How the writer compacts the files of the bucket,
-  /// or nullopt if it does not, as the writers of a table with the 'write-only'
+  /// @param compactionOptions What the writer compacts the bucket with, or
+  /// nullopt if it does not, as the writers of a table with the 'write-only'
   /// option do not.
   PaimonMergeTreeWriter(
       std::shared_ptr<const PaimonInsertTableHandle> handle,
@@ -154,7 +154,7 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
 
   // Returns 'rows', of the columns of 'bufferType_', with the columns of
   // 'keyValueType_'.
-  RowVectorPtr toKeyValueRows(const RowVector& rows) const;
+  RowVectorPtr toDataFileRows(const RowVector& rows) const;
 
   // Writes 'output_' to the current data file with writeDataFile(), as data
   // files of new rows.

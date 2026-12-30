@@ -41,7 +41,6 @@
 #include "velox/connectors/paimon/PaimonChars.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
-#include "velox/connectors/paimon/PaimonDataFile.h"
 #include "velox/connectors/paimon/PaimonFileIndexWriter.h"
 #include "velox/connectors/paimon/PaimonMergeTreeWriter.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
@@ -1097,8 +1096,10 @@ PaimonDataSink::PaimonDataSink(
               *connectorQueryCtx),
           dwio::common::getWriterFactory(
               insertTableHandle->writeOptions().fileFormat),
-          // Rolls over after each write if 'target-file-size' is 0, as Paimon
-          // Java does after each check. 0 here would never roll over.
+          // The Parquet writer flushes its rows at this size, so that the
+          // PaimonRecordWriter of the bucket sees them in the size of the file
+          // and rolls the file over. 0, which 'target-file-size' may be, would
+          // turn the flushes off.
           static_cast<uint64_t>(std::max<int64_t>(
               insertTableHandle->writeOptions().targetFileSize,
               1)),
@@ -1344,19 +1345,19 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
     return getCurrentFileBytes(writerIndex);
   };
   const auto& info = *writerInfo_[writerIndex];
+  std::optional<compact::InlineCompactor::Options> compactionOptions;
+  if (compactionTableHandle_ != nullptr) {
+    compactionOptions = compact::InlineCompactor::Options{
+        .tableHandle = compactionTableHandle_,
+        .existingFiles = std::move(bucketWriters_[writerIndex].existingFiles),
+        .bucketDirectory = info.writerParameters.targetDirectory(),
+        .connectorQueryCtx = connectorQueryCtx_,
+        .fileConfig = paimonConfig_,
+        .fileHandleFactory = fileHandleFactory_,
+        .executor = ioExecutor_,
+    };
+  }
   if (!insertTableHandle_->writeOptions().primaryKeyOptions.has_value()) {
-    std::optional<PaimonAppendOnlyWriter::CompactionOptions> compactionOptions;
-    if (compactionTableHandle_ != nullptr) {
-      compactionOptions = PaimonAppendOnlyWriter::CompactionOptions{
-          .existingFiles = std::move(bucketWriters_[writerIndex].existingFiles),
-          .bucketDirectory = info.writerParameters.targetDirectory(),
-          .tableHandle = compactionTableHandle_,
-          .connectorQueryCtx = connectorQueryCtx_,
-          .fileConfig = paimonConfig_,
-          .fileHandleFactory = fileHandleFactory_,
-          .executor = ioExecutor_,
-      };
-    }
     return std::make_unique<PaimonAppendOnlyWriter>(
         insertTableHandle_,
         firstSequenceNumber,
@@ -1373,53 +1374,7 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
       connectorQueryCtx_->prefixSortConfig(),
       std::move(createDataFileWriterFn),
       std::move(getDataFileBytesFn),
-      makeCompaction(writerIndex));
-}
-
-std::optional<compact::InlineCompactor::Options> PaimonDataSink::makeCompaction(
-    size_t writerIndex) {
-  if (compactionTableHandle_ == nullptr) {
-    return std::nullopt;
-  }
-  const auto bucketDirectory =
-      writerInfo_[writerIndex]->writerParameters.targetDirectory();
-  const auto fileSystem =
-      filesystems::getFileSystem(bucketDirectory, paimonConfig_->config());
-  return compact::InlineCompactor::Options{
-      .existingFiles = std::move(bucketWriters_[writerIndex].existingFiles),
-      .createReaderFn =
-          [this, bucketDirectory](
-              const PaimonKeyComparator& keyComparator,
-              const std::vector<std::vector<compact::SortedRun>>& sections,
-              bool dropDelete) {
-            std::vector<std::vector<PaimonDataFile>> files;
-            files.reserve(sections.size());
-            for (const auto& section : sections) {
-              auto& sectionFiles = files.emplace_back();
-              for (const auto& run : section) {
-                for (const auto& file : run.files()) {
-                  sectionFiles.emplace_back(toPaimonDataFile(
-                      *file, dataFilePath(bucketDirectory, *file)));
-                }
-              }
-            }
-            return std::make_unique<compact::MergeTreeReader>(
-                *compactionTableHandle_,
-                keyComparator,
-                std::move(files),
-                dropDelete,
-                connectorQueryCtx_,
-                paimonConfig_,
-                fileHandleFactory_,
-                ioExecutor_);
-          },
-      .deleteFileFn =
-          [bucketDirectory,
-           fileSystem](const PaimonCommitMessage::DataFile& file) {
-            deleteDataFile(
-                dataFilePath(bucketDirectory, file), file, *fileSystem);
-          },
-  };
+      std::move(compactionOptions));
 }
 
 std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
@@ -1600,8 +1555,8 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
       hive::WriterParameters::UpdateMode::kAppend,
       partition,
       // The name of the first file of the writer: file 0. A writer numbers
-      // its files from 0, and createWriterForIndex() names each one, also
-      // those after a rotation, by its file sequence number.
+      // its files from 0, and createDataFileWriter() names each one by its
+      // file sequence number.
       dataFileName(writeOptions, bucketWriters_.back().uuid, /*count=*/0),
       directory.string());
 }

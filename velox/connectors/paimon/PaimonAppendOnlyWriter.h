@@ -18,15 +18,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
-#include <vector>
 
-#include "velox/common/caching/FileHandle.h"
-#include "velox/connectors/Connector.h"
-#include "velox/connectors/common/FileConfig.h"
 #include "velox/connectors/paimon/PaimonRecordWriter.h"
-#include "velox/connectors/paimon/PaimonTableHandle.h"
-#include "velox/connectors/paimon/compact/CompactManager.h"
+#include "velox/connectors/paimon/compact/InlineCompactor.h"
 
 namespace facebook::velox::connector::paimon {
 
@@ -38,32 +32,12 @@ namespace facebook::velox::connector::paimon {
 /// bucket, in the order of the writes. With the 'data-evolution.enabled' table
 /// option, the sequence numbers of each data file start from 0.
 ///
-/// A writer with compaction compacts the bucket once, when it closes, as Paimon
-/// Java's BucketedAppendCompactManager does before a commit: it rewrites files
-/// of the bucket, those from before the write and dataFiles(), in the order of
-/// their sequence numbers into new files. Their rows take the sequence numbers
-/// from the smallest of the first rewritten file on.
+/// A writer with compaction compacts the files of its bucket once, when it
+/// closes, as Paimon Java does before a commit, but in the calling thread, with
+/// a compact::InlineCompactor. dataFiles() keeps the files of the new rows,
+/// which commit before the compaction, even if it rewrites them.
 class PaimonAppendOnlyWriter : public PaimonRecordWriter {
  public:
-  /// What the writer needs to compact the bucket.
-  struct CompactionOptions {
-    /// Data files of the bucket before the write.
-    std::vector<PaimonCommitMessage::DataFile> existingFiles;
-
-    /// Directory of the data files of the bucket.
-    std::string bucketDirectory;
-
-    /// Table that the compaction reads the files of, as a scan does.
-    std::shared_ptr<const PaimonTableHandle> tableHandle;
-
-    /// What compact::AppendFileReader reads the files with. The executor may be
-    /// null.
-    const ConnectorQueryCtx* connectorQueryCtx{nullptr};
-    std::shared_ptr<const connector::FileConfig> fileConfig;
-    FileHandleFactory* fileHandleFactory{nullptr};
-    folly::Executor* executor{nullptr};
-  };
-
   /// @param handle The append-only table to write to.
   /// @param firstSequenceNumber Sequence number of the first row, after those
   /// of the existing files of the bucket. Unused with data evolution.
@@ -71,19 +45,18 @@ class PaimonAppendOnlyWriter : public PaimonRecordWriter {
   /// which takes rows of the columns of the table. Closing the writer completes
   /// the file and calls the callback that the function takes with the metadata
   /// of the file, as a level-0 file of new rows. The PaimonAppendOnlyWriter
-  /// sets the sequence numbers of the file, and the source of the files of
-  /// compactions.
+  /// sets the sequence numbers of the file.
   /// @param getDataFileBytesFn Returns the number of bytes written to the
   /// current data file.
-  /// @param compactionOptions What the writer needs to compact the bucket, or
-  /// nullopt if it does not compact it, as the writers of a table with the
-  /// 'write-only' option do not.
+  /// @param compactionOptions What the writer compacts the bucket with, or
+  /// nullopt if it does not, as the writers of a table with the 'write-only'
+  /// option do not.
   PaimonAppendOnlyWriter(
       std::shared_ptr<const PaimonInsertTableHandle> handle,
       int64_t firstSequenceNumber,
       CreateFileWriterFn createDataFileWriterFn,
       GetFileBytesFn getDataFileBytesFn,
-      std::optional<CompactionOptions> compactionOptions);
+      std::optional<compact::InlineCompactor::Options> compactionOptions);
 
   /// Writes 'data', which has the columns of the table, to the current data
   /// file.
@@ -105,21 +78,8 @@ class PaimonAppendOnlyWriter : public PaimonRecordWriter {
   // numbers of its rows, and to the files that the compaction picks from.
   void addNewFile(PaimonCommitMessage::DataFile file);
 
-  // Compacts the bucket if the writer has compaction and there are enough files
-  // for it.
-  void compact();
-
-  // Rewrites the rows of 'files', data files of the bucket, in order into new
-  // data files, as Paimon Java's BucketedAppendFileStoreWrite.compactRewrite()
-  // does. Returns the new files.
-  std::vector<compact::DataFilePtr> rewrite(
-      const std::vector<compact::DataFilePtr>& files);
-
-  // Keeps the files of the bucket and picks those to compact. Null without
-  // compaction.
-  const std::unique_ptr<compact::CompactManager> compactManager_;
-  // Unset without compaction. 'compactManager_' took its existing files.
-  const std::optional<CompactionOptions> compactionOptions_;
+  // Compacts the files of the bucket. Null without compaction.
+  const std::unique_ptr<compact::InlineCompactor> compactor_;
 
   // Sequence number of the first row of the next data file.
   int64_t nextSequenceNumber_;

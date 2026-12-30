@@ -18,17 +18,39 @@
 #include <algorithm>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/file/FileSystems.h"
+#include "velox/connectors/paimon/PaimonDataFile.h"
+#include "velox/connectors/paimon/compact/AppendFileReader.h"
 #include "velox/connectors/paimon/compact/CompactStrategy.h"
 #include "velox/connectors/paimon/compact/MergeCompactManager.h"
 
 namespace facebook::velox::connector::paimon::compact {
 namespace {
 
+// Returns 'files' as the managers of compactions keep them.
+std::vector<DataFilePtr> toDataFilePtrs(
+    std::vector<PaimonCommitMessage::DataFile> files) {
+  std::vector<DataFilePtr> filePtrs;
+  filePtrs.reserve(files.size());
+  for (auto& file : files) {
+    filePtrs.emplace_back(
+        std::make_shared<const PaimonCommitMessage::DataFile>(std::move(file)));
+  }
+  return filePtrs;
+}
+
+// Returns the size in bytes below which a file of the table of 'handle' is
+// small: 70% of the target file size, as Paimon Java's
+// CoreOptions.compactionFileSize() returns it.
+int64_t compactionFileSize(const PaimonInsertTableHandle& handle) {
+  return handle.writeOptions().targetFileSize / 10 * 7;
+}
+
 // Returns the manager of the compactions of a bucket of the primary-key table
 // of 'handle', whose files before the write are 'existingFiles' and whose keys
 // 'keyComparator' compares, which rewrites files with 'rewriter', as Paimon
 // Java's MergeTreeCompactManagerFactory creates it.
-std::unique_ptr<CompactManager> makeCompactManager(
+std::unique_ptr<CompactManager> makeMergeCompactManager(
     const PaimonInsertTableHandle& handle,
     const PaimonKeyComparator& keyComparator,
     std::vector<PaimonCommitMessage::DataFile> existingFiles,
@@ -39,26 +61,37 @@ std::unique_ptr<CompactManager> makeCompactManager(
       0,
       "Paimon table option 'num-sorted-run.compaction-trigger' must be "
       "positive");
-  std::vector<DataFilePtr> files;
-  files.reserve(existingFiles.size());
-  for (auto& file : existingFiles) {
-    files.emplace_back(
-        std::make_shared<const PaimonCommitMessage::DataFile>(std::move(file)));
-  }
-  Levels levels(files, options.numLevels, keyComparator);
-  // A file of a section of one sorted run below 70% of the target file size
-  // merges with the files next to it, as Paimon Java's
-  // CoreOptions.compactionFileSize() sizes it.
-  const auto compactionFileSize = handle.writeOptions().targetFileSize / 10 * 7;
+  Levels levels(
+      toDataFilePtrs(std::move(existingFiles)),
+      options.numLevels,
+      keyComparator);
   return std::make_unique<MergeCompactManager>(
       std::move(levels),
       CompactStrategy::create(handle.writeOptions().primaryKeyOptions.value()),
       keyComparator,
       std::move(rewriter),
       CompactManager::Options{
-          .compactionFileSize = compactionFileSize,
+          .compactionFileSize = compactionFileSize(handle),
           .forceRewriteAllFiles = options.forceRewriteAllFiles,
           .forceKeepDelete = options.keepDeletes,
+      });
+}
+
+// Returns the manager of the compactions of a bucket of the append-only table
+// of 'handle', whose files before the write are 'existingFiles', which rewrites
+// files with 'rewriter'.
+std::unique_ptr<CompactManager> makeAppendCompactManager(
+    const PaimonInsertTableHandle& handle,
+    std::vector<PaimonCommitMessage::DataFile> existingFiles,
+    std::unique_ptr<AppendCompactManager::Rewriter> rewriter) {
+  const auto& writeOptions = handle.writeOptions();
+  return std::make_unique<AppendCompactManager>(
+      toDataFilePtrs(std::move(existingFiles)),
+      std::move(rewriter),
+      CompactManager::Options{
+          .compactionFileSize = compactionFileSize(handle),
+          .minFileNum = writeOptions.appendCompaction.value().minFileNum,
+          .targetFileSize = writeOptions.targetFileSize,
       });
 }
 
@@ -69,19 +102,30 @@ InlineCompactor::InlineCompactor(
     Options options,
     WriteRowsFn writeRowsFn,
     CloseFileFn closeFileFn)
-    : keyComparator_(handle.keyComparator()),
+    : keyComparator_(
+          handle.writeOptions().primaryKeyOptions.has_value()
+              ? std::make_optional(handle.keyComparator())
+              : std::nullopt),
       batchSize_(handle.writeOptions().writeBatchSize),
-      createReaderFn_(std::move(options.createReaderFn)),
-      deleteFileFn_(std::move(options.deleteFileFn)),
       writeRowsFn_(std::move(writeRowsFn)),
       closeFileFn_(std::move(closeFileFn)),
-      compactManager_(makeCompactManager(
-          handle,
-          keyComparator_,
-          std::move(options.existingFiles),
-          std::make_unique<Rewriter>(this))) {
-  VELOX_CHECK_NOT_NULL(createReaderFn_);
-  VELOX_CHECK_NOT_NULL(deleteFileFn_);
+      compactManager_(
+          keyComparator_.has_value()
+              ? makeMergeCompactManager(
+                    handle,
+                    *keyComparator_,
+                    std::move(options.existingFiles),
+                    std::make_unique<MergeRewriter>(this))
+              : makeAppendCompactManager(
+                    handle,
+                    std::move(options.existingFiles),
+                    std::make_unique<AppendRewriter>(this))),
+      options_(std::move(options)) {
+  VELOX_CHECK_NOT_NULL(options_.tableHandle);
+  VELOX_CHECK(!options_.bucketDirectory.empty());
+  VELOX_CHECK_NOT_NULL(options_.connectorQueryCtx);
+  VELOX_CHECK_NOT_NULL(options_.fileConfig);
+  VELOX_CHECK_NOT_NULL(options_.fileHandleFactory);
   VELOX_CHECK_NOT_NULL(writeRowsFn_);
   VELOX_CHECK_NOT_NULL(closeFileFn_);
 }
@@ -98,13 +142,12 @@ void InlineCompactor::compact() {
 }
 
 PaimonCommitMessage::CompactIncrement InlineCompactor::finish() {
-  // Paimon Java compacts before each commit, after the last write of the
-  // buffered rows, even if it writes no rows.
+  // Paimon Java compacts before each commit, even if the write has no rows.
   compact();
   return std::move(compactIncrement_);
 }
 
-CompactionResult InlineCompactor::rewrite(
+CompactionResult InlineCompactor::mergeRewrite(
     int32_t outputLevel,
     bool dropDelete,
     const std::vector<std::vector<SortedRun>>& sections) {
@@ -122,12 +165,70 @@ CompactionResult InlineCompactor::rewrite(
         std::make_shared<const PaimonCommitMessage::DataFile>(std::move(file)));
   };
   // The rows keep their sequence numbers.
-  const auto reader = createReaderFn_(keyComparator_, sections, dropDelete);
+  const auto reader = createMergeReader(sections, dropDelete);
   while (const auto rows = reader->next(batchSize_)) {
-    writeRowsFn_(*rows, onClose);
+    writeRowsFn_(rows, onClose);
   }
   closeFileFn_();
   return result;
+}
+
+std::unique_ptr<MergeTreeReader> InlineCompactor::createMergeReader(
+    const std::vector<std::vector<SortedRun>>& sections,
+    bool dropDelete) const {
+  std::vector<std::vector<PaimonDataFile>> files;
+  files.reserve(sections.size());
+  for (const auto& section : sections) {
+    auto& sectionFiles = files.emplace_back();
+    for (const auto& run : section) {
+      for (const auto& file : run.files()) {
+        sectionFiles.emplace_back(toPaimonDataFile(
+            *file, dataFilePath(options_.bucketDirectory, *file)));
+      }
+    }
+  }
+  return std::make_unique<MergeTreeReader>(
+      *options_.tableHandle,
+      *keyComparator_,
+      std::move(files),
+      dropDelete,
+      options_.connectorQueryCtx,
+      options_.fileConfig,
+      options_.fileHandleFactory,
+      options_.executor);
+}
+
+std::vector<DataFilePtr> InlineCompactor::appendRewrite(
+    const std::vector<DataFilePtr>& files) {
+  VELOX_CHECK(!files.empty());
+  std::vector<DataFilePtr> newFiles;
+  auto nextSequenceNumber = files.front()->minSequenceNumber;
+  const DataFileCallback onClose = [&](PaimonCommitMessage::DataFile file) {
+    file.fileSource = PaimonDataFile::Source::kCompact;
+    file.minSequenceNumber = nextSequenceNumber;
+    file.maxSequenceNumber = nextSequenceNumber + file.rowCount - 1;
+    nextSequenceNumber += file.rowCount;
+    newFiles.emplace_back(
+        std::make_shared<const PaimonCommitMessage::DataFile>(std::move(file)));
+  };
+  std::vector<PaimonDataFile> dataFiles;
+  dataFiles.reserve(files.size());
+  for (const auto& file : files) {
+    dataFiles.emplace_back(
+        toPaimonDataFile(*file, dataFilePath(options_.bucketDirectory, *file)));
+  }
+  AppendFileReader reader(
+      *options_.tableHandle,
+      dataFiles,
+      options_.connectorQueryCtx,
+      options_.fileConfig,
+      options_.fileHandleFactory,
+      options_.executor);
+  while (const auto rows = reader.next(batchSize_)) {
+    writeRowsFn_(rows, onClose);
+  }
+  closeFileFn_();
+  return newFiles;
 }
 
 void InlineCompactor::updateCompactResult(const CompactionResult& result) {
@@ -157,7 +258,11 @@ void InlineCompactor::updateCompactResult(const CompactionResult& result) {
     if (!committed) {
       // Deletes the files one at a time, as Paimon Java does: file systems have
       // no batch delete, and a compaction removes few files.
-      deleteFileFn_(*file);
+      const auto path = dataFilePath(options_.bucketDirectory, *file);
+      deleteDataFile(
+          path,
+          *file,
+          *filesystems::getFileSystem(path, options_.fileConfig->config()));
     }
   }
   for (const auto& file : result.filesToAdd) {

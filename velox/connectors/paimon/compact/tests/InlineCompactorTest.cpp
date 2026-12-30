@@ -15,26 +15,34 @@
  */
 #include "velox/connectors/paimon/compact/InlineCompactor.h"
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/connectors/paimon/compact/tests/CompactionTestData.h"
+#include "velox/connectors/paimon/tests/PaimonMergeReaderTestBase.h"
 
 namespace facebook::velox::connector::paimon::compact {
 namespace {
 
 using compaction_test::makeFile;
 
-// Returns the handle of a table keyed by the INT column 'k'.
+// Returns the handle of a table of the INT columns 'k' and 'v'. Without
+// 'primaryKeys', the table is append-only.
 std::shared_ptr<const PaimonInsertTableHandle> makeHandle(
-    std::unordered_map<std::string, std::string> options) {
-  options.emplace("bucket", "1");
+    std::unordered_map<std::string, std::string> options,
+    std::vector<std::string> primaryKeys = {"k"}) {
+  options.emplace(PaimonTableOptions::kBucket, "1");
   return std::make_shared<PaimonInsertTableHandle>(
       "file:/warehouse/db.db/t",
       /*schemaId=*/0,
@@ -43,42 +51,94 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(
       /*timestampPrecisions=*/std::unordered_map<std::string, int32_t>{},
       /*charLengths=*/std::unordered_map<std::string, int32_t>{},
       /*partitionKeys=*/std::vector<std::string>{},
-      /*primaryKeys=*/std::vector<std::string>{"k"},
+      std::move(primaryKeys),
       std::move(options),
       /*overwrite=*/true,
       /*restore=*/nullptr,
       std::unordered_map<int64_t, PaimonTableHandle::Schema>{});
 }
 
-// Moves need no reader, no compactor and no deletes, so none may be called.
-InlineCompactor makeCompactor(
-    const PaimonInsertTableHandle& handle,
-    std::vector<PaimonCommitMessage::DataFile> existingFiles) {
-  return InlineCompactor(
-      handle,
-      {.existingFiles = std::move(existingFiles),
-       .createReaderFn = [](const auto&, const auto&, bool)
-           -> std::unique_ptr<MergeTreeReader> { VELOX_FAIL("read"); },
-       .deleteFileFn = [](const auto&) { VELOX_FAIL("delete"); }},
-      [](const auto&, const auto&) { VELOX_FAIL("write"); },
-      []() { VELOX_FAIL("close"); });
-}
-
-// Returns a file of 10 bytes, which the tables of the tests move rather than
-// merge if its keys overlap no other file.
-PaimonCommitMessage::DataFile
-file(const std::string& name, int32_t level, int32_t minKey, int32_t maxKey) {
-  auto result = *makeFile(name, level, 10, minKey, maxKey, minKey);
-  result.deleteRowCount = 0;
-  return result;
-}
-
 const std::unordered_map<std::string, std::string> kMoveOptions{
-    {"target-file-size", "10 b"},
-    {"num-sorted-run.compaction-trigger", "3"},
+    {PaimonTableOptions::kTargetFileSize, "10 b"},
+    {PaimonTableOptions::kNumSortedRunCompactionTrigger, "3"},
 };
 
-TEST(InlineCompactorTest, tooFewRuns) {
+class InlineCompactorTest : public PaimonMergeReaderTestBase {
+ protected:
+  // Returns the compactor of the bucket, which has 'existingFiles' before the
+  // write. Moves write no rows and no files, so neither function may be called.
+  InlineCompactor makeCompactor(
+      const PaimonInsertTableHandle& handle,
+      std::vector<PaimonCommitMessage::DataFile> existingFiles) {
+    return InlineCompactor(
+        handle,
+        {
+            .tableHandle = makeTableHandle(
+                handle.rowType(), handle.options(), handle.primaryKeys()),
+            .existingFiles = std::move(existingFiles),
+            .bucketDirectory = bucketDirectory_->getPath(),
+            .connectorQueryCtx = connectorQueryCtx_.get(),
+            .fileConfig = fileConfig_,
+            .fileHandleFactory = &fileHandleFactory_,
+        },
+        [](const auto&, const auto&) { VELOX_FAIL("write"); },
+        []() { VELOX_FAIL("close"); });
+  }
+
+  // Creates an empty file in the bucket. Returns it as a file of 10 bytes,
+  // which the tables of the tests move rather than merge if its keys overlap no
+  // other file.
+  PaimonCommitMessage::DataFile file(
+      const std::string& name,
+      int32_t level,
+      int32_t minKey,
+      int32_t maxKey) const {
+    std::ofstream{filePath(name)};
+    auto result = *makeFile(name, level, 10, minKey, maxKey, minKey);
+    result.deleteRowCount = 0;
+    return result;
+  }
+
+  // Returns rows of the table whose keys and values are 'keys'.
+  RowVectorPtr makeRows(const std::vector<int32_t>& keys) {
+    return makeRowVector(
+        {"k", "v"},
+        {makeFlatVector<int32_t>(keys), makeFlatVector<int32_t>(keys)});
+  }
+
+  // Writes 'rows' to the file 'name' of the bucket. Returns the metadata of the
+  // file without the sequence numbers of its rows.
+  PaimonCommitMessage::DataFile writeFile(
+      const std::string& name,
+      const RowVectorPtr& rows) {
+    const auto path = filePath(name);
+    writeDwrfFile(rows, makeFieldIds(rows->type()->asRow()), path);
+    PaimonCommitMessage::DataFile result;
+    result.fileName = name;
+    result.fileSize = static_cast<int64_t>(std::filesystem::file_size(path));
+    result.rowCount = rows->size();
+    return result;
+  }
+
+  // Returns the names of the files in the directory of the bucket.
+  std::vector<std::string> listFiles() const {
+    std::vector<std::string> names;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(bucketDirectory_->getPath())) {
+      names.emplace_back(entry.path().filename());
+    }
+    return names;
+  }
+
+  std::string filePath(const std::string& name) const {
+    return fmt::format("{}/{}", bucketDirectory_->getPath(), name);
+  }
+
+  const std::shared_ptr<common::testutil::TempDirectoryPath> bucketDirectory_{
+      common::testutil::TempDirectoryPath::create()};
+};
+
+TEST_F(InlineCompactorTest, tooFewRuns) {
   const auto handle = makeHandle(kMoveOptions);
   auto compactor = makeCompactor(*handle, {});
   compactor.compact();
@@ -87,7 +147,7 @@ TEST(InlineCompactorTest, tooFewRuns) {
   EXPECT_EQ(compactor.finish(), PaimonCommitMessage::CompactIncrement{});
 }
 
-TEST(InlineCompactorTest, moveFiles) {
+TEST_F(InlineCompactorTest, moveFiles) {
   const auto handle = makeHandle(kMoveOptions);
   auto top = file("top", 3, 100, 109);
   top.fileSize = 10'000;
@@ -117,10 +177,96 @@ TEST(InlineCompactorTest, moveFiles) {
       increment.filesToAdd,
       testing::UnorderedElementsAre(
           moved(first), moved(second), moved(third), moved(fourth)));
+  EXPECT_THAT(
+      listFiles(), testing::UnorderedElementsAre("top", "a", "b", "c", "d"));
 }
 
-TEST(InlineCompactorTest, invalidOptions) {
-  const auto handle = makeHandle({{"num-sorted-run.compaction-trigger", "0"}});
+// The compactions of an append-only table keep the order of the rows. The file
+// of the first compaction, which the second one rewrites, goes from the disk
+// and from the result.
+TEST_F(InlineCompactorTest, appendOnlyTable) {
+  const auto handle = makeHandle(
+      {{PaimonTableOptions::kBucketKey, "k"},
+       {PaimonTableOptions::kCompactionMinFileNum, "2"}},
+      /*primaryKeys=*/{});
+  // Writes a file of new rows, whose sequence numbers are their keys.
+  const auto writeNewRows = [&](const std::string& name,
+                                const std::vector<int32_t>& keys) {
+    auto file = writeFile(name, makeRows(keys));
+    file.minSequenceNumber = keys.front();
+    file.maxSequenceNumber = keys.back();
+    return file;
+  };
+  const auto first = writeNewRows("a.dwrf", {0, 1});
+  const auto second = writeNewRows("b.dwrf", {2, 3, 4});
+  const auto third = writeNewRows("c.dwrf", {5, 6, 7});
+
+  // Rows of the files that the compactions write, in order.
+  std::vector<RowVectorPtr> compactedRows;
+  bool fileOpen{false};
+  InlineCompactor::DataFileCallback onFileClose;
+  InlineCompactor compactor(
+      *handle,
+      {
+          .tableHandle = std::make_shared<PaimonTableHandle>(
+              "test-paimon",
+              "paimon_table",
+              /*schemaId=*/0,
+              handle->rowType(),
+              handle->fieldIds(),
+              PaimonTableType::kAppendOnly),
+          // The compactor orders the files itself.
+          .existingFiles = {second, first},
+          .bucketDirectory = bucketDirectory_->getPath(),
+          .connectorQueryCtx = connectorQueryCtx_.get(),
+          .fileConfig = fileConfig_,
+          .fileHandleFactory = &fileHandleFactory_,
+      },
+      [&](const RowVectorPtr& rows,
+          const InlineCompactor::DataFileCallback& onClose) {
+        if (!fileOpen) {
+          fileOpen = true;
+          onFileClose = onClose;
+          compactedRows.emplace_back(makeRows({}));
+        }
+        compactedRows.back()->append(rows.get());
+      },
+      [&]() {
+        ASSERT_TRUE(fileOpen);
+        fileOpen = false;
+        onFileClose(writeFile(
+            fmt::format("compacted-{}.dwrf", compactedRows.size()),
+            compactedRows.back()));
+      });
+  compactor.compact();
+  EXPECT_THAT(
+      listFiles(),
+      testing::UnorderedElementsAre(
+          "a.dwrf", "b.dwrf", "c.dwrf", "compacted-1.dwrf"));
+
+  compactor.addNewFile(third);
+  const auto increment = compactor.finish();
+  EXPECT_THAT(
+      increment.filesToRemove, testing::ElementsAre(first, second, third));
+  ASSERT_EQ(increment.filesToAdd.size(), 1);
+  const auto& compacted = increment.filesToAdd[0];
+  EXPECT_EQ(compacted.fileName, "compacted-2.dwrf");
+  EXPECT_EQ(compacted.fileSource, PaimonDataFile::Source::kCompact);
+  EXPECT_EQ(compacted.minSequenceNumber, 0);
+  EXPECT_EQ(compacted.maxSequenceNumber, 7);
+  EXPECT_THAT(
+      listFiles(),
+      testing::UnorderedElementsAre(
+          "a.dwrf", "b.dwrf", "c.dwrf", "compacted-2.dwrf"));
+  ASSERT_EQ(compactedRows.size(), 2);
+  velox::test::assertEqualVectors(makeRows({0, 1, 2, 3, 4}), compactedRows[0]);
+  velox::test::assertEqualVectors(
+      makeRows({0, 1, 2, 3, 4, 5, 6, 7}), compactedRows[1]);
+}
+
+TEST_F(InlineCompactorTest, invalidOptions) {
+  const auto handle =
+      makeHandle({{PaimonTableOptions::kNumSortedRunCompactionTrigger, "0"}});
   VELOX_ASSERT_USER_THROW(
       makeCompactor(*handle, {}),
       "Paimon table option 'num-sorted-run.compaction-trigger' must be "

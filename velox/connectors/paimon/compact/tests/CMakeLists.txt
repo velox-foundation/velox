@@ -60,6 +60,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
   target_link_libraries(
     velox_paimon_inline_compactor_test
     velox_paimon_connector
+    velox_paimon_merge_reader_test_base
     velox_dwio_common_test_utils
     GTest::gtest
     GTest::gtest_main

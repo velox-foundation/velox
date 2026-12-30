@@ -67,13 +67,16 @@ folly::dynamic toAppendJson(const DataFilePtr& file) {
       "maxSequenceNumber", file->maxSequenceNumber);
 }
 
-// Returns a rewrite of the files of an append-only bucket that records the
-// names of the files of each call in 'calls'. Rewrites them into one file
-// named 'rewrite-<call>', after the number of calls before it, of their total
-// size and rows, whose sequence numbers start from the smallest of the first
-// file, as the rewriter of the fixtures does.
-AppendCompactManager::RewriteFn recordingAppendRewrite(folly::dynamic& calls) {
-  return [&calls](const std::vector<DataFilePtr>& files) {
+// Records the names of the files of each call in 'calls'. Rewrites them into
+// one file named 'rewrite-<call>', after the number of calls before it, of
+// their total size and rows, whose sequence numbers start from the smallest of
+// the first file, as the rewriter of the fixtures does.
+class RecordingAppendRewriter : public AppendCompactManager::Rewriter {
+ public:
+  explicit RecordingAppendRewriter(folly::dynamic* calls) : calls_(calls) {}
+
+  std::vector<DataFilePtr> rewrite(
+      const std::vector<DataFilePtr>& files) override {
     int64_t size{0};
     int64_t rowCount{0};
     for (const auto& file : files) {
@@ -82,13 +85,33 @@ AppendCompactManager::RewriteFn recordingAppendRewrite(folly::dynamic& calls) {
     }
     const auto minSequenceNumber = files.front()->minSequenceNumber;
     auto after = makeAppendFile(
-        folly::dynamic::object("name", fmt::format("rewrite-{}", calls.size()))(
-            "size", size)("minSequenceNumber", minSequenceNumber)(
+        folly::dynamic::object(
+            "name", fmt::format("rewrite-{}", calls_->size()))("size", size)(
+            "minSequenceNumber", minSequenceNumber)(
             "maxSequenceNumber", minSequenceNumber + rowCount - 1));
-    calls.push_back(fileNames(files));
-    return std::vector<DataFilePtr>{std::move(after)};
-  };
-}
+    calls_->push_back(fileNames(files));
+    return {std::move(after)};
+  }
+
+ private:
+  folly::dynamic* const calls_;
+};
+
+// Records the names of the files of each call in 'calls', and rewrites them
+// into two files.
+class SplittingAppendRewriter : public AppendCompactManager::Rewriter {
+ public:
+  explicit SplittingAppendRewriter(folly::dynamic* calls) : calls_(calls) {}
+
+  std::vector<DataFilePtr> rewrite(
+      const std::vector<DataFilePtr>& files) override {
+    calls_->push_back(fileNames(files));
+    return {makeAppendFile("new-0", 10, 0), makeAppendFile("new-1", 10, 10)};
+  }
+
+ private:
+  folly::dynamic* const calls_;
+};
 
 // Compares the files that each compaction of a manager rewrites and writes.
 // Paimon Java's manager keeps fewer of them for its next compaction, so the
@@ -103,7 +126,7 @@ TEST(AppendCompactManagerTest, matchesJava) {
     folly::dynamic calls = folly::dynamic::array;
     AppendCompactManager manager(
         files,
-        recordingAppendRewrite(calls),
+        std::make_unique<RecordingAppendRewriter>(&calls),
         {
             .compactionFileSize = 70,
             .forceRewriteAllFiles = testCase["forceRewriteAllFiles"].asBool(),
@@ -144,7 +167,7 @@ TEST(AppendCompactManagerTest, repeatedCompactions) {
        makeAppendFile("b", 10, 10),
        makeAppendFile("c", 10, 20),
        makeAppendFile("d", 10, 30)},
-      recordingAppendRewrite(calls),
+      std::make_unique<RecordingAppendRewriter>(&calls),
       {.compactionFileSize = 70, .minFileNum = 2, .targetFileSize = 100});
   EXPECT_TRUE(manager.compact(/*fullCompaction=*/false).has_value());
   // The new file is between 'a' and 'd', where 'b' and 'c' were.
@@ -172,11 +195,7 @@ TEST(AppendCompactManagerTest, severalNewFiles) {
       {makeAppendFile("a", 10, 0),
        makeAppendFile("b", 10, 10),
        makeAppendFile("c", 10, 20)},
-      [&](const std::vector<DataFilePtr>& files) {
-        calls.push_back(fileNames(files));
-        return std::vector<DataFilePtr>{
-            makeAppendFile("new-0", 10, 0), makeAppendFile("new-1", 10, 10)};
-      },
+      std::make_unique<SplittingAppendRewriter>(&calls),
       {.compactionFileSize = 70, .minFileNum = 2, .targetFileSize = 100});
   EXPECT_TRUE(manager.compact(/*fullCompaction=*/false).has_value());
   EXPECT_TRUE(manager.compact(/*fullCompaction=*/true).has_value());
@@ -229,7 +248,7 @@ TEST(AppendCompactManagerTest, fullCompactionMinFileNum) {
     folly::dynamic calls = folly::dynamic::array;
     AppendCompactManager manager(
         files,
-        recordingAppendRewrite(calls),
+        std::make_unique<RecordingAppendRewriter>(&calls),
         {
             .compactionFileSize = 70,
             .minFileNum = testData.minFileNum,
@@ -283,7 +302,7 @@ TEST(AppendCompactManagerTest, deletionVectors) {
     folly::dynamic calls = folly::dynamic::array;
     AppendCompactManager manager(
         testData.files,
-        recordingAppendRewrite(calls),
+        std::make_unique<RecordingAppendRewriter>(&calls),
         {
             .compactionFileSize = 70,
             .targetFileSize = 100,
@@ -316,7 +335,7 @@ TEST(AppendCompactManagerTest, zeroTargetFileSize) {
   folly::dynamic calls = folly::dynamic::array;
   AppendCompactManager manager(
       {makeAppendFile("a", 10, 0), makeAppendFile("b", 10, 10)},
-      recordingAppendRewrite(calls),
+      std::make_unique<RecordingAppendRewriter>(&calls),
       {.minFileNum = 2, .targetFileSize = 0});
   EXPECT_FALSE(manager.compact(/*fullCompaction=*/false).has_value());
   EXPECT_TRUE(calls.empty());
