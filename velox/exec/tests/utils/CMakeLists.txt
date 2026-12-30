@@ -26,6 +26,7 @@ add_library(
   HiveConnectorTestBase.cpp
   IndexLookupJoinTestBase.cpp
   OperatorTestBase.cpp
+  ParDoTestUtil.cpp
   PlanBuilder.cpp
   QueryAssertions.cpp
   SumNonPODAggregate.cpp
@@ -53,6 +54,7 @@ velox_add_test_headers(
   IndexLookupJoinTestBase.h
   MergeTestBase.h
   OperatorTestBase.h
+  ParDoTestUtil.h
   PlanBuilder.h
   Ports.h
   QueryAssertions.h

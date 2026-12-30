@@ -24,6 +24,7 @@
 #include "velox/exec/ParDoRewrite.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
+#include "velox/exec/tests/utils/ParDoTestUtil.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/expression/SimpleFunctionRegistry.h"
 #include "velox/functions/Macros.h"
@@ -280,6 +281,21 @@ TEST_F(ParDoSimpleFunctionTest, unnestAndParDoMatch) {
         .config(core::QueryConfig::kMaxOutputBatchRows, batchRows)
         .assertResults(expected);
   }
+}
+
+TEST_F(ParDoSimpleFunctionTest, matchesUnnestAcrossInputBatches) {
+  const auto nullable = makeRowVector(
+      {"id", "count", "label"},
+      {makeFlatVector<int64_t>({5, 6, 7}),
+       makeNullableFlatVector<int64_t>({2, std::nullopt, 5}),
+       makeNullableFlatVector<std::string>({std::nullopt, "f", "g"})});
+  const std::vector<RowVectorPtr> input{makeInput(), nullable};
+  assertParDoMatchesUnnest(
+      input, "count_up(count, label)", {"id"}, {1, 3, 1024}, pool());
+  assertParDoMatchesUnnest(
+      input, "step_up(count, 5)", {"id", "label"}, {1, 2}, pool());
+  assertParDoMatchesUnnest(
+      input, "count_up_no_copy(count, label)", {"id"}, {1, 3}, pool());
 }
 
 TEST_F(ParDoSimpleFunctionTest, planBuilder) {

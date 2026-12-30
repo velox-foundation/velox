@@ -48,4 +48,12 @@ void printPlanRun(
     std::string_view variant,
     const PlanRunStats& stats);
 
+/// Measures 'unnest', a call of an ARRAY(ROW) function followed by UNNEST, and
+/// its rewrite to ParDo, and prints a result row for each. Fails if the
+/// function is not registered for ParDo.
+void compareUnnestAndParDo(
+    std::string_view scenario,
+    const core::UnnestNodePtr& unnest,
+    int32_t repeats);
+
 } // namespace facebook::velox::exec
