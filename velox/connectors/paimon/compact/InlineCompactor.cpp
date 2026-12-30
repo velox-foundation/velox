@@ -19,6 +19,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/paimon/compact/CompactStrategy.h"
+#include "velox/connectors/paimon/compact/MergeCompactManager.h"
 
 namespace facebook::velox::connector::paimon::compact {
 namespace {
@@ -49,7 +50,7 @@ std::unique_ptr<CompactManager> makeCompactManager(
   // merges with the files next to it, as Paimon Java's
   // CoreOptions.compactionFileSize() sizes it.
   const auto compactionFileSize = handle.writeOptions().targetFileSize / 10 * 7;
-  return std::make_unique<CompactManager>(
+  return std::make_unique<MergeCompactManager>(
       std::move(levels),
       CompactStrategy::create(handle.writeOptions().primaryKeyOptions.value()),
       keyComparator,

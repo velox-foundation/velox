@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/connectors/paimon/compact/CompactManager.h"
+#include "velox/connectors/paimon/compact/MergeCompactManager.h"
 
 #include <cstdint>
 #include <memory>
@@ -44,12 +44,12 @@ using compaction_test::makeStrategy;
 using compaction_test::RecordingRewriter;
 using compaction_test::toJson;
 
-TEST(CompactManagerTest, matchesJava) {
+TEST(MergeCompactManagerTest, matchesJava) {
   for (const auto& testCase : fixtures("managers")) {
     SCOPED_TRACE(testCase["name"].asString());
     auto rewriter = std::make_unique<RecordingRewriter>();
     const auto* calls = &rewriter->calls();
-    CompactManager manager(
+    MergeCompactManager manager(
         Levels(
             makeFiles(testCase["files"]),
             static_cast<int32_t>(testCase["numLevels"].asInt()),
@@ -82,11 +82,11 @@ TEST(CompactManagerTest, matchesJava) {
 
 // Returns a manager of 'files' in 3 levels that compacts only if asked for a
 // full compaction.
-std::unique_ptr<CompactManager> makeFullCompactManager(
+std::unique_ptr<MergeCompactManager> makeFullCompactManager(
     const std::vector<DataFilePtr>& files,
     std::unique_ptr<CompactRewriter> rewriter,
     const CompactManager::Options& options) {
-  return std::make_unique<CompactManager>(
+  return std::make_unique<MergeCompactManager>(
       Levels(files, /*numLevels=*/3, intKeyComparator()),
       std::make_unique<UniversalCompaction>(
           /*maxSizeAmplificationPercent=*/200,
@@ -100,7 +100,7 @@ std::unique_ptr<CompactManager> makeFullCompactManager(
       options);
 }
 
-TEST(CompactManagerTest, forceKeepDelete) {
+TEST(MergeCompactManagerTest, forceKeepDelete) {
   for (const bool forceKeepDelete : {false, true}) {
     SCOPED_TRACE(fmt::format("forceKeepDelete {}", forceKeepDelete));
     auto rewriter = std::make_unique<RecordingRewriter>();
@@ -117,13 +117,13 @@ TEST(CompactManagerTest, forceKeepDelete) {
   }
 }
 
-TEST(CompactManagerTest, dropDeleteOnlyFromOldestData) {
+TEST(MergeCompactManagerTest, dropDeleteOnlyFromOldestData) {
   // Returns the output level of the compaction of 'files' and whether it drops
   // deletes.
   const auto compact = [](const std::vector<DataFilePtr>& files) {
     auto rewriter = std::make_unique<RecordingRewriter>();
     const auto* calls = &rewriter->calls();
-    CompactManager manager(
+    MergeCompactManager manager(
         Levels(files, /*numLevels=*/4, intKeyComparator()),
         std::make_unique<UniversalCompaction>(
             /*maxSizeAmplificationPercent=*/200,
@@ -156,7 +156,7 @@ TEST(CompactManagerTest, dropDeleteOnlyFromOldestData) {
       std::make_pair(int64_t{2}, false));
 }
 
-TEST(CompactManagerTest, addNewFileToItsLevel) {
+TEST(MergeCompactManagerTest, addNewFileToItsLevel) {
   const auto manager = makeFullCompactManager(
       {makeFile("a", 2, 100, 0, 9, 1)},
       std::make_unique<RecordingRewriter>(),

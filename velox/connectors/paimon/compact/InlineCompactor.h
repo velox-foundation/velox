@@ -24,6 +24,7 @@
 #include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/connectors/paimon/PaimonKeyComparator.h"
 #include "velox/connectors/paimon/compact/CompactManager.h"
+#include "velox/connectors/paimon/compact/CompactRewriter.h"
 #include "velox/connectors/paimon/compact/MergeTreeReader.h"
 #include "velox/vector/ComplexVector.h"
 

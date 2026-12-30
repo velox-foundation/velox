@@ -15,13 +15,14 @@
 if(NOT VELOX_DISABLE_GOOGLETEST)
   add_executable(
     velox_paimon_compaction_test
-    CompactManagerTest.cpp
+    AppendCompactManagerTest.cpp
     CompactRewriterTest.cpp
     CompactStrategyTest.cpp
     CompactTaskTest.cpp
     CompactionResultTest.cpp
     IntervalPartitionTest.cpp
     LevelsTest.cpp
+    MergeCompactManagerTest.cpp
     PaimonKeyComparatorTest.cpp
   )
   velox_add_test_headers(velox_paimon_compaction_test CompactionTestData.h RecordingRewriter.h)

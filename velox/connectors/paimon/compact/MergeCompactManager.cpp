@@ -13,14 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/connectors/paimon/compact/CompactManager.h"
+#include "velox/connectors/paimon/compact/MergeCompactManager.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/paimon/compact/CompactTask.h"
 
 namespace facebook::velox::connector::paimon::compact {
 
-CompactManager::CompactManager(
+MergeCompactManager::MergeCompactManager(
     Levels levels,
     std::unique_ptr<CompactStrategy> strategy,
     PaimonKeyComparator comparator,
@@ -35,11 +35,12 @@ CompactManager::CompactManager(
   VELOX_CHECK_NOT_NULL(rewriter_);
 }
 
-void CompactManager::addNewFile(const DataFilePtr& file) {
+void MergeCompactManager::addNewFile(const DataFilePtr& file) {
   levels_.update({}, {file});
 }
 
-std::optional<CompactionResult> CompactManager::compact(bool fullCompaction) {
+std::optional<CompactionResult> MergeCompactManager::compact(
+    bool fullCompaction) {
   const auto runs = levels_.levelSortedRuns();
   auto unit = fullCompaction
       ? CompactStrategy::pickFullCompaction(
