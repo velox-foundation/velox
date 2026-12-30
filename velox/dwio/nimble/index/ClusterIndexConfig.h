@@ -76,10 +76,12 @@ struct ClusterIndexConfig : IndexConfig {
   /// Chunk compression for encoded keys. Only Uncompressed, Zstd, and Lz4 are
   /// supported.
   CompressionType keyChunkCompressionType;
-  /// Encoding candidates and read factors for the sequences of trie
+  /// Encoding candidates and read factors for the integer sequences of trie
   /// key chunks, chosen by the standard encoding selection. They apply to both
-  /// the value sequences and the child offset sequences. Empty uses the
-  /// trie writer's candidates: Constant, EliasFano, FixedBitWidth, Trivial,
+  /// the value sequences and the child offset sequences. The strings of a
+  /// VARCHAR or VARBINARY key column take Constant, Dictionary, Fsst or
+  /// Trivial, and these candidates for the integers that those nest. Empty uses
+  /// the trie writer's candidates: Constant, EliasFano, FixedBitWidth, Trivial,
   /// PartitionedEliasFano, Sequence and RLE. Keys whose levels repeat a few
   /// values can pass
   /// ManualEncodingSelectionPolicyFactory::defaultEncodingReadFactors() to let
