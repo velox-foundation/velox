@@ -34,6 +34,14 @@ enum class StageType {
   kSource,
   /// Exactly `numRemotePartitions` tasks.
   kFixed,
+  /// As many tasks as the runtime decides from the bytes the stage writes. A
+  /// kSource stage spreads its input across tasks for parallelism; a kSink
+  /// stage keeps each partition on as few tasks as possible, each up to a byte
+  /// budget, so the stage writes few files of a useful size. The stage reads
+  /// only exchanges. The runtime may give a task any group of a partitioned
+  /// exchange's partitions, or part of one, so equal keys may reach several
+  /// tasks.
+  kSink,
   /// Exactly 1 task, any worker.
   kSingle,
   /// Exactly 1 task, on coordinator.
@@ -64,9 +72,10 @@ struct Stage {
 
   /// Number of tasks the runtime must run for this stage. Required for
   /// kFixed. Optional for kSource, where it overrides the count the runtime
-  /// would decide. std::nullopt for kSingle and kCoordinator. Splits tagged
-  /// with a remotePartition in [0, numRemotePartitions) go to the task with
-  /// that index.
+  /// would decide. Optional for kSink, where it is only a hint: the runtime
+  /// may run any number of tasks. std::nullopt for kSingle and kCoordinator.
+  /// Splits tagged with a remotePartition in [0, numRemotePartitions) go to
+  /// the task with that index.
   std::optional<int32_t> numRemotePartitions{};
 
   /// The plan node each task of the stage runs.
@@ -76,8 +85,8 @@ struct Stage {
   std::vector<StageInput> inputs{};
 
   /// Returns the number of tasks that run this stage: 'numRemotePartitions'
-  /// when set, 'numSourceTasks' -- the partitions of its data source -- for any
-  /// other kSource, and 1 otherwise.
+  /// when set, 'numSourceTasks' -- the count the runtime decides -- for kSink
+  /// and any other kSource, and 1 otherwise.
   int32_t numTasks(int32_t numSourceTasks) const;
 };
 
@@ -107,7 +116,8 @@ struct Stage {
 ///  - there is at least one stage, with ids running from 1 to the number of
 ///    stages;
 ///  - 'numRemotePartitions' is set, and positive, exactly for kFixed (kSource
-///    may carry a positive hint);
+///    may carry a positive override, kSink a positive hint);
+///  - a kSink stage reads at least one exchange and scans no table;
 ///  - each input names an ExchangeNode of its stage and a producer other than
 ///    itself, whose plan's root is a PartitionedOutputNode writing the schema
 ///    the ExchangeNode reads;
@@ -115,7 +125,9 @@ struct Stage {
 ///  - each stage other than the root has exactly one consumer, and every stage
 ///    feeds the root;
 ///  - a partitioned producer has one partition per consumer task, unless the
-///    consumer is kSource, whose task count the runtime decides.
+///    consumer is kSink, which may give a task any group of partitions;
+///  - the partitioned producers of a kSink stage have the same number of
+///    partitions, so that each task reads the same group from each.
 class MultiStagePlan {
  public:
   explicit MultiStagePlan(std::vector<Stage> stages);

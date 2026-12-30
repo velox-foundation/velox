@@ -577,6 +577,13 @@ void validateStages(
         "coordinator. Plan: {} {}",
         what,
         i);
+    VELOX_USER_CHECK_NE(
+        stage.type,
+        StageType::kSink,
+        "FixedPointNode: a fixed point writes no table, so it has no SINK "
+        "stage. Plan: {} {}",
+        what,
+        i);
     VELOX_USER_CHECK(
         stage.type != StageType::kSource ||
             !stage.numRemotePartitions.has_value(),
@@ -630,16 +637,6 @@ void validateStages(
           what,
           i,
           input.exchangeId);
-      // A partitioned shuffle hands each partition to the task with its
-      // index, so its reader runs exactly one task per partition.
-      const auto* producer =
-          plan.stage(input.producerStageId).plan->as<PartitionedOutputNode>();
-      VELOX_USER_CHECK(
-          !producer->isPartitioned() || stage.type != StageType::kSource,
-          "FixedPointNode: a {} that reads a partitioned shuffle must run one "
-          "task per partition: kFixed, or kSingle for a gather. Plan: {}",
-          what,
-          i);
     }
 
     // The loop feeds splits only to its initial plans and to the Exchanges that

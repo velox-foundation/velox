@@ -33,6 +33,7 @@ const auto& stageTypeNames() {
   static const folly::F14FastMap<StageType, std::string_view> kNames = {
       {StageType::kSource, "SOURCE"},
       {StageType::kFixed, "FIXED"},
+      {StageType::kSink, "SINK"},
       {StageType::kSingle, "SINGLE"},
       {StageType::kCoordinator, "COORDINATOR"},
   };
@@ -51,12 +52,14 @@ int32_t Stage::numTasks(int32_t numSourceTasks) const {
   if (numRemotePartitions.has_value()) {
     return numRemotePartitions.value();
   }
-  return type == StageType::kSource ? numSourceTasks : 1;
+  return type == StageType::kSource || type == StageType::kSink ? numSourceTasks
+                                                                : 1;
 }
 
 namespace {
 
-// Checks that 'stage's type is consistent with its numRemotePartitions.
+// Checks that 'stage's type is consistent with its numRemotePartitions and,
+// for kSink, with what it reads.
 void checkStageType(const Stage& stage) {
   const auto& numRemotePartitions = stage.numRemotePartitions;
   switch (stage.type) {
@@ -75,6 +78,16 @@ void checkStageType(const Stage& stage) {
           stage.id);
       break;
     case StageType::kSource:
+      break;
+    case StageType::kSink:
+      VELOX_USER_CHECK(
+          !stage.inputs.empty(),
+          "SINK stage must read an exchange: {}",
+          stage.id);
+      VELOX_USER_CHECK_NULL(
+          PlanNode::findFirstNode<TableScanNode>(stage.plan.get()),
+          "SINK stage must not scan a table: {}",
+          stage.id);
       break;
   }
 
@@ -146,7 +159,7 @@ void checkInput(
       partitionedOutput->outputType()->toString());
 
   if (partitionedOutput->isBroadcast() || partitionedOutput->isArbitrary() ||
-      consumer.type == StageType::kSource) {
+      consumer.type == StageType::kSink) {
     return;
   }
 
@@ -220,6 +233,7 @@ MultiStagePlan::MultiStagePlan(std::vector<Stage> stages)
   for (size_t i = 0; i < numStages; ++i) {
     const auto& consumer = stages_[i];
     folly::F14FastSet<PlanNodeId> fedExchanges;
+    std::optional<int32_t> numSinkPartitions;
     for (const auto& input : consumer.inputs) {
       VELOX_USER_CHECK(
           fedExchanges.insert(input.exchangeId).second,
@@ -251,7 +265,19 @@ MultiStagePlan::MultiStagePlan(std::vector<Stage> stages)
           "Producer stage read by multiple consumers: {}",
           producerId);
       producerConsumer = i;
-      checkInput(consumer, input, stages_[indices_[producerId - 1]]);
+      const auto& producer = stages_[indices_[producerId - 1]];
+      checkInput(consumer, input, producer);
+      const auto* output = producer.plan->as<PartitionedOutputNode>();
+      if (consumer.type == StageType::kSink && output->isPartitioned()) {
+        const auto numPartitions = output->numPartitions();
+        VELOX_USER_CHECK_EQ(
+            numSinkPartitions.value_or(numPartitions),
+            numPartitions,
+            "SINK stage must read partitioned exchanges with the same "
+            "partition count: {}",
+            consumer.id);
+        numSinkPartitions = numPartitions;
+      }
     }
     checkExchangesFed(consumer);
   }

@@ -571,6 +571,20 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
         body(StageType::kCoordinator, std::nullopt),
         "a fixed point runs on its workers, not on the coordinator");
     VELOX_ASSERT_USER_THROW(
+        std::make_shared<FixedPointNode>(
+            "fp",
+            std::vector<StateDeclarationPtr>{declaration()},
+            MultiStagePlan({
+                {.id = 1, .plan = shuffleOut("p", stateSource(), 2)},
+                {.id = 2,
+                 .type = StageType::kSink,
+                 .plan = exchange("e"),
+                 .inputs = {{"e", 1}}},
+            }),
+            noConvergence(),
+            "n"),
+        "a fixed point writes no table, so it has no SINK stage");
+    VELOX_ASSERT_USER_THROW(
         body(StageType::kSource, 2),
         "a kSource plan runs on every worker, so it takes no "
         "numRemotePartitions");
@@ -581,21 +595,6 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
         body(StageType::kFixed, std::nullopt),
         "kFixed stage must have numRemotePartitions set");
   }
-
-  // A fragment that runs on every worker cannot read a hash shuffle, which
-  // hands each partition to one task.
-  VELOX_ASSERT_USER_THROW(
-      std::make_shared<FixedPointNode>(
-          "fp",
-          std::vector<StateDeclarationPtr>{declaration()},
-          MultiStagePlan({
-              {.id = 1, .plan = (shuffleOut("p", stateSource(), 2))},
-              {.id = 2, .plan = (exchange("e")), .inputs = {{"e", 1}}},
-          }),
-          noConvergence(),
-          "n"),
-      "a plan that reads a partitioned shuffle must run one task per "
-      "partition");
 
   // The loop does not feed a nested fixed point's initial plans.
   {
