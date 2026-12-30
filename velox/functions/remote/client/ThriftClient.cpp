@@ -15,7 +15,7 @@
  */
 
 #include "velox/functions/remote/client/ThriftClient.h"
-#include <thrift/lib/cpp2/async/HeaderClientChannel.h>
+#include <thrift/lib/cpp2/async/RocketClientChannel.h>
 
 namespace facebook::velox::functions {
 
@@ -24,7 +24,7 @@ std::unique_ptr<RemoteFunctionClient> getThriftClient(
     folly::EventBase* eventBase) {
   auto sock = folly::AsyncSocket::newSocket(eventBase, location);
   return std::make_unique<RemoteFunctionClient>(
-      apache::thrift::HeaderClientChannel::newChannel(std::move(sock)));
+      apache::thrift::RocketClientChannel::newChannel(std::move(sock)));
 }
 
 } // namespace facebook::velox::functions

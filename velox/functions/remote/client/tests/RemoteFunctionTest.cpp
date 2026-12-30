@@ -268,18 +268,15 @@ TEST_P(RemoteFunctionTest, opaque) {
 
 TEST_P(RemoteFunctionTest, connectionError) {
   auto inputVector = makeFlatVector<int64_t>({1, 2, 3, 4, 5});
-  auto func = [&]() {
-    evaluate<SimpleVector<int64_t>>(
-        "remote_wrong_port(c0, c0)", makeRowVector({inputVector}));
-  };
 
   // Check it throw and that the exception has the "connection refused"
   // substring.
-  EXPECT_THROW(func(), VeloxRuntimeError);
   try {
-    func();
+    evaluate<SimpleVector<int64_t>>(
+        "remote_wrong_port(c0, c0)", makeRowVector({inputVector}));
+    FAIL() << "Expected VeloxRuntimeError.";
   } catch (const VeloxRuntimeError& e) {
-    EXPECT_THAT(e.message(), testing::HasSubstr("Channel is !good()"));
+    EXPECT_THAT(e.message(), testing::HasSubstr("Connection not open"));
   }
 }
 
