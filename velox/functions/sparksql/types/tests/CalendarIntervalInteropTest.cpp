@@ -122,7 +122,7 @@ TEST_F(CalendarIntervalInteropTest, unsafeRowWireLayout) {
           CALENDAR_INTERVAL()),
   });
   row::UnsafeRowFast serializer(input);
-  EXPECT_FALSE(row::UnsafeRowFast::fixedRowSize(asRowType(input->type())));
+  EXPECT_EQ(row::UnsafeRowFast::fixedRowSize(asRowType(input->type())), 32);
   std::vector<char> bytes(serializer.rowSize(0), 0);
   ASSERT_EQ(serializer.serialize(0, bytes.data()), 32);
   uint64_t sizeAndOffset;
@@ -137,6 +137,60 @@ TEST_F(CalendarIntervalInteropTest, unsafeRowWireLayout) {
   EXPECT_EQ(months, -3);
   EXPECT_EQ(days, 5);
   EXPECT_EQ(micros, -7'200'000'000);
+}
+
+TEST_F(CalendarIntervalInteropTest, unsafeRowIntervalUpdate) {
+  auto values = makeNullableFlatVector<int128_t>(
+      {std::nullopt,
+       CalendarInterval(0, 0, 0).pack(),
+       CalendarInterval(-3, 5, -7'200'000'000).pack()},
+      CALENDAR_INTERVAL());
+  for (const bool dictionary : {false, true}) {
+    SCOPED_TRACE(fmt::format("dictionary={}", dictionary));
+    auto encoded = dictionary ? BaseVector::wrapInDictionary(
+                                    nullptr, makeIndices({2, 1, 0}), 3, values)
+                              : values;
+    auto input = makeRowVector({
+        encoded,
+        makeFlatVector<StringView>({"after", "after", "after"}),
+    });
+    row::UnsafeRowFast serializer(input);
+    for (vector_size_t i = 0; i < input->size(); ++i) {
+      SCOPED_TRACE(fmt::format("row={}", i));
+      ASSERT_EQ(serializer.rowSize(i), 48);
+      std::vector<char> bytes(48, 0);
+      ASSERT_EQ(serializer.serialize(i, bytes.data()), bytes.size());
+      uint64_t slot;
+      memcpy(&slot, bytes.data() + 8, sizeof(slot));
+      ASSERT_EQ(slot, (uint64_t{24} << 32) | 16);
+      uint64_t followingSlot;
+      memcpy(&followingSlot, bytes.data() + 16, sizeof(followingSlot));
+      ASSERT_EQ(followingSlot, (uint64_t{40} << 32) | 5);
+
+      // Model UnsafeRow.setInterval(): retain the offset and clear the null
+      // bit.
+      const auto updated = CalendarInterval(
+          std::numeric_limits<int32_t>::min(),
+          std::numeric_limits<int32_t>::max(),
+          std::numeric_limits<int64_t>::min());
+      const auto offset = slot >> 32;
+      bits::setBit(bytes.data(), 0, false);
+      memcpy(bytes.data() + offset, &updated.months, sizeof(updated.months));
+      memcpy(bytes.data() + offset + 4, &updated.days, sizeof(updated.days));
+      memcpy(
+          bytes.data() + offset + 8,
+          &updated.microseconds,
+          sizeof(updated.microseconds));
+      EXPECT_EQ(std::string(bytes.data() + 40, 5), "after");
+      test::assertEqualVectors(
+          makeRowVector({
+              makeFlatVector<int128_t>({updated.pack()}, CALENDAR_INTERVAL()),
+              makeFlatVector<StringView>({"after"}),
+          }),
+          row::UnsafeRowFast::deserialize(
+              {bytes.data()}, asRowType(input->type()), pool()));
+    }
+  }
 }
 
 } // namespace

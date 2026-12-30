@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 #include "velox/row/UnsafeRowFast.h"
-#include <folly/Synchronized.h>
 #include <cstring>
 #include "velox/vector/FlatVector.h"
 
@@ -22,32 +21,8 @@ namespace facebook::velox::row {
 
 namespace {
 static const int32_t kFieldWidth = 8;
+static const int32_t kHugeintSize = sizeof(int128_t);
 using TRowSize = uint32_t;
-
-using HugeintSerdes = std::unordered_map<
-    std::string,
-    std::pair<TypePtr, std::shared_ptr<const UnsafeRowHugeintSerde>>>;
-
-folly::Synchronized<HugeintSerdes>& hugeintSerdes() {
-  static folly::Synchronized<HugeintSerdes> serdes;
-  return serdes;
-}
-
-std::shared_ptr<const UnsafeRowHugeintSerde> getHugeintSerde(
-    const TypePtr& type) {
-  if (!type->isHugeint() || type->isLongDecimal() ||
-      type->equivalent(*HUGEINT())) {
-    return nullptr;
-  }
-  auto serdes = hugeintSerdes().rlock();
-  auto it = serdes->find(type->name());
-  VELOX_USER_CHECK(
-      it != serdes->end(),
-      "No UnsafeRow codec registered for {}",
-      type->toString());
-  VELOX_CHECK(type->equivalent(*it->second.first));
-  return it->second.second;
-}
 
 int32_t alignBits(int32_t numBits) {
   return bits::nwords(numBits) * 8;
@@ -58,29 +33,17 @@ int32_t alignBytes(int32_t numBytes) {
 }
 
 bool isFixedWidth(const TypePtr& type) {
-  return type->isFixedWidth() && !type->isLongDecimal() &&
-      !getHugeintSerde(type);
+  return type->isFixedWidth() && !type->isHugeint();
 }
 } // namespace
 
-void registerUnsafeRowHugeintSerde(
-    const TypePtr& type,
-    std::shared_ptr<const UnsafeRowHugeintSerde> serde) {
-  VELOX_CHECK_NOT_NULL(type, "Custom UnsafeRow HUGEINT type must not be null");
-  VELOX_CHECK(type->isHugeint());
-  VELOX_CHECK(!type->isLongDecimal());
-  VELOX_CHECK(!type->equivalent(*HUGEINT()));
-  VELOX_CHECK_NOT_NULL(serde);
-  auto serdes = hugeintSerdes().wlock();
-  auto [it, inserted] =
-      serdes->emplace(type->name(), std::make_pair(type, std::move(serde)));
-  VELOX_CHECK(inserted || type->equivalent(*it->second.first));
-}
-
 // static
 std::optional<int32_t> UnsafeRowFast::fixedRowSize(const RowTypePtr& rowType) {
+  int32_t payloadSize = 0;
   for (const auto& child : rowType->children()) {
-    if (!isFixedWidth(child)) {
+    if (child->isHugeint() && !child->isLongDecimal()) {
+      payloadSize += kHugeintSize;
+    } else if (!isFixedWidth(child)) {
       return std::nullopt;
     }
   }
@@ -88,7 +51,7 @@ std::optional<int32_t> UnsafeRowFast::fixedRowSize(const RowTypePtr& rowType) {
   const size_t numFields = rowType->size();
   const size_t nullLength = alignBits(numFields);
 
-  return nullLength + numFields * kFieldWidth;
+  return nullLength + numFields * kFieldWidth + payloadSize;
 }
 
 UnsafeRowFast::UnsafeRowFast(const RowVectorPtr& vector)
@@ -158,7 +121,7 @@ void UnsafeRowFast::initialize(const TypePtr& type) {
       fixedWidthTypeKind_ = true;
       break;
     case TypeKind::HUGEINT:
-      hugeintSerde_ = getHugeintSerde(type);
+      isRawHugeint_ = !type->isLongDecimal();
       break;
     case TypeKind::VARCHAR:
       [[fallthrough]];
@@ -199,9 +162,8 @@ int32_t UnsafeRowFast::variableWidthRowSize(vector_size_t index) const {
       return alignBytes(value.size());
     }
     case TypeKind::HUGEINT:
-      if (hugeintSerde_) {
-        return alignBytes(
-            hugeintSerde_->serializedSize(decoded_.valueAt<int128_t>(index)));
+      if (isRawHugeint_) {
+        return kHugeintSize;
       }
       return DecimalUtil::getByteArrayLength(decoded_.valueAt<int128_t>(index));
     case TypeKind::ARRAY:
@@ -269,8 +231,9 @@ int32_t UnsafeRowFast::serializeVariableWidth(vector_size_t index, char* buffer)
     }
     case TypeKind::HUGEINT: {
       auto value = decoded_.valueAt<int128_t>(index);
-      if (hugeintSerde_) {
-        return hugeintSerde_->serialize(value, buffer);
+      if (isRawHugeint_) {
+        memcpy(buffer, &value, kHugeintSize);
+        return kHugeintSize;
       }
       return DecimalUtil::toByteArray(value, buffer);
     }
@@ -441,7 +404,9 @@ int32_t UnsafeRowFast::rowRowSize(vector_size_t index) const {
   int32_t size = rowNullBytes_ + numFields * kFieldWidth;
 
   for (auto i = 0; i < numFields; ++i) {
-    if (!childIsFixedWidth_[i] && !children_[i].isNullAt(childIndex)) {
+    if (children_[i].isRawHugeint_) {
+      size += kHugeintSize;
+    } else if (!childIsFixedWidth_[i] && !children_[i].isNullAt(childIndex)) {
       size += alignBytes(children_[i].variableWidthRowSize(childIndex));
     }
   }
@@ -458,9 +423,12 @@ int32_t UnsafeRowFast::serializeRow(vector_size_t index, char* buffer) const {
     auto& child = children_[i];
 
     // Write null bit.
-    if (child.isNullAt(childIndex)) {
+    const auto isNull = child.isNullAt(childIndex);
+    if (isNull) {
       bits::setBit(buffer, i, true);
-      continue;
+      if (!child.isRawHugeint_) {
+        continue;
+      }
     }
 
     // Write value.
@@ -468,8 +436,9 @@ int32_t UnsafeRowFast::serializeRow(vector_size_t index, char* buffer) const {
       child.serializeFixedWidth(
           childIndex, buffer + rowNullBytes_ + i * kFieldWidth);
     } else {
-      auto size = child.serializeVariableWidth(
-          childIndex, buffer + variableWidthOffset);
+      auto size = isNull ? kHugeintSize
+                         : child.serializeVariableWidth(
+                               childIndex, buffer + variableWidthOffset);
       // Write size and offset.
       uint64_t sizeAndOffset = variableWidthOffset << 32 | size;
       reinterpret_cast<uint64_t*>(buffer + rowNullBytes_)[i] = sizeAndOffset;
@@ -673,14 +642,14 @@ void readHugeint(
     const char* start,
     int128_t* rawValue,
     vector_size_t index,
-    const UnsafeRowHugeintSerde* serde) {
+    bool rawHugeint) {
   const auto* sizeAndOffset = readInt32Ptr(buffer);
   auto length = sizeAndOffset[0];
   const uint8_t* bytesValue =
       reinterpret_cast<const uint8_t*>(start + sizeAndOffset[1]);
-  if (serde != nullptr) {
-    rawValue[index] =
-        serde->deserialize(reinterpret_cast<const char*>(bytesValue), length);
+  if (rawHugeint) {
+    VELOX_USER_CHECK_EQ(length, kHugeintSize, "Invalid HUGEINT UnsafeRow size");
+    memcpy(&rawValue[index], bytesValue, kHugeintSize);
     return;
   }
   int128_t bigEndianValue = static_cast<int8_t>(bytesValue[0]) >= 0 ? 0 : -1;
@@ -744,7 +713,7 @@ VectorPtr deserializeHugeints(
   auto flatVector =
       BaseVector::create<FlatVector<int128_t>>(type, numRows, pool);
   auto rawValues = flatVector->mutableRawValues();
-  const auto serde = getHugeintSerde(type);
+  const auto rawHugeint = !type->isLongDecimal();
 
   auto* rawNulls = nulls->as<uint64_t>();
 
@@ -752,7 +721,7 @@ VectorPtr deserializeHugeints(
     if (bits::isBitNull(rawNulls, i)) {
       flatVector->setNull(i, true);
     } else {
-      readHugeint(data[i] + offsets[i], data[i], rawValues, i, serde.get());
+      readHugeint(data[i] + offsets[i], data[i], rawValues, i, rawHugeint);
     }
     offsets[i] += kFieldWidth;
   }
@@ -786,7 +755,7 @@ VectorPtr deserializeHugeintArrays(
 
   auto flatVector = BaseVector::create<FlatVector<int128_t>>(type, total, pool);
   auto rawValues = flatVector->mutableRawValues();
-  const auto serde = getHugeintSerde(type);
+  const auto rawHugeint = !type->isLongDecimal();
 
   vector_size_t index = 0;
   for (auto i = 0; i < numRows; ++i) {
@@ -808,7 +777,7 @@ VectorPtr deserializeHugeintArrays(
               data[i] + arrayStartOffsets[i],
               rawValues,
               index,
-              serde.get());
+              rawHugeint);
         }
         arrayDataOffsets[i] += kFieldWidth;
       }
@@ -1120,9 +1089,10 @@ RowVectorPtr deserializeRows(
     fieldNulls.emplace_back(allocateNulls(numRows, pool));
     auto* rawFieldNulls = fieldNulls.back()->asMutable<uint8_t>();
     for (auto row = 0; row < numRows; ++row) {
+      auto* serializedNulls = readNulls(data[row] + offsets[row]);
       const auto isNull =
           (rawNulls != nullptr && bits::isBitNull(rawNulls, row)) ||
-          bits::isBitSet(readNulls(data[row] + offsets[row]), i);
+          bits::isBitSet(serializedNulls, i);
       bits::setBit(rawFieldNulls, row, !isNull);
     }
   }

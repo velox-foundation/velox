@@ -20,22 +20,6 @@
 
 namespace facebook::velox::row {
 
-/// Encodes a logical HUGEINT value in UnsafeRow's variable-width region.
-class UnsafeRowHugeintSerde {
- public:
-  virtual ~UnsafeRowHugeintSerde() = default;
-
-  virtual int32_t serializedSize(int128_t value) const = 0;
-  virtual int32_t serialize(int128_t value, char* buffer) const = 0;
-  virtual int128_t deserialize(const char* buffer, int32_t size) const = 0;
-};
-
-/// Registers an immutable codec before serializing values of a custom type.
-/// Repeated registration for the same equivalent type is allowed.
-void registerUnsafeRowHugeintSerde(
-    const TypePtr& type,
-    std::shared_ptr<const UnsafeRowHugeintSerde> serde);
-
 class UnsafeRowFast {
  public:
   explicit UnsafeRowFast(const RowVectorPtr& vector);
@@ -47,12 +31,12 @@ class UnsafeRowFast {
       const folly::Range<const vector_size_t*>& rows,
       vector_size_t** sizes) const;
 
-  /// Returns row size if all fields are fixed width. Return std::nullopt if
-  /// there are variable-width fields.
+  /// Returns serialized row size if it is independent of field values and
+  /// nullness. Returns std::nullopt otherwise.
   static std::optional<int32_t> fixedRowSize(const RowTypePtr& rowType);
 
-  /// Returns serialized size of the row at specified index. Use only if
-  /// 'fixedRowSize' returned std::nullopt.
+  /// Returns serialized size of the row at specified index. Prefer
+  /// 'fixedRowSize' when it is available.
   int32_t rowSize(vector_size_t index) const;
 
   /// Serializes row at specified index into 'buffer'.
@@ -137,7 +121,7 @@ class UnsafeRowFast {
   const TypeKind typeKind_;
   DecodedVector decoded_;
 
-  std::shared_ptr<const UnsafeRowHugeintSerde> hugeintSerde_;
+  bool isRawHugeint_{false};
 
   /// True if values of 'typeKind_' have fixed width.
   bool fixedWidthTypeKind_{false};
