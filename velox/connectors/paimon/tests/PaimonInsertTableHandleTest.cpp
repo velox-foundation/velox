@@ -24,6 +24,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -141,6 +142,7 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_EQ(options.dataFileExtension, ".parquet");
   EXPECT_EQ(options.dataFilePathDirectory, std::nullopt);
   EXPECT_EQ(options.targetFileSize, 256 << 20);
+  EXPECT_EQ(options.writeBatchSize, 1'024);
   EXPECT_EQ(options.partitionDefaultName, "__DEFAULT_PARTITION__");
   EXPECT_TRUE(options.partitionLegacyName);
   EXPECT_TRUE(options.statsDenseStore);
@@ -164,6 +166,7 @@ TEST_F(PaimonInsertTableHandleTest, options) {
               {"data-file.prefix", "part-"},
               {"data-file.path-directory", "data"},
               {"target-file-size", "64 mb"},
+              {PaimonTableOptions::kWriteBatchSize, "100"},
               {"partition.default-name", "null"},
               {"partition.legacy-name", "false"},
               {"metadata.stats-dense-store", "FALSE"},
@@ -179,6 +182,7 @@ TEST_F(PaimonInsertTableHandleTest, options) {
   EXPECT_EQ(options.dataFileExtension, ".nimble");
   EXPECT_EQ(options.dataFilePathDirectory, "data");
   EXPECT_EQ(options.targetFileSize, 64 << 20);
+  EXPECT_EQ(options.writeBatchSize, 100);
   EXPECT_EQ(options.partitionDefaultName, "null");
   EXPECT_FALSE(options.partitionLegacyName);
   EXPECT_FALSE(options.statsDenseStore);
@@ -686,6 +690,45 @@ TEST_F(PaimonInsertTableHandleTest, fixedBuckets) {
   }
 }
 
+TEST_F(PaimonInsertTableHandleTest, appendCompaction) {
+  using AppendCompaction =
+      PaimonInsertTableHandle::WriteOptions::AppendCompaction;
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::optional<AppendCompaction> appendCompaction;
+
+    std::string debugString() const {
+      return fmt::format("options {}", fmt::join(options, ", "));
+    }
+  };
+  // Writes compact only fixed buckets, which data-evolution tables do not
+  // have in Paimon Java.
+  const std::vector<TestParam> testSettings = {
+      {{{"bucket", "4"}, {"bucket-key", "id"}}, AppendCompaction{}},
+      {{{"bucket", "4"},
+        {"bucket-key", "id"},
+        {"write-only", "true"},
+        {"compaction.min.file-num", "3"}},
+       AppendCompaction{
+           .writeOnly = true,
+           .minFileNum = 3,
+       }},
+      {{}, std::nullopt},
+      {{{"bucket", "4"},
+        {"bucket-key", "id"},
+        {"data-evolution.enabled", "true"}},
+       std::nullopt},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    EXPECT_EQ(
+        makeHandle({.options = testData.options})
+            ->writeOptions()
+            .appendCompaction,
+        testData.appendCompaction);
+  }
+}
+
 // Returns the arguments of a handle of a table partitioned by 'dt' with the
 // primary key (dt, name, id), and table options 'options' with 2 fixed buckets
 // unless they set 'bucket'.
@@ -1077,6 +1120,11 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
        "Paimon table option 'data-file.path-directory' must not be empty"},
       {{{"target-file-size", "1.5 gb"}},
        "Paimon table option must be a memory size: target-file-size"},
+      {{{PaimonTableOptions::kWriteBatchSize, "0"}},
+       "(0 vs. 0) Paimon table option must be greater than 0: "
+       "write.batch-size"},
+      {{{PaimonTableOptions::kWriteBatchSize, "1k"}},
+       "Paimon table option must be an integer: write.batch-size"},
       {{{"partition.legacy-name", "yes"}},
        "Paimon table option must be true or false: partition.legacy-name"},
       {{{"metadata.stats-mode", "min-max"}},

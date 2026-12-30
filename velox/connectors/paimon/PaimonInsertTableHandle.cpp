@@ -399,6 +399,20 @@ parseCompaction(const Options& options) {
   return compaction;
 }
 
+// Parses the compaction settings of an append-only table with fixed buckets
+// from the table options 'options'.
+PaimonInsertTableHandle::WriteOptions::AppendCompaction parseAppendCompaction(
+    const Options& options) {
+  PaimonInsertTableHandle::WriteOptions::AppendCompaction compaction;
+  compaction.writeOnly = isWriteOnly(options);
+  if (const auto* value =
+          findOption(options, PaimonTableOptions::kCompactionMinFileNum)) {
+    compaction.minFileNum = PaimonTableOptions::parseInteger(
+        PaimonTableOptions::kCompactionMinFileNum, *value);
+  }
+  return compaction;
+}
+
 // Parses the write settings of a primary-key table of the columns 'rowType'
 // with the primary key 'primaryKeys' and the partition columns
 // 'partitionKeys' from the table options 'options'.
@@ -493,7 +507,8 @@ std::optional<std::string> optionRequiringCompaction(
     const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
         primaryKeyOptions,
     const Options& options) {
-  if (booleanOption(options, "deletion-vectors.enabled", false)) {
+  if (booleanOption(
+          options, PaimonTableOptions::kDeletionVectorsEnabled, false)) {
     return "'deletion-vectors.enabled' = true";
   }
   if (primaryKeyOptions.mergeOptions.mergeEngine ==
@@ -925,6 +940,13 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     }
     writeOptions.restoreBuckets =
         restoreBuckets(primaryKeyTable, overwrite, options);
+    // Paimon Java takes data-evolution tables only with the 'bucket' option
+    // -1, whose files writes do not compact.
+    if (!primaryKeyTable &&
+        !booleanOption(
+            options, PaimonTableOptions::kDataEvolutionEnabled, false)) {
+      writeOptions.appendCompaction = parseAppendCompaction(options);
+    }
   }
   // Writes compact only by merging files.
   if (primaryKeyTable && !isWriteOnly(options)) {
@@ -972,6 +994,16 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     }
   }
   writeOptions.targetFileSize = targetFileSize(primaryKeyTable, options);
+  if (const auto* batchSize =
+          findOption(options, PaimonTableOptions::kWriteBatchSize)) {
+    writeOptions.writeBatchSize = PaimonTableOptions::parseInteger(
+        PaimonTableOptions::kWriteBatchSize, *batchSize);
+    VELOX_USER_CHECK_GT(
+        writeOptions.writeBatchSize,
+        0,
+        "Paimon table option must be greater than 0: {}",
+        PaimonTableOptions::kWriteBatchSize);
+  }
   writeOptions.partitionDefaultName = stringOption(
       options, "partition.default-name", writeOptions.partitionDefaultName);
   writeOptions.partitionLegacyName =

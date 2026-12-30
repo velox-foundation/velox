@@ -26,16 +26,6 @@
 namespace facebook::velox::connector::paimon {
 namespace {
 
-// Returns the field IDs of the columns 'rowType' of a table: their positions.
-std::vector<PaimonFieldId> makeFieldIds(const RowType& rowType) {
-  std::vector<PaimonFieldId> fieldIds;
-  fieldIds.reserve(rowType.size());
-  for (column_index_t i = 0; i < rowType.size(); ++i) {
-    fieldIds.push_back({.id = static_cast<int32_t>(i), .children = {}});
-  }
-  return fieldIds;
-}
-
 std::vector<int8_t> toValueKinds(const std::vector<PaimonRowKind>& rowKinds) {
   std::vector<int8_t> valueKinds;
   valueKinds.reserve(rowKinds.size());
@@ -72,6 +62,17 @@ void PaimonMergeReaderTestBase::TearDown() {
 }
 
 // static
+std::vector<PaimonFieldId> PaimonMergeReaderTestBase::makeFieldIds(
+    const RowType& rowType) {
+  std::vector<PaimonFieldId> fieldIds;
+  fieldIds.reserve(rowType.size());
+  for (column_index_t i = 0; i < rowType.size(); ++i) {
+    fieldIds.push_back({.id = static_cast<int32_t>(i), .children = {}});
+  }
+  return fieldIds;
+}
+
+// static
 std::shared_ptr<const PaimonTableHandle>
 PaimonMergeReaderTestBase::makeTableHandle(
     const RowTypePtr& rowType,
@@ -96,6 +97,34 @@ PaimonMergeReaderTestBase::makeTableHandle(
       std::move(primaryKeys),
       std::unordered_map<int64_t, PaimonTableHandle::Schema>{},
       auditLog);
+}
+
+void PaimonMergeReaderTestBase::writeDwrfFile(
+    const RowVectorPtr& rows,
+    const std::vector<PaimonFieldId>& fieldIds,
+    const std::string& path) {
+  auto dwrfOptions = std::make_shared<dwrf::DwrfWriterOptions>(
+      std::make_shared<dwrf::Config>());
+  // Readers find the columns of a file by the field IDs that Paimon Java
+  // stamps on every node of its schema but the root.
+  const auto nodeFieldIds =
+      PaimonSpecialFields::preorderFieldIds(*rows->rowType(), fieldIds);
+  for (uint32_t node = 1; node < nodeFieldIds.size(); ++node) {
+    dwrfOptions->schemaAttributes[node] = {
+        {std::string(PaimonSpecialFields::kFieldIdAttribute),
+         std::to_string(nodeFieldIds[node])},
+    };
+  }
+  dwio::common::WriterOptions options;
+  options.schema = rows->rowType();
+  options.memoryPool = rootPool_.get();
+  options.formatSpecificOptions = std::move(dwrfOptions);
+  dwrf::Writer writer(
+      std::make_unique<dwio::common::WriteFileSink>(
+          std::make_unique<LocalWriteFile>(path, false, false), path),
+      options);
+  writer.write(rows);
+  writer.close();
 }
 
 PaimonDataFile PaimonMergeReaderTestBase::writeDataFile(
@@ -134,32 +163,8 @@ PaimonDataFile PaimonMergeReaderTestBase::writeDataFile(
   columns.insert(
       columns.end(), rows->children().begin(), rows->children().end());
   fieldIds.insert(fieldIds.end(), columnFieldIds.begin(), columnFieldIds.end());
-  const auto input = makeRowVector(names, columns);
-
-  auto dwrfOptions = std::make_shared<dwrf::DwrfWriterOptions>(
-      std::make_shared<dwrf::Config>());
-  // Readers find the columns of a file by the field IDs that Paimon Java
-  // stamps on every node of its schema but the root.
-  const auto nodeFieldIds =
-      PaimonSpecialFields::preorderFieldIds(*input->rowType(), fieldIds);
-  for (uint32_t node = 1; node < nodeFieldIds.size(); ++node) {
-    dwrfOptions->schemaAttributes[node] = {
-        {std::string(PaimonSpecialFields::kFieldIdAttribute),
-         std::to_string(nodeFieldIds[node])},
-    };
-  }
-  dwio::common::WriterOptions options;
-  options.schema = input->rowType();
-  options.memoryPool = rootPool_.get();
-  options.formatSpecificOptions = std::move(dwrfOptions);
   auto file = exec::test::TempFilePath::create();
-  dwrf::Writer writer(
-      std::make_unique<dwio::common::WriteFileSink>(
-          std::make_unique<LocalWriteFile>(file->getPath(), false, false),
-          file->getPath()),
-      options);
-  writer.write(input);
-  writer.close();
+  writeDwrfFile(makeRowVector(names, columns), fieldIds, file->getPath());
 
   // The rows of a file are in key order.
   const auto& idType = rowType->findChild("id");

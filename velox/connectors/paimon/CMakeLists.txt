@@ -289,6 +289,7 @@ velox_link_libraries(
 
 velox_add_library(
   velox_paimon_connector
+  PaimonAppendOnlyWriter.cpp
   PaimonCast.cpp
   PaimonColumnsCaster.cpp
   PaimonConnector.cpp
@@ -300,11 +301,14 @@ velox_add_library(
   PaimonMergeSplitReader.cpp
   PaimonMergeStream.cpp
   PaimonMergeTreeWriter.cpp
+  PaimonRecordWriter.cpp
   PaimonSchemaEvolution.cpp
   PaimonSplitReader.cpp
+  compact/AppendFileReader.cpp
   compact/InlineCompactor.cpp
   compact/MergeTreeReader.cpp
   HEADERS
+  PaimonAppendOnlyWriter.h
   PaimonCast.h
   PaimonColumnsCaster.h
   PaimonConfig.h
@@ -317,8 +321,10 @@ velox_add_library(
   PaimonMergeSplitReader.h
   PaimonMergeStream.h
   PaimonMergeTreeWriter.h
+  PaimonRecordWriter.h
   PaimonSchemaEvolution.h
   PaimonSplitReader.h
+  compact/AppendFileReader.h
   compact/InlineCompactor.h
   compact/MergeTreeReader.h
 )

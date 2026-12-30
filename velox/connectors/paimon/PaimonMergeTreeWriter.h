@@ -16,7 +16,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -25,8 +24,8 @@
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/connectors/paimon/PaimonMergeFunction.h"
+#include "velox/connectors/paimon/PaimonRecordWriter.h"
 #include "velox/connectors/paimon/compact/InlineCompactor.h"
-#include "velox/dwio/common/Writer.h"
 #include "velox/exec/sort/ExternalSorter.h"
 #include "velox/vector/DecodedVector.h"
 
@@ -52,14 +51,16 @@ namespace facebook::velox::connector::paimon {
 /// A writer with compaction compacts the files of its bucket after each write
 /// of the buffered rows and at finish(), as Paimon Java's MergeTreeWriter does,
 /// but in the calling thread, with a compact::InlineCompactor.
-/// dataFiles() keeps the level-0 files, which commit before the compactions,
-/// and compactIncrement() the files that the compactions remove and add.
+/// dataFiles() keeps the level-0 files, which commit before the compactions.
+/// compactIncrement() keeps the files that the compactions remove and add, as
+/// Paimon Java's MergeTreeWriter reports them: a removed file at the level the
+/// write found it, and an added file at its last level.
 ///
 /// The 'rowkind.field' table option names the column of the row kinds of the
 /// rows. Without the option, all rows are inserts. The 'ignore-delete' option
 /// drops DELETE and UPDATE_BEFORE rows, and 'ignore-update-before' drops
 /// UPDATE_BEFORE rows, which then take no sequence number.
-class PaimonMergeTreeWriter : public dwio::common::Writer {
+class PaimonMergeTreeWriter : public PaimonRecordWriter {
  public:
   /// Returns the columns of the data files of the primary-key table of
   /// 'handle', as Paimon Java's KeyValue files have them: _KEY_<column> for
@@ -71,17 +72,6 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   /// SpecialFields gives them.
   static std::vector<PaimonFieldId> keyValueFieldIds(
       const PaimonInsertTableHandle& handle);
-
-  /// Takes the metadata of a data file once its writer closes it.
-  using DataFileCallback = compact::InlineCompactor::DataFileCallback;
-
-  /// Returns the writer of a new file, which calls the callback once it closes
-  /// the file.
-  using CreateFileWriterFn =
-      std::function<std::unique_ptr<dwio::common::Writer>(DataFileCallback)>;
-
-  /// Returns the number of bytes written to the current file.
-  using GetFileBytesFn = std::function<uint64_t()>;
 
   /// @param handle The primary-key table to write to.
   /// @param firstSequenceNumber Sequence number of the first row, after those
@@ -138,29 +128,7 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
 
   void abort() override;
 
-  /// Returns the runtime statistics of the writers of the data files.
-  folly::F14FastMap<std::string, RuntimeMetric> runtimeStats() const override;
-
-  /// Returns the metadata of the data files of new rows that the writer closed,
-  /// in order.
-  const std::vector<PaimonCommitMessage::DataFile>& dataFiles() const {
-    return dataFiles_;
-  }
-
-  /// Returns the files that the compactions of the writer removed from the
-  /// bucket and added to it, as Paimon Java's MergeTreeWriter reports them: a
-  /// removed file at the level the write found it, which may be a file of
-  /// dataFiles(), and an added file at its last level. Empty without
-  /// compaction, and until finish() compacts the bucket a last time.
-  const PaimonCommitMessage::CompactIncrement& compactIncrement() const {
-    return compactIncrement_;
-  }
-
  private:
-  // Number of merged rows that the writer writes to a data file at a time. A
-  // data file rolls over after such a batch.
-  static constexpr vector_size_t kBatchSize{1'024};
-
   // A buffered row of the current key.
   struct KeyRow {
     // A batch of the sorted rows of the buffer.
@@ -192,20 +160,6 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   // files of new rows.
   void writeOutput();
 
-  // Writes 'rows', of the columns of 'bufferType_', to the current data file,
-  // which ensureDataFile() opens if there is none, and closes the file once it
-  // reaches 'target-file-size'. Closing a file that it creates calls 'onClose'
-  // with the metadata of the file.
-  void writeDataFile(const RowVector& rows, const DataFileCallback& onClose);
-
-  // Returns the writer of the current data file, which it opens with
-  // 'createDataFileWriterFn_' if no data file is open. Closing a file that it
-  // opens calls 'onClose' with the metadata of the file.
-  dwio::common::Writer& ensureDataFile(const DataFileCallback& onClose);
-
-  // Closes the current data file, if any.
-  void closeDataFile();
-
   // Adds 'file', a level-0 data file of new rows, to dataFiles() and to the
   // files that compactions pick from.
   void addNewFile(PaimonCommitMessage::DataFile file);
@@ -215,7 +169,6 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   // after each write of the buffered rows.
   void compact();
 
-  const std::shared_ptr<const PaimonInsertTableHandle> handle_;
   // Write settings of the primary-key table of 'handle_'.
   const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
       primaryKeyOptions_;
@@ -237,15 +190,10 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   // Channels that the buffer sorts by: 'keyChannels_', the sequence fields
   // and _SEQUENCE_NUMBER.
   const std::vector<column_index_t> sortChannels_;
-  // The 'target-file-size' table option: the bytes at which a data file rolls
-  // over.
-  const uint64_t targetFileSize_;
   memory::MemoryPool* const sortPool_;
   memory::MemoryPool* const pool_;
   tsan_atomic<bool>* const nonReclaimableSection_;
   const common::PrefixSortConfig prefixSortConfig_;
-  const CreateFileWriterFn createDataFileWriterFn_;
-  const GetFileBytesFn getDataFileBytesFn_;
   // Merges the rows of a key of a partial-update or aggregation table. Null
   // for the other merge engines.
   const std::unique_ptr<PaimonMergeFunction> mergeFunction_;
@@ -262,18 +210,6 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   RowVectorPtr output_;
   // Number of the merged rows in 'output_' that are not written yet.
   vector_size_t numOutputRows_{0};
-  // Writer of the data file that the merged rows go to, or null between
-  // files. The writer writes a bucket to several data files, one at a time:
-  // each write of the buffered rows goes to data files of its own, and a data
-  // file rolls over at the 'target-file-size' table option.
-  std::unique_ptr<dwio::common::Writer> dataFileWriter_;
-  // Value of dataFiles().
-  std::vector<PaimonCommitMessage::DataFile> dataFiles_;
-  // Value of compactIncrement().
-  PaimonCommitMessage::CompactIncrement compactIncrement_;
-  // Runtime statistics of the writers of the closed data files, which
-  // runtimeStats() merges with those of 'dataFileWriter_'.
-  folly::F14FastMap<std::string, RuntimeMetric> closedFileStats_;
   // Scratch state of write(), which decodes the primary key columns to check
   // for nulls and the 'rowkind.field' column to read the row kinds.
   DecodedVector decoded_;

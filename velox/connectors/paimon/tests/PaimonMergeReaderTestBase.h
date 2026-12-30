@@ -30,13 +30,16 @@
 
 namespace facebook::velox::connector::paimon {
 
-/// Writes the data files of primary-key tables and holds what the readers that
-/// merge them take, so that tests can create the readers without a query.
+/// Writes data files and holds what the readers of merges and compactions take,
+/// so that tests can create the readers without a query.
 class PaimonMergeReaderTestBase : public exec::test::HiveConnectorTestBase {
  protected:
   void SetUp() override;
 
   void TearDown() override;
+
+  // Returns the field IDs of the columns 'rowType' of a table: their positions.
+  static std::vector<PaimonFieldId> makeFieldIds(const RowType& rowType);
 
   // Returns the handle of a table of the columns 'rowType' with the primary
   // keys 'primaryKeys', or of its audit_log table if 'auditLog', whose reads
@@ -47,6 +50,14 @@ class PaimonMergeReaderTestBase : public exec::test::HiveConnectorTestBase {
       std::vector<std::string> primaryKeys = {"id"},
       std::vector<std::string> partitionKeys = {},
       bool auditLog = false);
+
+  // Writes 'rows', whose columns have the field IDs 'fieldIds', to the DWRF
+  // file 'path'. The files of append-only tables have this layout, with the
+  // columns of the table.
+  void writeDwrfFile(
+      const RowVectorPtr& rows,
+      const std::vector<PaimonFieldId>& fieldIds,
+      const std::string& path);
 
   // Writes 'rows' of a table keyed by 'id' to a DWRF file in the layout of
   // Paimon primary-key files, [_KEY_id, _SEQUENCE_NUMBER, _VALUE_KIND, table

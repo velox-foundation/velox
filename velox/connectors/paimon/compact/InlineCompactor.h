@@ -105,10 +105,6 @@ class InlineCompactor {
   PaimonCommitMessage::CompactIncrement finish();
 
  private:
-  // Number of merged rows to write to a data file at a time. A data file rolls
-  // over after such a batch.
-  static constexpr vector_size_t kBatchSize{1'024};
-
   // Writes the files that 'compactManager_' asks for.
   class Rewriter : public CompactRewriter {
    public:
@@ -139,6 +135,9 @@ class InlineCompactor {
 
   // Compares the min and max keys of the data files.
   const PaimonKeyComparator keyComparator_;
+  // The 'write.batch-size' table option: the number of merged rows to write to
+  // a data file at a time. A data file rolls over after such a batch.
+  const vector_size_t batchSize_;
   const CreateReaderFn createReaderFn_;
   const DeleteFileFn deleteFileFn_;
   const WriteRowsFn writeRowsFn_;

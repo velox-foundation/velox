@@ -70,6 +70,7 @@ InlineCompactor::InlineCompactor(
     WriteRowsFn writeRowsFn,
     CloseFileFn closeFileFn)
     : keyComparator_(handle.keyComparator()),
+      batchSize_(handle.writeOptions().writeBatchSize),
       createReaderFn_(std::move(options.createReaderFn)),
       deleteFileFn_(std::move(options.deleteFileFn)),
       writeRowsFn_(std::move(writeRowsFn)),
@@ -122,7 +123,7 @@ CompactionResult InlineCompactor::rewrite(
   };
   // The rows keep their sequence numbers.
   const auto reader = createReaderFn_(keyComparator_, sections, dropDelete);
-  while (const auto rows = reader->next(kBatchSize)) {
+  while (const auto rows = reader->next(batchSize_)) {
     writeRowsFn_(*rows, onClose);
   }
   closeFileFn_();

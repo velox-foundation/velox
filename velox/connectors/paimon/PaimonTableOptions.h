@@ -122,8 +122,14 @@ class PaimonTableOptions {
   /// PaimonBucketFunctionType.
   static constexpr const char* kBucketFunctionType = "bucket-function.type";
 
-  /// Whether the files of a bucket of an append-only table keep the order of
-  /// their rows. True unless set.
+  /// Whether a fixed bucket of an append-only table keeps its rows in the order
+  /// of the writes. True unless set.
+  ///
+  /// If true, the bucket is a log: the rows of a new file take the sequence
+  /// numbers after those of the existing files, and compactions keep the order.
+  /// For example, compacting a file with rows 1 and 2 and a later file with
+  /// rows 3 and 4 gives the rows 1, 2, 3, 4. If false, the order does not
+  /// matter, so compactions may change it, as kClusteringIncremental does.
   static constexpr const char* kBucketAppendOrdered = "bucket-append-ordered";
 
   /// Whether files of an append-only table may write some of the columns of
@@ -164,6 +170,10 @@ class PaimonTableOptions {
   /// Size of the memory that buffers the rows of a primary-key table that
   /// writes take, a memory size.
   static constexpr const char* kWriteBufferSize = "write-buffer-size";
+
+  /// Number of rows that a compaction, or a write of the buffered rows of a
+  /// primary-key table, writes to a data file at a time. 1024 unless set.
+  static constexpr const char* kWriteBatchSize = "write.batch-size";
 
   /// Size of data files at which writes start new files, a memory size.
   static constexpr const char* kTargetFileSize = "target-file-size";
@@ -231,6 +241,27 @@ class PaimonTableOptions {
   /// the expired rows.
   static constexpr const char* kRecordLevelExpireTime =
       "record-level.expire-time";
+
+  /// Whether compactions of an append-only table also sort the rows of the
+  /// files that they pick by the columns of the 'clustering.columns' option.
+  /// False unless set. Rows with close values then share a file, so scans that
+  /// filter on these columns skip more files by their statistics.
+  ///
+  /// For example, with 'clustering.columns' = 'city', compacting a file with
+  /// the rows (1, Rome), (2, Oslo) and a file with (3, Oslo), (4, Rome) gives a
+  /// file with (2, Oslo), (3, Oslo) and one with (1, Rome), (4, Rome). A scan
+  /// for city = 'Oslo' then reads only the first.
+  ///
+  /// Sorting changes the order of the rows, so Paimon Java sorts a fixed bucket
+  /// only if kBucketAppendOrdered is false. Velox writes cannot sort yet, and
+  /// fail for such a table unless kWriteOnly is true.
+  static constexpr const char* kClusteringIncremental =
+      "clustering.incremental";
+
+  /// Number of files of a bucket of an append-only table that a compaction
+  /// rewrites.
+  static constexpr const char* kCompactionMinFileNum =
+      "compaction.min.file-num";
 
   /// Returns the name of the option that sets the aggregate function of
   /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.

@@ -131,6 +131,13 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     /// tables and 128 MB for primary-key tables.
     int64_t targetFileSize{kDefaultTargetFileSize};
 
+    /// The 'write.batch-size' option: the number of rows that a compaction, or
+    /// a write of the buffered rows of a primary-key table, writes to a data
+    /// file at a time. The file rolls over at 'targetFileSize' only after such
+    /// a batch. Writes to append-only tables do not buffer rows, and write each
+    /// batch that they take as it is.
+    int32_t writeBatchSize{1'024};
+
     /// The 'partition.default-name' option: the partition value of a path for
     /// a null or blank value.
     std::string partitionDefaultName{kDefaultPartitionName};
@@ -329,6 +336,28 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
 
     /// Write settings of a primary-key table, unset for an append-only table.
     std::optional<PrimaryKeyOptions> primaryKeyOptions;
+
+    /// How writes compact the files of each bucket of an append-only table
+    /// with fixed buckets, as Paimon Java's BucketedAppendFileStoreWrite
+    /// does with BucketedAppendCompactManager.
+    struct AppendCompaction {
+      /// PaimonTableOptions::kWriteOnly, or its older name
+      /// kWriteCompactionSkip. If true, writes do not compact: they only add
+      /// new files to a bucket, and a dedicated compaction job compacts the
+      /// bucket later. If false, each write also compacts the buckets that it
+      /// writes before it commits.
+      bool writeOnly{false};
+
+      /// The 'compaction.min.file-num' option: number of files that a
+      /// compaction rewrites.
+      int32_t minFileNum{5};
+
+      bool operator==(const AppendCompaction& other) const = default;
+    };
+
+    /// Compaction settings of an append-only table with fixed buckets, unset
+    /// for other tables and for data-evolution tables.
+    std::optional<AppendCompaction> appendCompaction;
 
     /// An index of the values of a column of a data file, which a
     /// 'file-index.<type>.columns' option asks for, and the

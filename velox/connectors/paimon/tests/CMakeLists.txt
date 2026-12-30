@@ -153,6 +153,17 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_exec_test_lib
   )
 
+  add_executable(velox_paimon_append_only_writer_test PaimonAppendOnlyWriterTest.cpp)
+  add_test(velox_paimon_append_only_writer_test velox_paimon_append_only_writer_test)
+  target_link_libraries(
+    velox_paimon_append_only_writer_test
+    velox_paimon_merge_reader_test_base
+    velox_test_util
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(velox_paimon_field_merge_split_reader_test PaimonFieldMergeSplitReaderTest.cpp)
   add_test(velox_paimon_field_merge_split_reader_test velox_paimon_field_merge_split_reader_test)
   target_link_libraries(

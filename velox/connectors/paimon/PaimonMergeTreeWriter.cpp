@@ -95,19 +95,6 @@ std::unique_ptr<PaimonMergeFunction> makeMergeFunction(
   return PaimonMergeFunction::create(bufferType, channels, options);
 }
 
-// Adds 'stats' to 'mergedStats'.
-void mergeRuntimeStats(
-    const folly::F14FastMap<std::string, RuntimeMetric>& stats,
-    folly::F14FastMap<std::string, RuntimeMetric>& mergedStats) {
-  for (const auto& [name, metric] : stats) {
-    auto [it, inserted] = mergedStats.emplace(name, metric);
-    if (!inserted) {
-      VELOX_CHECK_EQ(it->second.unit, metric.unit);
-      it->second.merge(metric);
-    }
-  }
-}
-
 } // namespace
 
 // static
@@ -172,7 +159,10 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
     CreateFileWriterFn createDataFileWriterFn,
     GetFileBytesFn getDataFileBytesFn,
     std::optional<compact::InlineCompactor::Options> compactionOptions)
-    : handle_(std::move(handle)),
+    : PaimonRecordWriter(
+          std::move(handle),
+          std::move(createDataFileWriterFn),
+          std::move(getDataFileBytesFn)),
       primaryKeyOptions_(handle_->writeOptions().primaryKeyOptions.value()),
       keyValueType_(keyValueType(*handle_)),
       bufferType_(makeBufferRowType(*handle_->rowType())),
@@ -188,17 +178,10 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
                     *primaryKeyOptions_.rowKindField))
               : std::nullopt),
       sortChannels_(makeSortChannels(*handle_)),
-      // Rolls over after each batch if 'target-file-size' is 0, as Paimon Java
-      // does after each check.
-      targetFileSize_(
-          static_cast<uint64_t>(
-              std::max<int64_t>(handle_->writeOptions().targetFileSize, 1))),
       sortPool_(sortPool),
       pool_(pool),
       nonReclaimableSection_(nonReclaimableSection),
       prefixSortConfig_(prefixSortConfig),
-      createDataFileWriterFn_(std::move(createDataFileWriterFn)),
-      getDataFileBytesFn_(std::move(getDataFileBytesFn)),
       mergeFunction_(makeMergeFunction(
           primaryKeyOptions_.mergeOptions,
           bufferType_,
@@ -211,7 +194,7 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
                     [this](
                         const RowVector& rows,
                         const DataFileCallback& onClose) {
-                      writeDataFile(rows, onClose);
+                      writeDataFile(toKeyValueRows(rows), onClose);
                     },
                     [this]() { closeDataFile(); })
               : nullptr),
@@ -368,8 +351,8 @@ void PaimonMergeTreeWriter::writeBuffer() {
     return;
   }
   sortBuffer_->noMoreInput();
-  for (auto batch = sortBuffer_->getOutput(kBatchSize); batch != nullptr;
-       batch = sortBuffer_->getOutput(kBatchSize)) {
+  for (auto batch = sortBuffer_->getOutput(batchSize_); batch != nullptr;
+       batch = sortBuffer_->getOutput(batchSize_)) {
     for (vector_size_t row = 0; row < batch->size(); ++row) {
       if (!keyRows_.empty() && !sameKey(keyRows_.back(), *batch, row)) {
         finishKey();
@@ -403,7 +386,7 @@ void PaimonMergeTreeWriter::finishKey() {
     return;
   }
   if (output_ == nullptr) {
-    output_ = BaseVector::create<RowVector>(bufferType_, kBatchSize, pool_);
+    output_ = BaseVector::create<RowVector>(bufferType_, batchSize_, pool_);
   }
   if (keyRows_.size() == 1) {
     // Paimon Java's ReducerMergeFunctionWrapper keeps the row of a key with
@@ -445,7 +428,7 @@ void PaimonMergeTreeWriter::finishKey() {
     copyRow(keyRows_.back());
   }
   keyRows_.clear();
-  if (numOutputRows_ == kBatchSize) {
+  if (numOutputRows_ == batchSize_) {
     writeOutput();
   }
 }
@@ -485,26 +468,10 @@ void PaimonMergeTreeWriter::writeOutput() {
   output_->resize(numOutputRows_);
   const auto rows = std::move(output_);
   numOutputRows_ = 0;
-  writeDataFile(*rows, [this](PaimonCommitMessage::DataFile file) {
-    addNewFile(std::move(file));
-  });
-}
-
-void PaimonMergeTreeWriter::writeDataFile(
-    const RowVector& rows,
-    const DataFileCallback& onClose) {
-  ensureDataFile(onClose).write(toKeyValueRows(rows));
-  if (getDataFileBytesFn_() >= targetFileSize_) {
-    closeDataFile();
-  }
-}
-
-dwio::common::Writer& PaimonMergeTreeWriter::ensureDataFile(
-    const DataFileCallback& onClose) {
-  if (dataFileWriter_ == nullptr) {
-    dataFileWriter_ = createDataFileWriterFn_(onClose);
-  }
-  return *dataFileWriter_;
+  writeDataFile(
+      toKeyValueRows(*rows), [this](PaimonCommitMessage::DataFile file) {
+        addNewFile(std::move(file));
+      });
 }
 
 void PaimonMergeTreeWriter::addNewFile(PaimonCommitMessage::DataFile file) {
@@ -528,15 +495,6 @@ void PaimonMergeTreeWriter::compact() {
   compactor_->compact();
 }
 
-void PaimonMergeTreeWriter::closeDataFile() {
-  if (dataFileWriter_ == nullptr) {
-    return;
-  }
-  dataFileWriter_->close();
-  mergeRuntimeStats(dataFileWriter_->runtimeStats(), closedFileStats_);
-  dataFileWriter_.reset();
-}
-
 std::unique_ptr<dwio::common::FileMetadata> PaimonMergeTreeWriter::close() {
   VELOX_CHECK(isFinishing());
   setState(State::kClosed);
@@ -546,24 +504,11 @@ std::unique_ptr<dwio::common::FileMetadata> PaimonMergeTreeWriter::close() {
 }
 
 void PaimonMergeTreeWriter::abort() {
-  setState(State::kAborted);
+  PaimonRecordWriter::abort();
   keyRows_.clear();
   output_.reset();
   sortBuffer_.reset();
   sortPool_->release();
-  if (dataFileWriter_ != nullptr) {
-    dataFileWriter_->abort();
-    dataFileWriter_.reset();
-  }
-}
-
-folly::F14FastMap<std::string, RuntimeMetric>
-PaimonMergeTreeWriter::runtimeStats() const {
-  auto stats = closedFileStats_;
-  if (dataFileWriter_ != nullptr) {
-    mergeRuntimeStats(dataFileWriter_->runtimeStats(), stats);
-  }
-  return stats;
 }
 
 } // namespace facebook::velox::connector::paimon

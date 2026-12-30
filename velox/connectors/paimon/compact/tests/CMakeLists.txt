@@ -43,6 +43,17 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gmock
   )
 
+  add_executable(velox_paimon_append_file_reader_test AppendFileReaderTest.cpp)
+  add_test(velox_paimon_append_file_reader_test velox_paimon_append_file_reader_test)
+  target_link_libraries(
+    velox_paimon_append_file_reader_test
+    velox_paimon_merge_reader_test_base
+    velox_hive_iceberg_splitreader
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(velox_paimon_inline_compactor_test InlineCompactorTest.cpp)
   velox_add_test_headers(velox_paimon_inline_compactor_test CompactionTestData.h)
   add_test(velox_paimon_inline_compactor_test velox_paimon_inline_compactor_test)
