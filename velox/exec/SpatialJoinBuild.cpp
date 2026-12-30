@@ -178,7 +178,10 @@ SpatialIndex SpatialJoinBuild::buildSpatialIndex(
       if (envelope.isEmpty()) [[unlikely]] {
         continue;
       }
-      envelope.rowIndex = offset + geometryCol.index(i);
+      // The probe reads build row `offset + i` of the merged build vectors.
+      // geometryCol.index(i) is the row in a dictionary's base vector, which
+      // differs from i when a filter wrapped the build column.
+      envelope.rowIndex = offset + i;
       bounds.merge(envelope);
       envelopes.push_back(std::move(envelope));
     }
