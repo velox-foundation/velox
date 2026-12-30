@@ -908,6 +908,14 @@ TEST_F(BitUtilTest, storeBitsToByte) {
   ASSERT_EQ(bytes[0], 0xAA);
   ASSERT_EQ(bytes[1], 0xA5);
   ASSERT_EQ(bytes[2], 0);
+
+  // 16 bits fill 2 bytes, low byte first.
+  uint8_t wide[4]{};
+  storeBitsToByte<16>(0x1234, wide, 16);
+  ASSERT_EQ(wide[0], 0);
+  ASSERT_EQ(wide[1], 0);
+  ASSERT_EQ(wide[2], 0x34);
+  ASSERT_EQ(wide[3], 0x12);
 }
 
 TEST_F(BitUtilTest, roundUp) {

@@ -49,7 +49,16 @@ void gatherBits(
         bits,
         simd::loadGatherIndices<int32_t>(indices + i, bitsLeft),
         bitsLeft);
-    bits::storeBitsToByte<kStep>(flags, resultPtr, i);
+    if constexpr (kStep == 16) {
+      // Writes one byte per 8 bits left, not a whole step of 16 bits.
+      if (bitsLeft > 8) {
+        bits::storeBitsToByte<16>(flags, resultPtr, i);
+      } else {
+        bits::storeBitsToByte<8>(flags, resultPtr, i);
+      }
+    } else {
+      bits::storeBitsToByte<kStep>(flags, resultPtr, i);
+    }
   }
 }
 
