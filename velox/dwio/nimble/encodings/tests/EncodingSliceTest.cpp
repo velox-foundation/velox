@@ -53,6 +53,7 @@
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -439,6 +440,12 @@ using EncodingSliceTypes = ::testing::Types<
     EncodingSliceConfig<nimble::DictionaryEncoding<uint32_t>>,
     EncodingSliceConfig<nimble::FixedBitWidthEncoding<uint32_t>>,
     EncodingSliceConfig<nimble::VarintEncoding<uint32_t>>,
+    EncodingSliceConfig<nimble::VarintV2Encoding<int32_t>>,
+    EncodingSliceConfig<nimble::VarintV2Encoding<uint32_t>>,
+    EncodingSliceConfig<nimble::VarintV2Encoding<int64_t>>,
+    EncodingSliceConfig<nimble::VarintV2Encoding<uint64_t>>,
+    EncodingSliceConfig<nimble::VarintV2Encoding<float>>,
+    EncodingSliceConfig<nimble::VarintV2Encoding<double>>,
     EncodingSliceConfig<nimble::RLEEncoding<uint32_t>>,
     EncodingSliceConfig<nimble::ConstantEncoding<uint32_t>>,
     EncodingSliceConfig<nimble::MainlyConstantEncoding<uint32_t>>,

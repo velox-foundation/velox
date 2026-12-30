@@ -367,6 +367,7 @@ bool canApplyValueDeltaPushdown(
     case EncodingType::PartitionedEliasFano:
     case EncodingType::Reversed:
     case EncodingType::MainlyInteger:
+    case EncodingType::VarintV2:
       return false;
   }
   NIMBLE_UNREACHABLE(
@@ -455,6 +456,7 @@ size_t applyValueDeltaPushdown(
     case EncodingType::PartitionedEliasFano:
     case EncodingType::Reversed:
     case EncodingType::MainlyInteger:
+    case EncodingType::VarintV2:
       NIMBLE_UNREACHABLE(
           "SliceEncoding push-down invoked on unsupported inner encoding: {}",
           encodingType);

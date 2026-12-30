@@ -45,6 +45,7 @@
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -322,6 +323,23 @@ std::string_view sliceBlockBitPackingV2(
           encoded, offset, length, buffer, options));
 }
 
+std::string_view sliceVarintV2(
+    std::string_view encoded,
+    DataType dataType,
+    uint32_t offset,
+    uint32_t length,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  NIMBLE_RETURN_BY_VARINT_DATA_TYPE_OR(
+      dataType,
+      T,
+      VarintV2Encoding<T>::slice(encoded, offset, length, buffer, options),
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "VarintV2 encoding only supports 4 and 8 byte numeric types, got {}.",
+          dataType));
+}
+
 std::string_view sliceVarint(
     std::string_view encoded,
     DataType dataType,
@@ -544,6 +562,8 @@ std::string_view EncodingSliceFactory::slice(
           encoded, dataType, offset, length, buffer, options);
     case EncodingType::Varint:
       return sliceVarint(encoded, dataType, offset, length, buffer, options);
+    case EncodingType::VarintV2:
+      return sliceVarintV2(encoded, dataType, offset, length, buffer, options);
     case EncodingType::DeltaBlock:
       return sliceDeltaBlock(
           encoded, dataType, offset, length, buffer, options);

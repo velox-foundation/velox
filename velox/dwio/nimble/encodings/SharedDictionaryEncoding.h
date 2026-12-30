@@ -450,6 +450,7 @@ class SharedDictionaryAlphabet {
       case EncodingType::FixedBitWidth:
       case EncodingType::FOR:
       case EncodingType::BlockBitPackingV2:
+      case EncodingType::VarintV2:
       case EncodingType::Fsst:
         return true;
       default:

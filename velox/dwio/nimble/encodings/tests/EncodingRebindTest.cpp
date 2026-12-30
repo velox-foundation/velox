@@ -39,6 +39,7 @@
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
@@ -206,6 +207,16 @@ TEST_F(EncodingRebindTest, fixedBitWidth) {
 TEST_F(EncodingRebindTest, varint) {
   expectRebinds<VarintEncoding<uint32_t>, uint32_t>(
       {1, 300, 70'000}, {{5, 6}, {1u << 30, 0}});
+}
+
+TEST_F(EncodingRebindTest, varintV2) {
+  for (const auto compression :
+       {CompressionType::Uncompressed, CompressionType::Zstd}) {
+    expectRebinds<VarintV2Encoding<int64_t>, int64_t>(
+        {-10, 0, 10, -20, 20},
+        {{1, 300, 70'000}, {-1'000'000, 1'000'000, 0}},
+        compression);
+  }
 }
 
 TEST_F(EncodingRebindTest, mainlyConstant) {

@@ -40,6 +40,7 @@
 #include "velox/dwio/nimble/encodings/ReversedEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
+#include "velox/dwio/nimble/encodings/VarintV2Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/deprecated/BlockBitPackingEncoding.h"
 #include "velox/dwio/nimble/encodings/views/DecodedStringBuffers.h"
@@ -942,4 +943,39 @@ TYPED_TEST(AlprdEncodingViewFuzzerTest, readAtMatchesMaterialize) {
       FLAGS_view_fuzzer_seed,
       Encoding::Options{},
       CompressionType::Uncompressed);
+}
+
+using VarintV2ViewTypes = ::testing::Types<
+    VarintV2Encoding<int32_t>,
+    VarintV2Encoding<uint32_t>,
+    VarintV2Encoding<int64_t>,
+    VarintV2Encoding<uint64_t>,
+    VarintV2Encoding<float>,
+    VarintV2Encoding<double>>;
+
+template <typename E>
+class VarintV2EncodingViewFuzzerTest : public ::testing::Test {};
+TYPED_TEST_SUITE(VarintV2EncodingViewFuzzerTest, VarintV2ViewTypes);
+
+TYPED_TEST(VarintV2EncodingViewFuzzerTest, readAtMatchesMaterialize) {
+  constexpr std::array kCompressions{
+      CompressionType::Uncompressed,
+      CompressionType::Zstd,
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+      CompressionType::MetaInternal,
+#endif
+  };
+  runEncodingViewFuzzer<TypeParam>(
+      FLAGS_view_fuzzer_iterations,
+      FLAGS_view_fuzzer_max_rows,
+      FLAGS_view_fuzzer_seed,
+      Encoding::Options{},
+      CompressionType::Uncompressed,
+      [&](std::mt19937& rng,
+          Encoding::Options& options,
+          CompressionType& compressionType) {
+        options.cacheEncodingView = folly::Random::oneIn(2, rng);
+        compressionType =
+            kCompressions[folly::Random::rand32(rng) % kCompressions.size()];
+      });
 }

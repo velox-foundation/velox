@@ -58,6 +58,7 @@ TEST(TypesTest, encodingTypeStringConversion) {
       {EncodingType::Sequence, "Sequence"},
       {EncodingType::Reversed, "Reversed"},
       {EncodingType::MainlyInteger, "MainlyInteger"},
+      {EncodingType::VarintV2, "VarintV2"},
   };
   for (const auto& [type, name] : testCases) {
     SCOPED_TRACE(name);

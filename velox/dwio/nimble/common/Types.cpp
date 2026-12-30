@@ -56,6 +56,7 @@ constexpr auto kEncodingTypes =
         {EncodingType::Sequence, "Sequence"},
         {EncodingType::Reversed, "Reversed"},
         {EncodingType::MainlyInteger, "MainlyInteger"},
+        {EncodingType::VarintV2, "VarintV2"},
     });
 
 constexpr auto kReadOnlyEncodingTypes = std::to_array<EncodingType>({

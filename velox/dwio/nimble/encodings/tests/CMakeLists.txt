@@ -92,6 +92,8 @@ add_executable(
   StatisticsTest.cpp
   TrivialEncodingViewTest.cpp
   VarintEncodingViewTest.cpp
+  VarintV2EncodingTest.cpp
+  VarintV2EncodingViewTest.cpp
   TrivialEncodingTest.cpp
   EncodingViewTestUtils.h
 )
