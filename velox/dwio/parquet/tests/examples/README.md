@@ -88,6 +88,30 @@ annotation, definition level, repetition level, and compression when useful.
 
 ## Numeric, decimal, date, and timestamp fixtures
 
+### `float16_with_statistics.parquet`, `float16_without_statistics.parquet`
+
+- Three FLOAT16 values stored as `FIXED_LEN_BYTE_ARRAY(2)`: 1.0,
+  1.0009765625, and 1.5. Their little-endian bytes are `00 3c`, `01 3c`,
+  and `00 3e`. Numeric min/max do not bound these values in byte order.
+- Purpose: Reading the raw bytes as VARCHAR must return the same IN matches
+  with and without statistics, including when the logical annotation is unknown
+  to the reader. Generated using PyArrow:
+
+```python
+import struct
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+values = pa.Array.from_buffers(
+    pa.float16(), 3,
+    [None, pa.py_buffer(struct.pack("<HHH", 0x3c00, 0x3c01, 0x3e00))])
+table = pa.Table.from_arrays([values], names=["f"])
+for enabled, suffix in [(True, "with"), (False, "without")]:
+    pq.write_table(table, f"float16_{suffix}_statistics.parquet",
+                   write_statistics=enabled, use_dictionary=False,
+                   compression="NONE")
+```
+
 ### `int.parquet`
 
 - Metadata: `created_by=parquet-cpp-arrow version 5.0.0`, 10 rows, 1 row group,
