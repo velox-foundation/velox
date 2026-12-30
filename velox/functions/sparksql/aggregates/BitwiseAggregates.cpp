@@ -20,51 +20,6 @@
 
 namespace facebook::velox::functions::aggregate::sparksql {
 
-namespace {
-
-template <typename T>
-class BitwiseXorAggregate : public BitwiseAggregateBase<T> {
- public:
-  explicit BitwiseXorAggregate(TypePtr resultType)
-      : aggregate::BitwiseAggregateBase<T>(
-            resultType,
-            /* initialValue = */ 0) {}
-
-  void addRawInput(
-      char** groups,
-      const SelectivityVector& rows,
-      const std::vector<VectorPtr>& args,
-      bool mayPushdown) override {
-    aggregate::SimpleNumericAggregate<T, T, T>::template updateGroups<true>(
-        groups,
-        rows,
-        args[0],
-        [](T& result, T value) { result ^= value; },
-        mayPushdown);
-  }
-
-  void addSingleGroupRawInput(
-      char* group,
-      const SelectivityVector& rows,
-      const std::vector<VectorPtr>& args,
-      bool mayPushdown) override {
-    aggregate::SimpleNumericAggregate<T, T, T>::updateOneGroup(
-        group,
-        rows,
-        args[0],
-        [](T& result, T value) { result ^= value; },
-        [](T& result, T value, int n) {
-          if ((n & 1) == 1) {
-            result ^= value;
-          }
-        },
-        mayPushdown,
-        this->initialValue_);
-  }
-};
-
-} // namespace
-
 void registerBitwiseAggregates(
     const std::string& prefix,
     bool withCompanionFunctions,

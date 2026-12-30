@@ -17,7 +17,6 @@
 #include <gtest/gtest.h>
 
 #include "velox/exec/Aggregate.h"
-#include "velox/functions/prestosql/aggregates/AggregateNames.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
 
 namespace facebook::velox::aggregate::test {
@@ -91,32 +90,6 @@ TEST_F(AggregationFunctionRegTest, orderSensitive) {
   for (const auto& entry : orderSensitiveFunctions) {
     ASSERT_TRUE(exec::getAggregateFunctionMetadata(entry).orderSensitive);
   }
-}
-
-TEST_F(AggregationFunctionRegTest, prestoSupportedSignatures) {
-  // Remove all functions and check for no entries.
-  clearAndCheckRegistry();
-
-  // Register without prefix and all signatures
-  aggregate::prestosql::registerAllAggregateFunctions("", true, false);
-  auto aggrFuncMapBase = exec::aggregateFunctions().copy();
-  EXPECT_EQ(aggrFuncMapBase[kBitwiseAnd].signatures.size(), 4);
-  EXPECT_EQ(aggrFuncMapBase[kBitwiseOr].signatures.size(), 4);
-  EXPECT_EQ(aggrFuncMapBase[kBitwiseXor].signatures.size(), 4);
-
-  // Register without prefix and only those signatures that are supported by
-  // Presto.
-  clearAndCheckRegistry();
-  aggregate::prestosql::registerAllAggregateFunctions("", true, true);
-  aggrFuncMapBase = exec::aggregateFunctions().copy();
-  EXPECT_EQ(aggrFuncMapBase[kBitwiseAnd].signatures.size(), 1);
-  EXPECT_EQ(aggrFuncMapBase[kBitwiseOr].signatures.size(), 1);
-  EXPECT_EQ(aggrFuncMapBase[kBitwiseXor].signatures.size(), 1);
-
-  EXPECT_EQ(aggrFuncMapBase[kTDigestAgg].signatures.size(), 3);
-
-  // Revert to previous state.
-  clearAndCheckRegistry();
 }
 
 TEST_F(AggregationFunctionRegTest, companionFunction) {

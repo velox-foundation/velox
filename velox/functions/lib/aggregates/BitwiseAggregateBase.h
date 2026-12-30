@@ -147,6 +147,48 @@ class BitwiseAndAggregate : public BitwiseAggregateBase<T> {
   }
 };
 
+/// Computes the bitwise XOR of all non-null input values.
+template <typename T>
+class BitwiseXorAggregate : public BitwiseAggregateBase<T> {
+ public:
+  explicit BitwiseXorAggregate(TypePtr resultType)
+      : BitwiseAggregateBase<T>(
+            resultType,
+            /* initialValue = */ 0) {}
+
+  void addRawInput(
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    SimpleNumericAggregate<T, T, T>::template updateGroups<true>(
+        groups,
+        rows,
+        args[0],
+        [](T& result, T value) { result ^= value; },
+        mayPushdown);
+  }
+
+  void addSingleGroupRawInput(
+      char* group,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    SimpleNumericAggregate<T, T, T>::updateOneGroup(
+        group,
+        rows,
+        args[0],
+        [](T& result, T value) { result ^= value; },
+        [](T& result, T value, int n) {
+          if ((n & 1) == 1) {
+            result ^= value;
+          }
+        },
+        mayPushdown,
+        this->initialValue_);
+  }
+};
+
 /// Registers aggregate 'T' under 'names' with one signature per type in
 /// 'inputTypes', each returning its input type. Supported input types are
 /// tinyint, smallint, integer and bigint.
@@ -176,7 +218,7 @@ std::vector<exec::AggregateRegistrationResult> registerBitwise(
           const TypePtr& resultType,
           const core::QueryConfig& config) -> std::unique_ptr<exec::Aggregate> {
         const std::string& name = names.front();
-        VELOX_CHECK_LE(argTypes.size(), 1, "{} takes only one argument", name);
+        VELOX_CHECK_EQ(argTypes.size(), 1, "{} takes only one argument", name);
         auto inputType = argTypes[0];
         switch (inputType->kind()) {
           case TypeKind::TINYINT:

@@ -1178,7 +1178,7 @@ TableEvolutionFuzzer::generateAggregationConfig(
   static const std::vector<std::string> supportedNumericAggs = {"min", "max"};
   static const std::vector<std::string> supportedBooleanAggs = {
       "bool_and", "bool_or"};
-  static const std::vector<std::string> supportedIntegerAggs = {
+  static const std::vector<std::string> supportedBigintAggs = {
       "bitwise_and_agg", "bitwise_or_agg", "bitwise_xor_agg"};
 
   // Randomly decide number of grouping keys (0 to 2)
@@ -1202,7 +1202,7 @@ TableEvolutionFuzzer::generateAggregationConfig(
   // and columns with filters should be excluded
   std::vector<std::string> aggregates;
   std::vector<int> availableNumericColumns;
-  std::vector<int> availableIntegerColumns;
+  std::vector<int> availableBigintColumns;
   std::vector<int> availableBooleanColumns;
   for (int i = 0; i < schema->size(); ++i) {
     if (usedColumnIndices.count(i) == 0) {
@@ -1213,15 +1213,15 @@ TableEvolutionFuzzer::generateAggregationConfig(
       }
 
       auto type = schema->childAt(i);
-      // Integer types: randomly choose between min/max or bitwise aggregations
-      // Note: Exclude DATE/Interval type as it doesn't support bitwise
-      // aggregations
+      // BIGINT randomly gets min/max or bitwise aggregations; narrower integer
+      // types get min/max. Exclude DATE and interval types, which don't
+      // support bitwise aggregations.
       if ((type->isInteger() || type->isBigint() || type->isSmallint() ||
            type->isTinyint()) &&
           !type->isDate() && !type->isIntervalDayTime() &&
           !type->isIntervalYearMonth()) {
-        if (folly::Random::oneIn(2, rng)) {
-          availableIntegerColumns.push_back(i);
+        if (folly::Random::oneIn(2, rng) && type->isBigint()) {
+          availableBigintColumns.push_back(i);
         } else {
           availableNumericColumns.push_back(i);
         }
@@ -1239,7 +1239,7 @@ TableEvolutionFuzzer::generateAggregationConfig(
 
   // Need at least one column to aggregate
   if (availableNumericColumns.empty() && availableBooleanColumns.empty() &&
-      availableIntegerColumns.empty()) {
+      availableBigintColumns.empty()) {
     return std::nullopt;
   }
 
@@ -1249,7 +1249,7 @@ TableEvolutionFuzzer::generateAggregationConfig(
   generateAggregatesForColumns(
       availableBooleanColumns, supportedBooleanAggs, schema, rng, aggregates);
   generateAggregatesForColumns(
-      availableIntegerColumns, supportedIntegerAggs, schema, rng, aggregates);
+      availableBigintColumns, supportedBigintAggs, schema, rng, aggregates);
 
   if (aggregates.empty()) {
     return std::nullopt;

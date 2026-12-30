@@ -22,7 +22,6 @@ velox_add_library(
   ArrayAggAggregate.cpp
   AverageAggregate.cpp
   BitwiseAggregates.cpp
-  BitwiseXorAggregate.cpp
   BoolAggregates.cpp
   CentralMomentsAggregates.cpp
   CountAggregate.cpp
@@ -70,7 +69,6 @@ velox_add_library(
   ArrayAggAggregate.h
   AverageAggregate.h
   BitwiseAggregates.h
-  BitwiseXorAggregate.h
   BoolAggregates.h
   CentralMomentsAggregates.h
   ChecksumAggregate.h
