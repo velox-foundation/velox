@@ -4246,6 +4246,7 @@ TEST_F(PaimonDataSinkTest, parquetCompression) {
   const std::vector<TestParam> testSettings = {
       {{}, common::CompressionKind_ZSTD},
       {{{"file.compression", "snappy"}}, common::CompressionKind_SNAPPY},
+      {{{"file.compression", "none"}}, common::CompressionKind_NONE},
       {{{"file.compression", "gzip"}, {"parquet.compression", "uncompressed"}},
        common::CompressionKind_NONE},
   };

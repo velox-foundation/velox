@@ -87,10 +87,16 @@ dwio::common::FileFormat dataFileFormat(const std::string& format) {
 // Returns the compression of Parquet files for 'codec', the value of the
 // option 'key'. Paimon Java's Parquet writer takes parquet-mr's codec names in
 // any capitalization. parquet-mr's LZ4 frames blocks as Hadoop does, and its
-// LZ4_RAW does not.
+// LZ4_RAW does not. 'none' in lowercase is no codec name, but means no
+// compression in the options for files of any format, such as
+// 'file.compression'. 'parquet.compression' does not take it.
 common::CompressionKind parquetCompressionKind(
     const std::string& key,
     const std::string& codec) {
+  if (codec == kNoCompression &&
+      key != PaimonTableOptions::kParquetCompression) {
+    return common::CompressionKind_NONE;
+  }
   const auto lower = lowerAscii(codec);
   if (lower == "uncompressed") {
     return common::CompressionKind_NONE;
@@ -127,7 +133,7 @@ std::optional<std::string> compressionExtension(
     return std::nullopt;
   }
   auto lower = lowerAscii(compression);
-  if (lower == "none") {
+  if (lower == kNoCompression) {
     return std::nullopt;
   }
   if (lower == "gzip") {

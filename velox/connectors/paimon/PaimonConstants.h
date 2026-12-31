@@ -92,4 +92,8 @@ inline constexpr std::string_view kDefaultPartitionName{
 /// of a changelog file.
 inline constexpr std::string_view kDefaultChangelogFilePrefix{"changelog-"};
 
+/// Value of the 'file.compression' and 'changelog-file.compression' table
+/// options for no compression.
+inline constexpr std::string_view kNoCompression{"none"};
+
 } // namespace facebook::velox::connector::paimon

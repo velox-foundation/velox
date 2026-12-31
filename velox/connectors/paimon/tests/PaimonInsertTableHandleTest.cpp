@@ -601,6 +601,12 @@ TEST_F(PaimonInsertTableHandleTest, compression) {
       {{{"file.compression", "snappy"}},
        common::CompressionKind_SNAPPY,
        ".parquet"},
+      // Paimon Java writes Parquet files without compression for 'none', which
+      // names leave out.
+      {{{"file.compression", "none"},
+        {"file.suffix.include.compression", "true"}},
+       common::CompressionKind_NONE,
+       ".parquet"},
       // Hadoop does not know 'uncompressed' and 'lz4_raw', so names hold them
       // as they are.
       {{{"file.compression", "uncompressed"},
@@ -846,6 +852,18 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_EQ(
         primaryKeyOptions.changelogProducer, PaimonChangelogProducer::kInput);
     EXPECT_EQ(primaryKeyOptions.changelogFilePrefix, "log-");
+  }
+  {
+    const auto handle = makeHandle(primaryKeyTableArgs({
+        {"changelog-producer", "input"},
+        {"file.compression", "none"},
+        {"changelog-file.compression", "none"},
+    }));
+    const auto& options = handle->writeOptions();
+    EXPECT_EQ(options.compressionKind, common::CompressionKind_NONE);
+    EXPECT_EQ(
+        options.primaryKeyOptions.value().changelogProducer,
+        PaimonChangelogProducer::kInput);
   }
 }
 
@@ -1205,9 +1223,13 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
        "Paimon table option must be true or false: write.compaction-skip"},
       {{{"file.format", "orc"}},
        "Paimon writes support only Parquet and Nimble files: orc"},
-      {{{"file.compression", "none"}},
+      // Only 'none' in lowercase writes no compression, as in Paimon Java.
+      {{{"file.compression", "NONE"}},
        "Paimon table option must be a Parquet compression codec: "
        "file.compression"},
+      {{{"parquet.compression", "none"}},
+       "Paimon table option must be a Parquet compression codec: "
+       "parquet.compression"},
       {{{"parquet.compression", "brotli"}},
        "Paimon table option must be a Parquet compression codec: "
        "parquet.compression"},
