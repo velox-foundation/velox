@@ -115,6 +115,11 @@ class PaimonSpecialFields {
   /// Name prefix of the key columns.
   static constexpr std::string_view kKeyColumnPrefix{"_KEY_"};
 
+  /// Returns whether 'name' is the name of a system column, which no column of
+  /// a table has: one of the columns above or a key column. Same as Paimon
+  /// Java's SpecialFields.isSystemField().
+  static bool isSystemColumn(std::string_view name);
+
   /// Returns the field ID of the _KEY_<name> column of primary-key data files
   /// that copies the key column with field ID 'fieldId', as Paimon Java's
   /// SpecialFields.KEY_FIELD_ID_START + 'fieldId' gives it.

@@ -306,7 +306,8 @@ PaimonSchemaEvolution::PaimonSchemaEvolution(
   // Every ALTER TABLE makes a new schema, including those that change only
   // table options or comments. Such a schema has the columns of the table.
   if (*fileSchema.rowType == *tableSchema.rowType &&
-      fileSchema.fieldIds == tableSchema.fieldIds) {
+      fileSchema.fieldIds == tableSchema.fieldIds &&
+      fileSchema.types == tableSchema.types) {
     return;
   }
   tableSchema_ = &tableSchema;
@@ -338,6 +339,7 @@ void PaimonSchemaEvolution::checkColumns(
     if (!fileIndex.has_value()) {
       continue;
     }
+    fileSchema_->checkColumnType(*fileIndex);
     checkField(
         name,
         *tableSchema_->rowType->childAt(*tableIndex),

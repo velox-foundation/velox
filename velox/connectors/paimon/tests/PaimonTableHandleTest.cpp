@@ -668,13 +668,19 @@ TEST_F(PaimonTableHandleTest, schemas) {
             std::move(schemas));
       };
   const PaimonTableHandle::Schema current{
-      .rowType = currentType, .fieldIds = currentIds};
+      .rowType = currentType,
+      .fieldIds = currentIds,
+      .types = {
+          "BIGINT", "ARRAY<ROW<`name` STRING>>", "MAP<STRING, ROW<`x` INT>>"}};
   const PaimonTableHandle::Schema old{
       .rowType = ROW({{"id", INTEGER()}, {"name", VARCHAR()}}),
-      .fieldIds = {field(1, {}), field(2, {})}};
+      .fieldIds = {field(1, {}), field(2, {})},
+      .types = {"INT NOT NULL", "VARCHAR(10)"}};
   const auto withFieldIds = [&](std::vector<PaimonFieldId> fieldIds) {
     return PaimonTableHandle::Schema{
-        .rowType = currentType, .fieldIds = std::move(fieldIds)};
+        .rowType = currentType,
+        .fieldIds = std::move(fieldIds),
+        .types = current.types};
   };
 
   {
@@ -689,8 +695,11 @@ TEST_F(PaimonTableHandleTest, schemas) {
     const auto copy = ISerializable::deserialize<PaimonTableHandle>(obj);
     EXPECT_EQ(copy->schemas().at(2).fieldIds, currentIds);
     EXPECT_EQ(*copy->schemas().at(0).rowType, *old.rowType);
+    EXPECT_EQ(copy->schemas().at(0).types, old.types);
+    EXPECT_EQ(copy->schemas().at(2).types, current.types);
     EXPECT_EQ(copy->serialize(), obj);
   }
+
   {
     // A table whose files all have the current schema leaves schemas off the
     // wire.
@@ -743,15 +752,28 @@ TEST_F(PaimonTableHandleTest, schemas) {
   }
   {
     VELOX_ASSERT_USER_THROW(
-        make({{0, {.rowType = nullptr, .fieldIds = {}}}, {2, current}}),
+        make(
+            {{0, {.rowType = nullptr, .fieldIds = {}, .types = {}}},
+             {2, current}}),
         "Paimon schema must have columns: 0");
   }
   {
     VELOX_ASSERT_USER_THROW(
         make(
-            {{0, {.rowType = old.rowType, .fieldIds = {field(1, {})}}},
+            {{0,
+              {.rowType = old.rowType,
+               .fieldIds = {field(1, {})},
+               .types = old.types}},
              {2, current}}),
         "Paimon field IDs must be aligned to the columns of schema 0");
+  }
+  {
+    VELOX_ASSERT_USER_THROW(
+        make(
+            {{0,
+              {.rowType = old.rowType, .fieldIds = old.fieldIds, .types = {}}},
+             {2, current}}),
+        "(0 vs. 2) Paimon types must be aligned to the columns of schema 0");
   }
   {
     // The field IDs of other schemas follow the rules of those of the table.
@@ -759,7 +781,8 @@ TEST_F(PaimonTableHandleTest, schemas) {
         make(
             {{0,
               {.rowType = old.rowType,
-               .fieldIds = {field(1, {}), field(1, {})}}},
+               .fieldIds = {field(1, {}), field(1, {})},
+               .types = old.types}},
              {2, current}}),
         "Duplicate Paimon field ID 1");
   }

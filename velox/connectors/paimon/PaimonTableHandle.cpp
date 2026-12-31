@@ -25,9 +25,13 @@
 #include <unordered_set>
 
 #include "velox/connectors/paimon/PaimonTableOptions.h"
+#include "velox/connectors/paimon/PaimonType.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
+
+// Name of the Paimon types of the columns in the serialized form of a schema.
+constexpr const char* kTypesKey{"types"};
 
 // Returns every table column, then the rowkind and _SEQUENCE_NUMBER columns of
 // 'filterColumnHandles'. Paimon writes partition columns into data files at
@@ -546,6 +550,10 @@ void checkNestedFieldIds(
 
 } // namespace
 
+void PaimonTableHandle::Schema::checkColumnType(column_index_t column) const {
+  PaimonType::parse(types[column], rowType->childAt(column));
+}
+
 // static
 void PaimonTableHandle::Schema::check(
     const std::unordered_map<int64_t, Schema>& schemas,
@@ -563,6 +571,11 @@ void PaimonTableHandle::Schema::check(
         schema.fieldIds.size(),
         schema.rowType->size(),
         "Paimon field IDs must be aligned to the columns of schema {}",
+        id);
+    VELOX_USER_CHECK_EQ(
+        schema.types.size(),
+        schema.rowType->size(),
+        "Paimon types must be aligned to the columns of schema {}",
         id);
     std::unordered_set<int32_t> ids;
     for (column_index_t i = 0; i < schema.rowType->size(); ++i) {
@@ -606,6 +619,7 @@ folly::dynamic PaimonTableHandle::Schema::serialize(
     schemaObject["id"] = id;
     schemaObject["rowType"] = schema.rowType->serialize();
     schemaObject["fieldIds"] = std::move(schemaFieldIds);
+    schemaObject[kTypesKey] = ISerializable::serialize(schema.types);
     schemaObjects.push_back(std::move(schemaObject));
   }
   return schemaObjects;
@@ -622,7 +636,9 @@ PaimonTableHandle::Schema::deserialize(
     Schema schema{
         .rowType = ISerializable::deserialize<RowType>(
             schemaObject.at("rowType"), context),
-        .fieldIds = {}};
+        .fieldIds = {},
+        .types = ISerializable::deserialize<std::vector<std::string>>(
+            schemaObject.at(kTypesKey))};
     for (const auto& fieldId : schemaObject.at("fieldIds")) {
       schema.fieldIds.push_back(PaimonFieldId::create(fieldId));
     }
@@ -631,6 +647,19 @@ PaimonTableHandle::Schema::deserialize(
     VELOX_USER_CHECK(inserted, "Duplicate Paimon schema: {}", id);
   }
   return schemas;
+}
+
+void PaimonTableHandle::checkColumnType(const std::string& name) const {
+  const auto column = rowType_->getChildIdx(name);
+  if (schemas_.empty()) {
+    return;
+  }
+  const auto schema = schemas_.find(schemaId_);
+  VELOX_CHECK(
+      schema != schemas_.end(),
+      "Paimon table schemas must include the current schema: {}",
+      schemaId_);
+  schema->second.checkColumnType(column);
 }
 
 // static

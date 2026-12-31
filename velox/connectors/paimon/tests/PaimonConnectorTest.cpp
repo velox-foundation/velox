@@ -39,6 +39,7 @@
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
+#include "velox/connectors/paimon/PaimonType.h"
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/dwio/dwrf/writer/Writer.h"
@@ -1017,7 +1018,7 @@ class PaimonConnectorTest : public exec::test::HiveConnectorTestBase {
   // Returns the handle of a table of the current schema 'schema', whose field
   // IDs tests of schema changes take from the files of older schemas. The
   // table takes 'schema' as schema 1, and 'schemas' as the schemas of its data
-  // files.
+  // files. Schemas without Paimon types take those that their Velox types tell.
   static std::shared_ptr<PaimonTableHandle> makeTableHandle(
       const Schema& schema,
       PaimonTableType tableType,
@@ -1025,6 +1026,14 @@ class PaimonConnectorTest : public exec::test::HiveConnectorTestBase {
       std::unordered_map<std::string, std::string> options,
       common::SubfieldFilters subfieldFilters,
       std::unordered_map<int64_t, Schema> schemas) {
+    for (auto& [_, tableSchema] : schemas) {
+      if (!tableSchema.types.empty()) {
+        continue;
+      }
+      for (const auto& type : tableSchema.rowType->children()) {
+        tableSchema.types.emplace_back(PaimonType::fromVelox(type).toString());
+      }
+    }
     return std::make_shared<PaimonTableHandle>(
         kPaimonConnectorId,
         "paimon_table",
@@ -2667,6 +2676,27 @@ TEST_F(PaimonConnectorTest, queryValidationBeforeFileOpen) {
       connector->createDataSource(
           ROW({{"missing", BIGINT()}}), table, idColumns, context.get()),
       "ColumnHandle is missing for output column: missing");
+  VELOX_ASSERT_USER_THROW(
+      connector->createDataSource(
+          ROW("missing", BIGINT()),
+          table,
+          makePaimonColumnHandles(ROW("missing", BIGINT())),
+          context.get()),
+      "Field not found: missing. Available fields are: id, p.");
+  // A column that takes its values from the split is not a table column.
+  const std::string pathColumn{"$path"};
+  EXPECT_NE(
+      connector->createDataSource(
+          ROW(pathColumn, VARCHAR()),
+          table,
+          {{pathColumn,
+            std::make_shared<PaimonColumnHandle>(
+                pathColumn,
+                12,
+                connector::FileColumnHandle::ColumnType::kSynthesized,
+                VARCHAR())}},
+          context.get()),
+      nullptr);
   VELOX_ASSERT_THROW(
       connector->createDataSource(
           ROW({{"id", BIGINT()}}),
@@ -5726,6 +5756,76 @@ TEST_F(PaimonConnectorTest, schemaEvolutionErrors) {
               "Paimon reader does not support this column type change yet: "
               "column v, VARCHAR to BIGINT, file {}",
               files[1]->getPath()));
+    }
+  }
+}
+
+// Reads fail for a column that has a Paimon type that is not supported in the
+// current schema or in the schema of a data file, and read the other columns.
+TEST_F(PaimonConnectorTest, unsupportedPaimonTypes) {
+  const auto rowType = ROW({{"id", BIGINT()}, {"v", VARCHAR()}});
+  const auto makeSchema = [&](const std::string& type) {
+    return Schema{
+        .rowType = rowType,
+        .fieldIds = {field(1), field(2)},
+        .types = {"BIGINT", type}};
+  };
+  const auto ids = makeFlatVector<int64_t>({1, 2});
+  const auto input = makeRowVector(
+      {"id", "v"}, {ids, makeFlatVector<std::string>({"a ", "bc"})});
+  struct TestParam {
+    std::string tableType;
+    std::string fileType;
+
+    std::string debugString() const {
+      return fmt::format("tableType {}, fileType {}", tableType, fileType);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"CHAR(2)", "CHAR(2)"},
+      {"CHAR(2)", "STRING"},
+      {"STRING", "CHAR(2)"},
+  };
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(1);
+    const auto& path = files[0]->getPath();
+    writeFile(path, input, format, {field(1), field(2)});
+    const auto split =
+        makePaimonSplit({makeDataFile(path, format, /*schemaId=*/0)});
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(
+          fmt::format("{}, format {}", testData.debugString(), format));
+      const auto tableSchema = makeSchema(testData.tableType);
+      const auto makePlan = [&](const RowTypePtr& outputType,
+                                common::SubfieldFilters filters) {
+        return makeScanPlan(
+            outputType,
+            makeTableHandle(
+                tableSchema,
+                PaimonTableType::kAppendOnly,
+                /*primaryKeys=*/{},
+                /*options=*/{},
+                std::move(filters),
+                {{0, makeSchema(testData.fileType)}, {1, tableSchema}}));
+      };
+      const auto idType = ROW("id", BIGINT());
+      exec::test::AssertQueryBuilder(makePlan(idType, /*filters=*/{}))
+          .split(split)
+          .assertResults(makeRowVector({ids}));
+
+      common::SubfieldFilters filters;
+      filters.emplace(
+          common::Subfield("v"), std::make_unique<common::IsNotNull>());
+      for (const auto& plan :
+           {makePlan(rowType, /*filters=*/{}),
+            makePlan(idType, std::move(filters))}) {
+        SCOPED_TRACE(plan->toString(/*detailed=*/true));
+        VELOX_ASSERT_THROW_CODE(
+            exec::test::AssertQueryBuilder(plan).split(split).copyResults(
+                pool()),
+            error_code::kNotImplemented,
+            "Paimon type is not supported yet: CHAR, column type CHAR(2)");
+      }
     }
   }
 }

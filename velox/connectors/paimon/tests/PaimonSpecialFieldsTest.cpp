@@ -101,6 +101,17 @@ TEST(PaimonSpecialFieldsTest, columnNames) {
   EXPECT_EQ(PaimonSpecialFields::kRowIdColumn, "_ROW_ID");
   EXPECT_EQ(PaimonSpecialFields::kLevelColumn, "_LEVEL");
   EXPECT_EQ(PaimonSpecialFields::kRowKindColumn, "rowkind");
+  for (const auto& name :
+       {"_SEQUENCE_NUMBER",
+        "_VALUE_KIND",
+        "_LEVEL",
+        "rowkind",
+        "_ROW_ID",
+        "_KEY_id"}) {
+    SCOPED_TRACE(name);
+    EXPECT_TRUE(PaimonSpecialFields::isSystemColumn(name));
+  }
+  EXPECT_FALSE(PaimonSpecialFields::isSystemColumn("id"));
 }
 
 TEST(PaimonSpecialFieldsTest, primitives) {

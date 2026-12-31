@@ -1200,17 +1200,22 @@ TEST_F(PaimonInsertTableHandleTest, invalidSchema) {
 TEST_F(PaimonInsertTableHandleTest, schemas) {
   const HandleArgs args;
   const PaimonTableHandle::Schema current{
-      .rowType = args.rowType, .fieldIds = args.fieldIds};
+      .rowType = args.rowType,
+      .fieldIds = args.fieldIds,
+      .types = {"BIGINT", "STRING", "TIMESTAMP(6)", "ARRAY<STRING>"}};
   const PaimonTableHandle::Schema old{
       .rowType = ROW({{"id", INTEGER()}, {"dt", VARCHAR()}}),
-      .fieldIds = {{0, {}}, {1, {}}}};
+      .fieldIds = {{0, {}}, {1, {}}},
+      .types = {"INT", "STRING"}};
   const auto handle = makeHandle({.schemas = {{1, old}, {3, current}}});
   EXPECT_EQ(handle->schemas().size(), 2);
   EXPECT_EQ(*handle->schemas().at(1).rowType, *old.rowType);
+  EXPECT_EQ(handle->schemas().at(3).types, current.types);
   const auto copy =
       ISerializable::deserialize<PaimonInsertTableHandle>(handle->serialize());
   EXPECT_EQ(copy->serialize(), handle->serialize());
   EXPECT_EQ(copy->schemas().at(1).fieldIds, old.fieldIds);
+  EXPECT_EQ(copy->schemas().at(3).types, current.types);
 
   EXPECT_THAT(makeHandle({})->schemas(), testing::IsEmpty());
   EXPECT_FALSE(makeHandle({})->serialize().count("schemas"));

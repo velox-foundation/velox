@@ -181,6 +181,13 @@ folly::dynamic PaimonFieldId::serialize() const {
 }
 
 // static
+bool PaimonSpecialFields::isSystemColumn(std::string_view name) {
+  return name == kSequenceNumberColumn || name == kValueKindColumn ||
+      name == kLevelColumn || name == kRowKindColumn || name == kRowIdColumn ||
+      name.starts_with(kKeyColumnPrefix);
+}
+
+// static
 PaimonFieldId PaimonFieldId::create(const folly::dynamic& obj) {
   const auto id = obj.at("id").asInt();
   VELOX_USER_CHECK_GE(id, -1, "Paimon field ID must not be less than -1");

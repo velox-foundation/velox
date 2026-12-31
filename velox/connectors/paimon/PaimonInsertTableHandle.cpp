@@ -321,20 +321,6 @@ void setStatsModes(
   writeOptions.statsModes = std::move(valueStatsModes);
 }
 
-// Names of the columns of the data files of primary-key tables, which the
-// columns of the tables must not have, as Paimon Java's SpecialFields lists
-// them.
-const std::vector<std::string_view>& systemColumns() {
-  static const std::vector<std::string_view> kColumns{
-      PaimonSpecialFields::kSequenceNumberColumn,
-      PaimonSpecialFields::kValueKindColumn,
-      PaimonSpecialFields::kLevelColumn,
-      PaimonSpecialFields::kRowKindColumn,
-      PaimonSpecialFields::kRowIdColumn,
-  };
-  return kColumns;
-}
-
 // Returns whether a table writer only adds new files, and leaves compactions
 // to a dedicated job: PaimonTableOptions::kWriteOnly, or if it is not set, its
 // older name kWriteCompactionSkip.
@@ -431,8 +417,7 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
         PaimonSpecialFields::kKeyColumnPrefix,
         name);
     VELOX_USER_CHECK(
-        std::find(systemColumns().begin(), systemColumns().end(), name) ==
-            systemColumns().end(),
+        !PaimonSpecialFields::isSystemColumn(name),
         "Paimon column name must not be a system column name: {}",
         name);
   }

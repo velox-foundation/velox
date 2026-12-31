@@ -333,6 +333,15 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     /// Field IDs of the columns of 'rowType', one tree per column in order.
     std::vector<PaimonFieldId> fieldIds{};
 
+    /// Paimon types of the columns of 'rowType', one per column in order, as
+    /// Paimon Java's DataType.asSQLString() prints them, e.g. TIMESTAMP(3).
+    std::vector<std::string> types{};
+
+    /// Fails if PaimonType::parse() does, for the Paimon type of column
+    /// 'column' of 'rowType': the type is not supported, e.g. CHAR(n), or does
+    /// not map to the Velox type of the column.
+    void checkColumnType(column_index_t column) const;
+
     /// Checks 'schemas', the schemas by ID of a table whose current schema
     /// 'schemaId' has the columns 'rowType' with the field IDs 'fieldIds'.
     /// 'schemas' must be empty or include the current schema.
@@ -405,6 +414,12 @@ class PaimonTableHandle final : public connector::FileTableHandle {
   const std::vector<PaimonFieldId>& fieldIds() const {
     return fieldIds_;
   }
+
+  /// Fails if Schema::checkColumnType() of the current schema does for the
+  /// table column 'name', e.g. a CHAR(n) column, or if the table has no such
+  /// column. An empty schemas() does not tell the Paimon types, so their check
+  /// is skipped then.
+  void checkColumnType(const std::string& name) const;
 
   PaimonTableType tableType() const {
     return tableType_;

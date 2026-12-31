@@ -20,6 +20,7 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/connectors/paimon/PaimonType.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -28,10 +29,19 @@ PaimonFieldId field(int32_t id, std::vector<PaimonFieldId> children = {}) {
   return PaimonFieldId{.id = id, .children = std::move(children)};
 }
 
-// Returns a table whose current schema is schemas[currentId].
+// Returns a table whose current schema is schemas[currentId]. Schemas without
+// Paimon types take those that their Velox types tell.
 std::shared_ptr<PaimonTableHandle> makeTable(
     std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas,
     int64_t currentId) {
+  for (auto& [_, schema] : schemas) {
+    if (!schema.types.empty()) {
+      continue;
+    }
+    for (const auto& type : schema.rowType->children()) {
+      schema.types.emplace_back(PaimonType::fromVelox(type).toString());
+    }
+  }
   const auto current = schemas.at(currentId);
   return std::make_shared<PaimonTableHandle>(
       "test-paimon",

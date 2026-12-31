@@ -6,15 +6,17 @@ planned the splits of each table and read them. Each case directory holds:
 
 - `table.json`: the columns as Hive type strings, the field IDs of the fields
   nested in them as `PaimonFieldId` JSON, the primary and partition keys, and
-  the table options. When data files have older schemas, also the columns and
-  field IDs of those schemas and the current one.
+  the table options. When data files have older schemas, also the columns,
+  field IDs and Paimon types of those schemas and the current one, the types
+  as Paimon Java's `DataType.asSQLString()` prints them.
 - `splits.json`: the splits Paimon Java planned, as `PaimonConnectorSplit` JSON
   with paths relative to the case directory. Data files of older schemas name
   their schemas.
 - `expected.json`: the rows Paimon Java read from those splits, one JSON array
-  per row. Decimals are strings, binary values are base64, and maps are arrays
-  of [key, value] pairs in the order Paimon Java returned them, which the test
-  checks.
+  per row. Decimals are strings, binary values are base64, timestamps are
+  [milliseconds since 1970-01-01 00:00:00, nanoseconds of the millisecond]
+  pairs, and maps are arrays of [key, value] pairs in the order Paimon Java
+  returned them, which the test checks.
 - `audit_log.json`: the rows Paimon Java's `audit_log` system table read from
   those splits, which keeps DELETE and UPDATE_BEFORE rows: the kind of each
   row, as its `rowkind` column returns it, then for a primary-key table its

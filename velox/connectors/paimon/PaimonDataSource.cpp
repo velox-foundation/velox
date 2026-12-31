@@ -201,6 +201,17 @@ PaimonDataSource::PaimonDataSource(
   for (const auto& handle : paimonTableHandle_->filterColumnHandles()) {
     checkSystemColumn(*handle, *paimonTableHandle_);
   }
+  // The ScanSpec has the columns that the scan reads for its output and its
+  // filters. Those that are not columns of the table take their values from the
+  // split or from readers.
+  for (const auto& column : fileScanState_->scanSpec->children()) {
+    const auto& name = column->fieldName();
+    if (column->columnType() == common::ScanSpec::ColumnType::kRegular &&
+        !infoColumns_.contains(name) &&
+        !PaimonSpecialFields::isSystemColumn(name)) {
+      paimonTableHandle_->checkColumnType(name);
+    }
+  }
 }
 
 void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {

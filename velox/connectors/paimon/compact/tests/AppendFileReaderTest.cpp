@@ -281,8 +281,9 @@ TEST_F(AppendFileReaderTest, olderSchema) {
       /*sampleRate=*/1.0,
       /*dbName=*/"",
       /*primaryKeys=*/{},
-      {{kOldSchemaId, {oldType, makeFieldIds(*oldType)}},
-       {kNewSchemaId, {newType, makeFieldIds(*newType)}}});
+      {{kOldSchemaId, {oldType, makeFieldIds(*oldType), {"BIGINT", "INT"}}},
+       {kNewSchemaId,
+        {newType, makeFieldIds(*newType), {"BIGINT", "BIGINT", "STRING"}}}});
   std::vector<PaimonDataFile> files{writeFile(oldRows), writeFile(newRows)};
   files[0].schemaId = kOldSchemaId;
   files[1].schemaId = kNewSchemaId;

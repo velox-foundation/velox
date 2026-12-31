@@ -223,6 +223,13 @@ Variant toVariant(const folly::dynamic& json, const TypePtr& type) {
       return Variant(json.asString());
     case TypeKind::VARBINARY:
       return Variant::binary(encoding::Base64::decode(json.asString()));
+    case TypeKind::TIMESTAMP: {
+      // [milliseconds since 1970-01-01 00:00:00, nanoseconds of the
+      // millisecond].
+      const auto timestamp = Timestamp::fromMillis(json[0].asInt());
+      return Variant(Timestamp(
+          timestamp.getSeconds(), timestamp.getNanos() + json[1].asInt()));
+    }
     case TypeKind::ARRAY: {
       std::vector<Variant> elements;
       for (const auto& element : json) {
@@ -311,16 +318,19 @@ GoldenTable readGoldenTable(
       std::vector<std::string> schemaNames;
       std::vector<TypePtr> schemaTypes;
       std::vector<PaimonFieldId> schemaFieldIds;
+      std::vector<std::string> paimonTypes;
       for (const auto& column : schemaObject["columns"]) {
         schemaNames.emplace_back(column["name"].asString());
         schemaTypes.emplace_back(typeParser.parse(column["type"].asString()));
         schemaFieldIds.emplace_back(PaimonFieldId::create(column["fieldId"]));
+        paimonTypes.emplace_back(column["paimonType"].asString());
       }
       schemas.emplace(
           schemaObject["id"].asInt(),
           PaimonTableHandle::Schema{
               .rowType = ROW(std::move(schemaNames), std::move(schemaTypes)),
-              .fieldIds = std::move(schemaFieldIds)});
+              .fieldIds = std::move(schemaFieldIds),
+              .types = std::move(paimonTypes)});
     }
   }
   const auto makeTableHandle =
