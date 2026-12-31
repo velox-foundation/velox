@@ -186,6 +186,9 @@ class TrieClusterIndexFactory : public ClusterIndexFactory {
   ///
   /// For a BIGINT key column, ascending, the values 5 and 6 are the levels
   /// 5 ^ 2^63 and 6 ^ 2^63, and an exclusive lower bound of 5 is the key of 6.
+  /// The next value of a string of an ascending VARCHAR or VARBINARY column is
+  /// the string followed by a zero byte, so a carry into the levels before
+  /// stops there.
   std::unique_ptr<IndexKeyEncoder> createKeyEncoder(
       const std::vector<std::string>& columns,
       const velox::RowTypePtr& inputType,
