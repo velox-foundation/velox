@@ -36,7 +36,20 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
             requestedType,
             params,
             scanSpec,
-            std::move(fileType)) {}
+            std::move(fileType)),
+        narrowedKind_(
+            static_cast<const ParquetTypeWithId&>(this->fileType())
+                .narrowedIntKind(requestedType->kind())) {}
+
+  void filterRowGroups(
+      uint64_t rowGroupSize,
+      const dwio::common::StatsContext& context,
+      dwio::common::FormatData::FilterRowGroupsResult& result) const override {
+    if (!narrowedKind_) {
+      SelectiveIntegerColumnReader::filterRowGroups(
+          rowGroupSize, context, result);
+    }
+  }
 
   bool hasBulkPath() const override {
     if (formatData_->as<ParquetData>().isDeltaBinaryPacked()) {
@@ -99,12 +112,63 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
     readOffset_ += rows.back() + 1;
   }
 
-  template <typename ColumnVisitor>
-  void readWithVisitor(const RowSet& rows, ColumnVisitor visitor) {
-    formatData_->as<ParquetData>().readWithVisitor(visitor);
+  template <typename Visitor>
+  void readWithVisitor(const RowSet& rows, Visitor visitor) {
+    auto& data = formatData_->as<ParquetData>();
+    if constexpr (
+        Visitor::kHasFilter &&
+        std::is_same_v<typename Visitor::DataType, int32_t>) {
+      if (narrowedKind_) {
+        const NarrowingFilter<common::Filter> filter{
+            visitor.filter(), *narrowedKind_};
+        using FilteredVisitor = dwio::common::ColumnVisitor<
+            int32_t,
+            NarrowingFilter<common::Filter>,
+            typename Visitor::Extract,
+            Visitor::dense>;
+        data.readWithVisitor(
+            FilteredVisitor(filter, this, rows, visitor.extractValues()));
+        return;
+      }
+    }
+    data.readWithVisitor(visitor);
   }
 
  private:
+  // Keep the decoder and dictionary at physical width. Only the predicate
+  // sees the same signed low bits as the projected TINYINT or SMALLINT.
+  template <typename TFilter>
+  struct NarrowingFilter {
+    const TFilter& filter;
+    const TypeKind target;
+    static constexpr bool deterministic = TFilter::deterministic;
+
+    bool testInt64(int64_t value) const {
+      return filter.testInt64(
+          target == TypeKind::TINYINT ? static_cast<int8_t>(value)
+                                      : static_cast<int16_t>(value));
+    }
+
+    xsimd::batch_bool<int32_t> testValues(xsimd::batch<int32_t> values) const {
+      const int shift = target == TypeKind::TINYINT ? 24 : 16;
+      return filter.testValues((values << shift) >> shift);
+    }
+
+    bool testNull() const {
+      return filter.testNull();
+    }
+
+    int getPrecedingPositionsToFail() const {
+      return filter.getPrecedingPositionsToFail();
+    }
+
+    int getSucceedingPositionsToFail() const {
+      return filter.getSucceedingPositionsToFail();
+    }
+  };
+
+  const std::optional<TypeKind> narrowedKind_;
+
   // Rescales integer or decimal values to match the requested decimal type.
   // For INT->Decimal, fileScale is 0; for Decimal->Decimal, fileScale comes
   // from the file's decimal type.

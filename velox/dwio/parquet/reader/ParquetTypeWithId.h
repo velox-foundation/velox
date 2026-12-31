@@ -50,7 +50,8 @@ class ParquetTypeWithId : public dwio::common::TypeWithId {
       bool isRepeated,
       int32_t precision = 0,
       int32_t scale = 0,
-      int32_t typeLength = 0)
+      int32_t typeLength = 0,
+      TypeKind requestedKind = TypeKind::UNKNOWN)
       : TypeWithId(type, std::move(children), id, maxId, column),
         name_(name),
         parquetType_(parquetType),
@@ -62,7 +63,20 @@ class ParquetTypeWithId : public dwio::common::TypeWithId {
         isRepeated_(isRepeated),
         precision_(precision),
         scale_(scale),
-        typeLength_(typeLength) {}
+        typeLength_(typeLength),
+        requestedKind_(requestedKind) {}
+
+  /// Whether this column can be read as a narrower integer.
+  bool canNarrowInt() const {
+    return parquetType_ == thrift::Type::INT32 && !type()->isDate() &&
+        (type()->kind() == TypeKind::INTEGER ||
+         type()->kind() == TypeKind::SMALLINT);
+  }
+
+  /// Returns the narrower integer kind, if any, from the row reader or the
+  /// file schema supplied by the caller.
+  std::optional<TypeKind> narrowedIntKind(
+      TypeKind target = TypeKind::UNKNOWN) const;
 
   bool isLeaf() const {
     // Negative column ordinal means non-leaf column.
@@ -94,6 +108,8 @@ class ParquetTypeWithId : public dwio::common::TypeWithId {
   const int32_t precision_;
   const int32_t scale_;
   const int32_t typeLength_;
+  // A filter-only column may be absent from the row reader's output schema.
+  const TypeKind requestedKind_;
 
   // True if this is or has a non-repeated leaf.
   bool hasNonRepeatedLeaf() const;

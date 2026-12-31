@@ -310,6 +310,10 @@ class ReaderBase {
     return schemaWithId_;
   }
 
+  bool allowInt32Narrowing() const {
+    return parquetReaderOptions_.allowInt32Narrowing();
+  }
+
   bool nullStructIfAllFieldsMissing() const {
     return parquetReaderOptions_.nullStructIfAllFieldsMissing();
   }
@@ -1127,6 +1131,9 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
     const std::optional<thrift::ConvertedType> convertedType =
         schemaElement.converted_type().to_optional();
 
+    const auto& target = requestedType && requestedType->isArray() && isRepeated
+        ? requestedType->asArray().elementType()
+        : requestedType;
     auto leafTypePtr = std::make_unique<ParquetTypeWithId>(
         veloxType,
         std::move(children),
@@ -1143,7 +1150,8 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
         isRepeated,
         precision,
         scale,
-        typeLength);
+        typeLength,
+        target ? target->kind() : TypeKind::UNKNOWN);
 
     if (apache::thrift::can_throw(*schemaElement.repetition_type()) ==
         thrift::FieldRepetitionType::REPEATED) {
@@ -2044,7 +2052,12 @@ std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
     return nullptr;
   }
   auto& parquetNode = static_cast<const ParquetTypeWithId&>(*node);
-  if (!parquetNode.isLeaf()) {
+  // Narrowing can wrap values, so file min/max cannot rule out a match.
+  // Without a supplied schema the target is only known at row reader creation.
+  if (!parquetNode.isLeaf() || parquetNode.narrowedIntKind() ||
+      (readerBase_->allowInt32Narrowing() &&
+       parquetNode.requestedKind_ == TypeKind::UNKNOWN &&
+       parquetNode.canNarrowInt())) {
     return nullptr;
   }
 

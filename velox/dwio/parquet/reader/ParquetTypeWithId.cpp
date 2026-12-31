@@ -70,9 +70,26 @@ ParquetTypeWithId::moveChildren() const&& {
             isRepeated,
             precision,
             scale,
-            typeLength));
+            typeLength,
+            parquetChild->requestedKind_));
   }
   return children;
+}
+
+std::optional<TypeKind> ParquetTypeWithId::narrowedIntKind(
+    TypeKind target) const {
+  // The row reader keeps the file type for filter-only columns, including
+  // fields of an unprojected struct.
+  const auto source = type()->kind();
+  if (target == TypeKind::UNKNOWN || target == source) {
+    target = requestedKind_;
+  }
+  if (canNarrowInt() &&
+      (target == TypeKind::TINYINT ||
+       (target == TypeKind::SMALLINT && source == TypeKind::INTEGER))) {
+    return target;
+  }
+  return std::nullopt;
 }
 
 bool ParquetTypeWithId::hasNonRepeatedLeaf() const {

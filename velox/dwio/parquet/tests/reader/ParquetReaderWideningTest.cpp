@@ -1657,7 +1657,7 @@ TEST_F(ParquetReaderWideningTest, decimalShortToShortWideningWithFilter) {
 // INT32 narrowing + filter.
 TEST_F(ParquetReaderWideningTest, intNarrowingFilterBehavior) {
   // INT32 -> TINYINT with filter x in [0, 127] (TINYINT range).
-  // INT32 value 200 fails filter (200 > 127), so it is filtered out.
+  // 200 narrows to -56, outside the filter range.
   auto writeData = makeNamedRowVector(
       "col", makeFlatVector<int32_t>({-10, 0, 50, 127, 200}));
   auto expected =
@@ -1668,6 +1668,58 @@ TEST_F(ParquetReaderWideningTest, intNarrowingFilterBehavior) {
       std::make_unique<common::BigintRange>(0, 127, /*nullAllowed=*/false),
       expected,
       /*allowInt32Narrowing=*/true);
+}
+
+TEST_F(ParquetReaderWideningTest, filterAfterIntNarrowing) {
+  // 255 narrows to -1 and must match alongside the original -1.
+  const auto schema = ROW("col", TINYINT());
+  auto data = makeNamedRowVector(
+      "col",
+      makeFlatVector<int32_t>(
+          128,
+          [](auto row) {
+            constexpr int32_t kValues[] = {-1, 255, 128, 0};
+            return kValues[row % 4];
+          },
+          nullEvery(4, 3)));
+  auto expected = makeNamedRowVector(
+      "col", makeFlatVector<int8_t>(64, [](auto) { return -1; }));
+  for (auto encoding : {
+           parquet::arrow::Encoding::kPlain,
+           parquet::arrow::Encoding::kRleDictionary,
+           parquet::arrow::Encoding::kDeltaBinaryPacked,
+       }) {
+    SCOPED_TRACE(static_cast<int>(encoding));
+    ParquetWriterOptions options;
+    options.enableDictionary =
+        encoding == parquet::arrow::Encoding::kRleDictionary;
+    options.encoding =
+        *options.enableDictionary ? parquet::arrow::Encoding::kPlain : encoding;
+    auto* sink = write(data, options);
+    auto spec = makeScanSpec(schema);
+    spec->childByName("col")->setFilter(Filter::equal(-1));
+    auto reader = createReaderInMemory(
+        *sink,
+        makeWideningReaderOptions(schema, /*allowInt32Narrowing=*/true, spec));
+    auto rows = reader->createRowReader(makeRowReaderOpts(schema));
+    assertReadWithReaderAndExpected(schema, *rows, expected, *leafPool_);
+  }
+}
+
+TEST_F(ParquetReaderWideningTest, intNarrowingStatistics) {
+  // Neither the original bounds nor their narrowed endpoints cover -1.
+  auto* sink = write(
+      makeNamedRowVector("col", makeFlatVector<int32_t>({1, 65'535, 65'537})));
+  const auto schema = ROW("col", SMALLINT());
+  auto spec = makeScanSpec(schema);
+  spec->childByName("col")->setFilter(Filter::equal(-1));
+  auto reader = createReaderInMemory(
+      *sink,
+      makeWideningReaderOptions(schema, /*allowInt32Narrowing=*/true, spec));
+  EXPECT_TRUE(common::testFilters(*spec, *reader));
+  auto rows = reader->createRowReader(makeRowReaderOpts(schema));
+  auto expected = makeNamedRowVector("col", makeFlatVector<int16_t>({-1}));
+  assertReadWithReaderAndExpected(schema, *rows, expected, *leafPool_);
 }
 
 // Null filter tests.
