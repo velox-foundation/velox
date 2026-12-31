@@ -1,0 +1,276 @@
+---
+slug: nimble-fsst-compression
+title: "FSST String Compression in Velox Nimble"
+authors: [pgolash, duanmeng, xiaoxmeng]
+tags: [tech-blog, nimble, performance]
+description: "How Velox Nimble enables FSST string compression by default across C++ and Java readers, with batched decoding, compressed filter pushdown, AVX-512 compression, and symbol-table caching."
+---
+
+## Introduction
+
+High-cardinality string columns (JSON payloads, URLs, file paths, logs, and
+identifiers) account for a large share of warehouse storage and scan CPU.
+Because most values are unique, dictionary and run-length encodings rarely
+apply even when rows share keys, prefixes, and delimiters. Storing these
+columns as `TrivialEncoding` with Zstd or LZ4 reduces file size on disk, but
+forces readers to decompress entire blocks before filtering or projecting a
+subset of rows.
+
+FSST (Fast Static Symbol Table) compresses each string independently by
+replacing up to 255 frequent 1 to 8 byte substrings with single-byte codes and
+escaping remaining literal bytes. Velox Nimble now enables
+[`FsstEncoding`](https://github.com/velox-foundation/velox/blob/main/velox/dwio/nimble/encodings/FsstEncoding.h)
+by default across both C++ and Java readers. In production warehouse workloads,
+default FSST reduces bytes per row by up to 27% and scan CPU per row by up to
+61%. With AVX-512 compression and symbol-table caching, Nimble also produces
+smaller files and faster writes than Parquet (128 MB row groups), DWRF, and
+Vortex 0.90 at matched compression levels.
+
+This article describes how `FsstEncoding` composes within Nimble's encoding
+tree, how we optimized both the read and write paths, and how it performs
+across benchmarks and production tables.
+
+<!-- truncate -->
+
+## Encoding layout and composition
+
+Nimble represents each column stream as a recursive tree of encodings
+(`Nullable`, `RLE`, `Dictionary`, `FixedBitWidth`, `Constant`, `Varint`,
+`Trivial`, and `Fsst`), with optional Zstd or LZ4 compression at each node.
+Because `EncodingSelectionPolicy` selects encodings per sub-stream, FSST
+composes automatically on flat strings, underneath `Nullable` (keeping nulls in
+a separate validity stream), inside `RLE`, or on a `Dictionary` alphabet.
+
+<figure style={{textAlign: 'center'}}>
+  <img
+    src="/img/nimble-fsst-layout.png"
+    alt="FsstEncoding serialized stream layout showing Prefix, Flags and Codec, Symbol Table, nested Lengths, optional nested DecodedLengths, and compressed FSST Blob, along with automatic nesting for fixed-width strings, variable strings, and wrapper encodings."
+    width="95%"
+  />
+  <figcaption>
+    <em>
+      Serialized layout of <code>FsstEncoding</code> and automatic composition
+      within Nimble's recursive encoding tree.
+    </em>
+  </figcaption>
+</figure>
+
+Consider a unique JSON column where whole-value dictionary encoding fails
+(`0x00`=`{"env":"`, `0x01`=`prod"`, `0x02`=`,"svc":"`, `0x03`=`api"`,
+`0x04`=`,"lvl":"`, `0x05`=`ok","ms"`, `0x06`=`:1`, `0x07`=`}`):
+
+| Row | Input string | Raw | FSST codes | Encoded |
+| --- | --- | ---: | --- | ---: |
+| 0 | `{"env":"prod","svc":"api","lvl":"ok","ms":12}` | 45 B | `00 01 02 03 04 05 06 [FF 32] 07` | 10 B |
+| 1 | `{"env":"prod","svc":"api","lvl":"ok","ms":19}` | 45 B | `00 01 02 03 04 05 06 [FF 39] 07` | 10 B |
+| 2 | `{"env":"prod","svc":"café","lvl":"ok","ms":12}` | 47 B | `00 01 02 [FF 63..FF 22] 04 05 06 [FF 32] 07` | 21 B |
+| 3 | `NULL` | 0 B | *(outer `Nullable` validity stream)* | 0 B |
+
+Common rows shrink 4.5× before secondary compression. UTF-8 (`é` = `0xC3`
+`0xA9`) and arbitrary binary bytes pass through losslessly via the `0xFF`
+escape code, while every row remains independently decodable.
+
+## Read-path optimizations
+
+<figure style={{textAlign: 'center'}}>
+  <img
+    src="/img/nimble-fsst-read-paths.png"
+    alt="FSST column read dispatch across three paths: filter-only range and equality comparing symbol bytes without decoding, dense scans using batched fsst_decompress sliced by DecodedLengths, and random access via FsstEncodingView adaptive chunk decoding."
+    width="95%"
+  />
+  <figcaption>
+    <em>
+      FSST read dispatch paths across selective filter pushdown, dense batched
+      decoding, and random-access views.
+    </em>
+  </figcaption>
+</figure>
+
+### Batched decoding
+
+Decompressing FSST strings one row at a time triggers frequent branch
+mispredictions at string boundaries. Nimble avoids this by storing per-row
+decoded lengths in a lightweight nested `DecodedLengths` stream (0% overhead on
+fixed-width strings, and 1.8% to 3.6% on paths, logs, and source code), without
+storing per-row start offsets or padded symbol tables.
+
+On dense scans,
+[`FsstEncoding.cpp`](https://github.com/velox-foundation/velox/blob/main/velox/dwio/nimble/encodings/FsstEncoding.cpp)
+batches up to 64 consecutive rows (capped at 64 KiB of output), invokes
+`fsst_decompress` once across the contiguous slice, and slices `string_view`
+outputs directly from the stored lengths:
+
+```text
+compressed blob:  [00 01 02 03 04 05 06 FF 32 07 | 00 01 02 03 04 05 06 FF 39 07]  (20 B, 2 rows)
+one decode call:  fsst_decompress(20 B) -> 90 contiguous output bytes
+DecodedLengths:   [45, 45]  ->  row 0 = out[0..45), row 1 = out[45..90)
+```
+
+`DecodedLengths` initializes and advances lazily, so skipped rows and
+filter-only reads pay no extra cost.
+
+### Compressed filter pushdown
+
+For deterministic filter-only `BytesRange` and `NegatedBytesRange` predicates
+(`=`, `!=`, prefix, and range bounds), `FsstEncoding` evaluates filters
+directly on compressed codes without materializing strings. It walks each row's
+code bytes, compares symbol bytes straight out of `decoder_.symbol[code]` (1 to
+8 bytes per symbol) or escaped literals with `std::memcmp`, and stops at the
+first mismatch:
+
+```text
+predicate:  col >= '{"env":"prod","svc":"b'
+row 0:      00 -> '{"env":"'  (match)
+            01 -> 'prod"'     (match)
+            02 -> ',"svc":"'  (match)
+            03 -> 'api"'      ('a' < 'b' -> reject, 0 bytes allocated)
+```
+
+For low-cardinality chunks that still use FSST, an opt-in decode cache
+(`fsstDecodeCacheEnabled`, supported in C++ and Java) reuses decoded strings
+when consecutive rows share identical compressed payloads and turns itself off
+automatically on unique columns.
+
+### Random-access views
+
+Point lookups (`take`) and zero-copy Velox or Arrow scans access FSST streams
+through
+[`FsstEncodingView`](https://github.com/velox-foundation/velox/blob/main/velox/dwio/nimble/encodings/views/FsstEncodingView.h).
+Sparse lookups decode only the requested rows. Once reads touch a quarter of a
+1,024-row chunk, the view decodes and caches the chunk once and writes scan
+outputs directly into shared string buffers.
+
+## Write-path optimizations
+
+### Bounded-sample encoding selection
+
+Nimble chooses per-stream encodings by minimizing `estimatedSize * readFactor`
+(`Trivial = 0.5`, `Fsst = 1.0` in
+[`NimbleConfig.h`](https://github.com/velox-foundation/velox/blob/main/velox/dwio/nimble/common/NimbleConfig.h)).
+To keep estimation fast, `FsstEncoding::estimateSize` trains and compresses a
+bounded sample of at most 256 evenly spaced rows and 256 bytes per row (at most
+64 KiB), sliding the window across long strings so a compressible prefix with a
+random tail does not skew selection. When FSST wins estimation,
+`FsstEncoding::encode` compresses the full stream, applies Zstd or LZ4, and
+checks the final ratio against `fsstCompressionTargetRatio` (`0.6`), falling
+back to `TrivialEncoding` if the stream does not compress enough. Workloads can
+override or disable FSST per writer via `nimble_selection_read_factors`.
+
+### Vectorized compression with AVX-512
+
+Compiling FSST's AVX-512 kernel processes 8 strings per vector step with
+byte-identical output and no extra memory, cutting write CPU by 14% to 32% on
+FSST-heavy warehouse files.
+
+### Symbol-table and selection caching
+
+Training a fresh symbol table for every chunk can dominate write CPU when
+streams split into many chunks. Enabling `enableFsstSymbolTableCache` (off by
+default) reuses each stream's trained symbol table across subsequent chunks,
+retraining when compression drifts by more than 10% or after 64 chunks.
+Combined with encoding-selection caching, total write CPU drops below FSST-off
+(18.10 s vs. 20.26 s on our full warehouse replay) while preserving 8.8%
+smaller files and 16.9% faster reads.
+
+## Benchmarks and production impact
+
+### Production warehouse results
+
+We evaluated default FSST on seven production streaming and batch warehouse
+tables with no table-level overrides, read by both C++ and Java engines. Scan
+CPU deltas were measured using matched full-partition scans projecting the
+FSST-encoded string columns. Each table is anonymized by its schema shape:
+
+| Dataset & schema shape | Scanned query shape (rows / partition) | FSST coverage | Bytes/row Δ | Scan CPU / row Δ |
+| --- | --- | ---: | ---: | ---: |
+| **Dataset 1:** Wide event table (~1,900 cols; nested structs/maps + JSON metadata) | 4 metadata string cols (8.6B rows) | 15% of string streams | -10.9% | -32.6% |
+| **Dataset 2:** Wide event table (~960 cols; metadata strings + IDs) | 4 metadata string cols (2.1B rows) | 17% of string streams | -6.1% | -33.0% |
+| **Dataset 3:** Medium record table (~55 cols; large JSON feature strings) | 2 JSON string cols (1.3B rows) | 43% of string streams | -27.0% | -4.1% |
+| **Dataset 4:** Narrow ops log (short host, client, job, op strings; ~65 B/row) | 6 context cols + filter (63.2B rows) | 19% of string streams | -2.2% | -3.2% |
+| **Dataset 5:** Narrow RPC debug table (14 cols; request/response payloads) | 5 payload cols (12.0B rows) | 54% of string streams | -7.5% | -37.5% |
+| **Dataset 6:** Compact scoring log (16 cols; key-value score strings; ~118 B/row) | 1 score string col (69.7B rows) | 29% of string streams | -19.7% | -52.4% |
+| **Dataset 7:** Narrow entity-attribute batch table (5 cols; JSON numeric arrays) | 1 JSON string col (17.7B rows, 16.7 TB decoded) | 97% of file bytes | -13.7% (-12.1% table-wide) | -61.2% |
+
+The savings come from structured string columns (JSON, logs, RPC payloads,
+key-value strings) moving from `Trivial<String>` to `Fsst<String>` (15% to 21%
+smaller per column) and from `Dictionary` alphabets composing automatically
+with FSST. Queries that scan FSST payload columns directly (Datasets 1, 2, 5,
+6, and 7) benefit the most, cutting scan CPU per row by **32.6% to 61.2%**
+through lower compressed I/O (-13.8% scanned bytes on Dataset 7) and batched
+decoding. Across billions of production streaming and batch files (including
+13,700+ paired recurring batch workloads), rollout completed with no writer
+errors or data-integrity issues.
+
+### Cross-format warehouse comparison
+
+We replayed five UTF-8-clean production-like warehouse tables (3,086 MiB raw:
+two FSST-heavy schemas, two wide / multi-chunk JSON schemas, and one large-text
+schema) single-threaded on an AMD EPYC-Genoa host at matched Zstd level 3
+compression (median of 3 interleaved rounds). Every row below is evaluated on
+the exact same input bytes:
+
+| Format | Compression | Size | Ratio | Write CPU | Write Throughput |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Nimble (FSST + AVX-512 + caches)** | Zstd L3 | **517.5 MiB** | **5.96×** | **11.09 s** | **278 MiB/s** |
+| Parquet (128 MB RG) | Zstd L3 | 573.5 MiB | 5.38× | 13.09 s | 236 MiB/s |
+| DWRF | Zstd | 579.3 MiB | 5.33× | 33.96 s | 91 MiB/s |
+| Vortex 0.90 (`compact`) | BtrBlocks + Zstd | 557.6 MiB | 5.53× | 35.79 s | 86 MiB/s |
+| Vortex 0.90 (`default`) | BtrBlocks (no Zstd) | 1,171.9 MiB | 2.63× | 63.27 s | 49 MiB/s |
+
+On this common corpus, Nimble Zstd L3 is **9.8% smaller and 15.3% faster to
+write** than Parquet, **10.7% smaller and 3.1× faster** than DWRF, **7.2%
+smaller and 3.2× faster** than Vortex 0.90 `compact`, and **2.3× smaller and
+5.7× faster** than Vortex `default`. Including a sixth wide schema containing
+raw non-UTF-8 string bytes (which Vortex 0.90 rejects; 4,325 MiB total raw),
+Nimble Zstd L3 (671.0 MiB, 6.45×, 15.77 s, 274 MiB/s, 15 stripes) is **11.8%
+smaller and 17.5% faster to write** than Parquet (760.6 MiB, 5.69×, 19.11 s, 13
+row groups) and **9.3% smaller and 2.9× faster to write** than DWRF (740.2 MiB,
+5.84×, 45.93 s, 9 stripes). The same ordering holds at Zstd L1 and
+Uncompressed. With Nimble's default compression across all six tables, AVX-512
+and caching lower total write CPU from 26.20 s (FSST default) to 18.10 s, below
+FSST-off (20.26 s). On Dataset 7, FSST with AVX-512 writes in 2.08 s vs. 4.26 s
+without FSST.
+
+### Reader and codec microbenchmarks
+
+On a Milvus-style sealed-segment scalar benchmark (4.08 MB scalar file, median
+wall time over 12 rounds), batched decoding (`DecodedLengths`) and
+`FsstEncodingView` speed up both Velox and Arrow scans across thread counts:
+
+| Operation | 1 thread | 4 threads | 16 threads |
+| --- | ---: | ---: | ---: |
+| `scan_scalars` warm (Velox) | 6.22 ms (-29%) | 1.98 ms (-24%) | 0.96 ms (-19%) |
+| `scan_scalars` warm (Arrow) | 8.99 ms (-21%) | 2.79 ms (-20%) | 1.33 ms (-15%) |
+| `scan_scalars` cold (Velox) | 7.17 ms (-27%) | 3.03 ms (-24%) | 1.98 ms (-6%) |
+| `load` warm (Velox) | 15.85 ms (-13%) | 5.68 ms (-10%) | 2.80 ms (-7%) |
+| `take_scalars` 10 random, warm (Velox) | 0.25 ms | 0.17 ms | 0.17 ms |
+
+Each optimization measured in isolation (individual gains do not add linearly):
+
+| Optimization | Workload | Result |
+| --- | --- | --- |
+| Batched decode (`DecodedLengths`) | 1 MiB blocks (paths, logs, UUIDs, source, IDs) | 1.47× to 4.00× faster (+0.0% UUID size; +1.8% to +3.6% paths/logs) |
+| Compressed filter pushdown | `BytesRange`, `NegatedBytesRange`, single-bound `=` | -25% to -50% dense CPU; -10% to -17% sparse CPU |
+| Repeated-payload decode cache | 64 distinct strings / 16K rows (opt-in) | -20.7% dense CPU; -5.6% sparse CPU |
+| Bounded-sample writer selection | 4,096 rows, secondary codec off | -83.0% compressible size (348 to 59 KB); 0% random false triggers |
+
+## Future work
+
+- **Bounded symbol-table caching and smarter writer gating.** Add a per-writer
+  LRU cap on cached FSST symbol tables for very wide schemas, skip FSST
+  estimation when `Constant` or `Dictionary` already wins, and set a minimum
+  raw-byte floor so tiny nested alphabets skip symbol-table training.
+- **Broader compressed-domain pushdown.** Extend zero-decode filtering to
+  `BytesValues` (`IN`), prefix `LIKE`, and null-only validity reads (`IS NULL`
+  and unprojected `IS NOT NULL`).
+- **Encoding preservation for downstream operators.** Emit chunk-local
+  `DictionaryVector` outputs when compressed payloads repeat within a chunk so
+  `VectorHasher` can reuse hashes in aggregations and joins.
+
+## Summary
+
+Enabling `FsstEncoding` by default brings compact, independently decodable
+string compression to Velox Nimble across C++ and Java readers. Together with
+batched `DecodedLengths` decoding, compressed filter pushdown, adaptive chunk
+views, AVX-512 compression, and bounded writer selection, it reduces warehouse
+storage, write CPU, and scan CPU without requiring schema changes.
