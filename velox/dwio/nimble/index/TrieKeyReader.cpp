@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -31,6 +32,7 @@
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/index/TrieKeyFormat.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::nimble::index {
 namespace {
@@ -995,6 +997,168 @@ void TrieKeyReader::readStringKeys(
     keys.emplace_back(buffer, keySizes[row]);
     buffer += keySizes[row];
   }
+}
+
+namespace {
+
+// Returns the column of the integral 'type' of the rows whose levels 'levels'
+// holds, those of each row after those of the row before, 'numLevels' per row.
+// The column is that of 'level' and in the order of 'ascending'.
+template <typename T>
+velox::VectorPtr makeIntegerColumn(
+    std::span<const uint64_t> levels,
+    size_t numLevels,
+    size_t level,
+    bool ascending,
+    const velox::TypePtr& type,
+    velox::memory::MemoryPool* pool) {
+  const auto numRows =
+      static_cast<velox::vector_size_t>(levels.size() / numLevels);
+  auto column =
+      velox::BaseVector::create<velox::FlatVector<T>>(type, numRows, pool);
+  if constexpr (std::is_same_v<T, bool>) {
+    auto* values = column->template mutableRawValues<uint64_t>();
+    for (velox::vector_size_t row = 0; row < numRows; ++row) {
+      velox::bits::setBit(
+          values,
+          row,
+          TrieKeyFormat::denormalizeIntegerKeyValue<bool>(
+              levels[row * numLevels + level], ascending));
+    }
+  } else {
+    auto* values = column->mutableRawValues();
+    for (velox::vector_size_t row = 0; row < numRows; ++row) {
+      values[row] = TrieKeyFormat::denormalizeIntegerKeyValue<T>(
+          levels[row * numLevels + level], ascending);
+    }
+  }
+  return column;
+}
+
+// Returns whether a velox::StringView of 'string' holds its bytes itself.
+bool isInline(std::string_view string) {
+  return velox::StringView::isInline(static_cast<uint32_t>(string.size()));
+}
+
+// Returns the column of the string 'type' of the rows whose strings 'strings'
+// holds, laid out as the levels of makeIntegerColumn(). Copies the strings into
+// one buffer of the column. Consecutive rows mostly share a value of a level
+// above the leaf, and then its copy.
+velox::VectorPtr makeStringColumn(
+    std::span<const std::string_view> strings,
+    size_t numLevels,
+    size_t level,
+    const velox::TypePtr& type,
+    velox::memory::MemoryPool* pool) {
+  // Returns whether 'index' has the string of the row before it, which then
+  // points to the same bytes.
+  const auto repeats = [&](size_t index) {
+    return index >= numLevels &&
+        strings[index].data() == strings[index - numLevels].data() &&
+        strings[index].size() == strings[index - numLevels].size();
+  };
+  size_t numBytes{0};
+  for (size_t index = level; index < strings.size(); index += numLevels) {
+    if (!isInline(strings[index]) && !repeats(index)) {
+      numBytes += strings[index].size();
+    }
+  }
+
+  const auto numRows =
+      static_cast<velox::vector_size_t>(strings.size() / numLevels);
+  auto column = velox::BaseVector::create<velox::FlatVector<velox::StringView>>(
+      type, numRows, pool);
+  auto* values = column->mutableRawValues();
+  char* output{nullptr};
+  if (numBytes > 0) {
+    auto buffer = velox::AlignedBuffer::allocate<char>(numBytes, pool);
+    output = buffer->asMutable<char>();
+    column->addStringBuffer(buffer);
+  }
+  for (velox::vector_size_t row = 0; row < numRows; ++row) {
+    const auto index = row * numLevels + level;
+    const auto string = strings[index];
+    if (isInline(string)) {
+      values[row] = velox::StringView{string};
+      continue;
+    }
+    if (repeats(index)) {
+      values[row] = values[row - 1];
+      continue;
+    }
+    std::memcpy(output, string.data(), string.size());
+    values[row] = velox::StringView{std::string_view{output, string.size()}};
+    output += string.size();
+  }
+  return column;
+}
+
+} // namespace
+
+velox::RowVectorPtr TrieKeyReader::keyColumns(
+    uint32_t startRow,
+    uint32_t numRows,
+    const velox::RowTypePtr& type,
+    std::span<const SortOrder> sortOrders,
+    velox::memory::MemoryPool* pool) const {
+  NIMBLE_CHECK_EQ(
+      type->size(),
+      numLevels_,
+      "Key columns must match the levels of the trie");
+  NIMBLE_CHECK_EQ(sortOrders.size(), numLevels_);
+  const auto levels = levelScratch(numRows, numLevels_);
+  const auto strings = hasStringLevels_ ? stringScratch(numRows, numLevels_)
+                                        : std::span<std::string_view>{};
+  levelsOf(startRow, numRows, levels, strings);
+
+  std::vector<velox::VectorPtr> columns;
+  columns.reserve(numLevels_);
+  for (uint32_t level = 0; level < numLevels_; ++level) {
+    const auto& columnType = type->childAt(level);
+    const bool ascending = sortOrders[level].ascending;
+    const auto levelType =
+        TrieKeyFormat::levelTypeOf(columnType->kind(), ascending);
+    NIMBLE_CHECK(
+        levelType.has_value(),
+        "Unsupported trie key column type: {}",
+        columnType->kind());
+    NIMBLE_CHECK_EQ(
+        *levelType,
+        levelTypes_[level],
+        "Key column does not have the type of its level: '{}'",
+        type->nameOf(level));
+    const auto makeColumn = [&]<typename T>() {
+      return makeIntegerColumn<T>(
+          levels, numLevels_, level, ascending, columnType, pool);
+    };
+    switch (levelTypes_[level]) {
+      case TrieKeyFormat::LevelType::kAscendingString:
+      case TrieKeyFormat::LevelType::kDescendingString:
+        columns.push_back(
+            makeStringColumn(strings, numLevels_, level, columnType, pool));
+        break;
+      case TrieKeyFormat::LevelType::kUint8:
+        columns.push_back(
+            columnType->isBoolean() ? makeColumn.template operator()<bool>()
+                                    : makeColumn.template operator()<int8_t>());
+        break;
+      case TrieKeyFormat::LevelType::kUint16:
+        columns.push_back(makeColumn.template operator()<int16_t>());
+        break;
+      case TrieKeyFormat::LevelType::kUint32:
+        columns.push_back(makeColumn.template operator()<int32_t>());
+        break;
+      case TrieKeyFormat::LevelType::kUint64:
+        columns.push_back(makeColumn.template operator()<int64_t>());
+        break;
+    }
+  }
+  return std::make_shared<velox::RowVector>(
+      pool,
+      type,
+      /*nulls=*/nullptr,
+      static_cast<velox::vector_size_t>(numRows),
+      std::move(columns));
 }
 
 namespace {

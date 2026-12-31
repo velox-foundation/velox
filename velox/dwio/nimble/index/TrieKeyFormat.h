@@ -180,6 +180,23 @@ class TrieKeyFormat final {
       return ascending ? normalized : static_cast<Unsigned>(~normalized);
     }
   }
+
+  /// Returns the key column value that a level stores as 'normalized', which
+  /// normalizeKeyValue() returned for it.
+  template <typename T>
+  static T denormalizeIntegerKeyValue(uint64_t normalized, bool ascending) {
+    static_assert(std::is_integral_v<T>);
+    if constexpr (std::is_same_v<T, bool>) {
+      const auto value = static_cast<uint8_t>(normalized);
+      return (ascending ? value : static_cast<uint8_t>(~value)) == 2;
+    } else {
+      using Unsigned = std::make_unsigned_t<T>;
+      const auto value = static_cast<Unsigned>(normalized);
+      return std::bit_cast<T>(static_cast<Unsigned>(
+          (ascending ? value : static_cast<Unsigned>(~value)) ^
+          (Unsigned{1} << (sizeof(T) * 8 - 1))));
+    }
+  }
 };
 
 } // namespace facebook::nimble::index

@@ -1282,6 +1282,12 @@ class ClusterIndexBase::IndexKeyCursor final : public KeyCursor {
       std::vector<std::string_view>& keys,
       const BufferAllocator& bufferAllocator) override;
 
+  // Reads the key columns of the rows up to the end of the chunk.
+  velox::RowVectorPtr next(
+      size_t maxKeys,
+      const velox::RowTypePtr& type,
+      velox::memory::MemoryPool* pool) override;
+
   // Moves past the rows without reading their keys. Opens a key cursor of the
   // held chunk at the next row when the chunk holds it, which the chunk's
   // reader does without decoding the chunk again, and otherwise releases the
@@ -1449,6 +1455,25 @@ void ClusterIndexBase::IndexKeyCursor::next(
     nextRow_ += static_cast<uint32_t>(numRead);
     remainingKeys -= numRead;
   }
+}
+
+velox::RowVectorPtr ClusterIndexBase::IndexKeyCursor::next(
+    size_t maxKeys,
+    const velox::RowTypePtr& type,
+    velox::memory::MemoryPool* pool) {
+  NIMBLE_CHECK_GT(maxKeys, 0);
+  NIMBLE_CHECK(
+      hasNext(), "Cluster index key cursor is exhausted at row {}", nextRow_);
+  if (cursor_ == nullptr || !cursor_->hasNext()) {
+    openChunkAt(nextRow_, /*decodedChunk=*/nullptr);
+  }
+  const auto numRows = static_cast<uint32_t>(
+      std::min<size_t>(maxKeys, std::min(endRow_, chunkEndRow_) - nextRow_));
+  auto keyColumns = chunk_->reader->keyColumns(
+      nextRow_ - chunkStartRow_, numRows, type, index_.sortOrders(), pool);
+  NIMBLE_CHECK_EQ(keyColumns->size(), numRows);
+  skip(numRows);
+  return keyColumns;
 }
 
 void ClusterIndexBase::IndexKeyCursor::skip(size_t numKeys) {

@@ -51,6 +51,7 @@
 #include "velox/dwio/nimble/index/TrieClusterIndexFactory.h"
 #include "velox/dwio/nimble/index/TrieKeyFormat.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
+#include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::nimble::index {
 namespace {
@@ -428,6 +429,39 @@ class TrieKeyReaderTest : public testing::Test {
     }
   }
 
+  // Checks keyColumns() of 'index', whose rows are those of 'input' in the
+  // order of 'sortOrders', for ranges from several rows.
+  void checkKeyColumns(
+      const TrieKeyReader& index,
+      const velox::RowVectorPtr& input,
+      std::vector<SortOrder> sortOrders) const {
+    if (sortOrders.empty()) {
+      sortOrders.resize(input->childrenSize(), SortOrder{.ascending = true});
+    }
+    const auto type = velox::asRowType(input->type());
+    const auto numRows = index.rowCount();
+    ASSERT_EQ(input->size(), numRows);
+    for (const auto startRow : {0u, numRows / 3, numRows - 1}) {
+      for (const auto maxRows : {1u, 7u, numRows}) {
+        const auto numRangeRows = std::min(maxRows, numRows - startRow);
+        SCOPED_TRACE(fmt::format("rows {} from {}", numRangeRows, startRow));
+        const auto keyColumns = index.keyColumns(
+            startRow, numRangeRows, type, sortOrders, pool_.get());
+        ASSERT_NE(keyColumns, nullptr);
+        EXPECT_EQ(*keyColumns->type(), *type);
+        for (const auto& column : keyColumns->children()) {
+          EXPECT_TRUE(column->isFlatEncoding());
+        }
+        keyColumns->validate(velox::VectorValidateOptions{});
+        velox::test::assertEqualVectors(
+            input->slice(
+                static_cast<velox::vector_size_t>(startRow),
+                static_cast<velox::vector_size_t>(numRangeRows)),
+            keyColumns);
+      }
+    }
+  }
+
   // Checks the reads of the rows of 'index' against 'expected', the sorted
   // keys of its rows: get() and the seeks of every key, materialize() of
   // sub-ranges, and cursors from several rows, one key at a time and in
@@ -575,8 +609,9 @@ class TrieKeyReaderTest : public testing::Test {
         const std::vector<std::string> expected{
             encodedKeys.begin(), encodedKeys.end()};
 
-        checkReads(
-            *buildInput(input, sortOrders, /*readFactors=*/{}), expected);
+        const auto index = buildInput(input, sortOrders, /*readFactors=*/{});
+        checkReads(*index, expected);
+        checkKeyColumns(*index, input, sortOrders);
       }
     }
   }
@@ -1212,12 +1247,38 @@ TEST_F(TrieKeyReaderTest, readsStringLevels) {
         cacheEncodingViews_ = cacheEncodingViews;
         const auto index = buildInput(input, sortOrders, /*readFactors=*/{});
         checkRowReads(*index, expected);
+        checkKeyColumns(*index, input, sortOrders);
         for (const auto& probeKey : probeKeys) {
           checkSeeks(*index, expected, probeKey);
         }
       }
     }
   }
+}
+
+// keyColumns() returns BOOLEAN key columns too, and takes only the types of the
+// key columns.
+TEST_F(TrieKeyReaderTest, readsKeyColumnsOfTheirTypes) {
+  velox::test::VectorMaker vectorMaker{pool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"flag", "id"},
+      {vectorMaker.flatVector<bool>({true, true, false}),
+       vectorMaker.flatVector<int32_t>({-1, 5, 2})});
+  const std::vector<SortOrder> sortOrders{
+      SortOrder{.ascending = false}, SortOrder{.ascending = true}};
+  const auto index = buildInput(input, sortOrders, /*readFactors=*/{});
+  checkKeyColumns(*index, input, sortOrders);
+
+  const auto read = [&](const velox::RowTypePtr& type) {
+    return index->keyColumns(
+        /*startRow=*/0, /*numRows=*/1, type, sortOrders, pool_.get());
+  };
+  NIMBLE_ASSERT_THROW(
+      read(velox::ROW("flag", velox::BOOLEAN())),
+      "Key columns must match the levels of the trie");
+  NIMBLE_ASSERT_THROW(
+      read(velox::ROW({{"flag", velox::BOOLEAN()}, {"id", velox::BIGINT()}})),
+      "Key column does not have the type of its level");
 }
 
 // The strings of a level take the smallest of Constant, Dictionary, Fsst and

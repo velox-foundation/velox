@@ -2564,6 +2564,40 @@ TEST_F(ClusterIndexWriterTest, trieMatchesFlatIndexOnStringKeys) {
       EXPECT_EQ(cursorKeys, keys);
     }
 
+    // The trie returns the key columns that were written, for ranges that lie
+    // in one key chunk or cross several. They stay valid after the cursor and
+    // its chunks are gone. The flat index holds its keys only encoded.
+    for (const auto& rowRange :
+         {RowRange{0, numRows}, RowRange{35, 45}, RowRange{41, 60}}) {
+      for (const size_t maxKeys : {7, 1'000}) {
+        SCOPED_TRACE(
+            fmt::format("{}, maxKeys {}", rowRange.toString(), maxKeys));
+        std::vector<velox::RowVectorPtr> batches;
+        {
+          const auto cursor = trieIndex->keyCursor(rowRange);
+          while (cursor->hasNext()) {
+            const auto& batch =
+                batches.emplace_back(cursor->next(maxKeys, type, pool_.get()));
+            ASSERT_NE(batch, nullptr);
+            ASSERT_GT(batch->size(), 0);
+            EXPECT_LE(static_cast<size_t>(batch->size()), maxKeys);
+          }
+        }
+        const auto expected = makeRows(
+            {rows.begin() + rowRange.startRow, rows.begin() + rowRange.endRow});
+        velox::vector_size_t numRead{0};
+        for (const auto& batch : batches) {
+          velox::test::assertEqualVectors(
+              expected->slice(numRead, batch->size()), batch);
+          numRead += batch->size();
+        }
+        EXPECT_EQ(numRead, expected->size());
+        NIMBLE_ASSERT_USER_THROW(
+            flatIndex->keyCursor(rowRange)->next(maxKeys, type, pool_.get()),
+            "does not support reading key columns");
+      }
+    }
+
     // Returns the smallest and the largest value of integral 'column'.
     const auto extremes = [&](uint32_t column) {
       return type->childAt(column)->kind() == velox::TypeKind::INTEGER

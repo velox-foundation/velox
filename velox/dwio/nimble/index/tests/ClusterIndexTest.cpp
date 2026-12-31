@@ -2200,6 +2200,19 @@ TEST_P(ClusterIndexLookupTest, keyCursorMatchesKeyAtRow) {
   EXPECT_EQ(scanned, expected);
 }
 
+// A flat index holds its keys only encoded, so a read of their columns throws
+// and leaves the cursor at its row.
+TEST_P(ClusterIndexLookupTest, keyCursorWithoutKeyColumns) {
+  const auto type = velox::ROW("col1", velox::VARCHAR());
+  auto cursor = clusterIndex_->keyCursor(RowRange{2, 7});
+  for (const std::string_view key : {"key_c", "key_d"}) {
+    NIMBLE_ASSERT_USER_THROW(
+        cursor->next(5, type, pool_.get()),
+        "does not support reading key columns");
+    EXPECT_EQ(cursor->next(), key);
+  }
+}
+
 TEST_P(ClusterIndexLookupTest, keyCursorRowRange) {
   auto cursor = clusterIndex_->keyCursor(RowRange{2, 7});
   std::vector<std::string> scanned;

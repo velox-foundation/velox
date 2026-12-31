@@ -95,6 +95,14 @@ class TrieKeyReader final : public KeyReader {
       std::vector<std::string_view>& keys,
       const KeyCursor::BufferAllocator& bufferAllocator) const;
 
+  /// Walks the levels as readKeys() does, and encodes no key.
+  velox::RowVectorPtr keyColumns(
+      uint32_t startRow,
+      uint32_t numRows,
+      const velox::RowTypePtr& type,
+      std::span<const SortOrder> sortOrders,
+      velox::memory::MemoryPool* pool) const override;
+
   std::vector<std::string> materialize(uint32_t startRow, uint32_t count)
       const override;
 
