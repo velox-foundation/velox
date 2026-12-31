@@ -102,12 +102,24 @@ class TestNimbleIterator final {
         });
   }
 
+  void seekForPrev(const velox::serializer::EncodedKeyBounds& bounds) {
+    iterator_->seekForPrev(bounds);
+  }
+
   void seekToFirst() {
     iterator_->seekToFirst();
   }
 
+  void seekToLast() {
+    iterator_->seekToLast();
+  }
+
   void next() {
     iterator_->nextRow();
+  }
+
+  void prev() {
+    iterator_->prevRow();
   }
 
   bool hasNext() const {
