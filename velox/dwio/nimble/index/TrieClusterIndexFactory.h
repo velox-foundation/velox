@@ -25,6 +25,7 @@
 #include "velox/buffer/Buffer.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/dwio/nimble/index/ClusterIndexFactory.h"
+#include "velox/dwio/nimble/index/TrieKeyFormat.h"
 
 namespace facebook::nimble::index {
 
@@ -37,42 +38,46 @@ namespace facebook::nimble::index {
 /// another store, such as RocksDB internal keys, gives its factory a codec of
 /// that format.
 ///
-/// For the levels [7, 1] of widths [4, 1], Nimble's key is 00 00000007 00 01.
-/// Nimble's key of a string level is a zero null indicator and then the string
-/// as Velox's key encoding stores it, which velox::serializer::KeyString
-/// defines: the bytes of the string with each 00 and 01 byte escaped as 01
-/// followed by the byte, and a 00 terminator. For the levels [7, "a"], it is
-/// 00 00000007 00 61 00.
+/// For the levels [7, 1] of types [kUint32, kUint8], Nimble's key is
+/// 00 00000007 00 01. Nimble's key of a string level is a zero null indicator
+/// and then the string as Velox's key encoding stores it, which
+/// velox::serializer::KeyString defines: the bytes of the string with each 00
+/// and 01 byte escaped as 01 followed by the byte, and a 00 terminator. For the
+/// levels [7, "a"], it is 00 00000007 00 61 00. A kDescendingString level has
+/// these bytes of its string inverted, the escapes and the terminator included:
+/// 00 00000007 00 9E FF.
 class TrieKeyCodec {
  public:
   virtual ~TrieKeyCodec() = default;
 
-  /// Returns the size of a key whose levels are 'levelWidths' bytes wide.
-  virtual size_t keySize(std::span<const uint8_t> levelWidths) const = 0;
+  /// Returns the size of a key whose levels have the types 'levelTypes', all
+  /// integral.
+  virtual size_t keySize(
+      std::span<const TrieKeyFormat::LevelType> levelTypes) const = 0;
 
-  /// Writes the key of 'levels', the values of the levels of a row, whose
-  /// widths are 'levelWidths', to the keySize(levelWidths) bytes at 'key'.
+  /// Writes the key of 'levels', the values of the levels of a row, whose types
+  /// are 'levelTypes', to the keySize(levelTypes) bytes at 'key'.
   virtual void encodeKey(
       std::span<const uint64_t> levels,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       char* key) const = 0;
 
-  /// Returns the key of 'levels', whose widths are 'levelWidths'.
+  /// Returns the key of 'levels', whose types are 'levelTypes'.
   std::string encodeKey(
       std::span<const uint64_t> levels,
-      std::span<const uint8_t> levelWidths) const;
+      std::span<const TrieKeyFormat::LevelType> levelTypes) const;
 
   /// Writes the keys of a batch of rows. 'levels' holds the values of the
   /// levels of each row after those of the row before, and each key takes
-  /// keySize(levelWidths) bytes of 'keys' after the key before. A codec
+  /// keySize(levelTypes) bytes of 'keys' after the key before. A codec
   /// overrides it to write a batch without a call per row.
   virtual void encodeKeys(
       std::span<const uint64_t> levels,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       char* keys) const;
 
   /// Stores in 'levels' the levels of 'target', the key of a seek, among keys
-  /// whose levels are 'levelWidths' bytes wide, and returns whether the seek
+  /// whose levels have the types 'levelTypes', and returns whether the seek
   /// starts past the keys with those levels:
   ///   - false when 'target' is a key of the index, with its own levels. An
   ///     inclusive seek starts at the first key equal to it, and an exclusive
@@ -94,48 +99,51 @@ class TrieKeyCodec {
   /// true.
   virtual bool parseKey(
       std::string_view target,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       std::span<uint64_t> levels) const = 0;
 
-  /// Returns the size of the key of 'levels' and 'strings', whose widths are
-  /// 'levelWidths'. A level of width TrieKeyFormat::kStringLevelWidth is a
-  /// string level, the level of a VARCHAR or VARBINARY key column, whose value
-  /// is a string rather than an integer. 'strings' holds one entry per level:
-  /// the value of each string level, and nothing that is read at an integral
-  /// level, whose value is in 'levels'.
+  /// Returns the size of the key of 'levels' and 'strings', whose types are
+  /// 'levelTypes'. The value of a string level, the level of a VARCHAR or
+  /// VARBINARY key column, is a string rather than an integer. 'strings' holds
+  /// one entry per level: the value of each string level, and nothing that is
+  /// read at an integral level, whose value is in 'levels'.
   ///
   /// Keys with string levels go through this overload and those below with
-  /// 'strings'. A codec that does not override them throws for such keys.
+  /// 'strings'. A codec that does not override them throws for such keys. Keys
+  /// with string levels must sort bytewise, and none may start with another.
   virtual size_t keySize(
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
-      std::span<const uint8_t> levelWidths) const;
+      std::span<const TrieKeyFormat::LevelType> levelTypes) const;
 
   /// Writes the key of 'levels' and 'strings', as for keySize() above, to the
-  /// keySize(levels, strings, levelWidths) bytes at 'key'.
+  /// keySize(levels, strings, levelTypes) bytes at 'key'.
   virtual void encodeKey(
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       char* key) const;
 
   /// Returns the key of 'levels' and 'strings', as for keySize() above.
   std::string encodeKey(
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
-      std::span<const uint8_t> levelWidths) const;
+      std::span<const TrieKeyFormat::LevelType> levelTypes) const;
 
   /// Stores in 'levels' and 'strings' the levels of 'target', the key of a
-  /// seek, among keys whose levels are 'levelWidths' bytes wide, and returns
+  /// seek, among keys whose levels have the types 'levelTypes', and returns
   /// what parseKey() without 'strings' returns. Stores the value of each
   /// string level in 'strings', which holds one entry per level, and leaves
   /// the entries of integral levels and the 'levels' of string levels
   /// unspecified. The strings point into 'target', or into 'buffer' when
   /// 'target' does not hold their bytes as they are. 'buffer' is allocated from
   /// 'pool' when a string needs it and it is null or too small.
+  ///
+  /// A key followed by more bytes sorts right after the key, so it returns the
+  /// levels of the key and true.
   virtual bool parseKey(
       std::string_view target,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       velox::memory::MemoryPool* pool,
       std::span<uint64_t> levels,
       std::span<std::string_view> strings,
@@ -186,9 +194,11 @@ class TrieClusterIndexFactory : public ClusterIndexFactory {
   ///
   /// For a BIGINT key column, ascending, the values 5 and 6 are the levels
   /// 5 ^ 2^63 and 6 ^ 2^63, and an exclusive lower bound of 5 is the key of 6.
-  /// The next value of a string of an ascending VARCHAR or VARBINARY column is
-  /// the string followed by a zero byte, so a carry into the levels before
-  /// stops there.
+  ///
+  /// With a VARCHAR or VARBINARY key column, such a bound moves to its key
+  /// followed by a zero byte, which sorts right after the key. A string has a
+  /// next string only in ascending order, so Velox's key encoder fails to move
+  /// a bound past most strings of a descending column.
   std::unique_ptr<IndexKeyEncoder> createKeyEncoder(
       const std::vector<std::string>& columns,
       const velox::RowTypePtr& inputType,

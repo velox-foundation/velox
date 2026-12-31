@@ -333,21 +333,29 @@ class TypedEncodingView : public EncodingView {
   }
 
   /// Returns the first row in [begin, end) whose value is at least 'value', or
-  /// 'end'. Stores the value of a returned row before 'end' in 'found', so a
-  /// caller that compares it needs no second read.
+  /// at most 'value' when 'descending', or 'end'. Stores the value of a
+  /// returned row before 'end' in 'found', so a caller that compares it needs
+  /// no second read.
   ///
-  /// The values in [begin, end) must be non-decreasing. In debug builds the
-  /// default binary search checks the first and last rows of the range against
-  /// the result in O(1), which catches common disorder without a scan. An
-  /// EliasFano stream ascends as a whole, and a PartitionedEliasFano view
-  /// checks in O(1) that the range stays within one ascending partition.
-  uint32_t lowerBound(uint32_t begin, uint32_t end, T value, T& found) const {
+  /// The values in [begin, end) must be non-decreasing, or non-increasing when
+  /// 'descending'. In debug builds the default binary search checks the first
+  /// and last rows of the range against the result in O(1), which catches
+  /// common disorder without a scan. An EliasFano stream ascends as a whole,
+  /// and a PartitionedEliasFano view checks in O(1) that an ascending range
+  /// stays within one ascending partition. DeltaBlock and EliasFano streams
+  /// only ascend, so their views throw when 'descending'.
+  uint32_t lowerBound(
+      uint32_t begin,
+      uint32_t end,
+      T value,
+      bool descending,
+      T& found) const {
     NIMBLE_CHECK_LE(begin, end, "Invalid lowerBound range.");
     NIMBLE_CHECK_LE(end, rowCount_, "Invalid lowerBound range.");
     if (begin == end) {
       return end;
     }
-    return typedLowerBound(begin, end, value, found);
+    return typedLowerBound(begin, end, value, descending, found);
   }
 
   /// Returns the sum of the values in the rows [begin, end) of an integral
@@ -467,43 +475,23 @@ class TypedEncodingView : public EncodingView {
 
   virtual T readTypedAt(uint32_t index) const = 0;
 
-  // Returns the first row index in the non-empty, non-decreasing range
-  // [begin, end) whose value is at least 'value', or 'end' if none exists.
+  // Returns the first row index in the non-empty range [begin, end) whose value
+  // is at least 'value', or at most 'value' when 'descending', or 'end' if none
+  // exists. The range is non-decreasing, or non-increasing when 'descending'.
   // Use 'found' only when the result is before 'end'. It holds that row's
   // value then. The default implementation uses binary search. Views that
   // index their values, such as EliasFano, override it.
-  virtual uint32_t
-  typedLowerBound(uint32_t begin, uint32_t end, T value, T& found) const {
-    NIMBLE_DEBUG_ONLY const auto rangeBegin = begin;
-    NIMBLE_DEBUG_ONLY const auto rangeEnd = end;
-    while (begin < end) {
-      const auto middle = begin + (end - begin) / 2;
-      const auto middleValue = readTypedAt(middle);
-      if (middleValue < value) {
-        begin = middle + 1;
-      } else {
-        // The last value read at or above 'value' is the one at the result.
-        found = middleValue;
-        end = middle;
-      }
-    }
-#ifndef NDEBUG
-    // The rows next to the result are compared by the search itself, so check
-    // the ends of the range, which a sorted range orders the same way.
-    if (begin > rangeBegin) {
-      NIMBLE_DCHECK_LT(
-          readTypedAt(rangeBegin),
-          value,
-          "lowerBound range must be non-decreasing.");
-    }
-    if (begin < rangeEnd) {
-      NIMBLE_DCHECK_GE(
-          readTypedAt(rangeEnd - 1),
-          value,
-          "lowerBound range must be non-decreasing.");
-    }
-#endif
-    return begin;
+  virtual uint32_t typedLowerBound(
+      uint32_t begin,
+      uint32_t end,
+      T value,
+      bool descending,
+      T& found) const {
+    return descending
+        ? searchRange(
+              begin, end, [&](T rowValue) { return value < rowValue; }, found)
+        : searchRange(
+              begin, end, [&](T rowValue) { return rowValue < value; }, found);
   }
 
   static physicalType castToPhysicalType(T value) {
@@ -513,6 +501,46 @@ class TypedEncodingView : public EncodingView {
     } else {
       return value;
     }
+  }
+
+ private:
+  // Returns the first row in the non-empty range [begin, end) for whose value
+  // 'before' is false, or 'end', by binary search. 'before' must be true for
+  // the rows of the range up to one row, and false from there on. Stores the
+  // value of a returned row before 'end' in 'found'.
+  template <typename Before>
+  uint32_t searchRange(
+      uint32_t begin,
+      uint32_t end,
+      const Before& before,
+      T& found) const {
+    NIMBLE_DEBUG_ONLY const auto rangeBegin = begin;
+    NIMBLE_DEBUG_ONLY const auto rangeEnd = end;
+    while (begin < end) {
+      const auto middle = begin + (end - begin) / 2;
+      const auto middleValue = readTypedAt(middle);
+      if (before(middleValue)) {
+        begin = middle + 1;
+      } else {
+        // The last value read that is not before the result is the one at it.
+        found = middleValue;
+        end = middle;
+      }
+    }
+#ifndef NDEBUG
+    // The rows next to the result are compared by the search itself, so check
+    // the ends of the range, which a sorted range orders the same way.
+    if (begin > rangeBegin) {
+      NIMBLE_DCHECK(
+          before(readTypedAt(rangeBegin)), "lowerBound range must be sorted.");
+    }
+    if (begin < rangeEnd) {
+      NIMBLE_DCHECK(
+          !before(readTypedAt(rangeEnd - 1)),
+          "lowerBound range must be sorted.");
+    }
+#endif
+    return begin;
   }
 };
 

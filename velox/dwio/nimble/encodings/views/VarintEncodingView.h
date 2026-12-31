@@ -163,8 +163,16 @@ class VarintEncodingView final : public TypedEncodingView<T> {
   // 'begin' and decodes the range once in order up to the first value at least
   // 'value', instead of skipping from the first row for each probe of a binary
   // search.
-  uint32_t typedLowerBound(uint32_t begin, uint32_t end, T value, T& found)
-      const final {
+  uint32_t typedLowerBound(
+      uint32_t begin,
+      uint32_t end,
+      T value,
+      bool descending,
+      T& found) const final {
+    if (descending) {
+      return TypedEncodingView<T>::typedLowerBound(
+          begin, end, value, descending, found);
+    }
     const auto below = [&](physicalType rowValue) {
       return detail::castFromPhysicalType<T>(rowValue) < value;
     };

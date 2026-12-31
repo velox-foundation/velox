@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -31,6 +32,7 @@
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/index/TrieKeyFormat.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::nimble::index {
 namespace {
@@ -198,8 +200,12 @@ class TypedIntegerSequence final : public IntegerSequence {
       return end;
     }
     T typedFound;
-    const auto row =
-        view_->lowerBound(begin, end, static_cast<T>(value), typedFound);
+    const auto row = view_->lowerBound(
+        begin,
+        end,
+        static_cast<T>(value),
+        /*descending=*/false,
+        typedFound);
     if (row < end) {
       found = typedFound;
     }
@@ -215,21 +221,21 @@ std::unique_ptr<IntegerSequence> createIntegerSequence(
     velox::memory::MemoryPool& pool,
     std::string_view data,
     uint32_t expectedRows,
-    uint8_t keyValueBytes,
+    TrieKeyFormat::LevelType levelType,
     bool cacheEncodingView) {
   const auto expectedDataType = [&] {
-    switch (keyValueBytes) {
-      case sizeof(uint8_t):
+    switch (levelType) {
+      case TrieKeyFormat::LevelType::kUint8:
         return DataType::Uint8;
-      case sizeof(uint16_t):
+      case TrieKeyFormat::LevelType::kUint16:
         return DataType::Uint16;
-      case sizeof(uint32_t):
+      case TrieKeyFormat::LevelType::kUint32:
         return DataType::Uint32;
-      case sizeof(uint64_t):
+      case TrieKeyFormat::LevelType::kUint64:
         return DataType::Uint64;
       default:
         NIMBLE_UNREACHABLE(
-            "Unsupported TrieKeyReader key value width: {}", keyValueBytes);
+            "Unsupported integral trie key level type: {}", levelType);
     }
   }();
   if (expectedDataType == DataType::Uint8) {
@@ -250,17 +256,20 @@ std::unique_ptr<IntegerSequence> createIntegerSequence(
 }
 
 // The strings of one string level, run after run, where the strings of a run
-// ascend bytewise. Its view always keeps the lookup structures of
-// Encoding::Options::cacheEncodingView, such as the offset of each string, as a
-// seek reads several strings of a run.
+// ascend bytewise, or descend for a descending column. Its view always keeps
+// the lookup structures of Encoding::Options::cacheEncodingView, such as the
+// offset of each string, as a seek reads several strings of a run.
 class StringSequence {
  public:
-  // Opens the sequence 'data', which must hold 'expectedRows' strings.
+  // Opens the sequence 'data', which must hold 'expectedRows' strings, whose
+  // runs descend when 'descending'.
   StringSequence(
       std::string_view data,
       uint32_t expectedRows,
+      bool descending,
       velox::memory::MemoryPool* pool)
-      : view_{createKeyView<std::string_view>(
+      : descending_{descending},
+        view_{createKeyView<std::string_view>(
             *velox::checkedNotNull(pool),
             data,
             expectedRows,
@@ -283,19 +292,21 @@ class StringSequence {
     view_->read(begin, static_cast<uint32_t>(values.size()), values.data());
   }
 
-  // Returns the first row in [begin, end) whose string is at least 'value', or
-  // 'end'. Stores the string of a returned row before 'end' in 'found', as
-  // IntegerSequence::lowerBound() does. The strings in [begin, end) must
-  // ascend.
+  // Returns the first row in [begin, end) whose string is at or after 'value'
+  // in the order of the level, or 'end'. Stores the string of a returned row
+  // before 'end' in 'found', as IntegerSequence::lowerBound() does. The strings
+  // in [begin, end) must be in the order of the level.
   uint32_t lowerBound(
       uint32_t begin,
       uint32_t end,
       std::string_view value,
       std::string_view& found) const {
-    return view_->lowerBound(begin, end, value, found);
+    return view_->lowerBound(begin, end, value, descending_, found);
   }
 
  private:
+  // Whether the strings of each run descend.
+  const bool descending_;
   const std::unique_ptr<TypedEncodingView<std::string_view>> view_;
 };
 
@@ -359,8 +370,12 @@ class ChildOffsets {
       // The search assumes increasing entries, which the open does not check,
       // so the range it finds is checked to contain 'position'.
       uint32_t found;
-      const auto upper =
-          encoded_->lowerBound(0, encoded_->rowCount(), position + 1, found);
+      const auto upper = encoded_->lowerBound(
+          0,
+          encoded_->rowCount(),
+          position + 1,
+          /*descending=*/false,
+          found);
       NIMBLE_CHECK_FILE(
           upper > 0 && upper < encoded_->rowCount() &&
               at(upper - 1) <= position && position < found &&
@@ -474,25 +489,23 @@ ChildOffsets readEncodedOffsets(
 
 } // namespace detail
 
-void TrieKeyReader::readLevelWidths(const char*& position, const char* end) {
-  NIMBLE_CHECK(levelWidths_.empty());
+void TrieKeyReader::readLevelTypes(const char*& position, const char* end) {
+  NIMBLE_CHECK(levelTypes_.empty());
   NIMBLE_CHECK_FILE_GE(
       remainingBytes(position, end),
       numLevels_,
       "Truncated TrieKeyReader metadata.");
 
-  levelWidths_.reserve(numLevels_);
+  levelTypes_.reserve(numLevels_);
   for (uint32_t level = 0; level < numLevels_; ++level) {
-    const auto width = encoding::read<uint8_t>(position);
-    if (TrieKeyFormat::isStringLevel(width)) {
+    const auto value = encoding::read<uint8_t>(position);
+    const auto type = TrieKeyFormat::toLevelType(value);
+    NIMBLE_CHECK_FILE(
+        type.has_value(), "Unsupported TrieKeyReader level type: {}.", value);
+    if (TrieKeyFormat::isStringLevel(*type)) {
       hasStringLevels_ = true;
-    } else {
-      NIMBLE_CHECK_FILE(
-          TrieKeyFormat::isSupportedKeyValueBytes(width),
-          "Unsupported TrieKeyReader key value width: {}.",
-          width);
     }
-    levelWidths_.push_back(width);
+    levelTypes_.push_back(*type);
   }
 }
 
@@ -526,14 +539,18 @@ void TrieKeyReader::readSequences(
     const auto sequence = readSizedSequence(position, end);
     if (isStringLevel(level)) {
       levelStrings_.at(level) = std::make_unique<detail::StringSequence>(
-          sequence, levelCounts[level], pool);
+          sequence,
+          levelCounts[level],
+          /*descending=*/levelTypes_.at(level) ==
+              TrieKeyFormat::LevelType::kDescendingString,
+          pool);
       continue;
     }
     levelIntegers_.at(level) = detail::createIntegerSequence(
         memoryPool,
         sequence,
         levelCounts[level],
-        levelWidths_.at(level),
+        levelTypes_.at(level),
         cacheEncodingViews);
   }
   if (rowCount_ > levelCounts.back()) {
@@ -571,7 +588,7 @@ TrieKeyReader::TrieKeyReader(
   rowCount_ = encoding::readUint32(position);
   NIMBLE_CHECK_FILE_GT(rowCount_, 0, "TrieKeyReader has no rows.");
 
-  readLevelWidths(position, end);
+  readLevelTypes(position, end);
 
   const auto levelCounts = readLevelValueCounts(position, end, numLevels_);
   NIMBLE_CHECK_FILE_GT(
@@ -606,7 +623,7 @@ EncodingType TrieKeyReader::testingValuesEncodingType(uint32_t level) const {
 }
 
 bool TrieKeyReader::isStringLevel(uint32_t level) const {
-  return TrieKeyFormat::isStringLevel(levelWidths_[level]);
+  return TrieKeyFormat::isStringLevel(levelTypes_[level]);
 }
 
 uint32_t TrieKeyReader::numLevelValues(uint32_t level) const {
@@ -797,9 +814,8 @@ bool TrieKeyReader::parseKey(
     std::span<std::string_view> strings,
     velox::BufferPtr& buffer) const {
   return hasStringLevels_
-      ? keyCodec_->parseKey(
-            target, levelWidths_, pool_, levels, strings, buffer)
-      : keyCodec_->parseKey(target, levelWidths_, levels);
+      ? keyCodec_->parseKey(target, levelTypes_, pool_, levels, strings, buffer)
+      : keyCodec_->parseKey(target, levelTypes_, levels);
 }
 
 std::optional<uint32_t> TrieKeyReader::seek(
@@ -832,8 +848,8 @@ std::string TrieKeyReader::get(uint32_t row) const {
   const auto levels = levelScratch(/*numRows=*/1, numLevels_);
   const auto strings = stringScratch(/*numRows=*/1, numLevels_);
   levelsAt(row, levels, strings);
-  return hasStringLevels_ ? keyCodec_->encodeKey(levels, strings, levelWidths_)
-                          : keyCodec_->encodeKey(levels, levelWidths_);
+  return hasStringLevels_ ? keyCodec_->encodeKey(levels, strings, levelTypes_)
+                          : keyCodec_->encodeKey(levels, levelTypes_);
 }
 
 void TrieKeyReader::levelsOf(
@@ -938,13 +954,13 @@ void TrieKeyReader::readKeys(
     readStringKeys(startRow, numRows, keys, bufferAllocator);
     return;
   }
-  const auto keySize = keyCodec_->keySize(levelWidths_);
+  const auto keySize = keyCodec_->keySize(levelTypes_);
   auto* const buffer = static_cast<char*>(
       bufferAllocator(static_cast<size_t>(numRows) * keySize));
   NIMBLE_CHECK_NOT_NULL(buffer);
   const auto levels = levelScratch(numRows, numLevels_);
   levelsOf(startRow, numRows, levels, /*strings=*/{});
-  keyCodec_->encodeKeys(levels, levelWidths_, buffer);
+  keyCodec_->encodeKeys(levels, levelTypes_, buffer);
   keys.reserve(keys.size() + numRows);
   for (uint32_t row = 0; row < numRows; ++row) {
     keys.emplace_back(buffer + static_cast<size_t>(row) * keySize, keySize);
@@ -965,7 +981,7 @@ void TrieKeyReader::readStringKeys(
     const auto offset = static_cast<size_t>(row) * numLevels_;
     const auto rowLevels = levels.subspan(offset, numLevels_);
     const auto rowStrings = strings.subspan(offset, numLevels_);
-    keySizes[row] = keyCodec_->keySize(rowLevels, rowStrings, levelWidths_);
+    keySizes[row] = keyCodec_->keySize(rowLevels, rowStrings, levelTypes_);
     numBytes += keySizes[row];
   }
   auto* buffer = static_cast<char*>(bufferAllocator(numBytes));
@@ -976,11 +992,173 @@ void TrieKeyReader::readStringKeys(
     keyCodec_->encodeKey(
         levels.subspan(offset, numLevels_),
         strings.subspan(offset, numLevels_),
-        levelWidths_,
+        levelTypes_,
         buffer);
     keys.emplace_back(buffer, keySizes[row]);
     buffer += keySizes[row];
   }
+}
+
+namespace {
+
+// Returns the column of the integral 'type' of the rows whose levels 'levels'
+// holds, those of each row after those of the row before, 'numLevels' per row.
+// The column is that of 'level' and in the order of 'ascending'.
+template <typename T>
+velox::VectorPtr makeIntegerColumn(
+    std::span<const uint64_t> levels,
+    size_t numLevels,
+    size_t level,
+    bool ascending,
+    const velox::TypePtr& type,
+    velox::memory::MemoryPool* pool) {
+  const auto numRows =
+      static_cast<velox::vector_size_t>(levels.size() / numLevels);
+  auto column =
+      velox::BaseVector::create<velox::FlatVector<T>>(type, numRows, pool);
+  if constexpr (std::is_same_v<T, bool>) {
+    auto* values = column->template mutableRawValues<uint64_t>();
+    for (velox::vector_size_t row = 0; row < numRows; ++row) {
+      velox::bits::setBit(
+          values,
+          row,
+          TrieKeyFormat::denormalizeIntegerKeyValue<bool>(
+              levels[row * numLevels + level], ascending));
+    }
+  } else {
+    auto* values = column->mutableRawValues();
+    for (velox::vector_size_t row = 0; row < numRows; ++row) {
+      values[row] = TrieKeyFormat::denormalizeIntegerKeyValue<T>(
+          levels[row * numLevels + level], ascending);
+    }
+  }
+  return column;
+}
+
+// Returns whether a velox::StringView of 'string' holds its bytes itself.
+bool isInline(std::string_view string) {
+  return velox::StringView::isInline(static_cast<uint32_t>(string.size()));
+}
+
+// Returns the column of the string 'type' of the rows whose strings 'strings'
+// holds, laid out as the levels of makeIntegerColumn(). Copies the strings into
+// one buffer of the column. Consecutive rows mostly share a value of a level
+// above the leaf, and then its copy.
+velox::VectorPtr makeStringColumn(
+    std::span<const std::string_view> strings,
+    size_t numLevels,
+    size_t level,
+    const velox::TypePtr& type,
+    velox::memory::MemoryPool* pool) {
+  // Returns whether 'index' has the string of the row before it, which then
+  // points to the same bytes.
+  const auto repeats = [&](size_t index) {
+    return index >= numLevels &&
+        strings[index].data() == strings[index - numLevels].data() &&
+        strings[index].size() == strings[index - numLevels].size();
+  };
+  size_t numBytes{0};
+  for (size_t index = level; index < strings.size(); index += numLevels) {
+    if (!isInline(strings[index]) && !repeats(index)) {
+      numBytes += strings[index].size();
+    }
+  }
+
+  const auto numRows =
+      static_cast<velox::vector_size_t>(strings.size() / numLevels);
+  auto column = velox::BaseVector::create<velox::FlatVector<velox::StringView>>(
+      type, numRows, pool);
+  auto* values = column->mutableRawValues();
+  char* output{nullptr};
+  if (numBytes > 0) {
+    auto buffer = velox::AlignedBuffer::allocate<char>(numBytes, pool);
+    output = buffer->asMutable<char>();
+    column->addStringBuffer(buffer);
+  }
+  for (velox::vector_size_t row = 0; row < numRows; ++row) {
+    const auto index = row * numLevels + level;
+    const auto string = strings[index];
+    if (isInline(string)) {
+      values[row] = velox::StringView{string};
+      continue;
+    }
+    if (repeats(index)) {
+      values[row] = values[row - 1];
+      continue;
+    }
+    std::memcpy(output, string.data(), string.size());
+    values[row] = velox::StringView{std::string_view{output, string.size()}};
+    output += string.size();
+  }
+  return column;
+}
+
+} // namespace
+
+velox::RowVectorPtr TrieKeyReader::keyColumns(
+    uint32_t startRow,
+    uint32_t numRows,
+    const velox::RowTypePtr& type,
+    std::span<const SortOrder> sortOrders,
+    velox::memory::MemoryPool* pool) const {
+  NIMBLE_CHECK_EQ(
+      type->size(),
+      numLevels_,
+      "Key columns must match the levels of the trie");
+  NIMBLE_CHECK_EQ(sortOrders.size(), numLevels_);
+  const auto levels = levelScratch(numRows, numLevels_);
+  const auto strings = hasStringLevels_ ? stringScratch(numRows, numLevels_)
+                                        : std::span<std::string_view>{};
+  levelsOf(startRow, numRows, levels, strings);
+
+  std::vector<velox::VectorPtr> columns;
+  columns.reserve(numLevels_);
+  for (uint32_t level = 0; level < numLevels_; ++level) {
+    const auto& columnType = type->childAt(level);
+    const bool ascending = sortOrders[level].ascending;
+    const auto levelType =
+        TrieKeyFormat::levelTypeOf(columnType->kind(), ascending);
+    NIMBLE_CHECK(
+        levelType.has_value(),
+        "Unsupported trie key column type: {}",
+        columnType->kind());
+    NIMBLE_CHECK_EQ(
+        *levelType,
+        levelTypes_[level],
+        "Key column does not have the type of its level: '{}'",
+        type->nameOf(level));
+    const auto makeColumn = [&]<typename T>() {
+      return makeIntegerColumn<T>(
+          levels, numLevels_, level, ascending, columnType, pool);
+    };
+    switch (levelTypes_[level]) {
+      case TrieKeyFormat::LevelType::kAscendingString:
+      case TrieKeyFormat::LevelType::kDescendingString:
+        columns.push_back(
+            makeStringColumn(strings, numLevels_, level, columnType, pool));
+        break;
+      case TrieKeyFormat::LevelType::kUint8:
+        columns.push_back(
+            columnType->isBoolean() ? makeColumn.template operator()<bool>()
+                                    : makeColumn.template operator()<int8_t>());
+        break;
+      case TrieKeyFormat::LevelType::kUint16:
+        columns.push_back(makeColumn.template operator()<int16_t>());
+        break;
+      case TrieKeyFormat::LevelType::kUint32:
+        columns.push_back(makeColumn.template operator()<int32_t>());
+        break;
+      case TrieKeyFormat::LevelType::kUint64:
+        columns.push_back(makeColumn.template operator()<int64_t>());
+        break;
+    }
+  }
+  return std::make_shared<velox::RowVector>(
+      pool,
+      type,
+      /*nulls=*/nullptr,
+      static_cast<velox::vector_size_t>(numRows),
+      std::move(columns));
 }
 
 namespace {

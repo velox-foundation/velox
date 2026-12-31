@@ -69,8 +69,13 @@ class EliasFanoEncodingView final : public TypedEncodingView<T> {
   }
 
   // Needs no order check: the stream ascends as a whole.
-  uint32_t typedLowerBound(uint32_t begin, uint32_t end, T value, T& found)
-      const final {
+  uint32_t typedLowerBound(
+      uint32_t begin,
+      uint32_t end,
+      T value,
+      bool descending,
+      T& found) const final {
+    NIMBLE_CHECK(!descending, "EliasFano lowerBound range must ascend.");
     physicalType physicalFound;
     const auto row = encoding_.lowerBound(
         begin, end, static_cast<physicalType>(value), physicalFound);

@@ -79,6 +79,17 @@ class StripeKeyCursor final : public index::KeyCursor {
     numRemaining_ -= static_cast<uint32_t>(keys.size() - numKeys);
   }
 
+  velox::RowVectorPtr next(
+      size_t maxKeys,
+      const velox::RowTypePtr& type,
+      velox::memory::MemoryPool* pool) override {
+    NIMBLE_CHECK_GT(numRemaining_, 0, "The stripe has no more keys");
+    auto keyColumns = scanKeyCursor_->next(
+        std::min<size_t>(maxKeys, numRemaining_), type, pool);
+    numRemaining_ -= static_cast<uint32_t>(keyColumns->size());
+    return keyColumns;
+  }
+
   void skip(size_t numKeys) override {
     const auto numSkipped =
         static_cast<uint32_t>(std::min<size_t>(numKeys, numRemaining_));

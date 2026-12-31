@@ -222,7 +222,11 @@ std::shared_ptr<const std::vector<Probe>> makeProbes(
             const auto& probe = (*probes)[i % kNumProbes];
             uint32_t found{};
             folly::doNotOptimizeAway(view->view->lowerBound(
-                probe.begin, probe.begin + runRows, probe.value, found));
+                probe.begin,
+                probe.begin + runRows,
+                probe.value,
+                /*descending=*/false,
+                found));
             folly::doNotOptimizeAway(found);
           }
           return iterations;

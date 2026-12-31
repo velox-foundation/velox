@@ -47,6 +47,7 @@
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/index/ClusterIndexConfig.h"
+#include "velox/dwio/nimble/index/IndexConstants.h"
 #include "velox/dwio/nimble/index/NimbleIterator.h"
 #include "velox/dwio/nimble/index/StripeStreams.h"
 #include "velox/dwio/nimble/index/tests/ClusterIndexTestUtils.h"
@@ -215,6 +216,89 @@ TEST_P(NimbleRowIteratorTest, rowIteratorLoadsEachStripeOnce) {
   }
 
   EXPECT_FALSE(iterator.valid());
+}
+
+// The entry decoder of a file with a trie index can take the key columns of the
+// rows of each stripe instead of their encoded keys.
+TEST_P(NimbleRowIteratorTest, entryDecoderReadsKeyColumns) {
+  constexpr int32_t kRowsPerStripe{150};
+  constexpr int32_t kNumStripes{3};
+  const auto keyType = ROW({{"id", BIGINT()}, {"name", VARCHAR()}});
+  std::vector<RowVectorPtr> batches;
+  std::vector<std::pair<std::string, std::string>> expectedEntries;
+  for (int32_t stripe{0}; stripe < kNumStripes; ++stripe) {
+    std::vector<int64_t> ids;
+    std::vector<std::string> names;
+    std::vector<int32_t> values;
+    for (int32_t row{0}; row < kRowsPerStripe; ++row) {
+      const auto id = stripe * kRowsPerStripe + row;
+      ids.push_back(id);
+      names.push_back(fmt::format("a name past the inline size {}", id % 7));
+      values.push_back(id * 10);
+      expectedEntries.emplace_back(
+          fmt::format("{}/{}", ids.back(), names.back()),
+          std::to_string(values.back()));
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        {"id", "name", "value"},
+        {vectorMaker_->flatVector(ids),
+         vectorMaker_->flatVector(names),
+         vectorMaker_->flatVector(values)}));
+  }
+  WriterOptions options;
+  options.encodingSelectionPolicyCreator = encodingViewSelectionPolicy();
+  options.clusterIndexConfig =
+      ClusterIndexConfigBuilder{index::kTrieClusterIndexName}
+          .withKeyColumns(keyType->names())
+          .withSortOrders(
+              {SortOrder{.ascending = true}, SortOrder{.ascending = false}})
+          .withEnforceKeyOrder(true)
+          .withNoDuplicateKey(true)
+          .build();
+  options.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*shouldFlush=*/[](const StripeProgress& /*progress*/) {
+          return true;
+        });
+  };
+  writeBatches(batches, std::move(options));
+
+  const NimbleIterator::EntryDecoder decodeRows =
+      [&](const velox::RowVectorPtr& rows,
+          nimble::index::KeyCursor& keyCursor,
+          folly::IOBufQueue& keyStorage,
+          folly::IOBufQueue& valueStorage,
+          std::vector<std::string_view>& keys,
+          std::vector<std::string_view>& values) {
+        while (keyCursor.hasNext()) {
+          // Takes the keys in several calls.
+          const auto keyColumns = keyCursor.next(64, keyType, leafPool_.get());
+          const auto* ids = keyColumns->childAt(0)->asFlatVector<int64_t>();
+          const auto* names =
+              keyColumns->childAt(1)->asFlatVector<velox::StringView>();
+          for (velox::vector_size_t row{0}; row < keyColumns->size(); ++row) {
+            appendBytes(
+                fmt::format(
+                    "{}/{}", ids->valueAt(row), names->valueAt(row).str()),
+                keyStorage,
+                keys);
+          }
+        }
+        const auto* numbers = rows->childAt(0)->asFlatVector<int32_t>();
+        for (velox::vector_size_t row{0}; row < rows->size(); ++row) {
+          appendBytes(
+              std::to_string(numbers->valueAt(row)), valueStorage, values);
+        }
+      };
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+  auto iterator = createEntryIterator(
+      projectedSubfields, decodeRows, NimbleIterator::Options{});
+  std::vector<std::pair<std::string, std::string>> entries;
+  for (iterator->seekToFirst(); iterator->valid(); iterator->nextRow()) {
+    entries.emplace_back(iterator->key(), iterator->value());
+  }
+  EXPECT_EQ(entries, expectedEntries);
 }
 
 TEST_P(NimbleRowIteratorTest, rowIteratorDecodesLargeStripes) {

@@ -18,13 +18,18 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/RowRange.h"
 #include "velox/dwio/nimble/index/KeyCursor.h"
+#include "velox/dwio/nimble/index/SortOrder.h"
+#include "velox/type/Type.h"
+#include "velox/vector/ComplexVector.h"
 
 namespace facebook::nimble::index {
 
@@ -57,6 +62,19 @@ class KeyReader {
 
   /// Returns a forward cursor positioned at `startRow`.
   virtual std::unique_ptr<KeyCursor> cursor(uint32_t startRow) const = 0;
+
+  /// Returns the key columns of the 'numRows' rows from 'startRow', of 'type',
+  /// as KeyCursor::next() describes. 'sortOrders' holds the sort order of each
+  /// column of the index. The default throws, as a chunk that holds its keys
+  /// only encoded does not have the columns.
+  virtual velox::RowVectorPtr keyColumns(
+      uint32_t /*startRow*/,
+      uint32_t /*numRows*/,
+      const velox::RowTypePtr& /*type*/,
+      std::span<const SortOrder> /*sortOrders*/,
+      velox::memory::MemoryPool* /*pool*/) const {
+    NIMBLE_UNSUPPORTED("Key reader does not support reading key columns.");
+  }
 
   /// Returns the number of encoded keys.
   virtual uint32_t rowCount() const = 0;

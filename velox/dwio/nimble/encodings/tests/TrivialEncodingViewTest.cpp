@@ -72,36 +72,48 @@ TEST_P(TrivialEncodingViewTest, lowerBoundSearchesRange) {
   const auto& typedView =
       dynamic_cast<const nimble::TypedEncodingView<int32_t>&>(*view);
 
-  for (const auto& [begin, end, value, expected] :
-       std::vector<std::tuple<uint32_t, uint32_t, int32_t, uint32_t>>{
-           {0, 5, -8, 0},
-           {0, 5, -2, 1},
-           {0, 5, -1, 3},
-           {1, 3, -2, 1},
-           {0, 5, 6, 5},
-           {5, 7, 2, 6},
+  for (const auto& [begin, end, value, descending, expected] :
+       std::vector<std::tuple<uint32_t, uint32_t, int32_t, bool, uint32_t>>{
+           {0, 5, -8, false, 0},
+           {0, 5, -2, false, 1},
+           {0, 5, -1, false, 3},
+           {1, 3, -2, false, 1},
+           {0, 5, 6, false, 5},
+           {5, 7, 2, false, 6},
+           {1, 3, -2, true, 1},
+           {4, 6, 6, true, 4},
+           {4, 6, 5, true, 4},
+           {4, 6, 3, true, 5},
+           {4, 6, 0, true, 6},
        }) {
     SCOPED_TRACE(
         ::testing::Message()
-        << "begin=" << begin << ", end=" << end << ", value=" << value);
+        << "begin=" << begin << ", end=" << end << ", value=" << value
+        << ", descending=" << descending);
     int32_t found{0};
-    const auto row = typedView.lowerBound(begin, end, value, found);
+    const auto row = typedView.lowerBound(begin, end, value, descending, found);
     EXPECT_EQ(row, expected);
     if (row < end) {
       EXPECT_EQ(found, values[row]);
     }
   }
   int32_t found{0};
-  EXPECT_EQ(typedView.lowerBound(7, 7, 0, found), 7);
-  NIMBLE_ASSERT_THROW(
-      typedView.lowerBound(3, 2, 0, found), "Invalid lowerBound range");
-  NIMBLE_ASSERT_THROW(
-      typedView.lowerBound(0, 8, 0, found), "Invalid lowerBound range");
+  for (const bool descending : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "descending=" << descending);
+    EXPECT_EQ(typedView.lowerBound(7, 7, 0, descending, found), 7);
+    NIMBLE_ASSERT_THROW(
+        typedView.lowerBound(3, 2, 0, descending, found),
+        "Invalid lowerBound range");
+    NIMBLE_ASSERT_THROW(
+        typedView.lowerBound(0, 8, 0, descending, found),
+        "Invalid lowerBound range");
+  }
 }
 
 DEBUG_ONLY_TEST_P(TrivialEncodingViewTest, lowerBoundRejectsUnsortedRange) {
-  // The search probes rows 2 and 3, both below 4, and returns 4. Row 0 is
-  // above 4, so the range cannot be sorted.
+  // The search for 4 probes rows 2 and 3, both below 4, and returns 4. Row 0 is
+  // above 4, so the range cannot ascend. Row 3 is above row 1, so it cannot
+  // descend either.
   const auto values = makeVector<int32_t>({5, 1, 2, 3});
   const auto serialized =
       nimble::test::Encoder<nimble::TrivialEncoding<int32_t>>::encode(
@@ -111,9 +123,12 @@ DEBUG_ONLY_TEST_P(TrivialEncodingViewTest, lowerBoundRejectsUnsortedRange) {
       dynamic_cast<const nimble::TypedEncodingView<int32_t>&>(*view);
   int32_t found{0};
   NIMBLE_ASSERT_THROW(
-      typedView.lowerBound(0, 4, 4, found),
-      "lowerBound range must be non-decreasing");
-  EXPECT_EQ(typedView.lowerBound(1, 4, 2, found), 2);
+      typedView.lowerBound(0, 4, 4, /*descending=*/false, found),
+      "lowerBound range must be sorted.");
+  NIMBLE_ASSERT_THROW(
+      typedView.lowerBound(0, 4, 2, /*descending=*/true, found),
+      "lowerBound range must be sorted.");
+  EXPECT_EQ(typedView.lowerBound(1, 4, 2, /*descending=*/false, found), 2);
 }
 
 TEST_P(TrivialEncodingViewTest, readsInternallyCompressedPayloads) {

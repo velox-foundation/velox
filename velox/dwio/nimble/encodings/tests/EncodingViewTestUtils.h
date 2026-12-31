@@ -126,14 +126,46 @@ class EncodingViewTest : public ::testing::TestWithParam<bool> {
 
   // Encodes 'values' as Encoding with 'baseOptions', with and without varint
   // row counts, and checks lowerBound() of a view over it on each of 'ranges'
-  // with expectViewLowerBounds().
+  // with expectViewLowerBounds(). Checks the values in reverse too, whose
+  // ranges descend, unless 'ascendingOnly'.
   template <typename Encoding>
   void expectLowerBounds(
       const nimble::Vector<typename Encoding::cppDataType>& values,
       const std::vector<LowerBoundRange>& ranges,
-      const nimble::Encoding::Options& baseOptions = {}) {
+      const nimble::Encoding::Options& baseOptions = {},
+      bool ascendingOnly = false) {
+    using T = typename Encoding::cppDataType;
+    expectOrderedLowerBounds<Encoding>(
+        values, ranges, /*descending=*/false, baseOptions);
+    if (ascendingOnly) {
+      return;
+    }
+    nimble::Vector<T> reversedValues{pool_.get()};
+    reversedValues.reserve(values.size());
+    for (auto row = values.size(); row-- > 0;) {
+      reversedValues.push_back(values[row]);
+    }
+    const auto rowCount = static_cast<uint32_t>(values.size());
+    std::vector<LowerBoundRange> reversedRanges;
+    reversedRanges.reserve(ranges.size());
+    for (const auto& range : ranges) {
+      reversedRanges.push_back({rowCount - range.end, rowCount - range.begin});
+    }
+    expectOrderedLowerBounds<Encoding>(
+        reversedValues, reversedRanges, /*descending=*/true, baseOptions);
+  }
+
+  // Does expectLowerBounds() for ranges that ascend, or that descend when
+  // 'descending'.
+  template <typename Encoding>
+  void expectOrderedLowerBounds(
+      const nimble::Vector<typename Encoding::cppDataType>& values,
+      const std::vector<LowerBoundRange>& ranges,
+      bool descending,
+      const nimble::Encoding::Options& baseOptions) {
     for (const auto useVarint : {false, true}) {
-      SCOPED_TRACE(fmt::format("useVarint={}", useVarint));
+      SCOPED_TRACE(
+          fmt::format("useVarint={}, descending={}", useVarint, descending));
       auto options = baseOptions;
       options.useVarintRowCount = useVarint;
       options.cacheEncodingView = cacheEncodingView();
@@ -149,33 +181,32 @@ class EncodingViewTest : public ::testing::TestWithParam<bool> {
               const nimble::TypedEncodingView<typename Encoding::cppDataType>&>(
               *view),
           values,
-          ranges);
+          ranges,
+          descending);
     }
   }
 
-  // Checks lowerBound() of 'view', which holds the integers 'values', on each
-  // of 'ranges', whose values must be non-decreasing, against
-  // std::lower_bound() over 'values': for each value of the range, the values
-  // next to it, and the smallest and the largest value of the type. Checks an
-  // empty range at each end of the view too.
+  // Returns the values to search 'range' of 'values' for: each value of the
+  // range, the values next to it, and the smallest and the largest value of an
+  // integer type. The strings next to a string are the string followed by a
+  // zero byte and the string without its last byte.
   template <typename T>
-  void expectViewLowerBounds(
-      const nimble::TypedEncodingView<T>& view,
+  static auto lowerBoundProbes(
       const nimble::Vector<T>& values,
-      const std::vector<LowerBoundRange>& ranges) {
-    static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>);
-    const auto rowCount = static_cast<uint32_t>(values.size());
-    for (const auto row : {0u, rowCount}) {
-      T found{};
-      EXPECT_EQ(view.lowerBound(row, row, T{}, found), row);
-    }
-    for (const auto& range : ranges) {
-      SCOPED_TRACE(range.debugString());
-      ASSERT_LE(range.begin, range.end);
-      ASSERT_LE(range.end, rowCount);
-      ASSERT_TRUE(
-          std::is_sorted(
-              values.begin() + range.begin, values.begin() + range.end));
+      const LowerBoundRange& range) {
+    if constexpr (std::is_same_v<T, std::string_view>) {
+      std::vector<std::string> probes{"", "\xff\xff"};
+      for (auto row = range.begin; row < range.end; ++row) {
+        const std::string value{values[row]};
+        probes.push_back(value);
+        probes.push_back(value + '\0');
+        if (!value.empty()) {
+          probes.push_back(value.substr(0, value.size() - 1));
+        }
+      }
+      return probes;
+    } else {
+      static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>);
       std::vector<T> probes{
           std::numeric_limits<T>::min(), std::numeric_limits<T>::max()};
       for (auto row = range.begin; row < range.end; ++row) {
@@ -188,16 +219,50 @@ class EncodingViewTest : public ::testing::TestWithParam<bool> {
           probes.push_back(static_cast<T>(value + 1));
         }
       }
-      for (const auto probe : probes) {
+      return probes;
+    }
+  }
+
+  // Checks lowerBound() of 'view', which holds 'values', on each of 'ranges',
+  // whose values must be non-decreasing, or non-increasing when 'descending',
+  // against std::lower_bound() over 'values' for each of lowerBoundProbes().
+  // Checks an empty range at each end of the view too.
+  template <typename T>
+  void expectViewLowerBounds(
+      const nimble::TypedEncodingView<T>& view,
+      const nimble::Vector<T>& values,
+      const std::vector<LowerBoundRange>& ranges,
+      bool descending) {
+    const auto rowCount = static_cast<uint32_t>(values.size());
+    for (const auto row : {0u, rowCount}) {
+      T found{};
+      EXPECT_EQ(view.lowerBound(row, row, T{}, descending, found), row);
+    }
+    const auto before = [&](const T& left, const T& right) {
+      return descending ? right < left : left < right;
+    };
+    for (const auto& range : ranges) {
+      SCOPED_TRACE(range.debugString());
+      ASSERT_LE(range.begin, range.end);
+      ASSERT_LE(range.end, rowCount);
+      ASSERT_TRUE(
+          std::is_sorted(
+              values.begin() + range.begin,
+              values.begin() + range.end,
+              before));
+      for (const auto& probe : lowerBoundProbes(values, range)) {
         SCOPED_TRACE(fmt::format("probe {}", probe));
+        const T value{probe};
         const auto expected = static_cast<uint32_t>(
             std::lower_bound(
                 values.begin() + range.begin,
                 values.begin() + range.end,
-                probe) -
+                value,
+                before) -
             values.begin());
         T found{};
-        const auto row = view.lowerBound(range.begin, range.end, probe, found);
+        const auto row =
+            view.lowerBound(range.begin, range.end, value, descending, found);
         ASSERT_EQ(row, expected);
         if (row < range.end) {
           ASSERT_EQ(found, values[row]);
