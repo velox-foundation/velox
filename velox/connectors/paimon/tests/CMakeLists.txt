@@ -458,21 +458,6 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gmock
   )
 
-  add_executable(velox_paimon_chars_test PaimonCharsTest.cpp)
-  add_test(
-    NAME velox_paimon_chars_test
-    COMMAND velox_paimon_chars_test
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  )
-
-  target_link_libraries(
-    velox_paimon_chars_test
-    velox_paimon_chars
-    velox_vector_test_lib
-    GTest::gtest
-    GTest::gtest_main
-  )
-
   add_executable(velox_paimon_bucket_function_test PaimonBucketFunctionTest.cpp)
   add_test(
     NAME velox_paimon_bucket_function_test

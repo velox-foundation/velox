@@ -101,12 +101,6 @@ class PaimonBucketFunction : public core::PartitionFunction {
     /// other types. The mod function takes no TIMESTAMP, and the Hive function
     /// rejects one, as in Paimon Java.
     int32_t timestampPrecision{0};
-    /// Length 'n' of a CHAR(n) column in the Paimon schema, or 0 for any other
-    /// column. Velox reads CHAR as VARCHAR without the padding that Paimon
-    /// Java stores, so partition() pads the values of the column with
-    /// padPaimonChars() before it hashes them. Only a VARCHAR key may have
-    /// one.
-    int32_t charLength{0};
   };
 
   /// Creates the function 'type' that maps rows to 'numBuckets' buckets by

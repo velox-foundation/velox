@@ -689,8 +689,7 @@ std::vector<FileIndex> fileIndexes(
           TypeKind::MAP,
           "Paimon file index of a map key must be of a map column: {}",
           columnName);
-      // Paimon Java's MapFileIndexMaintainer takes only CHAR, VARCHAR and
-      // STRING keys, which are all VARCHAR in Velox.
+      // Paimon Java's MapFileIndexMaintainer takes only string keys.
       VELOX_USER_CHECK_EQ(
           paimonType->veloxType->childAt(0)->kind(),
           TypeKind::VARCHAR,
@@ -1001,23 +1000,6 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   return writeOptions;
 }
 
-void checkCharLengths(
-    const RowType& rowType,
-    const std::unordered_map<std::string, int32_t>& charLengths) {
-  for (const auto& [name, length] : charLengths) {
-    const auto index = rowType.getChildIdxIfExists(name);
-    VELOX_USER_CHECK(
-        index.has_value(), "Paimon CHAR column must be a column: {}", name);
-    VELOX_USER_CHECK_EQ(
-        rowType.childAt(*index)->kind(),
-        TypeKind::VARCHAR,
-        "Paimon CHAR column must be a VARCHAR column: {}",
-        name);
-    VELOX_USER_CHECK_GT(
-        length, 0, "Length of a Paimon CHAR column must be positive: {}", name);
-  }
-}
-
 // Adds the IDs of 'fieldId' and of the fields nested in it to 'ids'. The
 // element of an array and the key and value of a map have none.
 void addFieldIds(
@@ -1063,7 +1045,6 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
     RowTypePtr rowType,
     std::vector<PaimonFieldId> fieldIds,
     const std::vector<std::string>& types,
-    std::unordered_map<std::string, int32_t> charLengths,
     std::vector<std::string> partitionKeys,
     std::vector<std::string> primaryKeys,
     std::unordered_map<std::string, std::string> options,
@@ -1075,7 +1056,6 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
       rowType_(std::move(rowType)),
       fieldIds_(std::move(fieldIds)),
       types_(parseTypes(types, rowType_)),
-      charLengths_(std::move(charLengths)),
       partitionKeys_(std::move(partitionKeys)),
       primaryKeys_(std::move(primaryKeys)),
       options_(std::move(options)),
@@ -1097,7 +1077,6 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
   for (const auto& fieldId : fieldIds_) {
     addFieldIds(fieldId, ids);
   }
-  checkCharLengths(*rowType_, charLengths_);
   PaimonTableHandle::Schema::check(schemas_, schemaId_, *rowType_, fieldIds_);
   if (writeOptions_.restoreBuckets) {
     VELOX_USER_CHECK_NOT_NULL(
@@ -1128,11 +1107,6 @@ PaimonKeyComparator PaimonInsertTableHandle::keyComparator() const {
 const PaimonType& PaimonInsertTableHandle::columnType(
     const std::string& name) const {
   return types_[rowType_->getChildIdx(name)];
-}
-
-int32_t PaimonInsertTableHandle::charLength(const std::string& name) const {
-  const auto it = charLengths_.find(name);
-  return it == charLengths_.end() ? 0 : it->second;
 }
 
 std::string PaimonInsertTableHandle::toString() const {
@@ -1166,11 +1140,6 @@ folly::dynamic PaimonInsertTableHandle::serialize() const {
     types.push_back(type.toString());
   }
   obj[kTypesKey] = std::move(types);
-  folly::dynamic charLengths = folly::dynamic::object;
-  for (const auto& [name, length] : charLengths_) {
-    charLengths[name] = length;
-  }
-  obj["charLengths"] = std::move(charLengths);
   obj["partitionKeys"] = ISerializable::serialize(partitionKeys_);
   obj["primaryKeys"] = ISerializable::serialize(primaryKeys_);
   folly::dynamic options = folly::dynamic::object;
@@ -1196,10 +1165,6 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
   for (const auto& fieldId : obj.at("fieldIds")) {
     fieldIds.push_back(PaimonFieldId::create(fieldId));
   }
-  std::unordered_map<std::string, int32_t> charLengths;
-  for (const auto& [name, length] : obj.at("charLengths").items()) {
-    charLengths.emplace(name.asString(), static_cast<int32_t>(length.asInt()));
-  }
   std::unordered_map<std::string, std::string> options;
   for (const auto& [key, value] : obj.at("options").items()) {
     options.emplace(key.asString(), value.asString());
@@ -1219,7 +1184,6 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
       ISerializable::deserialize<RowType>(obj.at("rowType"), context),
       std::move(fieldIds),
       ISerializable::deserialize<std::vector<std::string>>(obj.at(kTypesKey)),
-      std::move(charLengths),
       ISerializable::deserialize<std::vector<std::string>>(
           obj.at("partitionKeys")),
       ISerializable::deserialize<std::vector<std::string>>(

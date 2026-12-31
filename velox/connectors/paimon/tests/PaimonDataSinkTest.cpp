@@ -278,7 +278,6 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     RowTypePtr rowType{};
     std::vector<PaimonFieldId> fieldIds{};
     std::unordered_map<std::string, int32_t> timestampPrecisions{};
-    std::unordered_map<std::string, int32_t> charLengths{};
     std::vector<std::string> partitionKeys{};
     std::vector<std::string> primaryKeys{};
     std::unordered_map<std::string, std::string> options{};
@@ -391,7 +390,6 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         rowType,
         std::move(fieldIds),
         types,
-        args.charLengths,
         args.partitionKeys,
         args.primaryKeys,
         args.options,
@@ -1936,63 +1934,6 @@ TEST_F(PaimonDataSinkTest, partitions) {
   }
   EXPECT_EQ(buckets, expectedBuckets);
   assertReadBack(written, batches);
-}
-
-TEST_F(PaimonDataSinkTest, charColumns) {
-  // Paimon Java stores CHAR(n) values padded with spaces to n characters. The
-  // sink pads a CHAR partition column 'c', a CHAR bucket key 'k' and a CHAR
-  // column 'v' before it computes partitions and buckets and writes files.
-  const auto rowType = ROW({
-      {"id", BIGINT()},
-      {"c", VARCHAR()},
-      {"k", VARCHAR()},
-      {"v", VARCHAR()},
-  });
-  const auto handle = makeHandle({
-      .rowType = rowType,
-      .charLengths = {{"c", 4}, {"k", 3}, {"v", 5}},
-      .partitionKeys = {"c"},
-      .options = {{"bucket", "4"}, {"bucket-key", "k"}},
-      .overwrite = true,
-  });
-  const auto rows = makeRowVector(
-      rowType->names(),
-      {
-          makeFlatVector<int64_t>({1, 2}),
-          makeFlatVector<std::string>({"ab", "abcd"}),
-          makeFlatVector<std::string>({"x", "xyz"}),
-          makeNullableFlatVector<std::string>({"hi", std::nullopt}),
-      });
-  const auto padded = makeRowVector(
-      rowType->names(),
-      {
-          makeFlatVector<int64_t>({1, 2}),
-          makeFlatVector<std::string>({"ab  ", "abcd"}),
-          makeFlatVector<std::string>({"x  ", "xyz"}),
-          makeNullableFlatVector<std::string>({"hi   ", std::nullopt}),
-      });
-  const auto written = write(handle, {rows});
-  assertReadBack(written, {padded});
-
-  // The partitions and the buckets are those of the padded values.
-  PaimonBucketFunction bucketFunction(
-      PaimonBucketFunctionType::kDefault, 4, {{2, VARCHAR()}}, {});
-  std::vector<uint32_t> paddedBuckets;
-  bucketFunction.partition(*padded, paddedBuckets);
-  std::set<std::pair<std::string, int32_t>> expected;
-  const std::vector<std::string> partitions = {"ab  ", "abcd"};
-  for (vector_size_t row = 0; row < 2; ++row) {
-    auto writer = PaimonBinaryWriter::row(1);
-    writer.writeBinary(0, partitions[row]);
-    expected.emplace(
-        folly::hexlify(PaimonBinaryRow::serialize(1, writer.complete())),
-        static_cast<int32_t>(paddedBuckets[row]));
-  }
-  std::set<std::pair<std::string, int32_t>> actual;
-  for (const auto& message : written.messages) {
-    actual.emplace(folly::hexlify(message.partition), message.bucket);
-  }
-  EXPECT_EQ(actual, expected);
 }
 
 TEST_F(PaimonDataSinkTest, sequenceNumbers) {

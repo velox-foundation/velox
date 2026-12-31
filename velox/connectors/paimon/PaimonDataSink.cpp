@@ -38,7 +38,6 @@
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
-#include "velox/connectors/paimon/PaimonChars.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/connectors/paimon/PaimonFileIndexWriter.h"
@@ -85,20 +84,6 @@ RowTypePtr selectColumns(
   return ROW(std::vector<std::string>(names), std::move(types));
 }
 
-// Returns the channel and the length of each CHAR column of the table of
-// 'handle'.
-std::vector<std::pair<column_index_t, int32_t>> charColumns(
-    const PaimonInsertTableHandle& handle) {
-  const auto& rowType = *handle.rowType();
-  std::vector<std::pair<column_index_t, int32_t>> columns;
-  for (column_index_t i = 0; i < rowType.size(); ++i) {
-    if (const auto length = handle.charLength(rowType.nameOf(i)); length > 0) {
-      columns.emplace_back(i, length);
-    }
-  }
-  return columns;
-}
-
 // Returns a computer of the partitions of the table of 'handle' that names a
 // null or blank value 'defaultPartitionName', or nullptr if the table is not
 // partitioned.
@@ -129,8 +114,6 @@ std::unique_ptr<core::PartitionFunction> makeBucketFunction(
     return nullptr;
   }
   const auto& rowType = *handle.rowType();
-  // appendData() pads the CHAR columns before it computes the buckets, so the
-  // keys take no CHAR lengths.
   std::vector<PaimonBucketFunction::Key> keys;
   keys.reserve(writeOptions.bucketKeys.size());
   for (const auto& name : writeOptions.bucketKeys) {
@@ -1108,8 +1091,7 @@ PaimonDataSink::PaimonDataSink(
           PaimonSpecialFields::preorderFieldIds(
               *fileType_,
               dataFileFieldIds(*insertTableHandle_))),
-      parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)),
-      charColumns_(charColumns(*insertTableHandle_)) {
+      parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)) {
   VELOX_USER_CHECK(
       !isCommitRequired(),
       "Paimon writes do not support the commit strategy: {}",
@@ -1135,26 +1117,6 @@ PaimonDataSink::PaimonDataSink(
   }
   // The writer of a bucket of a primary-key table sorts its rows by key.
   sortWrite_ = insertTableHandle_->writeOptions().primaryKeyOptions.has_value();
-}
-
-void PaimonDataSink::appendData(RowVectorPtr input) {
-  if (charColumns_.empty()) {
-    hive::FileDataSink::appendData(std::move(input));
-    return;
-  }
-  auto children = input->children();
-  for (const auto& [channel, length] : charColumns_) {
-    VELOX_CHECK_LT(channel, children.size());
-    children[channel] =
-        padPaimonChars(children[channel], length, input->pool());
-  }
-  hive::FileDataSink::appendData(
-      std::make_shared<RowVector>(
-          input->pool(),
-          input->type(),
-          input->nulls(),
-          input->size(),
-          std::move(children)));
 }
 
 PaimonCommitMessage::DataFile PaimonDataSink::makeDataFile(

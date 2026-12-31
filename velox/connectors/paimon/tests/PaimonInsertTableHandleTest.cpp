@@ -85,7 +85,6 @@ struct HandleArgs {
       "STRING",
       "TIMESTAMP(6)",
       "ARRAY<STRING>"};
-  std::unordered_map<std::string, int32_t> charLengths{};
   std::vector<std::string> partitionKeys{"dt"};
   std::vector<std::string> primaryKeys{};
   std::unordered_map<std::string, std::string> options{};
@@ -102,7 +101,6 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
       std::move(args.rowType),
       std::move(args.fieldIds),
       args.types,
-      std::move(args.charLengths),
       std::move(args.partitionKeys),
       std::move(args.primaryKeys),
       std::move(args.options),
@@ -128,7 +126,6 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_EQ(*handle->rowType(), *args.rowType);
   EXPECT_EQ(handle->fieldIds(), args.fieldIds);
   EXPECT_EQ(handle->columnType("ts").toString(), "TIMESTAMP(6)");
-  EXPECT_EQ(handle->charLength("dt"), 0);
   EXPECT_THAT(handle->partitionKeys(), testing::ElementsAre("dt"));
   EXPECT_THAT(handle->primaryKeys(), testing::IsEmpty());
   EXPECT_THAT(handle->options(), testing::IsEmpty());
@@ -1190,15 +1187,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidSchema) {
           {.types = {"BIGINT", "CHAR(10)", "TIMESTAMP(6)", "ARRAY<STRING>"}}),
       "Paimon type is not supported yet: CHAR, column type CHAR(10)");
   VELOX_ASSERT_THROW(
-      makeHandle({.charLengths = {{"x", 4}}}),
-      "Paimon CHAR column must be a column: x");
-  VELOX_ASSERT_THROW(
-      makeHandle({.charLengths = {{"id", 4}}}),
-      "Paimon CHAR column must be a VARCHAR column: id");
-  VELOX_ASSERT_THROW(
-      makeHandle({.charLengths = {{"dt", 0}}}),
-      "(0 vs. 0) Length of a Paimon CHAR column must be positive: dt");
-  VELOX_ASSERT_THROW(
       makeHandle({.partitionKeys = {"x"}}),
       "Unknown Paimon partition column: x");
   VELOX_ASSERT_THROW(
@@ -1234,7 +1222,6 @@ TEST_F(PaimonInsertTableHandleTest, schemas) {
 TEST_F(PaimonInsertTableHandleTest, serde) {
   {
     const auto handle = makeHandle({
-        .charLengths = {{"dt", 10}},
         .options = {{"bucket", "4"}, {"bucket-key", "id"}},
     });
     EXPECT_EQ(
@@ -1249,7 +1236,6 @@ TEST_F(PaimonInsertTableHandleTest, serde) {
     EXPECT_EQ(copy->toString(), handle->toString());
     EXPECT_EQ(copy->fieldIds(), handle->fieldIds());
     EXPECT_EQ(copy->columnType("ts").toString(), "TIMESTAMP(6)");
-    EXPECT_EQ(copy->charLength("dt"), 10);
     EXPECT_EQ(copy->options(), handle->options());
     EXPECT_EQ(copy->restore()->toString(), "TestWriteRestore[4, 9]");
   }

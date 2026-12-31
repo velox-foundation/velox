@@ -106,8 +106,6 @@ velox_link_libraries(
   glog::glog
 )
 
-velox_add_library(velox_paimon_chars PaimonChars.cpp HEADERS PaimonChars.h)
-velox_link_libraries(velox_paimon_chars velox_vector velox_exception)
 velox_add_library(
   velox_paimon_compaction
   compact/AppendCompactManager.cpp
@@ -149,7 +147,6 @@ velox_add_library(
 
 velox_link_libraries(
   velox_paimon_bucket_function
-  velox_paimon_chars
   velox_paimon_binary_row
   velox_paimon_table_options
   velox_hive_hash
@@ -337,7 +334,6 @@ velox_add_library(
 velox_link_libraries(
   velox_paimon_connector
   velox_paimon_bucket_function
-  velox_paimon_chars
   velox_paimon_commit_message
   velox_paimon_compaction
   velox_paimon_data_file

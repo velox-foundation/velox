@@ -174,7 +174,6 @@ class PaimonAppendOnlyWriterTest : public PaimonMergeReaderTestBase {
             rowType_,
             makeFieldIds(*rowType_),
             /*types=*/std::vector<std::string>{"BIGINT"},
-            /*charLengths=*/std::unordered_map<std::string, int32_t>{},
             /*partitionKeys=*/std::vector<std::string>{},
             /*primaryKeys=*/std::vector<std::string>{},
             std::move(options),
