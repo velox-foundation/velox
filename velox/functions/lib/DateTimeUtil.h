@@ -29,8 +29,7 @@ namespace facebook::velox::functions {
 /// diffEpochTime for the rounding rules.
 /// @param respectLastDay If true, a toTimestamp on the last day of its month
 /// completes the month whatever the day of fromTimestamp: '2020-01-31' to
-/// '2020-02-29' is 1 month. If false it is 0 months, which is what Spark
-/// expects.
+/// '2020-02-29' is 1 month. If false it is 0 months.
 VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int64_t diffTimestamp(
     DateTimeUnit unit,
     const Timestamp& fromTimestamp,
