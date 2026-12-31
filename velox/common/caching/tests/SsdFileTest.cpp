@@ -32,7 +32,6 @@
 #include <folly/synchronization/Baton.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
-#include <re2/re2.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::cache;
@@ -66,6 +65,7 @@ class SsdFileTest : public testing::Test {
   }
 
   void TearDown() override {
+    faultyFileSystem()->clearFileFaultInjections();
     if (ssdFile_) {
       ssdFileHelper_->deleteFile();
     }
@@ -1083,68 +1083,158 @@ TEST_F(SsdFileTest, dataFileErrorInjection) {
 }
 
 TEST_F(SsdFileTest, evictlogFileErrorInjection) {
-  constexpr int64_t kSsdSize = 16 * SsdFile::kRegionSize;
-  const uint64_t checkpointIntervalBytes = 5 * SsdFile::kRegionSize;
-  const auto retainFile = StringIdLease(fileIds(), "faultyFiles.Retained");
-  const auto evictFile = StringIdLease(fileIds(), "faultyFiles.Evicted");
+  constexpr auto kSize = SsdFile::kRegionSize;
+  constexpr int32_t kEntry = 4096;
+  initializeCache(kSize, kSize, false, false, false, true);
+  auto fs = faultyFileSystem();
+  for (auto failure :
+       {FaultFileOperation::Type::kAppend, FaultFileOperation::Type::kFlush}) {
+    SCOPED_TRACE(FaultFileOperation::typeString(failure));
+    auto old = makePins(fileName_.id(), 0, kEntry, kEntry, kEntry);
+    ssdFile_->write(old);
+    old.clear();
+    ssdFile_->checkpoint(true);
+    initializeSsdFile(kSize, kSize);
+    const auto path = ssdFile_->evictLogFilePath();
+    fs->setFileInjectionHook([path, failure](FaultFileOperation* op) {
+      if (op->path != path || op->type != failure) {
+        return;
+      }
+      if (failure == FaultFileOperation::Type::kAppend) {
+        const auto* append = static_cast<FaultFileAppendOperation*>(op);
+        LocalWriteFile partial(
+            faultyFileSystem()->extractPath(path), false, false);
+        partial.append(append->data->substr(0, 1));
+      }
+      VELOX_FAIL("Injected eviction log I/O failure");
+    });
 
-  initializeCache(kSsdSize, checkpointIntervalBytes, false, false, false, true);
+    auto replacement = makePins(fileName_.id(), kEntry, kEntry, kEntry, kEntry);
+    ssdFile_->write(replacement);
+    EXPECT_EQ(replacement.front().entry()->ssdFile(), nullptr);
+    EXPECT_FALSE(ssdFile_->find({fileName_.id(), 0}).empty());
+    EXPECT_THROW(ssdFile_->clear(), VeloxException);
+    folly::F14FastSet<uint64_t> retained;
+    EXPECT_FALSE(ssdFile_->removeFileEntries({fileName_.id()}, retained));
+    EXPECT_EQ(ssdFileHelper_->numWritableRegions(), 0);
+    SsdCacheStats stats;
+    ssdFile_->updateStats(stats);
+    EXPECT_GT(stats.writeSsdErrors, 0);
+    EXPECT_EQ(stats.regionsEvicted, 0);
 
-  auto faultyFs = faultyFileSystem();
-  faultyFs->setFileInjectionHook([&](FaultFileOperation* op) {
-    // Inject error on evict log file only.
-    const std::string evictlogFileRe(".*log");
-    if (RE2::FullMatch(op->path, evictlogFileRe)) {
-      VELOX_FAIL("Inject hook read failure");
+    fs->clearFileFaultInjections();
+    ssdFile_->write(replacement);
+    ASSERT_EQ(replacement.front().entry()->ssdFile(), ssdFile_.get());
+    replacement.clear();
+    initializeSsdFile(kSize, kSize);
+    EXPECT_TRUE(ssdFile_->find({fileName_.id(), 0}).empty());
+    stats.clear();
+    ssdFile_->updateStats(stats);
+    EXPECT_EQ(stats.checkpointsRead, 1);
+  }
+}
+
+TEST_F(SsdFileTest, recoverAfterMultipleEvictions) {
+  constexpr auto kSize = 3 * SsdFile::kRegionSize;
+  constexpr int32_t kEntry = 4096;
+  initializeCache(kSize, kSize);
+  const StringIdLease first(fileIds(), "first");
+  const StringIdLease second(fileIds(), "second");
+  // Recovery seals occupied regions. Each small write gets a separate region.
+  for (auto id : {first.id(), second.id(), fileName_.id()}) {
+    auto pins = makePins(id, 0, kEntry, kEntry, kEntry);
+    ssdFile_->write(pins);
+    ASSERT_EQ(pins.front().entry()->ssdFile(), ssdFile_.get());
+    pins.clear();
+    ssdFile_->checkpoint(true);
+    initializeSsdFile(kSize, kSize);
+  }
+
+  auto old = ssdFile_->find({first.id(), 0});
+  ASSERT_FALSE(old.empty());
+  const auto reusedOffset = old.run().offset();
+  old.clear();
+  {
+    auto pinSecond = ssdFile_->find({second.id(), 0});
+    auto pinKeep = ssdFile_->find({fileName_.id(), 0});
+    ASSERT_FALSE(pinSecond.empty());
+    ASSERT_FALSE(pinKeep.empty());
+    auto replacement = makePins(fileName_.id(), kEntry, kEntry, kEntry, kEntry);
+    ssdFile_->write(replacement);
+    ASSERT_EQ(replacement.front().entry()->ssdFile(), ssdFile_.get());
+    ASSERT_EQ(replacement.front().entry()->ssdOffset(), reusedOffset);
+  }
+  folly::F14FastSet<uint64_t> retained;
+  ASSERT_TRUE(ssdFile_->removeFileEntries({second.id()}, retained));
+  ASSERT_TRUE(retained.empty());
+
+  // A clean shutdown would publish a new checkpoint and hide the stale hit.
+  initializeSsdFile(kSize, kSize);
+  EXPECT_TRUE(ssdFile_->find({first.id(), 0}).empty());
+  EXPECT_TRUE(ssdFile_->find({second.id(), 0}).empty());
+  EXPECT_TRUE(ssdFile_->find({fileName_.id(), kEntry}).empty());
+  EXPECT_FALSE(ssdFile_->find({fileName_.id(), 0}).empty());
+  ssdFile_->clear();
+  initializeSsdFile(kSize, kSize);
+  EXPECT_TRUE(ssdFile_->find({fileName_.id(), 0}).empty());
+}
+
+TEST_F(SsdFileTest, incompleteOrMissingEvictionLog) {
+  constexpr auto kSize = SsdFile::kRegionSize;
+  initializeCache(kSize, kSize);
+  for (bool missing : {false, true}) {
+    SCOPED_TRACE(missing);
+    auto pins = makePins(fileName_.id(), 0, 4096, 4096, 4096);
+    ssdFile_->write(pins);
+    ASSERT_EQ(pins.front().entry()->ssdFile(), ssdFile_.get());
+    pins.clear();
+    ssdFile_->checkpoint(true);
+    const auto path = ssdFile_->evictLogFilePath();
+    if (missing) {
+      filesystems::getFileSystem(path, nullptr)->remove(path);
+    } else {
+      LocalWriteFile log(path, false, false);
+      log.append(std::string_view{"\x01", 1});
+      log.flush();
+    }
+
+    initializeSsdFile(kSize, kSize);
+    EXPECT_TRUE(ssdFile_->find({fileName_.id(), 0}).empty());
+    SsdCacheStats stats;
+    ssdFile_->updateStats(stats);
+    EXPECT_EQ(stats.readCheckpointErrors, 1);
+    // Recreating an empty log must not make the old snapshot usable again.
+    initializeSsdFile(kSize, kSize);
+    EXPECT_TRUE(ssdFile_->find({fileName_.id(), 0}).empty());
+  }
+}
+
+TEST_F(SsdFileTest, recoveryRequiresDurableEvictions) {
+  constexpr auto kSize = SsdFile::kRegionSize;
+  initializeCache(kSize, kSize, false, false, false, true);
+  auto pins = makePins(fileName_.id(), 0, 4096, 4096, 4096);
+  ssdFile_->write(pins);
+  pins.clear();
+  ssdFile_->checkpoint(true);
+  ssdFile_->clear();
+
+  const auto logPath = ssdFile_->evictLogFilePath();
+  const auto checkpointPath = ssdFile_->checkpointFilePath();
+  auto fs = faultyFileSystem();
+  fs->setFileInjectionHook([logPath, checkpointPath](FaultFileOperation* op) {
+    if (op->type == FaultFileOperation::Type::kFlush &&
+        (op->path == logPath || op->path == checkpointPath)) {
+      VELOX_FAIL("Injected recovery sync failure");
     }
   });
-
-  // Fully populate ssd cache with two files.
-  for (auto startOffset = 0; startOffset <= kSsdSize / 2 - SsdFile::kRegionSize;
-       startOffset += SsdFile::kRegionSize) {
-    auto pins = makePins(
-        retainFile.id(),
-        startOffset,
-        4096,
-        2048 * 1025,
-        SsdFile::kRegionSize / 2);
-    ssdFile_->write(pins);
-  }
-
-  for (auto startOffset = kSsdSize / 2;
-       startOffset <= kSsdSize - SsdFile::kRegionSize;
-       startOffset += SsdFile::kRegionSize) {
-    auto pins = makePins(
-        evictFile.id(),
-        startOffset + SsdFile::kRegionSize,
-        4096,
-        2048 * 1025,
-        SsdFile::kRegionSize / 2);
-    ssdFile_->write(pins);
-  }
-
-  SsdCacheStats statsBeforeEviction;
-  ssdFile_->updateStats(statsBeforeEviction);
-  ASSERT_GT(statsBeforeEviction.entriesWritten, 0);
-
-  // Remove one file from the ssd cache to trigger eviction.
-  folly::F14FastSet<uint64_t> retainedFileIds;
-  ssdFile_->removeFileEntries({evictFile.id()}, retainedFileIds);
-  ASSERT_TRUE(retainedFileIds.empty());
-
-  SsdCacheStats statsWithLogErrorInjected;
-  ssdFile_->updateStats(statsWithLogErrorInjected);
-  EXPECT_GT(
-      statsWithLogErrorInjected.writeSsdErrors,
-      statsBeforeEviction.writeSsdErrors);
-
-  // Re-initialize SSD file from checkpoint.
-  ssdFile_->checkpoint(true);
-  initializeSsdFile(kSsdSize, checkpointIntervalBytes);
-
-  SsdCacheStats statsAfterRecovery;
-  ssdFile_->updateStats(statsAfterRecovery);
-  ASSERT_GT(statsAfterRecovery.readCheckpointErrors, 0);
+  // Neither restoring writable regions nor clearing their log is safe if
+  // both syncing that log and durably retiring the checkpoint fail.
+  VELOX_ASSERT_THROW(
+      initializeSsdFile(kSize, kSize), "Injected recovery sync failure");
+  EXPECT_EQ(fs->openFileForRead(logPath)->size(), sizeof(int32_t));
+  fs->clearFileFaultInjections();
+  initializeSsdFile(kSize, kSize);
+  EXPECT_TRUE(ssdFile_->find({fileName_.id(), 0}).empty());
 }
 
 TEST_F(SsdFileTest, maxEntriesLimit) {

@@ -125,6 +125,13 @@ void FaultyWriteFile::truncate(int64_t newSize) {
 }
 
 void FaultyWriteFile::flush() {
+  if (injectionHook_ != nullptr) {
+    FaultFileOperation op(FaultFileOperation::Type::kFlush, path_);
+    injectionHook_(&op);
+    if (!op.delegate) {
+      return;
+    }
+  }
   delegatedFile_->flush();
 }
 
