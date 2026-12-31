@@ -221,6 +221,7 @@ TEST_F(PaimonConnectorSplitTest, toStringOutput) {
 
   EXPECT_THAT(split->toString(), testing::HasSubstr("snapshot 42"));
   EXPECT_THAT(split->toString(), testing::HasSubstr("PRIMARY_KEY"));
+  EXPECT_THAT(split->toString(), testing::HasSubstr("isStreaming false"));
   EXPECT_THAT(split->toString(), testing::HasSubstr(kConnectorId));
   EXPECT_THAT(split->toString(), testing::HasSubstr("data-001.orc"));
   EXPECT_THAT(split->toString(), testing::HasSubstr("data-003.orc"));
@@ -262,10 +263,12 @@ TEST_F(PaimonConnectorSplitTest, builder) {
           .partitionKey("dt", "2024-01-01")
           .partitionKey("country", std::nullopt)
           .tableBucketNumber(3)
+          .isStreaming(true)
           .build();
 
   EXPECT_EQ(split->snapshotId(), 5);
   EXPECT_TRUE(split->rawConvertible());
+  EXPECT_TRUE(split->isStreaming());
 
   ASSERT_EQ(split->dataFiles().size(), 2);
   EXPECT_EQ(split->dataFiles()[0].path, "s3://bucket/data-001.parquet");
@@ -291,6 +294,7 @@ TEST_F(PaimonConnectorSplitTest, builderDefaults) {
   EXPECT_EQ(split->dataFiles()[0].fileFormat, FileFormat::NIMBLE);
   EXPECT_EQ(split->tableBucketNumber(), std::nullopt);
   EXPECT_TRUE(split->partitionKeys().empty());
+  EXPECT_FALSE(split->isStreaming());
 }
 
 TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
@@ -321,7 +325,8 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
       files,
       partitionKeys,
       /*tableBucketNumber=*/7,
-      /*rawConvertible=*/false);
+      /*rawConvertible=*/false,
+      /*isStreaming=*/true);
 
   auto serialized = original->serialize();
   auto deserialized = PaimonConnectorSplit::create(serialized);
@@ -331,6 +336,7 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   EXPECT_EQ(deserialized->tableType(), PaimonTableType::kPrimaryKey);
   EXPECT_EQ(serialized.count("fileFormat"), 0);
   EXPECT_FALSE(deserialized->rawConvertible());
+  EXPECT_TRUE(deserialized->isStreaming());
   EXPECT_EQ(deserialized->tableBucketNumber(), 7);
 
   ASSERT_EQ(deserialized->dataFiles().size(), 1);
@@ -362,6 +368,10 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   ASSERT_EQ(deserialized->dataFiles().size(), 1);
   EXPECT_EQ(deserialized->dataFiles()[0].path, "s3://bucket/data-001.parquet");
   EXPECT_EQ(deserialized->dataFiles()[0].size, 4096);
+
+  // Splits serialized before the flag existed are batch splits.
+  serialized.erase("isStreaming");
+  EXPECT_FALSE(PaimonConnectorSplit::create(serialized)->isStreaming());
 }
 
 TEST_F(PaimonConnectorSplitTest, paimonTableTypeStringAndParse) {

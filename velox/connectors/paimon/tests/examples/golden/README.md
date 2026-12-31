@@ -21,12 +21,17 @@ planned the splits of each table and read them. Each case directory holds:
   those splits, which keeps DELETE and UPDATE_BEFORE rows: the kind of each
   row, as its `rowkind` column returns it, then for a primary-key table its
   `_SEQUENCE_NUMBER`, then the columns.
-- `data/` and `index/`: the data files and deletion-vector index files the
+- `stream_splits.json`, `stream_expected.json` and `stream_audit_log.json`,
+  for the `_stream` cases: the splits that a streaming scan from the first
+  snapshot planned, which read the changes of each snapshot without merging
+  them, and the rows that Paimon Java read from them, as above.
+- `data/` and `index/`: the data, changelog and deletion-vector index files the
   splits reference.
 
 `PaimonGoldenTableTest` reads the splits with Velox and compares the rows with
 `expected.json`, and with `audit_log.json` when it also reads the `rowkind`
-and `_SEQUENCE_NUMBER` columns. File names and creation times change whenever the tables are
+and `_SEQUENCE_NUMBER` columns. It reads the splits of streaming scans the
+same way. File names and creation times change whenever the tables are
 regenerated.
 
 Generate these fixtures with `Zstd` compression. `MetaInternal` requires an

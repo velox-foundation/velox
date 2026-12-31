@@ -19,6 +19,7 @@
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonFieldMergeSplitReader.h"
+#include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/connectors/paimon/PaimonMergeSplitReader.h"
 #include "velox/connectors/paimon/PaimonSpecialFields.h"
 #include "velox/connectors/paimon/PaimonSplitReader.h"
@@ -29,9 +30,16 @@ namespace facebook::velox::connector::paimon {
 namespace {
 
 // Returns whether 'split' needs merge-on-read, which only splits of primary-key
-// tables do.
+// tables do. Like Paimon Java's MergeFileSplitRead, a read returns the rows of
+// a streaming split or of a split of the postpone bucket as they are, DELETE
+// and UPDATE_BEFORE rows too.
 bool needsMerge(const PaimonConnectorSplit& split) {
   if (split.tableType() != PaimonTableType::kPrimaryKey) {
+    return false;
+  }
+  if (split.isStreaming() ||
+      split.tableBucketNumber() ==
+          PaimonInsertTableHandle::WriteOptions::kPostponeBucket) {
     return false;
   }
   if (!split.rawConvertible()) {
@@ -220,13 +228,15 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
       paimonSplit->tableType(),
       paimonTableHandle_->tableType(),
       "Paimon split table type does not match table handle");
-  // Changelog files serve streaming reads, which return row kinds.
-  for (const auto& file : paimonSplit->dataFiles()) {
-    VELOX_USER_CHECK_EQ(
-        file.type,
-        PaimonDataFile::Type::kData,
-        "Paimon reader does not support changelog files: {}",
-        file.path);
+  // Changelog files serve streaming reads.
+  if (!paimonSplit->isStreaming()) {
+    for (const auto& file : paimonSplit->dataFiles()) {
+      VELOX_USER_CHECK_EQ(
+          file.type,
+          PaimonDataFile::Type::kData,
+          "Paimon split with changelog files must be a streaming split: {}",
+          file.path);
+    }
   }
 
   // Append-only splits that are not raw convertible come from data evolution,

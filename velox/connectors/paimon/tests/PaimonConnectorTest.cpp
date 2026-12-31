@@ -3388,9 +3388,9 @@ TEST_F(PaimonConnectorTest, rejectsPrimaryKeySplits) {
   EXPECT_EQ(fileSystem->openedFiles, 0);
 }
 
-// Changelog files serve streaming reads, so a scan rejects them before opening
-// any file.
-TEST_F(PaimonConnectorTest, rejectsChangelogFiles) {
+// Changelog files serve streaming reads, so a batch split with one fails before
+// opening any file.
+TEST_F(PaimonConnectorTest, batchSplitRejectsChangelogFiles) {
   const auto rowType = ROW({"id", "value"}, BIGINT());
   const auto plan = makePaimonScanPlan(
       rowType,
@@ -3409,8 +3409,107 @@ TEST_F(PaimonConnectorTest, rejectsChangelogFiles) {
       exec::test::AssertQueryBuilder(plan)
           .split(makePaimonSplit({changelogFile}, PaimonTableType::kPrimaryKey))
           .copyResults(pool()),
-      "Paimon reader does not support changelog files: paimon-table-test:/changelog-not-opened");
+      "Paimon split with changelog files must be a streaming split: paimon-table-test:/changelog-not-opened");
   EXPECT_EQ(fileSystem->openedFiles, 0);
+}
+
+// A streaming split, and a split of the postpone bucket, read without merging,
+// as Paimon Java's MergeFileSplitRead does: every row of their files returns
+// with its kind and sequence number, DELETE and UPDATE_BEFORE rows too, and
+// filters test the rows themselves. A streaming split may hold changelog files,
+// which read like data files.
+TEST_F(PaimonConnectorTest, primaryKeyStreamingSplits) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto older = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  const auto newer = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 21})});
+  const auto auditLogType = ROW(
+      {{"rowkind", VARCHAR()},
+       {"_SEQUENCE_NUMBER", BIGINT()},
+       {"id", BIGINT()},
+       {"value", BIGINT()}});
+  const auto expected = makeRowVector(
+      auditLogType->names(),
+      {makeFlatVector<std::string>({"+I", "+I", "-D", "+U"}),
+       makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeFlatVector<int64_t>({1, 2, 1, 2}),
+       makeFlatVector<int64_t>({10, 20, 10, 21})});
+  struct TestParam {
+    std::string name;
+    std::optional<int32_t> bucket;
+    bool rawConvertible;
+    bool isStreaming;
+    PaimonDataFile::Type newerFileType;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  // Paimon Java plans streaming splits as rawConvertible.
+  const std::vector<TestParam> testSettings{
+      {"streaming", 0, true, true, PaimonDataFile::Type::kData},
+      {"streaming changelog", 0, true, true, PaimonDataFile::Type::kChangelog},
+      {"postpone bucket", -2, false, false, PaimonDataFile::Type::kData},
+  };
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(2);
+    auto olderFile =
+        writePrimaryKeyFile(files[0]->getPath(), older, {1, 2}, format);
+    olderFile.deleteRowCount = 0;
+    auto newerFile = writePrimaryKeyFile(
+        files[1]->getPath(),
+        newer,
+        {3, 4},
+        format,
+        {PaimonRowKind::kDelete, PaimonRowKind::kUpdateAfter});
+    newerFile.deleteRowCount = 1;
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, format {}",
+              testData.debugString(),
+              dwio::common::FileFormatName::toName(format)));
+      newerFile.type = testData.newerFileType;
+      const auto split = std::make_shared<PaimonConnectorSplit>(
+          kPaimonConnectorId,
+          /*snapshotId=*/1,
+          PaimonTableType::kPrimaryKey,
+          std::vector<PaimonDataFile>{olderFile, newerFile},
+          std::unordered_map<std::string, std::optional<std::string>>{},
+          testData.bucket,
+          testData.rawConvertible,
+          testData.isStreaming);
+      exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                         auditLogType,
+                                         rowType,
+                                         PaimonTableType::kPrimaryKey,
+                                         /*options=*/{},
+                                         /*subfieldFilters=*/{},
+                                         /*remainingFilter=*/nullptr,
+                                         /*filterColumns=*/{}))
+          .split(split)
+          .assertResults(expected);
+      exec::test::AssertQueryBuilder(makePrimaryKeyScanPlan(rowType, rowType))
+          .split(split)
+          .assertResults(makeRowVector(
+              rowType->names(), {expected->childAt(2), expected->childAt(3)}));
+      common::SubfieldFilters filters;
+      filters.emplace(
+          common::Subfield("value"),
+          std::make_shared<common::BigintRange>(10, 10, /*nullAllowed=*/false));
+      exec::test::AssertQueryBuilder(
+          makePrimaryKeyScanPlan(
+              rowType, rowType, /*options=*/{}, std::move(filters)))
+          .split(split)
+          .assertResults(makeRowVector(
+              rowType->names(),
+              {makeFlatVector<int64_t>({1, 1}),
+               makeFlatVector<int64_t>({10, 10})}));
+    }
+  }
 }
 
 // Primary-key files lead with the key, sequence number and row kind columns,

@@ -18,6 +18,7 @@
 // them, and checks the rows against what Paimon Java read from the same
 // splits. The cases live in examples/golden; see the README there.
 
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -273,7 +274,54 @@ struct GoldenTable {
   // table.
   RowTypePtr auditLogType;
   exec::test::MaterializedRowMultiset auditLogRows;
+  // The splits that a streaming scan from the first snapshot planned, and the
+  // rows that the table and its audit_log table read from them. Empty for the
+  // cases not read as streams.
+  std::vector<std::shared_ptr<ConnectorSplit>> streamSplits;
+  exec::test::MaterializedRowMultiset streamRows;
+  exec::test::MaterializedRowMultiset streamAuditLogRows;
 };
+
+// Returns the splits in the golden file 'fileName' of the case directory
+// 'directory', with the paths of their files, which the file has relative to
+// the directory, made absolute.
+std::vector<std::shared_ptr<ConnectorSplit>> readSplits(
+    const std::string& directory,
+    const std::string& fileName) {
+  std::vector<std::shared_ptr<ConnectorSplit>> splits;
+  const auto absolutePath = [&](const std::string& path) {
+    return fmt::format("{}/{}", directory, path);
+  };
+  for (auto split : readJson(absolutePath(fileName))) {
+    split["connectorId"] = kPaimonConnectorId;
+    for (auto& file : split["dataFiles"]) {
+      file["filePath"] = absolutePath(file["filePath"].asString());
+      if (auto* deletionFile = file.get_ptr("deletionFile");
+          deletionFile != nullptr) {
+        (*deletionFile)["path"] =
+            absolutePath((*deletionFile)["path"].asString());
+      }
+    }
+    splits.emplace_back(PaimonConnectorSplit::create(split));
+  }
+  return splits;
+}
+
+// Returns the rows in the golden file 'path', whose columns are 'rowType'. If
+// 'idFilter' is not null, returns only those whose column 'id' passes it.
+exec::test::MaterializedRowMultiset readRows(
+    const std::string& path,
+    const RowTypePtr& rowType,
+    const std::shared_ptr<const common::Filter>& idFilter) {
+  exec::test::MaterializedRowMultiset rows;
+  for (const auto& row : readJson(path)) {
+    if (idFilter == nullptr ||
+        idFilter->testInt64(row[rowType->getChildIdx("id")].asInt())) {
+      rows.emplace(toVariant(row, rowType).row());
+    }
+  }
+  return rows;
+}
 
 // Reads the golden table 'name'. If 'idFilter' is not null, the scans of the
 // table and of its audit_log table filter the column 'id', and the expected
@@ -369,25 +417,9 @@ GoldenTable readGoldenTable(
   golden.auditLogTableHandle =
       makeTableHandle(std::move(auditLogOptions), /*auditLog=*/true);
 
-  for (auto split : readJson(directory + "/splits.json")) {
-    split["connectorId"] = kPaimonConnectorId;
-    for (auto& file : split["dataFiles"]) {
-      file["filePath"] = directory + "/" + file["filePath"].asString();
-      if (auto* deletionFile = file.get_ptr("deletionFile");
-          deletionFile != nullptr) {
-        (*deletionFile)["path"] =
-            directory + "/" + (*deletionFile)["path"].asString();
-      }
-    }
-    golden.splits.emplace_back(PaimonConnectorSplit::create(split));
-  }
-
-  for (const auto& row : readJson(directory + "/expected.json")) {
-    if (idFilter == nullptr ||
-        idFilter->testInt64(row[golden.rowType->getChildIdx("id")].asInt())) {
-      golden.expectedRows.emplace(toVariant(row, golden.rowType).row());
-    }
-  }
+  golden.splits = readSplits(directory, "splits.json");
+  golden.expectedRows =
+      readRows(directory + "/expected.json", golden.rowType, idFilter);
 
   std::vector<std::string> auditLogNames{
       std::string(PaimonSpecialFields::kRowKindColumn)};
@@ -405,13 +437,17 @@ GoldenTable readGoldenTable(
       golden.rowType->children().begin(),
       golden.rowType->children().end());
   golden.auditLogType = ROW(std::move(auditLogNames), std::move(auditLogTypes));
-  for (const auto& row : readJson(directory + "/audit_log.json")) {
-    if (idFilter == nullptr ||
-        idFilter->testInt64(
-            row[golden.auditLogType->getChildIdx("id")].asInt())) {
-      golden.auditLogRows.emplace(toVariant(row, golden.auditLogType).row());
-    }
+  golden.auditLogRows =
+      readRows(directory + "/audit_log.json", golden.auditLogType, idFilter);
+
+  if (!std::filesystem::exists(directory + "/stream_splits.json")) {
+    return golden;
   }
+  golden.streamSplits = readSplits(directory, "stream_splits.json");
+  golden.streamRows =
+      readRows(directory + "/stream_expected.json", golden.rowType, idFilter);
+  golden.streamAuditLogRows = readRows(
+      directory + "/stream_audit_log.json", golden.auditLogType, idFilter);
   return golden;
 }
 
@@ -435,12 +471,13 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
     HiveConnectorTestBase::TearDown();
   }
 
-  // Reads the columns 'outputType' of 'golden' with Velox and compares the
-  // rows, and the order of the entries of their maps, with 'expectedRows',
-  // which Paimon Java read. The columns are columns of the table, rowkind or
-  // _SEQUENCE_NUMBER. Returns the task of the read.
+  // Reads the columns 'outputType' of 'splits', splits of 'golden', with Velox
+  // and compares the rows, and the order of the entries of their maps, with
+  // 'expectedRows', which Paimon Java read from them. The columns are columns
+  // of the table, rowkind or _SEQUENCE_NUMBER. Returns the task of the read.
   std::shared_ptr<exec::Task> assertGoldenRows(
       const GoldenTable& golden,
+      const std::vector<std::shared_ptr<ConnectorSplit>>& splits,
       const RowTypePtr& outputType,
       const exec::test::MaterializedRowMultiset& expectedRows) {
     connector::ColumnHandleMap assignments;
@@ -477,9 +514,9 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
             .endTableScan()
             .planNode();
     std::shared_ptr<exec::Task> task;
-    const auto result = exec::test::AssertQueryBuilder(plan)
-                            .splits(golden.splits)
-                            .copyResults(pool(), task);
+    const auto result =
+        exec::test::AssertQueryBuilder(plan).splits(splits).copyResults(
+            pool(), task);
     EXPECT_TRUE(
         exec::test::assertEqualResults(
             expectedRows,
@@ -554,6 +591,13 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       "deduplicate",
       // A merge split of a level-0 file over a fully compacted file.
       "deduplicate_compacted",
+      // A merge split of two level-0 files with an update and a delete, and
+      // the streaming splits of the files, which a read returns unmerged.
+      "deduplicate_stream",
+      // A merge split of two level-0 files with an update and a delete, and
+      // the streaming splits of the changelog files that the writes of the
+      // input changelog producer put every row in.
+      "deduplicate_stream_changelog",
       // A raw split of a compacted first-row table.
       "first_row",
       // A merge split ordered by a sequence field, with a null and a tie.
@@ -642,21 +686,36 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       // columns changed types between its two files.
       "aggregation_cast_evolved",
   };
+  // Reads the table and its audit_log table from the splits of 'golden', and
+  // from its streaming splits, if any. Reading rowkind or _SEQUENCE_NUMBER
+  // reads the rows of Paimon Java's audit_log table, which keeps DELETE and
+  // UPDATE_BEFORE rows.
+  const auto assertReads = [&](const GoldenTable& golden) {
+    assertGoldenRows(
+        golden, golden.splits, golden.rowType, golden.expectedRows);
+    assertGoldenRows(
+        golden, golden.splits, golden.auditLogType, golden.auditLogRows);
+    if (golden.streamSplits.empty()) {
+      return;
+    }
+    assertGoldenRows(
+        golden, golden.streamSplits, golden.rowType, golden.streamRows);
+    assertGoldenRows(
+        golden,
+        golden.streamSplits,
+        golden.auditLogType,
+        golden.streamAuditLogRows);
+  };
   const auto idFilter = std::make_shared<common::BigintRange>(2, 3, false);
   for (const auto& name : cases) {
     SCOPED_TRACE(name);
     const auto golden = readGoldenTable(name, /*idFilter=*/nullptr);
-    assertGoldenRows(golden, golden.rowType, golden.expectedRows);
-    // Reading rowkind or _SEQUENCE_NUMBER reads the rows of Paimon Java's
-    // audit_log table, which keeps DELETE and UPDATE_BEFORE rows.
-    assertGoldenRows(golden, golden.auditLogType, golden.auditLogRows);
+    assertReads(golden);
     if (golden.tableHandle->primaryKeys().empty()) {
       continue;
     }
     SCOPED_TRACE(idFilter->toString());
-    const auto filtered = readGoldenTable(name, idFilter);
-    assertGoldenRows(filtered, filtered.rowType, filtered.expectedRows);
-    assertGoldenRows(filtered, filtered.auditLogType, filtered.auditLogRows);
+    assertReads(readGoldenTable(name, idFilter));
   }
 }
 
@@ -676,8 +735,8 @@ TEST_F(PaimonGoldenTableTest, orcFileSkipping) {
     SCOPED_TRACE(testData.name);
     const auto golden = readGoldenTable(
         testData.name, std::make_shared<common::BigintRange>(1, 1, false));
-    const auto task =
-        assertGoldenRows(golden, golden.rowType, golden.expectedRows);
+    const auto task = assertGoldenRows(
+        golden, golden.splits, golden.rowType, golden.expectedRows);
     const auto taskStats = task->taskStats();
     const auto& stats =
         taskStats.pipelineStats.at(0).operatorStats.at(0).runtimeStats;
@@ -699,6 +758,8 @@ TEST_F(PaimonGoldenTableTest, compactionReads) {
   const std::vector<std::string> cases{
       "deduplicate",
       "deduplicate_compacted",
+      "deduplicate_stream",
+      "deduplicate_stream_changelog",
       "first_row",
       "sequence_field",
       "deletion_vectors",

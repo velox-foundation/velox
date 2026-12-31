@@ -20,6 +20,12 @@
 #include "velox/common/base/Exceptions.h"
 
 namespace facebook::velox::connector::paimon {
+namespace {
+
+// Names of the fields of the serialized form.
+constexpr const char* kIsStreamingKey{"isStreaming"};
+
+} // namespace
 
 std::string paimonTableTypeString(PaimonTableType type) {
   switch (type) {
@@ -49,14 +55,16 @@ PaimonConnectorSplit::PaimonConnectorSplit(
     const std::vector<PaimonDataFile>& dataFiles,
     std::unordered_map<std::string, std::optional<std::string>> partitionKeys,
     std::optional<int32_t> tableBucketNumber,
-    bool rawConvertible)
+    bool rawConvertible,
+    bool isStreaming)
     : ConnectorSplit(connectorId),
       snapshotId_(snapshotId),
       tableType_(tableType),
       dataFiles_(dataFiles),
       partitionKeys_(std::move(partitionKeys)),
       tableBucketNumber_(tableBucketNumber),
-      rawConvertible_(rawConvertible) {
+      rawConvertible_(rawConvertible),
+      isStreaming_(isStreaming) {
   VELOX_CHECK(
       !dataFiles_.empty(), "PaimonConnectorSplit requires non-empty dataFiles");
 
@@ -85,10 +93,11 @@ std::string PaimonConnectorSplit::toString() const {
 
   return fmt::format(
       "PaimonConnectorSplit[snapshot {}, type {}, rawConvertible {}, "
-      "connector '{}', dataFiles=[{}]]",
+      "isStreaming {}, connector '{}', dataFiles=[{}]]",
       snapshotId_,
       paimonTableTypeString(tableType_),
       rawConvertible_,
+      isStreaming_,
       connectorId,
       dataFilesStr);
 }
@@ -100,6 +109,7 @@ folly::dynamic PaimonConnectorSplit::serialize() const {
   obj["snapshotId"] = snapshotId_;
   obj["tableType"] = paimonTableTypeString(tableType_);
   obj["rawConvertible"] = rawConvertible_;
+  obj[kIsStreamingKey] = isStreaming_;
 
   folly::dynamic filesArray = folly::dynamic::array;
   for (const auto& file : dataFiles_) {
@@ -128,6 +138,8 @@ std::shared_ptr<PaimonConnectorSplit> PaimonConnectorSplit::create(
   const auto snapshotId = obj["snapshotId"].asInt();
   const auto tableType = paimonTableTypeFromString(obj["tableType"].asString());
   const auto rawConvertible = obj["rawConvertible"].asBool();
+  // Splits serialized before the flag existed lack it, and are batch splits.
+  const auto isStreaming = obj.getDefault(kIsStreamingKey, false).asBool();
 
   std::vector<PaimonDataFile> dataFiles;
   for (const auto& fileObj : obj["dataFiles"]) {
@@ -152,7 +164,8 @@ std::shared_ptr<PaimonConnectorSplit> PaimonConnectorSplit::create(
       dataFiles,
       std::move(partitionKeys),
       tableBucketNumber,
-      rawConvertible);
+      rawConvertible,
+      isStreaming);
 }
 
 // static
@@ -196,6 +209,12 @@ PaimonConnectorSplitBuilder& PaimonConnectorSplitBuilder::rawConvertible(
   return *this;
 }
 
+PaimonConnectorSplitBuilder& PaimonConnectorSplitBuilder::isStreaming(
+    bool value) {
+  isStreaming_ = value;
+  return *this;
+}
+
 std::shared_ptr<PaimonConnectorSplit> PaimonConnectorSplitBuilder::build() {
   return std::make_shared<PaimonConnectorSplit>(
       connectorId_,
@@ -204,7 +223,8 @@ std::shared_ptr<PaimonConnectorSplit> PaimonConnectorSplitBuilder::build() {
       dataFiles_,
       partitionKeys_,
       tableBucketNumber_,
-      rawConvertible_);
+      rawConvertible_,
+      isStreaming_);
 }
 
 } // namespace facebook::velox::connector::paimon

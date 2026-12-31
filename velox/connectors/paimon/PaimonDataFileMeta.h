@@ -43,15 +43,16 @@ struct PaimonDataFile {
   ///
   /// Data files contain the current state of records. Changelog files
   /// contain the change history with RowKind tags. The coordinator sends
-  /// data files for batch reads and changelog files for streaming reads
-  /// (when changelog-producer=lookup is configured).
+  /// data files for batch reads, and changelog files in streaming splits for
+  /// streaming reads of a table that produces them.
   enum class Type {
     /// Regular data file containing current record state.
     kData,
 
     /// Changelog file containing records tagged with RowKind (+I/-U/+U/-D).
-    /// Only produced when changelog-producer=lookup is configured on the table.
-    /// The coordinator sends these for streaming reads instead of data files.
+    /// Written when the table option 'changelog-producer' is 'input',
+    /// 'lookup' or 'full-compaction'. Streaming scans read these instead of
+    /// data files.
     kChangelog,
   };
 
