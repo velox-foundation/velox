@@ -80,6 +80,16 @@ namespace facebook::velox::connector::paimon {
 /// kinds, and without either all rows are inserts. The 'ignore-delete' option
 /// drops DELETE and UPDATE_BEFORE rows, and 'ignore-update-before' drops
 /// UPDATE_BEFORE rows, which then take no sequence number.
+///
+/// The writer of the postpone bucket writes the rows to data files as they
+/// come, without buffering, sorting or merging them, as Paimon Java's
+/// PostponeBucketWriter does. A data file rolls over at 'target-file-size'
+/// after each write. The rows take the sequence number -1: the compaction that
+/// moves them to fixed buckets reads the files of a writer by their creation
+/// times, and gives the rows sequence numbers in that order. The write fails on
+/// a DELETE or UPDATE_BEFORE row that the merge engine of the table cannot
+/// merge, such as first-row without 'ignore-delete', because otherwise the
+/// compaction would fail on the row once it is committed.
 class PaimonMergeTreeWriter : public PaimonRecordWriter {
  public:
   /// Returns the columns of the data files of the primary-key table of
@@ -95,7 +105,7 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
 
   /// @param handle The primary-key table to write to.
   /// @param firstSequenceNumber Sequence number of the first row, after those
-  /// of the existing files of the bucket.
+  /// of the existing files of the bucket. Unused for the postpone bucket.
   /// @param sortPool Memory pool of the buffered rows, whose used bytes
   /// trigger spills or writes at 'write-buffer-size'. The writer sets its
   /// memory reclaimer if the parent pool has one.
@@ -121,8 +131,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   /// @param spillStats Statistics of the spills of the buffer. Must not be
   /// null if 'spillConfig' is not.
   /// @param compactionOptions What the writer compacts the bucket with, or
-  /// nullopt if it does not, as the writers of a table with the 'write-only'
-  /// option do not.
+  /// nullopt if it does not, as the writer of the postpone bucket and the
+  /// writers of a table with the 'write-only' option do not.
   PaimonMergeTreeWriter(
       std::shared_ptr<const PaimonInsertTableHandle> handle,
       int64_t firstSequenceNumber,
@@ -157,8 +167,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   /// compacts the bucket if the writer has compaction.
   void flush() override;
 
-  /// Writes the buffered rows to new data files, and compacts the bucket if
-  /// the writer has compaction. Returns true.
+  /// Writes the buffered rows to new data files, closes the current data file,
+  /// and compacts the bucket if the writer has compaction. Returns true.
   bool finish() override;
 
   /// Returns nullptr: each data or changelog file has its own writer.
@@ -230,6 +240,17 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   // 'keyValueType_'.
   RowVectorPtr toDataFileRows(const RowVector& rows) const;
 
+  // Fails if 'rows', of the columns of 'bufferType_', have a DELETE or
+  // UPDATE_BEFORE row that the merge engine of the table cannot merge. For
+  // example, a first-row table keeps the first row of each key and cannot
+  // delete it. Writes to other buckets fail on such a row when they merge it
+  // with the other rows of its key. Writes to the postpone bucket merge no
+  // rows: without this check, they would commit the row, and the compaction
+  // that merges it later would fail. Checks only the first such row of the
+  // writer, as Paimon Java's PostponeBucketWriter does, because mostly the
+  // options of the table and not the row decide whether it can merge.
+  void checkRetractsMergeable(const RowVector& rows);
+
   // Writes 'output_' to the current data file with writeDataFile(), as data
   // files of new rows.
   void writeOutput();
@@ -254,6 +275,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   // Write settings of the primary-key table of 'handle_'.
   const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
       primaryKeyOptions_;
+  // Whether the writer writes the postpone bucket.
+  const bool postpone_;
   // Columns of the data files, as keyValueType() gives them.
   const RowTypePtr keyValueType_;
   // Columns of the buffered rows: the columns of the table, _SEQUENCE_NUMBER
@@ -301,6 +324,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
 
   // Sequence number of the next row that write() buffers.
   int64_t nextSequenceNumber_;
+  // Whether checkRetractsMergeable() has checked a DELETE or UPDATE_BEFORE row.
+  bool retractChecked_{false};
   // Null until the next write of rows after a write of the buffered rows.
   std::unique_ptr<exec::ExternalSorter> sortBuffer_;
   // Last value of the spilled bytes of 'spillStats_' before 'sortBuffer_' was
@@ -315,11 +340,12 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   // Writer of the current changelog file, or null.
   std::unique_ptr<dwio::common::Writer> changelogFileWriter_;
   // Scratch state of write(), which decodes the primary key columns to check
-  // for nulls and the 'rowkind.field' column to read the row kinds.
+  // for nulls and the columns of row kinds to read them.
   DecodedVector decoded_;
   // Scratch state of write(): the rows of the input that the table keeps with
   // 'ignore-delete' or 'ignore-update-before'. The sort buffer copies the rows
-  // that it takes, so the next write() reuses the buffer.
+  // that it takes, so the next write() reuses the buffer, unless the writer of
+  // a data file of the postpone bucket still holds the rows.
   BufferPtr keptRows_;
 };
 

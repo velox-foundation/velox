@@ -146,6 +146,7 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_EQ(options.dataFilePrefix, "data-");
   EXPECT_EQ(options.dataFileExtension, ".parquet");
   EXPECT_EQ(options.dataFilePathDirectory, std::nullopt);
+  EXPECT_EQ(options.commitUserPrefix, std::nullopt);
   EXPECT_EQ(options.targetFileSize, 256 << 20);
   EXPECT_EQ(options.writeBatchSize, 1'024);
   EXPECT_EQ(options.partitionDefaultName, "__DEFAULT_PARTITION__");
@@ -896,7 +897,7 @@ TEST_F(PaimonInsertTableHandleTest, keyComparator) {
 
 // Writes do not do lookup and full compactions, so they leave them to a
 // dedicated job for the primary-key tables that need them, which 'write-only'
-// asks for.
+// asks for. Writes to the postpone bucket never compact.
 TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
   struct TestParam {
     std::unordered_map<std::string, std::string> options;
@@ -916,7 +917,8 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
        "'changelog-producer' = full-compaction"},
       {{{"force-lookup", "true"}}, "'force-lookup' = true"},
   };
-  // Writes to fixed buckets restore them.
+  // Writes to fixed buckets restore them, and writes to the postpone bucket
+  // do not.
   const auto restoresBuckets = [&](const auto& options) {
     return makeHandle(primaryKeyTableArgs(options))
         ->writeOptions()
@@ -939,6 +941,9 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
     options.erase("write.compaction-skip");
     options["write-only"] = "true";
     EXPECT_TRUE(restoresBuckets(options));
+    options.erase("write-only");
+    options["bucket"] = "-2";
+    EXPECT_FALSE(restoresBuckets(options));
   }
 }
 
@@ -1065,6 +1070,29 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyStatsModes) {
   }
 }
 
+TEST_F(PaimonInsertTableHandleTest, postponeBuckets) {
+  // Writes to the postpone bucket ignore the existing files and write no
+  // changelog files, whatever the 'changelog-producer' option says, as in
+  // Paimon Java.
+  auto args = primaryKeyTableArgs({
+      {"bucket", "-2"},
+      {"changelog-producer", "input"},
+      {"commit.user-prefix", "job"},
+  });
+  args.restore = nullptr;
+  const auto handle = makeHandle(args);
+  const auto& options = handle->writeOptions();
+  EXPECT_EQ(
+      options.numBuckets,
+      PaimonInsertTableHandle::WriteOptions::kPostponeBucket);
+  EXPECT_THAT(options.bucketKeys, testing::ElementsAre("name", "id"));
+  EXPECT_FALSE(options.restoreBuckets);
+  EXPECT_EQ(options.commitUserPrefix, "job");
+  EXPECT_EQ(
+      options.primaryKeyOptions.value().changelogProducer,
+      PaimonChangelogProducer::kNone);
+}
+
 TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
   struct TestParam {
     HandleArgs args;
@@ -1108,9 +1136,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
        "Paimon column name must not be a system column name: rowkind"},
       {primaryKeyTableArgs({{"bucket", "-1"}}),
        "Paimon writes to primary-key tables with dynamic buckets are not "
-       "supported yet"},
-      {primaryKeyTableArgs({{"bucket", "-2"}}),
-       "Paimon writes to primary-key tables with postpone buckets are not "
        "supported yet"},
       {primaryKeyTableArgs({{"bucket-key", "kind"}}),
        "Paimon bucket key of a primary-key table must be a primary key: kind"},
@@ -1223,6 +1248,8 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
        "Paimon table option must be true or false: write.compaction-skip"},
       {{{"file.format", "orc"}},
        "Paimon writes support only Parquet and Nimble files: orc"},
+      {{{"file.format", "avro"}},
+       "Paimon writes support only Parquet and Nimble files: avro"},
       // Only 'none' in lowercase writes no compression, as in Paimon Java.
       {{{"file.compression", "NONE"}},
        "Paimon table option must be a Parquet compression codec: "

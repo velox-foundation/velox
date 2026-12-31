@@ -96,4 +96,7 @@ inline constexpr std::string_view kDefaultChangelogFilePrefix{"changelog-"};
 /// options for no compression.
 inline constexpr std::string_view kNoCompression{"none"};
 
+/// Name of the directory of the postpone bucket, which has no number.
+inline constexpr std::string_view kPostponeBucketDirectory{"bucket-postpone"};
+
 } // namespace facebook::velox::connector::paimon

@@ -1341,6 +1341,26 @@ TEST_F(PaimonConnectorTest, mixedFileFormats) {
   }
 }
 
+// Reads fail on a split with a file of a format that they do not support, such
+// as Avro.
+TEST_F(PaimonConnectorTest, unsupportedFileFormat) {
+  const auto input = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2})});
+  const auto format = fileFormats().front();
+  const auto filePaths = makeFilePaths(1);
+  writeFile(filePaths[0]->getPath(), input, format);
+  std::vector<PaimonDataFile> dataFiles(2);
+  dataFiles[0].path = filePaths[0]->getPath();
+  dataFiles[0].fileFormat = format;
+  dataFiles[1].path = "data-1.avro";
+  dataFiles[1].fileFormat = dwio::common::FileFormat::AVRO;
+  VELOX_ASSERT_USER_THROW(
+      exec::test::AssertQueryBuilder(makePaimonScanPlan(input->rowType()))
+          .split(makePaimonSplit(dataFiles))
+          .copyResults(pool()),
+      "Paimon reader does not support the data file format: avro, file "
+      "data-1.avro");
+}
+
 // Append-only files of an older schema bind to the table columns by field ID:
 // a renamed column reads under its new name, a widened column in its new type,
 // and a column added since as nulls, even when a dropped column of the file

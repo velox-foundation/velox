@@ -81,7 +81,8 @@ class PaimonWriteRestore : public ISerializable {
 /// Insert table handle for writes to a Paimon table. Holds the schema of the
 /// table and its options, which it parses with Paimon Java's defaults and
 /// checks. Writes support append-only tables with unaware or fixed buckets,
-/// and primary-key tables with fixed buckets, in Parquet and Nimble files.
+/// and primary-key tables with fixed buckets or the postpone bucket, in
+/// Parquet and Nimble files.
 ///
 /// The engine checks NOT NULL columns, which core::InsertTableHandle takes, and
 /// replaces nulls with the default values of columns, as Paimon Java's
@@ -91,13 +92,20 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// Write settings, parsed from the table options as Paimon Java's
   /// CoreOptions does.
   struct WriteOptions {
+    /// The 'bucket' option of a primary-key table with the postpone bucket:
+    /// writes put the rows of each partition in bucket -2, unsorted and
+    /// unmerged, and a compaction moves them to fixed buckets later, as with
+    /// Paimon Java's PostponeBucketFileStoreWrite.
+    static constexpr int32_t kPostponeBucket{-2};
+
     /// The 'bucket' option: -1 for unaware buckets, where all files of a
-    /// partition are in bucket 0, or the number of fixed buckets, which rows
-    /// go to by their bucket key.
+    /// partition are in bucket 0, kPostponeBucket, or the number of fixed
+    /// buckets, which rows go to by their bucket key.
     int32_t numBuckets{-1};
 
     /// Columns of the bucket key of fixed buckets, as paimonBucketKeys()
-    /// resolves them. Empty for unaware buckets.
+    /// resolves them, which a table with the postpone bucket has too. Empty
+    /// for unaware buckets.
     std::vector<std::string> bucketKeys;
 
     /// The 'bucket-function.type' option.
@@ -128,6 +136,12 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     /// 'snapshot', 'manifest', 'schema' and 'index' directories, which
     /// this option does not move.
     std::optional<std::string> dataFilePathDirectory;
+
+    /// The 'commit.user-prefix' option. The names of the data files of the
+    /// postpone bucket hold a commit user: the option, '_' and a random UUID,
+    /// or a random UUID without the option, as Paimon Java's
+    /// CoreOptions.createCommitUser() makes it.
+    std::optional<std::string> commitUserPrefix;
 
     /// Size in bytes at which a data file rolls over to the next, from the
     /// 'target-file-size' option, which defaults to 256 MB for append-only
@@ -230,12 +244,14 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       /// copies and needs no index of the keys.
       bool thinMode{false};
 
-      /// The 'changelog-producer' option. With kInput, each write of the
-      /// buffered rows writes them to changelog files before it merges them,
-      /// sorted, with their row kinds and sequence numbers. Changelog files
-      /// have the columns, format, compression and statistics of data files.
-      /// With kFullCompaction and kLookup, only compactions write changelog
-      /// files.
+      /// The 'changelog-producer' option, or kNone for the postpone bucket: as
+      /// in Paimon Java, writes write no changelog files there, and the
+      /// compaction that moves the rows to fixed buckets writes them. With
+      /// kInput, each write of the buffered rows writes them to changelog files
+      /// before it merges them, sorted, with their row kinds and sequence
+      /// numbers. Changelog files have the columns, format, compression and
+      /// statistics of data files. With kFullCompaction and kLookup, only
+      /// compactions write changelog files.
       PaimonChangelogProducer changelogProducer{PaimonChangelogProducer::kNone};
 
       /// The 'changelog-file.prefix' option: the prefix of the names of
@@ -466,7 +482,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     /// files, so writes to these buckets restore them unless they overwrite.
     /// With the option false, the order of the files of a bucket of an
     /// append-only table does not matter, and writes restore them unless the
-    /// 'write-only' option is true, overwrites included.
+    /// 'write-only' option is true, overwrites included. Writes to the
+    /// postpone bucket never do, as in Paimon Java.
     bool restoreBuckets{false};
   };
 

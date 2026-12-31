@@ -831,12 +831,14 @@ void checkPartitionKeys(
 // WriteOptions::restoreBuckets.
 bool restoreBuckets(
     bool primaryKeyTable,
+    bool postpone,
     bool overwrite,
     const Options& options) {
   if (primaryKeyTable) {
     // New files take the sequence numbers after those of the existing files,
-    // with 'write-only' too.
-    return !overwrite;
+    // with 'write-only' too. The postpone bucket ignores the existing files,
+    // as in Paimon Java.
+    return !overwrite && !postpone;
   }
   if (booleanOption(options, PaimonTableOptions::kBucketAppendOrdered, true)) {
     // An ordered bucket, the default, is a log like a bucket of a primary-key
@@ -927,29 +929,27 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
           "Paimon writes to primary-key tables with dynamic buckets are not "
           "supported yet");
     }
-    // With the postpone bucket, Paimon Java's writers put the rows of each
-    // partition in bucket -2, unsorted and unmerged, and a compaction moves
-    // them to fixed buckets later, as PostponeBucketFileStoreWrite does.
-    if (writeOptions.numBuckets == -2) {
-      VELOX_NYI(
-          "Paimon writes to primary-key tables with postpone buckets are not "
-          "supported yet");
-    }
     VELOX_USER_CHECK(
         !booleanOption(
             options, PaimonTableOptions::kDataEvolutionEnabled, false),
         "Paimon table option 'data-evolution.enabled' must not be true for a "
         "primary-key table");
   }
+  // Paimon Java takes the postpone bucket only for primary-key tables.
+  const bool postpone = primaryKeyTable &&
+      writeOptions.numBuckets ==
+          PaimonInsertTableHandle::WriteOptions::kPostponeBucket;
   if (writeOptions.numBuckets == -1) {
     VELOX_USER_CHECK_NULL(
         findOption(options, PaimonTableOptions::kBucketKey),
         "Paimon table option 'bucket-key' must not be set with 'bucket' = -1");
   } else {
-    VELOX_USER_CHECK_GT(
-        writeOptions.numBuckets,
-        0,
-        "Paimon table option 'bucket' must be -1 or greater than 0");
+    if (!postpone) {
+      VELOX_USER_CHECK_GT(
+          writeOptions.numBuckets,
+          0,
+          "Paimon table option 'bucket' must be -1 or greater than 0");
+    }
     writeOptions.bucketKeys =
         paimonBucketKeys(*rowType, partitionKeys, primaryKeys, options);
     if (const auto* type =
@@ -958,7 +958,7 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
           paimonBucketFunctionTypeFromString(*type);
     }
     writeOptions.restoreBuckets =
-        restoreBuckets(primaryKeyTable, overwrite, options);
+        restoreBuckets(primaryKeyTable, postpone, overwrite, options);
     // Paimon Java takes data-evolution tables only with the 'bucket' option
     // -1, whose files writes do not compact.
     if (!primaryKeyTable &&
@@ -967,8 +967,9 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
       writeOptions.appendCompaction = parseAppendCompaction(options);
     }
   }
-  // Writes compact only by merging files.
-  if (primaryKeyTable && !isWriteOnly(options)) {
+  // Writes compact only by merging files. Paimon Java does not compact the
+  // postpone bucket in writes either.
+  if (primaryKeyTable && !postpone && !isWriteOnly(options)) {
     if (const auto errorMsg = optionRequiringCompaction(
             *writeOptions.primaryKeyOptions, options)) {
       VELOX_USER_FAIL(
@@ -1002,6 +1003,12 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
           fmt::format(".{}.{}", *extension, format);
     }
   }
+  if (postpone) {
+    // The compaction that moves the rows to fixed buckets writes the changelog
+    // files that the 'changelog-producer' option asks for, as in Paimon Java.
+    writeOptions.primaryKeyOptions->changelogProducer =
+        PaimonChangelogProducer::kNone;
+  }
   if (primaryKeyTable &&
       writeOptions.primaryKeyOptions->changelogProducer ==
           PaimonChangelogProducer::kInput) {
@@ -1013,6 +1020,10 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
         !directory->empty(),
         "Paimon table option 'data-file.path-directory' must not be empty");
     writeOptions.dataFilePathDirectory = *directory;
+  }
+  if (const auto* prefix =
+          findOption(options, PaimonTableOptions::kCommitUserPrefix)) {
+    writeOptions.commitUserPrefix = *prefix;
   }
   if (const auto* paths =
           findOption(options, PaimonTableOptions::kDataFileExternalPaths);

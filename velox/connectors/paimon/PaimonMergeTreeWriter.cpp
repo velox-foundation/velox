@@ -29,12 +29,28 @@
 namespace facebook::velox::connector::paimon {
 namespace {
 
+// Sequence number of the rows of the postpone bucket, Paimon Java's
+// KeyValue.UNKNOWN_SEQUENCE. The compaction that moves the rows to fixed
+// buckets gives them sequence numbers, in the order of their write.
+constexpr int64_t kUnknownSequenceNumber{-1};
+
 // Returns the row kind of row 'row' of 'batch', whose column 'channel' holds
 // the row kinds.
 PaimonRowKind
 rowKind(const RowVector& batch, column_index_t channel, vector_size_t row) {
   return static_cast<PaimonRowKind>(
       batch.childAt(channel)->asChecked<FlatVector<int8_t>>()->valueAt(row));
+}
+
+// Returns the first DELETE or UPDATE_BEFORE row of 'kinds', which holds
+// PaimonRowKind values, or nullopt if it has none.
+std::optional<vector_size_t> firstRetract(const DecodedVector& kinds) {
+  for (vector_size_t row = 0; row < kinds.size(); ++row) {
+    if (isRetract(static_cast<PaimonRowKind>(kinds.valueAt<int8_t>(row)))) {
+      return row;
+    }
+  }
+  return std::nullopt;
 }
 
 // Returns the channels of the columns 'names' of 'rowType', in order.
@@ -170,6 +186,9 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
           std::move(createDataFileWriterFn),
           std::move(getDataFileBytesFn)),
       primaryKeyOptions_(handle_->writeOptions().primaryKeyOptions.value()),
+      postpone_(
+          handle_->writeOptions().numBuckets ==
+          PaimonInsertTableHandle::WriteOptions::kPostponeBucket),
       keyValueType_(keyValueType(*handle_)),
       bufferType_(makeBufferRowType(*handle_->rowType())),
       sequenceNumberChannel_(handle_->rowType()->size()),
@@ -223,6 +242,14 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
   if (primaryKeyOptions_.changelogProducer == PaimonChangelogProducer::kInput) {
     VELOX_CHECK_NOT_NULL(createChangelogFileWriterFn_);
     VELOX_CHECK_NOT_NULL(getChangelogFileBytesFn_);
+  }
+  if (postpone_) {
+    VELOX_CHECK_EQ(
+        primaryKeyOptions_.changelogProducer,
+        PaimonChangelogProducer::kNone,
+        "Paimon writer of the postpone bucket must not write changelog files");
+    VELOX_CHECK_NULL(
+        compactor_, "Paimon writer of the postpone bucket must not compact it");
   }
   if (sortPool_->parent() != nullptr &&
       sortPool_->parent()->reclaimer() != nullptr) {
@@ -337,7 +364,8 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
   auto sequenceNumbers =
       BaseVector::create<FlatVector<int64_t>>(BIGINT(), numKeptRows, pool_);
   for (vector_size_t row = 0; row < numKeptRows; ++row) {
-    sequenceNumbers->set(row, nextSequenceNumber_ + row);
+    sequenceNumbers->set(
+        row, postpone_ ? kUnknownSequenceNumber : nextSequenceNumber_ + row);
   }
   nextSequenceNumber_ += numKeptRows;
   std::vector<VectorPtr> columns;
@@ -347,9 +375,17 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
   }
   columns.emplace_back(std::move(sequenceNumbers));
   columns.emplace_back(keep(kinds));
-  ensureSortBuffer().addInput(
-      std::make_shared<RowVector>(
-          pool_, bufferType_, nullptr, numKeptRows, std::move(columns)));
+  auto rows = std::make_shared<RowVector>(
+      pool_, bufferType_, nullptr, numKeptRows, std::move(columns));
+  if (postpone_) {
+    checkRetractsMergeable(*rows);
+    writeDataFile(
+        toDataFileRows(*rows), [this](PaimonCommitMessage::DataFile file) {
+          addNewFile(std::move(file));
+        });
+    return;
+  }
+  ensureSortBuffer().addInput(std::move(rows));
   if (sortPool_->usedBytes() < primaryKeyOptions_.writeBufferSize) {
     return;
   }
@@ -409,6 +445,7 @@ bool PaimonMergeTreeWriter::finish() {
   }
   setState(State::kFinishing);
   writeBuffer();
+  closeDataFile();
   if (compactor_ != nullptr) {
     compactIncrement_ = compactor_->finish();
   }
@@ -531,6 +568,33 @@ RowVectorPtr PaimonMergeTreeWriter::toDataFileRows(
   }
   return std::make_shared<RowVector>(
       pool_, keyValueType_, nullptr, rows.size(), std::move(columns));
+}
+
+void PaimonMergeTreeWriter::checkRetractsMergeable(const RowVector& rows) {
+  if (retractChecked_) {
+    return;
+  }
+  decoded_.decode(*rows.childAt(valueKindChannel_));
+  const auto row = firstRetract(decoded_);
+  if (!row.has_value()) {
+    return;
+  }
+  VELOX_USER_CHECK_NE(
+      primaryKeyOptions_.mergeOptions.mergeEngine,
+      PaimonMergeEngine::kFirstRow,
+      "Paimon first-row table cannot merge a DELETE or UPDATE_BEFORE row "
+      "unless 'ignore-delete' is true");
+  if (mergeFunction_ != nullptr) {
+    // Only the merge function knows whether a partial-update or aggregation
+    // table can merge the row. For example, the aggregate function 'sum' can
+    // retract a value, but 'max' cannot. So merges the row alone, which fails
+    // if the table cannot merge it, and drops the result.
+    mergeFunction_->reset();
+    mergeFunction_->add(
+        rows, *row, static_cast<PaimonRowKind>(decoded_.valueAt<int8_t>(*row)));
+    mergeFunction_->reset();
+  }
+  retractChecked_ = true;
 }
 
 void PaimonMergeTreeWriter::writeOutput() {

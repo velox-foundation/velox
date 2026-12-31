@@ -28,6 +28,7 @@
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <fmt/format.h>
+#include <folly/Random.h>
 #include <folly/String.h>
 #include <folly/Unicode.h>
 #include <folly/lang/Bits.h>
@@ -158,9 +159,9 @@ std::unique_ptr<core::PartitionFunction> makeBucketFunction(
 
 // Returns the handle of the table of 'handle' that the compactions of the
 // writes read through the connector 'connectorId', or nullptr if the writes do
-// not compact: writes to append-only tables without fixed buckets, with the
-// 'write-only' table option, or with the session property of 'config' off in
-// 'connectorQueryCtx'.
+// not compact: writes to append-only tables without fixed buckets and to the
+// postpone bucket, with the 'write-only' table option, or with the session
+// property of 'config' off in 'connectorQueryCtx'.
 std::shared_ptr<const PaimonTableHandle> makeCompactionTableHandle(
     const PaimonInsertTableHandle& handle,
     const PaimonConfig& config,
@@ -173,6 +174,8 @@ std::shared_ptr<const PaimonTableHandle> makeCompactionTableHandle(
       ? primaryKeyOptions->compaction.writeOnly
       : !appendCompaction.has_value() || appendCompaction->writeOnly;
   if (writeOnly ||
+      writeOptions.numBuckets ==
+          PaimonInsertTableHandle::WriteOptions::kPostponeBucket ||
       !config.writeCompaction(connectorQueryCtx.sessionProperties())) {
     return nullptr;
   }
@@ -308,6 +311,31 @@ std::vector<PaimonFieldId> dataFileFieldIds(
   return handle.writeOptions().primaryKeyOptions.has_value()
       ? PaimonMergeTreeWriter::keyValueFieldIds(handle)
       : handle.fieldIds();
+}
+
+// Returns the start of the names of the data files of a write with the write
+// options 'writeOptions': the 'data-file.prefix' option, or for the postpone
+// bucket '<data-file.prefix>-u-<commit user>-s-<write ID>-w-'. Paimon Java's
+// PostponeBucketFileStoreWrite picks the commit user, with the
+// 'commit.user-prefix' option, and the ID of the write at random unless its
+// caller gives them, and a compaction reads the files of each ID in order.
+std::string makeDataFilePrefix(
+    const PaimonInsertTableHandle::WriteOptions& writeOptions) {
+  if (writeOptions.numBuckets !=
+      PaimonInsertTableHandle::WriteOptions::kPostponeBucket) {
+    return writeOptions.dataFilePrefix;
+  }
+  auto commitUser = boost::uuids::to_string(boost::uuids::random_generator()());
+  if (writeOptions.commitUserPrefix.has_value()) {
+    commitUser =
+        fmt::format("{}_{}", writeOptions.commitUserPrefix.value(), commitUser);
+  }
+  // Paimon Java picks an ID from 0 to Integer.MAX_VALUE - 1.
+  return fmt::format(
+      "{}-u-{}-s-{}-w-",
+      writeOptions.dataFilePrefix,
+      commitUser,
+      folly::Random::rand32(std::numeric_limits<int32_t>::max()));
 }
 
 // Returns the name of file 'count' of a writer with UUID 'uuid', a data or
@@ -816,16 +844,17 @@ std::unique_ptr<dwio::common::FileSink> createFileSink(
 
 // Collects what the metadata of a data file of a primary-key table holds about
 // its rows, which have the columns of PaimonMergeTreeWriter::keyValueType()
-// and are sorted by key: the keys of the first and last rows, the statistics
-// of the key columns, which Paimon Java holds for all key columns, the range
-// of the sequence numbers and the number of DELETE and UPDATE_BEFORE rows.
+// and are sorted by key but in the postpone bucket: the keys of the first and
+// last rows, the statistics of the key columns, which Paimon Java holds for
+// all key columns, the range of the sequence numbers and the number of DELETE
+// and UPDATE_BEFORE rows.
 class PaimonDataSink::KeyStatsCollector {
  public:
   KeyStatsCollector(
       const PaimonInsertTableHandle& handle,
       dwio::common::FileFormat format);
 
-  // Adds 'rows', whose keys come after those of the rows added before.
+  // Adds 'rows', which come after the rows added before.
   void add(const RowVector& rows);
 
   // Returns what the metadata holds about the rows added. Call once, after
@@ -1125,6 +1154,7 @@ PaimonDataSink::PaimonDataSink(
       partitionComputer_(makePartitionComputer(
           *insertTableHandle_,
           insertTableHandle_->writeOptions().partitionDefaultName)),
+      dataFilePrefix_(makeDataFilePrefix(insertTableHandle_->writeOptions())),
       fileType_(dataFileType(*insertTableHandle_)),
       fieldIdTree_(
           PaimonSpecialFields::fieldIdTree(
@@ -1268,7 +1298,10 @@ uint32_t PaimonDataSink::ensureWriter(const hive::WriterId& id) {
             *partitionIdGenerator_->partitionValues(),
             static_cast<vector_size_t>(id.partitionId.value()))
       : std::string(PaimonBinaryWriter::row(0).complete());
-  writer.bucket = static_cast<int32_t>(id.bucketId.value_or(0));
+  writer.bucket = insertTableHandle_->writeOptions().numBuckets ==
+          PaimonInsertTableHandle::WriteOptions::kPostponeBucket
+      ? PaimonInsertTableHandle::WriteOptions::kPostponeBucket
+      : static_cast<int32_t>(id.bucketId.value_or(0));
   writer.uuid = boost::uuids::to_string(boost::uuids::random_generator()());
   if (insertTableHandle_->writeOptions().restoreBuckets) {
     auto restored =
@@ -1412,7 +1445,7 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
   const auto& writeOptions = insertTableHandle_->writeOptions();
   const auto fileName = dataFileName(
       writeOptions,
-      writeOptions.dataFilePrefix,
+      dataFilePrefix_,
       bucketWriters_[writerIndex].uuid,
       info->fileSequenceNumber);
   // The PaimonRecordWriter of the bucket rolls its files over itself, so
@@ -1611,8 +1644,9 @@ std::string PaimonDataSink::getPartitionName(uint32_t partitionId) const {
 
 hive::WriterParameters PaimonDataSink::getWriterParameters(
     const std::optional<std::string>& partition,
-    std::optional<uint32_t> bucketId) const {
-  // ensureWriter() added the writer before appendWriter() calls this.
+    std::optional<uint32_t> /*bucketId*/) const {
+  // ensureWriter() added the writer, with its bucket, before appendWriter()
+  // calls this.
   VELOX_CHECK_EQ(bucketWriters_.size(), writerInfo_.size() + 1);
   const auto& writeOptions = insertTableHandle_->writeOptions();
   std::filesystem::path directory{insertTableHandle_->tablePath()};
@@ -1622,7 +1656,10 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
   if (partition.has_value()) {
     directory /= partition.value();
   }
-  directory /= fmt::format("bucket-{}", bucketId.value_or(0));
+  const auto bucket = bucketWriters_.back().bucket;
+  directory /= bucket == PaimonInsertTableHandle::WriteOptions::kPostponeBucket
+      ? std::string(kPostponeBucketDirectory)
+      : fmt::format("bucket-{}", bucket);
   // Paimon writes add files to the directories of buckets, and an overwrite
   // drops the files it replaces when the engine commits.
   return hive::WriterParameters(
@@ -1633,7 +1670,7 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
       // file sequence number.
       dataFileName(
           writeOptions,
-          writeOptions.dataFilePrefix,
+          dataFilePrefix_,
           bucketWriters_.back().uuid,
           /*count=*/0),
       directory.string());

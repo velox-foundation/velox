@@ -194,6 +194,9 @@ class PaimonTableOptions {
   /// or else as a cast to STRING does. True unless set.
   static constexpr const char* kPartitionLegacyName = "partition.legacy-name";
 
+  /// Start of the commit users of writes.
+  static constexpr const char* kCommitUserPrefix = "commit.user-prefix";
+
   /// Stats mode of the columns that do not set one with fieldStatsMode():
   /// 'none', 'counts', 'full' or 'truncate(<length>)'. 'truncate(16)' unless
   /// set.

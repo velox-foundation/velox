@@ -54,7 +54,9 @@ namespace facebook::velox::connector::paimon {
 /// metadata the range and statistics of the keys. With
 /// the 'changelog-producer' table option 'input', the writer also writes the
 /// rows to changelog files before they merge, which the commit message lists
-/// apart from the data files.
+/// apart from the data files. The writer of the postpone bucket of a table
+/// with the 'bucket' option -2 keeps the rows as they come instead, and puts
+/// its files in the directory 'bucket-postpone'.
 ///
 /// The writer of each bucket of a primary-key table compacts the bucket, as
 /// Paimon Java's writers do: the files of the bucket that the
@@ -299,6 +301,10 @@ class PaimonDataSink : public hive::FileDataSink {
   // Computes the paths and BinaryRows of partitions. Null for an unpartitioned
   // table.
   const std::unique_ptr<PaimonPartitionComputer> partitionComputer_;
+
+  // Start of the names of the data files: the 'data-file.prefix' option, and
+  // for the postpone bucket a commit user and an ID of the sink after it.
+  const std::string dataFilePrefix_;
 
   // Columns of the data files: the columns of the table, or for a primary-key
   // table those of PaimonMergeTreeWriter::keyValueType().
