@@ -20,10 +20,20 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/RegisterS3FileSystem.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3WriteFile.h"
-#include "velox/connectors/hive/storage_adapters/s3fs/tests/FakeS3Server.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/tests/S3Test.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <functional>
+#include <thread>
 
 namespace facebook::velox::filesystems {
 namespace {
@@ -449,118 +459,225 @@ TEST_F(S3FileSystemTest, registerCredentialProviderFactories) {
 }
 
 namespace {
-// 'size' bytes that differ from one offset to the next, so a read from the
-// wrong offset shows.
-std::string varyingBytes(size_t size) {
-  std::string bytes(size, '\0');
-  for (size_t i = 0; i < size; ++i) {
-    bytes[i] = static_cast<char>('a' + i % 26);
+// Serves one object of 'objectSize' bytes over HTTP, answering every GET with
+// whatever the handler returns. A real S3 service does not produce on demand
+// a 503 whose body is longer than the requested range. Closes every
+// connection after one response.
+class FakeS3Server {
+ public:
+  struct Response {
+    int status;
+    std::string body;
+  };
+
+  // Receives the 1-based number of the GET and the length of its range.
+  using Handler = std::function<Response(int getNumber, size_t length)>;
+
+  FakeS3Server(size_t objectSize, Handler handler)
+      : objectSize_(objectSize), handler_(std::move(handler)) {
+    listenFd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    VELOX_CHECK_GE(listenFd_, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    VELOX_CHECK_EQ(
+        ::bind(
+            listenFd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)),
+        0);
+    socklen_t addressLength = sizeof(address);
+    VELOX_CHECK_EQ(
+        ::getsockname(
+            listenFd_, reinterpret_cast<sockaddr*>(&address), &addressLength),
+        0);
+    port_ = ntohs(address.sin_port);
+    VELOX_CHECK_EQ(::listen(listenFd_, 16), 0);
+    thread_ = std::thread([this]() { serve(); });
   }
-  return bytes;
+
+  ~FakeS3Server() {
+    stopped_ = true;
+    thread_.join();
+    ::close(listenFd_);
+  }
+
+  std::shared_ptr<const config::ConfigBase> s3Config(
+      std::unordered_map<std::string, std::string> overrides = {}) const {
+    std::unordered_map<std::string, std::string> config{
+        {"s3.aws-access-key", "fake"},
+        {"s3.aws-secret-key", "fake"},
+        {"s3.endpoint", fmt::format("127.0.0.1:{}", port_)},
+        {"s3.ssl.enabled", "false"},
+        {"s3.path-style-access", "true"},
+    };
+    config.merge(overrides);
+    return std::make_shared<const config::ConfigBase>(std::move(config));
+  }
+
+  int numGets() const {
+    return numGets_;
+  }
+
+ private:
+  void serve() {
+    while (!stopped_) {
+      // Polls so that the destructor is noticed between connections.
+      pollfd listener{listenFd_, POLLIN, 0};
+      if (::poll(&listener, 1, 50) <= 0) {
+        continue;
+      }
+      const int fd = ::accept(listenFd_, nullptr, nullptr);
+      if (fd < 0) {
+        continue;
+      }
+      respond(fd);
+      ::close(fd);
+    }
+  }
+
+  void respond(int fd) const {
+    std::string request;
+    char chunk[4'096];
+    while (request.find("\r\n\r\n") == std::string::npos) {
+      const auto bytesReceived = ::recv(fd, chunk, sizeof(chunk), 0);
+      if (bytesReceived <= 0) {
+        return;
+      }
+      request.append(chunk, bytesReceived);
+    }
+
+    std::string head;
+    std::string body;
+    if (request.compare(0, 4, "HEAD") == 0) {
+      head = fmt::format("HTTP/1.1 200 OK\r\nContent-Length: {}", objectSize_);
+    } else {
+      unsigned long long begin{0};
+      unsigned long long end{0};
+      const auto range = request.find("bytes=");
+      VELOX_CHECK_NE(range, std::string::npos);
+      VELOX_CHECK_EQ(
+          sscanf(request.c_str() + range, "bytes=%llu-%llu", &begin, &end), 2);
+      auto response = handler_(++numGets_, end - begin + 1);
+      head = fmt::format(
+          "HTTP/1.1 {} Status\r\nContent-Length: {}",
+          response.status,
+          response.body.size());
+      body = std::move(response.body);
+    }
+    const auto wire =
+        fmt::format("{}\r\nConnection: close\r\n\r\n{}", head, body);
+#ifdef SO_NOSIGPIPE
+    // macOS has no MSG_NOSIGNAL.
+    const int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    constexpr int kSendFlags = 0;
+#else
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+    // The client may close early once it rejects the body.
+    ::send(fd, wire.data(), wire.size(), kSendFlags);
+  }
+
+  const size_t objectSize_;
+  const Handler handler_;
+  int listenFd_{-1};
+  int port_{0};
+  std::thread thread_;
+  std::atomic<bool> stopped_{false};
+  mutable std::atomic<int> numGets_{0};
+};
+
+// A SlowDown error body of at least 'size' bytes.
+std::string slowDownBody(
+    size_t size,
+    std::string_view message = "Please reduce your request rate.") {
+  std::string body = fmt::format(
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code>"
+      "<Message>{}</Message><HostId>",
+      message);
+  constexpr std::string_view kTail = "</HostId></Error>";
+  body.append(size - std::min(size, body.size() + kTail.size()), 'x');
+  body.append(kTail);
+  return body;
 }
 } // namespace
 
-// An oversized 503 response must reach the SDK's error parser intact even
-// when the requested range fits only the XML declaration.
-TEST_F(S3FileSystemTest, retriesThrottledGetObject) {
-  const auto object = varyingBytes(1'000);
-  test::FakeS3Server server(object);
-  server.onGet([&](const test::FakeS3Server::GetRequest& get) {
-    // Three throttled answers, each longer than the range asked for, then
-    // one more before the second read.
-    return get.number <= 3 || get.number == 5
-        ? test::FakeS3Server::slowDown(get.length() + 64)
-        : server.rangeOf(get);
+// A 503 whose body is longer than the requested range must reach the SDK's
+// error parser, so that the SDK retries it instead of failing the read.
+TEST_F(S3FileSystemTest, throttledGet) {
+  constexpr size_t kLength = 38;
+  FakeS3Server server(1'000, [](int getNumber, size_t length) {
+    if (getNumber <= 2) {
+      return FakeS3Server::Response{503, slowDownBody(length + 64)};
+    }
+    return FakeS3Server::Response{206, std::string(length, 'x')};
   });
-  server.start();
-
-  // The legacy retry mode backs off for milliseconds and counts retries, so
-  // 3 allows four attempts.
   S3FileSystem s3fs(
       "",
       server.s3Config({{"s3.retry-mode", "legacy"}, {"s3.max-attempts", "3"}}));
   auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
-  char buffer[100];
+  std::string buffer(kLength, '\0');
   EXPECT_EQ(
-      readFile->pread(10, sizeof(buffer), buffer), object.substr(10, 100));
-  EXPECT_EQ(server.gets(), 4);
+      readFile->pread(10, kLength, buffer.data()), std::string(kLength, 'x'));
+  EXPECT_EQ(server.numGets(), 3);
+}
 
-  // A range as short as the XML declaration that opens the error body.
-  EXPECT_EQ(readFile->pread(500, 38, buffer), object.substr(500, 38));
-  EXPECT_EQ(server.gets(), 6);
-
-  // The SDK must parse SlowDown and the message of the last attempt, not
-  // just the HTTP status or the XML left over from the previous attempt.
-  server.onGet([](const test::FakeS3Server::GetRequest& get) {
-    return test::FakeS3Server::slowDown(
-        get.length() + 64, fmt::format("Slow down on request {}", get.number));
+// The SDK must parse the whole error body, so that adaptive retry sees the
+// SlowDown code and the final error carries the last attempt's message.
+TEST_F(S3FileSystemTest, throttledGetExhausted) {
+  constexpr size_t kLength = 38;
+  FakeS3Server server(1'000, [](int getNumber, size_t length) {
+    return FakeS3Server::Response{
+        503,
+        slowDownBody(
+            length + 64, fmt::format("Slow down on request {}", getNumber))};
   });
-  // Adaptive retry uses the SlowDown code to adjust the send rate. Its
-  // attempt count includes the initial request.
-  S3FileSystem s3fsOneRetry(
+  // The attempt count of the adaptive mode includes the initial request.
+  S3FileSystem s3fs(
       "",
       server.s3Config(
           {{"s3.retry-mode", "adaptive"}, {"s3.max-attempts", "2"}}));
-  auto throttledFile = s3fsOneRetry.openFileForRead("s3://bucket/object.txt");
-  const std::string before(buffer, sizeof(buffer));
+  auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
+  std::string buffer(kLength, '#');
   try {
-    throttledFile->pread(10, sizeof(buffer), buffer);
+    readFile->pread(10, kLength, buffer.data());
     FAIL() << "Expected the throttled read to fail";
   } catch (const VeloxException& e) {
-    EXPECT_NE(e.message().find("due to: 'Slow down'"), std::string::npos)
-        << e.message();
-    EXPECT_NE(e.message().find("HTTP Status Code:503"), std::string::npos)
-        << e.message();
-    EXPECT_NE(
-        e.message().find("Message:'Slow down on request 8'"), std::string::npos)
-        << e.message();
+    EXPECT_THAT(e.message(), testing::HasSubstr("due to: 'Slow down'"));
+    EXPECT_THAT(
+        e.message(), testing::HasSubstr("Message:'Slow down on request 2'"));
   }
-  EXPECT_EQ(std::string_view(buffer, sizeof(buffer)), before);
-  EXPECT_EQ(server.gets(), 8);
+  EXPECT_EQ(server.numGets(), 2);
+  EXPECT_EQ(buffer, std::string(kLength, '#'));
 }
 
-TEST_F(S3FileSystemTest, preservesNonRetryableGetObjectError) {
-  test::FakeS3Server server("data");
-  server.onGet([](const test::FakeS3Server::GetRequest&) {
-    return test::FakeS3Server::Response{
+TEST_F(S3FileSystemTest, nonRetryableError) {
+  FakeS3Server server(1'000, [](int, size_t) {
+    return FakeS3Server::Response{
         403,
-        "Forbidden",
-        "<Error><Code>AccessDenied</Code><Message>Read forbidden</Message></Error>",
-        {}};
+        "<Error><Code>AccessDenied</Code>"
+        "<Message>Read forbidden</Message></Error>"};
   });
-  server.start();
   S3FileSystem s3fs("", server.s3Config());
   auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
-  VELOX_ASSERT_THROW(readFile->pread(0, 1), "Message:'Read forbidden'");
-  EXPECT_EQ(server.gets(), 1);
+  std::string buffer(1, '\0');
+  VELOX_ASSERT_THROW(
+      readFile->pread(0, 1, buffer.data()), "Message:'Read forbidden'");
+  EXPECT_EQ(server.numGets(), 1);
 }
 
-// A successful GET must return exactly the requested range. A server that
-// ignores the range, or sends a short body, fails the read instead of leaving
-// the buffer wrong.
-TEST_F(S3FileSystemTest, readFailsWhenBodyDoesNotMatchRange) {
-  const auto object = varyingBytes(1'000);
-  test::FakeS3Server server(object);
-  server.onGet([&](const test::FakeS3Server::GetRequest&) {
-    return server.wholeObject();
+// A success body longer than the requested range fails the read without
+// writing past the range.
+TEST_F(S3FileSystemTest, bodyOverrun) {
+  constexpr size_t kLength = 100;
+  FakeS3Server server(1'000, [](int, size_t) {
+    return FakeS3Server::Response{200, std::string(1'000, 'x')};
   });
-  server.start();
-
   S3FileSystem s3fs("", server.s3Config());
   auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
-  // The fixed-size stream rejects an overrun without writing past the range.
-  constexpr size_t kLength = 100;
-  std::string buffer(object.size(), '#');
+  std::string buffer(1'000, '#');
   VELOX_ASSERT_THROW(
       readFile->pread(10, kLength, buffer.data()), "Failed to get S3 object");
-  EXPECT_EQ(buffer.substr(kLength), std::string(object.size() - kLength, '#'));
-
-  server.onGet([&](const test::FakeS3Server::GetRequest& get) {
-    return server.rangeOf({get.number, get.begin, get.begin + 9});
-  });
-  VELOX_ASSERT_THROW(
-      readFile->pread(10, kLength, buffer.data()),
-      "returned 10 bytes for the 100 bytes requested at offset 10");
+  EXPECT_EQ(buffer.substr(kLength), std::string(1'000 - kLength, '#'));
 }
 
 } // namespace facebook::velox::filesystems

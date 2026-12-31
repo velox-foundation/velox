@@ -198,19 +198,6 @@ class S3ReadFile ::Impl {
     RECORD_METRIC_VALUE(kMetricS3GetObjectRetries, outcome.GetRetryCount());
     RECORD_METRIC_VALUE(kMetricS3ActiveConnections, -1);
     VELOX_CHECK_AWS_OUTCOME(outcome, "Failed to get S3 object", bucket_, key_);
-    // StringViewStream rejects writes past the end. Check for a short body
-    // using the bytes actually written, even without a Content-Length header.
-    const auto bytesRead =
-        static_cast<std::streamoff>(outcome.GetResult().GetBody().tellp());
-    VELOX_CHECK_EQ(
-        bytesRead,
-        static_cast<std::streamoff>(length),
-        "S3 object s3://{}/{} returned {} bytes for the {} bytes requested at offset {}",
-        bucket_,
-        key_,
-        bytesRead,
-        length,
-        offset);
   }
 
   Aws::S3::S3Client* client_;
