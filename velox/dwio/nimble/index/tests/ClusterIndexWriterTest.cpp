@@ -74,20 +74,23 @@ class ReverseKeyComparator final : public KeyComparator {
 // its comparator gives. It takes only complete keys.
 class InvertedKeyCodec final : public TrieKeyCodec {
  public:
-  size_t keySize(std::span<const uint8_t> levelWidths) const override {
+  size_t keySize(
+      std::span<const TrieKeyFormat::LevelType> levelTypes) const override {
     size_t bytes{0};
-    for (const auto width : levelWidths) {
-      bytes += width;
+    for (const auto type : levelTypes) {
+      bytes += TrieKeyFormat::integerBytes(type);
     }
     return bytes;
   }
 
   void encodeKey(
       std::span<const uint64_t> levels,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       char* key) const override {
     for (size_t level = 0; level < levels.size(); ++level) {
-      for (int byte = levelWidths[level] - 1; byte >= 0; --byte) {
+      for (int byte = TrieKeyFormat::integerBytes(levelTypes[level]) - 1;
+           byte >= 0;
+           --byte) {
         *key++ = static_cast<char>(~(levels[level] >> (8 * byte)));
       }
     }
@@ -95,11 +98,11 @@ class InvertedKeyCodec final : public TrieKeyCodec {
 
   bool parseKey(
       std::string_view target,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       std::span<uint64_t> levels) const override {
     size_t offset{0};
-    for (size_t level = 0; level < levelWidths.size(); ++level) {
-      const auto width = levelWidths[level];
+    for (size_t level = 0; level < levelTypes.size(); ++level) {
+      const auto width = TrieKeyFormat::integerBytes(levelTypes[level]);
       NIMBLE_CHECK_LE(offset + width, target.size());
       uint64_t value{0};
       for (size_t byte = 0; byte < width; ++byte) {
@@ -245,7 +248,76 @@ class ClusterIndexWriterTest : public testing::Test,
          .indexStreamIds = {kKeyStreamId}});
   }
 
+  // The key stream and the metadata sections that a writer of an index wrote,
+  // the root section last.
+  struct WrittenIndex {
+    std::string name;
+    std::string keyStreamData;
+    std::vector<std::string> metadata;
+  };
+
+  // Writes 'batches' with a cluster index of 'config' in one stripe group.
+  WrittenIndex writeIndex(
+      const std::shared_ptr<const IndexConfig>& config,
+      const velox::RowTypePtr& type,
+      const std::vector<velox::RowVectorPtr>& batches) {
+    auto writer = createWriter(config, type, pool_.get());
+    for (const auto& batch : batches) {
+      writer->write(batch);
+    }
+    WrittenIndex written;
+    const auto writeData =
+        [&written](const std::vector<std::string_view>& segments)
+        -> std::pair<uint64_t, uint32_t> {
+      const auto offset = written.keyStreamData.size();
+      for (const auto segment : segments) {
+        written.keyStreamData.append(segment);
+      }
+      return {
+          offset,
+          static_cast<uint32_t>(written.keyStreamData.size() - offset),
+      };
+    };
+    const auto createMetadata =
+        [&written](std::string_view data) -> MetadataSection {
+      written.metadata.emplace_back(data);
+      return MetadataSection{
+          static_cast<uint64_t>(written.keyStreamData.size()),
+          static_cast<uint32_t>(data.size()),
+          CompressionType::Uncompressed,
+          static_cast<uint32_t>(data.size()),
+      };
+    };
+    writer->finishStripeGroup(writeData, createMetadata);
+    const auto descriptor = writer->close(writeData, createMetadata);
+    NIMBLE_CHECK(descriptor.has_value());
+    written.name = descriptor->name;
+    return written;
+  }
+
+  // Opens the index that writeIndex() wrote. The options of the index stay in
+  // ioOptions_ while the test runs.
+  std::unique_ptr<ClusterIndexBase> openIndex(const WrittenIndex& written) {
+    auto file = std::make_shared<velox::InMemoryReadFile>(
+        written.keyStreamData + written.metadata.at(0));
+    auto& ioOptions = *ioOptions_.emplace_back(
+        std::make_unique<velox::io::ReaderOptions>(pool_.get()));
+    ioOptions.setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
+    ioOptions.setIndexIoStats(std::make_shared<velox::io::IoStatistics>());
+    return clusterIndexFactory(written.name)
+        .createReader(
+            Section{MetadataBuffer(toPinnedBuffer(
+                MetadataBuffer::decompress(
+                    toBufferPtr(written.metadata.back(), pool_.get()),
+                    CompressionType::Uncompressed,
+                    pool_.get())))},
+            pool_.get(),
+            IndexLookup::Options{.file = file, .ioOptions = &ioOptions});
+  }
+
   velox::RowTypePtr type_;
+  // The reader options of the indexes that openIndex() opened.
+  std::vector<std::unique_ptr<velox::io::ReaderOptions>> ioOptions_;
 };
 
 TEST_F(ClusterIndexWriterTest, createWithValidConfig) {
@@ -1850,8 +1922,10 @@ TEST_F(ClusterIndexWriterTest, trieKeyChunksUseStringColumns) {
   }
 }
 
-// A trie index validates the order of string keys bytewise, within a batch and
-// against the last key of the batch before, and prints their strings in hex.
+// A trie index validates the order of string keys bytewise, in the sort order
+// of their column, within a batch and against the last key of the batch
+// before, and prints their strings in hex. A descending column puts "abc"
+// before "ab".
 TEST_F(ClusterIndexWriterTest, trieRejectsUnorderedStringKeys) {
   const auto type = velox::ROW({{"col0", velox::VARCHAR()}});
   const auto config = buildTrieIndexConfig(
@@ -1877,6 +1951,24 @@ TEST_F(ClusterIndexWriterTest, trieRejectsUnorderedStringKeys) {
         writer->write(
             makeRowVector({"col0"}, {makeFlatVector<std::string>({"a"})})),
         "(components: [0x61]) is less than key at index 0 (components: [0x6162])");
+  }
+  {
+    SCOPED_TRACE("descending");
+    auto writer = createWriter(
+        buildTrieIndexConfig(
+            {"col0"},
+            {SortOrder{.ascending = false}},
+            /*enforceKeyOrder=*/true,
+            /*noDuplicateKey=*/false,
+            /*maxRowsPerKeyChunk=*/1),
+        type,
+        pool_.get());
+    writer->write(
+        makeRowVector({"col0"}, {makeFlatVector<std::string>({"b", "ab"})}));
+    NIMBLE_ASSERT_USER_THROW(
+        writer->write(
+            makeRowVector({"col0"}, {makeFlatVector<std::string>({"abc"})})),
+        "(components: [0x616263]) is less than key at index 0 (components: [0x6162])");
   }
 }
 
@@ -2048,8 +2140,9 @@ TEST_F(ClusterIndexWriterTest, trieIndexTakesTheKeysOfItsCodec) {
     const std::vector<uint64_t> levels{
         std::bit_cast<uint64_t>(first) ^ (uint64_t{1} << 63),
         std::bit_cast<uint64_t>(second) ^ (uint64_t{1} << 63)};
-    const std::vector<uint8_t> levelWidths{8, 8};
-    return keyCodec->encodeKey(levels, levelWidths);
+    const std::vector<TrieKeyFormat::LevelType> levelTypes(
+        2, TrieKeyFormat::LevelType::kUint64);
+    return keyCodec->encodeKey(levels, levelTypes);
   };
   std::vector<std::string> keys;
   auto keyCursor = index->keyCursor(RowRange{0, 6});
@@ -2229,58 +2322,382 @@ TEST_F(ClusterIndexWriterTest, trieFactoryKeyEncoderWritesNimbleKeys) {
   }
 }
 
-// With string key columns, the key encoder of the built-in trie index writes
-// the keys and the lookup bounds of the Velox key encoder byte for byte. The
-// next value of a string is the string followed by a zero byte, so the carry
-// from a TINYINT at its largest value stops at the string before it.
+// With string key columns, ascending or descending, the key encoder of the
+// built-in trie index writes the keys of the Velox key encoder byte for byte. A
+// bound that moves past a key is the key followed by a zero byte, also when the
+// strings of a descending column have no next string and the TINYINT is at its
+// last value.
 TEST_F(ClusterIndexWriterTest, trieFactoryKeyEncoderWritesNimbleStringKeys) {
   const auto& factory = clusterIndexFactory(kTrieClusterIndexName);
   const std::vector<std::string> keyColumns{
       "stringKey", "binaryKey", "tinyKey"};
-  const std::vector<SortOrder> sortOrders(
-      keyColumns.size(), SortOrder{.ascending = true});
   const auto type = velox::ROW({
       {keyColumns[0], velox::VARCHAR()},
       {keyColumns[1], velox::VARBINARY()},
       {keyColumns[2], velox::TINYINT()},
   });
-  const auto encoder =
-      factory.createKeyEncoder(keyColumns, type, sortOrders, pool_.get());
-  const auto nimbleEncoder =
-      createNimbleIndexKeyEncoder(keyColumns, type, sortOrders, pool_.get());
-
-  constexpr auto kMaxTiny = std::numeric_limits<int8_t>::max();
   const auto rows = makeRowVector(
       keyColumns,
       {makeFlatVector<std::string>(
            {"",
             "a",
-            std::string("\0\x01", 2),
+            std::string("\0\x01\xff", 3),
             "a string past the inline size"}),
        makeFlatVector<std::string>(
-           {"x", "", std::string("\x01", 1), "y"}, velox::VARBINARY()),
-       makeFlatVector<int8_t>({-5, kMaxTiny, 0, kMaxTiny})});
-  EXPECT_EQ(
-      encodeKeys(*encoder, rows, pool_.get()),
-      encodeKeys(*nimbleEncoder, rows, pool_.get()));
-  for (const bool lowerInclusive : {true, false}) {
-    for (const bool upperInclusive : {true, false}) {
-      SCOPED_TRACE(
-          fmt::format(
-              "lowerInclusive {}, upperInclusive {}",
-              lowerInclusive,
-              upperInclusive));
-      EXPECT_EQ(
-          encodeBounds(
-              *encoder,
-              keyColumns,
-              velox::serializer::IndexBound{rows, lowerInclusive},
-              velox::serializer::IndexBound{rows, upperInclusive}),
-          encodeBounds(
-              *nimbleEncoder,
-              keyColumns,
-              velox::serializer::IndexBound{rows, lowerInclusive},
-              velox::serializer::IndexBound{rows, upperInclusive}));
+           {std::string("x\0", 2), "ab", "", "\xff"}, velox::VARBINARY()),
+       makeFlatVector<int8_t>(
+           {-5,
+            std::numeric_limits<int8_t>::max(),
+            0,
+            std::numeric_limits<int8_t>::min()})});
+  struct TestParam {
+    std::vector<bool> ascending;
+
+    std::string debugString() const {
+      return fmt::format("ascending [{}]", fmt::join(ascending, ", "));
+    }
+  };
+  for (const auto& testData : std::vector<TestParam>{
+           {{true, true, true}},
+           {{false, false, false}},
+           {{true, false, true}},
+           {{false, true, false}}}) {
+    SCOPED_TRACE(testData.debugString());
+    std::vector<SortOrder> sortOrders;
+    sortOrders.reserve(testData.ascending.size());
+    for (const bool ascending : testData.ascending) {
+      sortOrders.push_back(SortOrder{.ascending = ascending});
+    }
+    const auto encoder =
+        factory.createKeyEncoder(keyColumns, type, sortOrders, pool_.get());
+    const auto nimbleEncoder =
+        createNimbleIndexKeyEncoder(keyColumns, type, sortOrders, pool_.get());
+    const auto keys = encodeKeys(*encoder, rows, pool_.get());
+    EXPECT_EQ(keys, encodeKeys(*nimbleEncoder, rows, pool_.get()));
+    for (const bool lowerInclusive : {true, false}) {
+      for (const bool upperInclusive : {true, false}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "lowerInclusive {}, upperInclusive {}",
+                lowerInclusive,
+                upperInclusive));
+        const auto bounds = encodeBounds(
+            *encoder,
+            keyColumns,
+            velox::serializer::IndexBound{rows, lowerInclusive},
+            velox::serializer::IndexBound{rows, upperInclusive});
+        ASSERT_EQ(bounds.size(), keys.size());
+        for (size_t row = 0; row < keys.size(); ++row) {
+          SCOPED_TRACE(row);
+          const auto nextKey = keys[row] + '\0';
+          EXPECT_EQ(bounds[row].first, lowerInclusive ? keys[row] : nextKey);
+          EXPECT_EQ(bounds[row].second, upperInclusive ? nextKey : keys[row]);
+        }
+      }
+    }
+  }
+}
+
+// A trie index with string key columns finds the rows that a flat index over
+// the same rows finds: for every point lookup, present or absent, and every
+// range with inclusive or exclusive bounds, from the trie key encoder. Both
+// return the keys of the Velox key encoder. String levels come first, in the
+// middle and last, ascending and descending among integral levels of either
+// order, over several chunks with repeated keys.
+TEST_F(ClusterIndexWriterTest, trieMatchesFlatIndexOnStringKeys) {
+  using namespace std::string_literals;
+  const std::vector<std::string> strings{
+      ""s,
+      "\0"s,
+      "\x01"s,
+      "a"s,
+      "a\0"s,
+      "a\x01"
+      "b"s,
+      "ab"s,
+      "abc"s,
+      "a string past the inline size"s,
+      "\xff"s,
+      "\xff\0"s};
+  const std::vector<std::string> absentStrings{
+      "0"s, "ab\0"s, "b"s, "\xff\xff"s};
+  const std::vector<int64_t> ints{-7, 0, 3, 100};
+  const std::vector<int64_t> absentInts{-8, 1, 101};
+  struct TestParam {
+    std::string name;
+    velox::RowTypePtr type;
+    std::vector<bool> ascending;
+
+    std::string debugString() const {
+      return fmt::format(
+          "{}, ascending [{}]", name, fmt::join(ascending, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"string middle",
+       velox::ROW(
+           {{"partId", velox::BIGINT()},
+            {"paramKey", velox::VARCHAR()},
+            {"version", velox::BIGINT()}}),
+       {true, false, false}},
+      {"string first and last",
+       velox::ROW({{"first", velox::VARCHAR()}, {"second", velox::VARCHAR()}}),
+       {false, true}},
+      {"string last",
+       velox::ROW({{"id", velox::INTEGER()}, {"name", velox::VARBINARY()}}),
+       {false, false}},
+      {"string first",
+       velox::ROW({{"name", velox::VARCHAR()}, {"id", velox::BIGINT()}}),
+       {false, true}},
+  };
+  std::mt19937 rng{3};
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto& type = testData.type;
+    const auto numColumns = type->size();
+    const auto& keyColumns = type->names();
+    std::vector<SortOrder> sortOrders;
+    sortOrders.reserve(testData.ascending.size());
+    for (const bool ascending : testData.ascending) {
+      sortOrders.push_back(SortOrder{.ascending = ascending});
+    }
+    const auto isString = [&](uint32_t column) {
+      return type->childAt(column)->isVarchar() ||
+          type->childAt(column)->isVarbinary();
+    };
+    // A row holds each integer in 'ints' and each string in 'strings', one
+    // entry per column.
+    struct Row {
+      std::vector<int64_t> ints;
+      std::vector<std::string> strings;
+    };
+    const auto makeRows = [&](const std::vector<Row>& values) {
+      std::vector<velox::VectorPtr> children;
+      for (uint32_t column = 0; column < numColumns; ++column) {
+        if (isString(column)) {
+          std::vector<std::string> columnValues;
+          columnValues.reserve(values.size());
+          for (const auto& row : values) {
+            columnValues.push_back(row.strings[column]);
+          }
+          children.push_back(
+              makeFlatVector<std::string>(columnValues, type->childAt(column)));
+          continue;
+        }
+        std::vector<int64_t> columnValues;
+        columnValues.reserve(values.size());
+        for (const auto& row : values) {
+          columnValues.push_back(row.ints[column]);
+        }
+        if (type->childAt(column)->kind() == velox::TypeKind::INTEGER) {
+          children.push_back(
+              makeFlatVector<int32_t>(std::vector<int32_t>(
+                  columnValues.begin(), columnValues.end())));
+        } else {
+          children.push_back(makeFlatVector<int64_t>(columnValues));
+        }
+      }
+      return makeRowVector(keyColumns, children);
+    };
+    std::vector<Row> rows(300);
+    for (auto& row : rows) {
+      row.ints.resize(numColumns);
+      row.strings.resize(numColumns);
+      for (uint32_t column = 0; column < numColumns; ++column) {
+        row.ints[column] = ints[rng() % ints.size()];
+        row.strings[column] = strings[rng() % strings.size()];
+      }
+    }
+    std::sort(rows.begin(), rows.end(), [&](const Row& lhs, const Row& rhs) {
+      for (uint32_t column = 0; column < numColumns; ++column) {
+        const auto comparison = isString(column)
+            ? lhs.strings[column].compare(rhs.strings[column])
+            : (lhs.ints[column] > rhs.ints[column]) -
+                (lhs.ints[column] < rhs.ints[column]);
+        if (comparison != 0) {
+          return sortOrders[column].ascending ? comparison < 0 : comparison > 0;
+        }
+      }
+      return false;
+    });
+    // Two batches, so the writer keeps the order of the keys across them.
+    const auto firstBatch = makeRows({rows.begin(), rows.begin() + 150});
+    const auto secondBatch = makeRows({rows.begin() + 150, rows.end()});
+
+    const auto trieIndex = openIndex(writeIndex(
+        buildTrieIndexConfig(
+            keyColumns,
+            sortOrders,
+            /*enforceKeyOrder=*/true,
+            /*noDuplicateKey=*/false,
+            /*maxRowsPerKeyChunk=*/40),
+        type,
+        {firstBatch, secondBatch}));
+    const auto flatIndex = openIndex(writeIndex(
+        buildIndexConfig(
+            keyColumns,
+            EncodingLayout{
+                EncodingType::Prefix, {}, CompressionType::Uncompressed},
+            sortOrders,
+            /*enforceKeyOrder=*/true,
+            /*noDuplicateKey=*/false,
+            /*maxRowsPerKeyChunk=*/40),
+        type,
+        {firstBatch, secondBatch}));
+    ASSERT_GT(trieIndex->layout(/*detail=*/true).partitions.at(0).numChunks, 3);
+
+    const auto veloxEncoder =
+        createNimbleIndexKeyEncoder(keyColumns, type, sortOrders, pool_.get());
+    std::vector<std::string> keys;
+    for (const auto& batch : {firstBatch, secondBatch}) {
+      const auto batchKeys = encodeKeys(*veloxEncoder, batch, pool_.get());
+      keys.insert(keys.end(), batchKeys.begin(), batchKeys.end());
+    }
+    ASSERT_TRUE(std::is_sorted(keys.begin(), keys.end()));
+    const auto numRows = static_cast<uint32_t>(keys.size());
+    for (const auto* index : {trieIndex.get(), flatIndex.get()}) {
+      std::vector<std::string> cursorKeys;
+      auto cursor = index->keyCursor(RowRange{0, numRows});
+      while (cursor->hasNext()) {
+        cursorKeys.emplace_back(cursor->next());
+      }
+      EXPECT_EQ(cursorKeys, keys);
+    }
+
+    // Returns the smallest and the largest value of integral 'column'.
+    const auto extremes = [&](uint32_t column) {
+      return type->childAt(column)->kind() == velox::TypeKind::INTEGER
+          ? std::pair<
+                int64_t,
+                int64_t>{std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()}
+          : std::pair<int64_t, int64_t>{
+                std::numeric_limits<int64_t>::min(),
+                std::numeric_limits<int64_t>::max()};
+    };
+    // Probes: every row, and sampled rows with one column replaced by each
+    // value, present or absent, or by an extreme of an integral column.
+    std::vector<Row> probes{rows.begin(), rows.end()};
+    for (size_t row = 0; row < rows.size(); row += 15) {
+      for (uint32_t column = 0; column < numColumns; ++column) {
+        if (isString(column)) {
+          for (const auto& values : {strings, absentStrings}) {
+            for (const auto& value : values) {
+              probes.push_back(rows[row]);
+              probes.back().strings[column] = value;
+            }
+          }
+          continue;
+        }
+        const auto [smallest, largest] = extremes(column);
+        for (const auto& values :
+             {ints, absentInts, std::vector<int64_t>{smallest, largest}}) {
+          for (const auto value : values) {
+            probes.push_back(rows[row]);
+            probes.back().ints[column] = value;
+          }
+        }
+      }
+    }
+    const auto probeRows = makeRows(probes);
+    const auto probeKeys = encodeKeys(*veloxEncoder, probeRows, pool_.get());
+
+    // Returns the rows of each lookup of 'request' in 'index', one range per
+    // lookup, empty when none.
+    const auto lookupRows = [&](const ClusterIndexBase& index,
+                                const IndexLookup::LookupRequest& request) {
+      const auto result = index.lookup(request);
+      std::vector<std::pair<uint32_t, uint32_t>> rowRanges;
+      for (uint32_t i = 0; i < result.size(); ++i) {
+        std::pair<uint32_t, uint32_t> merged{0, 0};
+        for (const auto& range : result[i]) {
+          if (range.endRow == range.startRow) {
+            continue;
+          }
+          EXPECT_TRUE(
+              merged.second == merged.first || merged.second == range.startRow);
+          merged = merged.second == merged.first
+              ? std::pair{range.startRow, range.endRow}
+              : std::pair{merged.first, range.endRow};
+        }
+        rowRanges.push_back(merged);
+      }
+      return rowRanges;
+    };
+    // Returns the rows of the keys from 'lower' to 'upper', with or without
+    // those of the bounds.
+    const auto expectedRows = [&](const std::string& lower,
+                                  bool lowerInclusive,
+                                  const std::string& upper,
+                                  bool upperInclusive) {
+      const auto begin = lowerInclusive
+          ? std::lower_bound(keys.begin(), keys.end(), lower)
+          : std::upper_bound(keys.begin(), keys.end(), lower);
+      const auto end = upperInclusive
+          ? std::upper_bound(keys.begin(), keys.end(), upper)
+          : std::lower_bound(keys.begin(), keys.end(), upper);
+      return begin < end
+          ? std::
+                pair{static_cast<uint32_t>(begin - keys.begin()), static_cast<uint32_t>(end - keys.begin())}
+          : std::pair<uint32_t, uint32_t>{0, 0};
+    };
+
+    {
+      SCOPED_TRACE("point lookups");
+      const auto request = IndexLookup::LookupRequest::pointLookup(probeKeys);
+      const auto trieRows = lookupRows(*trieIndex, *request);
+      EXPECT_EQ(trieRows, lookupRows(*flatIndex, *request));
+      // A point lookup of either index reads only the chunk where the rows of
+      // its key start, so it returns the rows of a repeated key up to the end
+      // of that chunk. A range scan returns all of them.
+      for (size_t i = 0; i < probeKeys.size(); ++i) {
+        const auto expected = expectedRows(
+            probeKeys[i],
+            /*lowerInclusive=*/true,
+            probeKeys[i],
+            /*upperInclusive=*/true);
+        EXPECT_EQ(trieRows[i].first, expected.first);
+        EXPECT_EQ(trieRows[i].second == 0, expected.second == 0);
+        EXPECT_LE(trieRows[i].second, expected.second);
+      }
+    }
+
+    // Ranges from a key to itself, and from one probe to another.
+    const auto trieEncoder =
+        clusterIndexFactory(kTrieClusterIndexName)
+            .createKeyEncoder(keyColumns, type, sortOrders, pool_.get());
+    auto shuffledProbes = probes;
+    std::shuffle(shuffledProbes.begin(), shuffledProbes.end(), rng);
+    for (const auto& upperProbes : {probes, shuffledProbes}) {
+      const auto upperRows = makeRows(upperProbes);
+      const auto upperKeys = encodeKeys(*veloxEncoder, upperRows, pool_.get());
+      for (const bool lowerInclusive : {true, false}) {
+        for (const bool upperInclusive : {true, false}) {
+          SCOPED_TRACE(
+              fmt::format(
+                  "lowerInclusive {}, upperInclusive {}",
+                  lowerInclusive,
+                  upperInclusive));
+          velox::serializer::IndexBounds bounds;
+          bounds.indexColumns = keyColumns;
+          bounds.set(
+              velox::serializer::IndexBound{probeRows, lowerInclusive},
+              velox::serializer::IndexBound{upperRows, upperInclusive});
+          const auto encodedBounds = trieEncoder->encodeIndexBounds(bounds);
+          const auto request =
+              IndexLookup::LookupRequest::rangeScan(encodedBounds);
+          const auto trieRows = lookupRows(*trieIndex, *request);
+          EXPECT_EQ(trieRows, lookupRows(*flatIndex, *request));
+          for (size_t i = 0; i < probeKeys.size(); ++i) {
+            EXPECT_EQ(
+                trieRows[i],
+                expectedRows(
+                    probeKeys[i],
+                    lowerInclusive,
+                    upperKeys[i],
+                    upperInclusive));
+          }
+        }
+      }
     }
   }
 }
@@ -2314,54 +2731,37 @@ TEST_F(ClusterIndexWriterTest, trieRejectsNullStringKeys) {
       message);
 }
 
-// A trie index takes a string key column only when it is ascending. A codec
-// without the string overloads throws at the first key of a string column that
-// the writer or the key encoder writes.
+// A codec without the string overloads throws at the first key of a string
+// column that the writer or the key encoder writes.
 TEST_F(ClusterIndexWriterTest, trieRejectsUnsupportedStringColumns) {
   const auto type = velox::ROW({{"col0", velox::VARCHAR()}});
-  {
-    SCOPED_TRACE("descending string column");
-    const std::vector<SortOrder> sortOrders{SortOrder{.ascending = false}};
-    const auto config =
-        buildTrieIndexConfig({"col0"}, sortOrders, /*enforceKeyOrder=*/true);
-    NIMBLE_ASSERT_USER_THROW(
-        createWriter(config, type, pool_.get()),
-        "Trie key string column must be ascending: 'col0'.");
-    NIMBLE_ASSERT_USER_THROW(
-        clusterIndexFactory(kTrieClusterIndexName)
-            .createKeyEncoder({"col0"}, type, sortOrders, pool_.get()),
-        "Trie key string column must be ascending: 'col0'.");
-  }
-  {
-    SCOPED_TRACE("codec without string levels");
-    const TrieClusterIndexFactory factory{
-        "test.inverted_keys", std::make_shared<const InvertedKeyCodec>()};
-    const std::vector<SortOrder> sortOrders{SortOrder{.ascending = true}};
-    const auto config = ClusterIndexConfigBuilder{factory.name()}
-                            .withKeyColumns({"col0"})
-                            .withSortOrders(sortOrders)
-                            .withEnforceKeyOrder(true)
-                            .build();
-    const auto rows =
-        makeRowVector({"col0"}, {makeFlatVector<std::string>({"a"})});
-    const auto writer =
-        factory.createWriter(*config, type, pool_.get(), /*options=*/{});
-    writer->write(rows);
-    NIMBLE_ASSERT_THROW(
-        writer->finishStripeGroup(
-            [](const auto& /*segments*/) {
-              return std::pair<uint64_t, uint32_t>{};
-            },
-            [](std::string_view /*metadata*/) {
-              return MetadataSection{0, 0, CompressionType::Uncompressed, 0};
-            }),
-        "Trie key codec does not support string levels.");
-    const auto encoder =
-        factory.createKeyEncoder({"col0"}, type, sortOrders, pool_.get());
-    NIMBLE_ASSERT_THROW(
-        encodeKeys(*encoder, rows, pool_.get()),
-        "Trie key codec does not support string levels.");
-  }
+  const TrieClusterIndexFactory factory{
+      "test.inverted_keys", std::make_shared<const InvertedKeyCodec>()};
+  const std::vector<SortOrder> sortOrders{SortOrder{.ascending = true}};
+  const auto config = ClusterIndexConfigBuilder{factory.name()}
+                          .withKeyColumns({"col0"})
+                          .withSortOrders(sortOrders)
+                          .withEnforceKeyOrder(true)
+                          .build();
+  const auto rows =
+      makeRowVector({"col0"}, {makeFlatVector<std::string>({"a"})});
+  const auto writer =
+      factory.createWriter(*config, type, pool_.get(), /*options=*/{});
+  writer->write(rows);
+  NIMBLE_ASSERT_THROW(
+      writer->finishStripeGroup(
+          [](const auto& /*segments*/) {
+            return std::pair<uint64_t, uint32_t>{};
+          },
+          [](std::string_view /*metadata*/) {
+            return MetadataSection{0, 0, CompressionType::Uncompressed, 0};
+          }),
+      "Trie key codec does not support string levels.");
+  const auto encoder =
+      factory.createKeyEncoder({"col0"}, type, sortOrders, pool_.get());
+  NIMBLE_ASSERT_THROW(
+      encodeKeys(*encoder, rows, pool_.get()),
+      "Trie key codec does not support string levels.");
 }
 
 // A trie index factory with its own key codec makes every part of the

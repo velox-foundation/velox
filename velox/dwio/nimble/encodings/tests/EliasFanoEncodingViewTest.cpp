@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/EliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/views/EliasFanoEncodingView.h"
 
@@ -94,12 +95,17 @@ TEST_P(EliasFanoEncodingViewTest, lowerBoundInRange) {
         ::testing::Message()
         << "begin=" << begin << ", end=" << end << ", value=" << value);
     int64_t found{0};
-    const auto row = typedView.lowerBound(begin, end, value, found);
+    const auto row =
+        typedView.lowerBound(begin, end, value, /*descending=*/false, found);
     EXPECT_EQ(row, expected);
     if (row < end) {
       EXPECT_EQ(found, values[row]);
     }
   }
+  int64_t found{0};
+  NIMBLE_ASSERT_THROW(
+      typedView.lowerBound(0, 6, 3, /*descending=*/true, found),
+      "EliasFano lowerBound range must ascend.");
 }
 
 TEST_P(EliasFanoEncodingViewTest, supportsConcurrentReads) {

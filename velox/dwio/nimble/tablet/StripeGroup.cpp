@@ -185,7 +185,12 @@ std::optional<uint32_t> findStripe(
     uint32_t stripe{0};
     const uint32_t row =
         static_cast<EliasFanoEncodingView<uint32_t>&>(stripeList)
-            .lowerBound(0, stripeList.rowCount(), stripeIndex, stripe);
+            .lowerBound(
+                0,
+                stripeList.rowCount(),
+                stripeIndex,
+                /*descending=*/false,
+                stripe);
     if (row == stripeList.rowCount() || stripe != stripeIndex) {
       return std::nullopt;
     }

@@ -17,7 +17,13 @@
 
 #include <bit>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
+
+#include <fmt/format.h>
+
+#include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/type/Type.h"
 
 namespace facebook::nimble::index {
 
@@ -36,7 +42,7 @@ namespace facebook::nimble::index {
 ///
 /// Variable metadata
 /// +------------------------+--------------------------------+
-/// | physicalWidth[level]   | valueCount[level]              |
+/// | levelType[level]       | valueCount[level]              |
 /// | u8 * numLevels         | u32 * numLevels                |
 /// +------------------------+--------------------------------+
 ///
@@ -68,31 +74,91 @@ namespace facebook::nimble::index {
 /// header however many runs it has. Readers validate the child offsets but
 /// trust each run of values to ascend, as the writer enforces key order.
 ///
-/// A string level, whose physicalWidth is kStringLevelWidth, holds a VARCHAR or
-/// VARBINARY key column. Its values are a String sequence, and the strings of
-/// each run ascend bytewise. The strings of the whole level need not: the runs
-/// ["b"] and ["a", "c"] of two parents make the values ["b", "a", "c"].
+/// A string level holds a VARCHAR or VARBINARY key column. Its values are a
+/// String sequence, and the strings of each run ascend bytewise in a level of
+/// LevelType::kAscendingString. The strings of the whole level need not: the
+/// runs ["b"] and ["a", "c"] of two parents make the values ["b", "a", "c"].
+///
+/// A level of LevelType::kDescendingString holds a descending column, and the
+/// strings of each of its runs descend, as in ["c", "a"]. An integral level of
+/// a descending column has the type of an ascending one, as its values are
+/// inverted and so ascend, see normalizeKeyValue().
 class TrieKeyFormat final {
  public:
   TrieKeyFormat() = delete;
 
+  /// What the values of a level are. A chunk stores it in one byte, so the
+  /// values must not change. That of an integral level is the byte width of its
+  /// integers.
+  enum class LevelType : uint8_t {
+    /// Strings that ascend in each run.
+    kAscendingString = 0,
+    /// Strings that descend in each run. A reader from before descending
+    /// strings rejects it.
+    kDescendingString = 0x80,
+    kUint8 = 1,
+    kUint16 = 2,
+    kUint32 = 4,
+    kUint64 = 8,
+  };
+
   /// Identifies the serialized format version within a trie chunk.
   static constexpr uint8_t kVersion{1};
-  /// Marks a string level in physicalWidth.
-  static constexpr uint8_t kStringLevelWidth{0};
   /// Locates rowCount after the version and level-count fields.
   static constexpr uint32_t kRowCountOffset{2 * sizeof(uint8_t)};
   /// Includes the two one-byte fields and the uint32 row count.
   static constexpr uint32_t kHeaderSize{kRowCountOffset + sizeof(uint32_t)};
 
-  /// Returns whether a level can store values with the specified byte width.
-  static constexpr bool isSupportedKeyValueBytes(uint8_t bytes) {
-    return bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8;
+  /// Returns the type that a chunk stores as 'value', or nullopt when there is
+  /// none.
+  static std::optional<LevelType> toLevelType(uint8_t value) {
+    const auto type = static_cast<LevelType>(value);
+    switch (type) {
+      case LevelType::kAscendingString:
+      case LevelType::kDescendingString:
+      case LevelType::kUint8:
+      case LevelType::kUint16:
+      case LevelType::kUint32:
+      case LevelType::kUint64:
+        return type;
+    }
+    return std::nullopt;
   }
 
-  /// Returns whether a level of physical width 'width' is a string level.
-  static constexpr bool isStringLevel(uint8_t width) {
-    return width == kStringLevelWidth;
+  /// Returns the type of the level of a key column of 'kind', which is
+  /// ascending or descending, or nullopt when no level can hold the column.
+  static std::optional<LevelType> levelTypeOf(
+      velox::TypeKind kind,
+      bool ascending) {
+    switch (kind) {
+      case velox::TypeKind::BOOLEAN:
+      case velox::TypeKind::TINYINT:
+        return LevelType::kUint8;
+      case velox::TypeKind::SMALLINT:
+        return LevelType::kUint16;
+      case velox::TypeKind::INTEGER:
+        return LevelType::kUint32;
+      case velox::TypeKind::BIGINT:
+        return LevelType::kUint64;
+      case velox::TypeKind::VARCHAR:
+      case velox::TypeKind::VARBINARY:
+        return ascending ? LevelType::kAscendingString
+                         : LevelType::kDescendingString;
+      default:
+        return std::nullopt;
+    }
+  }
+
+  static constexpr bool isStringLevel(LevelType type) {
+    return type == LevelType::kAscendingString ||
+        type == LevelType::kDescendingString;
+  }
+
+  /// Returns the byte width of the integers of a level of 'type', which must be
+  /// integral.
+  static uint8_t integerBytes(LevelType type) {
+    NIMBLE_DCHECK(!isStringLevel(type), "A string level has no integers.");
+    return static_cast<uint8_t>(type);
   }
 
   /// Returns the value that a level stores for 'value', a key column value. A
@@ -117,3 +183,14 @@ class TrieKeyFormat final {
 };
 
 } // namespace facebook::nimble::index
+
+template <>
+struct fmt::formatter<facebook::nimble::index::TrieKeyFormat::LevelType>
+    : fmt::formatter<uint32_t> {
+  auto format(
+      facebook::nimble::index::TrieKeyFormat::LevelType type,
+      format_context& context) const {
+    return fmt::formatter<uint32_t>::format(
+        static_cast<uint32_t>(type), context);
+  }
+};

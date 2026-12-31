@@ -122,7 +122,7 @@ TEST_P(DeltaBlockEncodingViewTest, lowerBound) {
       };
       addSubRanges(/*numRanges=*/1, ranges);
       expectLowerBounds<nimble::DeltaBlockEncoding<uint32_t>>(
-          values, ranges, options);
+          values, ranges, options, /*ascendingOnly=*/true);
     }
     {
       // Sorted runs of whole blocks, whose values restart at each run, so the
@@ -144,9 +144,27 @@ TEST_P(DeltaBlockEncodingViewTest, lowerBound) {
       }
       addSubRanges(/*numRanges=*/1, ranges);
       expectLowerBounds<nimble::DeltaBlockEncoding<int64_t>>(
-          values, ranges, options);
+          values, ranges, options, /*ascendingOnly=*/true);
     }
   }
+}
+
+TEST_P(DeltaBlockEncodingViewTest, rejectsDescendingLowerBound) {
+  const nimble::Encoding::Options options{
+      .cacheEncodingView = cacheEncodingView()};
+  const auto encoded =
+      nimble::test::Encoder<nimble::DeltaBlockEncoding<uint32_t>>::encode(
+          *buffer_,
+          makeVector<uint32_t>({1, 2, 3}),
+          nimble::CompressionType::Uncompressed,
+          options);
+  const auto view = nimble::createEncodingView(encoded, pool_.get(), options);
+  const auto& typedView =
+      dynamic_cast<const nimble::TypedEncodingView<uint32_t>&>(*view);
+  uint32_t found{0};
+  NIMBLE_ASSERT_THROW(
+      typedView.lowerBound(0, 3, 2, /*descending=*/true, found),
+      "DeltaBlock lowerBound range must ascend.");
 }
 
 TEST_P(DeltaBlockEncodingViewTest, concurrent) {

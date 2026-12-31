@@ -259,8 +259,13 @@ class DeltaBlockEncodingView final : public TypedEncodingView<T> {
   // from there, or from 'begin', up to the first value at least 'value' or the
   // next checkpoint. A stream orders the values of each block, not the bases of
   // all blocks, so only the checkpoints inside the range are searched.
-  uint32_t typedLowerBound(uint32_t begin, uint32_t end, T value, T& found)
-      const final {
+  uint32_t typedLowerBound(
+      uint32_t begin,
+      uint32_t end,
+      T value,
+      bool descending,
+      T& found) const final {
+    NIMBLE_CHECK(!descending, "DeltaBlock lowerBound range must ascend.");
     const auto target = toOrdered<T>(static_cast<physicalType>(value));
     const uint32_t stride = checkpointStride_;
     // Checkpoints in (begin, end): [firstCheckpoint, endCheckpoint).

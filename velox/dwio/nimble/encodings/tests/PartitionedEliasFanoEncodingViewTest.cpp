@@ -56,19 +56,24 @@ TEST_P(PartitionedEliasFanoEncodingViewTest, lowerBound) {
   const auto& typedView =
       dynamic_cast<const nimble::TypedEncodingView<uint64_t>&>(*view);
 
-  for (const auto& [begin, end, value, expected] :
-       std::vector<std::tuple<uint32_t, uint32_t, uint64_t, uint32_t>>{
-           {0, 4, 7, 1},
-           {0, 4, 21, 4},
-           {4, 6, 0, 4},
-           {4, 6, 2, 5},
-           {4, 6, 10, 6},
+  // A descending range spans partitions, as each partition ascends.
+  for (const auto& [begin, end, value, descending, expected] :
+       std::vector<std::tuple<uint32_t, uint32_t, uint64_t, bool, uint32_t>>{
+           {0, 4, 7, false, 1},
+           {0, 4, 21, false, 4},
+           {4, 6, 0, false, 4},
+           {4, 6, 2, false, 5},
+           {4, 6, 10, false, 6},
+           {3, 5, 21, true, 3},
+           {3, 5, 9, true, 4},
+           {3, 5, 0, true, 5},
        }) {
     SCOPED_TRACE(
         ::testing::Message()
-        << "begin=" << begin << ", end=" << end << ", value=" << value);
+        << "begin=" << begin << ", end=" << end << ", value=" << value
+        << ", descending=" << descending);
     uint64_t found{0};
-    const auto row = typedView.lowerBound(begin, end, value, found);
+    const auto row = typedView.lowerBound(begin, end, value, descending, found);
     EXPECT_EQ(row, expected);
     if (row < end) {
       EXPECT_EQ(found, values[row]);
