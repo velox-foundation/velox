@@ -48,13 +48,20 @@ struct TimeComponents {
 /// @param requireSeconds If true, requires a seconds component.
 /// @param fractionalPrecision Fractional scale to parse. Supported values are
 /// TimePrecision::kMilliseconds and TimePrecision::kMicroseconds.
+/// @param truncateExtraFractionalDigits If true, drops fractional digits beyond
+/// fractionalPrecision. If false, rejects strings that have them.
+/// @param allowEmptyFraction If true, accepts a '.' at the end of the string,
+/// as in "12:30:45.", and sets the fractional second to zero. If false,
+/// rejects such strings.
 /// @return Parsed time components. The fractional part is scaled to
 /// fractionalPrecision and stored in TimeComponents::fractionalSecond.
 Expected<TimeComponents> parseTimeComponents(
     const char* buf,
     size_t len,
     bool requireSeconds,
-    TimePrecision fractionalPrecision);
+    TimePrecision fractionalPrecision,
+    bool truncateExtraFractionalDigits,
+    bool allowEmptyFraction);
 
 /// Parse a TIME string (H:m[:s[.SSS]] format)
 /// Supports formats:
