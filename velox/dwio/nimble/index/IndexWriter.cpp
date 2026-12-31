@@ -19,6 +19,7 @@
 
 #include "velox/common/base/Nulls.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::nimble::index {
 
@@ -33,7 +34,9 @@ void IndexWriter::validateNoNullKeys(
     if (!child->mayHaveNulls()) {
       continue;
     }
-    const auto* nulls = child->rawNulls();
+    // The nulls of an encoded vector can lie in the vector that it wraps.
+    velox::DecodedVector decoded{*child};
+    const auto* nulls = decoded.nulls();
     if (nulls == nullptr) {
       continue;
     }

@@ -511,6 +511,59 @@ TEST_F(ClusterIndexWriterTest, rejectNullKeys) {
   }
 }
 
+// The nulls of an encoded vector can lie in the vector that it wraps, and only
+// those that a row reads are null keys.
+TEST_F(ClusterIndexWriterTest, rejectNullKeysInEncodedVectors) {
+  const auto write = [&](const velox::VectorPtr& keys) {
+    const auto strings = makeConstant<velox::StringView>("a", keys->size());
+    createWriter(indexConfig(), type_, pool_.get())
+        ->write(makeRowVector(
+            {std::string(kCol0), std::string(kCol1), std::string(kCol2)},
+            {strings, keys, strings}));
+  };
+  const auto base = makeNullableFlatVector<int32_t>({std::nullopt, 1});
+
+  {
+    SCOPED_TRACE("dictionary");
+    NIMBLE_ASSERT_USER_THROW(
+        write(wrapInDictionary(makeIndices({1, 0, 1}), base)),
+        "Null value not allowed in index key column at index 1: found 1 null(s)");
+  }
+
+  {
+    SCOPED_TRACE("dictionary that adds a null");
+    NIMBLE_ASSERT_USER_THROW(
+        write(
+            velox::BaseVector::wrapInDictionary(
+                makeNulls({false, false, true}),
+                makeIndices({1, 0, 1}),
+                /*size=*/3,
+                base)),
+        "Null value not allowed in index key column at index 1: found 2 null(s)");
+  }
+
+  {
+    SCOPED_TRACE("lazy vector");
+    NIMBLE_ASSERT_USER_THROW(
+        write(wrapInLazyDictionary(base)),
+        "Null value not allowed in index key column at index 1: found 1 null(s)");
+  }
+
+  {
+    SCOPED_TRACE("constant");
+    NIMBLE_ASSERT_USER_THROW(
+        write(
+            velox::BaseVector::createNullConstant(
+                velox::INTEGER(), /*size=*/10'000, pool_.get())),
+        "Null value not allowed in index key column at index 1: found 10000 null(s)");
+  }
+
+  {
+    SCOPED_TRACE("null that no row reads");
+    EXPECT_NO_THROW(write(wrapInDictionary(makeIndices({1, 1, 1}), base)));
+  }
+}
+
 TEST_F(ClusterIndexWriterTest, multiColumnWithDifferentSortOrders) {
   const auto type = velox::ROW({
       {"col0", velox::INTEGER()},
