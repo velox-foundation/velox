@@ -26,6 +26,8 @@
 #include "velox/connectors/paimon/PaimonMergeFunction.h"
 #include "velox/connectors/paimon/PaimonRecordWriter.h"
 #include "velox/connectors/paimon/compact/InlineCompactor.h"
+#include "velox/exec/MemoryReclaimer.h"
+#include "velox/exec/SpillStats.h"
 #include "velox/exec/sort/ExternalSorter.h"
 #include "velox/vector/DecodedVector.h"
 
@@ -33,11 +35,21 @@ namespace facebook::velox::connector::paimon {
 
 /// Writes the rows of a bucket of a primary-key table to level-0 data files,
 /// as Paimon Java's MergeTreeWriter does. Buffers the rows with their row
-/// kinds and sequence numbers. When the buffered rows reach the size of the
-/// 'write-buffer-size' table option, and at finish(), sorts them by key,
-/// merges the rows of each key into one with the merge engine of the table,
-/// and writes the merged rows to new data files, sorted by key. A data file
-/// rolls over at the 'target-file-size' table option.
+/// kinds and sequence numbers. At finish(), sorts them by key, merges the rows
+/// of each key into one with the merge engine of the table, and writes the
+/// merged rows to new data files, sorted by key. A data file rolls over at
+/// the 'target-file-size' table option.
+///
+/// When the buffered rows reach the size of the 'write-buffer-size' table
+/// option, the writer spills them to disk if it has a spill config and the
+/// 'write-buffer-spillable' option is true, as Paimon Java's writers spill
+/// with an IOManager. Otherwise, or once the spill files of the buffered rows
+/// take the 'write-buffer-spill.max-disk-size' option, it writes them to data
+/// files as at finish(). Paimon Java checks that size only when another writer
+/// takes memory from the buffer. Memory reclaim spills the buffered rows if
+/// the writer may spill, whatever the size of their spill files. Velox's spill
+/// config replaces the Paimon options that tune spilling, such as
+/// 'spill-compression'.
 ///
 /// The rows of a key merge only if they meet in the buffer, so a key may have
 /// a row in each of several data files. A key with one row in the buffer
@@ -77,11 +89,14 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   /// @param firstSequenceNumber Sequence number of the first row, after those
   /// of the existing files of the bucket.
   /// @param sortPool Memory pool of the buffered rows, whose used bytes
-  /// trigger writes at 'write-buffer-size'.
+  /// trigger spills or writes at 'write-buffer-size'. The writer sets its
+  /// memory reclaimer if the parent pool has one.
   /// @param pool Memory pool of the merged rows.
   /// @param nonReclaimableSection Tells whether memory may be reclaimed from
   /// the buffer.
   /// @param prefixSortConfig How the buffer sorts the rows.
+  /// @param spillConfig How the buffer spills, or null if the query may not
+  /// spill.
   /// @param createDataFileWriterFn Returns the writer of the next data file,
   /// which takes rows of the columns of keyValueType(). Closing the writer
   /// completes the file and calls the callback that the function takes with the
@@ -89,6 +104,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   /// level and the source of the files of compactions.
   /// @param getDataFileBytesFn Returns the number of bytes written to the
   /// current data file.
+  /// @param spillStats Statistics of the spills of the buffer. Must not be
+  /// null if 'spillConfig' is not.
   /// @param compactionOptions What the writer compacts the bucket with, or
   /// nullopt if it does not, as the writers of a table with the 'write-only'
   /// option do not.
@@ -99,8 +116,10 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
       memory::MemoryPool* pool,
       tsan_atomic<bool>* nonReclaimableSection,
       const common::PrefixSortConfig& prefixSortConfig,
+      const common::SpillConfig* spillConfig,
       CreateFileWriterFn createDataFileWriterFn,
       GetFileBytesFn getDataFileBytesFn,
+      exec::SpillStats* spillStats,
       std::optional<compact::InlineCompactor::Options> compactionOptions);
 
   ~PaimonMergeTreeWriter() override;
@@ -110,13 +129,13 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   /// 'rowkind.field' column that is null or not a row kind.
   void write(const VectorPtr& data) override;
 
-  /// Writes the buffered rows to new data files, as write() does when they
-  /// reach 'write-buffer-size'. Unlike a SortingWriter, whose file must be
-  /// sorted as a whole, so that its flush() leaves the sort buffer alone, the
-  /// writer may write its buffer at any time, as Paimon Java's MergeTreeWriter
-  /// does: each write of the buffer goes to new level-0 data files, and
-  /// readers merge the rows of a key across the files, and compacts the bucket
-  /// if the writer has compaction.
+  /// Writes the buffered rows, including those spilled, to new data files, as
+  /// write() does when they reach 'write-buffer-size'. Unlike a SortingWriter,
+  /// whose file must be sorted as a whole, so that its flush() leaves the sort
+  /// buffer alone, the writer may write its buffer at any time, as Paimon
+  /// Java's MergeTreeWriter does: each write of the buffer goes to new level-0
+  /// data files, and readers merge the rows of a key across the files, and
+  /// compacts the bucket if the writer has compaction.
   void flush() override;
 
   /// Writes the buffered rows to new data files, and compacts the bucket if
@@ -136,8 +155,38 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
     vector_size_t row{0};
   };
 
+  // Reclaims memory from the sort pool by spilling the buffered rows.
+  class MemoryReclaimer : public exec::MemoryReclaimer {
+   public:
+    static std::unique_ptr<memory::MemoryReclaimer> create(
+        PaimonMergeTreeWriter* writer);
+
+    bool reclaimableBytes(
+        const memory::MemoryPool& pool,
+        uint64_t& reclaimableBytes) const override;
+
+    uint64_t reclaim(
+        memory::MemoryPool* pool,
+        uint64_t targetBytes,
+        uint64_t maxWaitMs,
+        memory::MemoryReclaimer::Stats& stats) override;
+
+   private:
+    explicit MemoryReclaimer(PaimonMergeTreeWriter* writer)
+        : exec::MemoryReclaimer(0), writer_(writer) {}
+
+    PaimonMergeTreeWriter* const writer_;
+  };
+
   // Returns the buffer, which it creates after a write of the buffered rows.
   exec::ExternalSorter& ensureSortBuffer();
+
+  // Returns the bytes of the spill files of 'sortBuffer_'. 'spillStats_' also
+  // counts those of the earlier buffers, 'lastSpilledBytes_'.
+  uint64_t spilledBytes() const;
+
+  // Spills the buffered rows to disk.
+  void spillBuffer();
 
   // Sorts and merges the buffered rows, and writes them to new data files.
   void writeBuffer();
@@ -194,6 +243,11 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   memory::MemoryPool* const pool_;
   tsan_atomic<bool>* const nonReclaimableSection_;
   const common::PrefixSortConfig prefixSortConfig_;
+  // How the buffer spills. Null unless the query may spill and the
+  // 'write-buffer-spillable' option is true.
+  const common::SpillConfig* const spillConfig_;
+  // Statistics of the spills of the buffer. Not null if 'spillConfig_' is not.
+  exec::SpillStats* const spillStats_;
   // Merges the rows of a key of a partial-update or aggregation table. Null
   // for the other merge engines.
   const std::unique_ptr<PaimonMergeFunction> mergeFunction_;
@@ -204,6 +258,9 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   int64_t nextSequenceNumber_;
   // Null until the next write of rows after a write of the buffered rows.
   std::unique_ptr<exec::ExternalSorter> sortBuffer_;
+  // Last value of the spilled bytes of 'spillStats_' before 'sortBuffer_' was
+  // created: the bytes that all earlier buffers of the writer spilled.
+  uint64_t lastSpilledBytes_{0};
   // Sorted rows of the key that the rows so far end with.
   std::vector<KeyRow> keyRows_;
   // Merged rows, of the columns of 'bufferType_'.

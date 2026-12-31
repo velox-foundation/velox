@@ -156,8 +156,10 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
     memory::MemoryPool* pool,
     tsan_atomic<bool>* nonReclaimableSection,
     const common::PrefixSortConfig& prefixSortConfig,
+    const common::SpillConfig* spillConfig,
     CreateFileWriterFn createDataFileWriterFn,
     GetFileBytesFn getDataFileBytesFn,
+    exec::SpillStats* spillStats,
     std::optional<compact::InlineCompactor::Options> compactionOptions)
     : PaimonRecordWriter(
           std::move(handle),
@@ -182,6 +184,9 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       pool_(pool),
       nonReclaimableSection_(nonReclaimableSection),
       prefixSortConfig_(prefixSortConfig),
+      spillConfig_(
+          primaryKeyOptions_.writeBufferSpillable ? spillConfig : nullptr),
+      spillStats_(spillStats),
       mergeFunction_(makeMergeFunction(
           primaryKeyOptions_.mergeOptions,
           bufferType_,
@@ -201,6 +206,14 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       nextSequenceNumber_(firstSequenceNumber) {
   VELOX_CHECK_NOT_NULL(sortPool_);
   VELOX_CHECK_NOT_NULL(pool_);
+  VELOX_CHECK_NOT_NULL(nonReclaimableSection_);
+  if (spillConfig_ != nullptr) {
+    VELOX_CHECK_NOT_NULL(spillStats_);
+  }
+  if (sortPool_->parent() != nullptr &&
+      sortPool_->parent()->reclaimer() != nullptr) {
+    sortPool_->setReclaimer(MemoryReclaimer::create(this));
+  }
   setState(State::kRunning);
 }
 
@@ -303,10 +316,20 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
   ensureSortBuffer().addInput(
       std::make_shared<RowVector>(
           pool_, bufferType_, nullptr, numKeptRows, std::move(columns)));
-  if (sortPool_->usedBytes() >= primaryKeyOptions_.writeBufferSize) {
-    writeBuffer();
-    compact();
+  if (sortPool_->usedBytes() < primaryKeyOptions_.writeBufferSize) {
+    return;
   }
+  // Spills a full buffer without waiting for memory reclaim, as Paimon Java's
+  // writers do. The spilled rows still merge with later rows of their keys,
+  // while rows in data files merge only in compactions and reads.
+  if (spillConfig_ != nullptr &&
+      spilledBytes() <
+          static_cast<uint64_t>(primaryKeyOptions_.writeBufferMaxDiskSize)) {
+    spillBuffer();
+    return;
+  }
+  writeBuffer();
+  compact();
 }
 
 exec::ExternalSorter& PaimonMergeTreeWriter::ensureSortBuffer() {
@@ -321,10 +344,22 @@ exec::ExternalSorter& PaimonMergeTreeWriter::ensureSortBuffer() {
         sortPool_,
         nonReclaimableSection_,
         prefixSortConfig_,
-        /*spillConfig=*/nullptr,
-        /*spillStats=*/nullptr);
+        spillConfig_,
+        spillStats_);
+    if (spillConfig_ != nullptr) {
+      lastSpilledBytes_ = spillStats_->spilledBytes;
+    }
   }
   return *sortBuffer_;
+}
+
+uint64_t PaimonMergeTreeWriter::spilledBytes() const {
+  return spillStats_->spilledBytes - lastSpilledBytes_;
+}
+
+void PaimonMergeTreeWriter::spillBuffer() {
+  sortBuffer_->spill();
+  sortPool_->release();
 }
 
 void PaimonMergeTreeWriter::flush() {
@@ -509,6 +544,51 @@ void PaimonMergeTreeWriter::abort() {
   output_.reset();
   sortBuffer_.reset();
   sortPool_->release();
+}
+
+// static
+std::unique_ptr<memory::MemoryReclaimer>
+PaimonMergeTreeWriter::MemoryReclaimer::create(PaimonMergeTreeWriter* writer) {
+  return std::unique_ptr<memory::MemoryReclaimer>(new MemoryReclaimer(writer));
+}
+
+bool PaimonMergeTreeWriter::MemoryReclaimer::reclaimableBytes(
+    const memory::MemoryPool& pool,
+    uint64_t& reclaimableBytes) const {
+  VELOX_CHECK_EQ(pool.name(), writer_->sortPool_->name());
+  reclaimableBytes = 0;
+  if (writer_->spillConfig_ == nullptr) {
+    return false;
+  }
+  reclaimableBytes = pool.usedBytes();
+  return true;
+}
+
+uint64_t PaimonMergeTreeWriter::MemoryReclaimer::reclaim(
+    memory::MemoryPool* pool,
+    uint64_t /*targetBytes*/,
+    uint64_t /*maxWaitMs*/,
+    memory::MemoryReclaimer::Stats& stats) {
+  VELOX_CHECK_EQ(pool->name(), writer_->sortPool_->name());
+  if (writer_->spillConfig_ == nullptr || writer_->sortBuffer_ == nullptr) {
+    return 0;
+  }
+  // The sink marks calls to the writer as non-reclaimable, except where the
+  // buffer reserves memory.
+  if (*writer_->nonReclaimableSection_) {
+    ++stats.numNonReclaimableAttempts;
+    return 0;
+  }
+  return memory::MemoryReclaimer::run(
+      [&]() {
+        int64_t reclaimedBytes{0};
+        {
+          memory::ScopedReclaimedBytesRecorder recorder(pool, &reclaimedBytes);
+          writer_->spillBuffer();
+        }
+        return reclaimedBytes;
+      },
+      stats);
 }
 
 } // namespace facebook::velox::connector::paimon

@@ -125,6 +125,12 @@ class PaimonDataSink : public hive::FileDataSink {
   std::unique_ptr<dwio::common::Writer> createWriterForIndex(
       size_t writerIndex) override;
 
+  // Lets the arbitrator reclaim memory from the writers of a primary-key
+  // table, whose write buffers spill if the query may spill.
+  void setMemoryReclaimers(
+      hive::WriterInfo* writerInfo,
+      io::IoStatistics* ioStats) override;
+
   std::shared_ptr<dwio::common::WriterOptions> createWriterOptions()
       const override;
 

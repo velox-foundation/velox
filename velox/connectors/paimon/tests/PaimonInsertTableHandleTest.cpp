@@ -783,6 +783,10 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_FALSE(primaryKeyOptions.ignoreUpdateBefore);
     EXPECT_FALSE(primaryKeyOptions.thinMode);
     EXPECT_EQ(primaryKeyOptions.writeBufferSize, 256 << 20);
+    EXPECT_TRUE(primaryKeyOptions.writeBufferSpillable);
+    EXPECT_EQ(
+        primaryKeyOptions.writeBufferMaxDiskSize,
+        std::numeric_limits<int64_t>::max());
     EXPECT_THAT(options.bucketKeys, testing::ElementsAre("name", "id"));
     EXPECT_EQ(options.targetFileSize, 128 << 20);
     EXPECT_TRUE(options.restoreBuckets);
@@ -796,6 +800,8 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
         {"ignore-update-before", "true"},
         {"data-file.thin-mode", "true"},
         {"write-buffer-size", "64 mb"},
+        {"write-buffer-spillable", "false"},
+        {"write-buffer-spill.max-disk-size", "2 gb"},
         {"target-file-size", "1 mb"},
         {"write-only", "true"},
     }));
@@ -808,6 +814,8 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_TRUE(primaryKeyOptions.ignoreUpdateBefore);
     EXPECT_TRUE(primaryKeyOptions.thinMode);
     EXPECT_EQ(primaryKeyOptions.writeBufferSize, 64 << 20);
+    EXPECT_FALSE(primaryKeyOptions.writeBufferSpillable);
+    EXPECT_EQ(primaryKeyOptions.writeBufferMaxDiskSize, int64_t{2} << 30);
     EXPECT_EQ(options.targetFileSize, 1 << 20);
     EXPECT_TRUE(options.restoreBuckets);
 
@@ -1077,6 +1085,11 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
        "primary-key table"},
       {primaryKeyTableArgs({{"write-buffer-size", "big"}}),
        "Paimon table option must be a memory size: write-buffer-size"},
+      {primaryKeyTableArgs({{"write-buffer-spillable", "no"}}),
+       "Paimon table option must be true or false: write-buffer-spillable"},
+      {primaryKeyTableArgs({{"write-buffer-spill.max-disk-size", "huge"}}),
+       "Paimon table option must be a memory size: "
+       "write-buffer-spill.max-disk-size"},
       {primaryKeyTableArgs({{"ignore-update-before", "1"}}),
        "Paimon table option must be true or false: ignore-update-before"},
       {primaryKeyTableArgs({{"data-file.thin-mode", "yes"}}),

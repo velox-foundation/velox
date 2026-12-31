@@ -45,6 +45,7 @@
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/FileSink.h"
+#include "velox/exec/MemoryReclaimer.h"
 #include "velox/functions/lib/Utf8Utils.h"
 #include "velox/type/Variant.h"
 #include "velox/vector/DecodedVector.h"
@@ -1065,7 +1066,7 @@ PaimonDataSink::PaimonDataSink(
               insertTableHandle->writeOptions().targetFileSize,
               1)),
           /*partitionKeyAsLowerCase=*/false,
-          /*spillConfig=*/nullptr,
+          connectorQueryCtx->spillConfig(),
           // Finishes the writers of the buckets of a primary-key table in one
           // call, as Hive does without a time slice limit.
           /*sortWriterFinishTimeSliceLimitMs=*/
@@ -1115,7 +1116,8 @@ PaimonDataSink::PaimonDataSink(
       }
     }
   }
-  // The writer of a bucket of a primary-key table sorts its rows by key.
+  // PaimonMergeTreeWriter, the writer of a bucket of a primary-key table,
+  // sorts its rows by key.
   sortWrite_ = insertTableHandle_->writeOptions().primaryKeyOptions.has_value();
 }
 
@@ -1312,9 +1314,24 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
       info.sinkPool.get(),
       info.nonReclaimableSectionHolder.get(),
       connectorQueryCtx_->prefixSortConfig(),
+      spillConfig_,
       std::move(createDataFileWriterFn),
       std::move(getDataFileBytesFn),
+      info.spillStats.get(),
       std::move(compactionOptions));
+}
+
+void PaimonDataSink::setMemoryReclaimers(
+    hive::WriterInfo* writerInfo,
+    io::IoStatistics* /*ioStats*/) {
+  // sortWrite() is true for primary-key tables, whose PaimonMergeTreeWriter
+  // buffers rows in the sort pool and sets the reclaimer of that pool. The
+  // writers of append-only tables buffer no rows to give back.
+  if (!sortWrite() ||
+      connectorQueryCtx_->connectorMemoryPool()->reclaimer() == nullptr) {
+    return;
+  }
+  writerInfo->writerPool->setReclaimer(exec::MemoryReclaimer::create());
 }
 
 std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
@@ -1423,9 +1440,9 @@ PaimonDataSink::createWriterOptions(size_t writerIndex) const {
   options->schema = fileType_;
   options->memoryPool = info.writerPool.get();
   options->nonReclaimableSection = info.nonReclaimableSectionHolder.get();
-  // Paimon writers give no memory back to the arbitrator yet, so their pools
-  // have no memory reclaimers, and a child of a pool may only have one if the
-  // pool does.
+  // The writers of data files give no memory back to the arbitrator yet, so
+  // they take no memory reclaimers. A child of a pool may only have one if the
+  // pool does, and the writer pools of append-only tables have none.
   options->memoryReclaimerFactory =
       []() -> std::unique_ptr<memory::MemoryReclaimer> { return nullptr; };
   // Paimon TIMESTAMP columns hold date-times without a time zone, which data

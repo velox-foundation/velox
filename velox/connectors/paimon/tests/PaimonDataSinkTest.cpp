@@ -40,8 +40,10 @@
 #include <gtest/gtest.h>
 #include <re2/re2.h>
 
+#include "velox/common/base/SpillConfig.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/File.h"
+#include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/connectors/ConnectorRegistry.h"
@@ -56,6 +58,7 @@
 #include "velox/connectors/paimon/PaimonType.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
+#include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -339,6 +342,50 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
 #endif
     ConnectorRegistry::global().erase(kPaimonConnectorId);
     HiveConnectorTestBase::TearDown();
+  }
+
+  // Rebuilds 'connectorQueryCtx_' with a spill config and with memory pools
+  // that the arbitrator can reclaim memory from, as a table writer that may
+  // spill has them.
+  void enableSpill() {
+    connectorQueryCtx_.reset();
+    connectorPool_.reset();
+    operatorPool_.reset();
+    root_.reset();
+    spillDirectory_ = common::testutil::TempDirectoryPath::create();
+    spillConfig_ = std::make_unique<common::SpillConfig>(
+        [path = spillDirectory_->getPath()]() -> const std::string& {
+          return path;
+        },
+        [](uint64_t /*bytes*/) {},
+        /*filePath=*/"",
+        /*maxFileSize=*/0,
+        /*writeBufferSize=*/0,
+        /*readBufferSize=*/1 << 20,
+        /*executor=*/nullptr,
+        /*minSpillableReservationPct=*/10,
+        /*spillableReservationGrowthPct=*/20,
+        /*startPartitionBit=*/0,
+        /*numPartitionBits=*/0,
+        /*maxSpillLevel=*/0,
+        /*maxSpillRunRows=*/0,
+        /*writerFlushThresholdSize=*/0,
+        /*compressionKind=*/"none",
+        /*numMaxMergeFiles=*/0);
+    root_ = memory::memoryManager()->addRootPool(
+        "PaimonDataSinkTest", 1L << 30, exec::MemoryReclaimer::create());
+    operatorPool_ = root_->addLeafChild("operator");
+    connectorPool_ =
+        root_->addAggregateChild("connector", exec::MemoryReclaimer::create());
+    connectorQueryCtx_ = ConnectorQueryCtx::Builder()
+                             .operatorPool(operatorPool_.get())
+                             .connectorPool(connectorPool_.get())
+                             .sessionProperties(sessionProperties_.get())
+                             .spillConfig(spillConfig_.get())
+                             .queryId("query.PaimonDataSinkTest")
+                             .taskId("task.PaimonDataSinkTest")
+                             .planNodeId("planNodeId.PaimonDataSinkTest")
+                             .build();
   }
 
   // Returns the columns of the table of the fixtures, which have decimals and
@@ -1307,6 +1354,9 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
   std::shared_ptr<memory::MemoryPool> root_;
   std::shared_ptr<memory::MemoryPool> operatorPool_;
   std::shared_ptr<memory::MemoryPool> connectorPool_;
+  // Set by enableSpill().
+  std::shared_ptr<common::testutil::TempDirectoryPath> spillDirectory_;
+  std::unique_ptr<common::SpillConfig> spillConfig_;
   std::unique_ptr<ConnectorQueryCtx> connectorQueryCtx_;
   std::shared_ptr<common::testutil::TempDirectoryPath> tableDirectory_;
 };
@@ -2836,6 +2886,167 @@ TEST_F(PaimonDataSinkTest, creationTimes) {
     EXPECT_LE(files[0].creationTimeMs, firstFileTimeMs);
     EXPECT_GT(files[1].creationTimeMs, firstFileTimeMs);
     EXPECT_LE(files[1].creationTimeMs, localTimeNowMs());
+  }
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyWriteBufferSpill) {
+  // With a spill config, a full write buffer spills to disk, as Paimon Java's
+  // spillable write buffer does, so the rows of all batches go to one data
+  // file at finish. A write buffer that does not spill goes to a data file
+  // before the next batch. One whose spill files take
+  // 'write-buffer-spill.max-disk-size' goes to data files the next time it is
+  // full, and the next buffer spills again.
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::vector<std::vector<std::string>> expectedNames;
+    std::vector<std::pair<int64_t, int64_t>> expectedSequenceNumbers;
+    bool expectSpill;
+
+    std::string debugString() const {
+      return fmt::format("options {}", fmt::join(options, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{}, {{"a", "b", "c", "d", "e"}}, {{0, 7}}, true},
+      {{{"write-buffer-spillable", "false"}},
+       {{"a", "b"}, {"a", "c"}, {"a", "d"}, {"a", "e"}},
+       {{0, 1}, {2, 3}, {4, 5}, {6, 7}},
+       false},
+      // The row of 'a' with sequence number 7 replaces the one with 4.
+      {{{"write-buffer-spill.max-disk-size", "1 b"}},
+       {{"a", "b", "c"}, {"a", "d", "e"}},
+       {{0, 3}, {5, 7}},
+       true},
+  };
+  enableSpill();
+  const auto tableType = primaryKeyTableType();
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto makeBatch = [&](const std::vector<std::string>& names) {
+    const auto numRows = static_cast<vector_size_t>(names.size());
+    return makeRowVector(
+        tableType->names(),
+        {
+            makeConstant<int64_t>(1, numRows),
+            makeFlatVector<std::string>(names),
+            makeNullConstant(TypeKind::BIGINT, numRows),
+            makeConstant<int32_t>(0, numRows),
+            makeNullConstant(TypeKind::DOUBLE, numRows),
+            makeNullConstant(TypeKind::VARCHAR, numRows),
+            makeConstant<std::string>("+I", numRows),
+        });
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    auto options = testData.options;
+    options.emplace("bucket", "1");
+    options.emplace("write-buffer-size", "1 b");
+    const auto handle = makeHandle({
+        .rowType = tableType,
+        .primaryKeys = {"name", "id"},
+        .options = options,
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    auto sink = connector_->createDataSink(
+        handle->rowType(),
+        handle,
+        connectorQueryCtx_.get(),
+        CommitStrategy::kNoCommit);
+    for (const auto& names : std::vector<std::vector<std::string>>{
+             {"b", "a"}, {"c", "a"}, {"a", "d"}, {"e", "a"}}) {
+      sink->appendData(makeBatch(names));
+    }
+    ASSERT_TRUE(sink->finish());
+    const auto fragments = sink->close();
+    // The sink reports the spill statistics once it is closed.
+    EXPECT_EQ(sink->stats().spillStats.spilledBytes > 0, testData.expectSpill);
+    const auto written = decode(handle, fragments);
+    ASSERT_EQ(written.messages.size(), 1);
+    EXPECT_EQ(
+        sequenceNumbers(written.messages[0]), testData.expectedSequenceNumbers);
+    const auto& files = written.messages[0].dataIncrement.newFiles;
+    ASSERT_EQ(files.size(), testData.expectedNames.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+      const auto fileRows = readDataFile(
+          written.paths.at(files[i].fileName),
+          dwio::common::FileFormat::PARQUET,
+          fileType,
+          fileFieldIds);
+      velox::test::assertEqualVectors(
+          makeFlatVector<std::string>(testData.expectedNames[i]),
+          fileRows->childAt("name"));
+    }
+  }
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyWriteBufferReclaim) {
+  // Memory reclaim spills the write buffer of a primary-key table if the
+  // buffer may spill, and the rows of all batches still go to one data file
+  // at finish.
+  const auto tableType = primaryKeyTableType();
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto makeBatch = [&](const std::vector<std::string>& names) {
+    const auto numRows = static_cast<vector_size_t>(names.size());
+    return makeRowVector(
+        tableType->names(),
+        {
+            makeConstant<int64_t>(1, numRows),
+            makeFlatVector<std::string>(names),
+            makeNullConstant(TypeKind::BIGINT, numRows),
+            makeConstant<int32_t>(0, numRows),
+            makeNullConstant(TypeKind::DOUBLE, numRows),
+            makeNullConstant(TypeKind::VARCHAR, numRows),
+            makeConstant<std::string>("+I", numRows),
+        });
+  };
+  for (const bool spillable : {true, false}) {
+    SCOPED_TRACE(fmt::format("spillable {}", spillable));
+    enableSpill();
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto handle = makeHandle({
+        .rowType = tableType,
+        .primaryKeys = {"name", "id"},
+        .options =
+            {{"bucket", "1"},
+             {"write-buffer-spillable", spillable ? "true" : "false"}},
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    auto sink = connector_->createDataSink(
+        handle->rowType(),
+        handle,
+        connectorQueryCtx_.get(),
+        CommitStrategy::kNoCommit);
+    sink->appendData(makeBatch({"b", "a"}));
+    sink->appendData(makeBatch({"c", "a"}));
+    {
+      const memory::ScopedMemoryArbitrationContext arbitrationContext(
+          root_.get());
+      memory::MemoryReclaimer::Stats reclaimStats;
+      EXPECT_EQ(root_->reclaim(1L << 30, 0, reclaimStats) > 0, spillable);
+    }
+    sink->appendData(makeBatch({"a", "d"}));
+    ASSERT_TRUE(sink->finish());
+    const auto fragments = sink->close();
+    EXPECT_EQ(sink->stats().spillStats.spilledBytes > 0, spillable);
+    const auto written = decode(handle, fragments);
+    ASSERT_EQ(written.messages.size(), 1);
+    EXPECT_THAT(
+        sequenceNumbers(written.messages[0]),
+        testing::ElementsAre(std::pair<int64_t, int64_t>{0, 5}));
+    const auto& files = written.messages[0].dataIncrement.newFiles;
+    ASSERT_EQ(files.size(), 1);
+    const auto fileRows = readDataFile(
+        written.paths.at(files[0].fileName),
+        dwio::common::FileFormat::PARQUET,
+        fileType,
+        fileFieldIds);
+    velox::test::assertEqualVectors(
+        makeFlatVector<std::string>({"a", "b", "c", "d"}),
+        fileRows->childAt("name"));
   }
 }
 

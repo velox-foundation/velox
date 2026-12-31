@@ -480,6 +480,14 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
     primaryKeyOptions.writeBufferSize = PaimonTableOptions::parseMemorySize(
         PaimonTableOptions::kWriteBufferSize, *sizeOpts);
   }
+  primaryKeyOptions.writeBufferSpillable =
+      booleanOption(options, PaimonTableOptions::kWriteBufferSpillable, true);
+  if (const auto* size = findOption(
+          options, PaimonTableOptions::kWriteBufferSpillMaxDiskSize)) {
+    primaryKeyOptions.writeBufferMaxDiskSize =
+        PaimonTableOptions::parseMemorySize(
+            PaimonTableOptions::kWriteBufferSpillMaxDiskSize, *size);
+  }
   primaryKeyOptions.compaction = parseCompaction(options);
   return primaryKeyOptions;
 }

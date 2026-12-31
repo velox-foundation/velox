@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -229,14 +230,24 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       bool thinMode{false};
 
       /// The 'write-buffer-size' option: the bytes of rows that a writer
-      /// buffers before it merges them and writes them to data files. The
-      /// rows of a key in the buffer merge into one row, whose row kind the
-      /// merge engine gives, e.g. a deduplicate table keeps the last row with
-      /// its row kind. A merged DELETE row stays in the data file, to delete
-      /// the rows of its key in older files when readers merge the files.
-      /// The rows of a key in different flushes of the buffer stay in
-      /// different files.
+      /// buffers before it spills them to disk, or merges them and writes them
+      /// to data files. The rows of a key in the buffer merge into one row,
+      /// whose row kind the merge engine gives, e.g. a deduplicate table keeps
+      /// the last row with its row kind. A merged DELETE row stays in the data
+      /// file, to delete the rows of its key in older files when readers merge
+      /// the files. The rows of a key in different flushes of the buffer stay
+      /// in different files.
       int64_t writeBufferSize{int64_t{256} << 20};
+
+      /// The 'write-buffer-spillable' option: whether a writer whose query
+      /// may spill spills its buffered rows to disk, when they reach
+      /// 'writeBufferSize' or memory is reclaimed from them.
+      bool writeBufferSpillable{true};
+
+      /// The 'write-buffer-spill.max-disk-size' option: the bytes of spill
+      /// files of the buffered rows at which a writer merges them and writes
+      /// them to data files the next time they reach 'writeBufferSize'.
+      int64_t writeBufferMaxDiskSize{std::numeric_limits<int64_t>::max()};
 
       /// Stats mode of each column of 'keys', in order, as Paimon Java's
       /// StatsCollectorFactories picks them for the key statistics of a data

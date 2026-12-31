@@ -258,6 +258,14 @@ class PaimonTableOptions {
   static constexpr const char* kClusteringIncremental =
       "clustering.incremental";
 
+  /// Whether the write buffer of a primary-key table spills to disk. True
+  /// unless set.
+  static constexpr const char* kWriteBufferSpillable = "write-buffer-spillable";
+
+  /// Largest size of the spill files of the write buffer, a memory size.
+  static constexpr const char* kWriteBufferSpillMaxDiskSize =
+      "write-buffer-spill.max-disk-size";
+
   /// Number of files of a bucket of an append-only table that a compaction
   /// rewrites.
   static constexpr const char* kCompactionMinFileNum =

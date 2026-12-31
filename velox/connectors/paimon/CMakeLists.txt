@@ -355,6 +355,7 @@ velox_link_libraries(
   velox_time
   velox_functions_utf8_utils
   velox_exec
+  velox_exec_spill_stats
   Boost::headers
 )
 
