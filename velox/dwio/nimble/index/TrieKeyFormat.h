@@ -67,12 +67,19 @@ namespace facebook::nimble::index {
 /// values[N] concatenates every run of level N, so a level takes one encoding
 /// header however many runs it has. Readers validate the child offsets but
 /// trust each run of values to ascend, as the writer enforces key order.
+///
+/// A string level, whose physicalWidth is kStringLevelWidth, holds a VARCHAR or
+/// VARBINARY key column. Its values are a String sequence, and the strings of
+/// each run ascend bytewise. The strings of the whole level need not: the runs
+/// ["b"] and ["a", "c"] of two parents make the values ["b", "a", "c"].
 class TrieKeyFormat final {
  public:
   TrieKeyFormat() = delete;
 
   /// Identifies the serialized format version within a trie chunk.
   static constexpr uint8_t kVersion{1};
+  /// Marks a string level in physicalWidth.
+  static constexpr uint8_t kStringLevelWidth{0};
   /// Locates rowCount after the version and level-count fields.
   static constexpr uint32_t kRowCountOffset{2 * sizeof(uint8_t)};
   /// Includes the two one-byte fields and the uint32 row count.
@@ -81,6 +88,11 @@ class TrieKeyFormat final {
   /// Returns whether a level can store values with the specified byte width.
   static constexpr bool isSupportedKeyValueBytes(uint8_t bytes) {
     return bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8;
+  }
+
+  /// Returns whether a level of physical width 'width' is a string level.
+  static constexpr bool isStringLevel(uint8_t width) {
+    return width == kStringLevelWidth;
   }
 
   /// Returns the value that a level stores for 'value', a key column value. A

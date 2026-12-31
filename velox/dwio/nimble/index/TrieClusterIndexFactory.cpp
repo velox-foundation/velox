@@ -15,9 +15,6 @@
  */
 #include "velox/dwio/nimble/index/TrieClusterIndexFactory.h"
 
-#include <algorithm>
-#include <array>
-#include <bit>
 #include <limits>
 
 #include "folly/lang/Bits.h"
@@ -28,12 +25,15 @@
 #include "velox/dwio/nimble/index/TrieClusterIndex.h"
 #include "velox/dwio/nimble/index/TrieClusterIndexWriter.h"
 #include "velox/dwio/nimble/index/TrieKeyFormat.h"
+#include "velox/serializers/KeyString.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DecodedVector.h"
 
 namespace facebook::nimble::index {
 
 namespace {
+
+using velox::serializer::KeyString;
 
 // Returns the value of the level of the key column value at 'row' of 'values',
 // a column of 'kind', which the writer of the index stores.
@@ -279,10 +279,44 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
   velox::BufferPtr levels_;
 };
 
+// Calls 'function' with the unsigned integer type of an integral level 'width'
+// bytes wide, and returns what it returns.
+template <typename Function>
+auto dispatchLevelType(uint8_t width, Function&& function) {
+  switch (width) {
+    case sizeof(uint8_t):
+      return function.template operator()<uint8_t>();
+    case sizeof(uint16_t):
+      return function.template operator()<uint16_t>();
+    case sizeof(uint32_t):
+      return function.template operator()<uint32_t>();
+    case sizeof(uint64_t):
+      return function.template operator()<uint64_t>();
+    default:
+      NIMBLE_UNREACHABLE("Unsupported trie key level width: {}", width);
+  }
+}
+
+// Writes 'value', the value of an integral level 'width' bytes wide, to 'key'
+// big-endian, and returns the position after it.
+char* writeIntegralLevel(uint64_t value, uint8_t width, char* key) {
+  dispatchLevelType(width, [&]<typename T>() {
+    folly::storeUnaligned<T>(key, folly::Endian::big(static_cast<T>(value)));
+  });
+  return key + width;
+}
+
+// Returns the value of an integral level from the 'width' big-endian bytes at
+// 'key'.
+uint64_t readIntegralLevel(const char* key, uint8_t width) {
+  return dispatchLevelType(width, [&]<typename T>() -> uint64_t {
+    return folly::Endian::big(folly::loadUnaligned<T>(key));
+  });
+}
+
 // Nimble's key encoding: for each level, a zero null indicator and the value
-// big-endian, which sorts bytewise. It takes only complete keys. The class is
-// final, so the compiler resolves its own calls of keySize() and encodeKey()
-// without a virtual dispatch, which encodeKeys() relies on for each row.
+// big-endian, which sorts bytewise. A string level holds its string as
+// KeyString encodes it. It takes only complete keys.
 class NimbleTrieKeyCodec final : public TrieKeyCodec {
  public:
   size_t keySize(std::span<const uint8_t> levelWidths) const override {
@@ -300,27 +334,7 @@ class NimbleTrieKeyCodec final : public TrieKeyCodec {
     NIMBLE_CHECK_EQ(levels.size(), levelWidths.size());
     for (size_t level = 0; level < levels.size(); ++level) {
       *key++ = '\0';
-      const auto value = levels[level];
-      switch (levelWidths[level]) {
-        case sizeof(uint8_t):
-          *key = static_cast<char>(value);
-          break;
-        case sizeof(uint16_t):
-          folly::storeUnaligned<uint16_t>(
-              key, folly::Endian::big(static_cast<uint16_t>(value)));
-          break;
-        case sizeof(uint32_t):
-          folly::storeUnaligned<uint32_t>(
-              key, folly::Endian::big(static_cast<uint32_t>(value)));
-          break;
-        case sizeof(uint64_t):
-          folly::storeUnaligned<uint64_t>(key, folly::Endian::big(value));
-          break;
-        default:
-          NIMBLE_UNREACHABLE(
-              "Unsupported trie key level width: {}", levelWidths[level]);
-      }
-      key += levelWidths[level];
+      key = writeIntegralLevel(levels[level], levelWidths[level], key);
     }
   }
 
@@ -332,9 +346,21 @@ class NimbleTrieKeyCodec final : public TrieKeyCodec {
     NIMBLE_CHECK_GT(numLevels, 0);
     NIMBLE_CHECK_EQ(levels.size() % numLevels, 0);
     const auto size = keySize(levelWidths);
-    for (size_t offset = 0; offset < levels.size(); offset += numLevels) {
-      encodeKey(levels.subspan(offset, numLevels), levelWidths, keys);
-      keys += size;
+    // Writes a level of every key before the next level, so that the width of
+    // the level is looked up once and not once per key.
+    for (size_t level = 0; level < numLevels; ++level) {
+      const auto width = levelWidths[level];
+      dispatchLevelType(width, [&]<typename T>() {
+        auto* key = keys;
+        for (size_t offset = level; offset < levels.size();
+             offset += numLevels) {
+          *key = '\0';
+          folly::storeUnaligned<T>(
+              key + 1, folly::Endian::big(static_cast<T>(levels[offset])));
+          key += size;
+        }
+      });
+      keys += 1 + width;
     }
   }
 
@@ -354,15 +380,81 @@ class NimbleTrieKeyCodec final : public TrieKeyCodec {
           0,
           "TrieKeyReader requires non-null encoded key components.");
       const auto width = levelWidths[level];
-      std::array<char, sizeof(uint64_t)> encodedBytes{};
-      std::copy_n(
-          target.begin() +
-              static_cast<std::string_view::difference_type>(offset + 1),
-          width,
-          encodedBytes.end() - width);
-      levels[level] = folly::Endian::big(std::bit_cast<uint64_t>(encodedBytes));
+      levels[level] = readIntegralLevel(target.data() + offset + 1, width);
       offset += 1 + width;
     }
+    return false;
+  }
+
+  size_t keySize(
+      std::span<const uint64_t> /*levels*/,
+      std::span<const std::string_view> strings,
+      std::span<const uint8_t> levelWidths) const override {
+    NIMBLE_CHECK_EQ(strings.size(), levelWidths.size());
+    size_t bytes{0};
+    for (size_t level = 0; level < levelWidths.size(); ++level) {
+      const auto width = levelWidths[level];
+      bytes += 1 +
+          (TrieKeyFormat::isStringLevel(width)
+               ? KeyString::encodedSize(strings[level])
+               : width);
+    }
+    return bytes;
+  }
+
+  void encodeKey(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const uint8_t> levelWidths,
+      char* key) const override {
+    NIMBLE_CHECK_EQ(levels.size(), levelWidths.size());
+    NIMBLE_CHECK_EQ(strings.size(), levelWidths.size());
+    for (size_t level = 0; level < levels.size(); ++level) {
+      *key++ = '\0';
+      const auto width = levelWidths[level];
+      key = TrieKeyFormat::isStringLevel(width)
+          ? KeyString::encode(strings[level], /*descending=*/false, key)
+          : writeIntegralLevel(levels[level], width, key);
+    }
+  }
+
+  bool parseKey(
+      std::string_view target,
+      std::span<const uint8_t> levelWidths,
+      velox::memory::MemoryPool* pool,
+      std::span<uint64_t> levels,
+      std::span<std::string_view> strings,
+      velox::BufferPtr& buffer) const override {
+    NIMBLE_CHECK_EQ(levels.size(), levelWidths.size());
+    NIMBLE_CHECK_EQ(strings.size(), levelWidths.size());
+    size_t offset{0};
+    for (size_t level = 0; level < levelWidths.size(); ++level) {
+      NIMBLE_CHECK_LT(
+          offset,
+          target.size(),
+          "TrieKeyReader requires a complete encoded key.");
+      NIMBLE_CHECK_EQ(
+          target[offset],
+          0,
+          "TrieKeyReader requires non-null encoded key components.");
+      ++offset;
+      const auto width = levelWidths[level];
+      if (TrieKeyFormat::isStringLevel(width)) {
+        strings[level] = KeyString::decode(
+            target, /*descending=*/false, pool, offset, buffer);
+        continue;
+      }
+      NIMBLE_CHECK_LE(
+          offset + width,
+          target.size(),
+          "TrieKeyReader requires a complete encoded key.");
+      levels[level] = readIntegralLevel(target.data() + offset, width);
+      offset += width;
+    }
+    NIMBLE_CHECK_EQ(
+        offset,
+        target.size(),
+        "TrieKeyReader requires a complete encoded key.");
     return false;
   }
 };
@@ -395,6 +487,40 @@ void TrieKeyCodec::encodeKeys(
     encodeKey(levels.subspan(offset, numLevels), levelWidths, keys);
     keys += size;
   }
+}
+
+size_t TrieKeyCodec::keySize(
+    std::span<const uint64_t> /*levels*/,
+    std::span<const std::string_view> /*strings*/,
+    std::span<const uint8_t> /*levelWidths*/) const {
+  NIMBLE_NOT_IMPLEMENTED("Trie key codec does not support string levels.");
+}
+
+void TrieKeyCodec::encodeKey(
+    std::span<const uint64_t> /*levels*/,
+    std::span<const std::string_view> /*strings*/,
+    std::span<const uint8_t> /*levelWidths*/,
+    char* /*key*/) const {
+  NIMBLE_NOT_IMPLEMENTED("Trie key codec does not support string levels.");
+}
+
+std::string TrieKeyCodec::encodeKey(
+    std::span<const uint64_t> levels,
+    std::span<const std::string_view> strings,
+    std::span<const uint8_t> levelWidths) const {
+  std::string key(keySize(levels, strings, levelWidths), '\0');
+  encodeKey(levels, strings, levelWidths, key.data());
+  return key;
+}
+
+bool TrieKeyCodec::parseKey(
+    std::string_view /*target*/,
+    std::span<const uint8_t> /*levelWidths*/,
+    velox::memory::MemoryPool* /*pool*/,
+    std::span<uint64_t> /*levels*/,
+    std::span<std::string_view> /*strings*/,
+    velox::BufferPtr& /*buffer*/) const {
+  NIMBLE_NOT_IMPLEMENTED("Trie key codec does not support string levels.");
 }
 
 TrieClusterIndexFactory::TrieClusterIndexFactory()
