@@ -109,8 +109,8 @@ class TrieKeyReader final : public KeyReader {
   EncodingType testingValuesEncodingType(uint32_t level) const;
 
  private:
-  // Reads the byte width of each level.
-  void readLevelWidths(const char*& position, const char* end);
+  // Reads the type of each level.
+  void readLevelTypes(const char*& position, const char* end);
 
   // Reads the sequences in serialized order: level-0 values, then per level
   // the child offsets above it and its values, then leaf row offsets when keys
@@ -194,9 +194,8 @@ class TrieKeyReader final : public KeyReader {
   uint32_t rowCount_{0};
   // Number of key columns and trie levels.
   uint32_t numLevels_{0};
-  // The byte width of each level, or TrieKeyFormat::kStringLevelWidth for a
-  // string level.
-  std::vector<uint8_t> levelWidths_;
+  // The type of each level.
+  std::vector<TrieKeyFormat::LevelType> levelTypes_;
   // Whether a level holds strings, which makes the size of a key vary.
   bool hasStringLevels_{false};
   // Maps each value to its child range. The leaf level maps complete keys to

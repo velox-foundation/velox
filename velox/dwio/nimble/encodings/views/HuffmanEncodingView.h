@@ -240,8 +240,16 @@ class HuffmanEncodingView final : public TypedEncodingView<T> {
   // reads each, for the last one whose value is below 'value', then decodes
   // the range once in order from there, or from 'begin', up to the first value
   // at least 'value' or the next checkpoint.
-  uint32_t typedLowerBound(uint32_t begin, uint32_t end, T value, T& found)
-      const final {
+  uint32_t typedLowerBound(
+      uint32_t begin,
+      uint32_t end,
+      T value,
+      bool descending,
+      T& found) const final {
+    if (descending) {
+      return TypedEncodingView<T>::typedLowerBound(
+          begin, end, value, descending, found);
+    }
     const uint32_t stride = viewCheckpointStride_;
     // Checkpoints in (begin, end): [firstCheckpoint, endCheckpoint).
     const uint32_t firstCheckpoint = begin / stride + 1;

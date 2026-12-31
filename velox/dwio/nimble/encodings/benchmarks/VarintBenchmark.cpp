@@ -197,7 +197,11 @@ template <typename T>
             const auto& probe = (*probes)[i % kNumProbes];
             T found{};
             folly::doNotOptimizeAway(view->view->lowerBound(
-                probe.begin, probe.begin + rangeRows, probe.value, found));
+                probe.begin,
+                probe.begin + rangeRows,
+                probe.value,
+                /*descending=*/false,
+                found));
             folly::doNotOptimizeAway(found);
           }
           return iterations;

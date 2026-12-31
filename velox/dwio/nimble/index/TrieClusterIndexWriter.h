@@ -23,7 +23,7 @@ namespace facebook::nimble::index {
 struct ClusterIndexConfig;
 
 /// Writes a cluster index backed by trie key chunks, whose levels hold integral
-/// key columns and ascending VARCHAR and VARBINARY key columns.
+/// key columns and VARCHAR and VARBINARY key columns, in either order.
 class TrieClusterIndexWriter final : public ClusterIndexWriterBase {
  public:
   /// Creates the writer. 'keyCodec' writes the keys that bound the partitions

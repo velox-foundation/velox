@@ -26,6 +26,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -56,15 +57,55 @@ namespace {
 
 constexpr uint32_t kPackedKeyColumnBytes{1 + sizeof(uint64_t)};
 
-TEST(TrieKeyFormatTest, supportedKeyValueBytes) {
-  for (const uint8_t bytes : {uint8_t{1}, uint8_t{2}, uint8_t{4}, uint8_t{8}}) {
-    SCOPED_TRACE(static_cast<uint32_t>(bytes));
-    EXPECT_TRUE(TrieKeyFormat::isSupportedKeyValueBytes(bytes));
+// The bytes that chunks store for the types of their levels must not change.
+TEST(TrieKeyFormatTest, levelTypes) {
+  using LevelType = TrieKeyFormat::LevelType;
+  const std::map<uint8_t, LevelType> levelTypes{
+      {0, LevelType::kAscendingString},
+      {0x80, LevelType::kDescendingString},
+      {1, LevelType::kUint8},
+      {2, LevelType::kUint16},
+      {4, LevelType::kUint32},
+      {8, LevelType::kUint64},
+  };
+  for (uint32_t value = 0; value <= std::numeric_limits<uint8_t>::max();
+       ++value) {
+    SCOPED_TRACE(value);
+    const auto it = levelTypes.find(static_cast<uint8_t>(value));
+    EXPECT_EQ(
+        TrieKeyFormat::toLevelType(static_cast<uint8_t>(value)),
+        it == levelTypes.end() ? std::nullopt : std::optional{it->second});
   }
-  for (const uint8_t bytes :
-       {uint8_t{0}, uint8_t{3}, uint8_t{5}, uint8_t{16}}) {
-    SCOPED_TRACE(static_cast<uint32_t>(bytes));
-    EXPECT_FALSE(TrieKeyFormat::isSupportedKeyValueBytes(bytes));
+
+  struct TestParam {
+    velox::TypeKind kind;
+    std::optional<LevelType> ascending;
+    std::optional<LevelType> descending;
+  };
+  for (const auto& testData : std::vector<TestParam>{
+           {velox::TypeKind::BOOLEAN, LevelType::kUint8, LevelType::kUint8},
+           {velox::TypeKind::TINYINT, LevelType::kUint8, LevelType::kUint8},
+           {velox::TypeKind::SMALLINT, LevelType::kUint16, LevelType::kUint16},
+           {velox::TypeKind::INTEGER, LevelType::kUint32, LevelType::kUint32},
+           {velox::TypeKind::BIGINT, LevelType::kUint64, LevelType::kUint64},
+           {velox::TypeKind::VARCHAR,
+            LevelType::kAscendingString,
+            LevelType::kDescendingString},
+           {velox::TypeKind::VARBINARY,
+            LevelType::kAscendingString,
+            LevelType::kDescendingString},
+           {velox::TypeKind::DOUBLE, std::nullopt, std::nullopt},
+           {velox::TypeKind::HUGEINT, std::nullopt, std::nullopt},
+           {velox::TypeKind::TIMESTAMP, std::nullopt, std::nullopt},
+           {velox::TypeKind::ARRAY, std::nullopt, std::nullopt},
+       }) {
+    SCOPED_TRACE(fmt::format("kind {}", testData.kind));
+    EXPECT_EQ(
+        TrieKeyFormat::levelTypeOf(testData.kind, /*ascending=*/true),
+        testData.ascending);
+    EXPECT_EQ(
+        TrieKeyFormat::levelTypeOf(testData.kind, /*ascending=*/false),
+        testData.descending);
   }
 }
 
@@ -95,20 +136,23 @@ void setUint32(std::string& data, size_t offset, uint32_t value) {
 // longer one lands past the keys of its leading bytes.
 class RawKeyCodec final : public TrieKeyCodec {
  public:
-  size_t keySize(std::span<const uint8_t> levelWidths) const override {
+  size_t keySize(
+      std::span<const TrieKeyFormat::LevelType> levelTypes) const override {
     size_t bytes{0};
-    for (const auto width : levelWidths) {
-      bytes += width;
+    for (const auto type : levelTypes) {
+      bytes += TrieKeyFormat::integerBytes(type);
     }
     return bytes;
   }
 
   void encodeKey(
       std::span<const uint64_t> levels,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       char* key) const override {
     for (size_t level = 0; level < levels.size(); ++level) {
-      for (int byte = levelWidths[level] - 1; byte >= 0; --byte) {
+      for (int byte = TrieKeyFormat::integerBytes(levelTypes[level]) - 1;
+           byte >= 0;
+           --byte) {
         *key++ = static_cast<char>(levels[level] >> (8 * byte));
       }
     }
@@ -116,19 +160,20 @@ class RawKeyCodec final : public TrieKeyCodec {
 
   bool parseKey(
       std::string_view target,
-      std::span<const uint8_t> levelWidths,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
       std::span<uint64_t> levels) const override {
-    const auto keyBytes = keySize(levelWidths);
+    const auto keyBytes = keySize(levelTypes);
     std::string key{target.substr(0, keyBytes)};
     key.resize(keyBytes, '\0');
     size_t offset{0};
-    for (size_t level = 0; level < levelWidths.size(); ++level) {
+    for (size_t level = 0; level < levelTypes.size(); ++level) {
+      const auto width = TrieKeyFormat::integerBytes(levelTypes[level]);
       uint64_t value{0};
-      for (size_t byte = 0; byte < levelWidths[level]; ++byte) {
+      for (size_t byte = 0; byte < width; ++byte) {
         value = (value << 8) | static_cast<uint8_t>(key[offset + byte]);
       }
       levels[level] = value;
-      offset += levelWidths[level];
+      offset += width;
     }
     return target.size() > keyBytes;
   }
@@ -603,10 +648,11 @@ class TrieKeyReaderTest : public testing::Test {
   }
 
   // Returns 'numRows' rows of 'type' that draw each string from 'strings' and
-  // each integer from a few small values, sorted ascending by every column,
-  // strings bytewise.
+  // each integer from a few small values, sorted by every column in its order
+  // of 'sortOrders', strings bytewise.
   static std::vector<MixedRow> sortedMixedRows(
       const velox::RowTypePtr& type,
+      const std::vector<SortOrder>& sortOrders,
       const std::vector<std::string>& strings,
       uint32_t numRows,
       std::mt19937& rng) {
@@ -632,7 +678,7 @@ class TrieKeyReaderTest : public testing::Test {
                    ? -1
                    : (lhs.ints[column] > rhs.ints[column] ? 1 : 0));
         if (comparison != 0) {
-          return comparison < 0;
+          return sortOrders[column].ascending ? comparison < 0 : comparison > 0;
         }
       }
       return false;
@@ -656,6 +702,8 @@ class TrieKeyReaderTest : public testing::Test {
 // {6, 7}, so three distinct keys.
 class TrieKeyReaderChunkTest : public TrieKeyReaderTest {
  protected:
+  using LevelType = TrieKeyFormat::LevelType;
+
   void SetUp() override {
     TrieKeyReaderTest::SetUp();
     values0_ = encodeTrivial<uint64_t>({1, 2});
@@ -692,15 +740,16 @@ class TrieKeyReaderChunkTest : public TrieKeyReaderTest {
         buffer)};
   }
 
-  // Assembles a two-level chunk with 'levelCounts' values per level of
-  // 'levelWidths' from encoded sequences. The levels are BIGINT by default.
+  // Assembles a two-level chunk with 'levelCounts' values per level, whose
+  // types are 'levelTypes', from encoded sequences. The levels are BIGINT by
+  // default.
   static std::string makeChunk(
       uint32_t rowCount,
       const std::vector<std::string>& sequences,
       std::array<uint32_t, 2> levelCounts = {2, 3},
-      std::array<uint8_t, 2> levelWidths = {
-          sizeof(uint64_t),
-          sizeof(uint64_t)}) {
+      std::array<LevelType, 2> levelTypes = {
+          LevelType::kUint64,
+          LevelType::kUint64}) {
     size_t size{
         TrieKeyFormat::kHeaderSize +
         levelCounts.size() * (sizeof(uint8_t) + sizeof(uint32_t))};
@@ -712,8 +761,8 @@ class TrieKeyReaderChunkTest : public TrieKeyReaderTest {
     encoding::write<uint8_t>(TrieKeyFormat::kVersion, position);
     encoding::write<uint8_t>(levelCounts.size(), position);
     encoding::writeUint32(rowCount, position);
-    for (const auto width : levelWidths) {
-      encoding::write<uint8_t>(width, position);
+    for (const auto type : levelTypes) {
+      encoding::write<uint8_t>(static_cast<uint8_t>(type), position);
     }
     for (const auto count : levelCounts) {
       encoding::writeUint32(count, position);
@@ -724,14 +773,17 @@ class TrieKeyReaderChunkTest : public TrieKeyReaderTest {
     return data;
   }
 
-  // Assembles a chunk whose string level 0 holds 'strings', and whose BIGINT
-  // level 1 holds values1_ under the parents as childOffsets_ does.
-  std::string makeStringChunk(const std::string& strings) const {
+  // Assembles a chunk whose string level 0, of 'levelType', holds 'strings',
+  // and whose BIGINT level 1 holds values1_ under the parents as childOffsets_
+  // does.
+  std::string makeStringChunk(
+      const std::string& strings,
+      LevelType levelType = LevelType::kAscendingString) const {
     return makeChunk(
         3,
         {strings, childOffsets_, values1_},
         {2, 3},
-        {TrieKeyFormat::kStringLevelWidth, sizeof(uint64_t)});
+        {levelType, LevelType::kUint64});
   }
 
   // Returns Nimble's key of the string 'value' and the BIGINT level 'level'.
@@ -778,6 +830,17 @@ class TrieKeyReaderChunkTest : public TrieKeyReaderTest {
         EXPECT_TRUE(range.empty());
       }
     }
+  }
+
+  // Returns Nimble's key of the descending string 'value', which holds no 00
+  // or 01 byte: the bytes of the string and its terminator are inverted.
+  static std::string makeDescendingStringKey(std::string_view value) {
+    std::string key{'\0'};
+    for (const char byte : value) {
+      key.push_back(static_cast<char>(~byte));
+    }
+    key.push_back('\xff');
+    return key;
   }
 
   std::string values0_;
@@ -1015,12 +1078,14 @@ TEST_F(TrieKeyReaderTest, readsEveryWidthAndSortOrder) {
 }
 
 // A string level reads and seeks the keys of the flat index key encoder
-// wherever it lies among the levels. Its strings repeat under several parents
-// and include the empty string, strings that hold the escaped bytes 00 and 01,
+// wherever it lies among the levels, ascending or descending, among integral
+// levels of either order. Its strings repeat under several parents and
+// include the empty string, strings that hold the bytes 00, 01 and FF,
 // prefixes of each other and strings longer than a StringView holds inline.
 // Seeks of strings that no row holds start where the string would be: before,
 // between and after the strings of the chunk, at a prefix, at a string
-// followed by a zero byte, and at a string that only other parents hold.
+// followed by a zero byte, and at a string that only other parents hold. Seeks
+// of a key followed by a byte start right after the key.
 TEST_F(TrieKeyReaderTest, readsStringLevels) {
   using namespace std::string_literals;
   const std::vector<std::string> strings{
@@ -1035,7 +1100,8 @@ TEST_F(TrieKeyReaderTest, readsStringLevels) {
       "abc"s,
       "a string longer than twelve bytes"s,
       "zz"s,
-      "\xff"s};
+      "\xff"s,
+      "\xff\0"s};
   // Strings that only seek targets hold.
   const std::vector<std::string> absentStrings{
       "\0\0"s, "0"s, "ab\0"s, "abd"s, "b"s, "a string"s, "\xff\xff"s};
@@ -1078,52 +1144,77 @@ TEST_F(TrieKeyReaderTest, readsStringLevels) {
        1,
        0},
   };
+  // The sort order of the first column, and whether the others alternate.
+  struct Orders {
+    bool firstAscending;
+    bool alternate;
+  };
   std::mt19937 rng{7};
   for (const auto& testData : testSettings) {
-    SCOPED_TRACE(testData.debugString());
-    auto rowStrings = strings;
-    for (uint32_t i = 0; i < testData.numExtraStrings; ++i) {
-      rowStrings.push_back(fmt::format("key{:03}", i));
-    }
-    const auto& type = testData.type;
-    const auto rows = sortedMixedRows(type, rowStrings, testData.numRows, rng);
-    const auto input = makeMixedRows(type, rows);
-    const std::vector<SortOrder> sortOrders(
-        type->size(), SortOrder{.ascending = true});
-    const auto expected = flatKeys(input, sortOrders);
-
-    // Seek targets: sampled rows with one column replaced by each string, or
-    // by integers present and absent.
-    auto probeStrings = rowStrings;
-    probeStrings.insert(
-        probeStrings.end(), absentStrings.begin(), absentStrings.end());
-    std::vector<MixedRow> probes;
-    const auto stride = std::max<size_t>(1, rows.size() / 20);
-    for (size_t row = 0; row < rows.size(); row += stride) {
+    for (const auto& orders :
+         {Orders{true, false},
+          Orders{false, false},
+          Orders{true, true},
+          Orders{false, true}}) {
+      const auto& type = testData.type;
+      std::vector<SortOrder> sortOrders;
+      // 'A' for each ascending column and 'D' for each descending one.
+      std::string orderNames;
       for (uint32_t column = 0; column < type->size(); ++column) {
-        const auto& columnType = type->childAt(column);
-        if (!columnType->isVarchar() && !columnType->isVarbinary()) {
-          for (const int64_t value : {-4, 0, 2, 101}) {
-            probes.push_back(rows[row]);
-            probes.back().ints[column] = value;
+        const bool ascending =
+            orders.firstAscending != (orders.alternate && column % 2 == 1);
+        sortOrders.push_back(SortOrder{.ascending = ascending});
+        orderNames.push_back(ascending ? 'A' : 'D');
+      }
+      SCOPED_TRACE(
+          fmt::format("{}, orders {}", testData.debugString(), orderNames));
+      auto rowStrings = strings;
+      for (uint32_t i = 0; i < testData.numExtraStrings; ++i) {
+        rowStrings.push_back(fmt::format("key{:03}", i));
+      }
+      const auto rows =
+          sortedMixedRows(type, sortOrders, rowStrings, testData.numRows, rng);
+      const auto input = makeMixedRows(type, rows);
+      const auto expected = flatKeys(input, sortOrders);
+
+      // Seek targets: sampled rows with one column replaced by each string,
+      // or by integers present and absent.
+      auto probeStrings = rowStrings;
+      probeStrings.insert(
+          probeStrings.end(), absentStrings.begin(), absentStrings.end());
+      std::vector<MixedRow> probes;
+      const auto stride = std::max<size_t>(1, rows.size() / 20);
+      for (size_t row = 0; row < rows.size(); row += stride) {
+        for (uint32_t column = 0; column < type->size(); ++column) {
+          const auto& columnType = type->childAt(column);
+          if (!columnType->isVarchar() && !columnType->isVarbinary()) {
+            for (const int64_t value : {-4, 0, 2, 101}) {
+              probes.push_back(rows[row]);
+              probes.back().ints[column] = value;
+            }
+            continue;
           }
-          continue;
-        }
-        for (const auto& probeString : probeStrings) {
-          probes.push_back(rows[row]);
-          probes.back().strings[column] = probeString;
+          for (const auto& probeString : probeStrings) {
+            probes.push_back(rows[row]);
+            probes.back().strings[column] = probeString;
+          }
         }
       }
-    }
-    const auto probeKeys = flatKeys(makeMixedRows(type, probes), sortOrders);
+      auto probeKeys = flatKeys(makeMixedRows(type, probes), sortOrders);
 
-    for (const bool cacheEncodingViews : {false, true}) {
-      SCOPED_TRACE(fmt::format("cacheEncodingViews {}", cacheEncodingViews));
-      cacheEncodingViews_ = cacheEncodingViews;
-      const auto index = buildInput(input, sortOrders, /*readFactors=*/{});
-      checkRowReads(*index, expected);
-      for (const auto& probeKey : probeKeys) {
-        checkSeeks(*index, expected, probeKey);
+      // Targets right after the keys of the rows and of the probes.
+      for (size_t i = 0, numKeys = probeKeys.size(); i < numKeys; ++i) {
+        probeKeys.push_back(probeKeys[i] + (i % 2 == 0 ? '\0' : '\x01'));
+      }
+
+      for (const bool cacheEncodingViews : {false, true}) {
+        SCOPED_TRACE(fmt::format("cacheEncodingViews {}", cacheEncodingViews));
+        cacheEncodingViews_ = cacheEncodingViews;
+        const auto index = buildInput(input, sortOrders, /*readFactors=*/{});
+        checkRowReads(*index, expected);
+        for (const auto& probeKey : probeKeys) {
+          checkSeeks(*index, expected, probeKey);
+        }
       }
     }
   }
@@ -1179,13 +1270,24 @@ TEST_F(TrieKeyReaderTest, selectsStringLevelEncodings) {
   }
 }
 
-TEST_F(TrieKeyReaderTest, rejectsDescendingStringLevels) {
+// The chunk stores the type of each level, which tells an ascending string
+// column from a descending one.
+TEST_F(TrieKeyReaderTest, storesLevelTypes) {
   velox::test::VectorMaker vectorMaker{pool_.get()};
   const auto input = vectorMaker.rowVector(
-      {"s"}, {vectorMaker.flatVector<std::string>({"b", "a"})});
-  NIMBLE_ASSERT_USER_THROW(
-      buildInput(input, {SortOrder{.ascending = false}}, {}),
-      "Trie key string column must be ascending: 's'.");
+      {"i", "s", "t"},
+      {vectorMaker.flatVector<int64_t>({2, 1}),
+       vectorMaker.flatVector<std::string>({"b", "a"}),
+       vectorMaker.flatVector<std::string>({"a", "b"})});
+  buildInput(
+      input,
+      {SortOrder{.ascending = false},
+       SortOrder{.ascending = false},
+       SortOrder{.ascending = true}},
+      /*readFactors=*/{});
+  EXPECT_EQ(
+      built_.substr(TrieKeyFormat::kHeaderSize, 3),
+      (std::string_view{"\x08\x80\x00", 3}));
 }
 
 TEST_F(TrieKeyReaderTest, seeksPartitionedEliasFanoSequences) {
@@ -1471,7 +1573,7 @@ TEST_F(TrieKeyReaderTest, rejectsInvalidFormatMetadata) {
         "TrieKeyReader has no rows");
   }
   {
-    SCOPED_TRACE("unsupported key value width");
+    SCOPED_TRACE("unsupported level type");
     auto malformed = validPayload;
     malformed.at(TrieKeyFormat::kHeaderSize) = 3;
     NIMBLE_ASSERT_FILE_THROW(
@@ -1480,7 +1582,7 @@ TEST_F(TrieKeyReaderTest, rejectsInvalidFormatMetadata) {
             /*cacheEncodingViews=*/false,
             keyCodec_,
             pool_.get()),
-        "Unsupported TrieKeyReader key value width");
+        "Unsupported TrieKeyReader level type");
   }
   {
     SCOPED_TRACE("empty root level");
@@ -1575,7 +1677,7 @@ TEST_F(TrieKeyReaderChunkTest, readsEscapedStrings) {
        encodeTrivial(childOffsets),
        encodeTrivial(levels)},
       {numRows, numRows},
-      {TrieKeyFormat::kStringLevelWidth, sizeof(uint64_t)});
+      {LevelType::kAscendingString, LevelType::kUint64});
   const TrieKeyReader reader{
       chunk,
       /*cacheEncodingViews=*/false,
@@ -1617,55 +1719,64 @@ TEST_F(TrieKeyReaderChunkTest, readsEscapedStrings) {
 // A string level below another level holds a run of strings per parent, and a
 // seek ends within the run of its parent. The runs of a level are not in order
 // together, so a Dictionary, which numbers its strings by first occurrence,
-// gives "b" of the first run a smaller index than "a" of the second.
+// gives "b" of the first run a smaller index than "a" of the second. The runs
+// of a descending level descend.
 TEST_F(TrieKeyReaderChunkTest, readsNestedStringLevel) {
   // FSST falls back to Trivial unless it takes less, so the strings are long
   // and repeat a byte.
   const std::string prefix(100, 'p');
-  const auto key = [&](uint64_t level, std::string_view suffix) {
-    return makeKey({level}) + '\0' + prefix + std::string{suffix} + '\0';
-  };
-  const std::vector<std::string> strings{
-      prefix + "b", prefix + "a", prefix + "c"};
   for (const auto encodingType :
        {EncodingType::Trivial, EncodingType::Dictionary, EncodingType::Fsst}) {
-    SCOPED_TRACE(toString(encodingType));
-    // 1 owns "b", and 2 owns "a" and "c".
-    const auto chunk = makeChunk(
-        3,
-        {values0_,
-         childOffsets_,
-         encode(
-             std::vector<std::string_view>(strings.begin(), strings.end()),
-             encodingType)},
-        {2, 3},
-        {sizeof(uint64_t), TrieKeyFormat::kStringLevelWidth});
-    const TrieKeyReader reader{
-        chunk,
-        /*cacheEncodingViews=*/false,
-        keyCodec_,
-        pool_.get()};
-    ASSERT_EQ(reader.testingValuesEncodingType(1), encodingType);
-    checkStringReads(
-        reader,
-        {key(1, "b"), key(2, "a"), key(2, "c")},
-        {
-            // Another parent owns the string.
-            key(1, "a"),
-            key(1, "c"),
-            key(2, "b"),
-            // No parent owns the string.
-            key(1, ""),
-            key(1, "aa"),
-            key(1, "bb"),
-            key(1, "d"),
-            key(2, "aa"),
-            key(2, "bb"),
-            key(2, "d"),
-            // No level 0 value matches.
-            key(0, "b"),
-            key(3, "a"),
-        });
+    for (const bool ascending : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format("{}, ascending {}", toString(encodingType), ascending));
+      const auto key = [&](uint64_t level, std::string_view suffix) {
+        const auto string = prefix + std::string{suffix};
+        return makeKey({level}) +
+            (ascending ? '\0' + string + '\0'
+                       : makeDescendingStringKey(string));
+      };
+      // 1 owns "b", and 2 owns "a" and "c".
+      const std::vector<std::string> strings = ascending
+          ? std::vector<std::string>{prefix + "b", prefix + "a", prefix + "c"}
+          : std::vector<std::string>{prefix + "b", prefix + "c", prefix + "a"};
+      const auto chunk = makeChunk(
+          3,
+          {values0_,
+           childOffsets_,
+           encode(
+               std::vector<std::string_view>(strings.begin(), strings.end()),
+               encodingType)},
+          {2, 3},
+          {LevelType::kUint64,
+           ascending ? LevelType::kAscendingString
+                     : LevelType::kDescendingString});
+      const TrieKeyReader reader{
+          chunk, /*cacheEncodingViews=*/false, keyCodec_, pool_.get()};
+      ASSERT_EQ(reader.testingValuesEncodingType(1), encodingType);
+      checkStringReads(
+          reader,
+          ascending
+              ? std::vector<std::string>{key(1, "b"), key(2, "a"), key(2, "c")}
+              : std::vector<std::string>{key(1, "b"), key(2, "c"), key(2, "a")},
+          {
+              // Another parent owns the string.
+              key(1, "a"),
+              key(1, "c"),
+              key(2, "b"),
+              // No parent owns the string.
+              key(1, ""),
+              key(1, "aa"),
+              key(1, "bb"),
+              key(1, "d"),
+              key(2, "aa"),
+              key(2, "bb"),
+              key(2, "d"),
+              // No level 0 value matches.
+              key(0, "b"),
+              key(3, "a"),
+          });
+    }
   }
 }
 
@@ -1677,7 +1788,7 @@ TEST_F(TrieKeyReaderChunkTest, readsTwoStringLevels) {
        childOffsets_,
        encodeTrivial<std::string_view>({"x", "", "x"})},
       {2, 3},
-      {TrieKeyFormat::kStringLevelWidth, TrieKeyFormat::kStringLevelWidth});
+      {LevelType::kAscendingString, LevelType::kAscendingString});
   const TrieKeyReader reader{
       chunk,
       /*cacheEncodingViews=*/false,
@@ -1720,7 +1831,6 @@ TEST_F(TrieKeyReaderChunkTest, rejectsMalformedStringTargets) {
            {"empty", ""},
            {"no level after the string", "\0a\0"s},
            {"truncated integral level", makeStringKey("a", 5).substr(0, 8)},
-           {"byte after the key", makeStringKey("a", 5) + '\0'},
        }) {
     SCOPED_TRACE(testData.name);
     const std::string message{"TrieKeyReader requires a complete encoded key."};
@@ -1761,6 +1871,26 @@ TEST_F(TrieKeyReaderChunkTest, rejectsCodecWithoutStringLevels) {
   NIMBLE_ASSERT_THROW(reader.seek(makeStringKey("a", 5)), message);
   NIMBLE_ASSERT_THROW(
       reader.seek(makeStringKey("a", 5), /*inclusive=*/true), message);
+}
+
+// The strings of a descending level descend in the chunk.
+TEST_F(TrieKeyReaderChunkTest, readsAssembledDescendingStringChunk) {
+  const auto chunk = makeStringChunk(
+      encodeTrivial<std::string_view>({"b", "a"}),
+      LevelType::kDescendingString);
+  const TrieKeyReader reader{
+      chunk, /*cacheEncodingViews=*/false, keyCodec_, pool_.get()};
+  const auto key = [](std::string_view value, uint64_t level) {
+    return makeDescendingStringKey(value) + makeKey({level});
+  };
+  EXPECT_EQ(
+      reader.materialize(0, 3),
+      (std::vector<std::string>{key("b", 5), key("a", 6), key("a", 7)}));
+  EXPECT_EQ(reader.seek(key("a", 7), /*inclusive=*/true), 2);
+  // "ab" lies between the strings of the level, after "b" in descending order.
+  EXPECT_EQ(reader.seek(key("ab", 0), /*inclusive=*/true), 1);
+  EXPECT_EQ(reader.seek(key("c", 0), /*inclusive=*/true), 0);
+  EXPECT_EQ(reader.seek(key("", 0), /*inclusive=*/true), std::nullopt);
 }
 
 TEST_F(TrieKeyReaderChunkTest, rejectsInvalidStringLevels) {
@@ -1806,6 +1936,50 @@ TEST_F(TrieKeyReaderChunkTest, rejectsInvalidStringLevels) {
             pool_.get()),
         "Truncated TrieKeyReader sequence");
   }
+}
+
+// Mutates only the trie metadata that TrieKeyReader owns: a chunk with a string
+// level either reads consistently or fails with a file error.
+TEST_F(TrieKeyReaderChunkTest, mutatedStringMetadataPreservesReaderContract) {
+  const std::string valid{
+      makeStringChunk(encodeTrivial<std::string_view>({"a", "b"}))};
+  // The header, and the width and the value count of both levels.
+  constexpr size_t kMetadataSize{
+      TrieKeyFormat::kHeaderSize + 2 * (sizeof(uint8_t) + sizeof(uint32_t))};
+  std::mt19937 random{42};
+  uint32_t numAccepted{0};
+  uint32_t numRejected{0};
+  for (uint32_t iteration = 0; iteration < 256; ++iteration) {
+    SCOPED_TRACE(iteration);
+    auto mutated = valid;
+    if (iteration > 0 && iteration % 4 == 0) {
+      mutated.resize(random() % valid.size());
+    } else if (iteration > 0) {
+      auto& byte = mutated.at(random() % kMetadataSize);
+      byte = static_cast<char>(
+          static_cast<uint8_t>(byte) ^
+          static_cast<uint8_t>(1 + random() % 255));
+    }
+    try {
+      const TrieKeyReader reader{
+          mutated,
+          /*cacheEncodingViews=*/false,
+          keyCodec_,
+          pool_.get()};
+      const auto keys = reader.materialize(0, reader.rowCount());
+      std::vector<std::string> cursorKeys;
+      cursorKeys.reserve(keys.size());
+      for (const auto cursor = reader.cursor(0); cursor->hasNext();) {
+        cursorKeys.emplace_back(cursor->next());
+      }
+      EXPECT_EQ(cursorKeys, keys);
+      ++numAccepted;
+    } catch (const NimbleException&) {
+      ++numRejected;
+    }
+  }
+  EXPECT_GT(numAccepted, 0);
+  EXPECT_GT(numRejected, 0);
 }
 
 TEST_F(TrieKeyReaderChunkTest, rejectsInvalidChildOffsets) {

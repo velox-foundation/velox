@@ -282,17 +282,25 @@ class RLEEncodingView final : public TypedEncodingView<T> {
   }
 
   // Finds the runs of the first and the last row of the range once, then
-  // searches the values of the runs between them, which are non-decreasing as
-  // the rows are, instead of finding the run of each probed row. A range in
-  // one run reads its value once.
-  uint32_t typedLowerBound(uint32_t begin, uint32_t end, T value, T& found)
-      const final {
+  // searches the values of the runs between them, which are in the order of the
+  // rows, instead of finding the run of each probed row. A range in one run
+  // reads its value once.
+  uint32_t typedLowerBound(
+      uint32_t begin,
+      uint32_t end,
+      T value,
+      bool descending,
+      T& found) const final {
+    // Whether a row of value 'rowValue' comes before those of 'value'.
+    const auto before = [&](T rowValue) {
+      return descending ? value < rowValue : rowValue < value;
+    };
     const auto firstRun = runIndexOf(begin, /*firstCandidateRun=*/0, numRuns());
     if (end <= runEnds_[firstRun]) {
       physicalType physicalValue;
       values_->readAt(firstRun, &physicalValue);
       const auto runValue = detail::castFromPhysicalType<T>(physicalValue);
-      if (runValue < value) {
+      if (before(runValue)) {
         return end;
       }
       found = runValue;
@@ -310,7 +318,7 @@ class RLEEncodingView final : public TypedEncodingView<T> {
     // In the unsigned physical type, negative values sort after non-negative
     // values, even though the search range is sorted in signed order.
     if constexpr (std::is_same_v<runValueType, T>) {
-      run = values_->lowerBound(firstRun, endRun, value, found);
+      run = values_->lowerBound(firstRun, endRun, value, descending, found);
     } else {
       // Cast each probe back to T before comparing it.
       auto searchEnd = endRun;
@@ -319,7 +327,7 @@ class RLEEncodingView final : public TypedEncodingView<T> {
         physicalType physicalValue;
         values_->readAt(middle, &physicalValue);
         const auto middleValue = detail::castFromPhysicalType<T>(physicalValue);
-        if (middleValue < value) {
+        if (before(middleValue)) {
           run = middle + 1;
         } else {
           found = middleValue;
