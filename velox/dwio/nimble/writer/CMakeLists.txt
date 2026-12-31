@@ -55,7 +55,7 @@ target_link_libraries(
   nimble_tablet_writer
   nimble_velox_field_writer
   nimble_velox_layout_planner
-  nimble_velox_metadata_fb
+  nimble_velox_metadata_serialization
   nimble_velox_shared_dictionary_config
   nimble_velox_schema_serialization
   nimble_velox_stats_fb

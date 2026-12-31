@@ -176,6 +176,9 @@ target_include_directories(
 )
 add_dependencies(nimble_velox_stats_fb nimble_velox_stats_schema_fb)
 
+add_library(nimble_velox_metadata_serialization MetadataSerialization.cpp MetadataSerialization.h)
+target_link_libraries(nimble_velox_metadata_serialization nimble_common nimble_velox_metadata_fb)
+
 add_library(nimble_velox_schema_serialization SchemaSerialization.cpp SchemaSerialization.h)
 target_link_libraries(
   nimble_velox_schema_serialization

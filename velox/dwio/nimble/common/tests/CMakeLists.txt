@@ -26,6 +26,7 @@ add_executable(
   ExceptionTests.cpp
   FeatureGateTest.cpp
   FixedBitArrayTests.cpp
+  MetadataSerializationTest.cpp
   MetricsLoggerTest.cpp
   OrderedIntegerTest.cpp
   StringPageArenaTest.cpp
@@ -42,7 +43,9 @@ add_test(nimble_common_tests nimble_common_tests)
 
 target_link_libraries(
   nimble_common_tests
+  nimble_velox_metadata_serialization
   nimble_common
+  nimble_velox_metadata_fb
   velox_common_base
   gmock
   gtest

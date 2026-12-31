@@ -27,7 +27,7 @@
 #include "velox/dwio/common/OnDemandUnitLoader.h"
 #include "velox/dwio/common/UnitLoader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
-#include "velox/dwio/nimble/common/MetadataGenerated.h"
+#include "velox/dwio/nimble/common/MetadataSerialization.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/SchemaTypes.h"
@@ -51,23 +51,12 @@ std::shared_ptr<const Type> loadSchema(
 
 std::map<std::string, std::string> loadMetadata(
     const TabletReader& tabletReader) {
-  std::map<std::string, std::string> result;
   auto section =
       tabletReader.loadOptionalSection(std::string(kMetadataSection));
-
   if (!section.has_value()) {
-    return result;
+    return {};
   }
-
-  auto metadata =
-      flatbuffers::GetRoot<serialization::Metadata>(section->content().data());
-  auto entryCount = metadata->entries()->size();
-  for (auto i = 0; i < entryCount; ++i) {
-    auto* entry = metadata->entries()->Get(i);
-    result.insert({entry->key()->str(), entry->value()->str()});
-  }
-
-  return result;
+  return MetadataDeserializer::deserialize(section->content());
 }
 
 Encoding::Options encodingOptions(const TabletReader& tabletReader) {

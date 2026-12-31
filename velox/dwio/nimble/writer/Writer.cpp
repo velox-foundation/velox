@@ -42,7 +42,7 @@
 #include "velox/dwio/common/ExecutorBarrier.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
-#include "velox/dwio/nimble/common/MetadataGenerated.h"
+#include "velox/dwio/nimble/common/MetadataSerialization.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/common/SchemaSerialization.h"
@@ -657,8 +657,6 @@ velox::RuntimeMetric toRuntimeMetric(const std::vector<uint64_t>& values) {
   }
   return metric;
 }
-
-constexpr uint32_t kInitialSchemaSectionSize = 1 << 20; // 1MB
 
 // When writing null streams, we write the nulls as data, and the stream itself
 // is non-nullable. This adapter class is how we expose the nulls as values.
@@ -2593,31 +2591,20 @@ void Writer::writeMetadata() {
     return;
   }
 
-  flatbuffers::FlatBufferBuilder builder(kInitialSchemaSectionSize);
-  std::vector<flatbuffers::Offset<serialization::MetadataEntry>> entries;
-  entries.reserve(optionsMetadata.size() + providedMetadata.size());
-  const auto appendEntry = [&builder, &entries](
-                               const auto& key, const auto& value) {
-    entries.push_back(
-        serialization::CreateMetadataEntry(
-            builder, builder.CreateString(key), builder.CreateString(value)));
-  };
-  for (const auto& [key, value] : optionsMetadata) {
-    // Skip the keys the provider overrode, so each key appears once.
-    if (!providedMetadata.contains(key)) {
-      appendEntry(key, value);
-    }
-  }
-  for (const auto& [key, value] : providedMetadata) {
-    appendEntry(key, value);
+  std::string serialized;
+  if (providedMetadata.empty()) {
+    serialized = MetadataSerializer::serialize(optionsMetadata);
+  } else if (optionsMetadata.empty()) {
+    serialized = MetadataSerializer::serialize(providedMetadata);
+  } else {
+    auto merged = providedMetadata;
+    // Skip keys the provider overrode, so each key appears once.
+    merged.insert(optionsMetadata.begin(), optionsMetadata.end());
+    serialized = MetadataSerializer::serialize(merged);
   }
 
-  builder.Finish(
-      serialization::CreateMetadata(builder, builder.CreateVector(entries)));
   tabletWriter_->writeOptionalSection(
-      std::string(kMetadataSection),
-      {reinterpret_cast<const char*>(builder.GetBufferPointer()),
-       builder.GetSize()});
+      std::string(kMetadataSection), serialized);
 }
 
 void Writer::writeColumnStats() {
