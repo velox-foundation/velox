@@ -233,9 +233,9 @@ class PreservedDictionaryEncodingSelectionPolicy final
 /// dictionary entries with encode(), and readers hand those same bytes to the
 /// constructor. Encodings with an EncodingView are read by index straight from
 /// the stream; the rest are decoded once into pool backed storage, so any
-/// encoding can store an alphabet. Alphabets stay uncompressed either way,
-/// because compression is invisible to supportsEncodingView() and would make
-/// that choice unreliable.
+/// encoding can store an alphabet. A writer may compress the alphabet's leaf
+/// streams (see encode()). Views decompress a compressed payload once when they
+/// bind to it and index the decompressed bytes, so lookups stay random access.
 class SharedDictionaryAlphabet {
  public:
   /// Creates an alphabet backed by bytes kept alive by encodedAlphabetOwner.
@@ -249,7 +249,10 @@ class SharedDictionaryAlphabet {
   /// candidateEncodings restricts the alphabet's own encoding; nested streams
   /// always choose from the default candidates. An empty list uses the
   /// default candidates except Dictionary, MainlyConstant and RLE, which
-  /// cannot win on distinct entries.
+  /// cannot win on distinct entries. compressionOptions, when set, compresses
+  /// the leaf streams as regular streams are and limits the alphabet's own
+  /// encoding to the encodings whose views decompress; nullopt stores them
+  /// uncompressed.
   template <typename T>
   static std::string_view encode(
       std::span<const T> values,
@@ -528,8 +531,8 @@ class SharedDictionaryAlphabet {
   std::vector<velox::BufferPtr> entryBuffers_;
   // Entries decoded up front for encodings without a view.
   velox::BufferPtr entries_;
-  // Reads entries straight from the encoded stream when the encoding supports
-  // indexed access.
+  // Reads entries by index when the encoding supports indexed access. For a
+  // compressed alphabet it indexes the bytes it decompressed on creation.
   const std::unique_ptr<EncodingView> entryView_;
 };
 
