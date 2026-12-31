@@ -32,6 +32,7 @@
 #include "velox/connectors/paimon/PaimonSpecialFields.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
+#include "velox/connectors/paimon/PaimonType.h"
 #include "velox/dwio/common/Options.h"
 
 namespace facebook::velox::connector::paimon {
@@ -453,9 +454,9 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// write takes, in order. Data files store them all, partition columns
   /// included.
   /// @param fieldIds Field IDs of the columns of 'rowType', in order.
-  /// @param timestampPrecisions Paimon precision of each TIMESTAMP column of
-  /// 'rowType', from 0 to 9, by column name. Velox's TIMESTAMP type does not
-  /// have one.
+  /// @param types Paimon types of the columns of 'rowType', in order, as Paimon
+  /// Java's DataType.asSQLString() prints them, e.g. TIMESTAMP(3). The write
+  /// fails for a type that PaimonType does not support, such as CHAR(n).
   /// @param charLengths Length 'n' of each CHAR(n) column of 'rowType', by
   /// column name: every CHAR column, data columns as well as partition and
   /// bucket key columns, since data files store the padded values. Velox reads
@@ -481,7 +482,7 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       int64_t schemaId,
       RowTypePtr rowType,
       std::vector<PaimonFieldId> fieldIds,
-      std::unordered_map<std::string, int32_t> timestampPrecisions,
+      const std::vector<std::string>& types,
       std::unordered_map<std::string, int32_t> charLengths,
       std::vector<std::string> partitionKeys,
       std::vector<std::string> primaryKeys,
@@ -511,8 +512,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// append-only table.
   PaimonKeyComparator keyComparator() const;
 
-  /// Returns the Paimon precision of the TIMESTAMP column 'name'.
-  int32_t timestampPrecision(const std::string& name) const;
+  /// Returns the Paimon type of the column 'name'.
+  const PaimonType& columnType(const std::string& name) const;
 
   /// Returns the length 'n' of the CHAR(n) column 'name', or 0 if the column
   /// is not a CHAR column.
@@ -579,8 +580,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   const RowTypePtr rowType_;
   // Paimon field IDs of the columns of 'rowType_', which data files carry.
   const std::vector<PaimonFieldId> fieldIds_;
-  // Paimon precision of each TIMESTAMP column, by column name.
-  const std::unordered_map<std::string, int32_t> timestampPrecisions_;
+  // Paimon types of the columns of 'rowType_', in order.
+  const std::vector<PaimonType> types_;
   // Length of each CHAR column, by column name.
   const std::unordered_map<std::string, int32_t> charLengths_;
   // Partition columns, in the order of the partition path.

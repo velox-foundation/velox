@@ -173,7 +173,7 @@ class PaimonAppendOnlyWriterTest : public PaimonMergeReaderTestBase {
             /*schemaId=*/0,
             rowType_,
             makeFieldIds(*rowType_),
-            /*timestampPrecisions=*/std::unordered_map<std::string, int32_t>{},
+            /*types=*/std::vector<std::string>{"BIGINT"},
             /*charLengths=*/std::unordered_map<std::string, int32_t>{},
             /*partitionKeys=*/std::vector<std::string>{},
             /*primaryKeys=*/std::vector<std::string>{},

@@ -48,7 +48,7 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(
       /*schemaId=*/0,
       ROW({{"k", INTEGER()}, {"v", INTEGER()}}),
       std::vector<PaimonFieldId>{{0, {}}, {1, {}}},
-      /*timestampPrecisions=*/std::unordered_map<std::string, int32_t>{},
+      /*types=*/std::vector<std::string>{"INT", "INT"},
       /*charLengths=*/std::unordered_map<std::string, int32_t>{},
       /*partitionKeys=*/std::vector<std::string>{},
       std::move(primaryKeys),

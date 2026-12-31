@@ -45,17 +45,14 @@ PaimonFileIndexWriter::PaimonFileIndexWriter(
   const auto& rowType = *handle.rowType();
   for (const auto& index : indexes) {
     const auto channel = rowType.getChildIdx(index.column);
-    const auto* type = rowType.childAt(channel).get();
+    const auto* paimonType = &handle.columnType(index.column);
     auto name = index.column;
-    // The handle rejects indexes of TIMESTAMP map values, so only indexes of
-    // columns take a precision.
-    int32_t timestampPrecision{0};
     if (index.mapKey.has_value()) {
-      type = type->childAt(1).get();
+      paimonType = &paimonType->children[1];
       name = fmt::format("{}[{}]", index.column, *index.mapKey);
-    } else if (type->kind() == TypeKind::TIMESTAMP) {
-      timestampPrecision = handle.timestampPrecision(index.column);
     }
+    const auto& type = *paimonType->veloxType;
+    const auto timestampPrecision = paimonType->precision;
     IndexColumn indexColumn{
         .channel = channel,
         .mapKey = index.mapKey,
@@ -67,22 +64,22 @@ PaimonFileIndexWriter::PaimonFileIndexWriter(
       case FileIndex::Kind::kBloomFilter:
         indexColumn.type = "bloom-filter";
         indexColumn.index = std::make_unique<PaimonBloomFilterIndex>(
-            index, *type, timestampPrecision, pool);
+            index, type, timestampPrecision, pool);
         break;
       case FileIndex::Kind::kBitmap:
         indexColumn.type = "bitmap";
         indexColumn.index = std::make_unique<PaimonBitmapIndex>(
-            index, *type, timestampPrecision, std::move(name), pool);
+            index, type, timestampPrecision, std::move(name), pool);
         break;
       case FileIndex::Kind::kBsi:
         indexColumn.type = "bsi";
         indexColumn.index = std::make_unique<PaimonBsiIndex>(
-            *type, timestampPrecision, std::move(name), pool);
+            type, timestampPrecision, std::move(name), pool);
         break;
       case FileIndex::Kind::kRangeBitmap:
         indexColumn.type = "range-bitmap";
         indexColumn.index = std::make_unique<PaimonRangeBitmapIndex>(
-            index, *type, timestampPrecision, pool);
+            index, type, timestampPrecision, pool);
         break;
     }
     indexColumns_.emplace_back(std::move(indexColumn));

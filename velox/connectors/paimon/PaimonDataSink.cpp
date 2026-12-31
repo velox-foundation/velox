@@ -85,18 +85,6 @@ RowTypePtr selectColumns(
   return ROW(std::vector<std::string>(names), std::move(types));
 }
 
-// Returns the Paimon precision of column 'channel' of the table of 'handle' if
-// it is a TIMESTAMP, or else 0.
-int32_t timestampPrecision(
-    const PaimonInsertTableHandle& handle,
-    column_index_t channel) {
-  const auto& rowType = *handle.rowType();
-  if (rowType.childAt(channel)->kind() != TypeKind::TIMESTAMP) {
-    return 0;
-  }
-  return handle.timestampPrecision(rowType.nameOf(channel));
-}
-
 // Returns the channel and the length of each CHAR column of the table of
 // 'handle'.
 std::vector<std::pair<column_index_t, int32_t>> charColumns(
@@ -120,13 +108,11 @@ std::unique_ptr<PaimonPartitionComputer> makePartitionComputer(
   if (handle.partitionKeys().empty()) {
     return nullptr;
   }
-  const auto& rowType = *handle.rowType();
   std::vector<PaimonPartitionComputer::Key> keys;
   keys.reserve(handle.partitionKeys().size());
   for (const auto& name : handle.partitionKeys()) {
-    const auto channel = rowType.getChildIdx(name);
-    keys.push_back(
-        {name, rowType.childAt(channel), timestampPrecision(handle, channel)});
+    const auto& type = handle.columnType(name);
+    keys.push_back({name, type.veloxType, type.precision});
   }
   return std::make_unique<PaimonPartitionComputer>(
       std::move(keys),
@@ -148,11 +134,8 @@ std::unique_ptr<core::PartitionFunction> makeBucketFunction(
   std::vector<PaimonBucketFunction::Key> keys;
   keys.reserve(writeOptions.bucketKeys.size());
   for (const auto& name : writeOptions.bucketKeys) {
-    const auto channel = rowType.getChildIdx(name);
-    keys.push_back(
-        {channel,
-         rowType.childAt(channel),
-         timestampPrecision(handle, channel)});
+    const auto& type = handle.columnType(name);
+    keys.push_back({rowType.getChildIdx(name), type.veloxType, type.precision});
   }
   // The sink takes the bucket of each row as is: it picks the writer and the
   // 'bucket-N' directory of the row, and the commit message records it. Only
@@ -271,9 +254,9 @@ bool containsKind(const Type& type, TypeKind kind) {
 // table of 'handle' as INT64, or nullopt to store them as INT96. Paimon Java
 // reads an INT64 timestamp as milliseconds if its column has a precision of 3
 // or less, and as microseconds if 4 to 6. It reads an INT96 timestamp at any
-// precision. A Parquet file has one unit for all its timestamps, and the
-// precision of a timestamp in an ARRAY, MAP or ROW is unknown. Only Parquet
-// needs this: Nimble files store Velox timestamps at nanosecond precision.
+// precision. A Parquet file has one unit for all its timestamps. A table with a
+// timestamp in an ARRAY, MAP or ROW stores INT96 for now. Only Parquet needs
+// this: Nimble files store Velox timestamps at nanosecond precision.
 std::optional<TimestampPrecision> parquetTimestampUnit(
     const PaimonInsertTableHandle& handle) {
   const auto& rowType = *handle.rowType();
@@ -282,7 +265,7 @@ std::optional<TimestampPrecision> parquetTimestampUnit(
   for (column_index_t i = 0; i < rowType.size(); ++i) {
     const auto& type = rowType.childAt(i);
     if (type->kind() == TypeKind::TIMESTAMP) {
-      const auto precision = handle.timestampPrecision(rowType.nameOf(i));
+      const auto precision = handle.columnType(rowType.nameOf(i)).precision;
       if (precision <= kMaxMillisecondTimestampPrecision) {
         hasMillis = true;
       } else if (precision <= kMaxMicrosecondTimestampPrecision) {
@@ -587,10 +570,8 @@ ValueStatsCollector::ValueStatsCollector(
   for (column_index_t i = 0; i < rowType_->size(); ++i) {
     const auto& type = *rowType_->childAt(i);
     auto& column = columns_.emplace_back(Column{.mode = modes[i]});
-    if (type.kind() == TypeKind::TIMESTAMP) {
-      column.timestampPrecision =
-          handle.timestampPrecision(rowType_->nameOf(i));
-    }
+    column.timestampPrecision =
+        handle.columnType(rowType_->nameOf(i)).precision;
     // The 'none' mode collects nothing, and 'counts' only the number of nulls.
     // The footer of a Parquet file has the statistics of the fields of an
     // ARRAY, MAP or ROW column and none of the column, so Paimon Java takes
@@ -797,10 +778,7 @@ std::vector<int32_t> keyTimestampPrecisions(
     const PaimonInsertTableHandle& handle) {
   std::vector<int32_t> precisions;
   for (const auto& key : handle.writeOptions().primaryKeyOptions->keys) {
-    precisions.emplace_back(
-        handle.rowType()->findChild(key)->kind() == TypeKind::TIMESTAMP
-            ? handle.timestampPrecision(key)
-            : 0);
+    precisions.emplace_back(handle.columnType(key).precision);
   }
   return precisions;
 }

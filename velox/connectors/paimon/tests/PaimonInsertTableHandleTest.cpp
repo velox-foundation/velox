@@ -80,7 +80,11 @@ struct HandleArgs {
       {"tags", ARRAY(VARCHAR())},
   })};
   std::vector<PaimonFieldId> fieldIds{{0, {}}, {1, {}}, {2, {}}, {3, {{}}}};
-  std::unordered_map<std::string, int32_t> timestampPrecisions{{"ts", 6}};
+  std::vector<std::string> types{
+      "BIGINT",
+      "STRING",
+      "TIMESTAMP(6)",
+      "ARRAY<STRING>"};
   std::unordered_map<std::string, int32_t> charLengths{};
   std::vector<std::string> partitionKeys{"dt"};
   std::vector<std::string> primaryKeys{};
@@ -97,7 +101,7 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
       args.schemaId,
       std::move(args.rowType),
       std::move(args.fieldIds),
-      std::move(args.timestampPrecisions),
+      args.types,
       std::move(args.charLengths),
       std::move(args.partitionKeys),
       std::move(args.primaryKeys),
@@ -123,7 +127,7 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_EQ(handle->schemaId(), 3);
   EXPECT_EQ(*handle->rowType(), *args.rowType);
   EXPECT_EQ(handle->fieldIds(), args.fieldIds);
-  EXPECT_EQ(handle->timestampPrecision("ts"), 6);
+  EXPECT_EQ(handle->columnType("ts").toString(), "TIMESTAMP(6)");
   EXPECT_EQ(handle->charLength("dt"), 0);
   EXPECT_THAT(handle->partitionKeys(), testing::ElementsAre("dt"));
   EXPECT_THAT(handle->primaryKeys(), testing::IsEmpty());
@@ -263,7 +267,18 @@ HandleArgs indexedTableArgs(
            {8, {{-1, {}}, {-1, {}}}},
            {9, {{-1, {}}, {-1, {}}}},
            {10, {}}},
-      .timestampPrecisions = {{"ts", 6}},
+      .types =
+          {"BIGINT",
+           "STRING",
+           "TIMESTAMP(6)",
+           "ARRAY<STRING>",
+           "MAP<STRING, INT>",
+           "BOOLEAN",
+           "BYTES",
+           "DECIMAL(10, 2)",
+           "MAP<INT, INT>",
+           "MAP<STRING, TIMESTAMP(6)>",
+           "DECIMAL(20, 2)"},
       .options = std::move(options),
   };
 }
@@ -546,7 +561,7 @@ TEST_F(PaimonInsertTableHandleTest, invalidFileIndexes) {
 
   // A range-bitmap index keeps the microseconds of timestamps.
   auto args = indexedTableArgs({{"file-index.range-bitmap.columns", "ts"}});
-  args.timestampPrecisions = {{"ts", 7}};
+  args.types[2] = "TIMESTAMP(7)";
   VELOX_ASSERT_THROW(
       makeHandle(std::move(args)),
       "(7 vs. 6) Paimon range-bitmap index of TIMESTAMP values must have a "
@@ -744,7 +759,7 @@ HandleArgs primaryKeyTableArgs(
           {"price", DOUBLE()},
       }),
       .fieldIds = {{0, {}}, {1, {}}, {2, {}}, {3, {}}, {4, {}}},
-      .timestampPrecisions = {},
+      .types = {"BIGINT", "STRING", "STRING", "STRING", "DOUBLE"},
       .primaryKeys = {"dt", "name", "id"},
       .options = std::move(options),
   };
@@ -805,7 +820,7 @@ TEST_F(PaimonInsertTableHandleTest, keyComparator) {
   args.rowType =
       ROW({{"id", BIGINT()}, {"dt", VARCHAR()}, {"ts", TIMESTAMP()}});
   args.fieldIds = {{0, {}}, {1, {}}, {2, {}}};
-  args.timestampPrecisions = {{"ts", 6}};
+  args.types = {"BIGINT", "STRING", "TIMESTAMP(6)"};
   args.primaryKeys = {"dt", "ts", "id"};
   const auto comparator = makeHandle(args)->keyComparator();
   // Data files leave the partition columns out of their min and max keys, and
@@ -1164,19 +1179,16 @@ TEST_F(PaimonInsertTableHandleTest, invalidSchema) {
       makeHandle({.fieldIds = {{0, {}}, {1, {}}, {2, {}}, {0, {{}}}}}),
       "Duplicate Paimon field ID: 0");
   VELOX_ASSERT_THROW(
-      makeHandle({.timestampPrecisions = {}}),
-      "Paimon TIMESTAMP column must have a precision: ts");
+      makeHandle({.types = {"BIGINT", "STRING"}}),
+      "(2 vs. 4) Paimon write must have a Paimon type for each column");
   VELOX_ASSERT_THROW(
-      makeHandle({.timestampPrecisions = {{"ts", 10}}}),
-      "(10 vs. 9) Precision of a Paimon TIMESTAMP column must be from 0 to 9: "
-      "ts");
+      makeHandle({.types = {"INT", "STRING", "TIMESTAMP(6)", "ARRAY<STRING>"}}),
+      "Paimon type must map to the Velox type of its column: Paimon "
+      "type INT, Velox type BIGINT");
   VELOX_ASSERT_THROW(
-      makeHandle({.timestampPrecisions = {{"ts", -1}}}),
-      "(-1 vs. 0) Precision of a Paimon TIMESTAMP column must be from 0 to 9: "
-      "ts");
-  VELOX_ASSERT_THROW(
-      makeHandle({.timestampPrecisions = {{"ts", 3}, {"id", 3}}}),
-      "(2 vs. 1) Paimon timestamp precisions must be of TIMESTAMP columns");
+      makeHandle(
+          {.types = {"BIGINT", "CHAR(10)", "TIMESTAMP(6)", "ARRAY<STRING>"}}),
+      "Paimon type is not supported yet: CHAR, column type CHAR(10)");
   VELOX_ASSERT_THROW(
       makeHandle({.charLengths = {{"x", 4}}}),
       "Paimon CHAR column must be a column: x");
@@ -1236,7 +1248,7 @@ TEST_F(PaimonInsertTableHandleTest, serde) {
     EXPECT_EQ(copy->serialize(), handle->serialize());
     EXPECT_EQ(copy->toString(), handle->toString());
     EXPECT_EQ(copy->fieldIds(), handle->fieldIds());
-    EXPECT_EQ(copy->timestampPrecision("ts"), 6);
+    EXPECT_EQ(copy->columnType("ts").toString(), "TIMESTAMP(6)");
     EXPECT_EQ(copy->charLength("dt"), 10);
     EXPECT_EQ(copy->options(), handle->options());
     EXPECT_EQ(copy->restore()->toString(), "TestWriteRestore[4, 9]");

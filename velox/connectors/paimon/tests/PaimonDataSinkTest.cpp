@@ -53,6 +53,7 @@
 #include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
+#include "velox/connectors/paimon/PaimonType.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -373,12 +374,23 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     if (fieldIds.empty()) {
       fieldIds = makeFieldIds(*rowType);
     }
+    std::vector<std::string> types;
+    types.reserve(rowType->size());
+    for (column_index_t i = 0; i < rowType->size(); ++i) {
+      const auto precision = timestampPrecisions.find(rowType->nameOf(i));
+      types.emplace_back(
+          PaimonType::fromVelox(
+              rowType->childAt(i),
+              precision == timestampPrecisions.end() ? kMaxTimestampPrecision
+                                                     : precision->second)
+              .toString());
+    }
     return std::make_shared<PaimonInsertTableHandle>(
         tablePath(),
         /*schemaId=*/3,
         rowType,
         std::move(fieldIds),
-        std::move(timestampPrecisions),
+        types,
         args.charLengths,
         args.partitionKeys,
         args.primaryKeys,

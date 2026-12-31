@@ -187,6 +187,10 @@ velox_link_libraries(
   Folly::folly
 )
 
+velox_add_library(velox_paimon_type PaimonType.cpp HEADERS PaimonType.h)
+
+velox_link_libraries(velox_paimon_type velox_paimon_binary_row velox_type velox_exception fmt::fmt)
+
 velox_add_library(
   velox_paimon_insert_table_handle
   PaimonInsertTableHandle.cpp
@@ -205,6 +209,7 @@ velox_link_libraries(
   velox_paimon_split
   velox_paimon_table_handle
   velox_paimon_table_options
+  velox_paimon_type
   velox_common_compression
   velox_connector
   velox_dwio_common

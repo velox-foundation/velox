@@ -35,6 +35,9 @@ namespace {
 
 using Options = std::unordered_map<std::string, std::string>;
 
+// Name of the Paimon types of the columns in the serialized form.
+constexpr const char* kTypesKey{"types"};
+
 // Returns the value of the option 'key', or nullptr if it is not set.
 const std::string* findOption(const Options& options, const std::string& key) {
   const auto it = options.find(key);
@@ -531,16 +534,15 @@ std::optional<std::string> optionRequiringCompaction(
 using FileIndex = PaimonInsertTableHandle::WriteOptions::FileIndex;
 
 // Fails unless a file index of 'kind', which the option names 'type', takes
-// values of 'valueType', of Paimon precision 'timestampPrecision' for a
-// TIMESTAMP, as Paimon Java's FastHash of a bloom filter, BitmapTypeVisitor of
-// a bitmap index, value mapper of a bsi index and KeyFactory of a range-bitmap
-// index do. 'column' names the index.
+// values of 'paimonType', as Paimon Java's FastHash of a bloom filter,
+// BitmapTypeVisitor of a bitmap index, value mapper of a bsi index and
+// KeyFactory of a range-bitmap index do. 'column' names the index.
 void checkFileIndexType(
     FileIndex::Kind kind,
     const std::string& type,
-    const Type& valueType,
-    int32_t timestampPrecision,
+    const PaimonType& paimonType,
     const std::string& column) {
+  const auto& valueType = *paimonType.veloxType;
   bool supported{false};
   if (valueType.isDecimal()) {
     supported =
@@ -591,7 +593,7 @@ void checkFileIndexType(
         column);
   } else if (valueType.kind() == TypeKind::TIMESTAMP) {
     VELOX_USER_CHECK_LE(
-        timestampPrecision,
+        paimonType.precision,
         6,
         "Paimon range-bitmap index of TIMESTAMP values must have a precision "
         "of at most 6: {}",
@@ -601,11 +603,11 @@ void checkFileIndexType(
 
 // Returns the file indexes of the columns 'rowType' that the table options
 // 'options' ask for, as Paimon Java's FileIndexOptions and DataFileIndexWriter
-// read them. See WriteOptions::fileIndexes. 'timestampPrecisions' has the
-// Paimon precision of each TIMESTAMP column.
+// read them. See WriteOptions::fileIndexes. 'types' has the Paimon types of the
+// columns.
 std::vector<FileIndex> fileIndexes(
     const RowType& rowType,
-    const std::unordered_map<std::string, int32_t>& timestampPrecisions,
+    const std::vector<PaimonType>& types,
     const Options& options) {
   constexpr std::string_view kPrefix{"file-index."};
   constexpr std::string_view kColumnsSuffix{".columns"};
@@ -678,24 +680,24 @@ std::vector<FileIndex> fileIndexes(
         channel.has_value(),
         "Paimon file index must be of a column of the table: {}",
         columnName);
-    const auto* valueType = rowType.childAt(*channel).get();
+    const auto* paimonType = &types[*channel];
     // Options of the index, after those of the map column of a map key.
     IndexOptions optionKeys;
     if (column.mapKey.has_value()) {
       VELOX_USER_CHECK_EQ(
-          valueType->kind(),
+          paimonType->veloxType->kind(),
           TypeKind::MAP,
           "Paimon file index of a map key must be of a map column: {}",
           columnName);
       // Paimon Java's MapFileIndexMaintainer takes only CHAR, VARCHAR and
       // STRING keys, which are all VARCHAR in Velox.
       VELOX_USER_CHECK_EQ(
-          valueType->childAt(0)->kind(),
+          paimonType->veloxType->childAt(0)->kind(),
           TypeKind::VARCHAR,
           "Paimon file index of a map key must be of a map with VARCHAR keys: {}",
           columnName);
-      valueType = valueType->childAt(1).get();
-      if (valueType->kind() == TypeKind::TIMESTAMP) {
+      paimonType = &paimonType->children[1];
+      if (paimonType->veloxType->kind() == TypeKind::TIMESTAMP) {
         VELOX_NYI(
             "Paimon writes do not support file indexes of TIMESTAMP map "
             "values yet: {}",
@@ -711,13 +713,7 @@ std::vector<FileIndex> fileIndexes(
         .column = column.column,
         .mapKey = column.mapKey,
     };
-    // Indexes of TIMESTAMP map values fail above, so only columns have a
-    // precision.
-    const int32_t timestampPrecision = valueType->kind() == TypeKind::TIMESTAMP
-        ? timestampPrecisions.at(column.column)
-        : 0;
-    checkFileIndexType(
-        index.kind, type, *valueType, timestampPrecision, columnName);
+    checkFileIndexType(index.kind, type, *paimonType, columnName);
 
     // Returns the table option of the index option 'option', or nullptr.
     const auto findKey = [&](const std::string& option) -> const std::string* {
@@ -772,10 +768,9 @@ std::vector<FileIndex> fileIndexes(
               "Paimon range-bitmap index chunk size must not be negative as "
               "a Java int: {}",
               columnName);
-        } else if (
-            valueType->kind() == TypeKind::BOOLEAN ||
-            valueType->kind() == TypeKind::TINYINT ||
-            valueType->kind() == TypeKind::SMALLINT) {
+        } else if (const auto kind = paimonType->veloxType->kind();
+                   kind == TypeKind::BOOLEAN || kind == TypeKind::TINYINT ||
+                   kind == TypeKind::SMALLINT) {
           index.rangeBitmapChunkSize = 0;
         }
         break;
@@ -792,6 +787,23 @@ std::vector<FileIndex> fileIndexes(
   return result;
 }
 
+// Parses 'types', the Paimon types of the columns of 'rowType'.
+std::vector<PaimonType> parseTypes(
+    const std::vector<std::string>& types,
+    const RowTypePtr& rowType) {
+  VELOX_USER_CHECK_NOT_NULL(rowType, "Paimon write must have a row type");
+  VELOX_USER_CHECK_EQ(
+      types.size(),
+      rowType->size(),
+      "Paimon write must have a Paimon type for each column");
+  std::vector<PaimonType> paimonTypes;
+  paimonTypes.reserve(types.size());
+  for (column_index_t i = 0; i < rowType->size(); ++i) {
+    paimonTypes.emplace_back(PaimonType::parse(types[i], rowType->childAt(i)));
+  }
+  return paimonTypes;
+}
+
 void checkPartitionKeys(
     const RowType& rowType,
     const std::vector<std::string>& partitionKeys) {
@@ -802,38 +814,6 @@ void checkPartitionKeys(
     const bool inserted = keys.insert(key).second;
     VELOX_USER_CHECK(inserted, "Duplicate Paimon partition column: {}", key);
   }
-}
-
-void checkTimestampPrecisions(
-    const RowType& rowType,
-    const std::unordered_map<std::string, int32_t>& timestampPrecisions) {
-  size_t numTimestamps{0};
-  for (column_index_t i = 0; i < rowType.size(); ++i) {
-    if (rowType.childAt(i)->kind() != TypeKind::TIMESTAMP) {
-      continue;
-    }
-    ++numTimestamps;
-    const auto& name = rowType.nameOf(i);
-    const auto it = timestampPrecisions.find(name);
-    VELOX_USER_CHECK(
-        it != timestampPrecisions.end(),
-        "Paimon TIMESTAMP column must have a precision: {}",
-        name);
-    VELOX_USER_CHECK_GE(
-        it->second,
-        0,
-        "Precision of a Paimon TIMESTAMP column must be from 0 to 9: {}",
-        name);
-    VELOX_USER_CHECK_LE(
-        it->second,
-        9,
-        "Precision of a Paimon TIMESTAMP column must be from 0 to 9: {}",
-        name);
-  }
-  VELOX_USER_CHECK_EQ(
-      timestampPrecisions.size(),
-      numTimestamps,
-      "Paimon timestamp precisions must be of TIMESTAMP columns");
 }
 
 // Returns whether writes to the fixed buckets of a table restore them. See
@@ -874,13 +854,11 @@ int64_t targetFileSize(bool primaryKeyTable, const Options& options) {
 
 PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     const RowTypePtr& rowType,
-    const std::unordered_map<std::string, int32_t>& timestampPrecisions,
+    const std::vector<PaimonType>& types,
     const std::vector<std::string>& partitionKeys,
     const std::vector<std::string>& primaryKeys,
     const Options& options,
     bool overwrite) {
-  VELOX_USER_CHECK_NOT_NULL(rowType, "Paimon write must have a row type");
-  checkTimestampPrecisions(*rowType, timestampPrecisions);
   checkPartitionKeys(*rowType, partitionKeys);
   PaimonInsertTableHandle::WriteOptions writeOptions;
   const bool primaryKeyTable = !primaryKeys.empty();
@@ -1011,8 +989,7 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   writeOptions.statsDenseStore =
       booleanOption(options, "metadata.stats-dense-store", true);
   setStatsModes(*rowType, options, writeOptions);
-  writeOptions.fileIndexes =
-      fileIndexes(*rowType, timestampPrecisions, options);
+  writeOptions.fileIndexes = fileIndexes(*rowType, types, options);
   if (const auto* threshold =
           findOption(options, "file-index.in-manifest-threshold")) {
     writeOptions.fileIndexInManifestThreshold =
@@ -1085,7 +1062,7 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
     int64_t schemaId,
     RowTypePtr rowType,
     std::vector<PaimonFieldId> fieldIds,
-    std::unordered_map<std::string, int32_t> timestampPrecisions,
+    const std::vector<std::string>& types,
     std::unordered_map<std::string, int32_t> charLengths,
     std::vector<std::string> partitionKeys,
     std::vector<std::string> primaryKeys,
@@ -1097,7 +1074,7 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
       schemaId_(schemaId),
       rowType_(std::move(rowType)),
       fieldIds_(std::move(fieldIds)),
-      timestampPrecisions_(std::move(timestampPrecisions)),
+      types_(parseTypes(types, rowType_)),
       charLengths_(std::move(charLengths)),
       partitionKeys_(std::move(partitionKeys)),
       primaryKeys_(std::move(primaryKeys)),
@@ -1107,7 +1084,7 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
       schemas_(std::move(schemas)),
       writeOptions_(parseWriteOptions(
           rowType_,
-          timestampPrecisions_,
+          types_,
           partitionKeys_,
           primaryKeys_,
           options_,
@@ -1139,24 +1116,18 @@ PaimonKeyComparator PaimonInsertTableHandle::keyComparator() const {
   std::vector<int32_t> timestampPrecisions;
   timestampPrecisions.reserve(keys.size());
   for (const auto& key : keys) {
-    const auto& type = rowType_->findChild(key);
-    types.emplace_back(type);
-    timestampPrecisions.emplace_back(
-        type->kind() == TypeKind::TIMESTAMP ? timestampPrecision(key) : 0);
+    const auto& type = columnType(key);
+    types.emplace_back(type.veloxType);
+    timestampPrecisions.emplace_back(type.precision);
   }
   return PaimonKeyComparator(
       ROW(std::vector<std::string>(keys), std::move(types)),
       std::move(timestampPrecisions));
 }
 
-int32_t PaimonInsertTableHandle::timestampPrecision(
+const PaimonType& PaimonInsertTableHandle::columnType(
     const std::string& name) const {
-  const auto it = timestampPrecisions_.find(name);
-  VELOX_CHECK(
-      it != timestampPrecisions_.end(),
-      "Paimon column is not a TIMESTAMP column: {}",
-      name);
-  return it->second;
+  return types_[rowType_->getChildIdx(name)];
 }
 
 int32_t PaimonInsertTableHandle::charLength(const std::string& name) const {
@@ -1190,11 +1161,11 @@ folly::dynamic PaimonInsertTableHandle::serialize() const {
     fieldIds.push_back(fieldId.serialize());
   }
   obj["fieldIds"] = std::move(fieldIds);
-  folly::dynamic timestampPrecisions = folly::dynamic::object;
-  for (const auto& [name, precision] : timestampPrecisions_) {
-    timestampPrecisions[name] = precision;
+  folly::dynamic types = folly::dynamic::array;
+  for (const auto& type : types_) {
+    types.push_back(type.toString());
   }
-  obj["timestampPrecisions"] = std::move(timestampPrecisions);
+  obj[kTypesKey] = std::move(types);
   folly::dynamic charLengths = folly::dynamic::object;
   for (const auto& [name, length] : charLengths_) {
     charLengths[name] = length;
@@ -1225,11 +1196,6 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
   for (const auto& fieldId : obj.at("fieldIds")) {
     fieldIds.push_back(PaimonFieldId::create(fieldId));
   }
-  std::unordered_map<std::string, int32_t> timestampPrecisions;
-  for (const auto& [name, precision] : obj.at("timestampPrecisions").items()) {
-    timestampPrecisions.emplace(
-        name.asString(), static_cast<int32_t>(precision.asInt()));
-  }
   std::unordered_map<std::string, int32_t> charLengths;
   for (const auto& [name, length] : obj.at("charLengths").items()) {
     charLengths.emplace(name.asString(), static_cast<int32_t>(length.asInt()));
@@ -1252,7 +1218,7 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
       obj.at("schemaId").asInt(),
       ISerializable::deserialize<RowType>(obj.at("rowType"), context),
       std::move(fieldIds),
-      std::move(timestampPrecisions),
+      ISerializable::deserialize<std::vector<std::string>>(obj.at(kTypesKey)),
       std::move(charLengths),
       ISerializable::deserialize<std::vector<std::string>>(
           obj.at("partitionKeys")),
