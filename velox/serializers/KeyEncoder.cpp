@@ -16,6 +16,7 @@
 #include "velox/serializers/KeyEncoder.h"
 
 #include "velox/common/base/SimdUtil.h"
+#include "velox/serializers/KeyString.h"
 #include "velox/type/Timestamp.h"
 #include "velox/vector/FlatVector.h"
 
@@ -225,23 +226,18 @@ FOLLY_ALWAYS_INLINE void encodeInt(T value, bool descending, char*& out) {
   out += sizeof(value);
 }
 
-template <bool kBounded>
 FOLLY_ALWAYS_INLINE bool encodeStringByte(
     uint8_t byte,
     bool descending,
     char*& out,
     const char* outEnd) {
-  if constexpr (kBounded) {
-    if (out >= outEnd) {
-      return false;
-    }
+  if (out >= outEnd) {
+    return false;
   }
   if (byte == 0 || byte == 1) {
     encodeByte(1, descending, out);
-    if constexpr (kBounded) {
-      if (out >= outEnd) {
-        return false;
-      }
+    if (out >= outEnd) {
+      return false;
     }
     encodeByte(static_cast<int8_t>(byte), descending, out);
   } else {
@@ -250,10 +246,9 @@ FOLLY_ALWAYS_INLINE bool encodeStringByte(
   return true;
 }
 
-// Shared string encoder for both unbounded full-key encoding (kBounded = false)
-// and bounded prefix encoding (kBounded = true).
-template <bool kBounded>
-FOLLY_ALWAYS_INLINE bool encodeStringImpl(
+// Writes what KeyString::encode() writes for a string, up to 'outEnd', and
+// returns false if that cuts it.
+FOLLY_ALWAYS_INLINE bool encodeStringPrefix(
     const char* data,
     size_t size,
     bool descending,
@@ -274,19 +269,14 @@ FOLLY_ALWAYS_INLINE bool encodeStringImpl(
       const auto needsEscape = (batch == zero) | (batch == one);
       const auto hasEscapes = !simd::none(needsEscape);
 
-      bool canBulkCopy = !hasEscapes;
-      if constexpr (kBounded) {
-        canBulkCopy =
-            canBulkCopy && (static_cast<size_t>(outEnd - out) >= kBatchSize);
-      }
-      if (canBulkCopy) {
+      if (!hasEscapes && static_cast<size_t>(outEnd - out) >= kBatchSize) {
         batch = batch ^ xorBatch;
         batch.store_unaligned(reinterpret_cast<uint8_t*>(out));
         out += kBatchSize;
         offset += kBatchSize;
       } else {
         for (size_t i{0}; i < kBatchSize; ++i) {
-          if (!encodeStringByte<kBounded>(
+          if (!encodeStringByte(
                   static_cast<uint8_t>(data[offset + i]),
                   descending,
                   out,
@@ -300,72 +290,17 @@ FOLLY_ALWAYS_INLINE bool encodeStringImpl(
   }
 
   for (; offset < size; ++offset) {
-    if (!encodeStringByte<kBounded>(
+    if (!encodeStringByte(
             static_cast<uint8_t>(data[offset]), descending, out, outEnd)) {
       return false;
     }
   }
 
-  if constexpr (kBounded) {
-    if (out >= outEnd) {
-      return false;
-    }
+  if (out >= outEnd) {
+    return false;
   }
   encodeByte(0, descending, out);
   return true;
-}
-
-FOLLY_ALWAYS_INLINE bool encodeString(
-    const char* data,
-    size_t size,
-    bool descending,
-    char*& out,
-    std::optional<size_t> maxBytes = std::nullopt) {
-  if (maxBytes.has_value()) {
-    return encodeStringImpl<true>(data, size, descending, out, out + *maxBytes);
-  }
-  encodeStringImpl<false>(data, size, descending, out, nullptr);
-  return true;
-}
-
-FOLLY_ALWAYS_INLINE size_t stringEncodedSize(const char* data, size_t size) {
-  size_t countZeros{0};
-  size_t countOnes{0};
-  size_t offset{0};
-
-  // Process bytes in SIMD batches
-  constexpr size_t kBatchSize = xsimd::batch<uint8_t>::size;
-  if (size >= kBatchSize) {
-    const auto zero = xsimd::batch<uint8_t>::broadcast(0);
-    const auto one = xsimd::batch<uint8_t>::broadcast(1);
-
-    for (; offset + kBatchSize <= size; offset += kBatchSize) {
-      auto batch = xsimd::batch<uint8_t>::load_unaligned(
-          reinterpret_cast<const uint8_t*>(data + offset));
-
-      // Count bytes that equal 0
-      const auto isZero = (batch == zero);
-      const auto zeroMask = simd::toBitMask(isZero);
-      countZeros += __builtin_popcount(zeroMask);
-
-      // Count bytes that equal 1
-      const auto isOne = (batch == one);
-      const auto oneMask = simd::toBitMask(isOne);
-      countOnes += __builtin_popcount(oneMask);
-    }
-  }
-
-  // Process remaining bytes using standard algorithms
-  const auto* remaining = reinterpret_cast<const uint8_t*>(data + offset);
-  const auto remainingSize = size - offset;
-
-  countZeros += std::count(remaining, remaining + remainingSize, 0);
-  countOnes += std::count(remaining, remaining + remainingSize, 1);
-
-  // Each 0 or 1 byte needs 2 bytes (escape byte + actual byte)
-  // Other bytes need 1 byte
-  // Plus 1 terminator byte
-  return size + countZeros + countOnes + 1;
 }
 
 FOLLY_ALWAYS_INLINE void encodeBool(bool value, char*& out) {
@@ -456,8 +391,7 @@ void addColumnEncodedSizeTyped(
   if constexpr (KIND == TypeKind::VARCHAR || KIND == TypeKind::VARBINARY) {
     for (auto i = 0; i < nonNullRows.size(); ++i) {
       const auto view = decodedSource.valueAt<StringView>(nonNullRows[i]);
-      *nonNullSizePtrs[i] +=
-          kNullByteSize + stringEncodedSize(view.data(), view.size());
+      *nonNullSizePtrs[i] += kNullByteSize + KeyString::encodedSize(view);
     }
   } else {
     // Fixed-width scalar types
@@ -752,7 +686,7 @@ void encodeStringType(
         // Encode non-null indicator followed by data
         encodeBool(!nullLast, rowOffsets[row]);
         const auto value = decodedVector.valueAt<StringView>(row);
-        encodeString(value.data(), value.size(), descending, rowOffsets[row]);
+        rowOffsets[row] = KeyString::encode(value, descending, rowOffsets[row]);
       }
     }
   } else {
@@ -760,7 +694,7 @@ void encodeStringType(
       // Encode non-null indicator followed by data
       encodeBool(!nullLast, rowOffsets[row]);
       const auto value = decodedVector.valueAt<StringView>(row);
-      encodeString(value.data(), value.size(), descending, rowOffsets[row]);
+      rowOffsets[row] = KeyString::encode(value, descending, rowOffsets[row]);
     }
   }
 }
@@ -1516,19 +1450,23 @@ bool encodeCellTyped(
   }
   if constexpr (std::is_same_v<T, StringView>) {
     // At least 1 byte is needed for the string terminator (empty string) or a
-    // truncated prefix byte; encodeString writes up to '*maxBytes - offset'.
+    // truncated prefix byte.
     if (!checkLimit(1)) {
       return false;
     }
     const StringView value = cell.template value<StringView>();
     char* outPtr = reinterpret_cast<char*>(out + offset);
-    const bool complete = encodeString(
-        value.data(),
-        value.size(),
-        descending,
-        outPtr,
-        maxBytes.has_value() ? std::make_optional<size_t>(*maxBytes - offset)
-                             : std::nullopt);
+    bool complete{true};
+    if (maxBytes.has_value()) {
+      complete = encodeStringPrefix(
+          value.data(),
+          value.size(),
+          descending,
+          outPtr,
+          reinterpret_cast<const char*>(out + *maxBytes));
+    } else {
+      outPtr = KeyString::encode(value, descending, outPtr);
+    }
     offset =
         static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(outPtr) - out);
     return complete;

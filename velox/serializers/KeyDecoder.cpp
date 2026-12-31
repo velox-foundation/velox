@@ -21,7 +21,9 @@
 
 #include <folly/lang/Bits.h>
 
+#include "velox/buffer/Buffer.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/serializers/KeyString.h"
 #include "velox/type/Timestamp.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/FlatVector.h"
@@ -119,6 +121,13 @@ struct Cursor {
     return value;
   }
 
+  // Returns the string at the cursor. It points into the key, or into 'buffer'
+  // when the key does not hold its bytes as they are.
+  std::string_view
+  readString(bool descending, memory::MemoryPool* pool, BufferPtr& buffer) {
+    return KeyString::decode(encodedKey, descending, pool, offset_, buffer);
+  }
+
   size_t offset() const {
     return offset_;
   }
@@ -173,30 +182,6 @@ bool decodeBoolean(Cursor& cursor, bool descending) {
   return decoded == 2;
 }
 
-std::string decodeString(Cursor& cursor, bool descending) {
-  std::string result;
-
-  while (true) {
-    const auto decoded = decodeByte(cursor.readRawByte(), descending);
-    if (decoded == 0) {
-      return result;
-    }
-
-    if (decoded == 1) {
-      const auto decodedEscaped = decodeByte(cursor.readRawByte(), descending);
-      VELOX_CHECK(
-          decodedEscaped == 0 || decodedEscaped == 1,
-          "Malformed encoded key: invalid escaped string byte {} at offset {}",
-          static_cast<uint32_t>(decodedEscaped),
-          cursor.offset() - 1);
-      result.push_back(static_cast<char>(decodedEscaped));
-      continue;
-    }
-
-    result.push_back(static_cast<char>(decoded));
-  }
-}
-
 double decodeDouble(Cursor& cursor, bool descending) {
   constexpr uint64_t kSignBit = 1ULL << 63;
 
@@ -223,11 +208,14 @@ float decodeReal(Cursor& cursor, bool descending) {
   return result;
 }
 
+// 'stringBuffer' holds a string that its key does not hold as it is, and is
+// reused across calls.
 void decodeValue(
     Cursor& cursor,
     const TypePtr& type,
     const core::SortOrder& sortOrder,
     vector_size_t row,
+    BufferPtr& stringBuffer,
     VectorPtr& output) {
   const bool nullLast = !sortOrder.isNullsFirst();
   const bool descending = !sortOrder.isAscending();
@@ -272,7 +260,8 @@ void decodeValue(
       return;
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY: {
-      const auto value = decodeString(cursor, descending);
+      const auto value =
+          cursor.readString(descending, output->pool(), stringBuffer);
       output->asFlatVector<StringView>()->set(row, makeStringView(value));
       return;
     }
@@ -342,6 +331,7 @@ RowVectorPtr KeyDecoder::decode(
         BaseVector::create(outputType_->childAt(column), numRows, pool_));
   }
 
+  BufferPtr stringBuffer;
   for (vector_size_t row = 0; row < numRows; ++row) {
     Cursor cursor(encodedKeys[static_cast<size_t>(row)]);
     for (size_t column = 0; column < outputType_->size(); ++column) {
@@ -351,6 +341,7 @@ RowVectorPtr KeyDecoder::decode(
           outputType_->childAt(columnIndex),
           sortOrders_[column],
           row,
+          stringBuffer,
           children.at(column));
     }
 
