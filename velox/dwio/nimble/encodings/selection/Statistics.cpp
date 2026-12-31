@@ -71,13 +71,26 @@ denseRangeSize(T minValue, T maxValue, size_t valueCount) {
   return static_cast<uint32_t>(rangeDistance) + 1;
 }
 
-// Returns how many unique values populateHashUniqueCounts() reserves room for.
-// NOTE: There is no science behind a third of the values. Just trying to
-// minimize internal allocations... A growing map hashes its keys again, which
-// costs the most for long strings, so those get room for every value. Long
-// strings fit few values in a chunk, which keeps that room small.
+// Returns the number of runs of equal values in 'values'.
+template <typename T>
+size_t countRuns(std::span<const T> values) {
+  if (values.empty()) {
+    return 0;
+  }
+  size_t numRuns{1};
+  for (size_t i = 1; i < values.size(); ++i) {
+    numRuns += values[i] != values[i - 1];
+  }
+  return numRuns;
+}
+
+// Avoid rehashing long strings. A chunk holds few of them, so reserving
+// space for every value costs little. For other inputs, keep the one-third
+// heuristic and raise the reservation to cover up to 1,024 possible keys.
 template <typename T, typename InputType>
-size_t uniqueCountsReservation(std::span<const InputType> values) {
+size_t uniqueCountsReservation(
+    std::span<const InputType> values,
+    size_t maxUniques) {
   if constexpr (nimble::isStringType<T>()) {
     uint64_t totalBytes{0};
     for (const auto& value : values) {
@@ -88,16 +101,37 @@ size_t uniqueCountsReservation(std::span<const InputType> values) {
       return values.size();
     }
   }
-  return values.size() / 3;
+  constexpr size_t kMaxShortStreamRoom{1'024};
+  return std::max(values.size() / 3, std::min(maxUniques, kMaxShortStreamRoom));
 }
 
 template <typename T, typename InputType>
 MapType<T, InputType> populateHashUniqueCounts(
     std::span<const InputType> values) {
   MapType<T, InputType> uniqueCounts;
-  uniqueCounts.reserve(uniqueCountsReservation<T>(values));
-  for (auto i = 0; i < values.size(); ++i) {
-    ++uniqueCounts[values[i]];
+  if constexpr (nimble::isNumericType<InputType>()) {
+    const auto numRuns = countRuns(values);
+    uniqueCounts.reserve(uniqueCountsReservation<T>(values, numRuns));
+
+    // Use the average across the whole stream. Finding each run boundary
+    // costs a branch that often mispredicts on short runs.
+    constexpr size_t kMinAverageRunLength{3};
+    if (values.size() >= numRuns * kMinAverageRunLength) {
+      for (size_t begin = 0; begin < values.size();) {
+        auto end = begin + 1;
+        while (end < values.size() && values[end] == values[begin]) {
+          ++end;
+        }
+        uniqueCounts[values[begin]] += end - begin;
+        begin = end;
+      }
+      return uniqueCounts;
+    }
+  } else {
+    uniqueCounts.reserve(uniqueCountsReservation<T>(values, values.size()));
+  }
+  for (const auto& value : values) {
+    ++uniqueCounts[value];
   }
   return uniqueCounts;
 }

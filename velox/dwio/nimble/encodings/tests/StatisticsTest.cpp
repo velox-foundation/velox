@@ -13,11 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <map>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -245,6 +247,35 @@ TEST(StatisticsTest, runValues) {
 
   const std::vector<int32_t> empty;
   EXPECT_TRUE(nimble::Statistics<int32_t>::create(empty).runValues().empty());
+}
+
+// Counts are the same whether the stream has long runs, which are counted a run
+// at a time, or short ones, and whatever room its size reserves.
+TEST(StatisticsTest, uniqueCountsOfRuns) {
+  std::mt19937_64 rng{17};
+  for (const uint64_t runLength : {1, 2, 3, 4, 50}) {
+    for (const size_t numValues : {1, 2, 7, 128, 129, 1'024, 1'025, 5'000}) {
+      SCOPED_TRACE(
+          fmt::format("runLength {}, numValues {}", runLength, numValues));
+      std::vector<uint64_t> data;
+      std::map<uint64_t, uint64_t> expected;
+      data.reserve(numValues);
+      while (data.size() < numValues) {
+        // Few enough values that some repeat in separate runs, and far enough
+        // apart that they are hashed.
+        const uint64_t value = (rng() % 300) << 40;
+        for (uint64_t i = 0; i < runLength && data.size() < numValues; ++i) {
+          data.push_back(value);
+          ++expected[value];
+        }
+      }
+      const auto statistics = nimble::Statistics<uint64_t>::create(data);
+      const auto& uniqueCounts = statistics.uniqueCounts().value();
+      const std::map<uint64_t, uint64_t> counts{
+          uniqueCounts.cbegin(), uniqueCounts.cend()};
+      EXPECT_EQ(counts, expected);
+    }
+  }
 }
 
 TEST(StatisticsTest, uniqueValues) {
