@@ -19,7 +19,10 @@ on:
     paths:
       - .github/workflows/benchmark.yml
       - scripts/ci/benchmark-requirements.txt
+      - scripts/setup-common.sh
+      - scripts/setup-helper-functions.sh
       - scripts/setup-ubuntu.sh
+      - scripts/setup-versions.sh
 
   push:
     branches: [main]
@@ -53,24 +56,15 @@ jobs:
 
           persist-credentials: false
 
-      - name: Check setup script changes
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        if: ${{ github.event_name == 'pull_request' }}
-        id: setup-script-changes
-        with:
-          filters: |
-            setup_scripts:
-              - 'scripts/setup-ubuntu.sh'
-              - 'scripts/setup-common.sh'
-              - 'scripts/setup-versions.sh'
-
       - name: Restore Dependencies
-        if: ${{ github.event_name != 'pull_request' || steps.setup-script-changes.outputs.setup_scripts != 'true' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: restore-deps
         with:
           path: ${{ env.INSTALL_PREFIX }}
-          key: dependencies-benchmark-${{ hashFiles('velox/scripts/setup-ubuntu.sh') }}
+          key: >-
+            dependencies-benchmark-${{ hashFiles('velox/.github/workflows/benchmark.yml',
+            'velox/scripts/setup-ubuntu.sh', 'velox/scripts/setup-common.sh',
+            'velox/scripts/setup-helper-functions.sh', 'velox/scripts/setup-versions.sh') }}
 
       - name: Install apt dependencies
         env:
@@ -80,7 +74,7 @@ jobs:
           install_apt_deps
 
       - name: Install compiled dependencies
-        if: ${{ (github.event_name == 'pull_request' && steps.setup-script-changes.outputs.setup_scripts == 'true') || steps.restore-deps.outputs.cache-hit != 'true' }}
+        if: ${{ steps.restore-deps.outputs.cache-hit != 'true' }}
         env:
           CCACHE_DISABLE: 'true'
         run: |
@@ -102,7 +96,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.INSTALL_PREFIX }}
-          key: dependencies-benchmark-${{ hashFiles('velox/scripts/setup-ubuntu.sh') }}
+          key: ${{ steps.restore-deps.outputs.cache-primary-key }}
 
       - name: Restore ccache
         continue-on-error: true
