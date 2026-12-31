@@ -482,41 +482,6 @@ TEST_F(PaimonBucketFunctionTest, keyChannels) {
   }
 }
 
-TEST_F(PaimonBucketFunctionTest, charKeys) {
-  // Paimon Java stores and hashes a CHAR(4) value padded to 4 characters, so
-  // a CHAR(4) key buckets as a VARCHAR key of the padded values, whose buckets
-  // the Java cases check. kUnicode has 3 characters in 8 bytes, so it takes
-  // one space.
-  const auto chars = makeRowVector({makeNullableFlatVector<std::string>(
-      {"", "ab", kUnicode, "abcd", "abcde", std::nullopt})});
-  const auto padded = makeRowVector({makeNullableFlatVector<std::string>(
-      {"    ", "ab  ", kUnicode + " ", "abcd", "abcde", std::nullopt})});
-  const std::vector<Key> charKey = {
-      {.channel = 0, .type = VARCHAR(), .charLength = 4}};
-  for (const auto type :
-       {PaimonBucketFunctionType::kDefault, PaimonBucketFunctionType::kHive}) {
-    SCOPED_TRACE(fmt::format("{}", type));
-    PaimonBucketFunction function(type, 1'000, charKey, {});
-    PaimonBucketFunction expected(type, 1'000, keysOf(*padded), {});
-    const auto partitions = partitionsOf(function, *chars);
-    EXPECT_EQ(partitions, partitionsOf(expected, *padded));
-    // Unpadded, the short values land in other buckets.
-    PaimonBucketFunction unpadded(type, 1'000, keysOf(*chars), {});
-    EXPECT_NE(partitionsOf(unpadded, *chars), partitions);
-  }
-
-  // The length survives serialization.
-  const PaimonPartitionFunctionSpec spec(
-      PaimonBucketFunctionType::kDefault, 1'000, charKey);
-  const auto serialized = spec.serialize();
-  EXPECT_EQ(serialized["keys"][0]["charLength"], 4);
-  const auto copy = ISerializable::deserialize<core::PartitionFunctionSpec>(
-      serialized, pool());
-  EXPECT_EQ(
-      partitionsOf(*copy->create(1'000, false), *chars),
-      partitionsOf(*spec.create(1'000, false), *chars));
-}
-
 TEST_F(PaimonBucketFunctionTest, bucketToPartition) {
   const auto input = makeRowVector({makeFlatVector<int32_t>({0, 1, 2, 3, 5})});
   PaimonBucketFunction function(
@@ -560,14 +525,6 @@ TEST_F(PaimonBucketFunctionTest, unsupportedKeys) {
   VELOX_ASSERT_THROW(
       PaimonBucketFunction(type, 4, {{0, TIMESTAMP(), -1}}, {}),
       "(-1 vs. 0) Precision of a Paimon TIMESTAMP bucket key must be from 0 to 9");
-  VELOX_ASSERT_THROW(
-      PaimonBucketFunction(
-          type, 4, {{.channel = 0, .type = VARBINARY(), .charLength = 4}}, {}),
-      "Paimon CHAR bucket key must be a VARCHAR column: VARBINARY");
-  VELOX_ASSERT_THROW(
-      PaimonBucketFunction(
-          type, 4, {{.channel = 0, .type = VARCHAR(), .charLength = -1}}, {}),
-      "(-1 vs. 0) Length of a Paimon CHAR bucket key is negative");
   VELOX_ASSERT_THROW(
       PaimonBucketFunction(
           static_cast<PaimonBucketFunctionType>(99), 4, {{0, INTEGER()}}, {}),

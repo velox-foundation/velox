@@ -457,13 +457,6 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// @param types Paimon types of the columns of 'rowType', in order, as Paimon
   /// Java's DataType.asSQLString() prints them, e.g. TIMESTAMP(3). The write
   /// fails for a type that PaimonType does not support, such as CHAR(n).
-  /// @param charLengths Length 'n' of each CHAR(n) column of 'rowType', by
-  /// column name: every CHAR column, data columns as well as partition and
-  /// bucket key columns, since data files store the padded values. Velox reads
-  /// CHAR as VARCHAR, without the padding to 'n' characters that Paimon Java
-  /// stores, so a write pads the values of these columns with padPaimonChars()
-  /// before it computes their buckets, partitions, keys and statistics and
-  /// writes them.
   /// @param partitionKeys The partition columns, in order.
   /// @param primaryKeys The primary key columns of a primary-key table.
   /// @param options The table options.
@@ -483,7 +476,6 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       RowTypePtr rowType,
       std::vector<PaimonFieldId> fieldIds,
       const std::vector<std::string>& types,
-      std::unordered_map<std::string, int32_t> charLengths,
       std::vector<std::string> partitionKeys,
       std::vector<std::string> primaryKeys,
       std::unordered_map<std::string, std::string> options,
@@ -514,10 +506,6 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
 
   /// Returns the Paimon type of the column 'name'.
   const PaimonType& columnType(const std::string& name) const;
-
-  /// Returns the length 'n' of the CHAR(n) column 'name', or 0 if the column
-  /// is not a CHAR column.
-  int32_t charLength(const std::string& name) const;
 
   const std::vector<std::string>& partitionKeys() const {
     return partitionKeys_;
@@ -582,8 +570,6 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   const std::vector<PaimonFieldId> fieldIds_;
   // Paimon types of the columns of 'rowType_', in order.
   const std::vector<PaimonType> types_;
-  // Length of each CHAR column, by column name.
-  const std::unordered_map<std::string, int32_t> charLengths_;
   // Partition columns, in the order of the partition path.
   const std::vector<std::string> partitionKeys_;
   // Primary key columns. Empty for an append-only table.

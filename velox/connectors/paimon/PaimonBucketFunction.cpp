@@ -28,7 +28,6 @@
 #include <folly/String.h>
 
 #include "velox/common/base/Exceptions.h"
-#include "velox/connectors/paimon/PaimonChars.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/functions/lib/HiveHash.h"
@@ -203,14 +202,6 @@ void checkBucketFunction(
           key.timestampPrecision,
           kMaxTimestampPrecision,
           "Precision of a Paimon TIMESTAMP bucket key must be from 0 to 9");
-    }
-    VELOX_USER_CHECK_GE(
-        key.charLength, 0, "Length of a Paimon CHAR bucket key is negative");
-    if (key.charLength > 0) {
-      VELOX_USER_CHECK(
-          *key.type == *VARCHAR(),
-          "Paimon CHAR bucket key must be a VARCHAR column: {}",
-          key.type->toString());
     }
   }
   switch (type) {
@@ -426,8 +417,6 @@ std::optional<uint32_t> PaimonBucketFunction::partition(
     std::vector<uint32_t>& partitions) {
   const auto numRows = input.size();
   rows_.resizeFill(numRows, true);
-  // Padded CHAR columns, which 'decodedKeys_' point into.
-  std::vector<VectorPtr> paddedKeys(keys_.size());
   for (size_t i = 0; i < keys_.size(); ++i) {
     const auto& column = input.childAt(keys_[i].channel);
     VELOX_CHECK(
@@ -435,12 +424,7 @@ std::optional<uint32_t> PaimonBucketFunction::partition(
         "Paimon bucket key column has a different type: {} vs. {}",
         column->type()->toString(),
         keys_[i].type->toString());
-    if (keys_[i].charLength == 0) {
-      decodedKeys_[i].decode(*column, rows_);
-      continue;
-    }
-    paddedKeys[i] = padPaimonChars(column, keys_[i].charLength, input.pool());
-    decodedKeys_[i].decode(*paddedKeys[i], rows_);
+    decodedKeys_[i].decode(*column, rows_);
   }
   partitions.resize(numRows);
   switch (type_) {
@@ -541,7 +525,6 @@ folly::dynamic PaimonPartitionFunctionSpec::serialize() const {
     obj["channel"] = key.channel;
     obj["type"] = key.type->serialize();
     obj["timestampPrecision"] = key.timestampPrecision;
-    obj["charLength"] = key.charLength;
     keys.push_back(std::move(obj));
   }
   folly::dynamic obj = folly::dynamic::object;
@@ -561,8 +544,7 @@ core::PartitionFunctionSpecPtr PaimonPartitionFunctionSpec::deserialize(
     keys.push_back(
         {static_cast<column_index_t>(key.at("channel").asInt()),
          ISerializable::deserialize<Type>(key.at("type")),
-         static_cast<int32_t>(key.at("timestampPrecision").asInt()),
-         static_cast<int32_t>(key.at("charLength").asInt())});
+         static_cast<int32_t>(key.at("timestampPrecision").asInt())});
   }
   return std::make_shared<PaimonPartitionFunctionSpec>(
       paimonBucketFunctionTypeFromString(

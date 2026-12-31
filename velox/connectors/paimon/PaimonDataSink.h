@@ -112,11 +112,6 @@ class PaimonDataSink : public hive::FileDataSink {
       FileHandleFactory* fileHandleFactory,
       folly::Executor* ioExecutor);
 
-  /// Pads the values of the CHAR columns of the table with spaces as Paimon
-  /// Java stores them (padPaimonChars()), then writes the rows. Partitions,
-  /// buckets, data files and their statistics all see the padded values.
-  void appendData(RowVectorPtr input) override;
-
  protected:
   // Returns a commit message for each writer that wrote files.
   std::vector<std::string> commitMessage() const override;
@@ -280,9 +275,6 @@ class PaimonDataSink : public hive::FileDataSink {
   // Unit of the TIMESTAMP columns of Parquet files, which store them as INT64,
   // or nullopt to store them as INT96.
   const std::optional<TimestampPrecision> parquetTimestampUnit_;
-
-  // Channel and length 'n' of each CHAR(n) column of the table.
-  const std::vector<std::pair<column_index_t, int32_t>> charColumns_;
 
   // Writers in the order of 'writers_'. ensureWriter() adds a writer here
   // before the base class creates its file writer.
