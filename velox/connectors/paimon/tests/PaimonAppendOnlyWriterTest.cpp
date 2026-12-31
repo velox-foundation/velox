@@ -178,6 +178,7 @@ class PaimonAppendOnlyWriterTest : public PaimonMergeReaderTestBase {
             /*primaryKeys=*/std::vector<std::string>{},
             std::move(options),
             /*overwrite=*/true,
+            /*rowKindColumn=*/std::nullopt,
             /*restore=*/nullptr,
             std::unordered_map<int64_t, PaimonTableHandle::Schema>{}),
         firstSequenceNumber,

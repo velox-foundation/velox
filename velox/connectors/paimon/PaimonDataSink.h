@@ -90,7 +90,8 @@ namespace facebook::velox::connector::paimon {
 class PaimonDataSink : public hive::FileDataSink {
  public:
   /// @param inputType The columns of the rows to write, which must be the
-  /// columns of the table: PaimonInsertTableHandle::rowType().
+  /// columns of the table, PaimonInsertTableHandle::rowType(), and then the
+  /// row kind column of the write if it has one.
   /// @param insertTableHandle The table to write to.
   /// @param connectorQueryCtx Query context with session properties and memory
   /// pools.

@@ -461,9 +461,9 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// 'file:/warehouse/db.db/table'.
   /// @param schemaId ID of the schema of the table that the data files are
   /// written with.
-  /// @param rowType The columns of the table, which are the columns that the
-  /// write takes, in order. Data files store them all, partition columns
-  /// included.
+  /// @param rowType The columns of the table, which are the first columns
+  /// that the write takes, in order. Data files store them all, partition
+  /// columns included.
   /// @param fieldIds Field IDs of the columns of 'rowType', in order.
   /// @param types Paimon types of the columns of 'rowType', in order, as Paimon
   /// Java's DataType.asSQLString() prints them, e.g. TIMESTAMP(3). The write
@@ -474,6 +474,11 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// @param overwrite Whether the write overwrites partitions, which Paimon
   /// Java's writers learn from withIgnorePreviousFiles(). The engine commits
   /// the overwrite.
+  /// @param rowKindColumn Name of the TINYINT column that the write of a
+  /// primary-key table takes after the columns of the table, if any. It
+  /// holds the row kind of each row as a PaimonRowKind value, as the rows of
+  /// Paimon Java's writers carry their kinds, and is not written. The column
+  /// of the 'rowkind.field' table option wins over it.
   /// @param restore Tells the write about the existing files of the buckets
   /// it writes. Must be set if WriteOptions::restoreBuckets is true.
   /// @param schemas The table schemas by ID that compactions need to read the
@@ -491,6 +496,7 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       std::vector<std::string> primaryKeys,
       std::unordered_map<std::string, std::string> options,
       bool overwrite,
+      std::optional<std::string> rowKindColumn,
       std::shared_ptr<const PaimonWriteRestore> restore,
       std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas);
 
@@ -532,6 +538,10 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
 
   bool overwrite() const {
     return overwrite_;
+  }
+
+  const std::optional<std::string>& rowKindColumn() const {
+    return rowKindColumn_;
   }
 
   /// Returns the PaimonWriteRestore, or nullptr if there is none.
@@ -589,6 +599,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   const std::unordered_map<std::string, std::string> options_;
   // Whether the write overwrites the partitions it writes.
   const bool overwrite_;
+  // TINYINT column that holds the row kind of each row, if any.
+  const std::optional<std::string> rowKindColumn_;
   // Existing state of the buckets the write writes, or nullptr.
   const std::shared_ptr<const PaimonWriteRestore> restore_;
   // Value of schemas().

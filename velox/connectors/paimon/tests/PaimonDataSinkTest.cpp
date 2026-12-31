@@ -285,6 +285,7 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     std::vector<std::string> primaryKeys{};
     std::unordered_map<std::string, std::string> options{};
     bool overwrite{false};
+    std::optional<std::string> rowKindColumn{};
     std::shared_ptr<const PaimonWriteRestore> restore{};
   };
 
@@ -441,6 +442,7 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         args.primaryKeys,
         args.options,
         args.overwrite,
+        args.rowKindColumn,
         args.restore,
         /*schemas=*/std::unordered_map<int64_t, PaimonTableHandle::Schema>{});
   }
@@ -1054,13 +1056,26 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         .copyResults(pool());
   }
 
+  // Returns the columns of the input of a write to 'handle': the columns of
+  // the table, and then the row kind column if the write has one.
+  static RowTypePtr inputType(const PaimonInsertTableHandle& handle) {
+    if (!handle.rowKindColumn().has_value()) {
+      return handle.rowType();
+    }
+    auto names = handle.rowType()->names();
+    auto types = handle.rowType()->children();
+    names.emplace_back(handle.rowKindColumn().value());
+    types.emplace_back(TINYINT());
+    return ROW(std::move(names), std::move(types));
+  }
+
   // Writes 'batches' with a sink of the connector and returns the commit
   // messages with the paths of the data files.
   Written write(
       const std::shared_ptr<const PaimonInsertTableHandle>& handle,
       const std::vector<RowVectorPtr>& batches) {
     auto sink = connector_->createDataSink(
-        handle->rowType(),
+        inputType(*handle),
         handle,
         connectorQueryCtx_.get(),
         CommitStrategy::kNoCommit);
@@ -2257,7 +2272,7 @@ TEST_F(PaimonDataSinkTest, appendCompactionErrors) {
                 PaimonWriteRestore::Bucket{}),
         });
         return connector_->createDataSink(
-            handle->rowType(),
+            inputType(*handle),
             handle,
             connectorQueryCtx_.get(),
             CommitStrategy::kNoCommit);
@@ -3616,7 +3631,7 @@ TEST_F(PaimonDataSinkTest, primaryKeyCompactionErrors) {
             .restore = std::make_shared<RecordingWriteRestore>(bucket),
         });
         return connector_->createDataSink(
-            handle->rowType(),
+            inputType(*handle),
             handle,
             connectorQueryCtx_.get(),
             CommitStrategy::kNoCommit);
@@ -3745,6 +3760,128 @@ TEST_F(PaimonDataSinkTest, primaryKeyErrors) {
         write(handle, {makeBatch({"a", "b", "c"}, {"+I", "-D", "-U"})});
     ASSERT_EQ(written.messages.size(), 1);
     EXPECT_EQ(written.messages[0].dataIncrement.newFiles[0].deleteRowCount, 2);
+  }
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyRowKindColumn) {
+  // The row kind column of a write gives the kinds of the rows with Paimon's
+  // values from 0 to 3, so a write with it writes what one with the kinds as
+  // '+I', '-U', '+U' and '-D' in the 'rowkind.field' column does. The
+  // 'rowkind.field' column wins over the row kind column, as Paimon Java's
+  // 'rowkind.field' wins over the kinds of its rows.
+  const auto tableType = primaryKeyTableType();
+  const std::vector<std::string> names{"a", "b", "a", "c", "b", "d", "d"};
+  const std::vector<std::string> kinds{
+      "+I", "+I", "-U", "+I", "-D", "+U", "+I"};
+  const auto numRows = static_cast<vector_size_t>(names.size());
+  const auto rows = makeRowVector(
+      tableType->names(),
+      {
+          makeConstant<int64_t>(1, numRows),
+          makeFlatVector<std::string>(names),
+          makeNullConstant(TypeKind::BIGINT, numRows),
+          makeFlatVector<int32_t>(numRows, [](auto row) { return row; }),
+          makeNullConstant(TypeKind::DOUBLE, numRows),
+          makeNullConstant(TypeKind::VARCHAR, numRows),
+          makeFlatVector<std::string>(kinds),
+      });
+  // Returns 'rows' with the row kind column 'rowKinds'.
+  const auto withRowKinds = [&](const VectorPtr& rowKinds) {
+    auto inputNames = tableType->names();
+    inputNames.emplace_back("_row_kind");
+    auto columns = rows->children();
+    columns.emplace_back(rowKinds);
+    return makeRowVector(inputNames, columns);
+  };
+  // Returns the handle of a write to the table with the table options
+  // 'options' and the row kind column 'rowKindColumn'.
+  const auto makePrimaryKeyHandle =
+      [&](std::unordered_map<std::string, std::string> options,
+          std::optional<std::string> rowKindColumn) {
+        options["bucket"] = "1";
+        return makeHandle({
+            .rowType = tableType,
+            .primaryKeys = {"name", "id"},
+            .options = std::move(options),
+            .rowKindColumn = std::move(rowKindColumn),
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        });
+      };
+  // Returns the commit message of the bucket that 'written' wrote, with the
+  // names and creation times of its data files cleared, and the bytes of the
+  // data files.
+  const auto contents = [&](const Written& written) {
+    EXPECT_EQ(written.messages.size(), 1);
+    auto message = written.messages.at(0);
+    std::vector<std::string> files;
+    for (auto& file : message.dataIncrement.newFiles) {
+      files.emplace_back(readFileBytes(written.paths.at(file.fileName)));
+      file.fileName.clear();
+      file.creationTimeMs = 0;
+    }
+    return std::make_pair(message.serialize(), std::move(files));
+  };
+
+  tableDirectory_ = common::testutil::TempDirectoryPath::create();
+  const auto fieldWritten = write(
+      makePrimaryKeyHandle({{"rowkind.field", "kind"}}, std::nullopt), {rows});
+  // The last rows of 'a' and 'b' are an UPDATE_BEFORE and a DELETE row.
+  ASSERT_EQ(fieldWritten.messages.size(), 1);
+  EXPECT_EQ(
+      fieldWritten.messages[0].dataIncrement.newFiles[0].deleteRowCount, 2);
+  const auto expected = contents(fieldWritten);
+  {
+    struct TestParam {
+      std::unordered_map<std::string, std::string> options;
+      std::vector<int8_t> rowKinds;
+
+      std::string debugString() const {
+        return fmt::format(
+            "options {}, rowKinds {}",
+            fmt::join(options, ", "),
+            fmt::join(rowKinds, ", "));
+      }
+    };
+    const std::vector<TestParam> testSettings = {
+        {{}, {0, 0, 1, 0, 3, 2, 0}},
+        {{{"rowkind.field", "kind"}}, {0, 0, 0, 0, 0, 0, 0}},
+    };
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(testData.debugString());
+      tableDirectory_ = common::testutil::TempDirectoryPath::create();
+      EXPECT_EQ(
+          contents(write(
+              makePrimaryKeyHandle(testData.options, "_row_kind"),
+              {withRowKinds(makeFlatVector<int8_t>(testData.rowKinds))})),
+          expected);
+    }
+  }
+  {
+    struct TestParam {
+      RowVectorPtr batch;
+      std::string error;
+
+      std::string debugString() const {
+        return error;
+      }
+    };
+    const std::vector<TestParam> testSettings = {
+        {withRowKinds(
+             makeNullableFlatVector<int8_t>({0, 0, std::nullopt, 0, 0, 0, 0})),
+         "Paimon row kind column must not be null: _row_kind"},
+        {withRowKinds(makeFlatVector<int8_t>({0, 0, 4, 0, 0, 0, 0})),
+         "Paimon row kind must be from 0 to 3: _row_kind"},
+        {withRowKinds(makeFlatVector<int8_t>({0, 0, -1, 0, 0, 0, 0})),
+         "Paimon row kind must be from 0 to 3: _row_kind"},
+    };
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(testData.debugString());
+      tableDirectory_ = common::testutil::TempDirectoryPath::create();
+      VELOX_ASSERT_THROW(
+          write(makePrimaryKeyHandle({}, "_row_kind"), {testData.batch}),
+          testData.error);
+    }
   }
 }
 
@@ -3956,6 +4093,24 @@ TEST_F(PaimonDataSinkTest, invalidSink) {
           connectorQueryCtx_.get(),
           CommitStrategy::kNoCommit),
       "Paimon write input must have the columns of the table");
+  {
+    const auto primaryKeyHandle = makeHandle({
+        .rowType = primaryKeyTableType(),
+        .primaryKeys = {"name", "id"},
+        .options = {{"bucket", "1"}},
+        .rowKindColumn = "_row_kind",
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    VELOX_ASSERT_THROW(
+        connector_->createDataSink(
+            primaryKeyHandle->rowType(),
+            primaryKeyHandle,
+            connectorQueryCtx_.get(),
+            CommitStrategy::kNoCommit),
+        "Paimon write input must have the columns of the table and then the "
+        "row kind column, if any");
+  }
   VELOX_ASSERT_THROW(
       connector_->createDataSink(
           handle->rowType(),

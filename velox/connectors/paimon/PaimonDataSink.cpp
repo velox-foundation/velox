@@ -85,6 +85,29 @@ RowTypePtr selectColumns(
   return ROW(std::vector<std::string>(names), std::move(types));
 }
 
+// Returns the columns of the input of a write to the table of 'handle': the
+// columns of the table, and then the row kind column if the write has one.
+RowTypePtr writeInputType(const PaimonInsertTableHandle& handle) {
+  if (!handle.rowKindColumn().has_value()) {
+    return handle.rowType();
+  }
+  auto names = handle.rowType()->names();
+  auto types = handle.rowType()->children();
+  names.emplace_back(handle.rowKindColumn().value());
+  types.emplace_back(TINYINT());
+  return ROW(std::move(names), std::move(types));
+}
+
+// Returns the channels of the input that the writers of the table of
+// 'handle' take: all columns of the table, since Paimon data files hold the
+// partition columns too, and the row kind column, which the writers of a
+// primary-key table read the row kinds from.
+std::vector<column_index_t> dataChannels(
+    const PaimonInsertTableHandle& handle) {
+  const auto inputType = writeInputType(handle);
+  return columnChannels(*inputType, inputType->names());
+}
+
 // Returns a computer of the partitions of the table of 'handle' that names a
 // null or blank value 'defaultPartitionName', or nullptr if the table is not
 // partitioned.
@@ -1046,10 +1069,7 @@ PaimonDataSink::PaimonDataSink(
           columnChannels(
               *insertTableHandle->rowType(),
               insertTableHandle->partitionKeys()),
-          // Paimon data files hold all columns, partition columns included.
-          columnChannels(
-              *insertTableHandle->rowType(),
-              insertTableHandle->rowType()->names()),
+          dataChannels(*insertTableHandle),
           std::max(insertTableHandle->writeOptions().numBuckets, 0),
           makeBucketFunction(*insertTableHandle),
           makePartitionIdGenerator(
@@ -1097,11 +1117,13 @@ PaimonDataSink::PaimonDataSink(
       !isCommitRequired(),
       "Paimon writes do not support the commit strategy: {}",
       CommitStrategyName::toName(commitStrategy_));
+  const auto expectedInputType = writeInputType(*insertTableHandle_);
   VELOX_USER_CHECK(
-      *inputType_ == *insertTableHandle_->rowType(),
-      "Paimon write input must have the columns of the table: {} vs. {}",
+      *inputType_ == *expectedInputType,
+      "Paimon write input must have the columns of the table and then the "
+      "row kind column, if any: {} vs. {}",
       inputType_->toString(),
-      insertTableHandle_->rowType()->toString());
+      expectedInputType->toString());
   if (compactionTableHandle_ != nullptr) {
     VELOX_CHECK_NOT_NULL(fileHandleFactory_);
   }

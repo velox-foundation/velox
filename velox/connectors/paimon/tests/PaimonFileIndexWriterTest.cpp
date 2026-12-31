@@ -108,6 +108,7 @@ class PaimonFileIndexWriterTest : public testing::Test,
         /*primaryKeys=*/{},
         std::move(options),
         /*overwrite=*/false,
+        /*rowKindColumn=*/std::nullopt,
         /*restore=*/nullptr,
         /*schemas=*/{});
   }

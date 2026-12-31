@@ -174,10 +174,14 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
           columnChannels(*handle_->rowType(), handle_->primaryKeys())),
       keyChannels_(
           columnChannels(*handle_->rowType(), primaryKeyOptions_.keys)),
-      rowKindChannel_(
+      tableRowKindChannel_(
           primaryKeyOptions_.rowKindField.has_value()
               ? std::optional<column_index_t>(handle_->rowType()->getChildIdx(
                     *primaryKeyOptions_.rowKindField))
+              : std::nullopt),
+      engineRowKindChannel_(
+          handle_->rowKindColumn().has_value()
+              ? std::optional<column_index_t>(handle_->rowType()->size())
               : std::nullopt),
       sortChannels_(makeSortChannels(*handle_)),
       sortPool_(sortPool),
@@ -245,18 +249,38 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
 
   auto kinds =
       BaseVector::create<FlatVector<int8_t>>(TINYINT(), numRows, pool_);
-  if (rowKindChannel_.has_value()) {
-    decoded_.decode(*input.childAt(*rowKindChannel_));
+  // The kind of a row comes from the first of these that the write has: the
+  // table column of the 'rowkind.field' option, which holds a short string such
+  // as "+I", or the row kind column that the engine adds to the input, which
+  // holds a PaimonRowKind value. Otherwise, the row is an insert. Same as
+  // Paimon Java's RowKindGenerator.getRowKind(), whose rows carry their kinds.
+  if (tableRowKindChannel_.has_value()) {
+    decoded_.decode(*input.childAt(*tableRowKindChannel_));
     for (vector_size_t row = 0; row < numRows; ++row) {
       VELOX_USER_CHECK(
           !decoded_.isNullAt(row),
           "Paimon row kind column must not be null: {}",
-          rowType.nameOf(*rowKindChannel_));
+          rowType.nameOf(*tableRowKindChannel_));
       const auto value = decoded_.valueAt<StringView>(row);
       kinds->set(
           row,
           static_cast<int8_t>(paimonRowKindFromShortString(
               std::string_view(value.data(), value.size()))));
+    }
+  } else if (engineRowKindChannel_.has_value()) {
+    decoded_.decode(*input.childAt(*engineRowKindChannel_));
+    const auto& name = handle_->rowKindColumn().value();
+    for (vector_size_t row = 0; row < numRows; ++row) {
+      VELOX_USER_CHECK(
+          !decoded_.isNullAt(row),
+          "Paimon row kind column must not be null: {}",
+          name);
+      const auto value = decoded_.valueAt<int8_t>(row);
+      VELOX_USER_CHECK_GE(
+          value, 0, "Paimon row kind must be from 0 to 3: {}", name);
+      VELOX_USER_CHECK_LE(
+          value, 3, "Paimon row kind must be from 0 to 3: {}", name);
+      kinds->set(row, value);
     }
   } else {
     for (vector_size_t row = 0; row < numRows; ++row) {
@@ -308,8 +332,8 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
   nextSequenceNumber_ += numKeptRows;
   std::vector<VectorPtr> columns;
   columns.reserve(bufferType_->size());
-  for (const auto& column : input.children()) {
-    columns.emplace_back(keep(column));
+  for (column_index_t channel = 0; channel < rowType.size(); ++channel) {
+    columns.emplace_back(keep(input.childAt(channel)));
   }
   columns.emplace_back(std::move(sequenceNumbers));
   columns.emplace_back(keep(kinds));

@@ -89,6 +89,7 @@ struct HandleArgs {
   std::vector<std::string> primaryKeys{};
   std::unordered_map<std::string, std::string> options{};
   bool overwrite{false};
+  std::optional<std::string> rowKindColumn{};
   std::shared_ptr<const PaimonWriteRestore> restore{
       std::make_shared<TestWriteRestore>(4, 9)};
   std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas{};
@@ -105,6 +106,7 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
       std::move(args.primaryKeys),
       std::move(args.options),
       args.overwrite,
+      std::move(args.rowKindColumn),
       std::move(args.restore),
       std::move(args.schemas));
 }
@@ -130,6 +132,7 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_THAT(handle->primaryKeys(), testing::IsEmpty());
   EXPECT_THAT(handle->options(), testing::IsEmpty());
   EXPECT_FALSE(handle->overwrite());
+  EXPECT_EQ(handle->rowKindColumn(), std::nullopt);
   EXPECT_EQ(handle->restore(), args.restore);
   EXPECT_TRUE(handle->supportsMultiThreading());
 
@@ -1106,6 +1109,36 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
   }
 }
 
+TEST_F(PaimonInsertTableHandleTest, invalidRowKindColumn) {
+  struct TestParam {
+    HandleArgs args;
+    std::string error;
+
+    std::string debugString() const {
+      return error;
+    }
+  };
+  // Returns the arguments of primaryKeyTableArgs() with the row kind column
+  // 'name'.
+  const auto withRowKindColumn = [](const std::string& name) {
+    auto args = primaryKeyTableArgs({});
+    args.rowKindColumn = name;
+    return args;
+  };
+  const std::vector<TestParam> testSettings = {
+      {withRowKindColumn(""), "Paimon row kind column name must not be empty"},
+      {withRowKindColumn("kind"),
+       "Paimon row kind column must not be a column of the table: kind"},
+      {{.rowKindColumn = "_row_kind"},
+       "Paimon writes to append-only tables do not support a row kind column "
+       "yet"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    VELOX_ASSERT_THROW(makeHandle(testData.args), testData.error);
+  }
+}
+
 TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
   struct TestParam {
     std::unordered_map<std::string, std::string> options;
@@ -1253,7 +1286,7 @@ TEST_F(PaimonInsertTableHandleTest, serde) {
         "PaimonInsertTableHandle[tablePath file:/warehouse/db.db/t, schemaId "
         "3, rowType ROW<id:BIGINT,dt:VARCHAR,ts:TIMESTAMP,tags:ARRAY<VARCHAR>>, "
         "partitionKeys [dt], fileFormat parquet, numBuckets 4, overwrite "
-        "false, restore TestWriteRestore[4, 9]]");
+        "false, rowKindColumn none, restore TestWriteRestore[4, 9]]");
     const auto copy = ISerializable::deserialize<PaimonInsertTableHandle>(
         handle->serialize());
     EXPECT_EQ(copy->serialize(), handle->serialize());
@@ -1276,6 +1309,18 @@ TEST_F(PaimonInsertTableHandleTest, serde) {
     EXPECT_EQ(copy->restore(), nullptr);
     EXPECT_EQ(
         copy->writeOptions().fileFormat, dwio::common::FileFormat::NIMBLE);
+  }
+  {
+    auto args = primaryKeyTableArgs({});
+    args.rowKindColumn = "_row_kind";
+    const auto handle = makeHandle(args);
+    EXPECT_EQ(handle->rowKindColumn(), "_row_kind");
+    EXPECT_THAT(
+        handle->toString(), testing::HasSubstr("rowKindColumn _row_kind"));
+    const auto copy = ISerializable::deserialize<PaimonInsertTableHandle>(
+        handle->serialize());
+    EXPECT_EQ(copy->serialize(), handle->serialize());
+    EXPECT_EQ(copy->rowKindColumn(), "_row_kind");
   }
 }
 
