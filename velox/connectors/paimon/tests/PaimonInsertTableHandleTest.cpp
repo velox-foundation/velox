@@ -251,6 +251,7 @@ HandleArgs indexedTableArgs(
           {"counts", MAP(INTEGER(), INTEGER())},
           {"times", MAP(VARCHAR(), TIMESTAMP())},
           {"amount", DECIMAL(20, 2)},
+          {"words", MAP(VARCHAR(), INTEGER())},
       }),
       .fieldIds =
           {{0, {}},
@@ -263,7 +264,8 @@ HandleArgs indexedTableArgs(
            {7, {}},
            {8, {{-1, {}}, {-1, {}}}},
            {9, {{-1, {}}, {-1, {}}}},
-           {10, {}}},
+           {10, {}},
+           {11, {{-1, {}}, {-1, {}}}}},
       .types =
           {"BIGINT",
            "STRING",
@@ -275,7 +277,8 @@ HandleArgs indexedTableArgs(
            "DECIMAL(10, 2)",
            "MAP<INT, INT>",
            "MAP<STRING, TIMESTAMP(6)>",
-           "DECIMAL(20, 2)"},
+           "DECIMAL(20, 2)",
+           "MULTISET<STRING>"},
       .options = std::move(options),
   };
 }
@@ -479,8 +482,11 @@ TEST_F(PaimonInsertTableHandleTest, invalidFileIndexes) {
        "Paimon table option must be for a column that a file index is of: "
        "file-index.bloom-filter.id.items"},
       {{{"file-index.bloom-filter.columns", "id[a]"}},
-       "(BIGINT vs. MAP) Paimon file index of a map key must be of a map "
-       "column: id[a]"},
+       "Paimon file index of a map key must be of a map column: id[a] BIGINT"},
+      // A multiset is a MAP in Velox, but Paimon Java indexes no keys of it.
+      {{{"file-index.bloom-filter.columns", "words[a]"}},
+       "Paimon file index of a map key must be of a map column: words[a] "
+       "MULTISET<STRING>"},
       {{{"file-index.bloom-filter.columns", "counts[1]"}},
        "(INTEGER vs. VARCHAR) Paimon file index of a map key must be of a map "
        "with VARCHAR keys: counts[1]"},

@@ -669,11 +669,14 @@ std::vector<FileIndex> fileIndexes(
     // Options of the index, after those of the map column of a map key.
     IndexOptions optionKeys;
     if (column.mapKey.has_value()) {
-      VELOX_USER_CHECK_EQ(
-          paimonType->veloxType->kind(),
-          TypeKind::MAP,
-          "Paimon file index of a map key must be of a map column: {}",
-          columnName);
+      // A MULTISET is a MAP in Velox too, but has no values to index.
+      const bool isMap = paimonType->veloxType->isMap() &&
+          paimonType->kind != PaimonType::Kind::kMultiset;
+      VELOX_USER_CHECK(
+          isMap,
+          "Paimon file index of a map key must be of a map column: {} {}",
+          columnName,
+          paimonType->toString());
       // Paimon Java's MapFileIndexMaintainer takes only string keys.
       VELOX_USER_CHECK_EQ(
           paimonType->veloxType->childAt(0)->kind(),
