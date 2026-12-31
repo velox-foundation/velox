@@ -155,8 +155,7 @@ using ColumnStatsMode = PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
 ColumnStatsMode parseStatsMode(
     const std::string& key,
     const std::string& value) {
-  std::string mode{value};
-  folly::toLowerAscii(mode);
+  const auto mode = lowerAscii(value);
   if (mode == "none") {
     return {.kind = ColumnStatsMode::Kind::kNone};
   }
@@ -451,16 +450,25 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
       fmt::join(primaryKeys, ", "));
   primaryKeyOptions.mergeOptions =
       PaimonTableHandle::MergeOptions::parse(rowType, primaryKeys, options);
-  if (const auto* producerOpts =
+  if (const auto* producer =
           findOption(options, PaimonTableOptions::kChangelogProducer)) {
-    std::string value{*producerOpts};
-    folly::toLowerAscii(value);
-    if (value == PaimonChangelogProducer::kInput) {
-      VELOX_NYI(
-          "Paimon writes do not support the 'changelog-producer' table "
-          "option 'input' yet");
-    }
+    primaryKeyOptions.changelogProducer =
+        paimonChangelogProducerFromString(*producer);
   }
+  if (primaryKeyOptions.mergeOptions.mergeEngine ==
+      PaimonMergeEngine::kFirstRow) {
+    VELOX_USER_CHECK(
+        primaryKeyOptions.changelogProducer == PaimonChangelogProducer::kNone ||
+            primaryKeyOptions.changelogProducer ==
+                PaimonChangelogProducer::kLookup,
+        "Paimon table option 'changelog-producer' of a first-row table must "
+        "be 'none' or 'lookup': {}",
+        primaryKeyOptions.changelogProducer);
+  }
+  primaryKeyOptions.changelogFilePrefix = stringOption(
+      options,
+      PaimonTableOptions::kChangelogFilePrefix,
+      kDefaultChangelogFilePrefix);
   if (const auto* fieldOpts =
           findOption(options, PaimonTableOptions::kRowKindField)) {
     VELOX_USER_CHECK(
@@ -514,14 +522,13 @@ std::optional<std::string> optionRequiringCompaction(
       PaimonMergeEngine::kFirstRow) {
     return "'merge-engine' = first-row";
   }
-  if (const auto* producer = findOption(options, "changelog-producer")) {
-    std::string value{*producer};
-    folly::toLowerAscii(value);
-    if (value == "lookup" || value == "full-compaction") {
-      return fmt::format("'changelog-producer' = {}", value);
-    }
+  if (primaryKeyOptions.changelogProducer == PaimonChangelogProducer::kLookup ||
+      primaryKeyOptions.changelogProducer ==
+          PaimonChangelogProducer::kFullCompaction) {
+    return fmt::format(
+        "'changelog-producer' = {}", primaryKeyOptions.changelogProducer);
   }
-  if (booleanOption(options, "force-lookup", false)) {
+  if (booleanOption(options, PaimonTableOptions::kForceLookup, false)) {
     return "'force-lookup' = true";
   }
   return std::nullopt;
@@ -850,6 +857,36 @@ int64_t targetFileSize(bool primaryKeyTable, const Options& options) {
                          : kDefaultTargetFileSize;
 }
 
+// Fails unless the options of changelog files, if set, have the values of the
+// options of data files that they default to: writes give changelog files the
+// format, compression and statistics of data files.
+void checkChangelogFileOptions(const Options& options) {
+  const auto checkOption = [&](const std::string& changelogKey,
+                               const std::string& dataKey,
+                               std::string_view defaultValue) {
+    if (const auto* value = findOption(options, changelogKey)) {
+      VELOX_USER_CHECK_EQ(
+          lowerAscii(*value),
+          lowerAscii(stringOption(options, dataKey, defaultValue)),
+          "Paimon writes do not support a '{}' other than '{}' yet",
+          changelogKey,
+          dataKey);
+    }
+  };
+  checkOption(
+      PaimonTableOptions::kChangelogFileFormat,
+      PaimonTableOptions::kFileFormat,
+      kDefaultFileFormat);
+  checkOption(
+      PaimonTableOptions::kChangelogFileCompression,
+      PaimonTableOptions::kFileCompression,
+      kDefaultFileCompression);
+  checkOption(
+      PaimonTableOptions::kChangelogFileStatsMode,
+      PaimonTableOptions::kMetadataStatsMode,
+      kDefaultMetadataStatsMode);
+}
+
 PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     const RowTypePtr& rowType,
     const std::vector<PaimonType>& types,
@@ -935,37 +972,50 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     }
   }
 
-  const auto format =
-      lowerAscii(stringOption(options, "file.format", kDefaultFileFormat));
+  const auto format = lowerAscii(stringOption(
+      options, PaimonTableOptions::kFileFormat, kDefaultFileFormat));
   writeOptions.fileFormat = dataFileFormat(format);
-  const auto compression =
-      stringOption(options, "file.compression", kDefaultFileCompression);
+  const auto compression = stringOption(
+      options, PaimonTableOptions::kFileCompression, kDefaultFileCompression);
   if (writeOptions.fileFormat == dwio::common::FileFormat::PARQUET) {
-    const auto* codec = findOption(options, "parquet.compression");
+    const auto* codec =
+        findOption(options, PaimonTableOptions::kParquetCompression);
     writeOptions.compressionKind = codec != nullptr
-        ? parquetCompressionKind("parquet.compression", *codec)
-        : parquetCompressionKind("file.compression", compression);
+        ? parquetCompressionKind(
+              PaimonTableOptions::kParquetCompression, *codec)
+        : parquetCompressionKind(
+              PaimonTableOptions::kFileCompression, compression);
   }
-  writeOptions.dataFilePrefix =
-      stringOption(options, "data-file.prefix", kDefaultDataFilePrefix);
+  writeOptions.dataFilePrefix = stringOption(
+      options, PaimonTableOptions::kDataFilePrefix, kDefaultDataFilePrefix);
   writeOptions.dataFileExtension = "." + format;
-  if (booleanOption(options, "file.suffix.include.compression", false)) {
+  if (booleanOption(
+          options, PaimonTableOptions::kFileSuffixIncludeCompression, false)) {
     if (const auto extension = compressionExtension(compression)) {
       writeOptions.dataFileExtension =
           fmt::format(".{}.{}", *extension, format);
     }
   }
-  if (const auto* directory = findOption(options, "data-file.path-directory")) {
+  if (primaryKeyTable &&
+      writeOptions.primaryKeyOptions->changelogProducer ==
+          PaimonChangelogProducer::kInput) {
+    checkChangelogFileOptions(options);
+  }
+  if (const auto* directory =
+          findOption(options, PaimonTableOptions::kDataFilePathDirectory)) {
     VELOX_USER_CHECK(
         !directory->empty(),
         "Paimon table option 'data-file.path-directory' must not be empty");
     writeOptions.dataFilePathDirectory = *directory;
   }
-  if (const auto* paths = findOption(options, "data-file.external-paths");
+  if (const auto* paths =
+          findOption(options, PaimonTableOptions::kDataFileExternalPaths);
       paths != nullptr && !paths->empty()) {
-    const auto strategy = lowerAscii(
-        stringOption(options, "data-file.external-paths.strategy", "none"));
-    if (strategy != "none") {
+    const auto strategy = lowerAscii(stringOption(
+        options,
+        PaimonTableOptions::kDataFileExternalPathsStrategy,
+        kDefaultExternalPathsStrategy));
+    if (strategy != kDefaultExternalPathsStrategy) {
       VELOX_NYI("Paimon writes do not support external data file paths yet");
     }
   }
@@ -981,18 +1031,20 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
         PaimonTableOptions::kWriteBatchSize);
   }
   writeOptions.partitionDefaultName = stringOption(
-      options, "partition.default-name", writeOptions.partitionDefaultName);
+      options,
+      PaimonTableOptions::kPartitionDefaultName,
+      writeOptions.partitionDefaultName);
   writeOptions.partitionLegacyName =
-      booleanOption(options, "partition.legacy-name", true);
-  writeOptions.statsDenseStore =
-      booleanOption(options, "metadata.stats-dense-store", true);
+      booleanOption(options, PaimonTableOptions::kPartitionLegacyName, true);
+  writeOptions.statsDenseStore = booleanOption(
+      options, PaimonTableOptions::kMetadataStatsDenseStore, true);
   setStatsModes(*rowType, options, writeOptions);
   writeOptions.fileIndexes = fileIndexes(*rowType, types, options);
-  if (const auto* threshold =
-          findOption(options, "file-index.in-manifest-threshold")) {
+  if (const auto* threshold = findOption(
+          options, PaimonTableOptions::kFileIndexInManifestThreshold)) {
     writeOptions.fileIndexInManifestThreshold =
         PaimonTableOptions::parseMemorySize(
-            "file-index.in-manifest-threshold", *threshold);
+            PaimonTableOptions::kFileIndexInManifestThreshold, *threshold);
   }
   writeOptions.dataEvolution =
       booleanOption(options, PaimonTableOptions::kDataEvolutionEnabled, false);

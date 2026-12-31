@@ -28,24 +28,6 @@
 
 namespace facebook::velox::connector::paimon {
 
-/// Values of the PaimonTableOptions::kChangelogProducer table option, which
-/// Paimon Java accepts in any capitalization.
-class PaimonChangelogProducer {
- public:
-  /// Writes no changelog files.
-  static constexpr const char* kNone = "none";
-
-  /// Writes the input rows as changelog files when the writer flushes them.
-  static constexpr const char* kInput = "input";
-
-  /// Writes changelog files with each full compaction.
-  static constexpr const char* kFullCompaction = "full-compaction";
-
-  /// Writes changelog files with lookup compaction, which looks up keys in
-  /// higher levels.
-  static constexpr const char* kLookup = "lookup";
-};
-
 /// Names of the aggregate functions of the columns of an aggregation table, the
 /// values of the PaimonTableOptions::fieldAggregateFunction() and
 /// PaimonTableOptions::kFieldsDefaultAggregateFunction options, as Paimon

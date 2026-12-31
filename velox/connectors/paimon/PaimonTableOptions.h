@@ -61,8 +61,8 @@ class PaimonTableOptions {
   static constexpr const char* kSequenceSnapshotOrdering =
       "sequence.snapshot-ordering";
 
-  /// How a primary-key table writes changelog files, one of the
-  /// PaimonChangelogProducer values.
+  /// How a primary-key table writes changelog files, the string of a
+  /// PaimonChangelogProducer in any capitalization. 'none' unless set.
   static constexpr const char* kChangelogProducer = "changelog-producer";
 
   /// Whether writes mark replaced rows in deletion vectors.
@@ -149,9 +149,50 @@ class PaimonTableOptions {
   /// not set, as in Paimon Java.
   static constexpr const char* kWriteCompactionSkip = "write.compaction-skip";
 
+  /// Format of data files in any capitalization. kDefaultFileFormat unless
+  /// set.
+  static constexpr const char* kFileFormat = "file.format";
+
+  /// Compression of data files. kDefaultFileCompression unless set. Applies
+  /// only to Parquet files: the Nimble writer picks its own compression.
+  static constexpr const char* kFileCompression = "file.compression";
+
+  /// Whether the extensions of data files name their compression.
+  static constexpr const char* kFileSuffixIncludeCompression =
+      "file.suffix.include.compression";
+
+  /// Compression of Parquet files, a parquet-mr codec name, which overrides
+  /// kFileCompression.
+  static constexpr const char* kParquetCompression = "parquet.compression";
+
+  /// Start of the names of data files. kDefaultDataFilePrefix unless set.
+  static constexpr const char* kDataFilePrefix = "data-file.prefix";
+
   /// Whether the data files of a primary-key table leave out the _KEY_
   /// columns, which copy columns of the table.
   static constexpr const char* kDataFileThinMode = "data-file.thin-mode";
+
+  /// Directory in the table that holds the partition and bucket directories of
+  /// data files. The directory of the table unless set.
+  static constexpr const char* kDataFilePathDirectory =
+      "data-file.path-directory";
+
+  /// Comma-separated roots of data files outside the table.
+  static constexpr const char* kDataFileExternalPaths =
+      "data-file.external-paths";
+
+  /// How writes pick the roots of kDataFileExternalPaths: 'none',
+  /// 'specific-fs', 'round-robin', 'entropy-inject' or 'weight-robin'.
+  static constexpr const char* kDataFileExternalPathsStrategy =
+      "data-file.external-paths.strategy";
+
+  /// Partition value of a path for a null or blank value.
+  /// kDefaultPartitionName unless set.
+  static constexpr const char* kPartitionDefaultName = "partition.default-name";
+
+  /// Whether paths hold the partition values as Java's toString() formats them,
+  /// or else as a cast to STRING does. True unless set.
+  static constexpr const char* kPartitionLegacyName = "partition.legacy-name";
 
   /// Stats mode of the columns that do not set one with fieldStatsMode():
   /// 'none', 'counts', 'full' or 'truncate(<length>)'. 'truncate(16)' unless
@@ -162,6 +203,31 @@ class PaimonTableOptions {
   /// set.
   static constexpr const char* kMetadataStatsKeepFirstNColumns =
       "metadata.stats-keep-first-n-columns";
+
+  /// Whether the metadata of data files leaves out the stats of the columns
+  /// that collect none, rather than holding nulls for them. True unless set.
+  static constexpr const char* kMetadataStatsDenseStore =
+      "metadata.stats-dense-store";
+
+  /// Size of the file indexes of a data file above which they go to an index
+  /// file rather than into the metadata of the data file, a memory size.
+  /// '500 b' unless set.
+  static constexpr const char* kFileIndexInManifestThreshold =
+      "file-index.in-manifest-threshold";
+
+  /// Start of the names of changelog files. 'changelog-' unless set.
+  static constexpr const char* kChangelogFilePrefix = "changelog-file.prefix";
+
+  /// Format of changelog files. kFileFormat unless set.
+  static constexpr const char* kChangelogFileFormat = "changelog-file.format";
+
+  /// Compression of changelog files. kFileCompression unless set.
+  static constexpr const char* kChangelogFileCompression =
+      "changelog-file.compression";
+
+  /// Stats mode of changelog files. kMetadataStatsMode unless set.
+  static constexpr const char* kChangelogFileStatsMode =
+      "changelog-file.stats-mode";
 
   /// Whether a primary-key table is a chain table, whose compactions keep
   /// DELETE rows in every level.

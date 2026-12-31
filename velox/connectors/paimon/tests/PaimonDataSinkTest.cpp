@@ -26,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <unordered_set>
@@ -1089,10 +1090,10 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
   }
 
   // Decodes the commit messages 'fragments', and finds the files that they
-  // list in the table directory: the data files, the files that compactions
-  // removed and added, and their extra files. The directory must have no other
-  // files but the restored data files of a RecordingWriteRestore, which stay
-  // unless a compaction removed them.
+  // list in the table directory: the data and changelog files, the files that
+  // compactions removed and added, and their extra files. The directory must
+  // have no other files but the restored data files of a RecordingWriteRestore,
+  // which stay unless a compaction removed them.
   Written decode(
       const std::shared_ptr<const PaimonInsertTableHandle>& handle,
       const std::vector<std::string>& fragments) const {
@@ -1115,6 +1116,7 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         };
     for (const auto& message : written.messages) {
       addFiles(message.dataIncrement.newFiles);
+      addFiles(message.dataIncrement.changelogFiles);
       addFiles(message.compactIncrement.filesToRemove);
       addFiles(message.compactIncrement.filesToAdd);
     }
@@ -2571,6 +2573,25 @@ TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
        {{"ignore-delete", "true"}, {"rowkind.field", "kind"}}},
       {"pk_ignore_update_before",
        {{"ignore-update-before", "true"}, {"rowkind.field", "kind"}}},
+      {"pk_input_changelog",
+       {{"changelog-producer", "input"},
+        {"rowkind.field", "kind"},
+        {"file-index.bloom-filter.columns", "tag"},
+        {"file-index.bloom-filter.tag.items", "5"}}},
+#ifdef VELOX_ENABLE_NIMBLE
+      {"pk_input_changelog",
+       {{"file.format", "nimble"},
+        {"changelog-producer", "input"},
+        {"rowkind.field", "kind"},
+        {"file-index.bloom-filter.columns", "tag"},
+        {"file-index.bloom-filter.tag.items", "5"}},
+       dwio::common::FileFormat::NIMBLE},
+#endif
+      {"pk_input_changelog_thin",
+       {{"changelog-producer", "input"},
+        {"changelog-file.prefix", "log-"},
+        {"data-file.thin-mode", "true"},
+        {"rowkind.field", "kind"}}},
       {"pk_first_columns",
        {{"metadata.stats-mode", "full"},
         {"metadata.stats-keep-first-n-columns", "2"},
@@ -2607,10 +2628,6 @@ TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
     const auto& message = written.messages[0];
     EXPECT_EQ(message.bucket, 0);
     EXPECT_EQ(message.totalBuckets, 1);
-    EXPECT_THAT(message.dataIncrement.changelogFiles, testing::IsEmpty());
-    const auto& files = message.dataIncrement.newFiles;
-    const auto& expectedFiles = expected.at("files");
-    ASSERT_EQ(files.size(), expectedFiles.size());
     const bool thinMode = options.contains("data-file.thin-mode");
     const auto [fileType, fileFieldIds] =
         primaryKeyFileColumns(*tableType, thinMode);
@@ -2623,10 +2640,10 @@ TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
       rowTypes.emplace_back(tableType->childAt(i));
     }
     const auto rowType = ROW(rowNames, rowTypes);
-    std::vector<RowVectorPtr> readBack;
-    for (size_t i = 0; i < files.size(); ++i) {
-      const auto& file = files[i];
-      const auto& expectedFile = expectedFiles[i];
+    // Checks the data or changelog file 'file' against its fixture
+    // 'expectedFile', and returns its rows.
+    const auto checkFile = [&](const PaimonCommitMessage::DataFile& file,
+                               const folly::dynamic& expectedFile) {
       SCOPED_TRACE(file.fileName);
       auto expectedName = expectedFile.at("fileName").asString();
       if (testData.format == dwio::common::FileFormat::NIMBLE) {
@@ -2662,7 +2679,7 @@ TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
           file.fileSize,
           std::filesystem::file_size(written.paths.at(file.fileName)));
 
-      const auto fileRows = readDataFile(
+      auto fileRows = readDataFile(
           written.paths.at(file.fileName),
           testData.format,
           fileType,
@@ -2682,6 +2699,22 @@ TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
         velox::test::assertEqualVectors(
             fileRows->childAt("id"), fileRows->childAt("_KEY_id"));
       }
+      return fileRows;
+    };
+    // Changelog files hold the rows of the writes before they merge, which
+    // batch reads do not read.
+    const auto& changelogFiles = message.dataIncrement.changelogFiles;
+    const auto& expectedChangelogFiles = expected.at("changelogFiles");
+    ASSERT_EQ(changelogFiles.size(), expectedChangelogFiles.size());
+    for (size_t i = 0; i < changelogFiles.size(); ++i) {
+      checkFile(changelogFiles[i], expectedChangelogFiles[i]);
+    }
+    const auto& files = message.dataIncrement.newFiles;
+    const auto& expectedFiles = expected.at("files");
+    ASSERT_EQ(files.size(), expectedFiles.size());
+    std::vector<RowVectorPtr> readBack;
+    for (size_t i = 0; i < files.size(); ++i) {
+      const auto fileRows = checkFile(files[i], expectedFiles[i]);
       // A merge read keeps the INSERT and UPDATE_AFTER rows of the files,
       // which have one row per key.
       std::vector<vector_size_t> kept;
@@ -2901,6 +2934,155 @@ TEST_F(PaimonDataSinkTest, creationTimes) {
     EXPECT_LE(files[0].creationTimeMs, firstFileTimeMs);
     EXPECT_GT(files[1].creationTimeMs, firstFileTimeMs);
     EXPECT_LE(files[1].creationTimeMs, localTimeNowMs());
+  }
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyInputChangelog) {
+  const auto tableType = primaryKeyTableType();
+  const auto makeBatch = [&](const std::vector<std::string>& names,
+                             int64_t firstId) {
+    const auto numRows = static_cast<vector_size_t>(names.size());
+    return makeRowVector(
+        tableType->names(),
+        {
+            makeFlatVector<int64_t>(
+                numRows, [&](auto row) { return firstId + row; }),
+            makeFlatVector<std::string>(names),
+            makeNullConstant(TypeKind::BIGINT, numRows),
+            makeConstant<int32_t>(0, numRows),
+            makeNullConstant(TypeKind::DOUBLE, numRows),
+            makeNullConstant(TypeKind::VARCHAR, numRows),
+            makeConstant<std::string>("+I", numRows),
+        });
+  };
+  // Returns the handle of a write to the table with input changelog files and
+  // the table options 'options'.
+  const auto makeChangelogHandle =
+      [&](std::unordered_map<std::string, std::string> options) {
+        options["bucket"] = "1";
+        options["changelog-producer"] = "input";
+        return makeHandle({
+            .rowType = tableType,
+            .primaryKeys = {"name", "id"},
+            .options = std::move(options),
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        });
+      };
+  // Returns the names of 'files' with their UUIDs masked.
+  const auto fileNames =
+      [](const std::vector<PaimonCommitMessage::DataFile>& files) {
+        std::vector<std::string> names;
+        names.reserve(files.size());
+        for (const auto& file : files) {
+          names.emplace_back(maskUuid(file.fileName));
+        }
+        return names;
+      };
+  // Returns the row counts of 'files'.
+  const auto rowCounts =
+      [](const std::vector<PaimonCommitMessage::DataFile>& files) {
+        std::vector<int64_t> counts;
+        counts.reserve(files.size());
+        for (const auto& file : files) {
+          counts.emplace_back(file.rowCount);
+        }
+        return counts;
+      };
+  {
+    // Each write of the buffered rows writes a changelog file and then a data
+    // file, which share the UUID and the counter in the names of the files,
+    // as in Paimon Java. A write buffer of a byte writes the rows of each
+    // batch. The sink counts the changelog files and their bytes.
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto handle = makeChangelogHandle({{"write-buffer-size", "1 b"}});
+    auto sink = connector_->createDataSink(
+        inputType(*handle),
+        handle,
+        connectorQueryCtx_.get(),
+        CommitStrategy::kNoCommit);
+    sink->appendData(makeBatch({"b", "a"}, 1));
+    sink->appendData(makeBatch({"c", "a"}, 1));
+    EXPECT_TRUE(sink->finish());
+    const auto written = decode(handle, sink->close());
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& increment = written.messages[0].dataIncrement;
+    EXPECT_THAT(
+        fileNames(increment.changelogFiles),
+        testing::ElementsAre(
+            "changelog-<uuid>-0.parquet", "changelog-<uuid>-2.parquet"));
+    EXPECT_THAT(
+        fileNames(increment.newFiles),
+        testing::ElementsAre("data-<uuid>-1.parquet", "data-<uuid>-3.parquet"));
+    for (const auto* files : {&increment.changelogFiles, &increment.newFiles}) {
+      for (const auto& file : *files) {
+        EXPECT_EQ(
+            file.fileSize,
+            std::filesystem::file_size(written.paths.at(file.fileName)));
+      }
+    }
+    const auto stats = sink->stats();
+    EXPECT_EQ(stats.numWrittenFiles, 4);
+    uint64_t numBytes{0};
+    for (const auto& [_, path] : written.paths) {
+      numBytes += std::filesystem::file_size(path);
+    }
+    EXPECT_EQ(stats.numWrittenBytes, numBytes);
+  }
+  {
+    // Changelog files roll over at 'target-file-size' as data files do: after
+    // each batch of rows they take.
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto batchSize =
+        PaimonInsertTableHandle::WriteOptions{}.writeBatchSize;
+    const auto numRows = batchSize + 476;
+    const auto written = write(
+        makeChangelogHandle({{"target-file-size", "1 b"}}),
+        {makeBatch(std::vector<std::string>(numRows, "a"), 0)});
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& increment = written.messages[0].dataIncrement;
+    EXPECT_THAT(
+        rowCounts(increment.changelogFiles),
+        testing::ElementsAre(batchSize, 476));
+    EXPECT_THAT(
+        rowCounts(increment.newFiles), testing::ElementsAre(batchSize, 476));
+  }
+  {
+    // A changelog file that a write creates while a data file is open takes
+    // the number after that of the data file. Each key has a row with a long
+    // tag and then a row without, which replaces it, so the changelog files
+    // roll over after each batch of rows while the data files of the merged
+    // rows stay open.
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto numRows =
+        4 * PaimonInsertTableHandle::WriteOptions{}.writeBatchSize;
+    auto batch = makeBatch(std::vector<std::string>(numRows, "a"), 0);
+    batch->childAt(0) =
+        makeFlatVector<int64_t>(numRows, [](auto row) { return row / 2; });
+    batch->childAt(5) = makeFlatVector<std::string>(
+        numRows,
+        [](auto row) { return fmt::format("{:0>300}", row); },
+        [](auto row) { return row % 2 == 1; });
+    const auto written = write(
+        makeChangelogHandle(
+            {{"target-file-size", "100 kb"},
+             {"file.compression", "uncompressed"}}),
+        {batch});
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& increment = written.messages[0].dataIncrement;
+    EXPECT_GT(increment.changelogFiles.size(), 2);
+    std::vector<std::string> names = fileNames(increment.changelogFiles);
+    for (const auto& name : fileNames(increment.newFiles)) {
+      names.emplace_back(name);
+    }
+    // The numbers of the files, from 0, after the UUID.
+    std::set<int32_t> numbers;
+    for (const auto& name : names) {
+      const auto start = name.find("<uuid>-") + 7;
+      numbers.insert(std::stoi(name.substr(start, name.find('.') - start)));
+    }
+    EXPECT_EQ(numbers.size(), names.size());
+    EXPECT_EQ(*numbers.rbegin(), names.size() - 1);
   }
 }
 

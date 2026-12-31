@@ -24,6 +24,12 @@
 
 namespace facebook::velox::connector::paimon {
 
+/// Returns the path of 'fileName', a data, changelog or index file of the
+/// bucket in 'bucketDirectory'.
+std::string bucketFilePath(
+    std::string_view bucketDirectory,
+    std::string_view fileName);
+
 /// Returns the path of 'file', a data file of the bucket in 'bucketDirectory',
 /// as Paimon Java's DataFilePathFactory.toPath() does.
 std::string dataFilePath(

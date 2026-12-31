@@ -20,10 +20,9 @@
 #include "velox/common/base/Exceptions.h"
 
 namespace facebook::velox::connector::paimon {
-namespace {
 
-// Adds 'stats' to 'mergedStats'.
-void mergeRuntimeStats(
+// static
+void PaimonRecordWriter::mergeRuntimeStats(
     const folly::F14FastMap<std::string, RuntimeMetric>& stats,
     folly::F14FastMap<std::string, RuntimeMetric>& mergedStats) {
   for (const auto& [name, metric] : stats) {
@@ -34,8 +33,6 @@ void mergeRuntimeStats(
     }
   }
 }
-
-} // namespace
 
 PaimonRecordWriter::PaimonRecordWriter(
     std::shared_ptr<const PaimonInsertTableHandle> handle,

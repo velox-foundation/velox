@@ -40,6 +40,7 @@
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
+#include "velox/connectors/paimon/PaimonDataFile.h"
 #include "velox/connectors/paimon/PaimonFileIndexWriter.h"
 #include "velox/connectors/paimon/PaimonMergeTreeWriter.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
@@ -309,18 +310,16 @@ std::vector<PaimonFieldId> dataFileFieldIds(
       : handle.fieldIds();
 }
 
-// Returns the name of data file 'count' of a writer with UUID 'uuid', as Paimon
-// Java's DataFilePathFactory names it.
+// Returns the name of file 'count' of a writer with UUID 'uuid', a data or
+// changelog file of the prefix 'prefix', as Paimon Java's DataFilePathFactory
+// names it.
 std::string dataFileName(
     const PaimonInsertTableHandle::WriteOptions& writeOptions,
+    std::string_view prefix,
     std::string_view uuid,
     uint32_t count) {
   return fmt::format(
-      "{}{}-{}{}",
-      writeOptions.dataFilePrefix,
-      uuid,
-      count,
-      writeOptions.dataFileExtension);
+      "{}{}-{}{}", prefix, uuid, count, writeOptions.dataFileExtension);
 }
 
 // Returns whether 'left' sorts before 'right' as Java's Float.compare() and
@@ -790,6 +789,29 @@ std::vector<int32_t> keyTimestampPrecisions(
   return precisions;
 }
 
+// Returns the sink that writes the new file 'path'. Adds its writes to
+// 'ioStats', unless null, and to 'fileSystemStats'.
+std::unique_ptr<dwio::common::FileSink> createFileSink(
+    const std::string& path,
+    const PaimonConfig& config,
+    memory::MemoryPool* pool,
+    io::IoStatistics* ioStats,
+    IoStats* fileSystemStats) {
+  return dwio::common::FileSink::create(
+      path,
+      {
+          // TODO: Revisit whether the sink should buffer the writes.
+          .bufferWrite = false,
+          .connectorProperties = config.config(),
+          .fileCreateConfig = "",
+          .pool = pool,
+          .metricLogger = dwio::common::MetricsLog::voidLog(),
+          .stats = ioStats,
+          .fileSystemStats = fileSystemStats,
+          .storageParameters = {},
+      });
+}
+
 } // namespace
 
 // Collects what the metadata of a data file of a primary-key table holds about
@@ -1143,6 +1165,25 @@ PaimonDataSink::PaimonDataSink(
   sortWrite_ = insertTableHandle_->writeOptions().primaryKeyOptions.has_value();
 }
 
+DataSink::Stats PaimonDataSink::stats() const {
+  auto stats = FileDataSink::stats();
+  if (state_ == State::kAborted) {
+    return stats;
+  }
+  for (const auto& writer : bucketWriters_) {
+    if (writer.changelogIoStats != nullptr) {
+      stats.numWrittenBytes += writer.changelogIoStats->rawBytesWritten();
+      stats.writeIOTimeUs += writer.changelogIoStats->writeIOTimeUs();
+    }
+    // FileDataSink counts the files once the sink is closed.
+    if (state_ == State::kClosed) {
+      stats.numWrittenFiles +=
+          static_cast<uint32_t>(writer.changelogFiles.size());
+    }
+  }
+  return stats;
+}
+
 PaimonCommitMessage::DataFile PaimonDataSink::makeDataFile(
     const std::string& fileName,
     uint64_t fileSize,
@@ -1188,6 +1229,9 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
     // still compact the files of its bucket, which removes files.
     if (message.dataIncrement.newFiles.empty() &&
         message.compactIncrement.filesToRemove.empty()) {
+      // Each write of the buffered rows to changelog files writes data files
+      // too.
+      VELOX_CHECK(bucketWriter.changelogFiles.empty());
       continue;
     }
     message.partition =
@@ -1196,6 +1240,7 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
     // A bucket of restored files that the table had with another number of
     // buckets fails in ensureWriter().
     message.totalBuckets = writeOptions.numBuckets;
+    message.dataIncrement.changelogFiles = bucketWriter.changelogFiles;
     messages.emplace_back(version + message.serialize());
   }
   return messages;
@@ -1339,6 +1384,10 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
       spillConfig_,
       std::move(createDataFileWriterFn),
       std::move(getDataFileBytesFn),
+      /*createChangelogFileWriterFn=*/
+      [this, writerIndex]() { return createChangelogFileWriter(writerIndex); },
+      /*getChangelogFileBytesFn=*/
+      [this, writerIndex]() { return changelogFileBytes(writerIndex); },
       info.spillStats.get(),
       std::move(compactionOptions));
 }
@@ -1360,10 +1409,17 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
     size_t writerIndex,
     PaimonRecordWriter::DataFileCallback onClose) {
   auto& info = writerInfo_[writerIndex];
+  const auto& writeOptions = insertTableHandle_->writeOptions();
   const auto fileName = dataFileName(
-      insertTableHandle_->writeOptions(),
+      writeOptions,
+      writeOptions.dataFilePrefix,
       bucketWriters_[writerIndex].uuid,
       info->fileSequenceNumber);
+  // The PaimonRecordWriter of the bucket rolls its files over itself, so
+  // rotateWriter() does not advance the number that names the next file. A
+  // changelog file may be created while the data file is open, so the data file
+  // takes its number now.
+  ++info->fileSequenceNumber;
   info->currentWriteFileName = fileName;
   info->currentTargetFileName = fileName;
   auto options = createWriterOptions(writerIndex);
@@ -1372,19 +1428,12 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
   memory::NonReclaimableSectionGuard nonReclaimableGuard(
       info->nonReclaimableSectionHolder.get());
   auto writer = writerFactory_->createWriter(
-      dwio::common::FileSink::create(
-          fmt::format(
-              "{}/{}", info->writerParameters.targetDirectory(), fileName),
-          {
-              .bufferWrite = false,
-              .connectorProperties = paimonConfig_->config(),
-              .fileCreateConfig = "",
-              .pool = info->sinkPool.get(),
-              .metricLogger = dwio::common::MetricsLog::voidLog(),
-              .stats = ioStats_[writerIndex].get(),
-              .fileSystemStats = fileSystemStats_.get(),
-              .storageParameters = {},
-          }),
+      createFileSink(
+          bucketFilePath(info->writerParameters.targetDirectory(), fileName),
+          *paimonConfig_,
+          info->sinkPool.get(),
+          ioStats_[writerIndex].get(),
+          fileSystemStats_.get()),
       options);
   return std::make_unique<FileMetaWriter>(
       std::move(writer),
@@ -1393,14 +1442,7 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
       info->sinkPool.get(),
       [this, writerIndex, fileName, onClose = std::move(onClose)](
           FileMeta fileMeta) {
-        if (fileMeta.embeddedIndex.has_value() &&
-            static_cast<int64_t>(fileMeta.embeddedIndex->size()) >
-                insertTableHandle_->writeOptions()
-                    .fileIndexInManifestThreshold) {
-          fileMeta.extraFiles.emplace_back(
-              writeIndexFile(writerIndex, fileName, *fileMeta.embeddedIndex));
-          fileMeta.embeddedIndex.reset();
-        }
+        writeExternalFileIndexes(writerIndex, fileName, fileMeta);
         // The size of the file is known once its writer closed it. The base
         // class finalizes the file again after this, which does nothing.
         auto& writerInfo = *writerInfo_[writerIndex];
@@ -1411,12 +1453,72 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
         const auto numFiles = writerInfo.writtenFiles.size();
         finalizeWriterFile(writerIndex);
         VELOX_CHECK_EQ(writerInfo.writtenFiles.size(), numFiles + 1);
-        // The PaimonRecordWriter of the bucket rolls its files over itself, so
-        // rotateWriter() does not advance the number that names the next file.
-        ++writerInfo.fileSequenceNumber;
         onClose(makeDataFile(
             fileName, writerInfo.writtenFiles.back().fileSize, fileMeta));
       });
+}
+
+std::unique_ptr<dwio::common::Writer> PaimonDataSink::createChangelogFileWriter(
+    size_t writerIndex) {
+  auto& info = *writerInfo_[writerIndex];
+  auto& writer = bucketWriters_[writerIndex];
+  const auto& writeOptions = insertTableHandle_->writeOptions();
+  // Changelog files share the UUID and the counter in the names of the data
+  // files, as in Paimon Java.
+  const auto fileName = dataFileName(
+      writeOptions,
+      writeOptions.primaryKeyOptions.value().changelogFilePrefix,
+      writer.uuid,
+      info.fileSequenceNumber);
+  ++info.fileSequenceNumber;
+  if (writer.changelogIoStats == nullptr) {
+    writer.changelogIoStats = std::make_unique<io::IoStatistics>();
+  }
+  writer.closedChangelogFileBytes = writer.changelogIoStats->rawBytesWritten();
+  auto options = createWriterOptions(writerIndex);
+
+  // Keeps memory from being reclaimed from the writer while it is created.
+  memory::NonReclaimableSectionGuard nonReclaimableGuard(
+      info.nonReclaimableSectionHolder.get());
+  auto fileWriter = writerFactory_->createWriter(
+      createFileSink(
+          bucketFilePath(info.writerParameters.targetDirectory(), fileName),
+          *paimonConfig_,
+          info.sinkPool.get(),
+          writer.changelogIoStats.get(),
+          fileSystemStats_.get()),
+      options);
+  return std::make_unique<FileMetaWriter>(
+      std::move(fileWriter),
+      *insertTableHandle_,
+      storageFormat_,
+      info.sinkPool.get(),
+      [this, writerIndex, fileName](FileMeta fileMeta) {
+        writeExternalFileIndexes(writerIndex, fileName, fileMeta);
+        bucketWriters_[writerIndex].changelogFiles.emplace_back(
+            makeDataFile(fileName, changelogFileBytes(writerIndex), fileMeta));
+      });
+}
+
+uint64_t PaimonDataSink::changelogFileBytes(size_t writerIndex) const {
+  const auto& writer = bucketWriters_.at(writerIndex);
+  VELOX_CHECK_NOT_NULL(writer.changelogIoStats);
+  return writer.changelogIoStats->rawBytesWritten() -
+      writer.closedChangelogFileBytes;
+}
+
+void PaimonDataSink::writeExternalFileIndexes(
+    size_t writerIndex,
+    std::string_view fileName,
+    FileMeta& fileMeta) {
+  if (!fileMeta.embeddedIndex.has_value() ||
+      static_cast<int64_t>(fileMeta.embeddedIndex->size()) <=
+          insertTableHandle_->writeOptions().fileIndexInManifestThreshold) {
+    return;
+  }
+  fileMeta.extraFiles.emplace_back(
+      writeIndexFile(writerIndex, fileName, *fileMeta.embeddedIndex));
+  fileMeta.embeddedIndex.reset();
 }
 
 std::string PaimonDataSink::writeIndexFile(
@@ -1427,19 +1529,12 @@ std::string PaimonDataSink::writeIndexFile(
   auto indexFileName = fmt::format("{}.index", fileName);
   // Leaves the IoStatistics of the writer alone: FileDataSink takes the size
   // of the data file from them after the writer closes the file.
-  auto sink = dwio::common::FileSink::create(
-      fmt::format(
-          "{}/{}", info->writerParameters.targetDirectory(), indexFileName),
-      {
-          .bufferWrite = false,
-          .connectorProperties = paimonConfig_->config(),
-          .fileCreateConfig = "",
-          .pool = info->sinkPool.get(),
-          .metricLogger = dwio::common::MetricsLog::voidLog(),
-          .stats = nullptr,
-          .fileSystemStats = fileSystemStats_.get(),
-          .storageParameters = {},
-      });
+  auto sink = createFileSink(
+      bucketFilePath(info->writerParameters.targetDirectory(), indexFileName),
+      *paimonConfig_,
+      info->sinkPool.get(),
+      /*ioStats=*/nullptr,
+      fileSystemStats_.get());
   dwio::common::DataBuffer<char> buffer(*info->sinkPool);
   buffer.append(0, bytes.data(), bytes.size());
   sink->write(std::move(buffer));
@@ -1536,7 +1631,11 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
       // The name of the first file of the writer: file 0. A writer numbers
       // its files from 0, and createDataFileWriter() names each one by its
       // file sequence number.
-      dataFileName(writeOptions, bucketWriters_.back().uuid, /*count=*/0),
+      dataFileName(
+          writeOptions,
+          writeOptions.dataFilePrefix,
+          bucketWriters_.back().uuid,
+          /*count=*/0),
       directory.string());
 }
 

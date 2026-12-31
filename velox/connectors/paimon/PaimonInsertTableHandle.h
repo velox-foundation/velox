@@ -27,6 +27,7 @@
 #include "velox/common/compression/Compression.h"
 #include "velox/connectors/Connector.h"
 #include "velox/connectors/paimon/PaimonBucketFunction.h"
+#include "velox/connectors/paimon/PaimonChangelogProducer.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/connectors/paimon/PaimonKeyComparator.h"
@@ -228,6 +229,18 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       /// way, matched by field ID, so thin mode only saves the bytes of the
       /// copies and needs no index of the keys.
       bool thinMode{false};
+
+      /// The 'changelog-producer' option. With kInput, each write of the
+      /// buffered rows writes them to changelog files before it merges them,
+      /// sorted, with their row kinds and sequence numbers. Changelog files
+      /// have the columns, format, compression and statistics of data files.
+      /// With kFullCompaction and kLookup, only compactions write changelog
+      /// files.
+      PaimonChangelogProducer changelogProducer{PaimonChangelogProducer::kNone};
+
+      /// The 'changelog-file.prefix' option: the prefix of the names of
+      /// changelog files, which 'dataFilePrefix' is of data files.
+      std::string changelogFilePrefix{kDefaultChangelogFilePrefix};
 
       /// The 'write-buffer-size' option: the bytes of rows that a writer
       /// buffers before it spills them to disk, or merges them and writes them

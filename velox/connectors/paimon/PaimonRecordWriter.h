@@ -91,11 +91,18 @@ class PaimonRecordWriter : public dwio::common::Writer {
   // Closes the current data file, if any.
   void closeDataFile();
 
+  // Adds 'stats' to 'mergedStats'.
+  static void mergeRuntimeStats(
+      const folly::F14FastMap<std::string, RuntimeMetric>& stats,
+      folly::F14FastMap<std::string, RuntimeMetric>& mergedStats);
+
   const std::shared_ptr<const PaimonInsertTableHandle> handle_;
   // The 'write.batch-size' table option: the number of merged or compacted rows
   // that go to a data file at a time. A data file rolls over after such a
   // batch.
   const vector_size_t batchSize_;
+  // The 'target-file-size' table option: the bytes at which a file rolls over.
+  const uint64_t targetFileSize_;
 
   // Writer of the current data file, or null between files.
   std::unique_ptr<dwio::common::Writer> dataFileWriter_;
@@ -103,17 +110,13 @@ class PaimonRecordWriter : public dwio::common::Writer {
   std::vector<PaimonCommitMessage::DataFile> dataFiles_;
   // Value of compactIncrement().
   PaimonCommitMessage::CompactIncrement compactIncrement_;
+  // Runtime statistics of the writers of the closed files, which runtimeStats()
+  // merges with those of the open ones.
+  folly::F14FastMap<std::string, RuntimeMetric> closedFileStats_;
 
  private:
-  // The 'target-file-size' table option: the bytes at which a data file rolls
-  // over.
-  const uint64_t targetFileSize_;
   const CreateFileWriterFn createDataFileWriterFn_;
   const GetFileBytesFn getDataFileBytesFn_;
-
-  // Runtime statistics of the writers of the closed data files, which
-  // runtimeStats() merges with those of 'dataFileWriter_'.
-  folly::F14FastMap<std::string, RuntimeMetric> closedFileStats_;
 };
 
 } // namespace facebook::velox::connector::paimon

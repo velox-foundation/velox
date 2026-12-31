@@ -43,9 +43,11 @@ velox_add_library(velox_paimon_bloom_filter64 PaimonBloomFilter64.cpp HEADERS Pa
 
 velox_add_library(
   velox_paimon_table_handle
+  PaimonChangelogProducer.cpp
   PaimonMergeEngine.cpp
   PaimonTableHandle.cpp
   HEADERS
+  PaimonChangelogProducer.h
   PaimonMergeEngine.h
   PaimonTableHandle.h
 )

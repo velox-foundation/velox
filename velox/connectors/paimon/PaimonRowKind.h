@@ -61,46 +61,6 @@ FOLLY_ALWAYS_INLINE std::ostream& operator<<(
   return os;
 }
 
-/// Changelog mode determines how a table produces changelog files. This is a
-/// table-level property set via the `changelog-producer` option.
-/// Only meaningful for primary-key tables — append-only tables have no
-/// updates or deletes, so every row is implicitly +I regardless of this
-/// setting.
-///
-/// Every primary-key data file stores `_VALUE_KIND` whatever the mode, and
-/// changelog files store it too. Batch reads use it to drop retracted keys
-/// during merge-on-read and read no changelog files. This enum becomes
-/// relevant for streaming.
-enum class PaimonChangelogMode {
-  /// Default for primary-key tables. No changelog producer configured.
-  /// Compaction does NOT generate changelog files. Streaming reads emit all
-  /// delta rows as +I (cannot distinguish INSERT from UPDATE).
-  kNone,
-  /// Source provides RowKind explicitly (CDC/input changelog), and writes
-  /// copy the input records into changelog files.
-  kInput,
-  /// Compactor generates changelog files by looking up old values during
-  /// every compaction (both partial and full). Provides low-latency changelog
-  /// for streaming consumers at the cost of higher write amplification.
-  kLookup,
-  /// Same mechanism as kLookup (looking up old values to produce changelog),
-  /// but changelog files are only generated during full compaction — partial
-  /// compactions do NOT produce changelog. Between full compactions,
-  /// streaming consumers get degraded output (all rows emitted as +I).
-  /// Lower write cost than kLookup, but higher changelog latency.
-  kFullCompaction,
-};
-
-std::string paimonChangelogModeString(PaimonChangelogMode mode);
-PaimonChangelogMode paimonChangelogModeFromString(const std::string& str);
-
-FOLLY_ALWAYS_INLINE std::ostream& operator<<(
-    std::ostream& os,
-    PaimonChangelogMode mode) {
-  os << paimonChangelogModeString(mode);
-  return os;
-}
-
 } // namespace facebook::velox::connector::paimon
 
 template <>
@@ -111,17 +71,5 @@ struct fmt::formatter<facebook::velox::connector::paimon::PaimonRowKind>
       format_context& ctx) const {
     return formatter<std::string>::format(
         facebook::velox::connector::paimon::paimonRowKindString(kind), ctx);
-  }
-};
-
-template <>
-struct fmt::formatter<facebook::velox::connector::paimon::PaimonChangelogMode>
-    : formatter<std::string> {
-  auto format(
-      facebook::velox::connector::paimon::PaimonChangelogMode mode,
-      format_context& ctx) const {
-    return formatter<std::string>::format(
-        facebook::velox::connector::paimon::paimonChangelogModeString(mode),
-        ctx);
   }
 };

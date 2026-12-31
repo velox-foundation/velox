@@ -24,10 +24,16 @@
 
 namespace facebook::velox::connector::paimon {
 
+std::string bucketFilePath(
+    std::string_view bucketDirectory,
+    std::string_view fileName) {
+  return fmt::format("{}/{}", bucketDirectory, fileName);
+}
+
 std::string dataFilePath(
     std::string_view bucketDirectory,
     const PaimonCommitMessage::DataFile& file) {
-  return fmt::format("{}/{}", bucketDirectory, file.fileName);
+  return bucketFilePath(bucketDirectory, file.fileName);
 }
 
 PaimonDataFile toPaimonDataFile(
@@ -64,7 +70,7 @@ void deleteDataFile(
   const auto directory = std::string_view(path).substr(0, path.rfind('/'));
   std::vector<std::string> paths{path};
   for (const auto& extraFile : file.extraFiles) {
-    paths.emplace_back(fmt::format("{}/{}", directory, extraFile));
+    paths.emplace_back(bucketFilePath(directory, extraFile));
   }
   for (const auto& filePath : paths) {
     try {

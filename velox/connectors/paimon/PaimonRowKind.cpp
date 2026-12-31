@@ -71,35 +71,4 @@ PaimonRowKind paimonRowKindFromShortString(std::string_view value) {
   VELOX_USER_FAIL("Paimon row kind must be +I, -U, +U or -D: {}", value);
 }
 
-std::string paimonChangelogModeString(PaimonChangelogMode mode) {
-  switch (mode) {
-    case PaimonChangelogMode::kNone:
-      return "NONE";
-    case PaimonChangelogMode::kInput:
-      return "INPUT";
-    case PaimonChangelogMode::kLookup:
-      return "LOOKUP";
-    case PaimonChangelogMode::kFullCompaction:
-      return "FULL_COMPACTION";
-    default:
-      VELOX_FAIL("Unknown PaimonChangelogMode: {}", static_cast<int>(mode));
-  }
-}
-
-PaimonChangelogMode paimonChangelogModeFromString(const std::string& str) {
-  if (str == "NONE") {
-    return PaimonChangelogMode::kNone;
-  }
-  if (str == "INPUT") {
-    return PaimonChangelogMode::kInput;
-  }
-  if (str == "LOOKUP") {
-    return PaimonChangelogMode::kLookup;
-  }
-  if (str == "FULL_COMPACTION") {
-    return PaimonChangelogMode::kFullCompaction;
-  }
-  VELOX_FAIL("Unknown PaimonChangelogMode: {}", str);
-}
-
 } // namespace facebook::velox::connector::paimon

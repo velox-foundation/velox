@@ -24,6 +24,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
+#include "velox/connectors/paimon/PaimonChangelogProducer.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 
 namespace facebook::velox::connector::paimon {
@@ -784,6 +785,9 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
         PaimonMergeEngine::kDeduplicate);
     EXPECT_EQ(primaryKeyOptions.rowKindField, std::nullopt);
     EXPECT_FALSE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_EQ(
+        primaryKeyOptions.changelogProducer, PaimonChangelogProducer::kNone);
+    EXPECT_EQ(primaryKeyOptions.changelogFilePrefix, "changelog-");
     EXPECT_FALSE(primaryKeyOptions.thinMode);
     EXPECT_EQ(primaryKeyOptions.writeBufferSize, 256 << 20);
     EXPECT_TRUE(primaryKeyOptions.writeBufferSpillable);
@@ -826,6 +830,22 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     args.overwrite = true;
     args.restore = nullptr;
     EXPECT_FALSE(makeHandle(args)->writeOptions().restoreBuckets);
+  }
+  {
+    const auto handle = makeHandle(primaryKeyTableArgs({
+        {"changelog-producer", "Input"},
+        {"changelog-file.prefix", "log-"},
+        // Changelog files take the format, compression and statistics of the
+        // data files.
+        {"changelog-file.format", "PARQUET"},
+        {"changelog-file.compression", "ZSTD"},
+        {"changelog-file.stats-mode", "Truncate(16)"},
+    }));
+    const auto& primaryKeyOptions =
+        handle->writeOptions().primaryKeyOptions.value();
+    EXPECT_EQ(
+        primaryKeyOptions.changelogProducer, PaimonChangelogProducer::kInput);
+    EXPECT_EQ(primaryKeyOptions.changelogFilePrefix, "log-");
   }
 }
 
@@ -1076,9 +1096,26 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
        "supported yet"},
       {primaryKeyTableArgs({{"bucket-key", "kind"}}),
        "Paimon bucket key of a primary-key table must be a primary key: kind"},
-      {primaryKeyTableArgs({{"changelog-producer", "Input"}}),
-       "Paimon writes do not support the 'changelog-producer' table option "
-       "'input' yet"},
+      {primaryKeyTableArgs(
+           {{"merge-engine", "first-row"}, {"changelog-producer", "Input"}}),
+       "Paimon table option 'changelog-producer' of a first-row table must be "
+       "'none' or 'lookup': input"},
+      {primaryKeyTableArgs(
+           {{"changelog-producer", "input"},
+            {"changelog-file.format", "Avro"}}),
+       "(avro vs. parquet) Paimon writes do not support a "
+       "'changelog-file.format' other than 'file.format' yet"},
+      {primaryKeyTableArgs(
+           {{"changelog-producer", "input"},
+            {"file.compression", "snappy"},
+            {"changelog-file.compression", "zstd"}}),
+       "(zstd vs. snappy) Paimon writes do not support a "
+       "'changelog-file.compression' other than 'file.compression' yet"},
+      {primaryKeyTableArgs(
+           {{"changelog-producer", "input"},
+            {"changelog-file.stats-mode", "full"}}),
+       "(full vs. truncate(16)) Paimon writes do not support a "
+       "'changelog-file.stats-mode' other than 'metadata.stats-mode' yet"},
       {primaryKeyTableArgs({{"rowkind.field", "x"}}),
        "Paimon table option 'rowkind.field' must name a column: x"},
       {primaryKeyTableArgs({{"rowkind.field", "price"}}),

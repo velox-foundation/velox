@@ -22,6 +22,7 @@
 #include <fmt/format.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/connectors/paimon/PaimonChangelogProducer.h"
 #include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/vector/FlatVector.h"
 
@@ -159,6 +160,9 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
     const common::SpillConfig* spillConfig,
     CreateFileWriterFn createDataFileWriterFn,
     GetFileBytesFn getDataFileBytesFn,
+    std::function<std::unique_ptr<dwio::common::Writer>()>
+        createChangelogFileWriterFn,
+    GetFileBytesFn getChangelogFileBytesFn,
     exec::SpillStats* spillStats,
     std::optional<compact::InlineCompactor::Options> compactionOptions)
     : PaimonRecordWriter(
@@ -190,6 +194,8 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       prefixSortConfig_(prefixSortConfig),
       spillConfig_(
           primaryKeyOptions_.writeBufferSpillable ? spillConfig : nullptr),
+      createChangelogFileWriterFn_(std::move(createChangelogFileWriterFn)),
+      getChangelogFileBytesFn_(std::move(getChangelogFileBytesFn)),
       spillStats_(spillStats),
       mergeFunction_(makeMergeFunction(
           primaryKeyOptions_.mergeOptions,
@@ -213,6 +219,10 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
   VELOX_CHECK_NOT_NULL(nonReclaimableSection_);
   if (spillConfig_ != nullptr) {
     VELOX_CHECK_NOT_NULL(spillStats_);
+  }
+  if (primaryKeyOptions_.changelogProducer == PaimonChangelogProducer::kInput) {
+    VELOX_CHECK_NOT_NULL(createChangelogFileWriterFn_);
+    VELOX_CHECK_NOT_NULL(getChangelogFileBytesFn_);
   }
   if (sortPool_->parent() != nullptr &&
       sortPool_->parent()->reclaimer() != nullptr) {
@@ -412,6 +422,10 @@ void PaimonMergeTreeWriter::writeBuffer() {
   sortBuffer_->noMoreInput();
   for (auto batch = sortBuffer_->getOutput(batchSize_); batch != nullptr;
        batch = sortBuffer_->getOutput(batchSize_)) {
+    if (primaryKeyOptions_.changelogProducer ==
+        PaimonChangelogProducer::kInput) {
+      writeChangelog(*batch);
+    }
     for (vector_size_t row = 0; row < batch->size(); ++row) {
       if (!keyRows_.empty() && !sameKey(keyRows_.back(), *batch, row)) {
         finishKey();
@@ -421,7 +435,9 @@ void PaimonMergeTreeWriter::writeBuffer() {
   }
   finishKey();
   writeOutput();
-  // Each write of the buffered rows goes to data files of its own.
+  // Each write of the buffered rows goes to data and changelog files of its
+  // own.
+  closeChangelogFile();
   closeDataFile();
   sortBuffer_.reset();
   sortPool_->release();
@@ -554,11 +570,31 @@ void PaimonMergeTreeWriter::compact() {
   compactor_->compact();
 }
 
+void PaimonMergeTreeWriter::writeChangelog(const RowVector& batch) {
+  if (changelogFileWriter_ == nullptr) {
+    changelogFileWriter_ = createChangelogFileWriterFn_();
+  }
+  changelogFileWriter_->write(toDataFileRows(batch));
+  if (getChangelogFileBytesFn_() >= targetFileSize_) {
+    closeChangelogFile();
+  }
+}
+
+void PaimonMergeTreeWriter::closeChangelogFile() {
+  if (changelogFileWriter_ == nullptr) {
+    return;
+  }
+  changelogFileWriter_->close();
+  mergeRuntimeStats(changelogFileWriter_->runtimeStats(), closedFileStats_);
+  changelogFileWriter_.reset();
+}
+
 std::unique_ptr<dwio::common::FileMetadata> PaimonMergeTreeWriter::close() {
   VELOX_CHECK(isFinishing());
   setState(State::kClosed);
   VELOX_CHECK_NULL(sortBuffer_);
   VELOX_CHECK_NULL(dataFileWriter_);
+  VELOX_CHECK_NULL(changelogFileWriter_);
   return nullptr;
 }
 
@@ -568,6 +604,19 @@ void PaimonMergeTreeWriter::abort() {
   output_.reset();
   sortBuffer_.reset();
   sortPool_->release();
+  if (changelogFileWriter_ != nullptr) {
+    changelogFileWriter_->abort();
+    changelogFileWriter_.reset();
+  }
+}
+
+folly::F14FastMap<std::string, RuntimeMetric>
+PaimonMergeTreeWriter::runtimeStats() const {
+  auto stats = PaimonRecordWriter::runtimeStats();
+  if (changelogFileWriter_ != nullptr) {
+    mergeRuntimeStats(changelogFileWriter_->runtimeStats(), stats);
+  }
+  return stats;
 }
 
 // static

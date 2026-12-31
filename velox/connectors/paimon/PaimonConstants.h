@@ -61,6 +61,10 @@ inline constexpr common::CompressionKind kDefaultCompressionKind{
 /// a data file.
 inline constexpr std::string_view kDefaultDataFilePrefix{"data-"};
 
+/// Default of the 'data-file.external-paths.strategy' table option: writes put
+/// no data files outside of the table.
+inline constexpr std::string_view kDefaultExternalPathsStrategy{"none"};
+
 /// Default of the 'target-file-size' table option of append-only tables, in
 /// bytes, as Paimon Java's CoreOptions.targetFileSize() picks it.
 inline constexpr int64_t kDefaultTargetFileSize{int64_t{256} << 20};
@@ -83,5 +87,9 @@ inline constexpr int32_t kSystemOrKeyStatsTruncateLength{128};
 /// of a path for a null or blank value.
 inline constexpr std::string_view kDefaultPartitionName{
     "__DEFAULT_PARTITION__"};
+
+/// Default of the 'changelog-file.prefix' table option, which starts the name
+/// of a changelog file.
+inline constexpr std::string_view kDefaultChangelogFilePrefix{"changelog-"};
 
 } // namespace facebook::velox::connector::paimon

@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -59,6 +60,11 @@ namespace facebook::velox::connector::paimon {
 /// ignore the 'sequence.field.sort-order' option. Unlike Paimon Java, whose
 /// comparator finds a NaN key equal to every other key, NaN keys equal only
 /// each other.
+///
+/// With the 'changelog-producer' table option 'input', each write of the
+/// buffered rows writes them to new changelog files before it merges them,
+/// sorted, with their row kinds and sequence numbers, as Paimon Java's
+/// MergeTreeWriter does. Changelog files roll over as data files do.
 ///
 /// A writer with compaction compacts the files of its bucket after each write
 /// of the buffered rows and at finish(), as Paimon Java's MergeTreeWriter does,
@@ -106,6 +112,12 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   /// level and the source of the files of compactions.
   /// @param getDataFileBytesFn Returns the number of bytes written to the
   /// current data file.
+  /// @param createChangelogFileWriterFn Returns the writer of the next
+  /// changelog file, which takes rows of the columns of keyValueType(). Closing
+  /// the writer completes the file. Called only if the table has input
+  /// changelog files.
+  /// @param getChangelogFileBytesFn Returns the number of bytes written to the
+  /// current changelog file.
   /// @param spillStats Statistics of the spills of the buffer. Must not be
   /// null if 'spillConfig' is not.
   /// @param compactionOptions What the writer compacts the bucket with, or
@@ -121,6 +133,9 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
       const common::SpillConfig* spillConfig,
       CreateFileWriterFn createDataFileWriterFn,
       GetFileBytesFn getDataFileBytesFn,
+      std::function<std::unique_ptr<dwio::common::Writer>()>
+          createChangelogFileWriterFn,
+      GetFileBytesFn getChangelogFileBytesFn,
       exec::SpillStats* spillStats,
       std::optional<compact::InlineCompactor::Options> compactionOptions);
 
@@ -146,10 +161,14 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   /// the writer has compaction. Returns true.
   bool finish() override;
 
-  /// Returns nullptr: each data file has its own writer.
+  /// Returns nullptr: each data or changelog file has its own writer.
   std::unique_ptr<dwio::common::FileMetadata> close() override;
 
   void abort() override;
+
+  /// Returns the runtime statistics of the writers of the data and changelog
+  /// files.
+  folly::F14FastMap<std::string, RuntimeMetric> runtimeStats() const override;
 
  private:
   // A buffered row of the current key.
@@ -192,7 +211,9 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   // Spills the buffered rows to disk.
   void spillBuffer();
 
-  // Sorts and merges the buffered rows, and writes them to new data files.
+  // Sorts and merges the buffered rows, and writes them to new data files,
+  // and before they merge to new changelog files if the table has input
+  // changelog files.
   void writeBuffer();
 
   // Returns whether the key of 'keyRow' equals that of row 'row' of 'batch'.
@@ -221,6 +242,14 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   // compaction picks files, as Paimon Java's MergeTreeCompactManager compacts
   // after each write of the buffered rows.
   void compact();
+
+  // Writes 'batch', sorted buffered rows, to the current changelog file,
+  // which it creates if there is none and closes once the file reaches
+  // 'target-file-size'.
+  void writeChangelog(const RowVector& batch);
+
+  // Closes the current changelog file, if any.
+  void closeChangelogFile();
 
   // Write settings of the primary-key table of 'handle_'.
   const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
@@ -258,6 +287,10 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   // How the buffer spills. Null unless the query may spill and the
   // 'write-buffer-spillable' option is true.
   const common::SpillConfig* const spillConfig_;
+  // Called only if the table has input changelog files.
+  const std::function<std::unique_ptr<dwio::common::Writer>()>
+      createChangelogFileWriterFn_;
+  const GetFileBytesFn getChangelogFileBytesFn_;
   // Statistics of the spills of the buffer. Not null if 'spillConfig_' is not.
   exec::SpillStats* const spillStats_;
   // Merges the rows of a key of a partial-update or aggregation table. Null
@@ -279,6 +312,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   RowVectorPtr output_;
   // Number of the merged rows in 'output_' that are not written yet.
   vector_size_t numOutputRows_{0};
+  // Writer of the current changelog file, or null.
+  std::unique_ptr<dwio::common::Writer> changelogFileWriter_;
   // Scratch state of write(), which decodes the primary key columns to check
   // for nulls and the 'rowkind.field' column to read the row kinds.
   DecodedVector decoded_;

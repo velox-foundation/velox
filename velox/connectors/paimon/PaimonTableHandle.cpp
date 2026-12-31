@@ -24,6 +24,7 @@
 #include <optional>
 #include <unordered_set>
 
+#include "velox/connectors/paimon/PaimonChangelogProducer.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/connectors/paimon/PaimonType.h"
 
@@ -116,21 +117,6 @@ std::vector<std::string> checkPrimaryKeys(
       "Paimon primary keys must not all be partition columns: [{}]",
       fmt::join(primaryKeys, ", "));
   return nonPartitionKeys;
-}
-
-// Returns 'value' of the 'changelog-producer' table option in lower case, after
-// checking that it is a PaimonChangelogProducer value in any capitalization.
-std::string parseChangelogProducer(std::string_view value) {
-  std::string lower{value};
-  folly::toLowerAscii(lower);
-  VELOX_USER_CHECK(
-      lower == PaimonChangelogProducer::kNone ||
-          lower == PaimonChangelogProducer::kInput ||
-          lower == PaimonChangelogProducer::kFullCompaction ||
-          lower == PaimonChangelogProducer::kLookup,
-      "Unknown Paimon changelog-producer: {}",
-      value);
-  return lower;
 }
 
 bool contains(const std::vector<std::string>& names, const std::string& name) {
@@ -483,8 +469,8 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
       mergeOptions.mergeEngine == PaimonMergeEngine::kFirstRow;
   if (auto it = options.find(PaimonTableOptions::kChangelogProducer);
       it != options.end()) {
-    mergeOptions.needLookup |=
-        parseChangelogProducer(it->second) == PaimonChangelogProducer::kLookup;
+    mergeOptions.needLookup |= paimonChangelogProducerFromString(it->second) ==
+        PaimonChangelogProducer::kLookup;
   }
   for (const auto* key :
        {PaimonTableOptions::kDeletionVectorsEnabled,

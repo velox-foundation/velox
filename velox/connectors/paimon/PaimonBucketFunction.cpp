@@ -118,7 +118,8 @@ std::vector<std::string> paimonBucketKeys(
     const std::vector<std::string>& primaryKeys,
     const std::unordered_map<std::string, std::string>& options) {
   std::vector<std::string> keys;
-  if (const auto it = options.find("bucket-key"); it != options.end()) {
+  if (const auto it = options.find(PaimonTableOptions::kBucketKey);
+      it != options.end()) {
     keys =
         parseBucketKeyOption(rowType, partitionKeys, primaryKeys, it->second);
   }

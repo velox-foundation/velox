@@ -51,7 +51,10 @@ namespace facebook::velox::connector::paimon {
 /// Those of a primary-key table go to level-0 data files through a
 /// PaimonMergeTreeWriter, which merges the rows of each key. These files also
 /// have the key columns, sequence numbers and row kinds of the rows, and their
-/// metadata the range and statistics of the keys.
+/// metadata the range and statistics of the keys. With
+/// the 'changelog-producer' table option 'input', the writer also writes the
+/// rows to changelog files before they merge, which the commit message lists
+/// apart from the data files.
 ///
 /// The writer of each bucket of a primary-key table compacts the bucket, as
 /// Paimon Java's writers do: the files of the bucket that the
@@ -112,6 +115,9 @@ class PaimonDataSink : public hive::FileDataSink {
       const std::string& connectorId,
       FileHandleFactory* fileHandleFactory,
       folly::Executor* ioExecutor);
+
+  /// Counts the changelog files and their bytes with the data files.
+  Stats stats() const override;
 
  protected:
   // Returns a commit message for each writer that wrote files.
@@ -219,6 +225,18 @@ class PaimonDataSink : public hive::FileDataSink {
     // The PaimonRecordWriter of the bucket takes them for its compactions.
     // Empty if the write does not compact or overwrites the bucket.
     std::vector<PaimonCommitMessage::DataFile> existingFiles;
+
+    // Bytes written to the changelog files, apart from those of the data
+    // files, from which FileDataSink takes the sizes of the data files. Null
+    // until the first changelog file.
+    std::unique_ptr<io::IoStatistics> changelogIoStats;
+
+    // Bytes of the changelog files that the writer closed, which
+    // 'changelogIoStats' counts together with those of the current one.
+    uint64_t closedChangelogFileBytes{0};
+
+    // Metadata of the changelog files that the writer closed, in order.
+    std::vector<PaimonCommitMessage::DataFile> changelogFiles;
   };
 
   // Fails as Paimon Java does if the existing files of the bucket of writer
@@ -235,6 +253,15 @@ class PaimonDataSink : public hive::FileDataSink {
       std::string_view fileName,
       std::string_view bytes);
 
+  // Writes the file indexes in 'fileMeta', of the data or changelog file
+  // 'fileName' of writer 'writerIndex', to an index file next to it if they
+  // take more bytes than the 'file-index.in-manifest-threshold' table option.
+  // 'fileMeta' then names the index file instead of embedding the indexes.
+  void writeExternalFileIndexes(
+      size_t writerIndex,
+      std::string_view fileName,
+      FileMeta& fileMeta);
+
   // Returns the metadata of the data or changelog file 'fileName' of
   // 'fileSize' bytes, of whose rows its writer collected 'fileMeta', as a
   // level-0 file of new rows created now. The sequence numbers of a file of an
@@ -249,6 +276,14 @@ class PaimonDataSink : public hive::FileDataSink {
   std::unique_ptr<dwio::common::Writer> createDataFileWriter(
       size_t writerIndex,
       PaimonRecordWriter::DataFileCallback onClose);
+
+  // Returns the writer of the next changelog file of writer 'writerIndex'.
+  std::unique_ptr<dwio::common::Writer> createChangelogFileWriter(
+      size_t writerIndex);
+
+  // Returns the bytes written to the current changelog file of writer
+  // 'writerIndex'.
+  uint64_t changelogFileBytes(size_t writerIndex) const;
 
   const std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle_;
   const std::shared_ptr<const PaimonConfig> paimonConfig_;
