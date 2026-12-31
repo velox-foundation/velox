@@ -26,6 +26,7 @@
 
 #include <folly/ScopeGuard.h>
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/subintsplit/Format.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 
 namespace facebook::nimble {
@@ -63,14 +64,23 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   // of the sections that the view had.
   void bind(std::string_view data) {
     const char* position = data.data() + this->dataOffset_;
-    const auto numSections = encoding::read<uint8_t>(position);
-    // Skip the reserved section-order byte.
-    encoding::read<uint8_t>(position);
+    const auto [numSections, flags] = subintsplit::readStreamHeader(position);
     NIMBLE_CHECK_GT(numSections, 0);
     NIMBLE_CHECK_FILE_LE(
         numSections,
         kMaxSections,
         "SubIntSplit section count exceeds the bit width of its data type.");
+    NIMBLE_CHECK_FILE_EQ(
+        flags & ~subintsplit::kKnownFlags,
+        0,
+        "SubIntSplit stream has unsupported flags.");
+
+    // The sections of a delta-encoded stream hold the differences between
+    // adjacent values, so reading one value takes a decode from the first row.
+    if ((flags & subintsplit::kFlagDelta) != 0) {
+      NIMBLE_NOT_IMPLEMENTED(
+          "SubIntSplit view does not support delta-encoded streams.");
+    }
 
     // The headers of the sections precede their encodings, so the first pass
     // reads the headers and keeps the encoded size of each section.

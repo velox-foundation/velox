@@ -1080,7 +1080,7 @@ TEST_P(EncodingViewFactoryTest, rejectsSubIntSplitWithTooManySections) {
   const nimble::Encoding::Options options{
       .cacheEncodingView = cacheEncodingView()};
   // Each section holds at least one bit, so an Int32 encoding has at most 32.
-  // The payload holds the section count, then the reserved section-order byte.
+  // The payload holds the section count, then the flags.
   const std::string payload{static_cast<char>(40), '\0'};
   NIMBLE_ASSERT_FILE_THROW(
       nimble::createEncodingView(
@@ -1092,6 +1092,23 @@ TEST_P(EncodingViewFactoryTest, rejectsSubIntSplitWithTooManySections) {
           pool_.get(),
           options),
       "SubIntSplit section count exceeds the bit width of its data type.");
+}
+
+TEST_P(EncodingViewFactoryTest, rejectsSubIntSplitWithUnknownFlags) {
+  const nimble::Encoding::Options options{
+      .cacheEncodingView = cacheEncodingView()};
+  // The payload holds the section count, then the flags.
+  const std::string payload{'\1', static_cast<char>(0x80)};
+  NIMBLE_ASSERT_FILE_THROW(
+      nimble::createEncodingView(
+          withPrefix(
+              nimble::EncodingType::SubIntSplit,
+              nimble::DataType::Int32,
+              1,
+              payload),
+          pool_.get(),
+          options),
+      "SubIntSplit stream has unsupported flags.");
 }
 
 TEST_P(EncodingViewFactoryTest, rejectsNestedEncodingsPastTheEnd) {
