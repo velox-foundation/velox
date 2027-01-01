@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <optional>
+#include <string>
+
 #include "arrow/memory_pool.h"
 #include "velox/common/compression/Compression.h"
 #include "velox/common/config/Config.h"
@@ -27,6 +30,7 @@
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/common/Writer.h"
 #include "velox/dwio/common/WriterFactory.h"
+#include "velox/dwio/parquet/common/RebaseDateTime.h"
 #include "velox/dwio/parquet/writer/arrow/Metadata.h"
 #include "velox/dwio/parquet/writer/arrow/Types.h"
 #include "velox/dwio/parquet/writer/arrow/util/Compression.h"
@@ -176,6 +180,20 @@ struct ParquetWriterOptions : public dwio::common::FormatSpecificOptions {
   /// If not provided, the field_id will be -1.
   /// The structure should match the schema hierarchy with nested children.
   std::vector<dwio::common::FieldId> parquetFieldIds;
+
+  /// Policy for DATE values and INT64 TIMESTAMP values, mirroring Spark's
+  /// spark.sql.parquet.datetimeRebaseModeInWrite. kCorrected leaves values
+  /// unchanged; kLegacy rebases from proleptic Gregorian to hybrid
+  /// Julian/Gregorian; kException fails on values before the calendar cutoff.
+  /// Callers are responsible for writing any matching footer metadata entries.
+  RebaseMode datetimeRebaseMode{RebaseMode::kCorrected};
+
+  /// Policy for INT96 TIMESTAMP values ('writeInt96AsTimestamp'), mirroring
+  /// Spark's spark.sql.parquet.int96RebaseModeInWrite.
+  RebaseMode int96RebaseMode{RebaseMode::kCorrected};
+
+  /// Time zone ID used to rebase timestamps when a rebase mode is kLegacy.
+  std::string rebaseTimeZone;
 };
 
 // Writes Velox vectors into  a DataSink using Arrow Parquet writer.
@@ -249,6 +267,10 @@ class Writer : public dwio::common::Writer {
   // unnecessary materialization.
   VectorPtr flattenIfNeeded(const VectorPtr& data) const;
 
+  // Returns 'data' with DATE and TIMESTAMP columns rebased or validated per the
+  // configured rebase modes.
+  VectorPtr rebaseDatetime(const VectorPtr& data) const;
+
   // Pool for 'stream_'.
   std::shared_ptr<memory::MemoryPool> pool_;
   std::shared_ptr<memory::MemoryPool> generalPool_;
@@ -270,6 +292,11 @@ class Writer : public dwio::common::Writer {
 
   // Whether to write Int96 timestamps in Arrow Parquet write.
   bool writeInt96AsTimestamp_;
+
+  RebaseMode dateRebaseMode_{RebaseMode::kCorrected};
+  RebaseMode timestampRebaseMode_{RebaseMode::kCorrected};
+  std::optional<MicrosRebaser> timestampRebaser_;
+  bool needsRebase_{false};
 };
 
 class ParquetWriterFactory : public dwio::common::WriterFactory {

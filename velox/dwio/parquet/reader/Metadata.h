@@ -17,6 +17,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "velox/dwio/common/Statistics.h"
@@ -208,6 +209,12 @@ class FileMetaDataPtr {
 
   /// Returns the value inside the key/value metadata if the key is present.
   std::string keyValueMetadataValue(const std::string_view key) const;
+
+  /// Returns the value of 'key' in the key value metadata of the file, like
+  /// parquet-mr's 'getKeyValueMetaData().get(key)': std::nullopt when there is
+  /// no such key or the entry has no value, the last one of duplicate keys.
+  std::optional<std::string> keyValueMetadataFind(
+      const std::string_view key) const;
 
   /// Return the Parquet writer created_by string.
   std::string createdBy() const;

@@ -22,6 +22,7 @@
 #include "velox/dwio/common/Reader.h"
 #include "velox/dwio/common/ReaderFactory.h"
 #include "velox/dwio/parquet/common/ParquetConfig.h"
+#include "velox/dwio/parquet/common/RebaseDateTime.h"
 #include "velox/dwio/parquet/reader/Metadata.h"
 
 namespace facebook::velox::dwio::common {
@@ -70,7 +71,36 @@ class ParquetReaderOptions : public dwio::common::FormatSpecificOptions {
     return nullStructIfAllFieldsMissing_;
   }
 
+  /// Enables Spark's handling of DATE and TIMESTAMP values written in the
+  /// hybrid Julian/Gregorian calendar of Spark 2.4 and earlier. Each file
+  /// decides from its footer metadata and these session modes whether to rebase
+  /// to proleptic Gregorian, keep values unchanged, or throw on ancient values.
+  /// Unset modes leave the corresponding columns untouched.
+  void setDatetimeRebase(
+      std::optional<RebaseMode> datetimeMode,
+      std::optional<RebaseMode> int96Mode,
+      std::string timeZone) {
+    datetimeRebaseMode_ = datetimeMode;
+    int96RebaseMode_ = int96Mode;
+    rebaseTimeZone_ = std::move(timeZone);
+  }
+
+  std::optional<RebaseMode> datetimeRebaseMode() const {
+    return datetimeRebaseMode_;
+  }
+
+  std::optional<RebaseMode> int96RebaseMode() const {
+    return int96RebaseMode_;
+  }
+
+  const std::string& rebaseTimeZone() const {
+    return rebaseTimeZone_;
+  }
+
  private:
+  std::optional<RebaseMode> datetimeRebaseMode_;
+  std::optional<RebaseMode> int96RebaseMode_;
+  std::string rebaseTimeZone_;
   /// Allows reading INT32 physical columns as narrower integer types.
   bool allowInt32Narrowing_{
       ParquetConfig::kAllowInt32NarrowingSessionProperty::defaultValue};

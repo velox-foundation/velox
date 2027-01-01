@@ -266,6 +266,18 @@ ParquetReaderFactory::createFormatOptions(
       ParquetConfig::footerMemoryTrackingThreshold(connectorConfig, session));
   options->setNullStructIfAllFieldsMissing(
       ParquetConfig::nullStructIfAllFieldsMissing(connectorConfig, session));
+  const auto datetimeMode =
+      ParquetConfig::datetimeRebaseModeInRead(connectorConfig, session);
+  const auto int96Mode =
+      ParquetConfig::int96RebaseModeInRead(connectorConfig, session);
+  const auto rebaseTimeZone =
+      ParquetConfig::rebaseTimeZone(connectorConfig, session);
+  options->setDatetimeRebase(
+      datetimeMode ? std::optional<RebaseMode>(parseRebaseMode(*datetimeMode))
+                   : std::nullopt,
+      int96Mode ? std::optional<RebaseMode>(parseRebaseMode(*int96Mode))
+                : std::nullopt,
+      rebaseTimeZone.value_or(""));
   return options;
 }
 
@@ -324,6 +336,10 @@ class ReaderBase {
 
   std::optional<SemanticVersion> version() const {
     return version_;
+  }
+
+  const FileRebaseSpec& rebase() const {
+    return rebase_;
   }
 
   /// Ensures that streams are enqueued and loading for the row group at
@@ -407,6 +423,7 @@ class ReaderBase {
   std::shared_ptr<const dwio::common::TypeWithId> schemaWithId_;
 
   std::optional<SemanticVersion> version_;
+  FileRebaseSpec rebase_;
 
   // Map from row group index to pre-created loading BufferedInput.
   std::unordered_map<uint32_t, std::shared_ptr<dwio::common::BufferedInput>>
@@ -445,6 +462,14 @@ ReaderBase::ReaderBase(
   loadFileMetaData();
   initializeSchema();
   initializeVersion();
+  if (parquetReaderOptions_.datetimeRebaseMode() ||
+      parquetReaderOptions_.int96RebaseMode()) {
+    rebase_ = FileRebaseSpec::create(
+        fileMetaData(),
+        parquetReaderOptions_.datetimeRebaseMode(),
+        parquetReaderOptions_.int96RebaseMode(),
+        parquetReaderOptions_.rebaseTimeZone());
+  }
 
   // Report the thrift footer reservation only after all other initialization
   // succeeds. If a step before this throws, ~ReaderBase will not run, so a
@@ -1698,6 +1723,9 @@ class ParquetRowReader::Impl {
         readerBase->sessionTimezone(),
         options_.timestampPrecision(),
         readerBase_->nullStructIfAllFieldsMissing());
+    if (readerBase_->rebase().active()) {
+      params.setRebase(readerBase_->rebase());
+    }
     requestedType_ = options_.requestedType() ? options_.requestedType()
                                               : readerBase_->schema();
     columnReader_ = ParquetColumnReader::build(
@@ -2066,11 +2094,14 @@ std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
     if (!columnChunk.hasStatistics()) {
       return nullptr;
     }
-    auto rowGroupStats = columnChunk.getColumnStatistics(
-        parquetNode.type(),
-        rowGroup.numRows(),
-        parquetNode.convertedType_,
-        parquetNode.logicalType_);
+    auto rowGroupStats = adjustColumnStatisticsForRebase(
+        columnChunk.getColumnStatistics(
+            parquetNode.type(),
+            rowGroup.numRows(),
+            parquetNode.convertedType_,
+            parquetNode.logicalType_),
+        parquetNode,
+        readerBase_->rebase());
     builder->merge(*rowGroupStats);
   }
 
