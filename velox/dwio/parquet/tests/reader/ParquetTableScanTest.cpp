@@ -15,7 +15,11 @@
  */
 
 #include <folly/init/Init.h>
+#include <folly/io/IOBufQueue.h>
 #include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <map>
 #include <memory>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -23,9 +27,11 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h" // @manual
 #include "velox/dwio/parquet/RegisterParquetReader.h" // @manual
+#include "velox/dwio/parquet/common/RebaseDateTime.h"
 #include "velox/dwio/parquet/reader/PageReader.h" // @manual
 #include "velox/dwio/parquet/reader/ParquetReader.h" // @manual=//velox/connectors/hive:velox_hive_connector_parquet
 #include "velox/dwio/parquet/tests/reader/ParquetTableScanTestBase.h"
+#include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h" // @manual
@@ -2531,6 +2537,707 @@ TEST_F(ParquetTableScanTest, structSkipNulls) {
       .config(core::QueryConfig::kMaxOutputBatchRows, 64)
       .splits(splits)
       .assertResults("SELECT id, s FROM tmp WHERE id >= 200 AND s IS NULL");
+}
+
+// End-to-end scans of Spark LEGACY Parquet files (Julian calendar values plus
+// Spark footer metadata) with per-file datetime rebasing enabled on the reader.
+class ParquetRebaseScanTest : public ParquetTableScanTestBase {
+ protected:
+  static int32_t days(const std::string& date) {
+    return DATE()->toDays(date);
+  }
+
+  static Timestamp noon(const std::string& date) {
+    return Timestamp(static_cast<int64_t>(days(date)) * 86'400 + 43'200, 0);
+  }
+
+  static std::vector<std::string> dates() {
+    return {
+        "1000-03-01",
+        "1500-01-01",
+        "1582-10-15",
+        "1970-01-01",
+        "2020-06-15",
+        "0200-03-01",
+    };
+  }
+
+  // Appends key/value entries to the Thrift FileMetaData footer of a Parquet
+  // file on disk.
+  static void appendFooterMetadata(
+      const std::string& path,
+      const std::map<std::string, std::string>& entries) {
+    if (entries.empty()) {
+      return;
+    }
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes(
+        (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    ASSERT_GE(bytes.size(), 12);
+    uint32_t footerLen = 0;
+    std::memcpy(&footerLen, bytes.data() + bytes.size() - 8, sizeof(uint32_t));
+    const size_t footerOffset = bytes.size() - 8 - footerLen;
+
+    parquet::thrift::FileMetaData metadata;
+    parquet::thrift::deserialize(
+        &metadata, std::string_view(bytes.data() + footerOffset, footerLen));
+    auto& keyValues = metadata.key_value_metadata().ensure();
+    for (const auto& [key, value] : entries) {
+      parquet::thrift::KeyValue kv;
+      kv.key() = key;
+      kv.value() = value;
+      keyValues.push_back(std::move(kv));
+    }
+    folly::IOBufQueue queue;
+    parquet::thrift::serialize(metadata, &queue);
+    std::string newFooter;
+    queue.appendToString(newFooter);
+    bytes.resize(footerOffset);
+    bytes.append(newFooter);
+    const auto newFooterLen = static_cast<uint32_t>(newFooter.size());
+    bytes.append(
+        reinterpret_cast<const char*>(&newFooterLen), sizeof(uint32_t));
+    bytes.append("PAR1", 4);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), bytes.size());
+  }
+
+  RowVectorPtr makeData() {
+    std::vector<int32_t> dateDays;
+    std::vector<Timestamp> timestamps;
+    std::vector<int64_t> n;
+    for (const auto& date : dates()) {
+      dateDays.push_back(days(date));
+      timestamps.push_back(noon(date));
+      n.push_back(n.size());
+    }
+    return makeRowVector(
+        {"n", "d", "t"},
+        {makeFlatVector<int64_t>(n),
+         makeFlatVector<int32_t>(dateDays, DATE()),
+         makeFlatVector<Timestamp>(timestamps)});
+  }
+
+  // Rebases a (n, d, t) vector from proleptic Gregorian to hybrid Julian so we
+  // can simulate Spark LEGACY files without depending on writer rebase.
+  RowVectorPtr toJulianPhysical(
+      const RowVectorPtr& data,
+      const std::string& timeZone) {
+    auto rebaser = parquet::MicrosRebaser::create(
+        parquet::MicrosRebaser::Direction::kGregorianToJulian, timeZone);
+    std::vector<VectorPtr> children;
+    children.reserve(data->childrenSize());
+    for (column_index_t col = 0; col < data->childrenSize(); ++col) {
+      const auto& child = data->childAt(col);
+      if (child->type()->isDate()) {
+        auto* flat = child->asFlatVector<int32_t>();
+        std::vector<int32_t> julian(flat->size());
+        for (vector_size_t i = 0; i < flat->size(); ++i) {
+          julian[i] = parquet::rebaseGregorianToJulianDays(flat->valueAt(i));
+        }
+        children.push_back(makeFlatVector<int32_t>(julian, DATE()));
+      } else if (child->type()->isTimestamp()) {
+        auto* flat = child->asFlatVector<Timestamp>();
+        std::vector<Timestamp> julian(flat->size());
+        for (vector_size_t i = 0; i < flat->size(); ++i) {
+          julian[i] =
+              Timestamp::fromMicros(rebaser(flat->valueAt(i).toMicros()));
+        }
+        children.push_back(makeFlatVector<Timestamp>(julian));
+      } else {
+        children.push_back(child);
+      }
+    }
+    return makeRowVector(asRowType(data->type())->names(), std::move(children));
+  }
+
+  std::string writeLegacyFile(
+      const RowVectorPtr& prolepticData,
+      const std::string& timeZone = "UTC",
+      uint64_t rowsPerRowGroup = 2,
+      const std::map<std::string, std::string>& footer = {}) {
+    files_.push_back(TempFilePath::create());
+    ParquetWriterOptions options;
+    options.parquetWriteTimestampUnit = TimestampPrecision::kMicroseconds;
+    options.parquetWriteTimestampTimeZone = "UTC";
+    dwio::common::WriterOptions writerOptions;
+    writerOptions.flushPolicyFactory = [rowsPerRowGroup]() {
+      return std::make_unique<DefaultFlushPolicy>(
+          rowsPerRowGroup, DefaultFlushPolicy::kDefaultBytesInRowGroup);
+    };
+    writeToParquetFile(
+        files_.back()->getPath(),
+        {toJulianPhysical(prolepticData, timeZone)},
+        std::move(writerOptions),
+        std::move(options));
+    const std::map<std::string, std::string> markers = footer.empty()
+        ? std::map<
+              std::string,
+              std::
+                  string>{{"org.apache.spark.version", "3.5.0"}, {"org.apache.spark.legacyDateTime", ""}, {"org.apache.spark.timeZone", timeZone}}
+        : footer;
+    appendFooterMetadata(files_.back()->getPath(), markers);
+    return files_.back()->getPath();
+  }
+
+  std::vector<int64_t> scan(
+      const std::string& path,
+      const std::string& filter,
+      const char* mode,
+      const std::vector<std::string>& subfieldFilters = {}) {
+    const auto rowType = ROW({"n", "d", "t"}, {BIGINT(), DATE(), TIMESTAMP()});
+    auto plan = PlanBuilder(pool_.get())
+                    .tableScan(rowType, subfieldFilters, filter, rowType)
+                    .planNode();
+    AssertQueryBuilder builder(plan);
+    builder.split(makeSplit(path));
+    if (mode != nullptr) {
+      for (const auto* key :
+           {"datetime_rebase_mode_in_read", "int96_rebase_mode_in_read"}) {
+        builder.connectorSessionProperty(
+            kHiveConnectorId, parquetSessionProperty(key), mode);
+      }
+    }
+    auto result = builder.copyResults(pool());
+    auto* ids = result->childAt(0)->asFlatVector<int64_t>();
+    std::vector<int64_t> ns;
+    for (auto i = 0; i < result->size(); ++i) {
+      ns.push_back(ids->valueAt(i));
+    }
+    return ns;
+  }
+
+  void check(
+      const std::string& path,
+      const std::string& filter,
+      const std::vector<int64_t>& expected) {
+    for (const auto* mode : {"LEGACY", "CORRECTED", "EXCEPTION"}) {
+      EXPECT_EQ(expected, scan(path, filter, mode))
+          << filter << " mode " << mode;
+    }
+  }
+
+  std::vector<std::shared_ptr<TempFilePath>> files_;
+};
+
+TEST_F(ParquetRebaseScanTest, valuesAreRebased) {
+  const auto data = makeData();
+  const auto path = writeLegacyFile(data);
+  const auto rowType = asRowType(data->type());
+  auto physical =
+      AssertQueryBuilder(PlanBuilder().tableScan(rowType).planNode())
+          .split(makeSplit(path))
+          .copyResults(pool());
+  EXPECT_NE(
+      data->childAt(1)->asFlatVector<int32_t>()->valueAt(0),
+      physical->childAt(1)->asFlatVector<int32_t>()->valueAt(0));
+  for (const auto* mode : {"LEGACY", "CORRECTED", "EXCEPTION"}) {
+    auto plan = PlanBuilder().tableScan(rowType).planNode();
+    AssertQueryBuilder(plan)
+        .split(makeSplit(path))
+        .connectorSessionProperty(
+            kHiveConnectorId,
+            parquetSessionProperty("datetime_rebase_mode_in_read"),
+            mode)
+        .connectorSessionProperty(
+            kHiveConnectorId,
+            parquetSessionProperty("int96_rebase_mode_in_read"),
+            mode)
+        .assertResults(data);
+  }
+}
+
+TEST_F(ParquetRebaseScanTest, filtersSeeRebasedValues) {
+  const auto path = writeLegacyFile(makeData());
+  check(path, "d = DATE '1500-01-01'", {1});
+  check(path, "d = DATE '1000-03-01'", {0});
+  check(path, "d = DATE '0200-03-01'", {5});
+  check(path, "d <> DATE '1500-01-01'", {0, 2, 3, 4, 5});
+  check(path, "d < DATE '1582-10-15'", {0, 1, 5});
+  check(path, "d <= DATE '1582-10-15'", {0, 1, 2, 5});
+  check(path, "d > DATE '1000-03-01' AND d < DATE '1970-01-01'", {1, 2});
+  check(path, "d IN (DATE '1500-01-01', DATE '2020-06-15')", {1, 4});
+  check(path, "d NOT IN (DATE '1500-01-01', DATE '2020-06-15')", {0, 2, 3, 5});
+  check(path, "d >= DATE '1000-03-01'", {0, 1, 2, 3, 4});
+  check(path, "d > DATE '1000-03-01'", {1, 2, 3, 4});
+  check(path, "d <= DATE '1000-03-01'", {0, 5});
+  check(path, "d < DATE '1000-03-01'", {5});
+  check(path, "d BETWEEN DATE '1500-01-01' AND DATE '1500-01-01'", {1});
+
+  check(path, "t = TIMESTAMP '1500-01-01 12:00:00'", {1});
+  check(path, "t < TIMESTAMP '1582-10-15 12:00:00'", {0, 1, 5});
+  check(path, "t <= TIMESTAMP '1582-10-15 12:00:00'", {0, 1, 2, 5});
+  check(path, "t > TIMESTAMP '1000-03-01 12:00:00'", {1, 2, 3, 4});
+  check(path, "t >= TIMESTAMP '1000-03-01 12:00:00'", {0, 1, 2, 3, 4});
+  check(
+      path,
+      "t IN (TIMESTAMP '1500-01-01 12:00:00', TIMESTAMP '2020-06-15 12:00:00')",
+      {1, 4});
+
+  check(path, "d >= DATE '1000-03-01' AND n > 1", {2, 3, 4});
+  check(path, "n > 1 AND d = DATE '1500-01-01'", {});
+  check(
+      path,
+      "n < 3 AND d = DATE '1500-01-01' AND t < TIMESTAMP '1600-01-01 00:00:00'",
+      {1});
+  check(path, "d = DATE '1500-01-01' OR n = 4", {1, 4});
+  check(path, "n = 3", {3});
+  check(path, "n >= 2 AND n < 5", {2, 3, 4});
+  check(path, "n IN (1, 5)", {1, 5});
+}
+
+TEST_F(ParquetRebaseScanTest, singleAncientValueFileAndMetadataFilter) {
+  auto singleRow = makeRowVector(
+      {"n", "d", "t"},
+      {makeFlatVector<int64_t>({7}),
+       makeFlatVector<int32_t>({days("1500-01-01")}, DATE()),
+       makeFlatVector<Timestamp>({noon("1500-01-01")})});
+  const auto path = writeLegacyFile(singleRow, "UTC", /*rowsPerRowGroup=*/1);
+
+  check(path, "d = DATE '1500-01-01'", {7});
+  check(path, "t = TIMESTAMP '1500-01-01 12:00:00'", {7});
+  check(path, "d = DATE '1500-01-10'", {});
+  check(path, "d = DATE '1500-01-01' OR n = 999", {7});
+  check(path, "t = TIMESTAMP '1500-01-01 12:00:00' OR n = 999", {7});
+}
+
+TEST_F(ParquetRebaseScanTest, subfieldFiltersOnDatetimeColumns) {
+  const auto path = writeLegacyFile(makeData());
+  for (const auto* mode : {"LEGACY", "CORRECTED", "EXCEPTION"}) {
+    EXPECT_EQ(
+        (std::vector<int64_t>{1}),
+        scan(path, "", mode, {"d = DATE '1500-01-01'"}));
+    EXPECT_EQ(
+        (std::vector<int64_t>{0, 1, 5}),
+        scan(path, "", mode, {"d < DATE '1582-10-15'"}));
+    EXPECT_EQ(
+        (std::vector<int64_t>{1}),
+        scan(path, "", mode, {"t = TIMESTAMP '1500-01-01 12:00:00'"}));
+    EXPECT_EQ(
+        (std::vector<int64_t>{0, 1, 5}),
+        scan(path, "", mode, {"t < TIMESTAMP '1582-10-15 12:00:00'"}));
+  }
+}
+
+TEST_F(ParquetRebaseScanTest, aggregationValueHookOnRebasedDate) {
+  auto data = makeRowVector(
+      {"g", "d"},
+      {makeFlatVector<int64_t>({0, 0, 1, 1}),
+       makeFlatVector<int32_t>(
+           {days("1000-03-01"),
+            days("1500-01-01"),
+            days("1400-06-15"),
+            days("1500-01-01")},
+           DATE())});
+  const auto legacyPath = writeLegacyFile(data);
+  const auto rowType = asRowType(data->type());
+
+  auto globalPlan = PlanBuilder()
+                        .tableScan(rowType)
+                        .singleAggregation({}, {"min(d)", "max(d)"})
+                        .planNode();
+  auto expectedGlobal = makeRowVector(
+      {makeFlatVector<int32_t>({days("1000-03-01")}, DATE()),
+       makeFlatVector<int32_t>({days("1500-01-01")}, DATE())});
+  AssertQueryBuilder(globalPlan)
+      .split(makeSplit(legacyPath))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("datetime_rebase_mode_in_read"),
+          "LEGACY")
+      .assertResults(expectedGlobal);
+
+  auto groupedPlan = PlanBuilder()
+                         .tableScan(rowType)
+                         .singleAggregation({"g"}, {"min(d)", "max(d)"})
+                         .planNode();
+  auto expectedGrouped = makeRowVector(
+      {makeFlatVector<int64_t>({0, 1}),
+       makeFlatVector<int32_t>(
+           {days("1000-03-01"), days("1400-06-15")}, DATE()),
+       makeFlatVector<int32_t>(
+           {days("1500-01-01"), days("1500-01-01")}, DATE())});
+  AssertQueryBuilder(groupedPlan)
+      .split(makeSplit(legacyPath))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("datetime_rebase_mode_in_read"),
+          "LEGACY")
+      .assertResults(expectedGrouped);
+
+  files_.push_back(TempFilePath::create());
+  writeToParquetFile(files_.back()->getPath(), {data});
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(groupedPlan)
+          .split(makeSplit(files_.back()->getPath()))
+          .connectorSessionProperty(
+              kHiveConnectorId,
+              parquetSessionProperty("datetime_rebase_mode_in_read"),
+              "EXCEPTION")
+          .copyResults(pool()),
+      "READ_ANCIENT_DATETIME");
+}
+
+TEST_F(ParquetRebaseScanTest, dynamicFilterPushdownOnRebasedDate) {
+  const auto path = writeLegacyFile(makeData());
+  const auto probeType = ROW({"n", "d", "t"}, {BIGINT(), DATE(), TIMESTAMP()});
+  auto buildData = makeRowVector(
+      {"bd"}, {makeFlatVector<int32_t>({days("1500-01-01")}, DATE())});
+
+  core::PlanNodeId scanId;
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan =
+      PlanBuilder(planNodeIdGenerator)
+          .tableScan(probeType)
+          .capturePlanNodeId(scanId)
+          .hashJoin(
+              {"d"},
+              {"bd"},
+              PlanBuilder(planNodeIdGenerator).values({buildData}).planNode(),
+              "",
+              {"n"})
+          .planNode();
+  AssertQueryBuilder(plan)
+      .split(scanId, makeSplit(path))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("datetime_rebase_mode_in_read"),
+          "LEGACY")
+      .assertResults(makeRowVector({makeFlatVector<int64_t>({1})}));
+}
+
+TEST_F(ParquetRebaseScanTest, pacificKiritimatiExceedsOneDayAfter1900) {
+  auto physical = makeRowVector(
+      {"n", "d", "t"},
+      {makeFlatVector<int64_t>({42}),
+       makeFlatVector<int32_t>({0}, DATE()),
+       makeFlatVector<Timestamp>({Timestamp(-2'208'988'801, 0)})});
+  files_.push_back(TempFilePath::create());
+  ParquetWriterOptions options;
+  options.parquetWriteTimestampUnit = TimestampPrecision::kMicroseconds;
+  options.parquetWriteTimestampTimeZone = "UTC";
+  writeToParquetFile(
+      files_.back()->getPath(), {physical}, {}, std::move(options));
+  appendFooterMetadata(
+      files_.back()->getPath(),
+      {{"org.apache.spark.version", "3.5.0"},
+       {"org.apache.spark.legacyDateTime", ""},
+       {"org.apache.spark.timeZone", "Pacific/Kiritimati"}});
+  const auto path = files_.back()->getPath();
+
+  check(path, "t >= TIMESTAMP '1900-01-02 00:00:00'", {42});
+  check(path, "t = TIMESTAMP '1900-01-02 00:29:19'", {42});
+  check(path, "t < TIMESTAMP '1900-01-02 00:00:00'", {});
+}
+
+TEST_F(ParquetRebaseScanTest, dateWidenedToTimestampUtcIsRebased) {
+  auto data = makeRowVector(
+      {"d"},
+      {makeFlatVector<int32_t>(
+          {days("1500-01-01"), days("2020-06-15")}, DATE())});
+  const auto legacyPath = writeLegacyFile(data);
+  const auto widenedType = ROW({"d"}, {TIMESTAMP_UTC()});
+  auto expected = makeRowVector(
+      {"d"},
+      {makeFlatVector<Timestamp>(
+          {Timestamp::fromDate(days("1500-01-01")),
+           Timestamp::fromDate(days("2020-06-15"))},
+          TIMESTAMP_UTC())});
+  auto scanWidened = [&](const std::vector<std::string>& subfieldFilters = {}) {
+    return PlanBuilder()
+        .startTableScan()
+        .outputType(widenedType)
+        .dataColumns(widenedType)
+        .subfieldFilters(subfieldFilters)
+        .endTableScan()
+        .planNode();
+  };
+  AssertQueryBuilder(scanWidened())
+      .split(makeSplit(legacyPath))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("datetime_rebase_mode_in_read"),
+          "LEGACY")
+      .assertResults(expected);
+
+  // Subfield filter on widened DATE -> TIMESTAMP_UTC evaluates rebased values.
+  common::SubfieldFilters filters;
+  filters.emplace(
+      common::Subfield("d"),
+      std::make_unique<common::TimestampRange>(
+          Timestamp::fromDate(days("1500-01-01")),
+          Timestamp::fromDate(days("1500-01-01")),
+          /*nullAllowed=*/false));
+  auto filteredPlan =
+      PlanBuilder()
+          .startTableScan()
+          .outputType(widenedType)
+          .tableHandle(makeTableHandle(
+              std::move(filters), nullptr, "hive_table", widenedType))
+          .endTableScan()
+          .planNode();
+  auto expectedAncient = makeRowVector(
+      {"d"},
+      {makeFlatVector<Timestamp>(
+          {Timestamp::fromDate(days("1500-01-01"))}, TIMESTAMP_UTC())});
+  AssertQueryBuilder(filteredPlan)
+      .split(makeSplit(legacyPath))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("datetime_rebase_mode_in_read"),
+          "LEGACY")
+      .assertResults(expectedAncient);
+
+  // Unmarked file with EXCEPTION mode must throw on ancient widened DATE.
+  files_.push_back(TempFilePath::create());
+  writeToParquetFile(files_.back()->getPath(), {data});
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(scanWidened())
+          .split(makeSplit(files_.back()->getPath()))
+          .connectorSessionProperty(
+              kHiveConnectorId,
+              parquetSessionProperty("datetime_rebase_mode_in_read"),
+              "EXCEPTION")
+          .copyResults(pool()),
+      "READ_ANCIENT_DATETIME");
+}
+
+TEST_F(ParquetRebaseScanTest, footerMetadataDecisionMatrix) {
+  auto proleptic = makeRowVector(
+      {"d", "t"},
+      {makeFlatVector<int32_t>(
+           {days("1500-01-01"), days("2020-06-15")}, DATE()),
+       makeFlatVector<Timestamp>({noon("1500-01-01"), noon("2020-06-15")})});
+  auto julian = toJulianPhysical(proleptic, "America/Los_Angeles");
+  const auto rowType = asRowType(proleptic->type());
+
+  struct FooterCase {
+    std::map<std::string, std::string> entries;
+    std::optional<std::string> expectedMode;
+  };
+  const std::vector<FooterCase> cases = {
+      {{}, std::nullopt},
+      {{{"org.apache.spark.version", "2.4.5"}}, "LEGACY"},
+      {{{"org.apache.spark.version", "3.0.0"}}, "CORRECTED"},
+      {{{"org.apache.spark.version", "3.5.0"}}, "CORRECTED"},
+      {{{"org.apache.spark.version", "3.5.0"},
+        {"org.apache.spark.legacyDateTime", ""}},
+       "LEGACY"},
+      // Marker without org.apache.spark.version falls back to session mode.
+      {{{"org.apache.spark.legacyDateTime", ""}}, std::nullopt},
+      // legacyINT96 does not affect DATE or INT64 TIMESTAMP columns.
+      {{{"org.apache.spark.version", "3.5.0"},
+        {"org.apache.spark.legacyINT96", ""}},
+       "CORRECTED"},
+  };
+
+  for (const auto& testCase : cases) {
+    files_.push_back(TempFilePath::create());
+    ParquetWriterOptions options;
+    options.parquetWriteTimestampUnit = TimestampPrecision::kMicroseconds;
+    options.parquetWriteTimestampTimeZone = "UTC";
+    writeToParquetFile(
+        files_.back()->getPath(), {julian}, {}, std::move(options));
+    auto footer = testCase.entries;
+    if (!footer.empty()) {
+      footer["org.apache.spark.timeZone"] = "America/Los_Angeles";
+    }
+    appendFooterMetadata(files_.back()->getPath(), footer);
+    const auto path = files_.back()->getPath();
+
+    for (const auto* sessionMode : {"LEGACY", "CORRECTED", "EXCEPTION"}) {
+      const std::string effective = testCase.expectedMode.value_or(sessionMode);
+      auto plan = PlanBuilder().tableScan(rowType).planNode();
+      AssertQueryBuilder builder(plan);
+      builder.split(makeSplit(path))
+          .connectorSessionProperty(
+              kHiveConnectorId,
+              parquetSessionProperty("datetime_rebase_mode_in_read"),
+              sessionMode)
+          .connectorSessionProperty(
+              kHiveConnectorId,
+              parquetSessionProperty("rebase_time_zone"),
+              footer.empty() ? "America/Los_Angeles" : "Asia/Shanghai");
+      if (effective == "LEGACY") {
+        builder.assertResults(proleptic);
+      } else if (effective == "CORRECTED") {
+        builder.assertResults(julian);
+      } else {
+        VELOX_ASSERT_THROW(
+            builder.copyResults(pool()), "READ_ANCIENT_DATETIME");
+      }
+    }
+  }
+}
+
+TEST_F(ParquetRebaseScanTest, int96RebaseOnRead) {
+  auto proleptic = makeRowVector(
+      {"t"},
+      {makeFlatVector<Timestamp>({noon("1500-01-01"), noon("2020-06-15")})});
+  auto julian = toJulianPhysical(proleptic, "America/Los_Angeles");
+  const auto rowType = asRowType(proleptic->type());
+
+  auto writeInt96 = [&](const std::map<std::string, std::string>& footer) {
+    files_.push_back(TempFilePath::create());
+    ParquetWriterOptions options;
+    options.writeInt96AsTimestamp = true;
+    options.parquetWriteTimestampUnit = TimestampPrecision::kMicroseconds;
+    options.parquetWriteTimestampTimeZone = "UTC";
+    writeToParquetFile(
+        files_.back()->getPath(), {julian}, {}, std::move(options));
+    appendFooterMetadata(files_.back()->getPath(), footer);
+    return files_.back()->getPath();
+  };
+
+  // Unmarked file follows int96_rebase_mode_in_read and rebase_time_zone.
+  const auto unmarked = writeInt96({});
+  AssertQueryBuilder(PlanBuilder().tableScan(rowType).planNode())
+      .split(makeSplit(unmarked))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("int96_rebase_mode_in_read"),
+          "LEGACY")
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("rebase_time_zone"),
+          "America/Los_Angeles")
+      .assertResults(proleptic);
+  AssertQueryBuilder(PlanBuilder().tableScan(rowType).planNode())
+      .split(makeSplit(unmarked))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("int96_rebase_mode_in_read"),
+          "CORRECTED")
+      .assertResults(julian);
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(PlanBuilder().tableScan(rowType).planNode())
+          .split(makeSplit(unmarked))
+          .connectorSessionProperty(
+              kHiveConnectorId,
+              parquetSessionProperty("int96_rebase_mode_in_read"),
+              "EXCEPTION")
+          .copyResults(pool()),
+      "READ_ANCIENT_DATETIME");
+
+  // Spark 3.0.0 (< 3.1.0) treats INT96 as LEGACY; 3.1.0+ requires legacyINT96.
+  const auto spark30 = writeInt96(
+      {{"org.apache.spark.version", "3.0.0"},
+       {"org.apache.spark.timeZone", "America/Los_Angeles"}});
+  AssertQueryBuilder(PlanBuilder().tableScan(rowType).planNode())
+      .split(makeSplit(spark30))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("int96_rebase_mode_in_read"),
+          "EXCEPTION")
+      .assertResults(proleptic);
+
+  const auto spark31Marked = writeInt96(
+      {{"org.apache.spark.version", "3.1.0"},
+       {"org.apache.spark.legacyINT96", ""},
+       {"org.apache.spark.timeZone", "America/Los_Angeles"}});
+  AssertQueryBuilder(PlanBuilder().tableScan(rowType).planNode())
+      .split(makeSplit(spark31Marked))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("int96_rebase_mode_in_read"),
+          "CORRECTED")
+      .assertResults(proleptic);
+
+  const auto spark31Clean = writeInt96({{"org.apache.spark.version", "3.1.0"}});
+  AssertQueryBuilder(PlanBuilder().tableScan(rowType).planNode())
+      .split(makeSplit(spark31Clean))
+      .connectorSessionProperty(
+          kHiveConnectorId,
+          parquetSessionProperty("int96_rebase_mode_in_read"),
+          "LEGACY")
+      .assertResults(julian);
+}
+
+TEST_F(ParquetRebaseScanTest, timestampNtzUnchangedOnRead) {
+  auto data = makeRowVector(
+      {"t"},
+      {makeFlatVector<Timestamp>({noon("1500-01-01"), noon("2020-06-15")})});
+  files_.push_back(TempFilePath::create());
+  ParquetWriterOptions options;
+  options.parquetWriteTimestampUnit = TimestampPrecision::kMicroseconds;
+  options.parquetWriteTimestampTimeZone = std::nullopt;
+  writeToParquetFile(files_.back()->getPath(), {data}, {}, std::move(options));
+  const auto path = files_.back()->getPath();
+  const auto rowType = asRowType(data->type());
+
+  for (const auto* mode : {"LEGACY", "EXCEPTION", "CORRECTED"}) {
+    AssertQueryBuilder(PlanBuilder().tableScan(rowType).planNode())
+        .split(makeSplit(path))
+        .connectorSessionProperty(
+            kHiveConnectorId,
+            parquetSessionProperty("datetime_rebase_mode_in_read"),
+            mode)
+        .connectorSessionProperty(
+            kHiveConnectorId, parquetSessionProperty("rebase_time_zone"), "UTC")
+        .assertResults(data);
+  }
+}
+
+TEST_F(ParquetRebaseScanTest, filterOnlyColumnThrowsInExceptionMode) {
+  auto data = makeRowVector(
+      {"n", "d", "t"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<int32_t>(
+           {days("1500-01-01"), days("2020-06-15")}, DATE()),
+       makeFlatVector<Timestamp>({noon("1500-01-01"), noon("2020-06-15")})});
+  files_.push_back(TempFilePath::create());
+  ParquetWriterOptions options;
+  options.parquetWriteTimestampUnit = TimestampPrecision::kMicroseconds;
+  options.parquetWriteTimestampTimeZone = "UTC";
+  writeToParquetFile(files_.back()->getPath(), {data}, {}, std::move(options));
+  const auto path = files_.back()->getPath();
+  const auto dataType = asRowType(data->type());
+  const auto outputType = ROW({"n"}, {BIGINT()});
+
+  for (const std::string& filter :
+       {"d IS NOT NULL",
+        "d >= DATE '1970-01-01'",
+        "t IS NOT NULL",
+        "t >= TIMESTAMP '1970-01-01 00:00:00'"}) {
+    auto plan = PlanBuilder(pool_.get())
+                    .startTableScan()
+                    .outputType(outputType)
+                    .dataColumns(dataType)
+                    .subfieldFilters({filter})
+                    .endTableScan()
+                    .planNode();
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan)
+            .split(makeSplit(path))
+            .connectorSessionProperty(
+                kHiveConnectorId,
+                parquetSessionProperty("datetime_rebase_mode_in_read"),
+                "EXCEPTION")
+            .copyResults(pool()),
+        "READ_ANCIENT_DATETIME");
+  }
+}
+
+TEST_F(ParquetRebaseScanTest, noRebaseModeKeepsPushdown) {
+  const auto data = makeData();
+  const auto path = writeLegacyFile(data);
+  const auto physicalDate = [&](int row) {
+    auto plan = PlanBuilder().tableScan(ROW({"d"}, {DATE()})).planNode();
+    auto result =
+        AssertQueryBuilder(plan).split(makeSplit(path)).copyResults(pool());
+    return result->childAt(0)->asFlatVector<int32_t>()->valueAt(row);
+  };
+  const auto stored = physicalDate(1);
+  ASSERT_NE(stored, days("1500-01-01"));
+  const auto storedDate = DATE()->toString(stored);
+  EXPECT_TRUE(scan(path, "d = DATE '1500-01-01'", nullptr).empty());
+  EXPECT_EQ(
+      (std::vector<int64_t>{1}),
+      scan(path, fmt::format("d = DATE '{}'", storedDate), nullptr));
+  EXPECT_EQ(
+      (std::vector<int64_t>{3}), scan(path, "d = DATE '1970-01-01'", nullptr));
+  EXPECT_EQ((std::vector<int64_t>{3}), scan(path, "n = 3", nullptr));
 }
 
 int main(int argc, char** argv) {

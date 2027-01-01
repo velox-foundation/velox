@@ -17,6 +17,7 @@
 #pragma once
 
 #include "velox/dwio/common/BufferUtil.h"
+#include "velox/dwio/parquet/reader/DatetimeRebase.h"
 #include "velox/dwio/parquet/reader/Metadata.h"
 #include "velox/dwio/parquet/reader/PageReader.h"
 
@@ -60,7 +61,17 @@ class ParquetParams : public dwio::common::FormatParams {
     return nullStructIfAllFieldsMissing_;
   }
 
+  /// Sets the per-file datetime rebase policy.
+  void setRebase(FileRebaseSpec rebase) {
+    rebase_ = std::move(rebase);
+  }
+
+  const FileRebaseSpec& rebase() const {
+    return rebase_;
+  }
+
  private:
+  FileRebaseSpec rebase_;
   const FileMetaDataPtr metaData_;
   const tz::TimeZone* sessionTimezone_;
   const TimestampPrecision timestampPrecision_;
@@ -75,7 +86,8 @@ class ParquetData : public dwio::common::FormatData {
       const FileMetaDataPtr fileMetadataPtr,
       memory::MemoryPool& pool,
       dwio::common::ColumnRuntimeStats& stats,
-      const tz::TimeZone* sessionTimezone)
+      const tz::TimeZone* sessionTimezone,
+      FileRebaseSpec rebase = {})
       : pool_(pool),
         type_(std::static_pointer_cast<const ParquetTypeWithId>(type)),
         fileMetaDataPtr_(fileMetadataPtr),
@@ -83,7 +95,8 @@ class ParquetData : public dwio::common::FormatData {
         maxRepeat_(type_->maxRepeat_),
         rowsInRowGroup_(-1),
         stats_(stats),
-        sessionTimezone_(sessionTimezone) {}
+        sessionTimezone_(sessionTimezone),
+        rebase_(std::move(rebase)) {}
 
   /// Prepares to read data for 'index'th row group.
   void enqueueRowGroup(uint32_t index, dwio::common::BufferedInput& input);
@@ -241,6 +254,7 @@ class ParquetData : public dwio::common::FormatData {
   int64_t rowsInRowGroup_;
   dwio::common::ColumnRuntimeStats& stats_;
   const tz::TimeZone* sessionTimezone_;
+  FileRebaseSpec rebase_;
   std::unique_ptr<PageReader> reader_;
 
   // Nulls derived from leaf repdefs for non-leaf readers.
