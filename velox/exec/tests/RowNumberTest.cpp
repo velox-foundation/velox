@@ -17,6 +17,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/exec/HashPartitionFunction.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Spill.h"
@@ -487,23 +488,54 @@ DEBUG_ONLY_TEST_F(RowNumberTest, spillOnlyDuringInputOrOutput) {
 }
 
 DEBUG_ONLY_TEST_F(RowNumberTest, recursiveSpill) {
-  std::vector<RowVectorPtr> vectors = createVectors(32, rowType_, fuzzerOpts_);
-  createDuckDbTable(vectors);
-
   struct {
     int32_t numSpills;
     int32_t maxSpillLevel;
+    bool inputOnlyPartitions{false};
 
     std::string debugString() const {
       return fmt::format(
-          "numSpills {}, maxSpillLevel {}", numSpills, maxSpillLevel);
+          "numSpills {}, maxSpillLevel {}, inputOnlyPartitions {}",
+          numSpills,
+          maxSpillLevel,
+          inputOnlyPartitions);
     }
-  } testSettings[] = {{2, 3}, {8, 4}};
+  } testSettings[] = {
+      {2, 3}, {8, 4}, {8, 6}, {8, 0}, {8, 1, true}, {8, 0, true}};
 
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
+    auto vectors = createVectors(32, rowType_, fuzzerOpts_);
+    if (testData.inputOnlyPartitions) {
+      // Restore an input-only partition before the one containing table rows.
+      auto keys = makeFlatVector<int64_t>(1024, [](auto row) { return row; });
+      auto input = makeRowVector({keys});
+      HashPartitionFunction hashFunction(
+          HashBitRange(48, 51), input->rowType(), {0});
+      std::vector<uint32_t> partitions;
+      hashFunction.partition(*input, partitions);
+      auto it = std::find(partitions.begin(), partitions.end(), 7);
+      ASSERT_NE(it, partitions.end());
+      const auto key = std::distance(partitions.begin(), it);
+      for (auto i = 0; i < 4; ++i) {
+        vectors[i]->childAt(0) = makeConstant<int64_t>(key, vectors[i]->size());
+      }
+    }
+    createDuckDbTable(vectors);
+    const auto numAllowedSpillLevels = std::min(
+        testData.maxSpillLevel == 0 ? 1 + SpillPartitionId::kMaxSpillLevel
+                                    : testData.maxSpillLevel,
+        1 + SpillPartitionId::kMaxSpillLevel);
     const auto spillDirectory = TempDirectoryPath::create();
     auto queryCtx = core::QueryCtx::create(executor_.get());
+
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::SpillState::appendToPartition",
+        std::function<void(SpillState*)>([&](SpillState* state) {
+          for (const auto& id : state->spilledPartitionIdSet()) {
+            EXPECT_LT(id.spillLevel(), numAllowedSpillLevels);
+          }
+        }));
 
     std::atomic_int numSpills{0};
     std::atomic_int numInputs{0};
@@ -546,6 +578,8 @@ DEBUG_ONLY_TEST_F(RowNumberTest, recursiveSpill) {
             .spillDirectory(spillDirectory->getPath())
             .config(core::QueryConfig::kSpillEnabled, true)
             .config(core::QueryConfig::kRowNumberSpillEnabled, true)
+            .config(core::QueryConfig::kSpillStartPartitionBit, 48)
+            .config(core::QueryConfig::kSpillNumPartitionBits, 3)
             .config(
                 core::QueryConfig::kMaxSpillLevel, testData.maxSpillLevel - 1)
             .queryCtx(queryCtx)
@@ -560,15 +594,20 @@ DEBUG_ONLY_TEST_F(RowNumberTest, recursiveSpill) {
     const auto planStats =
         PlanNodeStats::extract(task->taskStats(), rowNumberPlanNodeId);
     ASSERT_GT(planStats.spilledBytes, 0);
-    ASSERT_EQ(
-        planStats.spilledPartitions,
-        8 * 2 * std::min(testData.numSpills, testData.maxSpillLevel));
+    if (testData.inputOnlyPartitions) {
+      ASSERT_GT(planStats.spilledPartitions, 0);
+    } else {
+      ASSERT_EQ(
+          planStats.spilledPartitions,
+          8 * 2 *
+              std::min<uint32_t>(testData.numSpills, numAllowedSpillLevels));
+    }
     ASSERT_GT(planStats.spilledFiles, 0);
     ASSERT_GT(planStats.spilledRows, 0);
 
     auto runTimeStats =
         task->taskStats().pipelineStats.back().operatorStats.at(1).runtimeStats;
-    if (testData.numSpills > testData.maxSpillLevel) {
+    if (testData.numSpills > numAllowedSpillLevels) {
       ASSERT_GT(
           runTimeStats[std::string(Operator::kExceededMaxSpillLevel)].sum, 0);
     } else {
