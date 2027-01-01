@@ -484,6 +484,21 @@ bool canFilterRows(
       readerOptions.selectiveNimbleReaderEnabled();
 }
 
+// Returns the files that the reader of 'split' reads, as
+// PaimonSplitReader::files() returns them.
+std::vector<PaimonDataFile> readFiles(const PaimonConnectorSplit* split) {
+  VELOX_CHECK_NOT_NULL(split);
+  const auto& beforeFiles = split->beforeFiles();
+  if (!beforeFiles.has_value() ||
+      split->tableType() != PaimonTableType::kPrimaryKey) {
+    return split->dataFiles();
+  }
+  auto files = *beforeFiles;
+  files.insert(
+      files.end(), split->dataFiles().begin(), split->dataFiles().end());
+  return files;
+}
+
 } // namespace
 
 PaimonFileReader::PaimonFileReader(
@@ -527,7 +542,8 @@ PaimonFileReader::~PaimonFileReader() {
 
 void PaimonFileReader::prepareFileColumns(
     const PaimonTableHandle& table,
-    const PaimonDataFile& dataFile) {
+    const PaimonDataFile& dataFile,
+    bool constantRowKind) {
   castInput_.reset();
   columnsCaster_.reset();
   // A nested null constant from the previous file can hide a type change.
@@ -543,10 +559,10 @@ void PaimonFileReader::prepareFileColumns(
     castColumns = evolution.castColumns(*scanSpec_);
   }
   // A primary-key file has no rowkind column. The reader reads its TINYINT
-  // _VALUE_KIND column as rowkind instead. An append-only file stores no kind,
-  // so its rowkind needs no cast: PaimonSplitReader::prepareCurrentFile() sets
-  // it to the VARCHAR constant +I in the ScanSpec before the row reader opens.
-  if (table.tableType() == PaimonTableType::kPrimaryKey &&
+  // _VALUE_KIND column as rowkind instead. A constant rowkind needs no cast:
+  // PaimonSplitReader::prepareCurrentFile() sets it in the ScanSpec before the
+  // row reader opens.
+  if (!constantRowKind &&
       scanSpec_->childByName(
           std::string(PaimonSpecialFields::kRowKindColumn)) != nullptr) {
     castColumns.push_back(
@@ -722,19 +738,23 @@ PaimonSplitReader::PaimonSplitReader(
           scanSpec),
       paimonTableHandle_(tableHandle),
       isPrimaryKey_(tableHandle->tableType() == PaimonTableType::kPrimaryKey),
-      paimonSplit_(std::move(paimonSplit)) {
-  VELOX_CHECK_NOT_NULL(paimonSplit_);
-
+      paimonSplit_(std::move(paimonSplit)),
+      files_(readFiles(paimonSplit_.get())),
+      numBeforeFiles_(files_.size() - paimonSplit_->dataFiles().size()) {
   // Build FileConnectorSplits for all files so we can switch between them
   // during multi-file iteration.
-  const auto& dataFiles = paimonSplit_->dataFiles();
-  fileSplits_.reserve(dataFiles.size());
-  for (const auto& dataFile : dataFiles) {
+  fileSplits_.reserve(files_.size());
+  for (const auto& dataFile : files_) {
     fileSplits_.emplace_back(makeFileConnectorSplit(*paimonSplit_, dataFile));
   }
   // The base reader starts with the first file. Its constructor only stores
-  // the split, so the split is set here instead.
-  fileSplit_ = fileSplits_.front();
+  // the split, so the split is set here instead. An incremental split of an
+  // append-only table without dataFiles reads no file, and its base reader
+  // takes the first of beforeFiles, as the data source does.
+  fileSplit_ = fileSplits_.empty()
+      ? makeFileConnectorSplit(
+            *paimonSplit_, paimonSplit_->beforeFiles()->front())
+      : fileSplits_.front();
 }
 
 void PaimonSplitReader::prepareSplit(
@@ -794,7 +814,7 @@ const uint64_t* PaimonSplitReader::deletedRows(uint64_t numRows) {
     VELOX_CHECK_NULL(deletionVectorReader_);
     VELOX_USER_CHECK_LE(
         rowNumber + numRows,
-        paimonSplit_->dataFiles()[currentFileIndex_].rowCount,
+        files_[currentFileIndex_].rowCount,
         "Paimon data file row count must match its metadata: {}",
         fileSplit_->filePath);
     bits::copyBits(selection, rowNumber, deleted, 0, numRows);
@@ -815,7 +835,7 @@ bool PaimonSplitReader::ensureFileSplitReader() {
 
   while (currentFileIndex_ < fileSplits_.size()) {
     if (skipsCurrentFile()) {
-      const auto& dataFile = paimonSplit_->dataFiles()[currentFileIndex_];
+      const auto& dataFile = files_[currentFileIndex_];
       VLOG(2) << "Skipping " << dataFile.path
               << " since the scan returns no row of it";
       ++runtimeStats_->skippedSplits;
@@ -849,8 +869,19 @@ bool PaimonSplitReader::ensureFileSplitReader() {
 }
 
 bool PaimonSplitReader::prepareCurrentFile() {
-  const auto& dataFile = paimonSplit_->dataFiles()[currentFileIndex_];
-  prepareFileColumns(*paimonTableHandle_, dataFile);
+  const auto& dataFile = files_[currentFileIndex_];
+  // Kind of every row of the file, or unset if its _VALUE_KIND column has the
+  // kinds of the rows. An append-only file stores no kind.
+  std::optional<PaimonRowKind> constantRowKind;
+  if (!isPrimaryKey_) {
+    constantRowKind = PaimonRowKind::kInsert;
+  } else if (currentFileIndex_ < numBeforeFiles_) {
+    constantRowKind = PaimonRowKind::kDelete;
+  }
+  prepareFileColumns(
+      *paimonTableHandle_,
+      dataFile,
+      /*constantRowKind=*/constantRowKind.has_value());
   // Sets up the row kinds of the file once it is open, before the filters test
   // it.
   const auto afterOpen = [&]() {
@@ -870,18 +901,20 @@ bool PaimonSplitReader::prepareCurrentFile() {
               dataFile.path);
         }
       }
+    }
+    if (!constantRowKind.has_value()) {
       return;
     }
-    // An append-only file stores no kind, so rowkind reads as the constant +I.
-    // It replaces the null constant that getAdaptedRowType() set for the
-    // column, which the file lacks.
+    // Replaces the null constant that getAdaptedRowType() set for the rowkind
+    // column of an append-only file, which lacks it. The readers do not read
+    // the _VALUE_KIND column of a primary-key file.
     auto* rowKinds = scanSpec_->childByName(
         std::string(PaimonSpecialFields::kRowKindColumn));
     if (rowKinds != nullptr) {
       rowKinds->setConstantValue(
           BaseVector::createConstant(
               VARCHAR(),
-              Variant(paimonRowKindString(PaimonRowKind::kInsert)),
+              Variant(paimonRowKindString(*constantRowKind)),
               1,
               connectorQueryCtx_->memoryPool()));
     }
@@ -893,8 +926,7 @@ bool PaimonSplitReader::prepareCurrentFile() {
 void PaimonSplitReader::maybeCreateDeletionVectorReader() {
   // finishFileSplitReader() drops the reader of the previous file.
   VELOX_CHECK_NULL(deletionVectorReader_);
-  const auto& deletionFile =
-      paimonSplit_->dataFiles()[currentFileIndex_].deletionFile;
+  const auto& deletionFile = files_[currentFileIndex_].deletionFile;
   if (!deletionFile.has_value() || rowSelection() != nullptr) {
     return;
   }
@@ -912,7 +944,7 @@ PaimonSplitReader::openMergeStreams(
     uint64_t batchSize) {
   VELOX_CHECK_GT(batchSize, 0);
   VELOX_CHECK_NOT_NULL(runtimeStats_);
-  const auto& dataFiles = paimonSplit_->dataFiles();
+  const auto& dataFiles = files_;
   // Field IDs let files of different formats share one merge layout.
   const auto layout = std::make_shared<const PaimonMergeLayout>(
       PaimonMergeLayout::create(tableHandle, valueColumns));
@@ -967,7 +999,8 @@ PaimonSplitReader::openMergeStreams(
             filtered);
     reader->initialize(
         /*randomSkip=*/nullptr, /*remainingFilterColumns=*/{});
-    reader->prepareFileColumns(tableHandle, dataFile);
+    reader->prepareFileColumns(
+        tableHandle, dataFile, /*constantRowKind=*/false);
     reader->prepareSplit(metadataFilter, *runtimeStats_);
     VLOG(2) << fmt::format(
         "Paimon merge read of {} file {}, filtered {}, empty or skipped {}",

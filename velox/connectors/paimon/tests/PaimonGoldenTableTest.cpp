@@ -284,7 +284,7 @@ struct GoldenTable {
 
 // Returns the splits in the golden file 'fileName' of the case directory
 // 'directory', with the paths of their files, which the file has relative to
-// the directory, made absolute.
+// the directory, made absolute. Incremental splits also have before files.
 std::vector<std::shared_ptr<ConnectorSplit>> readSplits(
     const std::string& directory,
     const std::string& fileName) {
@@ -294,12 +294,18 @@ std::vector<std::shared_ptr<ConnectorSplit>> readSplits(
   };
   for (auto split : readJson(absolutePath(fileName))) {
     split["connectorId"] = kPaimonConnectorId;
-    for (auto& file : split["dataFiles"]) {
-      file["filePath"] = absolutePath(file["filePath"].asString());
-      if (auto* deletionFile = file.get_ptr("deletionFile");
-          deletionFile != nullptr) {
-        (*deletionFile)["path"] =
-            absolutePath((*deletionFile)["path"].asString());
+    for (const auto* filesKey : {"dataFiles", "beforeFiles"}) {
+      auto* files = split.get_ptr(filesKey);
+      if (files == nullptr) {
+        continue;
+      }
+      for (auto& file : *files) {
+        file["filePath"] = absolutePath(file["filePath"].asString());
+        if (auto* deletionFile = file.get_ptr("deletionFile");
+            deletionFile != nullptr) {
+          (*deletionFile)["path"] =
+              absolutePath((*deletionFile)["path"].asString());
+        }
       }
     }
     splits.emplace_back(PaimonConnectorSplit::create(split));
@@ -598,6 +604,10 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       // the streaming splits of the changelog files that the writes of the
       // input changelog producer put every row in.
       "deduplicate_stream_changelog",
+      // A raw split of the file of an overwrite, and the streaming splits of
+      // the commits before it and of the overwrite, an incremental split of the
+      // files that it deletes and adds.
+      "deduplicate_overwrite_stream",
       // A raw split of a compacted first-row table.
       "first_row",
       // A merge split ordered by a sequence field, with a null and a tie.
@@ -760,6 +770,7 @@ TEST_F(PaimonGoldenTableTest, compactionReads) {
       "deduplicate_compacted",
       "deduplicate_stream",
       "deduplicate_stream_changelog",
+      "deduplicate_overwrite_stream",
       "first_row",
       "sequence_field",
       "deletion_vectors",
