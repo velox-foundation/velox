@@ -39,6 +39,7 @@ add_executable(
   ConcatWsTest.cpp
   ConvertTimezoneTest.cpp
   DateTimeFunctionsTest.cpp
+  DateTimePatternTest.cpp
   DecimalArithmeticTest.cpp
   DecimalCompareTest.cpp
   DecimalCeilFloorTest.cpp
