@@ -56,10 +56,14 @@ namespace facebook::velox::connector::paimon {
 /// a row in each of several data files. A key with one row in the buffer
 /// keeps the row as it is, DELETE and UPDATE_BEFORE rows included, as in
 /// Paimon Java. The rows of a key merge in the order of their sequence fields
-/// and then of their sequence numbers, all ascending: Paimon Java's writers
-/// ignore the 'sequence.field.sort-order' option. Unlike Paimon Java, whose
-/// comparator finds a NaN key equal to every other key, NaN keys equal only
-/// each other.
+/// and then of their sequence numbers, as reads and compactions merge the rows
+/// of a key of several files. The 'sequence.field.sort-order' option orders the
+/// sequence fields, as in newer versions of Paimon Java: the writers of version
+/// 1.4.1 ignore it. Unlike Paimon Java, whose comparator finds a NaN key equal
+/// to every other key, NaN keys equal only each other. The keys -0.0 and 0.0
+/// are equal in the buffer, as in Paimon Java 1.4.1, so their rows merge into
+/// one. Reads and compactions tell the two keys apart, as newer versions of
+/// Paimon Java do, so their rows stay apart if they are in different files.
 ///
 /// With the 'changelog-producer' table option 'input', each write of the
 /// buffered rows writes them to new changelog files before it merges them,
@@ -301,7 +305,7 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   // set.
   const std::optional<column_index_t> engineRowKindChannel_;
   // Channels that the buffer sorts by: 'keyChannels_', the sequence fields
-  // and _SEQUENCE_NUMBER.
+  // that are neither key nor partition columns, and _SEQUENCE_NUMBER.
   const std::vector<column_index_t> sortChannels_;
   memory::MemoryPool* const sortPool_;
   memory::MemoryPool* const pool_;

@@ -79,15 +79,24 @@ RowTypePtr makeBufferRowType(const RowType& rowType) {
 
 // Returns the channels that the buffered rows of the table of 'handle' sort
 // by, as Paimon Java's SortBufferWriteBuffer sorts them: the key columns, the
-// sequence fields and _SEQUENCE_NUMBER.
+// sequence fields and _SEQUENCE_NUMBER. Leaves out the sequence fields that are
+// key or partition columns, whose values are the same in all rows of a key.
 std::vector<column_index_t> makeSortChannels(
     const PaimonInsertTableHandle& handle) {
   const auto& rowType = *handle.rowType();
   const auto& primaryKeyOptions =
       handle.writeOptions().primaryKeyOptions.value();
-  auto channels = columnChannels(rowType, primaryKeyOptions.keys);
+  const auto& keys = primaryKeyOptions.keys;
+  const auto& partitionKeys = handle.partitionKeys();
+  const auto contains = [](const std::vector<std::string>& names,
+                           const std::string& name) {
+    return std::find(names.begin(), names.end(), name) != names.end();
+  };
+  auto channels = columnChannels(rowType, keys);
   for (const auto& field : primaryKeyOptions.mergeOptions.sequenceFields) {
-    channels.emplace_back(rowType.getChildIdx(field));
+    if (!contains(keys, field) && !contains(partitionKeys, field)) {
+      channels.emplace_back(rowType.getChildIdx(field));
+    }
   }
   channels.emplace_back(rowType.size());
   return channels;
@@ -259,6 +268,10 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
 }
 
 PaimonMergeTreeWriter::~PaimonMergeTreeWriter() {
+  // A write that failed to merge the rows of a key left batches of the buffer
+  // in 'keyRows_'.
+  keyRows_.clear();
+  output_.reset();
   sortBuffer_.reset();
   sortPool_->release();
 }
@@ -404,9 +417,15 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
 
 exec::ExternalSorter& PaimonMergeTreeWriter::ensureSortBuffer() {
   if (sortBuffer_ == nullptr) {
-    const std::vector<CompareFlags> compareFlags(
+    // Nulls come first in either order, as in Paimon Java.
+    std::vector<CompareFlags> compareFlags(
         sortChannels_.size(),
         CompareFlags{.nullsFirst = true, .ascending = true});
+    // The sequence fields are between the key columns and _SEQUENCE_NUMBER.
+    for (auto i = keyChannels_.size(); i + 1 < sortChannels_.size(); ++i) {
+      compareFlags[i].ascending =
+          primaryKeyOptions_.mergeOptions.sequenceFieldsAscending;
+    }
     sortBuffer_ = std::make_unique<exec::ExternalSorter>(
         bufferType_,
         sortChannels_,
