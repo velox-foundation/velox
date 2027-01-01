@@ -49,6 +49,7 @@ DEFINE_int64(
 using facebook::velox::fuzzer::ArgValuesGenerator;
 using facebook::velox::fuzzer::FuzzerRunner;
 using facebook::velox::fuzzer::LevenshteinArgValuesGenerator;
+using facebook::velox::fuzzer::PadArgValuesGenerator;
 
 int main(int argc, char** argv) {
   facebook::velox::functions::sparksql::registerFunctions("");
@@ -153,7 +154,9 @@ int main(int argc, char** argv) {
 
   std::unordered_map<std::string, std::shared_ptr<ArgValuesGenerator>>
       argValuesGenerators = {
-          {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()}};
+          {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()},
+          {"lpad", std::make_shared<PadArgValuesGenerator>()},
+          {"rpad", std::make_shared<PadArgValuesGenerator>()}};
 
   std::shared_ptr<ReferenceQueryRunner> referenceQueryRunner{nullptr};
   return FuzzerRunner::run(

@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
 
 #include "velox/core/Expressions.h"
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
@@ -121,6 +122,69 @@ TEST(ArgValuesGeneratorsTest, levenshtein) {
         }
       }
     }
+  }
+}
+
+TEST(ArgValuesGeneratorsTest, pad) {
+  VectorFuzzer::Options options;
+  options.nullRatio = 0;
+
+  FuzzerGenerator rng{0};
+  ExpressionFuzzerState state{rng, 5};
+  PadArgValuesGenerator generator;
+
+  for (const auto& args : std::vector<std::vector<TypePtr>>{
+           {VARCHAR(), INTEGER()},
+           {VARCHAR(), INTEGER(), VARCHAR()},
+       }) {
+    const CallableSignature signature{
+        .name = "lpad",
+        .args = args,
+        .returnType = VARCHAR(),
+        .constantArgs = std::vector<bool>(args.size(), false),
+    };
+
+    int32_t minLength = std::numeric_limits<int32_t>::max();
+    int32_t maxLength = std::numeric_limits<int32_t>::min();
+    for (auto i = 0; i < 100; ++i) {
+      state.reset();
+      const auto inputs = generator.generate(signature, options, rng, state);
+
+      // The length must read an input column. A length left null would be
+      // filled with an arbitrary INTEGER expression. The string and pad stay
+      // null so the fuzzer generates them as usual.
+      ASSERT_EQ(inputs.size(), args.size());
+      ASSERT_EQ(state.customInputGenerators_.size(), args.size());
+      const auto lengthField =
+          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(
+              inputs[1]);
+      ASSERT_NE(lengthField, nullptr);
+      EXPECT_EQ(lengthField->name(), state.inputRowNames_[1]);
+      EXPECT_EQ(inputs[0], nullptr);
+      if (args.size() == 3) {
+        EXPECT_EQ(inputs[2], nullptr);
+      }
+
+      // Only the length has a custom generator.
+      EXPECT_EQ(state.customInputGenerators_[0], nullptr);
+      ASSERT_NE(state.customInputGenerators_[1], nullptr);
+      if (args.size() == 3) {
+        EXPECT_EQ(state.customInputGenerators_[2], nullptr);
+      }
+      for (auto k = 0; k < 20; ++k) {
+        const auto length =
+            state.customInputGenerators_[1]->generate().value<int32_t>();
+        EXPECT_GE(length, -10);
+        EXPECT_LE(length, 10'000);
+        minLength = std::min(minLength, length);
+        maxLength = std::max(maxLength, length);
+      }
+    }
+
+    // Covers negative lengths and lengths longer than the 100-character
+    // input strings.
+    EXPECT_LT(minLength, 0);
+    EXPECT_GT(maxLength, 100);
   }
 }
 
