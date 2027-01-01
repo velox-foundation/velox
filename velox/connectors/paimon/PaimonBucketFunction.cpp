@@ -43,28 +43,21 @@ bool contains(const std::vector<std::string>& names, std::string_view name) {
   return std::find(names.begin(), names.end(), name) != names.end();
 }
 
-// Returns the columns that a 'bucket-key' option lists. Java splits the option
-// with String.split(","), which drops trailing empty names, and does not trim
-// the names.
+// Returns the columns that a 'bucket-key' option lists, without the spaces
+// around their names and without empty names, as newer versions of Paimon Java
+// do. Version 1.4.1 drops only trailing empty names, and creates no table whose
+// option has spaces or other empty names, since it finds no column for them.
+// An option that names no column, such as '' or ',', is as if it were not set.
 std::vector<std::string> parseBucketKeyOption(
-    const RowType& rowType,
     const std::vector<std::string>& partitionKeys,
     const std::vector<std::string>& primaryKeys,
     std::string_view option) {
-  // A blank option, such as 'bucket-key' = '' in the table options, is not an
-  // error. Paimon Java's TableSchema.originalBucketKeys() treats it as unset
-  // (StringUtils.isNullOrWhitespaceOnly), and the bucket key falls back to the
-  // primary keys.
-  if (PaimonTableOptions::isBlank(option)) {
-    return {};
-  }
-  auto keys = PaimonTableOptions::splitList(option);
-  std::unordered_set<std::string> uniqueKeys;
-  for (const auto& key : keys) {
-    VELOX_USER_CHECK(
-        rowType.containsChild(key),
-        "Paimon bucket key must be a column of the table: {}",
-        key);
+  std::vector<std::string> keys;
+  for (const auto name : PaimonTableOptions::split(option, ',')) {
+    std::string key{PaimonTableOptions::trim(name)};
+    if (key.empty()) {
+      continue;
+    }
     VELOX_USER_CHECK(
         !contains(partitionKeys, key),
         "Paimon bucket key must not be a partition column: {}",
@@ -75,8 +68,7 @@ std::vector<std::string> parseBucketKeyOption(
           "Paimon bucket key of a primary-key table must be a primary key: {}",
           key);
     }
-    VELOX_USER_CHECK(
-        uniqueKeys.insert(key).second, "Duplicate Paimon bucket key: {}", key);
+    keys.emplace_back(std::move(key));
   }
   return keys;
 }
@@ -120,8 +112,7 @@ std::vector<std::string> paimonBucketKeys(
   std::vector<std::string> keys;
   if (const auto it = options.find(PaimonTableOptions::kBucketKey);
       it != options.end()) {
-    keys =
-        parseBucketKeyOption(rowType, partitionKeys, primaryKeys, it->second);
+    keys = parseBucketKeyOption(partitionKeys, primaryKeys, it->second);
   }
   // Without a bucket key option, Paimon Java's TableSchema uses the primary
   // keys that are not partition columns (TableSchema.trimmedPrimaryKeys()).
@@ -142,7 +133,14 @@ std::vector<std::string> paimonBucketKeys(
         "Paimon primary keys must not all be partition columns: [{}]",
         fmt::join(primaryKeys, ", "));
   }
+  std::unordered_set<std::string> uniqueKeys;
   for (const auto& key : keys) {
+    VELOX_USER_CHECK(
+        rowType.containsChild(key),
+        "Paimon bucket key must be a column of the table: {}",
+        key);
+    VELOX_USER_CHECK(
+        uniqueKeys.insert(key).second, "Duplicate Paimon bucket key: {}", key);
     VELOX_USER_CHECK(
         rowType.findChild(key)->isPrimitiveType(),
         "Paimon bucket key must not be an ARRAY, MAP or ROW column: {}",
@@ -190,6 +188,7 @@ void checkBucketFunction(
       numBuckets, 0, "Paimon table must have a positive number of buckets");
   VELOX_USER_CHECK(!keys.empty(), "Paimon bucket key must have a column");
   for (const auto& key : keys) {
+    VELOX_USER_CHECK_NOT_NULL(key.type, "Paimon bucket key must have a type");
     VELOX_USER_CHECK(
         isBucketKeyType(*key.type),
         "Type of a Paimon bucket key is not supported: {}",
@@ -410,6 +409,10 @@ PaimonBucketFunction::PaimonBucketFunction(
   checkBucketFunction(type_, numBuckets_, keys_);
   if (!bucketToPartition_.empty()) {
     VELOX_CHECK_EQ(bucketToPartition_.size(), static_cast<size_t>(numBuckets_));
+  }
+  for (const auto partition : bucketToPartition_) {
+    VELOX_CHECK_GE(
+        partition, 0, "Partition of a Paimon bucket must not be negative");
   }
 }
 

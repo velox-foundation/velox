@@ -184,10 +184,13 @@ TEST_F(PaimonBucketFunctionTest, bucketKeys) {
   EXPECT_THAT(
       paimonBucketKeys(*rowType, {"p"}, {}, {{"bucket-key", "b,a"}}),
       ElementsAre("b", "a"));
-  // Java's String.split drops trailing empty names, and an option that lists
-  // no name falls back to the primary keys.
+  // Spaces around the names and empty names do not count, and an option that
+  // lists no name falls back to the primary keys.
   EXPECT_THAT(
       paimonBucketKeys(*rowType, {}, {}, {{"bucket-key", "a,b,,"}}),
+      ElementsAre("a", "b"));
+  EXPECT_THAT(
+      paimonBucketKeys(*rowType, {}, {}, {{"bucket-key", " a ,,\tb"}}),
       ElementsAre("a", "b"));
   EXPECT_THAT(
       paimonBucketKeys(*rowType, {}, {"a"}, {{"bucket-key", ",,"}}),
@@ -200,10 +203,6 @@ TEST_F(PaimonBucketFunctionTest, bucketKeys) {
       paimonBucketKeys(*rowType, {}, {"a"}, {{"bucket-key", " \x1c"}}),
       ElementsAre("a"));
 
-  // Names are not trimmed.
-  VELOX_ASSERT_THROW(
-      paimonBucketKeys(*rowType, {}, {}, {{"bucket-key", "a, b"}}),
-      "Paimon bucket key must be a column of the table:  b");
   VELOX_ASSERT_THROW(
       paimonBucketKeys(*rowType, {}, {}, {{"bucket-key", "a,d"}}),
       "Paimon bucket key must be a column of the table: d");
@@ -215,6 +214,13 @@ TEST_F(PaimonBucketFunctionTest, bucketKeys) {
       "Paimon bucket key of a primary-key table must be a primary key: b");
   VELOX_ASSERT_THROW(
       paimonBucketKeys(*rowType, {}, {}, {{"bucket-key", "a,b,a"}}),
+      "Duplicate Paimon bucket key: a");
+  // The primary keys that the bucket key falls back to pass the same checks.
+  VELOX_ASSERT_THROW(
+      paimonBucketKeys(*rowType, {}, {"a", "d"}, {}),
+      "Paimon bucket key must be a column of the table: d");
+  VELOX_ASSERT_THROW(
+      paimonBucketKeys(*rowType, {}, {"a", "b", "a"}, {}),
       "Duplicate Paimon bucket key: a");
   VELOX_ASSERT_THROW(
       paimonBucketKeys(*rowType, {}, {}, {{"bucket-key", "a,c"}}),
@@ -493,6 +499,10 @@ TEST_F(PaimonBucketFunctionTest, bucketToPartition) {
       PaimonBucketFunction(
           PaimonBucketFunctionType::kMod, 4, keysOf(*input), {1, 0}),
       "(2 vs. 4)");
+  VELOX_ASSERT_THROW(
+      PaimonBucketFunction(
+          PaimonBucketFunctionType::kMod, 4, keysOf(*input), {3, 2, -1, 0}),
+      "(-1 vs. 0) Partition of a Paimon bucket must not be negative");
 }
 
 TEST_F(PaimonBucketFunctionTest, keyColumnTypeMismatch) {
@@ -514,6 +524,9 @@ TEST_F(PaimonBucketFunctionTest, unsupportedKeys) {
       PaimonBucketFunction(type, 4, {}, {}),
       "Paimon bucket key must have a column");
   VELOX_ASSERT_THROW(
+      PaimonBucketFunction(type, 4, {{0, nullptr}}, {}),
+      "Paimon bucket key must have a type");
+  VELOX_ASSERT_THROW(
       PaimonBucketFunction(type, 4, {{0, ARRAY(INTEGER())}}, {}),
       "Type of a Paimon bucket key is not supported: ARRAY<INTEGER>");
   VELOX_ASSERT_THROW(
@@ -522,8 +535,10 @@ TEST_F(PaimonBucketFunctionTest, unsupportedKeys) {
   VELOX_ASSERT_THROW(
       PaimonBucketFunction(type, 4, {{0, TIMESTAMP(), 10}}, {}),
       "(10 vs. 9) Precision of a Paimon TIMESTAMP bucket key must be from 0 to 9");
+  // A TIMESTAMP must have a precision, since each layout of its BinaryRow gives
+  // other buckets.
   VELOX_ASSERT_THROW(
-      PaimonBucketFunction(type, 4, {{0, TIMESTAMP(), -1}}, {}),
+      PaimonBucketFunction(type, 4, {{0, TIMESTAMP()}}, {}),
       "(-1 vs. 0) Precision of a Paimon TIMESTAMP bucket key must be from 0 to 9");
   VELOX_ASSERT_THROW(
       PaimonBucketFunction(

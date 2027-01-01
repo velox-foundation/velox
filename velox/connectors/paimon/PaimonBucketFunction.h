@@ -56,10 +56,10 @@ PaimonBucketFunctionType paimonBucketFunctionTypeFromString(
 /// Java's TableSchema resolves it: the columns that the 'bucket-key' option
 /// lists, separated by commas, or else the primary keys that are not partition
 /// columns. 'rowType' holds the columns of the table. Throws a user error if
-/// the option lists a column that the table does not have, a partition column,
-/// a column that is not a primary key of a primary-key table, or a column
-/// twice, if a column of the bucket key is an ARRAY, MAP or ROW, and if the
-/// bucket key is empty.
+/// the option lists a partition column or a column that is not a primary key of
+/// a primary-key table, if the bucket key is empty, and if it has a column that
+/// the table does not have, that is an ARRAY, MAP or ROW, or that it already
+/// has.
 std::vector<std::string> paimonBucketKeys(
     const RowType& rowType,
     const std::vector<std::string>& partitionKeys,
@@ -97,10 +97,11 @@ class PaimonBucketFunction : public core::PartitionFunction {
     /// 1700000000123 to the slot of a TIMESTAMP(3) field, dropping the
     /// microseconds, but 1700000000123 to the variable-length part and 456000
     /// to the slot of a TIMESTAMP(6) field. The rows hash differently, so a
-    /// wrong 'p' puts rows in other buckets than Paimon Java does. Ignored for
-    /// other types. The mod function takes no TIMESTAMP, and the Hive function
-    /// rejects one, as in Paimon Java.
-    int32_t timestampPrecision{0};
+    /// wrong 'p' puts rows in other buckets than Paimon Java does. So there is
+    /// no default: the function rejects a TIMESTAMP column whose precision the
+    /// caller did not pass. Ignored for other types. The mod function takes no
+    /// TIMESTAMP, and the Hive function rejects one, as in Paimon Java.
+    int32_t timestampPrecision{-1};
   };
 
   /// Creates the function 'type' that maps rows to 'numBuckets' buckets by
@@ -114,9 +115,9 @@ class PaimonBucketFunction : public core::PartitionFunction {
   /// partition 0. With 'bucketToPartition' empty, partition() returns the
   /// bucket itself, as the sink needs to pick the writer and the directory
   /// of the bucket. 'bucketToPartition' must be empty or have 'numBuckets'
-  /// entries. Throws a user error for a bucket key that the function does not
-  /// take: the mod function takes one INTEGER or BIGINT column, and the Hive
-  /// function no TIMESTAMP column, as in Paimon Java.
+  /// entries that are not negative. Throws a user error for a bucket key that
+  /// the function does not take: the mod function takes one INTEGER or BIGINT
+  /// column, and the Hive function no TIMESTAMP column, as in Paimon Java.
   PaimonBucketFunction(
       PaimonBucketFunctionType type,
       int32_t numBuckets,
