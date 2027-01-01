@@ -69,13 +69,16 @@ class EarlyFullCompaction {
  public:
   /// Each optional argument enables a separate early full-compaction trigger:
   /// - 'fullCompactionIntervalMs': more than this many milliseconds have
-  ///   elapsed since the last full compaction, or none has happened yet.
+  ///   elapsed since the last full compaction, or none has happened yet. A
+  ///   full compaction of an earlier write counts too: only full compactions
+  ///   output to the highest level, so the creation time of the newest file
+  ///   there tells when the last one ran.
   /// - 'totalSizeThreshold': the total size of all runs is below this many
   ///   bytes.
   /// - 'incrementalSizeThreshold': runs below the highest level total more
   ///   than this many bytes.
-  /// Pass nullopt to disable a trigger. 'nowMs' reads a steady clock in
-  /// milliseconds for the interval check.
+  /// Pass nullopt to disable a trigger. 'nowMs' returns the time now for the
+  /// interval check, in milliseconds since the epoch.
   EarlyFullCompaction(
       std::optional<int64_t> fullCompactionIntervalMs,
       std::optional<int64_t> totalSizeThreshold,
@@ -96,6 +99,8 @@ class EarlyFullCompaction {
   const std::optional<int64_t> totalSizeThreshold_;
   const std::optional<int64_t> incrementalSizeThreshold_;
   const std::function<int64_t()> nowMs_;
+  // When updateLastFullCompaction() was last called, if it was, in milliseconds
+  // since the epoch.
   std::optional<int64_t> lastFullCompactionMs_;
 };
 

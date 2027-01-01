@@ -285,6 +285,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     target_link_libraries(
       velox_paimon_data_sink_test
       velox_paimon_connector
+      velox_time
       velox_hive_connector
       velox_exec_test_lib
       velox_dwio_common_test_utils

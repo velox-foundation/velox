@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -446,18 +445,6 @@ bool hasMinMax(const Type& type, int32_t timestampPrecision, bool parquet) {
     default:
       return false;
   }
-}
-
-// Returns the local date-time now as milliseconds since the epoch, which is
-// how Paimon Java's DataFileMeta records the creation time of a data file: in
-// the default time zone of the JVM.
-int64_t localTimeNowMs() {
-  const auto nowMs =
-      static_cast<int64_t>(EpochTime::now<std::chrono::milliseconds>());
-  const std::time_t nowS = nowMs / 1'000;
-  std::tm local{};
-  localtime_r(&nowS, &local);
-  return nowMs + int64_t{local.tm_gmtoff} * 1'000;
 }
 
 // Returns the version of Paimon Java's CommitMessageSerializer as a big-endian
@@ -1233,7 +1220,7 @@ PaimonCommitMessage::DataFile PaimonDataSink::makeDataFile(
   dataFile.extraFiles = fileMeta.extraFiles;
   dataFile.schemaId = insertTableHandle_->schemaId();
   dataFile.level = 0;
-  dataFile.creationTimeMs = localTimeNowMs();
+  dataFile.creationTimeMs = LocalTime::now<std::chrono::milliseconds>();
   dataFile.deleteRowCount = 0;
   dataFile.fileSource = PaimonDataFile::Source::kAppend;
   if (const auto& primaryKey = fileMeta.primaryKey) {

@@ -99,7 +99,9 @@ struct PaimonCommitMessage {
     int32_t level{0};
     /// Names of files that belong to the file, such as file indexes.
     std::vector<std::string> extraFiles;
-    /// Creation time, in epoch milliseconds.
+    /// Creation time as LocalTime::now() returns it in milliseconds, since
+    /// Paimon Java's DataFileMeta records it in the default time zone of the
+    /// JVM of the writer.
     int64_t creationTimeMs{0};
     /// Number of rows with row kind DELETE or UPDATE_BEFORE, or nullopt if
     /// unknown.

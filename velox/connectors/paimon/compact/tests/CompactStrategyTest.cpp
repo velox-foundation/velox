@@ -21,10 +21,12 @@
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/ScopedTimeZone.h"
 #include "velox/connectors/paimon/compact/Levels.h"
 #include "velox/connectors/paimon/compact/tests/CompactionTestData.h"
 
@@ -110,9 +112,10 @@ TEST(CompactStrategyTest, earlyFullCompactionInterval) {
           [&] { return nowMs; }),
       /*offPeakHours=*/std::nullopt,
       [] { return kHour; });
-  // Runs that only a full compaction by interval compacts.
+  // Runs that only a full compaction by interval compacts. None is in the
+  // highest level, so no earlier write compacted them fully.
   const Levels small(
-      {makeFile("a", 0, 1, 0, 9, 1), makeFile("b", 2, 1'000, 0, 9, 0)},
+      {makeFile("a", 0, 1, 0, 9, 1), makeFile("b", 1, 1'000, 0, 9, 0)},
       3,
       intKeyComparator());
   // Runs that size amplification compacts.
@@ -142,6 +145,40 @@ TEST(CompactStrategyTest, earlyFullCompactionInterval) {
   EXPECT_EQ(pick(small), nullptr);
   nowMs = 1'501;
   EXPECT_EQ(pick(small), fullCompaction(folly::dynamic::array("a", "b")));
+}
+
+// Each write has a strategy of its own, so the newest file of the highest level
+// tells when an earlier write last did a full compaction.
+TEST(CompactStrategyTest, fullCompactionOfEarlierWrite) {
+  // Files have their creation time in the local time zone, here UTC-8.
+  const common::testutil::ScopedTimeZone timeZone("PST8");
+  constexpr int64_t kLocalOffsetMs{-8 * 3'600'000};
+  constexpr int32_t kNumLevels{3};
+  std::vector<DataFilePtr> files{makeFile("new", 0, 1, 0, 9, 1)};
+  for (const int32_t createdMs : {300, 500, 400}) {
+    auto file = *makeFile(
+        fmt::format("old-{}", createdMs),
+        kNumLevels - 1,
+        /*size=*/1'000,
+        /*minKey=*/static_cast<int32_t>(files.size()) * 10,
+        /*maxKey=*/static_cast<int32_t>(files.size()) * 10 + 9,
+        /*sequenceNumber=*/0);
+    file.creationTimeMs = kLocalOffsetMs + createdMs;
+    files.emplace_back(
+        std::make_shared<const PaimonCommitMessage::DataFile>(std::move(file)));
+  }
+  const Levels levels(files, kNumLevels, intKeyComparator());
+  const auto compactsFully = [&](int64_t nowMs) {
+    EarlyFullCompaction compaction(
+        /*fullCompactionIntervalMs=*/1'000,
+        /*totalSizeThreshold=*/std::nullopt,
+        /*incrementalSizeThreshold=*/std::nullopt,
+        [&] { return nowMs; });
+    return compaction.tryFullCompact(kNumLevels, levels.levelSortedRuns())
+        .has_value();
+  };
+  EXPECT_FALSE(compactsFully(1'500));
+  EXPECT_TRUE(compactsFully(1'501));
 }
 
 TEST(CompactStrategyTest, totalSizeThresholdSkipsEmptyBucket) {

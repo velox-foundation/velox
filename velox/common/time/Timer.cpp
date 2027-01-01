@@ -17,6 +17,7 @@
 #include "velox/common/time/Timer.h"
 
 #include <sys/resource.h>
+#include <ctime>
 
 #include "velox/common/testutil/ScopedTestTime.h"
 #include "velox/common/time/CpuWallTimer.h"
@@ -25,6 +26,24 @@ namespace facebook::velox {
 
 using namespace std::chrono;
 using common::testutil::ScopedTestTime;
+
+namespace {
+
+// Returns 'epochSeconds' as a date and time in the local time zone.
+std::tm toLocalTime(int64_t epochSeconds) {
+  const std::time_t time{epochSeconds};
+  std::tm localTime{};
+  localtime_r(&time, &localTime);
+  return localTime;
+}
+
+// Returns the offset in seconds of the local time zone from UTC at
+// 'epochSeconds'.
+int64_t localOffsetSeconds(int64_t epochSeconds) {
+  return toLocalTime(epochSeconds).tm_gmtoff;
+}
+
+} // namespace
 
 ProcessCpuWallTimer::ProcessCpuWallTimer(CpuWallTiming& timing)
     : wallTimeStart_{steady_clock::now()},
@@ -64,6 +83,26 @@ uint64_t EpochTime::nowNanos() {
 #else
   return systemNanos;
 #endif
+}
+
+int32_t LocalTime::hour() {
+  return toLocalTime(static_cast<int64_t>(EpochTime::now<seconds>())).tm_hour;
+}
+
+int64_t LocalTime::toEpochMs(int64_t localTimeMs) {
+  // The offset depends on the time since the epoch, which is not known yet. So
+  // takes the local time for it first, and looks up the offset again at the
+  // result, since daylight saving time may start or end between the two.
+  const auto localSeconds = localTimeMs / 1'000;
+  const auto epochSeconds = localSeconds - localOffsetSeconds(localSeconds);
+  return localTimeMs - localOffsetSeconds(epochSeconds) * 1'000;
+}
+
+int64_t LocalTime::nowNanos() {
+  constexpr int64_t kNanosInSecond{1'000'000'000};
+  const auto epochNanos = static_cast<int64_t>(EpochTime::now<nanoseconds>());
+  return epochNanos +
+      localOffsetSeconds(epochNanos / kNanosInSecond) * kNanosInSecond;
 }
 
 } // namespace facebook::velox

@@ -16,6 +16,7 @@ add_executable(
   velox_test_util_test
   CastsTest.cpp
   PageBeforeGuardTest.cpp
+  ScopedTimeZoneTest.cpp
   TestScopedTestTime.cpp
   TestValueTest.cpp
 )

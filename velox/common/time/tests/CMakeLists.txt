@@ -13,9 +13,12 @@
 # limitations under the License.
 include(GoogleTest)
 
-add_executable(velox_time_test CpuWallTimerTest.cpp)
+add_executable(velox_time_test CpuWallTimerTest.cpp TimerTest.cpp)
 
-target_link_libraries(velox_time_test PRIVATE velox_time glog::glog GTest::gtest GTest::gtest_main)
+target_link_libraries(
+  velox_time_test
+  PRIVATE velox_test_util velox_time glog::glog GTest::gtest GTest::gtest_main GTest::gmock
+)
 
 gtest_add_tests(velox_time_test "" AUTO)
 

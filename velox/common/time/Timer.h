@@ -194,6 +194,34 @@ class EpochTime {
   static uint64_t nowNanos();
 };
 
+/// Reads the system clock as the date and time in the local time zone of the
+/// process. Use only for timestamps that other systems keep in local time.
+/// Local time skips or repeats an hour when daylight saving time starts or
+/// ends, so convert such a timestamp with toEpochMs() before comparing it with
+/// another one. Debug builds can override the readings as those of EpochTime.
+class LocalTime {
+ public:
+  /// Returns the time since 1970-01-01 00:00:00 in the local time zone in
+  /// 'Duration' units, e.g. LocalTime::now<std::chrono::milliseconds>().
+  template <typename Duration>
+  static int64_t now() {
+    return std::chrono::duration_cast<Duration>(
+               std::chrono::nanoseconds(nowNanos()))
+        .count();
+  }
+
+  /// Returns the hour of the day now, from 0 to 23.
+  static int32_t hour();
+
+  /// Returns the milliseconds since the Unix epoch at 'localTimeMs', an earlier
+  /// reading of now<std::chrono::milliseconds>(). The result may be an hour off
+  /// for a time in the hour that repeats when daylight saving time ends.
+  static int64_t toEpochMs(int64_t localTimeMs);
+
+ private:
+  static int64_t nowNanos();
+};
+
 [[deprecated(
     "Use EpochTime::now<std::chrono::seconds>() for timestamps and "
     "folly::stop_watch for durations.")]] inline uint64_t

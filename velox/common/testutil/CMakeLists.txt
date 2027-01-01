@@ -16,6 +16,7 @@ velox_add_library(
   velox_test_util
   PageBeforeGuard.cpp
   ScopedTestTime.cpp
+  ScopedTimeZone.cpp
   TestValue.cpp
   RandomSeed.cpp
   TempFilePath.cpp
@@ -25,6 +26,7 @@ velox_add_library(
   PageBeforeGuard.h
   RandomSeed.h
   ScopedTestTime.h
+  ScopedTimeZone.h
   TempDirectoryPath.h
   TempFilePath.h
   TestValue.h

@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
-#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -47,6 +46,7 @@
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/common/time/Timer.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
@@ -179,17 +179,6 @@ std::string uuidOf(const std::string& fileName) {
 // data files have as their min and max keys.
 std::string emptyRow() {
   return PaimonBinaryRow::serialize(0, PaimonBinaryWriter::row(0).complete());
-}
-
-// Returns the local date-time now as milliseconds since the epoch.
-int64_t localTimeNowMs() {
-  const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
-  const std::time_t nowS = nowMs / 1'000;
-  std::tm local{};
-  localtime_r(&nowS, &local);
-  return nowMs + int64_t{local.tm_gmtoff} * 1'000;
 }
 
 // Returns field IDs for the columns of 'rowType': 1, 2 and so on for the
@@ -1319,7 +1308,7 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     EXPECT_THAT(file.extraFiles, testing::IsEmpty());
     // The creation time is the local date-time when the file closed.
     EXPECT_GE(file.creationTimeMs, creationTimeMs);
-    EXPECT_LE(file.creationTimeMs, localTimeNowMs());
+    EXPECT_LE(file.creationTimeMs, LocalTime::now<std::chrono::milliseconds>());
     EXPECT_EQ(file.deleteRowCount, 0);
     EXPECT_EQ(file.embeddedIndex, std::nullopt);
     EXPECT_EQ(file.fileSource, PaimonDataFile::Source::kAppend);
@@ -1491,7 +1480,7 @@ TEST_F(PaimonDataSinkTest, dataFiles) {
       }
       batches.emplace_back(makeRowVector(rowType->names(), columns));
     }
-    const auto creationTimeMs = localTimeNowMs();
+    const auto creationTimeMs = LocalTime::now<std::chrono::milliseconds>();
     const auto written = write(handle, batches);
 
     const auto& expected = fixture(testData.name);
@@ -2957,9 +2946,9 @@ TEST_F(PaimonDataSinkTest, creationTimes) {
     });
     auto sink = connector_->createDataSink(
         rowType, handle, connectorQueryCtx_.get(), CommitStrategy::kNoCommit);
-    const auto startTimeMs = localTimeNowMs();
+    const auto startTimeMs = LocalTime::now<std::chrono::milliseconds>();
     sink->appendData(makeRowVector({"id"}, {makeFlatVector<int64_t>({1})}));
-    const auto firstFileTimeMs = localTimeNowMs();
+    const auto firstFileTimeMs = LocalTime::now<std::chrono::milliseconds>();
     // The second file closes at a later millisecond.
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     sink->appendData(makeRowVector({"id"}, {makeFlatVector<int64_t>({2})}));
@@ -2971,7 +2960,8 @@ TEST_F(PaimonDataSinkTest, creationTimes) {
     EXPECT_GE(files[0].creationTimeMs, startTimeMs);
     EXPECT_LE(files[0].creationTimeMs, firstFileTimeMs);
     EXPECT_GT(files[1].creationTimeMs, firstFileTimeMs);
-    EXPECT_LE(files[1].creationTimeMs, localTimeNowMs());
+    EXPECT_LE(
+        files[1].creationTimeMs, LocalTime::now<std::chrono::milliseconds>());
   }
 }
 

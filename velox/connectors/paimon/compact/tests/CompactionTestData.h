@@ -127,10 +127,12 @@ inline std::optional<int64_t> optionalInt(const folly::dynamic& json) {
   return json.asInt();
 }
 
-// The time and the hour of the day of the strategies of the fixtures. Paimon
-// Java's off-peak hours of the fixtures are in or out of the off-peak hours
-// at any hour.
-inline constexpr int64_t kNowMs{1'000'000};
+// The time and the hour of the day of the strategies of the fixtures. The files
+// of the fixtures were created near 0, which is 31 years earlier and so longer
+// ago than any interval between full compactions, since Paimon Java 1.4.1 does
+// not know when those of earlier writes ran. Paimon Java's off-peak hours of
+// the fixtures are in or out of the off-peak hours at any hour.
+inline constexpr int64_t kNowMs{1'000'000'000'000};
 inline constexpr int32_t kHour{12};
 
 // Returns the strategy of the options in 'json'.

@@ -38,6 +38,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_paimon_commit_message
     velox_paimon_binary_row
     velox_dwio_common_test_utils
+    velox_test_util
     GTest::gtest
     GTest::gtest_main
     GTest::gmock
@@ -62,6 +63,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_paimon_connector
     velox_paimon_merge_reader_test_base
     velox_dwio_common_test_utils
+    velox_time
     GTest::gtest
     GTest::gtest_main
     GTest::gmock

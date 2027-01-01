@@ -15,6 +15,7 @@
  */
 #include "velox/connectors/paimon/compact/InlineCompactor.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -29,6 +30,7 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/common/time/Timer.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/connectors/paimon/compact/tests/CompactionTestData.h"
 #include "velox/connectors/paimon/tests/PaimonMergeReaderTestBase.h"
@@ -180,6 +182,51 @@ TEST_F(InlineCompactorTest, moveFiles) {
           moved(first), moved(second), moved(third), moved(fourth)));
   EXPECT_THAT(
       listFiles(), testing::UnorderedElementsAre("top", "a", "b", "c", "d"));
+}
+
+// A write compacts the whole bucket if its last full compaction is older than
+// 'compaction.optimization-interval'. Each write has a compactor of its own, so
+// the creation time of the newest file of the highest level tells when that
+// was.
+TEST_F(InlineCompactorTest, fullCompactionInterval) {
+  constexpr int64_t kDayMs{86'400'000};
+  constexpr int32_t kHighestLevel{5};
+  // The two runs of the bucket need no compaction but by the interval.
+  const auto handle = makeHandle({
+      {PaimonTableOptions::kTargetFileSize, "10 b"},
+      {PaimonTableOptions::kCompactionOptimizationInterval, "1 d"},
+  });
+  const auto newFile = file("new", 0, 0, 9);
+  auto movedFile = newFile;
+  movedFile.level = kHighestLevel;
+  PaimonCommitMessage::CompactIncrement fullCompaction;
+  fullCompaction.filesToRemove = {newFile};
+  fullCompaction.filesToAdd = {movedFile};
+
+  struct TestParam {
+    // How long before the write the file of the highest level was created.
+    int64_t ageMs;
+    PaimonCommitMessage::CompactIncrement expected;
+  };
+  const std::vector<TestParam> testSettings{
+      {kDayMs / 2, PaimonCommitMessage::CompactIncrement{}},
+      {2 * kDayMs, fullCompaction},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(fmt::format("ageMs {}", testData.ageMs));
+    auto existingFile = file("existing", kHighestLevel, 100, 109);
+    existingFile.fileSize = 10'000;
+    existingFile.creationTimeMs =
+        LocalTime::now<std::chrono::milliseconds>() - testData.ageMs;
+    auto compactor = makeCompactor(*handle, {existingFile});
+    compactor.addNewFile(newFile);
+    EXPECT_EQ(compactor.finish(), testData.expected);
+  }
+
+  // A bucket without files in the highest level was never compacted fully.
+  auto compactor = makeCompactor(*handle, {file("other", 0, 10, 19)});
+  compactor.addNewFile(newFile);
+  EXPECT_THAT(compactor.finish().filesToAdd, testing::SizeIs(2));
 }
 
 // The compactions of an append-only table keep the order of the rows. The file

@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <ctime>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/time/Timer.h"
@@ -61,13 +60,31 @@ int32_t checkedMaxLevel(
   return maxLevel;
 }
 
-// Returns the hour of the day in the local time zone, as Paimon Java's
-// OffPeakHours takes it.
-int32_t localHour() {
-  const auto nowS = std::time(nullptr);
-  std::tm local{};
-  localtime_r(&nowS, &local);
-  return local.tm_hour;
+// Returns when the newest file of 'maxLevel', the highest level, was created,
+// in milliseconds since the epoch, or nullopt if 'runs' have no file there.
+// Only full compactions output to the highest level, so this is when the last
+// one ran, as newer versions of Paimon Java estimate it. The compaction may
+// have run later, since it moves a file that needs no rewrite there as it is.
+// Paimon Java 1.4.1 does not know the full compactions of earlier writes, so
+// the first compaction of each write is full if the table has a
+// 'compaction.optimization-interval'.
+std::optional<int64_t> newestHighestLevelFileMs(
+    int32_t maxLevel,
+    const std::vector<LevelSortedRun>& runs) {
+  std::optional<int64_t> newestMs;
+  for (const auto& run : runs) {
+    if (run.level != maxLevel) {
+      continue;
+    }
+    for (const auto& file : run.run.files()) {
+      // nullopt is less than any time.
+      newestMs = std::max(newestMs, std::make_optional(file->creationTimeMs));
+    }
+  }
+  if (newestMs.has_value()) {
+    newestMs = LocalTime::toEpochMs(*newestMs);
+  }
+  return newestMs;
 }
 
 } // namespace
@@ -114,11 +131,14 @@ std::optional<CompactUnit> EarlyFullCompaction::tryFullCompact(
     return std::nullopt;
   }
   const auto maxLevel = checkedMaxLevel(numLevels, runs);
-  if (fullCompactionIntervalMs_.has_value() &&
-      (!lastFullCompactionMs_.has_value() ||
-       nowMs_() - *lastFullCompactionMs_ > *fullCompactionIntervalMs_)) {
-    updateLastFullCompaction();
-    return makeUnit(maxLevel, runs, runs.size());
+  if (fullCompactionIntervalMs_.has_value()) {
+    const auto lastMs = std::max(
+        lastFullCompactionMs_, newestHighestLevelFileMs(maxLevel, runs));
+    if (!lastMs.has_value() ||
+        nowMs_() - *lastMs > *fullCompactionIntervalMs_) {
+      updateLastFullCompaction();
+      return makeUnit(maxLevel, runs, runs.size());
+    }
   }
   if (totalSizeThreshold_.has_value()) {
     int64_t totalSize{0};
@@ -165,9 +185,11 @@ std::unique_ptr<CompactStrategy> CompactStrategy::create(
         options.optimizationIntervalMs,
         options.totalSizeThreshold,
         options.incrementalSizeThreshold,
+        // Not a steady clock, since the last full compaction may have run in
+        // another process.
         []() {
           return static_cast<int64_t>(
-              SteadyTime::now<std::chrono::milliseconds>());
+              EpochTime::now<std::chrono::milliseconds>());
         });
   }
   auto universal = std::make_unique<UniversalCompaction>(
@@ -179,7 +201,7 @@ std::unique_ptr<CompactStrategy> CompactStrategy::create(
           options.offPeakStartHour,
           options.offPeakEndHour,
           options.offPeakRatio),
-      localHour);
+      LocalTime::hour);
   if (!options.forceUpLevel0) {
     return universal;
   }
