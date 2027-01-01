@@ -18,6 +18,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <codecvt>
+#include <locale>
+#include <set>
+#include <string>
+
+#include "velox/common/fuzzer/Utils.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/functions/prestosql/json/JsonExtractor.h"
 #include "velox/functions/prestosql/types/JsonType.h"
@@ -449,5 +456,44 @@ TEST_F(ConstrainedGeneratorsTest, qdigest) {
   value = generator->generate();
   EXPECT_EQ(value.kind(), TypeKind::VARBINARY);
 }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+TEST(RandStringTest, coversInclusiveRanges) {
+  FuzzerGenerator rng;
+  std::string buf;
+  std::wstring_convert<std::codecvt_utf8<char16_t>, char16_t> converter;
+  const auto generateChars = [&](UTF8CharList encoding) {
+    randString(rng, 10'000, {encoding}, buf, converter);
+    return std::set<char>(buf.begin(), buf.end());
+  };
+
+  std::set<char> expected;
+  for (char c = '0'; c <= '9'; ++c) {
+    expected.insert(c);
+  }
+  EXPECT_EQ(generateChars(UTF8CharList::NUMERIC), expected);
+
+  expected.clear();
+  for (char c = 'A'; c <= 'Z'; ++c) {
+    expected.insert(c);
+    expected.insert(static_cast<char>(c - 'A' + 'a'));
+  }
+  EXPECT_EQ(generateChars(UTF8CharList::ALPHABETIC), expected);
+
+  expected.clear();
+  for (char c = 33; c <= 126; ++c) {
+    expected.insert(c);
+  }
+  EXPECT_EQ(generateChars(UTF8CharList::ASCII), expected);
+
+  // Hebrew is U+0590..U+05FF.
+  randString(rng, 10'000, {UTF8CharList::EXTENDED_UNICODE}, buf, converter);
+  const auto chars = converter.from_bytes(buf);
+  EXPECT_TRUE(std::any_of(chars.begin(), chars.end(), [](char16_t c) {
+    return c >= u'\u0590' && c <= u'\u05FF';
+  }));
+}
+#pragma GCC diagnostic pop
 
 } // namespace facebook::velox::fuzzer::test

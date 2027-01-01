@@ -130,19 +130,19 @@ int64_t randTime(FuzzerGenerator& rng, const TypePtr& type) {
   return rand<int64_t>(rng, min, max);
 }
 
-/// Unicode character ranges. Ensure the vector indexes match the UTF8CharList
-/// enum values.
+/// Unicode character ranges, inclusive of both ends. Ensure the vector indexes
+/// match the UTF8CharList enum values.
 ///
 /// Source: https://jrgraphix.net/research/unicode_blocks.php
 static const std::vector<std::vector<std::pair<char16_t, char16_t>>>
     kUTFChatSets{
         // UTF8CharList::ASCII
         {
-            {33, 127}, // All ASCII printable chars.
+            {33, 126}, // Printable ASCII chars other than space.
         },
         // UTF8CharList::UNICODE_CASE_SENSITIVE
         {
-            {u'\u0020', u'\u007F'}, // Basic Latin.
+            {u'\u0020', u'\u007E'}, // Basic Latin printable chars.
             {u'\u0400', u'\u04FF'}, // Cyrillic.
         },
         // UTF8CharList::EXTENDED_UNICODE
@@ -151,7 +151,7 @@ static const std::vector<std::vector<std::pair<char16_t, char16_t>>>
             {u'\u0100', u'\u017F'}, // Latin Extended A.
             {u'\u0600', u'\u06FF'}, // Arabic.
             {u'\u0900', u'\u097F'}, // Devanagari.
-            {u'\u0600', u'\u06FF'}, // Hebrew.
+            {u'\u0590', u'\u05FF'}, // Hebrew.
             {u'\u3040', u'\u309F'}, // Hiragana.
             {u'\u2000', u'\u206F'}, // Punctuation.
             {u'\u2070', u'\u209F'}, // Sub/Super Script.
@@ -182,7 +182,7 @@ FOLLY_ALWAYS_INLINE char16_t getRandomChar(
   const auto& chars = charSet.size() == 1
       ? charSet.front()
       : charSet[rand<uint32_t>(rng) % charSet.size()];
-  auto size = chars.second - chars.first;
+  const uint32_t size = chars.second - chars.first + 1;
   auto inc = (rand<uint32_t>(rng) % size);
   char16_t res = chars.first + inc;
   return res;
