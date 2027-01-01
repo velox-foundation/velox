@@ -44,7 +44,8 @@ void extractCompressionType(
     case EncodingType::Trivial:
     case EncodingType::FixedBitWidth:
     case EncodingType::BlockBitPacking:
-    case EncodingType::BlockBitPackingV2: {
+    case EncodingType::BlockBitPackingV2:
+    case EncodingType::VarintV2: {
       auto pos = stream.data() + prefixSize(stream, useVarintRowCount);
       properties.insert(
           {EncodingPropertyType::Compression,
@@ -141,6 +142,7 @@ void traverseEncodings(
   switch (encodingType) {
     case EncodingType::FixedBitWidth:
     case EncodingType::Varint:
+    case EncodingType::VarintV2:
     case EncodingType::Constant:
     case EncodingType::Prefix:
     case EncodingType::DeltaBlock:

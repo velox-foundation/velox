@@ -210,6 +210,11 @@ enum class EncodingType {
   /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
   /// without consulting the Nimble team (oncall: dwios).
   MainlyInteger = 31,
+  /// Varint encoding with optional payload compression and optional ZigZag
+  /// transform for signed integers. See VarintV2Encoding.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  VarintV2 = 32,
 };
 
 /// Serialized value of the removed BitRangeSplit encoding. It stays reserved so

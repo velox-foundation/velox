@@ -190,7 +190,8 @@ EncodingLayout EncodingLayoutCapture::capture(
       encodingType == EncodingType::Trivial ||
       encodingType == EncodingType::BlockBitPacking ||
       encodingType == EncodingType::BlockBitPackingV2 ||
-      encodingType == EncodingType::FOR) {
+      encodingType == EncodingType::FOR ||
+      encodingType == EncodingType::VarintV2) {
     compressionType =
         encoding::peek<uint8_t, CompressionType>(encoding.data() + prefixSize);
   }
@@ -200,6 +201,7 @@ EncodingLayout EncodingLayoutCapture::capture(
   switch (encodingType) {
     case EncodingType::FixedBitWidth:
     case EncodingType::Varint:
+    case EncodingType::VarintV2:
     case EncodingType::Constant:
     case EncodingType::Prefix:
     case EncodingType::DeltaBlock:
