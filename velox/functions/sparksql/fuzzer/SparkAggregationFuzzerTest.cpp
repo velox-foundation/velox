@@ -141,10 +141,6 @@ int main(int argc, char** argv) {
           {"kurtosis", nullptr},
           {"collect_list", makeArrayVerifier()},
           {"collect_set", makeArrayVerifier()},
-          // Nested nulls are handled as values in Spark. But nested nulls
-          // comparison always generates null in DuckDB.
-          {"min", nullptr},
-          {"max", nullptr},
       };
 
   using facebook::velox::functions::sparksql::SparkQueryConfig;
