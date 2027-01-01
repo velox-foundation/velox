@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include "velox/common/base/CompareFlags.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/lib/SimpleComparisonMatcher.h"
 
@@ -22,19 +23,16 @@ namespace facebook::velox::functions {
 
 /// Creates array_sort function.
 ///
-/// @param ascending If true, sort in ascending order; otherwise, sort in
-/// descending order.
-/// @param nullsFirst If true, nulls are placed first; otherwise, nulls are
-/// placed last.
-/// @param throwOnNestedNull If true, throw an exception if a nested null is
-/// encountered.
+/// @param topLevelNullsFirst Places null array elements first when true and
+/// last otherwise.
+/// @param elementCompareFlags Sets the sort direction and comparison rules
+/// for non-null elements, including how to order nulls within complex elements.
 std::shared_ptr<exec::VectorFunction> makeArraySort(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& config,
-    bool ascending,
-    bool nullsFirst,
-    bool throwOnNestedNull);
+    bool topLevelNullsFirst,
+    const CompareFlags& elementCompareFlags);
 
 /// Creates array_sort with a lambda function.
 ///

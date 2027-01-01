@@ -123,8 +123,22 @@ TEST_F(ArraySortTest, bool) {
 
 TEST_F(ArraySortTest, array) {
   auto input = makeNullableNestedArrayVector(arrayInput());
-  auto expected = makeNullableNestedArrayVector(arrayAscNullLargest());
+  auto expected = makeNullableNestedArrayVector(arrayAscTopLevelNullsLast());
   testArraySort(input, expected);
+
+  SCOPED_TRACE("dictionary input");
+  auto indices = makeIndices({1, 0, 1});
+  const auto wrapped = wrapInDictionary(
+      indices,
+      makeNestedArrayVectorFromJson<int32_t>({"[]", "[[1], null, [null]]"}));
+  const auto wrappedExpected = wrapInDictionary(
+      indices,
+      makeNestedArrayVectorFromJson<int32_t>({"[]", "[[null], [1], null]"}));
+  testArraySort(wrapped, wrappedExpected);
+  assertEqualVectors(
+      wrappedExpected,
+      evaluateSimplified<BaseVector>(
+          "array_sort(c0)", makeRowVector({wrapped})));
 }
 
 // Map is not orderable, so sorting is not supported.
@@ -140,7 +154,7 @@ TEST_F(ArraySortTest, failOnMapTypeSort) {
 TEST_F(ArraySortTest, row) {
   auto rowType = ROW({INTEGER(), VARCHAR()});
   auto input = makeArrayOfRowVector(rowType, rowInput());
-  auto expected = makeArrayOfRowVector(rowType, rowAscNullLargest());
+  auto expected = makeArrayOfRowVector(rowType, rowAscTopLevelNullsLast());
   testArraySort(input, expected);
 }
 

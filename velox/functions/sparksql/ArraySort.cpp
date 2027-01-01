@@ -27,14 +27,12 @@ std::shared_ptr<exec::VectorFunction> makeArraySortAsc(
   }
 
   VELOX_CHECK_EQ(inputArgs.size(), 1);
-  // Nulls are considered largest.
   return facebook::velox::functions::makeArraySort(
       name,
       inputArgs,
       config,
-      true /*ascending*/,
-      false /*nullsFirst*/,
-      false /*throwOnNestedNull*/);
+      /*topLevelNullsFirst=*/false,
+      {.nullsFirst = true, .ascending = true});
 }
 
 std::shared_ptr<exec::VectorFunction> makeArraySortDesc(
@@ -93,15 +91,12 @@ std::shared_ptr<exec::VectorFunction> makeSortArray(
     ascending =
         inputArgs[1].constantValue->as<ConstantVector<bool>>()->valueAt(0);
   }
-  // Nulls are considered smallest.
-  bool nullsFirst = ascending;
   return facebook::velox::functions::makeArraySort(
       name,
       inputArgs,
       config,
-      ascending /*ascending*/,
-      nullsFirst /*nullsFirst*/,
-      false /*throwOnNestedNull*/);
+      /*topLevelNullsFirst=*/ascending,
+      {.nullsFirst = ascending, .ascending = ascending});
 }
 
 } // namespace facebook::velox::functions::sparksql

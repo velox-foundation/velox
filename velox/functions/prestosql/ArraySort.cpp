@@ -27,7 +27,15 @@ std::shared_ptr<exec::VectorFunction> makeArraySortAsc(
   }
 
   VELOX_CHECK_EQ(inputArgs.size(), 1);
-  return makeArraySort(name, inputArgs, config, true, false, true);
+  return makeArraySort(
+      name,
+      inputArgs,
+      config,
+      /*topLevelNullsFirst=*/false,
+      {.nullsFirst = false,
+       .ascending = true,
+       .nullHandlingMode =
+           CompareFlags::NullHandlingMode::kNullAsIndeterminate});
 }
 
 std::shared_ptr<exec::VectorFunction> makeArraySortDesc(
@@ -39,7 +47,15 @@ std::shared_ptr<exec::VectorFunction> makeArraySortDesc(
   }
 
   VELOX_CHECK_EQ(inputArgs.size(), 1);
-  return makeArraySort(name, inputArgs, config, false, false, true);
+  return makeArraySort(
+      name,
+      inputArgs,
+      config,
+      /*topLevelNullsFirst=*/false,
+      {.nullsFirst = false,
+       .ascending = false,
+       .nullHandlingMode =
+           CompareFlags::NullHandlingMode::kNullAsIndeterminate});
 }
 
 } // namespace facebook::velox::functions

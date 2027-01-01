@@ -31,10 +31,9 @@ BufferPtr sortElements(
     const SelectivityVector& rows,
     const ArrayVector& inputArray,
     const BaseVector& inputElements,
-    bool ascending,
-    bool nullsFirst,
-    exec::EvalCtx& context,
-    bool throwOnNestedNull) {
+    bool topLevelNullsFirst,
+    const CompareFlags& elementCompareFlags,
+    exec::EvalCtx& context) {
   const SelectivityVector inputElementRows =
       toElementRows(inputElements.size(), rows, &inputArray);
   exec::LocalDecodedVector decodedElements(
@@ -44,12 +43,6 @@ BufferPtr sortElements(
   // Allocate new vectors for indices.
   BufferPtr indices = allocateIndices(inputElements.size(), context.pool());
   vector_size_t* rawIndices = indices->asMutable<vector_size_t>();
-
-  CompareFlags flags{.nullsFirst = nullsFirst, .ascending = ascending};
-  if (throwOnNestedNull) {
-    flags.nullHandlingMode =
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate;
-  }
 
   auto decodedIndices = decodedElements->indices();
   context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
@@ -74,14 +67,17 @@ BufferPtr sortElements(
             return false;
           }
           if (aNull) {
-            return nullsFirst;
+            return topLevelNullsFirst;
           }
           if (bNull) {
-            return !nullsFirst;
+            return !topLevelNullsFirst;
           }
 
           std::optional<int32_t> result = baseElementsVector->compare(
-              baseElementsVector, decodedIndices[a], decodedIndices[b], flags);
+              baseElementsVector,
+              decodedIndices[a],
+              decodedIndices[b],
+              elementCompareFlags);
 
           if (!result.has_value()) {
             VELOX_USER_FAIL("Ordering nulls is not supported");
@@ -97,20 +93,18 @@ BufferPtr sortElements(
 void applyComplexType(
     const SelectivityVector& rows,
     ArrayVector* inputArray,
-    bool ascending,
-    bool nullsFirst,
+    bool topLevelNullsFirst,
+    const CompareFlags& elementCompareFlags,
     exec::EvalCtx& context,
-    VectorPtr& resultElements,
-    bool throwOnNestedNull) {
+    VectorPtr& resultElements) {
   auto inputElements = inputArray->elements();
   auto indices = sortElements(
       rows,
       *inputArray,
       *inputElements,
-      ascending,
-      nullsFirst,
-      context,
-      throwOnNestedNull);
+      topLevelNullsFirst,
+      elementCompareFlags,
+      context);
   resultElements = BaseVector::transpose(indices, std::move(inputElements));
 }
 
@@ -229,13 +223,6 @@ void applyScalarType(
 template <TypeKind Kind>
 class ArraySortFunction : public exec::VectorFunction {
  public:
-  /// This class implements the array_sort query function. Takes an array as
-  /// input and sorts it in ascending order and null elements will be placed at
-  /// the end of the returned array.
-  ///
-  /// Along with the set, we maintain a `hasNull` flag that indicates whether
-  /// null is present in the array.
-  ///
   /// Zero element copy for complex data type:
   ///
   /// In order to prevent copies of array elements with complex data type, the
@@ -246,12 +233,10 @@ class ArraySortFunction : public exec::VectorFunction {
   /// remain the same in the output ArrayVector.
 
   explicit ArraySortFunction(
-      bool ascending,
-      bool nullsFirst,
-      bool throwOnNestedNull)
-      : ascending_{ascending},
-        nullsFirst_{nullsFirst},
-        throwOnNestedNull_{throwOnNestedNull} {}
+      bool topLevelNullsFirst,
+      const CompareFlags& elementCompareFlags)
+      : topLevelNullsFirst_{topLevelNullsFirst},
+        elementCompareFlags_{elementCompareFlags} {}
 
   // Execute function.
   void apply(
@@ -299,8 +284,8 @@ class ArraySortFunction : public exec::VectorFunction {
           Kind,
           rows,
           inputArray,
-          ascending_,
-          nullsFirst_,
+          elementCompareFlags_.ascending,
+          topLevelNullsFirst_,
           context,
           resultElements);
 
@@ -308,11 +293,10 @@ class ArraySortFunction : public exec::VectorFunction {
       applyComplexType(
           rows,
           inputArray,
-          ascending_,
-          nullsFirst_,
+          topLevelNullsFirst_,
+          elementCompareFlags_,
           context,
-          resultElements,
-          throwOnNestedNull_);
+          resultElements);
     }
 
     return std::make_shared<ArrayVector>(
@@ -326,9 +310,9 @@ class ArraySortFunction : public exec::VectorFunction {
         inputArray->getNullCount());
   }
 
-  const bool ascending_;
-  const bool nullsFirst_;
-  const bool throwOnNestedNull_;
+  const bool topLevelNullsFirst_;
+  // Describes comparisons between non-null array elements.
+  const CompareFlags elementCompareFlags_;
 };
 
 class ArraySortLambdaFunction : public exec::VectorFunction {
@@ -370,10 +354,13 @@ class ArraySortLambdaFunction : public exec::VectorFunction {
         rows,
         *flatArray,
         *newElements,
-        ascending_,
-        false /*nullsFirst*/,
-        context,
-        throwOnNestedNull_);
+        /*topLevelNullsFirst=*/false,
+        {.nullsFirst = false,
+         .ascending = ascending_,
+         .nullHandlingMode = throwOnNestedNull_
+             ? CompareFlags::NullHandlingMode::kNullAsIndeterminate
+             : CompareFlags::NullHandlingMode::kNullAsValue},
+        context);
     auto sortedElements = BaseVector::wrapInDictionary(
         nullptr,
         indices,
@@ -402,12 +389,10 @@ class ArraySortLambdaFunction : public exec::VectorFunction {
 // Create function template based on type.
 template <TypeKind kind>
 std::shared_ptr<exec::VectorFunction> createTyped(
-    const std::vector<exec::VectorFunctionArg>& /*inputArgs*/,
-    bool ascending,
-    bool nullsFirst,
-    bool throwOnNestedNull = true) {
+    bool topLevelNullsFirst,
+    const CompareFlags& elementCompareFlags) {
   return std::make_shared<ArraySortFunction<kind>>(
-      ascending, nullsFirst, throwOnNestedNull);
+      topLevelNullsFirst, elementCompareFlags);
 }
 
 // Define function signature.
@@ -463,9 +448,8 @@ std::shared_ptr<exec::VectorFunction> makeArraySortAscNoThrowOnNestedNull(
       name,
       inputArgs,
       config,
-      true,
-      false /*nullsFirst=*/,
-      false /*throwOnNestedNull=*/);
+      /*topLevelNullsFirst=*/false,
+      {.nullsFirst = false, .ascending = true});
 }
 
 // Returns true if 'name' equals 'prefix' + 'suffix'. Equivalent to
@@ -508,22 +492,22 @@ std::shared_ptr<exec::VectorFunction> makeArraySort(
     const std::string& /*name*/,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
     const core::QueryConfig& /*config*/,
-    bool ascending,
-    bool nullsFirst,
-    bool throwOnNestedNull) {
+    bool topLevelNullsFirst,
+    const CompareFlags& elementCompareFlags) {
+  VELOX_CHECK(
+      !elementCompareFlags.equalsOnly,
+      "Array sorting requires ordered comparisons");
   const auto elementType = inputArgs.front().type->childAt(0);
   if (elementType->isUnknown()) {
     return createTyped<TypeKind::UNKNOWN>(
-        inputArgs, ascending, nullsFirst, throwOnNestedNull);
+        topLevelNullsFirst, elementCompareFlags);
   }
 
   return VELOX_DYNAMIC_TYPE_DISPATCH(
       createTyped,
       elementType->kind(),
-      inputArgs,
-      ascending,
-      nullsFirst,
-      throwOnNestedNull);
+      topLevelNullsFirst,
+      elementCompareFlags);
 }
 
 std::vector<std::shared_ptr<exec::FunctionSignature>> arraySortSignatures(
