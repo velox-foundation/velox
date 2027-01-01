@@ -247,6 +247,12 @@ class ArgValuesGenerator {
       FuzzerGenerator& rng,
       ExpressionFuzzerState& state) = 0;
 
+  /// Optionally replaces lambda parameters with literals of the same type.
+  virtual void customizeLambdaArgs(
+      std::vector<core::TypedExprPtr>& /*args*/,
+      const VectorFuzzer::Options& /*options*/,
+      FuzzerGenerator& /*rng*/) {}
+
  protected:
   void populateInputTypesAndNames(
       const CallableSignature& signature,
