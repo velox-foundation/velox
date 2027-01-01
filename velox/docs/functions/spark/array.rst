@@ -195,6 +195,7 @@ Array Functions
     :noindex:
 
     Returns the array sorted by values computed using specified lambda in ascending order. ``U`` must be an orderable type.
+    Elements with equal sort keys keep their input order.
     NULL and NaN elements returned by the lambda function will be placed at the end of the returned array, with NaN elements appearing before NULL elements.
     This function is not supported in Spark and is only used inside Velox for rewriting :spark:func:`array_sort(array(E), function(E,E,U)) -> array(E)` as :spark:func:`array_sort(array(E), function(E,U)) -> array(E)`. ::
 
@@ -202,7 +203,8 @@ Array Functions
     :noindex:
 
     Returns the array sorted by values computed using specified lambda in ascending
-    order. ``U`` must be an orderable type.
+    order. ``U`` must be an orderable type. Elements for which the comparator
+    returns 0 keep their input order.
     The function attempts to analyze the lambda function and rewrite it into a simpler call that
     specifies the sort-by expression (like :spark:func:`array_sort(array(E), function(E,U)) -> array(E)`). For example, ``(left, right) -> if(length(left) > length(right), 1, if(length(left) < length(right), -1, 0))`` will be rewritten to ``x -> length(x)``. If rewrite is not possible, a user error will be thrown.
     If the rewritten function returns NULL, the corresponding element will be placed at the end the returned array. Please note that due to this rewrite optimization, the NULL handling logics between Spark and Velox differ. In Spark, the position of NULL element is determined by the comparison of NULL with other elements. ::

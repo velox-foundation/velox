@@ -181,10 +181,9 @@ Array Functions
     :noindex:
 
     Returns the array sorted by values computed using specified lambda in ascending
-    order. U must be an orderable type. Null elements will be placed at the end of
-    the returned array. May throw if E is and ARRAY or ROW type and input values contain
-    nested nulls. Throws if deciding the order of elements would require comparing nested
-    null values. ::
+    order. U must be an orderable type. Elements with equal sort keys keep their
+    input order. Null sort keys are placed at the end of the returned array.
+    Throws if ordering requires comparing nested nulls in array or row sort keys. ::
 
         SELECT array_sort(ARRAY ['cat', 'leopard', 'mouse'], x -> length(x)); -- ['cat', 'mouse', 'leopard']
 
@@ -207,10 +206,9 @@ Array Functions
       :noindex:
 
     Returns the array sorted by values computed using specified lambda in descending
-    order. U must be an orderable type. Null elements will be placed at the end of
-    the returned array. May throw if E is and ARRAY or ROW type and input values contain
-    nested nulls. Throws if deciding the order of elements would require comparing nested
-    null values. ::
+    order. U must be an orderable type. Elements with equal sort keys keep their
+    input order. Null sort keys are placed at the end of the returned array.
+    Throws if ordering requires comparing nested nulls in array or row sort keys. ::
 
           SELECT array_sort_desc(ARRAY ['cat', 'leopard', 'mouse'], x -> length(x)); -- ['leopard', 'mouse', 'cat']
 

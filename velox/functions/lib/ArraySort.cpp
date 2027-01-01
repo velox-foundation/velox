@@ -27,6 +27,8 @@
 namespace facebook::velox::functions {
 namespace {
 
+// If 'stable' is true, elements with equal sort keys keep their input order.
+template <bool stable = false>
 BufferPtr sortElements(
     const SelectivityVector& rows,
     const ArrayVector& inputArray,
@@ -71,7 +73,7 @@ BufferPtr sortElements(
           bool bNull = decodedElements->isNullAt(b);
 
           if (aNull && bNull) {
-            return false;
+            return stable && a < b;
           }
           if (aNull) {
             return nullsFirst;
@@ -87,6 +89,11 @@ BufferPtr sortElements(
             VELOX_USER_FAIL("Ordering nulls is not supported");
           }
 
+          if constexpr (stable) {
+            if (result.value() == 0) {
+              return a < b;
+            }
+          }
           return result.value() < 0;
         });
   });
@@ -366,7 +373,7 @@ class ArraySortLambdaFunction : public exec::VectorFunction {
         newElements);
 
     // Sort 'newElements'.
-    auto indices = sortElements(
+    auto indices = sortElements</*stable=*/true>(
         rows,
         *flatArray,
         *newElements,

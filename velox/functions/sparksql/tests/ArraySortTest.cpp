@@ -213,6 +213,38 @@ TEST_F(ArraySortTest, lambda) {
       sortedDesc);
 }
 
+TEST_F(ArraySortTest, stableKeys) {
+  // Use more elements than std::sort orders with insertion sort, so that an
+  // unstable sort reorders elements with equal keys.
+  std::vector<std::string> values;
+  std::vector<std::string> shortValues;
+  std::vector<std::string> longValues;
+  for (int32_t i = 0; i < 32; ++i) {
+    shortValues.push_back(fmt::format("{:02}", i));
+    longValues.push_back(fmt::format("{:03}", i));
+    values.push_back(longValues.back());
+    values.push_back(shortValues.back());
+  }
+  auto concat = [](const std::vector<std::string>& first,
+                   const std::vector<std::string>& second) {
+    auto result = first;
+    result.insert(result.end(), second.begin(), second.end());
+    return result;
+  };
+  const auto input = makeArrayVector<std::string>({values});
+
+  testArraySort(
+      "(x, y) -> if(lessthan(length(x), length(y)), -1, if(greaterthan(length(x), length(y)), 1, 0))",
+      true,
+      input,
+      makeArrayVector<std::string>({concat(shortValues, longValues)}));
+  testArraySort(
+      "(x, y) -> if(lessthan(length(x), length(y)), 1, if(greaterthan(length(x), length(y)), -1, 0))",
+      true,
+      input,
+      makeArrayVector<std::string>({concat(longValues, shortValues)}));
+}
+
 TEST_F(ArraySortTest, unsupporteLambda) {
   auto data = makeRowVector({
       makeNullableArrayVector(intInput<int32_t>()),
