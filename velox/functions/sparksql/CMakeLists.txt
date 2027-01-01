@@ -44,6 +44,7 @@ velox_add_library(
   CharVarcharUtils.cpp
   Comparisons.cpp
   ConcatWs.cpp
+  DateTimePattern.cpp
   DecimalArithmetic.cpp
   DecimalCeil.cpp
   DecimalCompare.cpp
@@ -92,6 +93,7 @@ velox_add_library(
   ConcatWs.h
   ConvertTimezone.h
   DateTimeFunctions.h
+  DateTimePattern.h
   DecimalArithmetic.h
   DecimalCeil.h
   DecimalUtil.h

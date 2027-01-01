@@ -705,3 +705,40 @@ returned for invalid format; otherwise, exception is thrown. ::
         SELECT from_unixtime(100, '!@#$%^&*'); -- throws exception) (for Joda date formatter)
         SELECT get_timestamp('1970-01-01', '!@#$%^&*'); -- NULL (parsing error) (for Simple date formatter)
         SELECT get_timestamp('1970-01-01', '!@#$%^&*'); -- throws exception) (for Joda date formatter)
+
+When the `Joda` date formatter is used, :spark:func:`date_format`, :spark:func:`from_unixtime`,
+:spark:func:`get_timestamp`, :spark:func:`unix_timestamp` and :spark:func:`to_unix_timestamp`
+reject the same patterns as Spark and throw an error, regardless of ANSI mode. Text inside single
+quotes is not checked. Outside quotes, these are rejected:
+
+* The week-based letters ``Y``, ``W``, ``w``, ``u``, ``e`` and ``c``.
+* The letters ``A``, ``B``, ``n``, ``N`` and ``p``.
+* The letters ``E``, ``F``, ``q`` and ``Q`` when parsing, that is, in :spark:func:`get_timestamp`,
+  :spark:func:`unix_timestamp` and :spark:func:`to_unix_timestamp`.
+* Five or more consecutive ``G``, ``M``, ``L``, ``E``, ``Q`` or ``q``, or seven or more ``y``.
+* The letters ``b``, ``C``, ``f``, ``i``, ``I``, ``j``, ``J``, ``l``, ``o``, ``P``, ``r``, ``R``,
+  ``t``, ``T`` and ``U``, which Spark does not recognize.
+* More consecutive letters than Spark accepts: three or more ``d``, ``h``, ``H``, ``k``, ``K``,
+  ``m`` or ``s``, four or more ``D``, two or more ``a``, five or more ``z``, six or more ``x``
+  or ``Z``, or ten or more ``S``.
+* The reserved characters ``#``, ``{`` and ``}``, and a ``]`` that does not close an optional
+  section.
+* A ``[``, since optional sections are not supported. Spark accepts them.
+* The letter ``x``, since the zone offset is not supported. Spark accepts one to five ``x``.
+
+For the unrecognized letters, the letter counts, the reserved characters and ``]``, the error
+code follows Spark. It is ``SPARK:INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION``
+when Spark 2.4's formatter accepts the pattern, that is, its quotes are closed and every letter
+outside quotes is one of ``G``, ``y``, ``Y``, ``M``, ``L``, ``w``, ``W``, ``D``, ``d``, ``F``,
+``E``, ``u``, ``a``, ``H``, ``k``, ``K``, ``h``, ``m``, ``s``, ``S``, ``z``, ``Z`` and ``X``.
+Otherwise, it is ``SPARK:INVALID_DATETIME_PATTERN.WITH_SUGGESTION``. For example, ``ddd`` gets
+the first code and ``ddd C`` gets the second.
+
+A NULL input returns NULL without checking the pattern. ::
+
+        SELECT get_timestamp('2020', 'YYYY'); -- throws exception (for Joda date formatter)
+        SELECT get_timestamp('2020 Wed', 'yyyy EEE'); -- throws exception (for Joda date formatter)
+        SELECT date_format('2020-01-01', 'yyyy#'); -- throws exception (for Joda date formatter)
+        SELECT date_format('2020-01-01', 'yyyy-MM-ddd'); -- throws exception (for Joda date formatter)
+        SELECT date_format('2020-01-01', 'EEE'); -- 'Wed'
+        SELECT get_timestamp('Y2020', "'Y'yyyy"); -- timestamp `2020-01-01`
