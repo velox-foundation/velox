@@ -2560,12 +2560,8 @@ TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
         {"fields.v.aggregate-function", "sum"},
         {"aggregation.remove-record-on-delete", "true"},
         {"rowkind.field", "kind"}}},
-      // Paimon Java sorts the rows of a key by ascending sequence fields when
-      // it writes them, whatever 'sequence.field.sort-order' says.
       {"pk_sequence_field",
-       {{"sequence.field", "seq"},
-        {"sequence.field.sort-order", "descending"},
-        {"rowkind.field", "kind"}}},
+       {{"sequence.field", "seq"}, {"rowkind.field", "kind"}}},
       {"pk_thin", {{"data-file.thin-mode", "true"}, {"rowkind.field", "kind"}}},
       {"pk_ignore_delete",
        {{"ignore-delete", "true"}, {"rowkind.field", "kind"}}},
@@ -2824,6 +2820,108 @@ TEST_F(PaimonDataSinkTest, primaryKeySequenceNumbers) {
       makeFlatVector<int64_t>({44, 43}), fileRows->childAt("_SEQUENCE_NUMBER"));
   velox::test::assertEqualVectors(
       makeFlatVector<int32_t>({30, 20}), fileRows->childAt("v"));
+}
+
+// The last row of a key in the order of its sequence field wins, whether the
+// rows meet in the write buffer or a read merges them from the files of several
+// writes of the buffer. Paimon Java 1.4.1 ignores the sort order in the buffer.
+TEST_F(PaimonDataSinkTest, primaryKeySequenceFieldSortOrder) {
+  const auto tableType = primaryKeyTableType();
+  const auto makeBatch = [&](const std::vector<int64_t>& ids,
+                             const std::vector<std::optional<int64_t>>& seqs) {
+    const auto numRows = static_cast<vector_size_t>(ids.size());
+    return makeRowVector(
+        tableType->names(),
+        {
+            makeFlatVector<int64_t>(ids),
+            makeConstant<std::string>("a", numRows),
+            makeNullableFlatVector<int64_t>(seqs),
+            makeConstant<int32_t>(0, numRows),
+            makeNullConstant(TypeKind::DOUBLE, numRows),
+            makeNullConstant(TypeKind::VARCHAR, numRows),
+            makeConstant<std::string>("+I", numRows),
+        });
+  };
+  // A null comes first in either order.
+  const std::vector<RowVectorPtr> batches{
+      makeBatch({1, 2}, {5, 4}),
+      makeBatch({1, 2}, {3, std::nullopt}),
+      makeBatch({1}, {7}),
+  };
+  struct TestParam {
+    std::string sortOrder;
+    std::string writeBufferSize;
+    std::vector<std::optional<int64_t>> expectedSeqs;
+
+    std::string debugString() const {
+      return fmt::format(
+          "sortOrder {}, writeBufferSize {}", sortOrder, writeBufferSize);
+    }
+  };
+  // A buffer of a byte writes a file per batch.
+  const std::vector<TestParam> testSettings{
+      {"ascending", "1 mb", {7, 4}},
+      {"ascending", "1 b", {7, 4}},
+      {"descending", "1 mb", {3, 4}},
+      {"descending", "1 b", {3, 4}},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const std::unordered_map<std::string, std::string> options{
+        {PaimonTableOptions::kBucket, "1"},
+        {PaimonTableOptions::kSequenceField, "seq"},
+        {PaimonTableOptions::kSequenceFieldSortOrder, testData.sortOrder},
+        {PaimonTableOptions::kWriteBufferSize, testData.writeBufferSize},
+        {PaimonTableOptions::kWriteOnly, "true"},
+    };
+    const auto written = write(
+        makeHandle({
+            .rowType = tableType,
+            .primaryKeys = {"name", "id"},
+            .options = options,
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        }),
+        batches);
+    assertPrimaryKeyReadBack(
+        written, options, {makeBatch({1, 2}, testData.expectedSeqs)});
+  }
+}
+
+// The rows of a key have the same values of the key and partition columns, so
+// these do not order them, even if they are all the columns of the table.
+TEST_F(PaimonDataSinkTest, primaryKeySequenceFieldsAreKeys) {
+  const auto tableType = ROW({"p", "a", "b"}, BIGINT());
+  const std::unordered_map<std::string, std::string> options{
+      {PaimonTableOptions::kBucket, "1"},
+      {PaimonTableOptions::kSequenceField, "p,a,b"},
+      {PaimonTableOptions::kWriteOnly, "true"},
+  };
+  const auto makeBatch = [&](const std::vector<int64_t>& columnA,
+                             const std::vector<int64_t>& columnB) {
+    return makeRowVector(
+        tableType->names(),
+        {makeConstant<int64_t>(1, static_cast<vector_size_t>(columnA.size())),
+         makeFlatVector<int64_t>(columnA),
+         makeFlatVector<int64_t>(columnB)});
+  };
+  const auto written = write(
+      makeHandle({
+          .rowType = tableType,
+          .partitionKeys = {"p"},
+          .primaryKeys = {"p", "a", "b"},
+          .options = options,
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{}),
+      }),
+      {makeBatch({2, 1, 2}, {3, 4, 3})});
+  ASSERT_EQ(written.messages.size(), 1);
+  // The second of the two rows of key (2, 3) wins.
+  EXPECT_THAT(
+      sequenceNumbers(written.messages[0]),
+      testing::ElementsAre(std::pair<int64_t, int64_t>{1, 2}));
+  assertPrimaryKeyReadBack(written, options, {makeBatch({1, 2}, {4, 3})});
 }
 
 TEST_F(PaimonDataSinkTest, primaryKeyWriteBuffer) {
