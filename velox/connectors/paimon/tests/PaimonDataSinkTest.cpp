@@ -4679,6 +4679,99 @@ TEST_F(PaimonDataSinkTest, primaryKeyRowKindColumn) {
   }
 }
 
+// A write to an append-only table writes its INSERT and UPDATE_AFTER rows, as
+// Paimon Java's TableWriteImpl does, with the kinds from 'rowkind.field' or
+// the row kind column of the write, which no file stores. The write drops the
+// retract rows that 'ignore-delete' and 'ignore-update-before' drop, and fails
+// on the others.
+TEST_F(PaimonDataSinkTest, appendOnlyRowKinds) {
+  const auto tableType = primaryKeyTableType();
+  const std::vector<std::string> kinds{"+I", "+u", "-U", "-D", "+I"};
+  const std::vector<int8_t> kindValues{0, 2, 1, 3, 0};
+  const auto numRows = static_cast<vector_size_t>(kinds.size());
+  const auto rows = makeRowVector(
+      tableType->names(),
+      {
+          makeFlatVector<int64_t>(numRows, [](auto row) { return row; }),
+          makeFlatVector<std::string>({"a", "b", "c", "d", "e"}),
+          makeNullConstant(TypeKind::BIGINT, numRows),
+          makeFlatVector<int32_t>(numRows, [](auto row) { return 10 * row; }),
+          makeNullConstant(TypeKind::DOUBLE, numRows),
+          makeNullConstant(TypeKind::VARCHAR, numRows),
+          makeFlatVector<std::string>(kinds),
+      });
+  auto inputNames = tableType->names();
+  inputNames.emplace_back("_row_kind");
+  auto inputColumns = rows->children();
+  inputColumns.emplace_back(makeFlatVector<int8_t>(kindValues));
+  const auto withRowKinds = makeRowVector(inputNames, inputColumns);
+  struct TestParam {
+    std::string name;
+    std::unordered_map<std::string, std::string> options;
+    std::optional<std::string> rowKindColumn;
+    // Rows of 'rows' that the file has, or empty if the write fails.
+    std::vector<vector_size_t> writtenRows;
+    std::string error;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {"rowkind.field",
+       {{"rowkind.field", "kind"}, {"ignore-delete", "true"}},
+       std::nullopt,
+       {0, 1, 4},
+       ""},
+      {"row kind column",
+       {{"deduplicate.ignore-delete", "true"}},
+       "_row_kind",
+       {0, 1, 4},
+       ""},
+      {"UPDATE_BEFORE",
+       {{"rowkind.field", "kind"}},
+       std::nullopt,
+       {},
+       "Paimon write to an append-only table must not have UPDATE_BEFORE "
+       "rows unless 'ignore-delete' or 'ignore-update-before' is true"},
+      {"DELETE",
+       {{"ignore-update-before", "true"}},
+       "_row_kind",
+       {},
+       "Paimon write to an append-only table must not have DELETE rows "
+       "unless 'ignore-delete' is true"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto handle = makeHandle({
+        .rowType = tableType,
+        .options = testData.options,
+        .rowKindColumn = testData.rowKindColumn,
+    });
+    const auto batch = testData.rowKindColumn.has_value() ? withRowKinds : rows;
+    if (!testData.error.empty()) {
+      VELOX_ASSERT_THROW(write(handle, {batch}), testData.error);
+      continue;
+    }
+    const auto written = write(handle, {batch});
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& files = written.messages[0].dataIncrement.newFiles;
+    ASSERT_EQ(files.size(), 1);
+    const auto fileRows = readDataFile(
+        written.paths.at(files[0].fileName),
+        dwio::common::FileFormat::PARQUET,
+        tableType,
+        makeFieldIds(*tableType));
+    test::assertEqualVectors(
+        wrapInDictionary(
+            makeIndices(testData.writtenRows),
+            static_cast<vector_size_t>(testData.writtenRows.size()),
+            rows),
+        fileRows);
+  }
+}
+
 #ifdef VELOX_ENABLE_NIMBLE
 // Appends the 'paimon.id' attribute of each node of 'type' in pre-order, or ""
 // for a node without one.

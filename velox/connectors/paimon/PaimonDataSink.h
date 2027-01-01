@@ -121,6 +121,13 @@ class PaimonDataSink : public hive::FileDataSink {
   /// Counts the changelog files and their bytes with the data files.
   Stats stats() const override;
 
+  /// Writes the rows of 'input'. Of a write to an append-only table, these are
+  /// the INSERT and UPDATE_AFTER rows, without the row kind column of the
+  /// write, as Paimon Java's TableWriteImpl writes them. Writes drop the
+  /// DELETE and UPDATE_BEFORE rows that the 'ignore-delete' and
+  /// 'ignore-update-before' table options drop, and fail on the others.
+  void appendData(RowVectorPtr input) override;
+
   /// Closes the writers and returns the commit messages of the write. Deletes
   /// the files of the write if it fails.
   std::vector<std::string> close() override;

@@ -191,6 +191,31 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       bool operator==(const ColumnStatsMode& other) const = default;
     };
 
+    /// The 'rowkind.field' option: the VARCHAR column whose values, '+I', '-U',
+    /// '+U' or '-D' in any capitalization, are the row kinds of the rows. A
+    /// primary-key table needs it to take a changelog that tells the change of
+    /// each row in a column, such as the rows of a CDC source, whose
+    /// UPDATE_BEFORE and DELETE rows retract the rows of their keys. Without
+    /// it, and without a row kind column of the write, every row is an INSERT:
+    /// Paimon Java takes the row kind that each row of the engine carries, as
+    /// a Flink row does, and Velox rows carry none.
+    std::optional<std::string> rowKindField;
+
+    /// The 'ignore-delete' option, or the first of its fallback names that is
+    /// set: whether writes drop DELETE and UPDATE_BEFORE rows. Append-only
+    /// tables take no other retract rows.
+    bool ignoreDelete{false};
+
+    /// The 'ignore-update-before' option: whether writes drop UPDATE_BEFORE
+    /// rows. A changelog writes an update as an UPDATE_BEFORE row with the old
+    /// values and an UPDATE_AFTER row with the new values. Dropping the first
+    /// loses nothing when the second alone gives the merged row, as in a
+    /// deduplicate table, where it replaces the row. It also lets a changelog
+    /// into partial-update and first-row tables, which fail on UPDATE_BEFORE
+    /// rows by default, and into aggregation tables whose functions cannot
+    /// retract values.
+    bool ignoreUpdateBefore{false};
+
     /// Stats mode of each column of the table, in order, as Paimon Java's
     /// StatsCollectorFactories picks them: the 'fields.<column>.stats-mode'
     /// option of the column if set, or else 'none' for each column after the
@@ -213,28 +238,6 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
 
       /// How the rows of a key merge, as merge-on-read merges them.
       PaimonTableHandle::MergeOptions mergeOptions;
-
-      /// The 'rowkind.field' option: the VARCHAR column whose values, '+I',
-      /// '-U', '+U' or '-D' in any capitalization, are the row kinds of the
-      /// rows. A table needs it to take a changelog that tells the change of
-      /// each row in a column, such as the rows of a CDC source, whose
-      /// UPDATE_BEFORE and DELETE rows retract the rows of their keys.
-      /// Without it, Paimon Java takes the row kind that each row of the
-      /// engine carries, as a Flink row does. Velox rows carry none, so every
-      /// row is an INSERT, which merges with the other rows of its key by
-      /// 'mergeOptions', e.g. replaces them in a deduplicate table.
-      std::optional<std::string> rowKindField;
-
-      /// The 'ignore-update-before' option: whether writes drop UPDATE_BEFORE
-      /// rows. MergeOptions::ignoreDelete drops DELETE rows too. A changelog
-      /// writes an update as an UPDATE_BEFORE row with the old values and an
-      /// UPDATE_AFTER row with the new values. Dropping the first loses
-      /// nothing when the second alone gives the merged row, as in a
-      /// deduplicate table, where it replaces the row. It also lets a
-      /// changelog into partial-update and first-row tables, which fail on
-      /// UPDATE_BEFORE rows by default, and into aggregation tables whose
-      /// functions cannot retract values.
-      bool ignoreUpdateBefore{false};
 
       /// The 'data-file.thin-mode' option: whether data files leave out the
       /// _KEY_<column> columns. A data file otherwise has each key column
@@ -504,11 +507,16 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// @param overwrite Whether the write overwrites partitions, which Paimon
   /// Java's writers learn from withIgnorePreviousFiles(). The engine commits
   /// the overwrite.
-  /// @param rowKindColumn Name of the TINYINT column that the write of a
-  /// primary-key table takes after the columns of the table, if any. It
-  /// holds the row kind of each row as a PaimonRowKind value, as the rows of
-  /// Paimon Java's writers carry their kinds, and is not written. The column
-  /// of the 'rowkind.field' table option wins over it.
+  /// @param rowKindColumn Name of the TINYINT column that the engine adds to
+  /// the input after the columns of the table, if any. It holds the
+  /// PaimonRowKind value of each row, as the rows of Paimon Java's writers
+  /// carry their kinds. The engine takes the value from the statement that
+  /// writes the row, kInsert for INSERT, kUpdateAfter for the new row of an
+  /// UPDATE and kDelete for DELETE, or from the change that a changelog gives
+  /// for the row. A table without the 'rowkind.field' option has no column of
+  /// its own for this, so an engine could not delete its rows without this
+  /// one. If the table has the option, the column that it names wins. The
+  /// writers read the column, and do not write it to files.
   /// @param restore Tells the write about the existing files of the buckets
   /// it writes. Must be set if WriteOptions::restoreBuckets is true.
   /// @param schemas The table schemas by ID that compactions need to read the

@@ -283,6 +283,21 @@ PaimonTableOptions::FileIndexKind PaimonTableOptions::fileIndexKind(
 }
 
 // static
+bool PaimonTableOptions::ignoreDelete(
+    const std::unordered_map<std::string, std::string>& options) {
+  for (const auto* key :
+       {kIgnoreDelete,
+        kFirstRowIgnoreDelete,
+        kDeduplicateIgnoreDelete,
+        kPartialUpdateIgnoreDelete}) {
+    if (auto it = options.find(key); it != options.end()) {
+      return parseBoolean(key, it->second);
+    }
+  }
+  return false;
+}
+
+// static
 std::string PaimonTableOptions::fieldAggregateFunction(
     std::string_view column) {
   return fmt::format("fields.{}.aggregate-function", column);

@@ -102,11 +102,14 @@ RowTypePtr writeInputType(const PaimonInsertTableHandle& handle) {
 
 // Returns the channels of the input that the writers of the table of
 // 'handle' take: all columns of the table, since Paimon data files hold the
-// partition columns too, and the row kind column, which the writers of a
-// primary-key table read the row kinds from.
+// partition columns too, and of a primary-key table the row kind column, which
+// its writers read the row kinds from. PaimonDataSink::appendData() takes the
+// row kind column out of the rows of an append-only table.
 std::vector<column_index_t> dataChannels(
     const PaimonInsertTableHandle& handle) {
-  const auto inputType = writeInputType(handle);
+  const auto inputType = handle.writeOptions().primaryKeyOptions.has_value()
+      ? writeInputType(handle)
+      : handle.rowType();
   return columnChannels(*inputType, inputType->names());
 }
 
@@ -1721,6 +1724,94 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
 
 bool PaimonDataSink::canRotate() const {
   return false;
+}
+
+namespace {
+
+// Returns the row kind of row 'row' of 'kinds', the 'rowkind.field' column
+// 'name' if 'shortStrings', or else the row kind column of the write.
+PaimonRowKind rowKindAt(
+    const DecodedVector& kinds,
+    bool shortStrings,
+    std::string_view name,
+    vector_size_t row) {
+  VELOX_USER_CHECK(
+      !kinds.isNullAt(row),
+      "Paimon row kind column must not be null: {}",
+      name);
+  if (shortStrings) {
+    const auto value = kinds.valueAt<StringView>(row);
+    return paimonRowKindFromShortString(
+        std::string_view(value.data(), value.size()));
+  }
+  const auto value = kinds.valueAt<int8_t>(row);
+  VELOX_USER_CHECK_GE(
+      value, 0, "Paimon row kind must be from 0 to 3: {}", name);
+  VELOX_USER_CHECK_LE(
+      value, 3, "Paimon row kind must be from 0 to 3: {}", name);
+  return static_cast<PaimonRowKind>(value);
+}
+
+} // namespace
+
+void PaimonDataSink::appendData(RowVectorPtr input) {
+  const auto& handle = *insertTableHandle_;
+  const auto& options = handle.writeOptions();
+  // The writer of a bucket of a primary-key table takes the row kinds itself.
+  if (options.primaryKeyOptions.has_value() ||
+      (!options.rowKindField.has_value() &&
+       !handle.rowKindColumn().has_value())) {
+    hive::FileDataSink::appendData(std::move(input));
+    return;
+  }
+  // The 'rowkind.field' column wins over the row kind column.
+  const auto& rowType = *handle.rowType();
+  const bool shortStrings = options.rowKindField.has_value();
+  const auto& name =
+      shortStrings ? *options.rowKindField : *handle.rowKindColumn();
+  const DecodedVector kinds(*input->childAt(
+      shortStrings ? rowType.getChildIdx(name) : rowType.size()));
+  const auto numRows = input->size();
+  auto* pool = input->pool();
+  auto keptRows = allocateIndices(numRows, pool);
+  auto* rawKeptRows = keptRows->asMutable<vector_size_t>();
+  vector_size_t numKeptRows{0};
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    const auto kind = rowKindAt(kinds, shortStrings, name, row);
+    if (kind == PaimonRowKind::kDelete) {
+      VELOX_USER_CHECK(
+          options.ignoreDelete,
+          "Paimon write to an append-only table must not have DELETE rows "
+          "unless 'ignore-delete' is true");
+      continue;
+    }
+    if (kind == PaimonRowKind::kUpdateBefore) {
+      VELOX_USER_CHECK(
+          options.ignoreDelete || options.ignoreUpdateBefore,
+          "Paimon write to an append-only table must not have UPDATE_BEFORE "
+          "rows unless 'ignore-delete' or 'ignore-update-before' is true");
+      continue;
+    }
+    rawKeptRows[numKeptRows++] = row;
+  }
+  if (numKeptRows == 0) {
+    return;
+  }
+  std::vector<VectorPtr> columns(
+      input->children().begin(), input->children().begin() + rowType.size());
+  if (numKeptRows < numRows) {
+    for (auto& column : columns) {
+      column = BaseVector::wrapInDictionary(
+          /*nulls=*/nullptr, keptRows, numKeptRows, std::move(column));
+    }
+  }
+  hive::FileDataSink::appendData(
+      std::make_shared<RowVector>(
+          pool,
+          handle.rowType(),
+          /*nulls=*/nullptr,
+          numKeptRows,
+          std::move(columns)));
 }
 
 } // namespace facebook::velox::connector::paimon

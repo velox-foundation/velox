@@ -208,9 +208,9 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       keyChannels_(
           columnChannels(*handle_->rowType(), primaryKeyOptions_.keys)),
       tableRowKindChannel_(
-          primaryKeyOptions_.rowKindField.has_value()
+          handle_->writeOptions().rowKindField.has_value()
               ? std::optional<column_index_t>(handle_->rowType()->getChildIdx(
-                    *primaryKeyOptions_.rowKindField))
+                    *handle_->writeOptions().rowKindField))
               : std::nullopt),
       engineRowKindChannel_(
           handle_->rowKindColumn().has_value()
@@ -417,9 +417,9 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
 
   // Paimon Java drops the rows that the table ignores before they take
   // sequence numbers.
-  const bool ignoreDelete = primaryKeyOptions_.mergeOptions.ignoreDelete;
+  const bool ignoreDelete = handle_->writeOptions().ignoreDelete;
   const bool ignoreUpdateBefore =
-      ignoreDelete || primaryKeyOptions_.ignoreUpdateBefore;
+      ignoreDelete || handle_->writeOptions().ignoreUpdateBefore;
   vector_size_t numKeptRows{numRows};
   if (ignoreUpdateBefore) {
     const auto numBytes = numRows * sizeof(vector_size_t);

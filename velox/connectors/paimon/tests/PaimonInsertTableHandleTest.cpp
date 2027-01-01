@@ -195,6 +195,31 @@ TEST_F(PaimonInsertTableHandleTest, options) {
   EXPECT_TRUE(options.dataEvolution);
 }
 
+// Writes to append-only tables take row kinds from 'rowkind.field' or the row
+// kind column of the write, and drop the retract rows that 'ignore-delete',
+// one of its fallback names, or 'ignore-update-before' drop.
+TEST_F(PaimonInsertTableHandleTest, appendOnlyRowKinds) {
+  {
+    const auto handle = makeHandle(
+        {.options = {
+             {"rowkind.field", "dt"},
+             {"first-row.ignore-delete", "true"},
+             {"ignore-update-before", "true"},
+         }});
+    const auto& options = handle->writeOptions();
+    EXPECT_FALSE(options.primaryKeyOptions.has_value());
+    EXPECT_EQ(options.rowKindField, "dt");
+    EXPECT_TRUE(options.ignoreDelete);
+    EXPECT_TRUE(options.ignoreUpdateBefore);
+  }
+  {
+    const auto handle = makeHandle({.rowKindColumn = "_row_kind"});
+    EXPECT_EQ(handle->rowKindColumn(), "_row_kind");
+    EXPECT_EQ(handle->writeOptions().rowKindField, std::nullopt);
+    EXPECT_FALSE(handle->writeOptions().ignoreDelete);
+  }
+}
+
 TEST_F(PaimonInsertTableHandleTest, statsModes) {
   using ColumnStatsMode =
       PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
@@ -790,8 +815,9 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_EQ(
         primaryKeyOptions.mergeOptions.mergeEngine,
         PaimonMergeEngine::kDeduplicate);
-    EXPECT_EQ(primaryKeyOptions.rowKindField, std::nullopt);
-    EXPECT_FALSE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_EQ(options.rowKindField, std::nullopt);
+    EXPECT_FALSE(options.ignoreDelete);
+    EXPECT_FALSE(options.ignoreUpdateBefore);
     EXPECT_EQ(
         primaryKeyOptions.changelogProducer, PaimonChangelogProducer::kNone);
     EXPECT_EQ(primaryKeyOptions.changelogFilePrefix, "changelog-");
@@ -824,8 +850,8 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_EQ(
         primaryKeyOptions.mergeOptions.mergeEngine,
         PaimonMergeEngine::kFirstRow);
-    EXPECT_EQ(primaryKeyOptions.rowKindField, "kind");
-    EXPECT_TRUE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_EQ(options.rowKindField, "kind");
+    EXPECT_TRUE(options.ignoreUpdateBefore);
     EXPECT_TRUE(primaryKeyOptions.thinMode);
     EXPECT_EQ(primaryKeyOptions.writeBufferSize, 64 << 20);
     EXPECT_FALSE(primaryKeyOptions.writeBufferSpillable);
@@ -1209,9 +1235,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidRowKindColumn) {
       {withRowKindColumn(""), "Paimon row kind column name must not be empty"},
       {withRowKindColumn("kind"),
        "Paimon row kind column must not be a column of the table: kind"},
-      {{.rowKindColumn = "_row_kind"},
-       "Paimon writes to append-only tables do not support a row kind column "
-       "yet"},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
@@ -1260,9 +1283,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
       {{{"parquet.compression", "brotli"}},
        "Paimon table option must be a Parquet compression codec: "
        "parquet.compression"},
-      {{{"rowkind.field", "kind"}},
-       "Paimon writes to append-only tables do not support the "
-       "'rowkind.field' table option yet"},
       {{{"data-file.external-paths", "s3://bucket/path"},
         {"data-file.external-paths.strategy", "Round-Robin"}},
        "Paimon writes do not support external data file paths yet"},
