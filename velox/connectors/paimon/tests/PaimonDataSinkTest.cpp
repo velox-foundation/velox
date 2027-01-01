@@ -3560,6 +3560,79 @@ TEST_F(PaimonDataSinkTest, primaryKeyWriteBufferReclaim) {
   }
 }
 
+// Memory reclaim closes the current data file of a writer of an append-only
+// table, if the query may spill, which frees the buffers of the file. The rows
+// after the reclaim go to a new file.
+TEST_F(PaimonDataSinkTest, appendOnlyReclaim) {
+  // enableSpill() makes the queries that follow it spill.
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(fmt::format("spill {}", spill));
+    if (spill) {
+      enableSpill();
+    }
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto handle = makeHandle({});
+    auto sink = connector_->createDataSink(
+        handle->rowType(),
+        handle,
+        connectorQueryCtx_.get(),
+        CommitStrategy::kNoCommit);
+    const std::vector<RowVectorPtr> batches = {
+        makeRows(0, 3, "a", 0),
+        makeRows(3, 3, "a", 0),
+    };
+    sink->appendData(batches[0]);
+    {
+      const memory::ScopedMemoryArbitrationContext arbitrationContext(
+          root_.get());
+      memory::MemoryReclaimer::Stats reclaimStats;
+      EXPECT_EQ(root_->reclaim(1L << 30, 0, reclaimStats) > 0, spill);
+    }
+    sink->appendData(batches[1]);
+    ASSERT_TRUE(sink->finish());
+    const auto written = decode(handle, sink->close());
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& files = written.messages[0].dataIncrement.newFiles;
+    ASSERT_EQ(files.size(), spill ? 2 : 1);
+    const auto expectedSequenceNumbers = spill
+        ? std::vector<std::pair<int64_t, int64_t>>{{0, 2}, {3, 5}}
+        : std::vector<std::pair<int64_t, int64_t>>{{0, 5}};
+    EXPECT_EQ(sequenceNumbers(written.messages[0]), expectedSequenceNumbers);
+    assertReadBack(written, batches);
+  }
+}
+
+TEST_F(PaimonDataSinkTest, appendOnlyReclaimEmptyWriter) {
+  enableSpill();
+  const auto handle = makeHandle({.options = {{"file.format", "parquet"}}});
+  auto sink = connector_->createDataSink(
+      handle->rowType(),
+      handle,
+      connectorQueryCtx_.get(),
+      CommitStrategy::kNoCommit);
+  sink->appendData(makeRows(0, 0, "a", 0));
+  {
+    const memory::ScopedMemoryArbitrationContext arbitrationContext(
+        root_.get());
+    connectorPool_->visitChildren([&](memory::MemoryPool* writerPool) {
+      EXPECT_FALSE(writerPool->reclaimableBytes().has_value());
+      memory::MemoryReclaimer::Stats reclaimStats;
+      EXPECT_EQ(writerPool->reclaim(1L << 30, 0, reclaimStats), 0);
+      return true;
+    });
+  }
+  const auto batch = makeRows(0, 3, "a", 0);
+  sink->appendData(batch);
+  ASSERT_TRUE(sink->finish());
+  const auto written = decode(handle, sink->close());
+  ASSERT_EQ(written.messages.size(), 1);
+  ASSERT_EQ(written.messages[0].dataIncrement.newFiles.size(), 1);
+  const std::vector<std::pair<int64_t, int64_t>> expectedSequenceNumbers{
+      {0, 2}};
+  EXPECT_EQ(sequenceNumbers(written.messages[0]), expectedSequenceNumbers);
+  assertReadBack(written, {batch});
+}
+
 TEST_F(PaimonDataSinkTest, primaryKeyRollover) {
   // The merged rows of a flush go to the data files in batches of
   // 'write.batch-size' rows, 1,024 by default, and a file rolls over at

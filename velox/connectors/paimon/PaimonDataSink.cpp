@@ -1441,9 +1441,15 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
     };
   }
   if (!insertTableHandle_->writeOptions().primaryKeyOptions.has_value()) {
+    // Like the writers of Hive tables, those of append-only tables give memory
+    // back only if the query may spill.
+    const bool reclaimable = spillConfig_ != nullptr &&
+        connectorQueryCtx_->connectorMemoryPool()->reclaimer() != nullptr;
     return std::make_unique<PaimonAppendOnlyWriter>(
         insertTableHandle_,
         firstSequenceNumber,
+        reclaimable ? info.writerPool.get() : nullptr,
+        info.nonReclaimableSectionHolder.get(),
         std::move(createDataFileWriterFn),
         std::move(getDataFileBytesFn),
         std::move(compactionOptions));
@@ -1471,8 +1477,8 @@ void PaimonDataSink::setMemoryReclaimers(
     hive::WriterInfo* writerInfo,
     io::IoStatistics* /*ioStats*/) {
   // sortWrite() is true for primary-key tables, whose PaimonMergeTreeWriter
-  // buffers rows in the sort pool and sets the reclaimer of that pool. The
-  // writers of append-only tables buffer no rows to give back.
+  // buffers rows in the sort pool and sets the reclaimer of that pool. For
+  // append-only tables, PaimonAppendOnlyWriter sets that of the writer pool.
   if (!sortWrite() ||
       connectorQueryCtx_->connectorMemoryPool()->reclaimer() == nullptr) {
     return;
@@ -1626,9 +1632,10 @@ PaimonDataSink::createWriterOptions(size_t writerIndex) const {
   options->schema = fileType_;
   options->memoryPool = info.writerPool.get();
   options->nonReclaimableSection = info.nonReclaimableSectionHolder.get();
-  // The writers of data files give no memory back to the arbitrator yet, so
-  // they take no memory reclaimers. A child of a pool may only have one if the
-  // pool does, and the writer pools of append-only tables have none.
+  // The writers of data files give no memory back themselves, so they take no
+  // memory reclaimers. The writer pool of an append-only table reclaims memory
+  // by closing the file, and that of a primary-key table by spilling the write
+  // buffer.
   options->memoryReclaimerFactory =
       []() -> std::unique_ptr<memory::MemoryReclaimer> { return nullptr; };
   // Paimon TIMESTAMP columns hold date-times without a time zone, which data

@@ -143,7 +143,8 @@ class PaimonDataSink : public hive::FileDataSink {
       size_t writerIndex) override;
 
   // Lets the arbitrator reclaim memory from the writers of a primary-key
-  // table, whose write buffers spill if the query may spill.
+  // table, whose write buffers spill if the query may spill. The writers of an
+  // append-only table set their reclaimers themselves.
   void setMemoryReclaimers(
       hive::WriterInfo* writerInfo,
       io::IoStatistics* ioStats) override;

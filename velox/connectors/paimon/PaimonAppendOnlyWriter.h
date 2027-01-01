@@ -19,8 +19,10 @@
 #include <memory>
 #include <optional>
 
+#include "velox/common/base/Portability.h"
 #include "velox/connectors/paimon/PaimonRecordWriter.h"
 #include "velox/connectors/paimon/compact/InlineCompactor.h"
+#include "velox/exec/MemoryReclaimer.h"
 
 namespace facebook::velox::connector::paimon {
 
@@ -36,11 +38,20 @@ namespace facebook::velox::connector::paimon {
 /// closes, as Paimon Java does before a commit, but in the calling thread, with
 /// a compact::InlineCompactor. dataFiles() keeps the files of the new rows,
 /// which commit before the compaction, even if it rewrites them.
+///
+/// Memory reclaim closes the current data file, which frees the buffers of its
+/// writer and the statistics and file indexes of the file. The next rows go to
+/// a new file.
 class PaimonAppendOnlyWriter : public PaimonRecordWriter {
  public:
   /// @param handle The append-only table to write to.
   /// @param firstSequenceNumber Sequence number of the first row, after those
   /// of the existing files of the bucket. Unused with data evolution.
+  /// @param reclaimablePool Memory pool of the writers of the data files, whose
+  /// memory reclaimer the PaimonAppendOnlyWriter sets. Null if it gives no
+  /// memory back.
+  /// @param nonReclaimableSection Tells whether memory may be reclaimed from
+  /// 'reclaimablePool'. Must not be null if the pool is not.
   /// @param createDataFileWriterFn Returns the writer of the next data file,
   /// which takes rows of the columns of the table. Closing the writer completes
   /// the file and calls the callback that the function takes with the metadata
@@ -54,6 +65,8 @@ class PaimonAppendOnlyWriter : public PaimonRecordWriter {
   PaimonAppendOnlyWriter(
       std::shared_ptr<const PaimonInsertTableHandle> handle,
       int64_t firstSequenceNumber,
+      memory::MemoryPool* reclaimablePool,
+      tsan_atomic<bool>* nonReclaimableSection,
       CreateFileWriterFn createDataFileWriterFn,
       GetFileBytesFn getDataFileBytesFn,
       std::optional<compact::InlineCompactor::Options> compactionOptions);
@@ -74,10 +87,47 @@ class PaimonAppendOnlyWriter : public PaimonRecordWriter {
   std::unique_ptr<dwio::common::FileMetadata> close() override;
 
  private:
+  // Reclaims memory from the writer of the current data file by closing the
+  // file.
+  class MemoryReclaimer : public exec::MemoryReclaimer {
+   public:
+    // Returns the reclaimer of 'reclaimablePool_' of 'writer'.
+    static std::unique_ptr<memory::MemoryReclaimer> create(
+        PaimonAppendOnlyWriter* writer);
+
+    // Sets 'reclaimableBytes' to the used bytes of 'pool' and returns true if
+    // canReclaim(), or else sets 0 and returns false.
+    bool reclaimableBytes(
+        const memory::MemoryPool& pool,
+        uint64_t& reclaimableBytes) const override;
+
+    // Closes the current data file, and returns the bytes that this frees.
+    // Returns 0 unless canReclaim(), and within calls to the writer.
+    uint64_t reclaim(
+        memory::MemoryPool* pool,
+        uint64_t targetBytes,
+        uint64_t maxWaitMs,
+        memory::MemoryReclaimer::Stats& stats) override;
+
+   private:
+    explicit MemoryReclaimer(PaimonAppendOnlyWriter* writer)
+        : exec::MemoryReclaimer(0), writer_(writer) {}
+
+    // Returns true if the writer takes rows and has a data file open.
+    bool canReclaim() const;
+
+    // Writer whose 'reclaimablePool_' has this reclaimer.
+    PaimonAppendOnlyWriter* const writer_;
+  };
+
   // Adds 'file', a data file of new rows, to dataFiles() with the sequence
   // numbers of its rows, and to the files that the compaction picks from.
   void addNewFile(PaimonCommitMessage::DataFile file);
 
+  // Pool of the writers of the data files, or null if the writer gives no
+  // memory back.
+  memory::MemoryPool* const reclaimablePool_;
+  tsan_atomic<bool>* const nonReclaimableSection_;
   // Compacts the files of the bucket. Null without compaction.
   const std::unique_ptr<compact::InlineCompactor> compactor_;
 
