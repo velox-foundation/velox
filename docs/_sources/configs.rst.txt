@@ -933,8 +933,8 @@ Common Options
      - bool
      - false
      - True if reading the source file column names as lower case, and planner should guarantee
-       the input column name and filter is also lower case to achive case-insensitive read. DWRF, ORC and Parquet readers
-       apply it, while Nimble readers keep file column names as written. Session: ``file_column_names_read_as_lower_case``.
+       the input column name and filter is also lower case to achive case-insensitive read. DWRF, Nimble, ORC and
+       Parquet readers apply it. Session: ``file_column_names_read_as_lower_case``.
    * - ``partition_path_as_lower_case``
      - bool
      - true
@@ -1095,7 +1095,7 @@ Common Options
      - Map table fields to file fields using names instead of indices. This is
        a connector/session-level default column matching policy and applies
        uniformly to all file formats read by the connector, for example ORC,
-       DWRF, and Parquet. Split-specific column mapping mode, when present,
+       DWRF, Nimble, and Parquet. Split-specific column mapping mode, when present,
        takes precedence over this setting. The connector property is scoped by
        connector ID, for example ``hive.use-column-names`` or ``iceberg.use-column-names``.
        Session: ``use_column_names``.

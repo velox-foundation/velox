@@ -1178,8 +1178,8 @@ to existing partitions.</p></td>
 <td><p>bool</p></td>
 <td><p>false</p></td>
 <td><p>True if reading the source file column names as lower case, and planner should guarantee
-the input column name and filter is also lower case to achive case-insensitive read. DWRF, ORC and Parquet readers
-apply it, while Nimble readers keep file column names as written. Session: <code class="docutils literal notranslate"><span class="pre">file_column_names_read_as_lower_case</span></code>.</p></td>
+the input column name and filter is also lower case to achive case-insensitive read. DWRF, Nimble, ORC and
+Parquet readers apply it. Session: <code class="docutils literal notranslate"><span class="pre">file_column_names_read_as_lower_case</span></code>.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">partition_path_as_lower_case</span></code></p></td>
 <td><p>bool</p></td>
@@ -1371,7 +1371,7 @@ Useful for performance analysis and identifying slow columns. Session: <code cla
 <td><p>Map table fields to file fields using names instead of indices. This is
 a connector/session-level default column matching policy and applies
 uniformly to all file formats read by the connector, for example ORC,
-DWRF, and Parquet. Split-specific column mapping mode, when present,
+DWRF, Nimble, and Parquet. Split-specific column mapping mode, when present,
 takes precedence over this setting. The connector property is scoped by
 connector ID, for example <code class="docutils literal notranslate"><span class="pre">hive.use-column-names</span></code> or <code class="docutils literal notranslate"><span class="pre">iceberg.use-column-names</span></code>.
 Session: <code class="docutils literal notranslate"><span class="pre">use_column_names</span></code>.</p></td>
