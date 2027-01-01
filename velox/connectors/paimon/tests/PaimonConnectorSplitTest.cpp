@@ -165,6 +165,65 @@ TEST_F(PaimonConnectorSplitTest, fileWithOneKeyThrows) {
   }
 }
 
+// An incremental split has beforeFiles as well as dataFiles, and must have a
+// file in one of them.
+TEST_F(PaimonConnectorSplitTest, incrementalSplit) {
+  PaimonDataFile file;
+  file.path = "data-001.orc";
+  file.fileFormat = FileFormat::ORC;
+  PaimonDataFile beforeFile;
+  beforeFile.path = "data-002.orc";
+  beforeFile.fileFormat = FileFormat::ORC;
+  PaimonDataFile noFormat;
+  noFormat.path = "data-003";
+  const auto makeSplit = [&](const std::vector<PaimonDataFile>& dataFiles,
+                             std::vector<PaimonDataFile> beforeFiles) {
+    return std::make_shared<PaimonConnectorSplit>(
+        kConnectorId,
+        /*snapshotId=*/1,
+        PaimonTableType::kPrimaryKey,
+        dataFiles,
+        PartitionKeys{},
+        std::nullopt,
+        /*rawConvertible=*/false,
+        /*isStreaming=*/true,
+        std::move(beforeFiles));
+  };
+
+  const auto split = makeSplit({file}, {beforeFile});
+  ASSERT_TRUE(split->beforeFiles().has_value());
+  ASSERT_EQ(split->beforeFiles()->size(), 1);
+  EXPECT_EQ(split->beforeFiles()->front().path, "data-002.orc");
+  EXPECT_THAT(
+      split->toString(), testing::HasSubstr("dataFiles=[{path=data-001.orc"));
+  EXPECT_THAT(
+      split->toString(), testing::HasSubstr("beforeFiles=[{path=data-002.orc"));
+  const auto deserialized = PaimonConnectorSplit::create(split->serialize());
+  ASSERT_TRUE(deserialized->beforeFiles().has_value());
+  ASSERT_EQ(deserialized->beforeFiles()->size(), 1);
+  EXPECT_EQ(deserialized->beforeFiles()->front().path, "data-002.orc");
+  EXPECT_EQ(deserialized->dataFiles().front().path, "data-001.orc");
+
+  // One of the two may be empty.
+  const auto noBeforeFiles =
+      PaimonConnectorSplit::create(makeSplit({file}, {})->serialize());
+  ASSERT_TRUE(noBeforeFiles->beforeFiles().has_value());
+  EXPECT_THAT(*noBeforeFiles->beforeFiles(), testing::IsEmpty());
+  EXPECT_THAT(makeSplit({}, {beforeFile})->dataFiles(), testing::IsEmpty());
+  VELOX_ASSERT_THROW(
+      makeSplit({}, {}),
+      "Paimon incremental split must have data files or before files");
+  VELOX_ASSERT_THROW(
+      makeSplit({file}, {noFormat}),
+      "Paimon data file must have a format: data-003");
+  PaimonDataFile oneKey = beforeFile;
+  oneKey.minKey = "key";
+  VELOX_ASSERT_THROW(
+      makeSplit({file}, {oneKey}),
+      "Paimon data file must have both or neither of minKey and maxKey: "
+      "data-002.orc");
+}
+
 TEST_F(PaimonConnectorSplitTest, notRawConvertibleWithDeleteRowCount) {
   PaimonDataFile file;
   file.path = "data-001.orc";
@@ -229,6 +288,8 @@ TEST_F(PaimonConnectorSplitTest, toStringOutput) {
   EXPECT_THAT(split->toString(), testing::HasSubstr("rows=100"));
   EXPECT_THAT(split->toString(), testing::HasSubstr("level=1"));
   EXPECT_THAT(split->toString(), testing::HasSubstr("deletionFile=none"));
+  EXPECT_THAT(
+      split->toString(), testing::Not(testing::HasSubstr("beforeFiles")));
 }
 
 TEST_F(PaimonConnectorSplitTest, nullPartitionValue) {
@@ -253,6 +314,9 @@ TEST_F(PaimonConnectorSplitTest, nullPartitionValue) {
 }
 
 TEST_F(PaimonConnectorSplitTest, builder) {
+  PaimonDataFile beforeFile;
+  beforeFile.path = "s3://bucket/data-000.orc";
+  beforeFile.fileFormat = FileFormat::ORC;
   auto split =
       PaimonConnectorSplitBuilder(
           kConnectorId,
@@ -264,6 +328,7 @@ TEST_F(PaimonConnectorSplitTest, builder) {
           .partitionKey("country", std::nullopt)
           .tableBucketNumber(3)
           .isStreaming(true)
+          .beforeFiles({beforeFile})
           .build();
 
   EXPECT_EQ(split->snapshotId(), 5);
@@ -278,6 +343,9 @@ TEST_F(PaimonConnectorSplitTest, builder) {
   EXPECT_EQ(split->dataFiles()[1].fileFormat, FileFormat::ORC);
   EXPECT_EQ(split->dataFiles()[1].size, 2048);
   EXPECT_EQ(split->tableBucketNumber(), 3);
+  ASSERT_TRUE(split->beforeFiles().has_value());
+  ASSERT_EQ(split->beforeFiles()->size(), 1);
+  EXPECT_EQ(split->beforeFiles()->front().path, "s3://bucket/data-000.orc");
   EXPECT_EQ(split->partitionKeys().at("dt"), "2024-01-01");
   EXPECT_EQ(split->partitionKeys().at("country"), std::nullopt);
 }
@@ -295,6 +363,7 @@ TEST_F(PaimonConnectorSplitTest, builderDefaults) {
   EXPECT_EQ(split->tableBucketNumber(), std::nullopt);
   EXPECT_TRUE(split->partitionKeys().empty());
   EXPECT_FALSE(split->isStreaming());
+  EXPECT_FALSE(split->beforeFiles().has_value());
 }
 
 TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
@@ -338,6 +407,8 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   EXPECT_FALSE(deserialized->rawConvertible());
   EXPECT_TRUE(deserialized->isStreaming());
   EXPECT_EQ(deserialized->tableBucketNumber(), 7);
+  EXPECT_EQ(serialized.count("beforeFiles"), 0);
+  EXPECT_FALSE(deserialized->beforeFiles().has_value());
 
   ASSERT_EQ(deserialized->dataFiles().size(), 1);
   const auto& file = deserialized->dataFiles()[0];

@@ -79,15 +79,24 @@ RowTypePtr makeBufferRowType(const RowType& rowType) {
 
 // Returns the channels that the buffered rows of the table of 'handle' sort
 // by, as Paimon Java's SortBufferWriteBuffer sorts them: the key columns, the
-// sequence fields and _SEQUENCE_NUMBER.
+// sequence fields and _SEQUENCE_NUMBER. Leaves out the sequence fields that are
+// key or partition columns, whose values are the same in all rows of a key.
 std::vector<column_index_t> makeSortChannels(
     const PaimonInsertTableHandle& handle) {
   const auto& rowType = *handle.rowType();
   const auto& primaryKeyOptions =
       handle.writeOptions().primaryKeyOptions.value();
-  auto channels = columnChannels(rowType, primaryKeyOptions.keys);
+  const auto& keys = primaryKeyOptions.keys;
+  const auto& partitionKeys = handle.partitionKeys();
+  const auto contains = [](const std::vector<std::string>& names,
+                           const std::string& name) {
+    return std::find(names.begin(), names.end(), name) != names.end();
+  };
+  auto channels = columnChannels(rowType, keys);
   for (const auto& field : primaryKeyOptions.mergeOptions.sequenceFields) {
-    channels.emplace_back(rowType.getChildIdx(field));
+    if (!contains(keys, field) && !contains(partitionKeys, field)) {
+      channels.emplace_back(rowType.getChildIdx(field));
+    }
   }
   channels.emplace_back(rowType.size());
   return channels;
@@ -180,6 +189,7 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
         createChangelogFileWriterFn,
     GetFileBytesFn getChangelogFileBytesFn,
     exec::SpillStats* spillStats,
+    std::shared_ptr<BufferPool> bufferPool,
     std::optional<compact::InlineCompactor::Options> compactionOptions)
     : PaimonRecordWriter(
           std::move(handle),
@@ -198,9 +208,9 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       keyChannels_(
           columnChannels(*handle_->rowType(), primaryKeyOptions_.keys)),
       tableRowKindChannel_(
-          primaryKeyOptions_.rowKindField.has_value()
+          handle_->writeOptions().rowKindField.has_value()
               ? std::optional<column_index_t>(handle_->rowType()->getChildIdx(
-                    *primaryKeyOptions_.rowKindField))
+                    *handle_->writeOptions().rowKindField))
               : std::nullopt),
       engineRowKindChannel_(
           handle_->rowKindColumn().has_value()
@@ -216,6 +226,7 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       createChangelogFileWriterFn_(std::move(createChangelogFileWriterFn)),
       getChangelogFileBytesFn_(std::move(getChangelogFileBytesFn)),
       spillStats_(spillStats),
+      bufferPool_(postpone_ ? nullptr : std::move(bufferPool)),
       mergeFunction_(makeMergeFunction(
           primaryKeyOptions_.mergeOptions,
           bufferType_,
@@ -255,12 +266,91 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       sortPool_->parent()->reclaimer() != nullptr) {
     sortPool_->setReclaimer(MemoryReclaimer::create(this));
   }
+  if (!postpone_) {
+    VELOX_CHECK_NOT_NULL(bufferPool_);
+    bufferPool_->add(this);
+  }
   setState(State::kRunning);
 }
 
 PaimonMergeTreeWriter::~PaimonMergeTreeWriter() {
+  // A write that failed to merge the rows of a key left batches of the buffer
+  // in 'keyRows_'.
+  keyRows_.clear();
+  output_.reset();
+  if (bufferPool_ != nullptr) {
+    bufferPool_->remove(this);
+  }
   sortBuffer_.reset();
   sortPool_->release();
+}
+
+void PaimonMergeTreeWriter::BufferPool::add(PaimonMergeTreeWriter* writer) {
+  writers_.push_back(writer);
+}
+
+void PaimonMergeTreeWriter::BufferPool::remove(PaimonMergeTreeWriter* writer) {
+  std::erase(writers_, writer);
+}
+
+void PaimonMergeTreeWriter::BufferPool::reserve(PaimonMergeTreeWriter* writer) {
+  const auto usedBytes = [&]() {
+    uint64_t bytes{0};
+    for (const auto* other : writers_) {
+      bytes += other->bufferedBytes();
+    }
+    return bytes;
+  };
+  if (usedBytes() < static_cast<uint64_t>(capacity_)) {
+    return;
+  }
+  // Paimon Java preempts the writer with the most buffered rows each time the
+  // pool runs out of memory, but never the writer that asks for memory.
+  std::vector<PaimonMergeTreeWriter*> others;
+  for (auto* other : writers_) {
+    if (other != writer) {
+      others.push_back(other);
+    }
+  }
+  std::stable_sort(
+      others.begin(), others.end(), [](const auto* lhs, const auto* rhs) {
+        return lhs->bufferedBytes() > rhs->bufferedBytes();
+      });
+  for (auto* other : others) {
+    if (usedBytes() < static_cast<uint64_t>(capacity_) ||
+        other->bufferedBytes() == 0) {
+      break;
+    }
+    other->freeBufferMemory();
+  }
+  if (usedBytes() >= static_cast<uint64_t>(capacity_)) {
+    writer->freeBufferMemory();
+  }
+}
+
+uint64_t PaimonMergeTreeWriter::bufferedBytes() const {
+  return sortPool_->usedBytes();
+}
+
+void PaimonMergeTreeWriter::freeBufferMemory() {
+  if (sortBuffer_ == nullptr) {
+    return;
+  }
+  // Writes of the rows of another writer happen within a write of the writer
+  // that buffers, whose memory the arbitrator may not reclaim meanwhile, and
+  // nor this writer's.
+  memory::NonReclaimableSectionGuard guard(nonReclaimableSection_);
+  // Spills without waiting for memory reclaim, as Paimon Java's writers do. The
+  // spilled rows still merge with later rows of their keys, while rows in data
+  // files merge only in compactions and reads.
+  if (spillConfig_ != nullptr &&
+      spilledBytes() <
+          static_cast<uint64_t>(primaryKeyOptions_.writeBufferMaxDiskSize)) {
+    spillBuffer();
+    return;
+  }
+  writeBuffer();
+  compact();
 }
 
 void PaimonMergeTreeWriter::write(const VectorPtr& data) {
@@ -327,9 +417,9 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
 
   // Paimon Java drops the rows that the table ignores before they take
   // sequence numbers.
-  const bool ignoreDelete = primaryKeyOptions_.mergeOptions.ignoreDelete;
+  const bool ignoreDelete = handle_->writeOptions().ignoreDelete;
   const bool ignoreUpdateBefore =
-      ignoreDelete || primaryKeyOptions_.ignoreUpdateBefore;
+      ignoreDelete || handle_->writeOptions().ignoreUpdateBefore;
   vector_size_t numKeptRows{numRows};
   if (ignoreUpdateBefore) {
     const auto numBytes = numRows * sizeof(vector_size_t);
@@ -386,27 +476,20 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
     return;
   }
   ensureSortBuffer().addInput(std::move(rows));
-  if (sortPool_->usedBytes() < primaryKeyOptions_.writeBufferSize) {
-    return;
-  }
-  // Spills a full buffer without waiting for memory reclaim, as Paimon Java's
-  // writers do. The spilled rows still merge with later rows of their keys,
-  // while rows in data files merge only in compactions and reads.
-  if (spillConfig_ != nullptr &&
-      spilledBytes() <
-          static_cast<uint64_t>(primaryKeyOptions_.writeBufferMaxDiskSize)) {
-    spillBuffer();
-    return;
-  }
-  writeBuffer();
-  compact();
+  bufferPool_->reserve(this);
 }
 
 exec::ExternalSorter& PaimonMergeTreeWriter::ensureSortBuffer() {
   if (sortBuffer_ == nullptr) {
-    const std::vector<CompareFlags> compareFlags(
+    // Nulls come first in either order, as in Paimon Java.
+    std::vector<CompareFlags> compareFlags(
         sortChannels_.size(),
         CompareFlags{.nullsFirst = true, .ascending = true});
+    // The sequence fields are between the key columns and _SEQUENCE_NUMBER.
+    for (auto i = keyChannels_.size(); i + 1 < sortChannels_.size(); ++i) {
+      compareFlags[i].ascending =
+          primaryKeyOptions_.mergeOptions.sequenceFieldsAscending;
+    }
     sortBuffer_ = std::make_unique<exec::ExternalSorter>(
         bufferType_,
         sortChannels_,

@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace facebook::velox::connector::paimon {
@@ -339,6 +340,16 @@ class PaimonTableOptions {
   /// rewrites.
   static constexpr const char* kCompactionMinFileNum =
       "compaction.min.file-num";
+
+  /// Number of commits after which writes compact all files of a bucket.
+  static constexpr const char* kFullCompactionDeltaCommits =
+      "full-compaction.delta-commits";
+
+  /// Returns the kIgnoreDelete option of 'options', or the first of its
+  /// fallback names that is set, as Paimon Java's CoreOptions.ignoreDelete()
+  /// does. Returns false if none is set.
+  static bool ignoreDelete(
+      const std::unordered_map<std::string, std::string>& options);
 
   /// Returns the name of the option that sets the aggregate function of
   /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.

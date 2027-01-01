@@ -24,7 +24,8 @@ planned the splits of each table and read them. Each case directory holds:
 - `stream_splits.json`, `stream_expected.json` and `stream_audit_log.json`,
   for the `_stream` cases: the splits that a streaming scan from the first
   snapshot planned, which read the changes of each snapshot without merging
-  them, and the rows that Paimon Java read from them, as above.
+  them, or for an overwrite read the files that it deletes and adds as an
+  incremental split, and the rows that Paimon Java read from them, as above.
 - `data/` and `index/`: the data, changelog and deletion-vector index files the
   splits reference.
 

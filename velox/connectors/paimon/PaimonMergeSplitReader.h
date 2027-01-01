@@ -34,12 +34,15 @@ namespace facebook::velox::connector::paimon {
 /// nothing, unless the scan reads rowkind or _SEQUENCE_NUMBER, as Paimon Java's
 /// audit_log table keeps such rows. Rows deleted by a deletion vector take no
 /// part, as Paimon Java applies the deletion vector of each file before it
-/// merges. The picked rows of each file form its row selection. The files with
-/// a picked row are then read one by one as for raw splits, with the rows
-/// outside the selection deleted, so every filter of the scan, sampling and
-/// lazy loading see merged rows only. The reads that merge the keys also apply
-/// the filters that read only primary keys that are not partition columns,
-/// which keep every row of a key or none.
+/// merges. The files of each snapshot of an incremental split merge on their
+/// own, with the DELETE and UPDATE_BEFORE rows that the merges pick dropped,
+/// and the rows of beforeFiles read as DELETE rows, as Paimon Java's
+/// IncrementalChangelogReadProvider returns them. The picked rows of each file
+/// form its row selection. The files with a picked row are then read one by one
+/// as for raw splits, with the rows outside the selection deleted, so every
+/// filter of the scan, sampling and lazy loading see merged rows only. The
+/// reads that merge the keys also apply the filters that read only primary keys
+/// that are not partition columns, which keep every row of a key or none.
 ///
 /// Supports the deduplicate and first-row merge engines.
 class PaimonMergeSplitReader : public PaimonSplitReader {

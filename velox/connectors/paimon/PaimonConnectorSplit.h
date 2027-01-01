@@ -53,6 +53,20 @@ namespace facebook::velox::connector::paimon {
 // of the changes that the scan reads. A read returns all of them, without
 // merging the rows of a key or dropping DELETE and UPDATE_BEFORE rows, and the
 // rowkind column tells their kinds. Only streaming splits hold changelog files.
+//
+// beforeFiles marks an incremental split, which reads what changed in a bucket
+// between two snapshots. It lists the files that only the older snapshot has,
+// and dataFiles those that only the newer snapshot has. A streaming scan plans
+// one for an overwrite, which deletes beforeFiles and adds dataFiles. A batch
+// scan plans one to compare any two snapshots.
+//
+// Like Paimon Java, a read of an incremental split of a primary-key table
+// merges the files of each snapshot on their own, and drops the DELETE and
+// UPDATE_BEFORE rows that the merges pick. A streaming split returns the merged
+// rows of beforeFiles as DELETE rows, and then the merged rows of dataFiles. It
+// does not compare them, so a key whose row did not change returns both. A read
+// of an incremental split of an append-only table returns the rows of dataFiles
+// and ignores beforeFiles. Incremental splits ignore rawConvertible.
 
 enum class PaimonTableType {
   kAppendOnly,
@@ -94,8 +108,9 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
   /// @param connectorId Connector identifier.
   /// @param snapshotId Snapshot ID associated with the planner-selected files.
   /// @param tableType Whether this is an append-only or primary-key table.
-  /// @param dataFiles Non-empty collection of files in this logical split,
-  ///        each with its format.
+  /// @param dataFiles Files in this logical split, each with its format. For an
+  ///        incremental split, the files that only the newer snapshot has. Only
+  ///        incremental splits may have none.
   /// @param partitionKeys Partition key-value pairs. Keys map to partition
   ///        column names; values are nullopt for null partitions.
   /// @param tableBucketNumber Optional bucket identifier for this split.
@@ -103,6 +118,11 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
   ///        can be read directly without logical merging.
   /// @param isStreaming Whether a streaming scan planned this split, whose rows
   ///        a read returns unmerged, as Paimon Java's MergeFileSplitRead does.
+  /// @param beforeFiles Set only for an incremental split, which reads what
+  ///        changed in a bucket between two snapshots: the files that only the
+  ///        older snapshot has. For example, an overwrite that replaces files A
+  ///        and B with C gives beforeFiles [A, B] and dataFiles [C]. One of the
+  ///        two may be empty, but not both.
   PaimonConnectorSplit(
       const std::string& connectorId,
       int64_t snapshotId,
@@ -111,7 +131,8 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
       std::unordered_map<std::string, std::optional<std::string>> partitionKeys,
       std::optional<int32_t> tableBucketNumber,
       bool rawConvertible = true,
-      bool isStreaming = false);
+      bool isStreaming = false,
+      std::optional<std::vector<PaimonDataFile>> beforeFiles = std::nullopt);
 
   int64_t snapshotId() const {
     return snapshotId_;
@@ -142,6 +163,12 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
     return isStreaming_;
   }
 
+  /// Files that only the older snapshot of an incremental split has, unset for
+  /// other splits.
+  const std::optional<std::vector<PaimonDataFile>>& beforeFiles() const {
+    return beforeFiles_;
+  }
+
   std::string toString() const override;
 
   folly::dynamic serialize() const override;
@@ -160,6 +187,7 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
   const std::optional<int32_t> tableBucketNumber_;
   const bool rawConvertible_;
   const bool isStreaming_;
+  const std::optional<std::vector<PaimonDataFile>> beforeFiles_;
 };
 
 /// Builder for PaimonConnectorSplit construction.
@@ -189,6 +217,9 @@ class PaimonConnectorSplitBuilder {
 
   PaimonConnectorSplitBuilder& isStreaming(bool value);
 
+  /// Makes the split an incremental split with 'files' as its beforeFiles.
+  PaimonConnectorSplitBuilder& beforeFiles(std::vector<PaimonDataFile> files);
+
   std::shared_ptr<PaimonConnectorSplit> build();
 
  private:
@@ -200,6 +231,7 @@ class PaimonConnectorSplitBuilder {
   std::optional<int32_t> tableBucketNumber_;
   bool rawConvertible_{true};
   bool isStreaming_{false};
+  std::optional<std::vector<PaimonDataFile>> beforeFiles_;
 };
 
 } // namespace facebook::velox::connector::paimon

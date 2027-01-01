@@ -345,7 +345,9 @@ bool isWriteOnly(const Options& options) {
 // 'options'. Leaves checks of the settings to the writes that compact, as
 // Paimon Java does.
 PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction
-parseCompaction(const Options& options) {
+parseCompaction(
+    const Options& options,
+    PaimonChangelogProducer changelogProducer) {
   const auto intOption = [&](const std::string& key, int32_t defaultValue) {
     const auto* value = findOption(options, key);
     return value == nullptr ? defaultValue
@@ -391,6 +393,11 @@ parseCompaction(const Options& options) {
       memorySizeOption(PaimonTableOptions::kCompactionIncrementalSizeThreshold);
   compaction.forceRewriteAllFiles = booleanOption(
       options, PaimonTableOptions::kCompactionForceRewriteAllFiles, false);
+  // Paimon Java's Flink sink takes a 'full-compaction.delta-commits' of 0 as
+  // 1, though the option asks for more than 0.
+  compaction.fullCompactionOnCommit =
+      intOption(PaimonTableOptions::kFullCompactionDeltaCommits, -1) >= 0 ||
+      changelogProducer == PaimonChangelogProducer::kFullCompaction;
   compaction.keepDeletes =
       booleanOption(options, PaimonTableOptions::kChainTableEnabled, false);
   return compaction;
@@ -406,6 +413,16 @@ PaimonInsertTableHandle::WriteOptions::AppendCompaction parseAppendCompaction(
           findOption(options, PaimonTableOptions::kCompactionMinFileNum)) {
     compaction.minFileNum = PaimonTableOptions::parseInteger(
         PaimonTableOptions::kCompactionMinFileNum, *value);
+  }
+  compaction.forceRewriteAllFiles = booleanOption(
+      options, PaimonTableOptions::kCompactionForceRewriteAllFiles, false);
+  // Paimon Java's Flink sink takes a 'full-compaction.delta-commits' of 0 as
+  // 1, though the option asks for more than 0.
+  if (const auto* value = findOption(
+          options, PaimonTableOptions::kFullCompactionDeltaCommits)) {
+    compaction.fullCompactionOnCommit =
+        PaimonTableOptions::parseInteger(
+            PaimonTableOptions::kFullCompactionDeltaCommits, *value) >= 0;
   }
   return compaction;
 }
@@ -475,21 +492,6 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
       options,
       PaimonTableOptions::kChangelogFilePrefix,
       kDefaultChangelogFilePrefix);
-  if (const auto* fieldOpts =
-          findOption(options, PaimonTableOptions::kRowKindField)) {
-    VELOX_USER_CHECK(
-        rowType->containsChild(*fieldOpts),
-        "Paimon table option 'rowkind.field' must name a column: {}",
-        *fieldOpts);
-    VELOX_USER_CHECK_EQ(
-        rowType->findChild(*fieldOpts)->kind(),
-        TypeKind::VARCHAR,
-        "Paimon table option 'rowkind.field' must name a VARCHAR column: {}",
-        *fieldOpts);
-    primaryKeyOptions.rowKindField = *fieldOpts;
-  }
-  primaryKeyOptions.ignoreUpdateBefore =
-      booleanOption(options, PaimonTableOptions::kIgnoreUpdateBefore, false);
   primaryKeyOptions.thinMode =
       booleanOption(options, PaimonTableOptions::kDataFileThinMode, false);
   if (const auto* sizeOpts =
@@ -505,7 +507,8 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
         PaimonTableOptions::parseMemorySize(
             PaimonTableOptions::kWriteBufferSpillMaxDiskSize, *size);
   }
-  primaryKeyOptions.compaction = parseCompaction(options);
+  primaryKeyOptions.compaction =
+      parseCompaction(options, primaryKeyOptions.changelogProducer);
   return primaryKeyOptions;
 }
 
@@ -908,12 +911,23 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   if (primaryKeyTable) {
     writeOptions.primaryKeyOptions =
         parsePrimaryKeyOptions(rowType, partitionKeys, primaryKeys, options);
-  } else if (
-      findOption(options, PaimonTableOptions::kRowKindField) != nullptr) {
-    VELOX_NYI(
-        "Paimon writes to append-only tables do not support the "
-        "'rowkind.field' table option yet");
   }
+  if (const auto* fieldOpts =
+          findOption(options, PaimonTableOptions::kRowKindField)) {
+    VELOX_USER_CHECK(
+        rowType->containsChild(*fieldOpts),
+        "Paimon table option 'rowkind.field' must name a column: {}",
+        *fieldOpts);
+    VELOX_USER_CHECK_EQ(
+        rowType->findChild(*fieldOpts)->kind(),
+        TypeKind::VARCHAR,
+        "Paimon table option 'rowkind.field' must name a VARCHAR column: {}",
+        *fieldOpts);
+    writeOptions.rowKindField = *fieldOpts;
+  }
+  writeOptions.ignoreDelete = PaimonTableOptions::ignoreDelete(options);
+  writeOptions.ignoreUpdateBefore =
+      booleanOption(options, PaimonTableOptions::kIgnoreUpdateBefore, false);
 
   if (const auto* bucket = findOption(options, PaimonTableOptions::kBucket)) {
     writeOptions.numBuckets =
@@ -1149,11 +1163,6 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
   }
   PaimonTableHandle::Schema::check(schemas_, schemaId_, *rowType_, fieldIds_);
   if (rowKindColumn_.has_value()) {
-    if (!writeOptions_.primaryKeyOptions.has_value()) {
-      VELOX_NYI(
-          "Paimon writes to append-only tables do not support a row kind "
-          "column yet");
-    }
     VELOX_USER_CHECK(
         !rowKindColumn_->empty(),
         "Paimon row kind column name must not be empty");

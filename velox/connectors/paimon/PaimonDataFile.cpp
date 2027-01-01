@@ -15,8 +15,6 @@
  */
 #include "velox/connectors/paimon/PaimonDataFile.h"
 
-#include <vector>
-
 #include <fmt/format.h>
 #include <glog/logging.h>
 
@@ -33,7 +31,8 @@ std::string bucketFilePath(
 std::string dataFilePath(
     std::string_view bucketDirectory,
     const PaimonCommitMessage::DataFile& file) {
-  return bucketFilePath(bucketDirectory, file.fileName);
+  return file.externalPath.value_or(
+      bucketFilePath(bucketDirectory, file.fileName));
 }
 
 PaimonDataFile toPaimonDataFile(
@@ -42,8 +41,10 @@ PaimonDataFile toPaimonDataFile(
   const auto& name = file.fileName;
   PaimonDataFile dataFile;
   dataFile.path = std::move(path);
-  dataFile.fileFormat =
-      dwio::common::toFileFormat(name.substr(name.rfind('.') + 1));
+  // A name without an extension names no format, even if the name is one.
+  if (const auto dot = name.rfind('.'); dot != std::string::npos) {
+    dataFile.fileFormat = dwio::common::toFileFormat(name.substr(dot + 1));
+  }
   VELOX_USER_CHECK_NE(
       dataFile.fileFormat,
       dwio::common::FileFormat::UNKNOWN,
@@ -63,22 +64,26 @@ PaimonDataFile toPaimonDataFile(
   return dataFile;
 }
 
+void deleteQuietly(
+    const std::string& path,
+    filesystems::FileSystem& fileSystem) {
+  try {
+    fileSystem.remove(path);
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "Failed to delete Paimon file " << path << ": " << e.what();
+  }
+}
+
 void deleteDataFile(
     const std::string& path,
     const PaimonCommitMessage::DataFile& file,
     filesystems::FileSystem& fileSystem) {
-  const auto directory = std::string_view(path).substr(0, path.rfind('/'));
-  std::vector<std::string> paths{path};
+  // The directory of 'path' with the slash after it, or an empty string if
+  // 'path' has no slash.
+  const auto directory = path.substr(0, path.rfind('/') + 1);
+  deleteQuietly(path, fileSystem);
   for (const auto& extraFile : file.extraFiles) {
-    paths.emplace_back(bucketFilePath(directory, extraFile));
-  }
-  for (const auto& filePath : paths) {
-    try {
-      fileSystem.remove(filePath);
-    } catch (const std::exception& e) {
-      LOG(WARNING) << "Failed to delete Paimon data file " << filePath << ": "
-                   << e.what();
-    }
+    deleteQuietly(directory + extraFile, fileSystem);
   }
 }
 

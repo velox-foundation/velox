@@ -38,9 +38,13 @@ namespace facebook::velox::connector::paimon {
 /// DELETE or UPDATE_BEFORE is dropped, as Paimon Java's DropDeleteReader does,
 /// unless the scan reads rowkind or _SEQUENCE_NUMBER, as Paimon Java's
 /// audit_log table keeps such rows. Rows deleted by a deletion vector take no
-/// part. The reads apply the filters that read only primary keys that are not
-/// partition columns, as PaimonMergeSplitReader's merge reads do. The merged
-/// rows then take every filter, sampling and partition values of the scan.
+/// part. The rows of each snapshot of an incremental split merge on their own,
+/// with the DELETE and UPDATE_BEFORE rows that the merges return dropped, and
+/// the merged row of beforeFiles returns as a DELETE row, as Paimon Java's
+/// IncrementalChangelogReadProvider returns it. The reads apply the filters
+/// that read only primary keys that are not partition columns, as
+/// PaimonMergeSplitReader's merge reads do. The merged rows then take every
+/// filter, sampling and partition values of the scan.
 class PaimonFieldMergeSplitReader : public PaimonSplitReader {
  public:
   /// @param timestampPrecision Precision of the TIMESTAMP values that the
@@ -62,10 +66,10 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
       const std::shared_ptr<common::ScanSpec>& scanSpec,
       std::optional<TimestampPrecision> timestampPrecision);
 
-  /// Merges up to 'size' keys and returns their rows that pass the filters in
-  /// 'output'. Returns the number of file rows the reads scanned: those merged
-  /// and those the reads dropped by filters or deletion vectors. Returns 0
-  /// only at the end of the split.
+  /// Merges keys into up to 'size' rows and returns the rows that pass the
+  /// filters in 'output'. Returns the number of file rows the reads scanned:
+  /// those merged and those the reads dropped by filters or deletion vectors.
+  /// Returns 0 only at the end of the split.
   uint64_t next(uint64_t size, VectorPtr& output) override;
 
  private:
@@ -76,8 +80,10 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
     vector_size_t row;
     int32_t level;
     PaimonRowKind kind;
-    // Index of the data file of the row among the data files of the split.
+    // Index of the data file of the row among files().
     size_t fileIndex;
+    // Whether the row comes from one of the beforeFiles of the split.
+    bool beforeFile;
   };
 
   // Sets the partition values of the scan and opens the file streams, which
@@ -89,18 +95,34 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // previous call unless something still refers to its columns.
   RowVector* ensureMergeVector(vector_size_t numRows);
 
-  // Writes the row of the current key, if any, to row numOutputRows_ of
-  // 'output', and clears the rows of the key.
+  // Writes the rows of the current key, if any, from row numOutputRows_ of
+  // 'output' on, and clears the rows of the key. 'output' must have room for a
+  // row. A key of an incremental split may return a row of beforeFiles and one
+  // of dataFiles, so if the first fills 'output', only the rows of dataFiles
+  // stay, for the next call.
   void finishKey(RowVector& output);
 
-  // Returns the row of the current key that the deduplicate or first-row merge
+  // Merges the rows [first, last) of the current key and writes the merged
+  // row to row numOutputRows_ of 'output', unless it is a DELETE or
+  // UPDATE_BEFORE row and 'keepDeletes' is false. 'deleteRow' makes the
+  // written row a DELETE row.
+  void mergeKeyRows(
+      std::vector<KeyRow>::const_iterator first,
+      std::vector<KeyRow>::const_iterator last,
+      bool keepDeletes,
+      bool deleteRow,
+      RowVector& output);
+
+  // Returns the row of [first, last) that the deduplicate or first-row merge
   // engine keeps, as Paimon Java's DeduplicateMergeFunction and
   // FirstRowMergeFunction do, or nullptr if it keeps none.
-  const KeyRow* pickRow() const;
+  const KeyRow* pickRow(
+      std::vector<KeyRow>::const_iterator first,
+      std::vector<KeyRow>::const_iterator last) const;
 
-  // Returns the only row above level 0 of the current key that a merge of a
-  // table with lookup compaction takes: the first row of the lowest such level.
-  // Returns nullptr if the key has no row above level 0.
+  // Returns the only row above level 0 of [first, last), rows of a key, that a
+  // merge of a table with lookup compaction takes: the first row of the lowest
+  // such level. Returns nullptr if no row is above level 0.
   //
   // Level 0 is the newest level. It holds the files that writes flush, whose
   // rows have not merged with the older rows of their keys yet, so a merge
@@ -109,11 +131,18 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // and merge it in. The row of the lowest level above 0 thus already includes
   // those of the higher levels, and a merge skips them, as Paimon Java's
   // LookupMergeFunction does.
-  const KeyRow* pickHighLevelRow() const;
+  static const KeyRow* pickHighLevelRow(
+      std::vector<KeyRow>::const_iterator first,
+      std::vector<KeyRow>::const_iterator last);
 
-  // Copies row 'row' of 'batch' to row numOutputRows_ of 'output'. Copies of
-  // consecutive rows of a batch run together in flushCopies().
-  void copyRow(const RowVectorPtr& batch, vector_size_t row, RowVector& output);
+  // Copies row 'row' of 'batch' to row numOutputRows_ of 'output', as a DELETE
+  // row if 'deleteRow' is true. Copies of consecutive rows of a batch run
+  // together in flushCopies().
+  void copyRow(
+      const RowVectorPtr& batch,
+      vector_size_t row,
+      bool deleteRow,
+      RowVector& output);
 
   // Runs the pending copies of copyRow().
   void flushCopies(RowVector& output);
@@ -139,7 +168,7 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // Streams of 'merge_', which owns them.
   std::vector<const PaimonMergeStream*> streams_;
   // Number of file rows that the streams had consumed at the end of the last
-  // next().
+  // next(), without those that 'keyRows_' kept for the next one.
   uint64_t numConsumedRows_{0};
   bool atEnd_{false};
 
@@ -150,6 +179,8 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // Batch and ranges of the pending copies of copyRow().
   RowVectorPtr copySource_;
   std::vector<BaseVector::CopyRange> copyRanges_;
+  // Output rows of the pending copies that are DELETE rows.
+  std::vector<vector_size_t> copiedDeleteRows_;
 };
 
 } // namespace facebook::velox::connector::paimon

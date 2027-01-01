@@ -71,10 +71,12 @@ class PaimonFileReader : public connector::FileSplitReader {
   /// the readers the types in which they read its columns, and plans the casts
   /// of the columns whose types readers do not convert. Also plans the cast of
   /// rowkind, which a primary-key file stores as its TINYINT _VALUE_KIND
-  /// column. Call it before the file opens.
+  /// column, unless 'constantRowKind' is true, for a file whose rowkind reads
+  /// as a constant. Call it before the file opens.
   void prepareFileColumns(
       const PaimonTableHandle& table,
-      const PaimonDataFile& dataFile);
+      const PaimonDataFile& dataFile,
+      bool constantRowKind);
 
   /// Opens the file of the split as FileSplitReader::prepareSplit() does, and
   /// reads as null the rows that Paimon Java reads as null in it.
@@ -230,6 +232,20 @@ class PaimonSplitReader : public PaimonFileReader {
     return currentFileIndex_;
   }
 
+  // Returns the files that the reader reads, in order. For an incremental
+  // split of a primary-key table, these are beforeFiles and then dataFiles of
+  // the split. For other splits, these are dataFiles, as Paimon Java's
+  // RawFileSplitRead ignores the beforeFiles of an append-only table.
+  const std::vector<PaimonDataFile>& files() const {
+    return files_;
+  }
+
+  // Returns the number of beforeFiles at the start of files(), whose rows read
+  // as DELETE rows.
+  size_t numBeforeFiles() const {
+    return numBeforeFiles_;
+  }
+
   // Returns the row selection of the current file, a bitmap with one bit per
   // row the metadata of the file counts, set for the rows to return. A file
   // with a row selection gets no deletion vector reader, so the selection must
@@ -303,8 +319,14 @@ class PaimonSplitReader : public PaimonFileReader {
 
   const std::shared_ptr<const PaimonConnectorSplit> paimonSplit_;
 
-  // FileConnectorSplits built from paimonSplit_->dataFiles(), one per file.
-  // Used to switch the base reader between files during iteration.
+  // Value of files().
+  const std::vector<PaimonDataFile> files_;
+
+  // Value of numBeforeFiles(). files_ holds dataFiles after beforeFiles.
+  const size_t numBeforeFiles_;
+
+  // FileConnectorSplits built from files_, one per file. Used to switch the
+  // base reader between files during iteration.
   std::vector<std::shared_ptr<connector::FileConnectorSplit>> fileSplits_;
 
   // Index of the current file, or the next file to prepare between readers.

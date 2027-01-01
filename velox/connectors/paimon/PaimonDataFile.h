@@ -31,7 +31,8 @@ std::string bucketFilePath(
     std::string_view fileName);
 
 /// Returns the path of 'file', a data file of the bucket in 'bucketDirectory',
-/// as Paimon Java's DataFilePathFactory.toPath() does.
+/// as Paimon Java's DataFilePathFactory.toPath() does. A file outside the
+/// table directory names its own path.
 std::string dataFilePath(
     std::string_view bucketDirectory,
     const PaimonCommitMessage::DataFile& file);
@@ -43,12 +44,18 @@ PaimonDataFile toPaimonDataFile(
     const PaimonCommitMessage::DataFile& file,
     std::string path);
 
+/// Deletes the file 'path' of 'fileSystem', which no commit lists. Logs a
+/// failure, as Paimon Java's FileIO.deleteQuietly() does: such a file is only
+/// an orphan.
+void deleteQuietly(
+    const std::string& path,
+    filesystems::FileSystem& fileSystem);
+
 /// Deletes 'file', a data file at 'path' that no commit lists, and its extra
-/// files, which are next to it. 'fileSystem' is the file system of 'path'.
-/// Deletes one file at a time, as file systems have no batch delete. Logs
-/// failures, as Paimon Java's FileIO.deleteQuietly() does: such a file is only
-/// an orphan. Paimon Java's KeyValueFileWriterFactory.deleteFile() leaves the
-/// extra files behind as orphans.
+/// files, which are next to it, with deleteQuietly(). 'fileSystem' is the file
+/// system of 'path'. Deletes one file at a time, as file systems have no batch
+/// delete. Paimon Java 1.4.1 leaves the extra files behind as orphans, and
+/// newer versions delete them too.
 void deleteDataFile(
     const std::string& path,
     const PaimonCommitMessage::DataFile& file,

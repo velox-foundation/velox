@@ -42,13 +42,14 @@ class MergeFunction {
  public:
   MergeFunction(
       const std::vector<PaimonDataFile>& dataFiles,
+      bool keepDeletes,
       const PaimonTableHandle::MergeOptions& options)
       : dataFiles_(dataFiles),
         firstRow_(options.mergeEngine == PaimonMergeEngine::kFirstRow),
         ignoreDelete_(options.ignoreDelete),
         // Paimon Java does not wrap the first-row merge function.
         lookup_(options.needLookup && !firstRow_),
-        keepDeletes_(options.keepDeletes) {}
+        keepDeletes_(keepDeletes) {}
 
   void add(const PaimonMergeStream& stream) {
     ++numRows_;
@@ -226,7 +227,7 @@ bool PaimonMergeSplitReader::skipsCurrentFile() const {
 }
 
 void PaimonMergeSplitReader::mergeKeys(uint64_t batchSize) {
-  const auto& dataFiles = paimonSplit_->dataFiles();
+  const auto& dataFiles = files();
   // Picking whole rows needs only the merge columns.
   auto streams = openMergeStreams(
       *paimonTableHandle_,
@@ -242,23 +243,32 @@ void PaimonMergeSplitReader::mergeKeys(uint64_t batchSize) {
   }
 
   TreeOfLosers<PaimonMergeStream> merge(std::move(streams));
-  MergeFunction mergeFunction(dataFiles, paimonTableHandle_->mergeOptions());
+  // Like Paimon Java, a read merges the files of each snapshot of an
+  // incremental split on their own, and drops the DELETE and UPDATE_BEFORE rows
+  // that the merges pick. beforeFiles come first.
+  const bool incremental = paimonSplit_->beforeFiles().has_value();
+  const auto& options = paimonTableHandle_->mergeOptions();
+  MergeFunction beforeMergeFunction(dataFiles, /*keepDeletes=*/false, options);
+  MergeFunction mergeFunction(
+      dataFiles, /*keepDeletes=*/!incremental && keepDeletes(), options);
   const auto finishKey = [&]() {
-    const auto picked = mergeFunction.finish();
-    if (!picked.has_value()) {
-      return;
+    for (auto* function : {&beforeMergeFunction, &mergeFunction}) {
+      const auto picked = function->finish();
+      if (!picked.has_value()) {
+        continue;
+      }
+      auto& rowSelection = rowSelections[picked->fileIndex];
+      if (rowSelection == nullptr) {
+        // A bit per row the metadata of the file counts, which the merge read
+        // of the file checked if its reader counts rows.
+        rowSelection = AlignedBuffer::allocate<uint64_t>(
+            std::max<uint64_t>(
+                bits::nwords(dataFiles[picked->fileIndex].rowCount), 1),
+            pool_,
+            0);
+      }
+      bits::setBit(rowSelection->asMutable<uint64_t>(), picked->row);
     }
-    auto& rowSelection = rowSelections[picked->fileIndex];
-    if (rowSelection == nullptr) {
-      // A bit per row the metadata of the file counts, which the merge read
-      // of the file checked if its reader counts rows.
-      rowSelection = AlignedBuffer::allocate<uint64_t>(
-          std::max<uint64_t>(
-              bits::nwords(dataFiles[picked->fileIndex].rowCount), 1),
-          pool_,
-          0);
-    }
-    bits::setBit(rowSelection->asMutable<uint64_t>(), picked->row);
   };
   // First row of the current key. Holding its batch keeps the row readable
   // after its stream moves on.
@@ -270,7 +280,10 @@ void PaimonMergeSplitReader::mergeKeys(uint64_t batchSize) {
       keyBatch = stream->batch();
       keyRow = stream->row();
     }
-    mergeFunction.add(*stream);
+    auto& function = stream->fileIndex() < numBeforeFiles()
+        ? beforeMergeFunction
+        : mergeFunction;
+    function.add(*stream);
     stream->pop();
   }
   finishKey();

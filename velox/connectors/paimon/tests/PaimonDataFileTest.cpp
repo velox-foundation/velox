@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -34,6 +35,11 @@ TEST(PaimonDataFileTest, path) {
   EXPECT_EQ(
       dataFilePath("/table/bucket-0", file),
       "/table/bucket-0/data-1-0.parquet");
+
+  file.externalPath = "s3://other/bucket-0/data-1-0.parquet";
+  EXPECT_EQ(
+      dataFilePath("/table/bucket-0", file),
+      "s3://other/bucket-0/data-1-0.parquet");
 }
 
 TEST(PaimonDataFileTest, toPaimonDataFile) {
@@ -75,6 +81,12 @@ TEST(PaimonDataFileTest, toPaimonDataFile) {
   VELOX_ASSERT_USER_THROW(
       toPaimonDataFile(file, "/bucket-0/file"),
       "Unknown Paimon data file format: data-1-0.unknown");
+
+  // The format is the extension of the name, not the whole name.
+  file.fileName = "parquet";
+  VELOX_ASSERT_USER_THROW(
+      toPaimonDataFile(file, "/bucket-0/file"),
+      "Unknown Paimon data file format: parquet");
 }
 
 TEST(PaimonDataFileTest, deleteDataFile) {
@@ -104,6 +116,18 @@ TEST(PaimonDataFileTest, deleteDataFile) {
   // A failure to delete one of the files does not throw, or keep the others.
   addFile(file.extraFiles[0]);
   deleteDataFile(path, file, *fileSystem);
+  EXPECT_FALSE(exists(file.extraFiles[0]));
+
+  // The extra files of a path without a directory are in no directory either.
+  const auto workingDirectory = std::filesystem::current_path();
+  SCOPE_EXIT {
+    std::filesystem::current_path(workingDirectory);
+  };
+  std::filesystem::current_path(bucketDirectory);
+  addFile(file.fileName);
+  addFile(file.extraFiles[0]);
+  deleteDataFile(file.fileName, file, *fileSystem);
+  EXPECT_FALSE(exists(file.fileName));
   EXPECT_FALSE(exists(file.extraFiles[0]));
 }
 

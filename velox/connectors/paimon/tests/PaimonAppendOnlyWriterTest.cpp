@@ -145,7 +145,9 @@ class PaimonAppendOnlyWriterTest : public PaimonMergeReaderTestBase {
   std::unique_ptr<PaimonAppendOnlyWriter> makeWriter(
       std::unordered_map<std::string, std::string> options,
       int64_t firstSequenceNumber,
-      std::optional<std::vector<DataFile>> existingFiles) {
+      std::optional<std::vector<DataFile>> existingFiles,
+      memory::MemoryPool* reclaimablePool = nullptr,
+      tsan_atomic<bool>* nonReclaimableSection = nullptr) {
     options.insert({
         {PaimonTableOptions::kBucket, "1"},
         {PaimonTableOptions::kBucketKey, "id"},
@@ -182,6 +184,8 @@ class PaimonAppendOnlyWriterTest : public PaimonMergeReaderTestBase {
             /*restore=*/nullptr,
             std::unordered_map<int64_t, PaimonTableHandle::Schema>{}),
         firstSequenceNumber,
+        reclaimablePool,
+        nonReclaimableSection,
         [this](PaimonRecordWriter::DataFileCallback onClose) {
           auto& file = files_.emplace_back(std::make_unique<TestFile>());
           file->name = fmt::format("data-{}.dwrf", files_.size() - 1);
@@ -309,6 +313,51 @@ TEST_F(PaimonAppendOnlyWriterTest, flush) {
   EXPECT_EQ(files_[0]->numFlushes, 1);
 }
 
+// Memory reclaim closes the current data file, unless the writer is in a
+// non-reclaimable section or has no file open. The next rows go to a new file,
+// and close() still compacts all files.
+TEST_F(PaimonAppendOnlyWriterTest, reclaim) {
+  const auto rootPool = memory::memoryManager()->addRootPool(
+      "reclaim", memory::kMaxMemory, memory::MemoryReclaimer::create());
+  const auto writerPool = rootPool->addAggregateChild("writer");
+  tsan_atomic<bool> nonReclaimableSection{false};
+  const auto writer = makeWriter(
+      {{PaimonTableOptions::kCompactionMinFileNum, "2"}},
+      /*firstSequenceNumber=*/0,
+      /*existingFiles=*/std::vector<DataFile>{},
+      writerPool.get(),
+      &nonReclaimableSection);
+  const memory::ScopedMemoryArbitrationContext arbitrationContext(
+      rootPool.get());
+  memory::MemoryReclaimer::Stats stats;
+  const auto reclaim = [&]() {
+    writerPool->reclaim(/*targetBytes=*/1 << 20, /*maxWaitMs=*/0, stats);
+  };
+  EXPECT_FALSE(writerPool->reclaimableBytes().has_value());
+  reclaim();
+  EXPECT_THAT(files_, testing::IsEmpty());
+
+  writer->write(makeIds({1, 2}));
+  EXPECT_TRUE(writerPool->reclaimableBytes().has_value());
+  nonReclaimableSection = true;
+  reclaim();
+  EXPECT_EQ(stats.numNonReclaimableAttempts, 1);
+  EXPECT_THAT(writer->dataFiles(), testing::IsEmpty());
+  nonReclaimableSection = false;
+  reclaim();
+  EXPECT_EQ(writer->dataFiles().size(), 1);
+  EXPECT_FALSE(writerPool->reclaimableBytes().has_value());
+  EXPECT_EQ(writer->compactIncrement(), CompactIncrement{});
+
+  writer->write(makeIds({3}));
+  writer->close();
+  EXPECT_FALSE(writerPool->reclaimableBytes().has_value());
+  const std::vector<std::pair<int64_t, int64_t>> expectedSequenceNumbers{
+      {0, 1}, {2, 2}};
+  EXPECT_EQ(sequenceNumbers(writer->dataFiles()), expectedSequenceNumbers);
+  EXPECT_EQ(writer->compactIncrement().filesToRemove, writer->dataFiles());
+}
+
 // Aborts the data file that is open, and compacts nothing.
 TEST_F(PaimonAppendOnlyWriterTest, abort) {
   const auto writer = makeWriter(
@@ -329,7 +378,8 @@ TEST_F(PaimonAppendOnlyWriterTest, abort) {
 }
 
 // close() rewrites the first 'compaction.min.file-num' files of the bucket by
-// sequence number, existing and new. The new files roll over at
+// sequence number, existing and new, or all files with
+// 'full-compaction.delta-commits'. The new files roll over at
 // 'target-file-size' after a batch of up to 'write.batch-size' rows, each of
 // which comes from one of the rewritten files.
 TEST_F(PaimonAppendOnlyWriterTest, compaction) {
@@ -349,6 +399,11 @@ TEST_F(PaimonAppendOnlyWriterTest, compaction) {
        2,
        {{0, 1, 2, 3, 4}}},
       {{{PaimonTableOptions::kCompactionMinFileNum, "3"}},
+       3,
+       {{0, 1, 2, 3, 4, 5, 6, 7}}},
+      // A full compaction takes the 3 files, fewer than the default of
+      // 'compaction.min.file-num'.
+      {{{PaimonTableOptions::kFullCompactionDeltaCommits, "1"}},
        3,
        {{0, 1, 2, 3, 4, 5, 6, 7}}},
       {{{PaimonTableOptions::kCompactionMinFileNum, "2"},

@@ -415,17 +415,7 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
       it != options.end()) {
     mergeOptions.mergeEngine = paimonMergeEngineFromString(it->second);
   }
-  for (const auto* key :
-       {PaimonTableOptions::kIgnoreDelete,
-        PaimonTableOptions::kFirstRowIgnoreDelete,
-        PaimonTableOptions::kDeduplicateIgnoreDelete,
-        PaimonTableOptions::kPartialUpdateIgnoreDelete}) {
-    if (auto it = options.find(key); it != options.end()) {
-      mergeOptions.ignoreDelete =
-          PaimonTableOptions::parseBoolean(key, it->second);
-      break;
-    }
-  }
+  mergeOptions.ignoreDelete = PaimonTableOptions::ignoreDelete(options);
   if (auto it = options.find(PaimonTableOptions::kSequenceField);
       it != options.end()) {
     // Java's String.split drops trailing empty fields before each field is

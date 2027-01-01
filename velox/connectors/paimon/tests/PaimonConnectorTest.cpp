@@ -3413,6 +3413,87 @@ TEST_F(PaimonConnectorTest, batchSplitRejectsChangelogFiles) {
   EXPECT_EQ(fileSystem->openedFiles, 0);
 }
 
+// An incremental split reads what changed between two snapshots from their data
+// files, so it must not have changelog files.
+TEST_F(PaimonConnectorTest, incrementalSplitRejectsChangelogFiles) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto plan = makePaimonScanPlan(
+      rowType,
+      /*dataColumns=*/nullptr,
+      /*subfieldFilters=*/{},
+      /*remainingFilter=*/nullptr,
+      PaimonTableType::kPrimaryKey);
+  const auto fileSystem = validationFileSystem();
+  fileSystem->openedFiles = 0;
+  PaimonDataFile changelogFile;
+  changelogFile.path = "paimon-table-test:/changelog-not-opened";
+  changelogFile.fileFormat = dwio::common::FileFormat::DWRF;
+  changelogFile.type = PaimonDataFile::Type::kChangelog;
+  const auto split = std::make_shared<PaimonConnectorSplit>(
+      kPaimonConnectorId,
+      /*snapshotId=*/1,
+      PaimonTableType::kPrimaryKey,
+      std::vector<PaimonDataFile>{},
+      std::unordered_map<std::string, std::optional<std::string>>{},
+      /*tableBucketNumber=*/0,
+      /*rawConvertible=*/false,
+      /*isStreaming=*/true,
+      std::vector<PaimonDataFile>{changelogFile});
+  VELOX_ASSERT_USER_THROW(
+      exec::test::AssertQueryBuilder(plan).split(split).copyResults(pool()),
+      "Paimon incremental split must not have changelog files: paimon-table-test:/changelog-not-opened");
+  EXPECT_EQ(fileSystem->openedFiles, 0);
+}
+
+// An incremental split of an append-only table returns the rows of dataFiles
+// and ignores beforeFiles, as Paimon Java's RawFileSplitRead does, streaming or
+// not. Incremental splits ignore rawConvertible.
+TEST_F(PaimonConnectorTest, appendOnlyIncrementalSplits) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto earlier = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  const auto later = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({3}), makeFlatVector<int64_t>({30})});
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(2);
+    writeFile(files[0]->getPath(), earlier, format);
+    writeFile(files[1]->getPath(), later, format);
+    const auto makeFile = [&](const std::string& path) {
+      PaimonDataFile file;
+      file.path = path;
+      file.fileFormat = format;
+      return file;
+    };
+    for (const bool isStreaming : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "format {}, isStreaming {}",
+              dwio::common::FileFormatName::toName(format),
+              isStreaming));
+      const auto makeSplit = [&](const std::vector<PaimonDataFile>& dataFiles) {
+        return std::make_shared<PaimonConnectorSplit>(
+            kPaimonConnectorId,
+            /*snapshotId=*/1,
+            PaimonTableType::kAppendOnly,
+            dataFiles,
+            std::unordered_map<std::string, std::optional<std::string>>{},
+            /*tableBucketNumber=*/0,
+            /*rawConvertible=*/false,
+            isStreaming,
+            std::vector<PaimonDataFile>{makeFile(files[0]->getPath())});
+      };
+      exec::test::AssertQueryBuilder(makePaimonScanPlan(rowType))
+          .split(makeSplit({makeFile(files[1]->getPath())}))
+          .assertResults(later);
+      exec::test::AssertQueryBuilder(makePaimonScanPlan(rowType))
+          .split(makeSplit({}))
+          .assertEmptyResults();
+    }
+  }
+}
+
 // A streaming split, and a split of the postpone bucket, read without merging,
 // as Paimon Java's MergeFileSplitRead does: every row of their files returns
 // with its kind and sequence number, DELETE and UPDATE_BEFORE rows too, and
@@ -3508,6 +3589,276 @@ TEST_F(PaimonConnectorTest, primaryKeyStreamingSplits) {
               rowType->names(),
               {makeFlatVector<int64_t>({1, 1}),
                makeFlatVector<int64_t>({10, 10})}));
+    }
+  }
+}
+
+// An incremental split of a primary-key table reads what changed in a bucket
+// between two snapshots. Like Paimon Java's IncrementalChangelogReadProvider, a
+// streaming split merges the files of each snapshot on their own, drops the
+// DELETE and UPDATE_BEFORE rows that the merges pick, and returns the merged
+// rows of beforeFiles as DELETE rows with their sequence numbers, and then the
+// merged rows of dataFiles, also for a key whose row did not change. Filters
+// test the returned rows and their kinds.
+TEST_F(PaimonConnectorTest, primaryKeyIncrementalStreamingSplits) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  // The rows of beforeFiles update key 2 and delete keys 3 and 5, the latter
+  // with its only row.
+  const auto older = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2, 3, 6}),
+       makeFlatVector<int64_t>({10, 20, 30, 60})});
+  const auto newer = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({2, 3, 5}),
+       makeFlatVector<int64_t>({21, 31, 50})});
+  // The rows of dataFiles update key 1, delete key 2, insert key 4 and write
+  // key 6 again with the same value.
+  const auto later = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2, 4, 6}),
+       makeFlatVector<int64_t>({11, 22, 40, 60})});
+  const auto auditLogType = ROW(
+      {{"rowkind", VARCHAR()},
+       {"_SEQUENCE_NUMBER", BIGINT()},
+       {"id", BIGINT()},
+       {"value", BIGINT()}});
+  struct TestParam {
+    std::string name;
+    std::unordered_map<std::string, std::string> options;
+    std::vector<std::string> expectedKinds;
+    std::vector<int64_t> expectedSequenceNumbers;
+    std::vector<int64_t> expectedKeys;
+    std::vector<int64_t> expectedValues;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"deduplicate",
+       {},
+       {"-D", "-D", "-D", "+U", "+I", "+I"},
+       {1, 5, 4, 8, 10, 11},
+       {1, 2, 6, 1, 4, 6},
+       {10, 21, 60, 11, 40, 60}},
+      // The merge skips the DELETE row of key 3, as 'ignore-delete' asks, so
+      // the merged rows of beforeFiles still have key 3.
+      {"partial-update, ignore-delete",
+       {{"merge-engine", "partial-update"}, {"ignore-delete", "true"}},
+       {"-D", "-D", "-D", "-D", "+U", "+I", "+I"},
+       {1, 5, 3, 4, 8, 10, 11},
+       {1, 2, 3, 6, 1, 4, 6},
+       {10, 21, 30, 60, 11, 40, 60}},
+  };
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(3);
+    const std::vector<PaimonDataFile> beforeFiles{
+        writePrimaryKeyFile(files[0]->getPath(), older, {1, 2, 3, 4}, format),
+        writePrimaryKeyFile(
+            files[1]->getPath(),
+            newer,
+            {5, 6, 7},
+            format,
+            {PaimonRowKind::kUpdateAfter,
+             PaimonRowKind::kDelete,
+             PaimonRowKind::kDelete})};
+    const std::vector<PaimonDataFile> dataFiles{writePrimaryKeyFile(
+        files[2]->getPath(),
+        later,
+        {8, 9, 10, 11},
+        format,
+        {PaimonRowKind::kUpdateAfter,
+         PaimonRowKind::kDelete,
+         PaimonRowKind::kInsert,
+         PaimonRowKind::kInsert})};
+    const auto makeSplit = [](const std::vector<PaimonDataFile>& dataFiles,
+                              std::vector<PaimonDataFile> beforeFiles,
+                              bool isStreaming) {
+      return std::make_shared<PaimonConnectorSplit>(
+          kPaimonConnectorId,
+          /*snapshotId=*/1,
+          PaimonTableType::kPrimaryKey,
+          dataFiles,
+          std::unordered_map<std::string, std::optional<std::string>>{},
+          /*tableBucketNumber=*/0,
+          /*rawConvertible=*/false,
+          isStreaming,
+          std::move(beforeFiles));
+    };
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, format {}",
+              testData.debugString(),
+              dwio::common::FileFormatName::toName(format)));
+      const auto split =
+          makeSplit(dataFiles, beforeFiles, /*isStreaming=*/true);
+      const auto expected = makeRowVector(
+          auditLogType->names(),
+          {makeFlatVector<std::string>(testData.expectedKinds),
+           makeFlatVector<int64_t>(testData.expectedSequenceNumbers),
+           makeFlatVector<int64_t>(testData.expectedKeys),
+           makeFlatVector<int64_t>(testData.expectedValues)});
+      exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                         auditLogType,
+                                         rowType,
+                                         PaimonTableType::kPrimaryKey,
+                                         testData.options,
+                                         /*subfieldFilters=*/{},
+                                         /*remainingFilter=*/nullptr,
+                                         /*filterColumns=*/{}))
+          .split(split)
+          .assertResults(expected);
+      exec::test::AssertQueryBuilder(
+          makePrimaryKeyScanPlan(rowType, rowType, testData.options))
+          .split(split)
+          .assertResults(makeRowVector(
+              rowType->names(), {expected->childAt(2), expected->childAt(3)}));
+      common::SubfieldFilters filters;
+      filters.emplace(
+          common::Subfield("value"),
+          std::make_shared<common::BigintRange>(21, 21, /*nullAllowed=*/false));
+      exec::test::AssertQueryBuilder(
+          makePrimaryKeyScanPlan(
+              rowType, rowType, testData.options, std::move(filters)))
+          .split(split)
+          .assertResults(makeRowVector(
+              rowType->names(),
+              {makeFlatVector<int64_t>({2}), makeFlatVector<int64_t>({21})}));
+      for (const std::string rowKind : {"-D", "+I"}) {
+        SCOPED_TRACE(rowKind);
+        common::SubfieldFilters rowKindFilters;
+        rowKindFilters.emplace(
+            common::Subfield(std::string(PaimonSpecialFields::kRowKindColumn)),
+            std::make_shared<common::BytesValues>(
+                std::vector<std::string>{rowKind}, /*nullAllowed=*/false));
+        // The expected rows of a kind are adjacent.
+        const auto& kinds = testData.expectedKinds;
+        const auto firstRow = static_cast<vector_size_t>(
+            std::find(kinds.begin(), kinds.end(), rowKind) - kinds.begin());
+        const auto numRows = static_cast<vector_size_t>(
+            std::count(kinds.begin(), kinds.end(), rowKind));
+        exec::test::AssertQueryBuilder(
+            makeAuditLogScanPlan(
+                auditLogType,
+                rowType,
+                PaimonTableType::kPrimaryKey,
+                testData.options,
+                std::move(rowKindFilters),
+                /*remainingFilter=*/nullptr,
+                {PaimonSpecialFields::kRowKindColumn}))
+            .split(split)
+            .assertResults(
+                std::static_pointer_cast<RowVector>(
+                    expected->slice(firstRow, numRows)));
+      }
+    }
+
+    // One of beforeFiles and dataFiles may be empty.
+    const auto auditLogPlan = makeAuditLogScanPlan(
+        auditLogType,
+        rowType,
+        PaimonTableType::kPrimaryKey,
+        /*options=*/{},
+        /*subfieldFilters=*/{},
+        /*remainingFilter=*/nullptr,
+        /*filterColumns=*/{});
+    exec::test::AssertQueryBuilder(auditLogPlan)
+        .split(makeSplit(dataFiles, {}, /*isStreaming=*/true))
+        .assertResults(makeRowVector(
+            auditLogType->names(),
+            {makeFlatVector<std::string>({"+U", "+I", "+I"}),
+             makeFlatVector<int64_t>({8, 10, 11}),
+             makeFlatVector<int64_t>({1, 4, 6}),
+             makeFlatVector<int64_t>({11, 40, 60})}));
+    exec::test::AssertQueryBuilder(auditLogPlan)
+        .split(makeSplit({}, beforeFiles, /*isStreaming=*/true))
+        .assertResults(makeRowVector(
+            auditLogType->names(),
+            {makeFlatVector<std::string>({"-D", "-D", "-D"}),
+             makeFlatVector<int64_t>({1, 5, 4}),
+             makeFlatVector<int64_t>({1, 2, 6}),
+             makeFlatVector<int64_t>({10, 21, 60})}));
+    VELOX_ASSERT_THROW(
+        exec::test::AssertQueryBuilder(auditLogPlan)
+            .split(makeSplit(dataFiles, beforeFiles, /*isStreaming=*/false))
+            .copyResults(pool()),
+        "Paimon reader does not support batch incremental splits of primary-key tables yet");
+  }
+}
+
+// A key of an incremental split may return a row of beforeFiles and one of
+// dataFiles. A read of one row at a time returns them in separate batches,
+// those of the last key too. The rows of dataFiles delete key 2, whose merged
+// row then waits for the next batch and returns nothing.
+TEST_F(PaimonConnectorTest, primaryKeyIncrementalStreamingSplitBatches) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto older = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<int64_t>({10, 20, 30})});
+  const auto later = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<int64_t>({11, 22, 31})});
+  const auto auditLogType = ROW(
+      {{"rowkind", VARCHAR()},
+       {"_SEQUENCE_NUMBER", BIGINT()},
+       {"id", BIGINT()},
+       {"value", BIGINT()}});
+  const auto plan = makeAuditLogScanPlan(
+      auditLogType,
+      rowType,
+      PaimonTableType::kPrimaryKey,
+      {{"merge-engine", "partial-update"}},
+      /*subfieldFilters=*/{},
+      /*remainingFilter=*/nullptr,
+      /*filterColumns=*/{});
+  const auto expected = makeRowVector(
+      auditLogType->names(),
+      {makeFlatVector<std::string>({"-D", "+U", "-D", "-D", "+U"}),
+       makeFlatVector<int64_t>({1, 4, 2, 3, 6}),
+       makeFlatVector<int64_t>({1, 1, 2, 3, 3}),
+       makeFlatVector<int64_t>({10, 11, 20, 30, 31})});
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(2);
+    std::vector<PaimonDataFile> beforeFiles{
+        writePrimaryKeyFile(files[0]->getPath(), older, {1, 2, 3}, format)};
+    const std::vector<PaimonDataFile> dataFiles{writePrimaryKeyFile(
+        files[1]->getPath(),
+        later,
+        {4, 5, 6},
+        format,
+        {PaimonRowKind::kUpdateAfter,
+         PaimonRowKind::kDelete,
+         PaimonRowKind::kUpdateAfter})};
+    const auto split = std::make_shared<PaimonConnectorSplit>(
+        kPaimonConnectorId,
+        /*snapshotId=*/1,
+        PaimonTableType::kPrimaryKey,
+        dataFiles,
+        std::unordered_map<std::string, std::optional<std::string>>{},
+        /*tableBucketNumber=*/0,
+        /*rawConvertible=*/false,
+        /*isStreaming=*/true,
+        std::move(beforeFiles));
+    // A batch of all rows copies the adjacent rows of keys 2 and 3 of
+    // beforeFiles together.
+    for (const vector_size_t batchRows : {1, 10}) {
+      SCOPED_TRACE(fmt::format("batchRows {}", batchRows));
+      const auto batches =
+          exec::test::AssertQueryBuilder(plan)
+              .config(
+                  core::QueryConfig::kTableScanOutputBatchRowsOverride,
+                  std::to_string(batchRows))
+              .split(split)
+              .copyResultBatches(pool());
+      for (const auto& batch : batches) {
+        EXPECT_LE(batch->size(), batchRows);
+      }
+      ASSERT_TRUE(exec::test::assertEqualResults({expected}, batches));
     }
   }
 }

@@ -30,12 +30,16 @@ namespace facebook::velox::connector::paimon {
 namespace {
 
 // Returns whether 'split' needs merge-on-read, which only splits of primary-key
-// tables do. Like Paimon Java's MergeFileSplitRead, a read returns the rows of
-// a streaming split or of a split of the postpone bucket as they are, DELETE
-// and UPDATE_BEFORE rows too.
+// tables do. Like Paimon Java, a read merges the files of each snapshot of an
+// incremental split. Like Paimon Java's MergeFileSplitRead, a read returns the
+// rows of a streaming split or of a split of the postpone bucket as they are,
+// DELETE and UPDATE_BEFORE rows too.
 bool needsMerge(const PaimonConnectorSplit& split) {
   if (split.tableType() != PaimonTableType::kPrimaryKey) {
     return false;
+  }
+  if (split.beforeFiles().has_value()) {
+    return true;
   }
   if (split.isStreaming() ||
       split.tableBucketNumber() ==
@@ -228,8 +232,28 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
       paimonSplit->tableType(),
       paimonTableHandle_->tableType(),
       "Paimon split table type does not match table handle");
-  // Changelog files serve streaming reads.
-  if (!paimonSplit->isStreaming()) {
+  const auto& beforeFiles = paimonSplit->beforeFiles();
+  if (beforeFiles.has_value()) {
+    // Streaming or not, a split of an append-only table reads the same way.
+    if (paimonSplit->tableType() == PaimonTableType::kPrimaryKey &&
+        !paimonSplit->isStreaming()) {
+      VELOX_NYI(
+          "Paimon reader does not support batch incremental splits of "
+          "primary-key tables yet: {}",
+          paimonTableHandle_->name());
+    }
+    // Changelog files serve streaming reads of the changes of a snapshot, which
+    // incremental splits do not hold.
+    for (const auto* files : {&*beforeFiles, &paimonSplit->dataFiles()}) {
+      for (const auto& file : *files) {
+        VELOX_USER_CHECK_EQ(
+            file.type,
+            PaimonDataFile::Type::kData,
+            "Paimon incremental split must not have changelog files: {}",
+            file.path);
+      }
+    }
+  } else if (!paimonSplit->isStreaming()) {
     for (const auto& file : paimonSplit->dataFiles()) {
       VELOX_USER_CHECK_EQ(
           file.type,
@@ -240,9 +264,10 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   }
 
   // Append-only splits that are not raw convertible come from data evolution,
-  // whose files must be merged by column.
+  // whose files must be merged by column. Incremental splits ignore
+  // rawConvertible.
   if (paimonSplit->tableType() == PaimonTableType::kAppendOnly &&
-      !paimonSplit->rawConvertible()) {
+      !paimonSplit->rawConvertible() && !beforeFiles.has_value()) {
     VELOX_NYI(
         "Paimon data-evolution column merging is not implemented yet: {}",
         paimonTableHandle_->name());
@@ -261,10 +286,13 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   paimonSplit_ = std::move(paimonSplit);
 
   // Use the first file to enter the FileDataSource scan pipeline;
-  // PaimonSplitReader keeps the full file list.
+  // PaimonSplitReader keeps the full file list. Only an incremental split may
+  // have no data files.
+  const auto& firstFile = paimonSplit_->dataFiles().empty()
+      ? paimonSplit_->beforeFiles()->front()
+      : paimonSplit_->dataFiles().front();
   connector::FileDataSource::addSplit(
-      PaimonSplitReader::makeFileConnectorSplit(
-          *paimonSplit_, paimonSplit_->dataFiles().front()));
+      PaimonSplitReader::makeFileConnectorSplit(*paimonSplit_, firstFile));
 }
 
 std::unique_ptr<connector::FileSplitReader>

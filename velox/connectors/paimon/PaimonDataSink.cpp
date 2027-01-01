@@ -28,9 +28,11 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <fmt/format.h>
 #include <folly/Random.h>
+#include <folly/ScopeGuard.h>
 #include <folly/String.h>
 #include <folly/Unicode.h>
 #include <folly/lang/Bits.h>
+#include <glog/logging.h>
 
 #include "velox/common/Casts.h"
 #include "velox/common/base/Exceptions.h"
@@ -42,7 +44,6 @@
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/connectors/paimon/PaimonDataFile.h"
 #include "velox/connectors/paimon/PaimonFileIndexWriter.h"
-#include "velox/connectors/paimon/PaimonMergeTreeWriter.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/FileSink.h"
@@ -101,11 +102,14 @@ RowTypePtr writeInputType(const PaimonInsertTableHandle& handle) {
 
 // Returns the channels of the input that the writers of the table of
 // 'handle' take: all columns of the table, since Paimon data files hold the
-// partition columns too, and the row kind column, which the writers of a
-// primary-key table read the row kinds from.
+// partition columns too, and of a primary-key table the row kind column, which
+// its writers read the row kinds from. PaimonDataSink::appendData() takes the
+// row kind column out of the rows of an append-only table.
 std::vector<column_index_t> dataChannels(
     const PaimonInsertTableHandle& handle) {
-  const auto inputType = writeInputType(handle);
+  const auto inputType = handle.writeOptions().primaryKeyOptions.has_value()
+      ? writeInputType(handle)
+      : handle.rowType();
   return columnChannels(*inputType, inputType->names());
 }
 
@@ -804,29 +808,6 @@ std::vector<int32_t> keyTimestampPrecisions(
   return precisions;
 }
 
-// Returns the sink that writes the new file 'path'. Adds its writes to
-// 'ioStats', unless null, and to 'fileSystemStats'.
-std::unique_ptr<dwio::common::FileSink> createFileSink(
-    const std::string& path,
-    const PaimonConfig& config,
-    memory::MemoryPool* pool,
-    io::IoStatistics* ioStats,
-    IoStats* fileSystemStats) {
-  return dwio::common::FileSink::create(
-      path,
-      {
-          // TODO: Revisit whether the sink should buffer the writes.
-          .bufferWrite = false,
-          .connectorProperties = config.config(),
-          .fileCreateConfig = "",
-          .pool = pool,
-          .metricLogger = dwio::common::MetricsLog::voidLog(),
-          .stats = ioStats,
-          .fileSystemStats = fileSystemStats,
-          .storageParameters = {},
-      });
-}
-
 } // namespace
 
 // Collects what the metadata of a data file of a primary-key table holds about
@@ -1151,7 +1132,13 @@ PaimonDataSink::PaimonDataSink(
           PaimonSpecialFields::preorderFieldIds(
               *fileType_,
               dataFileFieldIds(*insertTableHandle_))),
-      parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)) {
+      parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)),
+      writeBufferPool_(
+          insertTableHandle_->writeOptions().primaryKeyOptions.has_value()
+              ? std::make_shared<PaimonMergeTreeWriter::BufferPool>(
+                    insertTableHandle_->writeOptions()
+                        .primaryKeyOptions->writeBufferSize)
+              : nullptr) {
   VELOX_USER_CHECK(
       !isCommitRequired(),
       "Paimon writes do not support the commit strategy: {}",
@@ -1199,6 +1186,76 @@ DataSink::Stats PaimonDataSink::stats() const {
     }
   }
   return stats;
+}
+
+std::vector<std::string> PaimonDataSink::close() {
+  SCOPE_FAIL {
+    // The table writer does not abort a sink that it failed to close.
+    for (size_t i = 0; i < writers_.size(); ++i) {
+      const auto& writer = writers_[i];
+      if (writer == nullptr ||
+          writer->state() == dwio::common::Writer::State::kClosed) {
+        continue;
+      }
+      memory::NonReclaimableSectionGuard nonReclaimableGuard(
+          writerInfo_[i]->nonReclaimableSectionHolder.get());
+      try {
+        writer->abort();
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "Failed to abort Paimon writer: " << e.what();
+      }
+    }
+    deleteFiles();
+  };
+  auto messages = FileDataSink::close();
+  // The commit of the write takes over the files.
+  filePaths_.clear();
+  return messages;
+}
+
+void PaimonDataSink::abort() {
+  // Deletes the files even if a writer fails to abort.
+  SCOPE_EXIT {
+    deleteFiles();
+  };
+  FileDataSink::abort();
+}
+
+void PaimonDataSink::deleteFiles() {
+  for (const auto& path : filePaths_) {
+    try {
+      const auto fileSystem =
+          filesystems::getFileSystem(path, paimonConfig_->config());
+      // A compaction may have deleted a file that an earlier one wrote.
+      if (fileSystem->exists(path)) {
+        deleteQuietly(path, *fileSystem);
+      }
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "Failed to look up Paimon file " << path << ": "
+                   << e.what();
+    }
+  }
+  filePaths_.clear();
+}
+
+std::unique_ptr<dwio::common::FileSink> PaimonDataSink::createFileSink(
+    std::string path,
+    memory::MemoryPool* pool,
+    io::IoStatistics* ioStats) {
+  const auto& filePath = filePaths_.emplace_back(std::move(path));
+  return dwio::common::FileSink::create(
+      filePath,
+      {
+          // TODO: Revisit whether the sink should buffer the writes.
+          .bufferWrite = false,
+          .connectorProperties = paimonConfig_->config(),
+          .fileCreateConfig = "",
+          .pool = pool,
+          .metricLogger = dwio::common::MetricsLog::voidLog(),
+          .stats = ioStats,
+          .fileSystemStats = fileSystemStats_.get(),
+          .storageParameters = {},
+      });
 }
 
 PaimonCommitMessage::DataFile PaimonDataSink::makeDataFile(
@@ -1387,9 +1444,15 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
     };
   }
   if (!insertTableHandle_->writeOptions().primaryKeyOptions.has_value()) {
+    // Like the writers of Hive tables, those of append-only tables give memory
+    // back only if the query may spill.
+    const bool reclaimable = spillConfig_ != nullptr &&
+        connectorQueryCtx_->connectorMemoryPool()->reclaimer() != nullptr;
     return std::make_unique<PaimonAppendOnlyWriter>(
         insertTableHandle_,
         firstSequenceNumber,
+        reclaimable ? info.writerPool.get() : nullptr,
+        info.nonReclaimableSectionHolder.get(),
         std::move(createDataFileWriterFn),
         std::move(getDataFileBytesFn),
         std::move(compactionOptions));
@@ -1409,6 +1472,7 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
       /*getChangelogFileBytesFn=*/
       [this, writerIndex]() { return changelogFileBytes(writerIndex); },
       info.spillStats.get(),
+      writeBufferPool_,
       std::move(compactionOptions));
 }
 
@@ -1416,8 +1480,8 @@ void PaimonDataSink::setMemoryReclaimers(
     hive::WriterInfo* writerInfo,
     io::IoStatistics* /*ioStats*/) {
   // sortWrite() is true for primary-key tables, whose PaimonMergeTreeWriter
-  // buffers rows in the sort pool and sets the reclaimer of that pool. The
-  // writers of append-only tables buffer no rows to give back.
+  // buffers rows in the sort pool and sets the reclaimer of that pool. For
+  // append-only tables, PaimonAppendOnlyWriter sets that of the writer pool.
   if (!sortWrite() ||
       connectorQueryCtx_->connectorMemoryPool()->reclaimer() == nullptr) {
     return;
@@ -1450,10 +1514,8 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
   auto writer = writerFactory_->createWriter(
       createFileSink(
           bucketFilePath(info->writerParameters.targetDirectory(), fileName),
-          *paimonConfig_,
           info->sinkPool.get(),
-          ioStats_[writerIndex].get(),
-          fileSystemStats_.get()),
+          ioStats_[writerIndex].get()),
       options);
   return std::make_unique<FileMetaWriter>(
       std::move(writer),
@@ -1503,10 +1565,8 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createChangelogFileWriter(
   auto fileWriter = writerFactory_->createWriter(
       createFileSink(
           bucketFilePath(info.writerParameters.targetDirectory(), fileName),
-          *paimonConfig_,
           info.sinkPool.get(),
-          writer.changelogIoStats.get(),
-          fileSystemStats_.get()),
+          writer.changelogIoStats.get()),
       options);
   return std::make_unique<FileMetaWriter>(
       std::move(fileWriter),
@@ -1551,10 +1611,8 @@ std::string PaimonDataSink::writeIndexFile(
   // of the data file from them after the writer closes the file.
   auto sink = createFileSink(
       bucketFilePath(info->writerParameters.targetDirectory(), indexFileName),
-      *paimonConfig_,
       info->sinkPool.get(),
-      /*ioStats=*/nullptr,
-      fileSystemStats_.get());
+      /*ioStats=*/nullptr);
   dwio::common::DataBuffer<char> buffer(*info->sinkPool);
   buffer.append(0, bytes.data(), bytes.size());
   sink->write(std::move(buffer));
@@ -1577,9 +1635,10 @@ PaimonDataSink::createWriterOptions(size_t writerIndex) const {
   options->schema = fileType_;
   options->memoryPool = info.writerPool.get();
   options->nonReclaimableSection = info.nonReclaimableSectionHolder.get();
-  // The writers of data files give no memory back to the arbitrator yet, so
-  // they take no memory reclaimers. A child of a pool may only have one if the
-  // pool does, and the writer pools of append-only tables have none.
+  // The writers of data files give no memory back themselves, so they take no
+  // memory reclaimers. The writer pool of an append-only table reclaims memory
+  // by closing the file, and that of a primary-key table by spilling the write
+  // buffer.
   options->memoryReclaimerFactory =
       []() -> std::unique_ptr<memory::MemoryReclaimer> { return nullptr; };
   // Paimon TIMESTAMP columns hold date-times without a time zone, which data
@@ -1665,6 +1724,94 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
 
 bool PaimonDataSink::canRotate() const {
   return false;
+}
+
+namespace {
+
+// Returns the row kind of row 'row' of 'kinds', the 'rowkind.field' column
+// 'name' if 'shortStrings', or else the row kind column of the write.
+PaimonRowKind rowKindAt(
+    const DecodedVector& kinds,
+    bool shortStrings,
+    std::string_view name,
+    vector_size_t row) {
+  VELOX_USER_CHECK(
+      !kinds.isNullAt(row),
+      "Paimon row kind column must not be null: {}",
+      name);
+  if (shortStrings) {
+    const auto value = kinds.valueAt<StringView>(row);
+    return paimonRowKindFromShortString(
+        std::string_view(value.data(), value.size()));
+  }
+  const auto value = kinds.valueAt<int8_t>(row);
+  VELOX_USER_CHECK_GE(
+      value, 0, "Paimon row kind must be from 0 to 3: {}", name);
+  VELOX_USER_CHECK_LE(
+      value, 3, "Paimon row kind must be from 0 to 3: {}", name);
+  return static_cast<PaimonRowKind>(value);
+}
+
+} // namespace
+
+void PaimonDataSink::appendData(RowVectorPtr input) {
+  const auto& handle = *insertTableHandle_;
+  const auto& options = handle.writeOptions();
+  // The writer of a bucket of a primary-key table takes the row kinds itself.
+  if (options.primaryKeyOptions.has_value() ||
+      (!options.rowKindField.has_value() &&
+       !handle.rowKindColumn().has_value())) {
+    hive::FileDataSink::appendData(std::move(input));
+    return;
+  }
+  // The 'rowkind.field' column wins over the row kind column.
+  const auto& rowType = *handle.rowType();
+  const bool shortStrings = options.rowKindField.has_value();
+  const auto& name =
+      shortStrings ? *options.rowKindField : *handle.rowKindColumn();
+  const DecodedVector kinds(*input->childAt(
+      shortStrings ? rowType.getChildIdx(name) : rowType.size()));
+  const auto numRows = input->size();
+  auto* pool = input->pool();
+  auto keptRows = allocateIndices(numRows, pool);
+  auto* rawKeptRows = keptRows->asMutable<vector_size_t>();
+  vector_size_t numKeptRows{0};
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    const auto kind = rowKindAt(kinds, shortStrings, name, row);
+    if (kind == PaimonRowKind::kDelete) {
+      VELOX_USER_CHECK(
+          options.ignoreDelete,
+          "Paimon write to an append-only table must not have DELETE rows "
+          "unless 'ignore-delete' is true");
+      continue;
+    }
+    if (kind == PaimonRowKind::kUpdateBefore) {
+      VELOX_USER_CHECK(
+          options.ignoreDelete || options.ignoreUpdateBefore,
+          "Paimon write to an append-only table must not have UPDATE_BEFORE "
+          "rows unless 'ignore-delete' or 'ignore-update-before' is true");
+      continue;
+    }
+    rawKeptRows[numKeptRows++] = row;
+  }
+  if (numKeptRows == 0) {
+    return;
+  }
+  std::vector<VectorPtr> columns(
+      input->children().begin(), input->children().begin() + rowType.size());
+  if (numKeptRows < numRows) {
+    for (auto& column : columns) {
+      column = BaseVector::wrapInDictionary(
+          /*nulls=*/nullptr, keptRows, numKeptRows, std::move(column));
+    }
+  }
+  hive::FileDataSink::appendData(
+      std::make_shared<RowVector>(
+          pool,
+          handle.rowType(),
+          /*nulls=*/nullptr,
+          numKeptRows,
+          std::move(columns)));
 }
 
 } // namespace facebook::velox::connector::paimon

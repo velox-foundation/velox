@@ -195,6 +195,31 @@ TEST_F(PaimonInsertTableHandleTest, options) {
   EXPECT_TRUE(options.dataEvolution);
 }
 
+// Writes to append-only tables take row kinds from 'rowkind.field' or the row
+// kind column of the write, and drop the retract rows that 'ignore-delete',
+// one of its fallback names, or 'ignore-update-before' drop.
+TEST_F(PaimonInsertTableHandleTest, appendOnlyRowKinds) {
+  {
+    const auto handle = makeHandle(
+        {.options = {
+             {"rowkind.field", "dt"},
+             {"first-row.ignore-delete", "true"},
+             {"ignore-update-before", "true"},
+         }});
+    const auto& options = handle->writeOptions();
+    EXPECT_FALSE(options.primaryKeyOptions.has_value());
+    EXPECT_EQ(options.rowKindField, "dt");
+    EXPECT_TRUE(options.ignoreDelete);
+    EXPECT_TRUE(options.ignoreUpdateBefore);
+  }
+  {
+    const auto handle = makeHandle({.rowKindColumn = "_row_kind"});
+    EXPECT_EQ(handle->rowKindColumn(), "_row_kind");
+    EXPECT_EQ(handle->writeOptions().rowKindField, std::nullopt);
+    EXPECT_FALSE(handle->writeOptions().ignoreDelete);
+  }
+}
+
 TEST_F(PaimonInsertTableHandleTest, statsModes) {
   using ColumnStatsMode =
       PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
@@ -731,16 +756,20 @@ TEST_F(PaimonInsertTableHandleTest, appendCompaction) {
     }
   };
   // Writes compact only fixed buckets, which data-evolution tables do not
-  // have in Paimon Java.
+  // have in Paimon Java. A 'full-compaction.delta-commits' of 0 counts as 1.
   const std::vector<TestParam> testSettings = {
       {{{"bucket", "4"}, {"bucket-key", "id"}}, AppendCompaction{}},
       {{{"bucket", "4"},
         {"bucket-key", "id"},
         {"write-only", "true"},
-        {"compaction.min.file-num", "3"}},
+        {"compaction.min.file-num", "3"},
+        {"compaction.force-rewrite-all-files", "true"},
+        {"full-compaction.delta-commits", "0"}},
        AppendCompaction{
            .writeOnly = true,
            .minFileNum = 3,
+           .forceRewriteAllFiles = true,
+           .fullCompactionOnCommit = true,
        }},
       {{}, std::nullopt},
       {{{"bucket", "4"},
@@ -790,8 +819,9 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_EQ(
         primaryKeyOptions.mergeOptions.mergeEngine,
         PaimonMergeEngine::kDeduplicate);
-    EXPECT_EQ(primaryKeyOptions.rowKindField, std::nullopt);
-    EXPECT_FALSE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_EQ(options.rowKindField, std::nullopt);
+    EXPECT_FALSE(options.ignoreDelete);
+    EXPECT_FALSE(options.ignoreUpdateBefore);
     EXPECT_EQ(
         primaryKeyOptions.changelogProducer, PaimonChangelogProducer::kNone);
     EXPECT_EQ(primaryKeyOptions.changelogFilePrefix, "changelog-");
@@ -824,8 +854,8 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_EQ(
         primaryKeyOptions.mergeOptions.mergeEngine,
         PaimonMergeEngine::kFirstRow);
-    EXPECT_EQ(primaryKeyOptions.rowKindField, "kind");
-    EXPECT_TRUE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_EQ(options.rowKindField, "kind");
+    EXPECT_TRUE(options.ignoreUpdateBefore);
     EXPECT_TRUE(primaryKeyOptions.thinMode);
     EXPECT_EQ(primaryKeyOptions.writeBufferSize, 64 << 20);
     EXPECT_FALSE(primaryKeyOptions.writeBufferSpillable);
@@ -959,6 +989,18 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
   EXPECT_EQ(compaction({}), Compaction{});
   EXPECT_TRUE(compaction({{"write-only", "true"}}).writeOnly);
   EXPECT_TRUE(compaction({{"write.compaction-skip", "true"}}).writeOnly);
+  // Paimon Java's Flink sink fully compacts on commit with a
+  // 'full-compaction.delta-commits' of 0 or more, or with the full-compaction
+  // changelog producer.
+  EXPECT_TRUE(compaction({{"full-compaction.delta-commits", "1"}})
+                  .fullCompactionOnCommit);
+  EXPECT_TRUE(compaction({{"full-compaction.delta-commits", "0"}})
+                  .fullCompactionOnCommit);
+  EXPECT_FALSE(compaction({{"full-compaction.delta-commits", "-1"}})
+                   .fullCompactionOnCommit);
+  EXPECT_TRUE(compaction({{"changelog-producer", "Full-Compaction"},
+                          {"write-only", "true"}})
+                  .fullCompactionOnCommit);
   // The number of levels is one more than the trigger unless set.
   EXPECT_EQ(
       compaction({{"num-sorted-run.compaction-trigger", "3"}}),
@@ -1209,9 +1251,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidRowKindColumn) {
       {withRowKindColumn(""), "Paimon row kind column name must not be empty"},
       {withRowKindColumn("kind"),
        "Paimon row kind column must not be a column of the table: kind"},
-      {{.rowKindColumn = "_row_kind"},
-       "Paimon writes to append-only tables do not support a row kind column "
-       "yet"},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
@@ -1260,9 +1299,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
       {{{"parquet.compression", "brotli"}},
        "Paimon table option must be a Parquet compression codec: "
        "parquet.compression"},
-      {{{"rowkind.field", "kind"}},
-       "Paimon writes to append-only tables do not support the "
-       "'rowkind.field' table option yet"},
       {{{"data-file.external-paths", "s3://bucket/path"},
         {"data-file.external-paths.strategy", "Round-Robin"}},
        "Paimon writes do not support external data file paths yet"},

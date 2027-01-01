@@ -24,6 +24,55 @@ namespace {
 
 // Names of the fields of the serialized form.
 constexpr const char* kIsStreamingKey{"isStreaming"};
+constexpr const char* kDataFilesKey{"dataFiles"};
+constexpr const char* kBeforeFilesKey{"beforeFiles"};
+
+// Checks that each of 'files' has a format, and both or neither of its smallest
+// and largest key.
+void checkFiles(const std::vector<PaimonDataFile>& files) {
+  for (const auto& file : files) {
+    VELOX_CHECK_NE(
+        file.fileFormat,
+        dwio::common::FileFormat::UNKNOWN,
+        "Paimon data file must have a format: {}",
+        file.path);
+    VELOX_CHECK_EQ(
+        file.minKey.has_value(),
+        file.maxKey.has_value(),
+        "Paimon data file must have both or neither of minKey and maxKey: {}",
+        file.path);
+  }
+}
+
+// Returns 'files' as toString() lists them.
+std::string filesString(const std::vector<PaimonDataFile>& files) {
+  std::string result;
+  for (const auto& file : files) {
+    if (!result.empty()) {
+      result += ", ";
+    }
+    result += file.toString();
+  }
+  return result;
+}
+
+// Returns 'files' as serialize() writes them.
+folly::dynamic serializeFiles(const std::vector<PaimonDataFile>& files) {
+  folly::dynamic filesArray = folly::dynamic::array;
+  for (const auto& file : files) {
+    filesArray.push_back(file.serialize());
+  }
+  return filesArray;
+}
+
+// Returns the files of 'filesArray', which serializeFiles() wrote.
+std::vector<PaimonDataFile> createFiles(const folly::dynamic& filesArray) {
+  std::vector<PaimonDataFile> files;
+  for (const auto& fileObj : filesArray) {
+    files.emplace_back(PaimonDataFile::create(fileObj));
+  }
+  return files;
+}
 
 } // namespace
 
@@ -56,7 +105,8 @@ PaimonConnectorSplit::PaimonConnectorSplit(
     std::unordered_map<std::string, std::optional<std::string>> partitionKeys,
     std::optional<int32_t> tableBucketNumber,
     bool rawConvertible,
-    bool isStreaming)
+    bool isStreaming,
+    std::optional<std::vector<PaimonDataFile>> beforeFiles)
     : ConnectorSplit(connectorId),
       snapshotId_(snapshotId),
       tableType_(tableType),
@@ -64,42 +114,35 @@ PaimonConnectorSplit::PaimonConnectorSplit(
       partitionKeys_(std::move(partitionKeys)),
       tableBucketNumber_(tableBucketNumber),
       rawConvertible_(rawConvertible),
-      isStreaming_(isStreaming) {
-  VELOX_CHECK(
-      !dataFiles_.empty(), "PaimonConnectorSplit requires non-empty dataFiles");
-
-  for (const auto& file : dataFiles_) {
-    VELOX_CHECK_NE(
-        file.fileFormat,
-        dwio::common::FileFormat::UNKNOWN,
-        "Paimon data file must have a format: {}",
-        file.path);
-    VELOX_CHECK_EQ(
-        file.minKey.has_value(),
-        file.maxKey.has_value(),
-        "Paimon data file must have both or neither of minKey and maxKey: {}",
-        file.path);
+      isStreaming_(isStreaming),
+      beforeFiles_(std::move(beforeFiles)) {
+  checkFiles(dataFiles_);
+  if (!beforeFiles_.has_value()) {
+    VELOX_CHECK(
+        !dataFiles_.empty(),
+        "PaimonConnectorSplit requires non-empty dataFiles");
+    return;
   }
+  VELOX_CHECK(
+      !dataFiles_.empty() || !beforeFiles_->empty(),
+      "Paimon incremental split must have data files or before files");
+  checkFiles(*beforeFiles_);
 }
 
 std::string PaimonConnectorSplit::toString() const {
-  std::string dataFilesStr;
-  for (const auto& file : dataFiles_) {
-    if (!dataFilesStr.empty()) {
-      dataFilesStr += ", ";
-    }
-    dataFilesStr += file.toString();
-  }
-
+  const auto beforeFilesString = beforeFiles_.has_value()
+      ? fmt::format(", beforeFiles=[{}]", filesString(*beforeFiles_))
+      : std::string{};
   return fmt::format(
       "PaimonConnectorSplit[snapshot {}, type {}, rawConvertible {}, "
-      "isStreaming {}, connector '{}', dataFiles=[{}]]",
+      "isStreaming {}, connector '{}', dataFiles=[{}]{}]",
       snapshotId_,
       paimonTableTypeString(tableType_),
       rawConvertible_,
       isStreaming_,
       connectorId,
-      dataFilesStr);
+      filesString(dataFiles_),
+      beforeFilesString);
 }
 
 folly::dynamic PaimonConnectorSplit::serialize() const {
@@ -111,11 +154,10 @@ folly::dynamic PaimonConnectorSplit::serialize() const {
   obj["rawConvertible"] = rawConvertible_;
   obj[kIsStreamingKey] = isStreaming_;
 
-  folly::dynamic filesArray = folly::dynamic::array;
-  for (const auto& file : dataFiles_) {
-    filesArray.push_back(file.serialize());
+  obj[kDataFilesKey] = serializeFiles(dataFiles_);
+  if (beforeFiles_.has_value()) {
+    obj[kBeforeFilesKey] = serializeFiles(*beforeFiles_);
   }
-  obj["dataFiles"] = filesArray;
 
   folly::dynamic partitionKeysObj = folly::dynamic::object;
   for (const auto& [key, value] : partitionKeys_) {
@@ -141,9 +183,11 @@ std::shared_ptr<PaimonConnectorSplit> PaimonConnectorSplit::create(
   // Splits serialized before the flag existed lack it, and are batch splits.
   const auto isStreaming = obj.getDefault(kIsStreamingKey, false).asBool();
 
-  std::vector<PaimonDataFile> dataFiles;
-  for (const auto& fileObj : obj["dataFiles"]) {
-    dataFiles.emplace_back(PaimonDataFile::create(fileObj));
+  const auto dataFiles = createFiles(obj[kDataFilesKey]);
+  std::optional<std::vector<PaimonDataFile>> beforeFiles;
+  if (const auto* beforeFilesArray = obj.get_ptr(kBeforeFilesKey);
+      beforeFilesArray != nullptr) {
+    beforeFiles = createFiles(*beforeFilesArray);
   }
 
   std::unordered_map<std::string, std::optional<std::string>> partitionKeys;
@@ -165,7 +209,8 @@ std::shared_ptr<PaimonConnectorSplit> PaimonConnectorSplit::create(
       std::move(partitionKeys),
       tableBucketNumber,
       rawConvertible,
-      isStreaming);
+      isStreaming,
+      std::move(beforeFiles));
 }
 
 // static
@@ -215,6 +260,12 @@ PaimonConnectorSplitBuilder& PaimonConnectorSplitBuilder::isStreaming(
   return *this;
 }
 
+PaimonConnectorSplitBuilder& PaimonConnectorSplitBuilder::beforeFiles(
+    std::vector<PaimonDataFile> files) {
+  beforeFiles_ = std::move(files);
+  return *this;
+}
+
 std::shared_ptr<PaimonConnectorSplit> PaimonConnectorSplitBuilder::build() {
   return std::make_shared<PaimonConnectorSplit>(
       connectorId_,
@@ -224,7 +275,8 @@ std::shared_ptr<PaimonConnectorSplit> PaimonConnectorSplitBuilder::build() {
       partitionKeys_,
       tableBucketNumber_,
       rawConvertible_,
-      isStreaming_);
+      isStreaming_,
+      beforeFiles_);
 }
 
 } // namespace facebook::velox::connector::paimon
