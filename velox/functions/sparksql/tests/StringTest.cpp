@@ -1063,6 +1063,14 @@ TEST_F(StringTest, overlayVarchar) {
   EXPECT_EQ(overlay("Spark SQL", "##", 0, 4), "##rk SQL");
   EXPECT_EQ(overlay("Spark SQL", "##", -10, -1), "##park SQL");
   EXPECT_EQ(overlay("Spark SQL", "##", -10, 4), "##rk SQL");
+  EXPECT_EQ(overlay("Spark SQL", "_", INT32_MAX, 5), "Spark SQL_");
+  EXPECT_EQ(overlay("caf\u00e9 SQL", "_", INT32_MIN, 0), "_caf\u00e9 SQL");
+  // Velox uses a negative length to infer the replacement length.
+  EXPECT_EQ(overlay("caf\u00e9 SQL", "_", INT32_MIN, -1), "_caf\u00e9 SQL");
+  EXPECT_EQ(overlay("caf\u00e9 SQL", "", INT32_MIN, -1), "caf\u00e9 SQL");
+  EXPECT_EQ(overlay("", "_", INT32_MIN, 0), "_");
+  EXPECT_EQ(overlay("abc", "X", INT32_MIN, INT32_MAX), "Xc");
+  EXPECT_EQ(overlay("abc", "X", INT32_MIN, 0), "Xabc");
 }
 
 TEST_F(StringTest, overlayVarbinary) {
@@ -1093,6 +1101,8 @@ TEST_F(StringTest, overlayVarbinary) {
   EXPECT_EQ(overlay("Spark SQL", "##", 0, 4), "##rk SQL");
   EXPECT_EQ(overlay("Spark SQL", "##", -10, -1), "##park SQL");
   EXPECT_EQ(overlay("Spark SQL", "##", -10, 4), "##rk SQL");
+  EXPECT_EQ(overlay("abc", "X", INT32_MIN, INT32_MAX), "Xc");
+  EXPECT_EQ(overlay("abc", "X", INT32_MIN, 0), "Xabc");
 }
 
 TEST_F(StringTest, repeat) {

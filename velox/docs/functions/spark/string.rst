@@ -432,6 +432,9 @@ String Functions
     Third part is rest of ``input`` from indices pos + len which is 1-based,
     if ``len`` is negative, it will be set to size of ``replace``,
     if pos + len is negative, it refers to -(pos + len)th element before the end of ``input``.
+    Spark 4.2.0 and earlier may duplicate ``input`` around ``replace`` for extreme
+    ``pos`` values due to 32-bit overflow in position arithmetic. Spark 4.3.0 and later
+    avoid this overflow.
     ::
 
         SELECT overlay('Spark SQL', '_', 6, -1); -- "Spark_SQL"
