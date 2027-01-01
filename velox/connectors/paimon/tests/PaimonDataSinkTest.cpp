@@ -3181,6 +3181,75 @@ TEST_F(PaimonDataSinkTest, creationTimes) {
   }
 }
 
+// The writers of the buckets of a write share the 'write-buffer-size' bytes,
+// as the writers of Paimon Java's MemoryPoolFactory do. Once the rows of the
+// writers take them all, the writer with the most buffered rows, but for the
+// writer that buffers, writes them to data files. Here the rows of bucket 1
+// make bucket 0 write its first rows, so the keys of bucket 0 have a row in
+// each of two files instead of a merged row in one.
+TEST_F(PaimonDataSinkTest, primaryKeySharedWriteBuffer) {
+  const auto tableType = primaryKeyTableType();
+  constexpr vector_size_t kNumRows{1'000};
+  // Rows of the even ids, of bucket 0, or the odd ids, of bucket 1, with tags
+  // of 300 bytes.
+  const auto makeBatch = [&](int64_t firstId, int32_t value) {
+    return makeRowVector(
+        tableType->names(),
+        {
+            makeFlatVector<int64_t>(
+                kNumRows, [&](auto row) { return firstId + 2 * row; }),
+            makeConstant<std::string>("a", kNumRows),
+            makeNullConstant(TypeKind::BIGINT, kNumRows),
+            makeConstant<int32_t>(value, kNumRows),
+            makeNullConstant(TypeKind::DOUBLE, kNumRows),
+            makeFlatVector<std::string>(
+                kNumRows,
+                [](auto row) { return fmt::format("{:0>300}", row); }),
+            makeConstant<std::string>("+I", kNumRows),
+        });
+  };
+  struct TestParam {
+    std::string writeBufferSize;
+    // Number of data files of each bucket.
+    std::vector<size_t> numFiles;
+
+    std::string debugString() const {
+      return fmt::format("writeBufferSize {}", writeBufferSize);
+    }
+  };
+  // The rows of a batch take about 2.5 MB of a buffer: they fit in 4 MB, and
+  // those of two batches do not. In 8 MB, the rows of all batches fit.
+  const std::vector<TestParam> testSettings = {
+      {"4 mb", {2, 1}},
+      {"8 mb", {1, 1}},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto handle = makeHandle({
+        .rowType = tableType,
+        .primaryKeys = {"name", "id"},
+        .options =
+            {{"bucket", "2"},
+             {"bucket-key", "id"},
+             {"bucket-function.type", "mod"},
+             {"write-buffer-size", testData.writeBufferSize},
+             {"write-buffer-spillable", "false"}},
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    const auto written =
+        write(handle, {makeBatch(0, 1), makeBatch(1, 1), makeBatch(0, 2)});
+    ASSERT_EQ(written.messages.size(), 2);
+    for (const auto& message : written.messages) {
+      SCOPED_TRACE(message.bucket);
+      EXPECT_EQ(
+          message.dataIncrement.newFiles.size(),
+          testData.numFiles.at(message.bucket));
+    }
+  }
+}
+
 TEST_F(PaimonDataSinkTest, primaryKeyInputChangelog) {
   const auto tableType = primaryKeyTableType();
   const auto makeBatch = [&](const std::vector<std::string>& names,

@@ -189,6 +189,7 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
         createChangelogFileWriterFn,
     GetFileBytesFn getChangelogFileBytesFn,
     exec::SpillStats* spillStats,
+    std::shared_ptr<BufferPool> bufferPool,
     std::optional<compact::InlineCompactor::Options> compactionOptions)
     : PaimonRecordWriter(
           std::move(handle),
@@ -225,6 +226,7 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       createChangelogFileWriterFn_(std::move(createChangelogFileWriterFn)),
       getChangelogFileBytesFn_(std::move(getChangelogFileBytesFn)),
       spillStats_(spillStats),
+      bufferPool_(postpone_ ? nullptr : std::move(bufferPool)),
       mergeFunction_(makeMergeFunction(
           primaryKeyOptions_.mergeOptions,
           bufferType_,
@@ -264,6 +266,10 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       sortPool_->parent()->reclaimer() != nullptr) {
     sortPool_->setReclaimer(MemoryReclaimer::create(this));
   }
+  if (!postpone_) {
+    VELOX_CHECK_NOT_NULL(bufferPool_);
+    bufferPool_->add(this);
+  }
   setState(State::kRunning);
 }
 
@@ -272,8 +278,79 @@ PaimonMergeTreeWriter::~PaimonMergeTreeWriter() {
   // in 'keyRows_'.
   keyRows_.clear();
   output_.reset();
+  if (bufferPool_ != nullptr) {
+    bufferPool_->remove(this);
+  }
   sortBuffer_.reset();
   sortPool_->release();
+}
+
+void PaimonMergeTreeWriter::BufferPool::add(PaimonMergeTreeWriter* writer) {
+  writers_.push_back(writer);
+}
+
+void PaimonMergeTreeWriter::BufferPool::remove(PaimonMergeTreeWriter* writer) {
+  std::erase(writers_, writer);
+}
+
+void PaimonMergeTreeWriter::BufferPool::reserve(PaimonMergeTreeWriter* writer) {
+  const auto usedBytes = [&]() {
+    uint64_t bytes{0};
+    for (const auto* other : writers_) {
+      bytes += other->bufferedBytes();
+    }
+    return bytes;
+  };
+  if (usedBytes() < static_cast<uint64_t>(capacity_)) {
+    return;
+  }
+  // Paimon Java preempts the writer with the most buffered rows each time the
+  // pool runs out of memory, but never the writer that asks for memory.
+  std::vector<PaimonMergeTreeWriter*> others;
+  for (auto* other : writers_) {
+    if (other != writer) {
+      others.push_back(other);
+    }
+  }
+  std::stable_sort(
+      others.begin(), others.end(), [](const auto* lhs, const auto* rhs) {
+        return lhs->bufferedBytes() > rhs->bufferedBytes();
+      });
+  for (auto* other : others) {
+    if (usedBytes() < static_cast<uint64_t>(capacity_) ||
+        other->bufferedBytes() == 0) {
+      break;
+    }
+    other->freeBufferMemory();
+  }
+  if (usedBytes() >= static_cast<uint64_t>(capacity_)) {
+    writer->freeBufferMemory();
+  }
+}
+
+uint64_t PaimonMergeTreeWriter::bufferedBytes() const {
+  return sortPool_->usedBytes();
+}
+
+void PaimonMergeTreeWriter::freeBufferMemory() {
+  if (sortBuffer_ == nullptr) {
+    return;
+  }
+  // Writes of the rows of another writer happen within a write of the writer
+  // that buffers, whose memory the arbitrator may not reclaim meanwhile, and
+  // nor this writer's.
+  memory::NonReclaimableSectionGuard guard(nonReclaimableSection_);
+  // Spills without waiting for memory reclaim, as Paimon Java's writers do. The
+  // spilled rows still merge with later rows of their keys, while rows in data
+  // files merge only in compactions and reads.
+  if (spillConfig_ != nullptr &&
+      spilledBytes() <
+          static_cast<uint64_t>(primaryKeyOptions_.writeBufferMaxDiskSize)) {
+    spillBuffer();
+    return;
+  }
+  writeBuffer();
+  compact();
 }
 
 void PaimonMergeTreeWriter::write(const VectorPtr& data) {
@@ -399,20 +476,7 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
     return;
   }
   ensureSortBuffer().addInput(std::move(rows));
-  if (sortPool_->usedBytes() < primaryKeyOptions_.writeBufferSize) {
-    return;
-  }
-  // Spills a full buffer without waiting for memory reclaim, as Paimon Java's
-  // writers do. The spilled rows still merge with later rows of their keys,
-  // while rows in data files merge only in compactions and reads.
-  if (spillConfig_ != nullptr &&
-      spilledBytes() <
-          static_cast<uint64_t>(primaryKeyOptions_.writeBufferMaxDiskSize)) {
-    spillBuffer();
-    return;
-  }
-  writeBuffer();
-  compact();
+  bufferPool_->reserve(this);
 }
 
 exec::ExternalSorter& PaimonMergeTreeWriter::ensureSortBuffer() {
