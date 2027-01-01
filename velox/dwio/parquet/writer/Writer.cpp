@@ -31,6 +31,9 @@
 #include "velox/dwio/parquet/writer/arrow/Properties.h"
 #include "velox/dwio/parquet/writer/arrow/Writer.h"
 #include "velox/exec/MemoryReclaimer.h"
+#include "velox/vector/ComplexVector.h"
+#include "velox/vector/DecodedVector.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::parquet {
 
@@ -427,6 +430,292 @@ std::optional<int64_t> toParquetBatchSize(
 
 } // namespace
 
+namespace {
+
+bool hasDatetimeType(const TypePtr& type) {
+  if (type->isDate() || type->isTimestamp()) {
+    return true;
+  }
+  for (size_t i = 0; i < type->size(); ++i) {
+    if (hasDatetimeType(type->childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Rebases or validates DATE and TIMESTAMP leaves in a vector of the write
+// schema. Rows that are not written (e.g., fields of a null struct or
+// unreferenced array/map elements) are ignored. Returns the input vector
+// unchanged whenever no value is modified (always in kException mode, and in
+// kLegacy mode when all written values are after the calendar agreement
+// cutoff).
+class DatetimeRebaser {
+ public:
+  DatetimeRebaser(
+      RebaseMode dateMode,
+      RebaseMode timestampMode,
+      bool int96,
+      const std::optional<MicrosRebaser>& timestampRebaser,
+      memory::MemoryPool* pool)
+      : dateMode_(dateMode),
+        timestampMode_(timestampMode),
+        int96_(int96),
+        timestampRebaser_(timestampRebaser),
+        pool_(pool) {}
+
+  VectorPtr rebase(const VectorPtr& vector, const SelectivityVector& rows)
+      const {
+    const auto& type = vector->type();
+    if (!hasDatetimeType(type)) {
+      return vector;
+    }
+    if (type->isDate()) {
+      return rebaseDates(vector, rows);
+    }
+    if (type->isTimestamp()) {
+      return rebaseTimestamps(vector, rows);
+    }
+    // Flatten wrapper encodings above a container before recursing.
+    VectorPtr loaded = BaseVector::loadedVectorShared(vector);
+    if (loaded->encoding() != VectorEncoding::Simple::ROW &&
+        loaded->encoding() != VectorEncoding::Simple::ARRAY &&
+        loaded->encoding() != VectorEncoding::Simple::MAP) {
+      BaseVector::flattenVector(loaded);
+    }
+    switch (type->kind()) {
+      case TypeKind::ROW:
+        return rebaseRow(loaded, rows);
+      case TypeKind::ARRAY:
+        return rebaseArray(loaded, rows);
+      case TypeKind::MAP:
+        return rebaseMap(loaded, rows);
+      default:
+        VELOX_UNREACHABLE();
+    }
+  }
+
+ private:
+  static SelectivityVector nonNullRows(
+      const BaseVector& vector,
+      const SelectivityVector& rows) {
+    SelectivityVector result = rows;
+    if (const auto* nulls = vector.rawNulls()) {
+      result.deselectNulls(nulls, 0, std::min(vector.size(), rows.size()));
+    }
+    return result;
+  }
+
+  VectorPtr rebaseRow(const VectorPtr& vector, const SelectivityVector& rows)
+      const {
+    auto* row = vector->as<RowVector>();
+    const auto childRows = nonNullRows(*row, rows);
+    std::vector<VectorPtr> children;
+    children.reserve(row->childrenSize());
+    bool changed = false;
+    for (auto& child : row->children()) {
+      children.push_back(child == nullptr ? child : rebase(child, childRows));
+      changed |= children.back() != child;
+    }
+    if (!changed) {
+      return vector;
+    }
+    return std::make_shared<RowVector>(
+        pool_,
+        row->type(),
+        row->nulls(),
+        row->size(),
+        std::move(children),
+        row->getNullCount());
+  }
+
+  static SelectivityVector elementRows(
+      const BaseVector& container,
+      const vector_size_t* offsets,
+      const vector_size_t* sizes,
+      vector_size_t numElements,
+      const SelectivityVector& rows) {
+    SelectivityVector result(numElements, false);
+    const auto selected = nonNullRows(container, rows);
+    selected.applyToSelected([&](vector_size_t row) {
+      if (sizes[row] > 0) {
+        result.setValidRange(offsets[row], offsets[row] + sizes[row], true);
+      }
+    });
+    result.updateBounds();
+    return result;
+  }
+
+  VectorPtr rebaseArray(const VectorPtr& vector, const SelectivityVector& rows)
+      const {
+    auto* array = vector->as<ArrayVector>();
+    const auto& elements = array->elements();
+    auto newElements = rebase(
+        elements,
+        elementRows(
+            *array,
+            array->rawOffsets(),
+            array->rawSizes(),
+            elements->size(),
+            rows));
+    if (newElements == elements) {
+      return vector;
+    }
+    return std::make_shared<ArrayVector>(
+        pool_,
+        array->type(),
+        array->nulls(),
+        array->size(),
+        array->offsets(),
+        array->sizes(),
+        std::move(newElements),
+        array->getNullCount());
+  }
+
+  VectorPtr rebaseMap(const VectorPtr& vector, const SelectivityVector& rows)
+      const {
+    auto* map = vector->as<MapVector>();
+    const auto& keys = map->mapKeys();
+    const auto& values = map->mapValues();
+    auto newKeys = rebase(
+        keys,
+        elementRows(
+            *map, map->rawOffsets(), map->rawSizes(), keys->size(), rows));
+    auto newValues = rebase(
+        values,
+        elementRows(
+            *map, map->rawOffsets(), map->rawSizes(), values->size(), rows));
+    if (newKeys == keys && newValues == values) {
+      return vector;
+    }
+    // Timestamp rebasing is not monotonic across LMT transitions, so sorted
+    // key ordering is no longer guaranteed when keys change.
+    const bool hasSortedKeys = newKeys == keys ? map->hasSortedKeys() : false;
+    return std::make_shared<MapVector>(
+        pool_,
+        map->type(),
+        map->nulls(),
+        map->size(),
+        map->offsets(),
+        map->sizes(),
+        std::move(newKeys),
+        std::move(newValues),
+        map->getNullCount(),
+        hasSortedKeys);
+  }
+
+  VectorPtr rebaseDates(const VectorPtr& vector, const SelectivityVector& rows)
+      const {
+    if (dateMode_ == RebaseMode::kCorrected) {
+      return vector;
+    }
+    const auto size = vector->size();
+    const auto activeLimit = std::min(size, rows.size());
+    DecodedVector decoded(*vector);
+    const bool legacy = dateMode_ == RebaseMode::kLegacy;
+
+    // Fast read-only scan: avoids allocation and copy in kException mode and
+    // for modern batches in kLegacy mode.
+    bool needsCopy = false;
+    for (vector_size_t i = 0; i < activeLimit; ++i) {
+      if (!rows.isValid(i) || decoded.isNullAt(i)) {
+        continue;
+      }
+      const auto days = decoded.valueAt<int32_t>(i);
+      if (days < kLastSwitchGregorianDay) {
+        if (!legacy) {
+          throwAncientDatetimeInWrite(/*int96=*/false);
+        }
+        needsCopy = true;
+        break;
+      }
+    }
+    if (!needsCopy) {
+      return vector;
+    }
+
+    auto result =
+        BaseVector::create<FlatVector<int32_t>>(vector->type(), size, pool_);
+    auto* out = result->mutableRawValues();
+    for (vector_size_t i = 0; i < size; ++i) {
+      if (decoded.isNullAt(i)) {
+        result->setNull(i, true);
+        continue;
+      }
+      const auto days = decoded.valueAt<int32_t>(i);
+      out[i] = (i < activeLimit && rows.isValid(i))
+          ? rebaseGregorianToJulianDays(days)
+          : days;
+    }
+    return result;
+  }
+
+  VectorPtr rebaseTimestamps(
+      const VectorPtr& vector,
+      const SelectivityVector& rows) const {
+    if (timestampMode_ == RebaseMode::kCorrected) {
+      return vector;
+    }
+    const auto size = vector->size();
+    const auto activeLimit = std::min(size, rows.size());
+    DecodedVector decoded(*vector);
+    const bool legacy = timestampMode_ == RebaseMode::kLegacy;
+
+    // Fast read-only scan: avoids allocation and copy in kException mode and
+    // for modern batches in kLegacy mode.
+    bool needsCopy = false;
+    for (vector_size_t i = 0; i < activeLimit; ++i) {
+      if (!rows.isValid(i) || decoded.isNullAt(i)) {
+        continue;
+      }
+      const auto timestamp = decoded.valueAt<Timestamp>(i);
+      const auto rebased = rebaseTimestampInWrite(
+          timestamp, timestampMode_, timestampRebaser_, int96_);
+      if (legacy && rebased != timestamp) {
+        needsCopy = true;
+        break;
+      }
+    }
+    if (!needsCopy) {
+      return vector;
+    }
+
+    auto result =
+        BaseVector::create<FlatVector<Timestamp>>(vector->type(), size, pool_);
+    auto* out = result->mutableRawValues();
+    for (vector_size_t i = 0; i < size; ++i) {
+      if (decoded.isNullAt(i)) {
+        result->setNull(i, true);
+        continue;
+      }
+      const auto timestamp = decoded.valueAt<Timestamp>(i);
+      out[i] = (i < activeLimit && rows.isValid(i))
+          ? rebaseTimestampInWrite(
+                timestamp, timestampMode_, timestampRebaser_, int96_)
+          : timestamp;
+    }
+    return result;
+  }
+
+  const RebaseMode dateMode_;
+  const RebaseMode timestampMode_;
+  const bool int96_;
+  const std::optional<MicrosRebaser>& timestampRebaser_;
+  memory::MemoryPool* const pool_;
+};
+
+} // namespace
+
+VectorPtr Writer::rebaseDatetime(const VectorPtr& data) const {
+  DatetimeRebaser rebaser(
+      dateRebaseMode_,
+      timestampRebaseMode_,
+      writeInt96AsTimestamp_,
+      timestampRebaser_,
+      generalPool_.get());
+  return rebaser.rebase(data, SelectivityVector(data->size()));
+}
+
 Writer::Writer(
     std::unique_ptr<dwio::common::FileSink> sink,
     const dwio::common::WriterOptions& options,
@@ -486,6 +775,23 @@ Writer::Writer(
       getArrowParquetWriterOptions(options, parquetWriterOptions, flushPolicy_);
   setMemoryReclaimers();
   writeInt96AsTimestamp_ = parquetWriterOptions.writeInt96AsTimestamp;
+  dateRebaseMode_ = parquetWriterOptions.datetimeRebaseMode;
+  // INT64 timestamps written without a timezone are stored with
+  // isAdjustedToUTC = false (Spark's TimestampNTZ), which is never rebased.
+  const bool isRebasedTimestampWrite =
+      writeInt96AsTimestamp_ || options_.timestampTimeZone.has_value();
+  timestampRebaseMode_ = !isRebasedTimestampWrite
+      ? RebaseMode::kCorrected
+      : (writeInt96AsTimestamp_ ? parquetWriterOptions.int96RebaseMode
+                                : parquetWriterOptions.datetimeRebaseMode);
+  needsRebase_ = hasDatetimeType(schema_) &&
+      (dateRebaseMode_ != RebaseMode::kCorrected ||
+       timestampRebaseMode_ != RebaseMode::kCorrected);
+  if (needsRebase_ && timestampRebaseMode_ == RebaseMode::kLegacy) {
+    timestampRebaser_ = MicrosRebaser::create(
+        MicrosRebaser::Direction::kGregorianToJulian,
+        parquetWriterOptions.rebaseTimeZone);
+  }
   arrowMemoryPool_ = parquetWriterOptions.arrowMemoryPool;
   // The Arrow memory pool is optional. When it is not provided, fall back to
   // Arrow's default pool so the Arrow write path always has a valid allocator.
@@ -542,6 +848,9 @@ void Writer::write(const VectorPtr& data) {
       "The file schema type should be equal with the input rowvector type.");
 
   VectorPtr exportData = flattenIfNeeded(data);
+  if (needsRebase_) {
+    exportData = rebaseDatetime(exportData);
+  }
 
   ArrowArray array;
   exportToArrow(exportData, array, generalPool_.get(), options_);
