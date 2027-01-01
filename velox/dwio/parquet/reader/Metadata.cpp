@@ -217,20 +217,19 @@ inline std::optional<int64_t> getMax(
                                 : std::nullopt);
 }
 
+// Deprecated Statistics.min and Statistics.max are always ordered by signed
+// byte comparison, so string and binary columns (which use unsigned byte
+// order) only read min_value and max_value.
 template <>
 inline std::optional<std::string> getMin(
     const thrift::Statistics& columnChunkStats) {
-  return columnChunkStats.min_value()
-      ? columnChunkStats.min_value().to_optional()
-      : columnChunkStats.min().to_optional();
+  return columnChunkStats.min_value().to_optional();
 }
 
 template <>
 inline std::optional<std::string> getMax(
     const thrift::Statistics& columnChunkStats) {
-  return columnChunkStats.max_value()
-      ? columnChunkStats.max_value().to_optional()
-      : columnChunkStats.max().to_optional();
+  return columnChunkStats.max_value().to_optional();
 }
 
 std::optional<Timestamp> integerToTimestamp(

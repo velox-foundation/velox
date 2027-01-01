@@ -2329,15 +2329,116 @@ TEST_F(ParquetReaderTest, filterRowGroups) {
 }
 
 TEST_F(ParquetReaderTest, shouldIgnoreStatsForParquetMRVersions) {
-  SemanticVersion v181("parquet-mr", 1, 8, 1);
-  ParquetStatsContext ctx181{std::optional<SemanticVersion>(v181)};
-  EXPECT_TRUE(ctx181.shouldIgnoreStatistics(thrift::Type::BYTE_ARRAY))
-      << "ParquetStatsContext(parquet-mr 1.8.1) should ignore string stats";
+  for (const auto& [major, minor, patch] :
+       std::vector<std::tuple<int, int, int>>{
+           {1, 8, 1}, {1, 8, 2}, {1, 8, 3}, {1, 9, 0}, {1, 9, 1}}) {
+    const SemanticVersion version("parquet-mr", major, minor, patch);
+    SCOPED_TRACE(version.toString());
+    const ParquetStatsContext context{std::optional<SemanticVersion>(version)};
+    EXPECT_TRUE(context.shouldIgnoreStatistics(thrift::Type::BYTE_ARRAY));
+    EXPECT_TRUE(
+        context.shouldIgnoreStatistics(thrift::Type::FIXED_LEN_BYTE_ARRAY));
+    EXPECT_FALSE(context.shouldIgnoreStatistics(thrift::Type::INT32));
+  }
 
-  SemanticVersion v182("parquet-mr", 1, 8, 2);
-  ParquetStatsContext ctx182{std::optional<SemanticVersion>(v182)};
-  EXPECT_FALSE(ctx182.shouldIgnoreStatistics(thrift::Type::BYTE_ARRAY))
-      << "ParquetStatsContext(parquet-mr 1.8.2) should not ignore string stats";
+  {
+    const SemanticVersion version("parquet-mr", 1, 10, 0);
+    const ParquetStatsContext context{std::optional<SemanticVersion>(version)};
+    EXPECT_FALSE(context.shouldIgnoreStatistics(thrift::Type::BYTE_ARRAY));
+    EXPECT_FALSE(
+        context.shouldIgnoreStatistics(thrift::Type::FIXED_LEN_BYTE_ARRAY));
+  }
+
+  {
+    const SemanticVersion version("parquet-cpp-arrow", 1, 8, 3);
+    const ParquetStatsContext context{std::optional<SemanticVersion>(version)};
+    EXPECT_FALSE(context.shouldIgnoreStatistics(thrift::Type::BYTE_ARRAY));
+  }
+}
+
+TEST_F(ParquetReaderTest, deprecatedSignedStringStats) {
+  const auto rowType = ROW({"c"}, {VARCHAR()});
+  const auto data = makeRowVector(
+      {"c"},
+      {makeFlatVector<std::string>({"apple", "Zürich", "élan", "zebra"})});
+  auto* sink = write(data);
+  const std::string_view originalFile(sink->data(), sink->size());
+
+  const auto makeDeprecatedSignedStatsFile = [&](const std::string& createdBy) {
+    auto [metadata, footerOffset] = readFooter(originalFile);
+    metadata.created_by() = createdBy;
+    metadata.column_orders().reset();
+    auto& stats = metadata.row_groups()
+                      ->at(0)
+                      .columns()
+                      ->at(0)
+                      .meta_data()
+                      ->statistics()
+                      .ensure();
+    // Under signed byte ordering, 0xC3 ('é') sorts before ASCII, so the
+    // deprecated bounds are min="élan" and max="zebra".
+    stats.min_value().reset();
+    stats.max_value().reset();
+    stats.min() = "élan";
+    stats.max() = "zebra";
+    return appendFooter(
+        std::string(originalFile.substr(0, footerOffset)), metadata);
+  };
+
+  for (
+      const char* createdBy : {
+          "parquet-mr version 1.8.3 (build aef7230e114214b7cc962a8f3fc5aeed6ce80828)",
+          "parquet-mr version 1.9.1",
+          "parquet-cpp version 1.2.0",
+      }) {
+    SCOPED_TRACE(createdBy);
+    const auto fileBytes = makeDeprecatedSignedStatsFile(createdBy);
+
+    // File-level columnStatistics must not surface deprecated signed bounds.
+    {
+      auto reader =
+          createReaderFromBytes(fileBytes, makeDefaultReaderOptions(nullptr));
+      const auto columnStats = reader->columnStatistics(
+          reader->typeWithId()->childByName("c")->id());
+      ASSERT_NE(columnStats, nullptr);
+      EXPECT_EQ(columnStats->getNumberOfValues(), 4);
+      EXPECT_FALSE(columnStats->hasNull().value());
+      const auto* stringStats =
+          dynamic_cast<const dwio::common::StringColumnStatistics*>(
+              columnStats.get());
+      ASSERT_NE(stringStats, nullptr);
+      EXPECT_FALSE(stringStats->getMinimum().has_value());
+      EXPECT_FALSE(stringStats->getMaximum().has_value());
+    }
+
+    const std::vector<
+        std::pair<std::shared_ptr<common::Filter>, std::vector<std::string>>>
+        testCases = {
+            {Filter::equal("apple"), {"apple"}},
+            {Filter::equal("zebra"), {"zebra"}},
+            {Filter::equal("élan"), {"élan"}},
+            {Filter::lessThan("b"), {"apple", "Zürich"}},
+        };
+
+    for (const auto& [filter, expectedValues] : testCases) {
+      SCOPED_TRACE(filter->toString());
+      auto scanSpec = makeScanSpec(rowType);
+      scanSpec->childByName("c")->setFilter(filter->clone());
+      auto reader =
+          createReaderFromBytes(fileBytes, makeDefaultReaderOptions(scanSpec));
+      EXPECT_TRUE(common::testFilters(*scanSpec, *reader));
+
+      auto rowReader = reader->createRowReader(makeRowReaderOpts(rowType));
+      const auto expected =
+          makeRowVector({"c"}, {makeFlatVector<std::string>(expectedValues)});
+      assertReadWithReaderAndExpected(rowType, *rowReader, expected, *pool_);
+
+      RuntimeStats runtimeStats;
+      rowReader->updateRuntimeStats(runtimeStats);
+      EXPECT_EQ(runtimeStats.skippedStrides, 0);
+      EXPECT_EQ(runtimeStats.processedStrides, 1);
+    }
+  }
 }
 
 TEST_F(ParquetReaderTest, parseSemanticVersion) {

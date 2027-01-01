@@ -938,9 +938,9 @@ TEST_F(E2EFilterTest, combineRowGroup) {
   EXPECT_EQ(parquetReader.numberOfRows(), 5);
 }
 
-// Reproduces the real-world scenario from the bug report. Parquet-mr 1.8.1
-// computed binary column min/max using signed byte ordering, which differs from
-// the unsigned lexicographic (memcmp) ordering Velox uses.
+// Reproduces the real-world scenario from the bug report. Parquet-mr versions
+// before 1.10.0 computed binary column min/max using signed byte ordering,
+// which differs from the unsigned lexicographic (memcmp) ordering Velox uses.
 //
 // With signed byte ordering:  三星应用商店 < 360手机助手 < vivo预装
 // With memcmp byte ordering:  360手机助手  < vivo预装    < 三星应用商店
@@ -948,8 +948,8 @@ TEST_F(E2EFilterTest, combineRowGroup) {
 // A row group containing {"三星应用商店", "vivo预装"} has memcmp-based stats
 // min="vivo预装", max="三星应用商店". A filter for "360手机助手" falls below
 // the memcmp min, so the row group would be incorrectly skipped — even though
-// it should match under the signed ordering that parquet-mr 1.8.1 used to write
-// the stats.
+// it should match under the signed ordering that parquet-mr < 1.10.0 used to
+// write the stats.
 TEST_F(E2EFilterTest, parquetMRVersionStringStatsRowGroupFiltering) {
   const std::string kSanXing = "三星应用商店";
   const std::string kVivo = "vivo预装";
@@ -1021,21 +1021,31 @@ TEST_F(E2EFilterTest, parquetMRVersionStringStatsRowGroupFiltering) {
     rowReader->updateRuntimeStats(stats);
   };
 
-  // parquet-mr 1.8.2: stats are trusted. Under memcmp ordering, row group 1
+  // parquet-mr 1.10.0+: stats are trusted. Under memcmp ordering, row group 1
   // has min="360手机助手" max="三星应用商店" which contains "360手机助手", so
   // it is read. Row group 2 has min="vivo预装" max="三星应用商店" which does
   // not contain "360手机助手" (it falls below memcmp min), so it is skipped.
-  RuntimeStats stats182;
-  writeAndGetStats("parquet-mr version 1.8.2", stats182);
-  EXPECT_EQ(stats182.skippedStrides, 1);
-  EXPECT_EQ(stats182.processedStrides, 1);
+  {
+    RuntimeStats stats;
+    writeAndGetStats("parquet-mr version 1.10.0", stats);
+    EXPECT_EQ(stats.skippedStrides, 1);
+    EXPECT_EQ(stats.processedStrides, 1);
+  }
 
-  // parquet-mr 1.8.1: stats are untrusted (signed byte ordering bug), so no
+  // parquet-mr < 1.10.0: stats are untrusted (signed byte ordering bug), so no
   // row groups are skipped. Both row groups are scanned.
-  RuntimeStats stats181;
-  writeAndGetStats("parquet-mr version 1.8.1", stats181);
-  EXPECT_EQ(stats181.skippedStrides, 0);
-  EXPECT_EQ(stats181.processedStrides, 2);
+  for (const char* createdBy : {
+           "parquet-mr version 1.8.1",
+           "parquet-mr version 1.8.2",
+           "parquet-mr version 1.8.3",
+           "parquet-mr version 1.9.1",
+       }) {
+    SCOPED_TRACE(createdBy);
+    RuntimeStats stats;
+    writeAndGetStats(createdBy, stats);
+    EXPECT_EQ(stats.skippedStrides, 0);
+    EXPECT_EQ(stats.processedStrides, 2);
+  }
 }
 
 TEST_F(E2EFilterTest, booleanRle) {
