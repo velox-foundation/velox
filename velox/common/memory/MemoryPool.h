@@ -175,6 +175,12 @@ class MemoryPool : public std::enable_shared_from_this<MemoryPool> {
     /// arbitrator instead of the MemoryManager's default. Same ownership
     /// contract as 'customAllocator'.
     MemoryArbitrator* customArbitrator{nullptr};
+
+    /// If true, the pool has no allocator: it only accounts memory allocated
+    /// outside Velox, through reservations and reportExternalAllocation().
+    /// Calls that need an allocator are not supported. 'customAllocator' must
+    /// be null. Inherited by child pools.
+    bool accountingOnly{false};
   };
 
   /// Constructs a named memory pool with specified 'name', 'parent' and 'kind'.
@@ -786,6 +792,7 @@ class MemoryPoolImpl : public MemoryPool {
     return manager_;
   }
 
+  /// Returns nullptr for an accounting-only pool.
   MemoryAllocator* testingAllocator() const {
     return allocator_;
   }
@@ -1010,7 +1017,9 @@ class MemoryPoolImpl : public MemoryPool {
     out << "Memory Pool[" << name_ << " " << kindString(kind_) << " root["
         << root()->name() << "] parent["
         << (isRoot() ? "null" : parent_->name()) << "] "
-        << MemoryAllocator::kindString(allocator_->kind())
+        << (allocator_ == nullptr
+                ? "NONE"
+                : MemoryAllocator::kindString(allocator_->kind()))
         << (trackUsage_ ? " track-usage" : " no-usage-track")
         << (threadSafe_ ? " thread-safe" : " non-thread-safe") << "]<";
     if (maxCapacity() != kMaxMemory) {
@@ -1109,7 +1118,18 @@ class MemoryPoolImpl : public MemoryPool {
 
   void handleAllocationFailure(const std::string& failureMessage);
 
+  // Throws if the pool is accounting-only, naming 'operation'. The null test
+  // is inline so that ordinary pools pay one compare per call.
+  FOLLY_ALWAYS_INLINE void checkHasAllocator(std::string_view operation) const {
+    if (allocator_ == nullptr) [[unlikely]] {
+      failNoAllocator(operation);
+    }
+  }
+
+  [[noreturn]] void failNoAllocator(std::string_view operation) const;
+
   MemoryManager* const manager_;
+  // Null if and only if the pool is accounting-only.
   MemoryAllocator* const allocator_;
   MemoryArbitrator* const arbitrator_;
 

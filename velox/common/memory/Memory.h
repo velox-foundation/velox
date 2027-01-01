@@ -225,11 +225,14 @@ class MemoryManager {
           std::nullopt);
 
   /// Creates a root memory pool backed by 'resource'. The pool's capacity
-  /// comes from 'resource->maxCapacity'; its reclaimer comes from
-  /// 'resource->reclaimerFactory()'; its allocator and arbitrator are
-  /// borrowed from 'resource->allocator' and 'resource->arbitrator'. The
-  /// caller (typically via CustomMemoryResourceRegistry) is responsible
-  /// for keeping 'resource' alive while the pool exists.
+  /// comes from 'resource->maxCapacity()'; its reclaimer comes from
+  /// 'resource->newReclaimer()' and is null if the resource has no reclaimer
+  /// factory; its allocator and arbitrator are borrowed from
+  /// 'resource->allocator()' and 'resource->arbitrator()'. The arbitrator is
+  /// the resource's own stand-in if it was built without one. If the resource
+  /// has no allocator, the pool is accounting-only and has no allocator. The
+  /// caller (typically via CustomMemoryResourceRegistry) is responsible for
+  /// keeping 'resource' alive while the pool exists.
   std::shared_ptr<MemoryPool> addCustomRootPool(
       const std::string& name,
       std::shared_ptr<CustomMemoryResource> resource,
@@ -316,15 +319,18 @@ class MemoryManager {
       std::unique_ptr<MemoryReclaimer>& reclaimer,
       MemoryPool::Options& options);
 
-  // 'customAllocator' and 'customArbitrator' are borrowed pointers; if both
-  // are null, the manager's default tier is used.
+  // 'customAllocator' and 'customArbitrator' are borrowed pointers; a null one
+  // is replaced by the manager's default. The exception is an accounting-only
+  // pool ('accountingOnly' true): it has no allocator, and 'customAllocator'
+  // must be null.
   std::shared_ptr<MemoryPool> addRootPoolImpl(
       const std::string& name,
       int64_t maxCapacity,
       std::unique_ptr<MemoryReclaimer> reclaimer,
       const std::optional<MemoryPool::DebugOptions>& poolDebugOpts,
       MemoryAllocator* customAllocator,
-      MemoryArbitrator* customArbitrator);
+      MemoryArbitrator* customArbitrator,
+      bool accountingOnly);
 
   void dropPool(MemoryPool* pool);
 

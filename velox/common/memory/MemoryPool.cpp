@@ -169,6 +169,24 @@ void treeMemoryUsageVisitor(
   if (debugEnabled()) [[unlikely]] { \
     leakCheckDbg();                  \
   }
+
+// Returns the allocator of a new pool: none if the pool is accounting-only,
+// otherwise the custom allocator or the manager's default, which is never
+// null. So a pool has no allocator if and only if it is accounting-only.
+MemoryAllocator* selectAllocator(
+    const MemoryPool::Options& options,
+    MemoryManager* manager,
+    const std::string& name) {
+  if (options.accountingOnly) {
+    VELOX_CHECK(
+        options.customAllocator == nullptr,
+        "An accounting-only memory pool cannot have a custom allocator: {}",
+        name);
+    return nullptr;
+  }
+  return options.customAllocator != nullptr ? options.customAllocator
+                                            : manager->allocator();
+}
 } // namespace
 
 std::string MemoryPool::Stats::toString() const {
@@ -453,9 +471,7 @@ MemoryPoolImpl::MemoryPoolImpl(
     const Options& options)
     : MemoryPool{name, kind, parent, options},
       manager_{memoryManager},
-      allocator_{
-          options.customAllocator != nullptr ? options.customAllocator
-                                             : manager_->allocator()},
+      allocator_{selectAllocator(options, memoryManager, name)},
       arbitrator_{
           options.customArbitrator != nullptr ? options.customArbitrator
                                               : manager_->arbitrator()},
@@ -530,6 +546,7 @@ MemoryPool::Stats MemoryPoolImpl::statsLocked() const {
 void* MemoryPoolImpl::allocate(
     int64_t size,
     std::optional<uint32_t> alignment) {
+  checkHasAllocator(__FUNCTION__);
   if (alignment.has_value()) {
     const auto alignmentValue = alignment.value();
     if (!(bits::isPowerOfTwo(alignmentValue) && alignmentValue <= alignment_))
@@ -569,6 +586,7 @@ void MemoryPoolImpl::reportExternalAllocation(int64_t size) {
 }
 
 void* MemoryPoolImpl::allocateZeroFilled(int64_t numEntries, int64_t sizeEach) {
+  checkHasAllocator(__FUNCTION__);
   CHECK_AND_INC_MEM_OP_STATS(this, Allocs);
   const auto size = sizeEach * numEntries;
   const auto alignedSize = sizeAlign(size);
@@ -590,6 +608,7 @@ void* MemoryPoolImpl::allocateZeroFilled(int64_t numEntries, int64_t sizeEach) {
 }
 
 void* MemoryPoolImpl::reallocate(void* p, int64_t size, int64_t newSize) {
+  checkHasAllocator(__FUNCTION__);
   CHECK_AND_INC_MEM_OP_STATS(this, Allocs);
   const auto alignedNewSize = sizeAlign(newSize);
   const auto alignedOldSize = sizeAlign(size);
@@ -645,6 +664,7 @@ void* MemoryPoolImpl::reallocate(void* p, int64_t size, int64_t newSize) {
 }
 
 void MemoryPoolImpl::free(void* p, int64_t size) {
+  checkHasAllocator(__FUNCTION__);
   CHECK_AND_INC_MEM_OP_STATS(this, Frees);
   const auto alignedSize = sizeAlign(size);
   DEBUG_RECORD_FREE(p, size);
@@ -653,6 +673,7 @@ void MemoryPoolImpl::free(void* p, int64_t size) {
 }
 
 void* MemoryPoolImpl::allocateAligned(int64_t size, uint32_t alignment) {
+  checkHasAllocator(__FUNCTION__);
   VELOX_CHECK_GT(size, 0);
   VELOX_CHECK(
       bits::isPowerOfTwo(alignment),
@@ -679,6 +700,7 @@ void MemoryPoolImpl::freeAligned(
     void* buffer,
     int64_t size,
     uint32_t alignment) {
+  checkHasAllocator(__FUNCTION__);
   VELOX_CHECK_NOT_NULL(buffer);
   CHECK_AND_INC_MEM_OP_STATS(this, Frees);
   const auto alignedSize = sizeAlign(size, alignment);
@@ -688,6 +710,9 @@ void MemoryPoolImpl::freeAligned(
 
 bool MemoryPoolImpl::transferTo(MemoryPool* dest, void* buffer, uint64_t size) {
   if (!isLeaf() || !dest->isLeaf()) {
+    return false;
+  }
+  if (allocator_ == nullptr) {
     return false;
   }
   VELOX_CHECK_NOT_NULL(dest);
@@ -718,6 +743,7 @@ void MemoryPoolImpl::allocateNonContiguous(
     MachinePageCount numPages,
     Allocation& out,
     MachinePageCount minSizeClass) {
+  checkHasAllocator(__FUNCTION__);
   CHECK_AND_INC_MEM_OP_STATS(this, Allocs);
   if (!out.empty()) {
     INC_MEM_OP_STATS(Frees);
@@ -754,6 +780,12 @@ void MemoryPoolImpl::allocateNonContiguous(
 }
 
 void MemoryPoolImpl::freeNonContiguous(Allocation& allocation) {
+  // An accounting-only pool never holds an allocation, so freeing an empty
+  // one is a no-op rather than an error.
+  if (allocator_ == nullptr && allocation.empty()) {
+    return;
+  }
+  checkHasAllocator(__FUNCTION__);
   CHECK_AND_INC_MEM_OP_STATS(this, Frees);
   DEBUG_RECORD_FREE(allocation);
   const int64_t freedBytes = allocator_->freeNonContiguous(allocation);
@@ -762,10 +794,12 @@ void MemoryPoolImpl::freeNonContiguous(Allocation& allocation) {
 }
 
 MachinePageCount MemoryPoolImpl::largestSizeClass() const {
+  checkHasAllocator(__FUNCTION__);
   return allocator_->largestSizeClass();
 }
 
 const std::vector<MachinePageCount>& MemoryPoolImpl::sizeClasses() const {
+  checkHasAllocator(__FUNCTION__);
   return allocator_->sizeClasses();
 }
 
@@ -773,6 +807,7 @@ void MemoryPoolImpl::allocateContiguous(
     MachinePageCount numPages,
     ContiguousAllocation& out,
     MachinePageCount maxPages) {
+  checkHasAllocator(__FUNCTION__);
   CHECK_AND_INC_MEM_OP_STATS(this, Allocs);
   if (!out.empty()) {
     INC_MEM_OP_STATS(Frees);
@@ -807,6 +842,11 @@ void MemoryPoolImpl::allocateContiguous(
 }
 
 void MemoryPoolImpl::freeContiguous(ContiguousAllocation& allocation) {
+  // See freeNonContiguous().
+  if (allocator_ == nullptr && allocation.empty()) {
+    return;
+  }
+  checkHasAllocator(__FUNCTION__);
   CHECK_AND_INC_MEM_OP_STATS(this, Frees);
   const int64_t bytesToFree = allocation.size();
   DEBUG_RECORD_FREE(allocation);
@@ -818,6 +858,7 @@ void MemoryPoolImpl::freeContiguous(ContiguousAllocation& allocation) {
 void MemoryPoolImpl::growContiguous(
     MachinePageCount increment,
     ContiguousAllocation& allocation) {
+  checkHasAllocator(__FUNCTION__);
   if (!allocator_->growContiguous(
           increment, allocation, [this](uint64_t allocBytes, bool preAlloc) {
             if (preAlloc) {
@@ -900,7 +941,8 @@ std::shared_ptr<MemoryPool> MemoryPoolImpl::genChild(
           .getPreferredSize = getPreferredSize,
           .debugOptions = debugOptions_,
           .customAllocator = allocator_,
-          .customArbitrator = arbitrator_});
+          .customArbitrator = arbitrator_,
+          .accountingOnly = (allocator_ == nullptr)});
 }
 
 bool MemoryPoolImpl::maybeReserve(uint64_t increment) {
@@ -1579,5 +1621,12 @@ void MemoryPoolImpl::handleAllocationFailure(
   }
 
   VELOX_MEM_ALLOC_ERROR(failureMessage);
+}
+
+void MemoryPoolImpl::failNoAllocator(std::string_view operation) const {
+  VELOX_FAIL(
+      "{} is not supported by an accounting-only memory pool: {}",
+      operation,
+      name_);
 }
 } // namespace facebook::velox::memory
