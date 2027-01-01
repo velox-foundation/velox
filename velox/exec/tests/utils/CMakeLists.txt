@@ -16,6 +16,15 @@ add_library(velox_local_exchange_source LocalExchangeSource.cpp LocalFixedPoint.
 velox_add_test_headers(velox_local_exchange_source LocalExchangeSource.h LocalFixedPoint.h)
 target_link_libraries(velox_local_exchange_source velox_exec velox_test_util fmt::fmt)
 
+add_library(velox_test_index_storage_connector TestIndexStorageConnector.cpp)
+velox_add_test_headers(velox_test_index_storage_connector TestIndexStorageConnector.h)
+target_link_libraries(
+  velox_test_index_storage_connector
+  velox_exec
+  velox_expression
+  velox_test_util
+)
+
 add_library(
   velox_exec_test_lib
   AggregationResolver.cpp
@@ -31,7 +40,6 @@ add_library(
   SumNonPODAggregate.cpp
   TableWriterTestBase.cpp
   TaskMonitor.cpp
-  TestIndexStorageConnector.cpp
   TpchQueryBuilder.cpp
   TpcdsQueryBuilder.cpp
   VeloxPlanLoader.cpp
@@ -61,7 +69,6 @@ velox_add_test_headers(
   SumNonPODAggregate.h
   TableWriterTestBase.h
   TaskMonitor.h
-  TestIndexStorageConnector.h
   TpchQueryBuilder.h
   TpcdsQueryBuilder.h
   VectorTestUtil.h
@@ -72,6 +79,7 @@ target_link_libraries(
   velox_exec_test_lib
   velox_parse_utils
   velox_local_exchange_source
+  velox_test_index_storage_connector
   velox_vector_test_lib
   velox_vector_fuzzer
   velox_cursor
