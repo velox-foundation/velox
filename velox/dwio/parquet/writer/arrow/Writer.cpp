@@ -342,6 +342,13 @@ class FileWriterImpl : public FileWriter {
     return Status::OK();
   }
 
+  Status addKeyValueMetadata(
+      const std::shared_ptr<const ::arrow::KeyValueMetadata>& keyValueMetadata)
+      override {
+    PARQUET_CATCH_NOT_OK(writer_->addKeyValueMetadata(keyValueMetadata));
+    return Status::OK();
+  }
+
   Status close() override {
     if (!closed_) {
       // Make idempotent.

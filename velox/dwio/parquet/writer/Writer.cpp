@@ -22,6 +22,7 @@
 #include <arrow/c/bridge.h>
 #include <arrow/io/interfaces.h>
 #include <arrow/table.h>
+#include <arrow/util/key_value_metadata.h>
 #include "velox/common/Casts.h"
 #include "velox/common/base/Pointers.h"
 #include "velox/common/config/Config.h"
@@ -444,6 +445,11 @@ Writer::Writer(
       schema_(std::move(schema)) {
   const auto& parquetWriterOptions = getFormatOptions(options);
   validateSchemaRecursive(schema_, parquetWriterOptions.parquetFieldIds);
+  // The writer stores the Arrow schema under this key to restore it on read, so
+  // a user entry would corrupt the file.
+  VELOX_USER_CHECK(
+      !parquetWriterOptions.keyValueMetadata.contains("ARROW:schema"),
+      "Key-value metadata must not use the reserved key: ARROW:schema");
   auto parquetWriteTimestampUnit =
       parquetWriterOptions.parquetWriteTimestampUnit;
   if (const auto serdeTimestampUnitIt = options.serdeParameters.find(
@@ -486,6 +492,7 @@ Writer::Writer(
       getArrowParquetWriterOptions(options, parquetWriterOptions, flushPolicy_);
   setMemoryReclaimers();
   writeInt96AsTimestamp_ = parquetWriterOptions.writeInt96AsTimestamp;
+  keyValueMetadata_ = parquetWriterOptions.keyValueMetadata;
   arrowMemoryPool_ = parquetWriterOptions.arrowMemoryPool;
   // The Arrow memory pool is optional. When it is not provided, fall back to
   // Arrow's default pool so the Arrow write path always has a valid allocator.
@@ -593,6 +600,18 @@ void Writer::write(const VectorPtr& data) {
             stream_,
             arrowContext_->properties,
             arrowProperties));
+    if (!keyValueMetadata_.empty()) {
+      std::vector<std::string> keys;
+      std::vector<std::string> values;
+      keys.reserve(keyValueMetadata_.size());
+      values.reserve(keyValueMetadata_.size());
+      for (const auto& [key, value] : keyValueMetadata_) {
+        keys.push_back(key);
+        values.push_back(value);
+      }
+      PARQUET_THROW_NOT_OK(arrowContext_->writer->addKeyValueMetadata(
+          ::arrow::key_value_metadata(std::move(keys), std::move(values))));
+    }
   }
 
   PARQUET_THROW_NOT_OK(arrowContext_->writer->writeRecordBatch(*recordBatch));

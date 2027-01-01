@@ -16,6 +16,7 @@
 
 #include <arrow/io/memory.h>
 #include <arrow/type.h>
+#include <arrow/util/key_value_metadata.h>
 #include <folly/init/Init.h>
 #include <gmock/gmock.h>
 #include <thrift/lib/cpp2/protocol/Serializer.h>
@@ -2381,6 +2382,60 @@ TEST_F(ParquetWriterTest, rowGroupSizeConfigValidation) {
       factory.createFormatOptions(largeSizeConfig, session));
   ASSERT_TRUE(options->rowGroupSizeBytes.has_value());
   EXPECT_EQ(options->rowGroupSizeBytes.value(), 10'133'099'161'583'616'000ULL);
+}
+
+TEST_F(ParquetWriterTest, keyValueMetadata) {
+  constexpr int32_t kRows = 10;
+  auto data = makeRowVector(
+      {"c0"}, {makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+
+  // Reads the key-value metadata of the footer of the file in 'sink'.
+  auto readKeyValueMetadata = [](dwio::common::MemorySink* sink) {
+    auto buffer = std::make_shared<::arrow::Buffer>(
+        reinterpret_cast<const uint8_t*>(sink->data()), sink->size());
+    auto fileReader = parquetArrow::ParquetFileReader::open(
+        std::make_shared<::arrow::io::BufferReader>(buffer));
+    std::map<std::string, std::string> result;
+    const auto& keyValueMetadata = fileReader->metadata()->keyValueMetadata();
+    if (keyValueMetadata != nullptr) {
+      for (int64_t i = 0; i < keyValueMetadata->size(); ++i) {
+        result.emplace(keyValueMetadata->key(i), keyValueMetadata->value(i));
+      }
+    }
+    return result;
+  };
+
+  // The footer has no custom entries unless asked for.
+  {
+    ParquetWriterOptions options;
+    auto* sink = write(data, options);
+    EXPECT_TRUE(readKeyValueMetadata(sink).empty());
+  }
+
+  // The entries are stored as is, including an empty value and non-ASCII text,
+  // and the data stays readable.
+  {
+    ParquetWriterOptions options;
+    options.keyValueMetadata = {
+        {"org.example.version", "1.2.3"},
+        {"org.example.schema", R"({"type":"struct","fields":[]})"},
+        {"org.example.empty", ""},
+        {"org.example.unicode", "\xC3\xA9\xE2\x82\xAC"}};
+    auto* sink = write(data, options);
+    EXPECT_EQ(readKeyValueMetadata(sink), options.keyValueMetadata);
+
+    auto reader = createReaderInMemory(*sink);
+    EXPECT_EQ(reader->numberOfRows(), kRows);
+  }
+
+  // The key used by the writer to store the Arrow schema is reserved.
+  {
+    ParquetWriterOptions options;
+    options.keyValueMetadata = {{"ARROW:schema", "x"}};
+    VELOX_ASSERT_THROW(
+        write(data, options),
+        "Key-value metadata must not use the reserved key: ARROW:schema");
+  }
 }
 
 } // namespace
