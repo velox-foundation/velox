@@ -47,6 +47,7 @@ DEFINE_int64(
     "(use it to reproduce previous results).");
 
 using facebook::velox::fuzzer::ArgValuesGenerator;
+using facebook::velox::fuzzer::BitGetArgValuesGenerator;
 using facebook::velox::fuzzer::FuzzerRunner;
 using facebook::velox::fuzzer::LevenshteinArgValuesGenerator;
 
@@ -153,6 +154,7 @@ int main(int argc, char** argv) {
 
   std::unordered_map<std::string, std::shared_ptr<ArgValuesGenerator>>
       argValuesGenerators = {
+          {"bit_get", std::make_shared<BitGetArgValuesGenerator>()},
           {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()}};
 
   std::shared_ptr<ReferenceQueryRunner> referenceQueryRunner{nullptr};

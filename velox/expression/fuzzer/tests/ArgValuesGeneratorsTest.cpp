@@ -124,5 +124,72 @@ TEST(ArgValuesGeneratorsTest, levenshtein) {
   }
 }
 
+TEST(ArgValuesGeneratorsTest, bitGet) {
+  const std::vector<std::pair<TypePtr, int32_t>> widths{
+      {TINYINT(), 8}, {SMALLINT(), 16}, {INTEGER(), 32}, {BIGINT(), 64}};
+  VectorFuzzer::Options options;
+  options.nullRatio = 0;
+  FuzzerGenerator rng{0};
+  ExpressionFuzzerState state{rng, 5};
+  BitGetArgValuesGenerator generator;
+
+  for (const auto& [type, width] : widths) {
+    SCOPED_TRACE(type->toString());
+    const CallableSignature signature{
+        .name = "bit_get",
+        .args = {type, INTEGER()},
+        .returnType = TINYINT(),
+        .constantArgs = {false, false},
+    };
+
+    constexpr int kNumExpressions = 200;
+    int numValidExpressions = 0;
+    bool sawMixedNegative = false;
+    bool sawZero = false;
+    bool sawInterior = false;
+    bool sawLastBit = false;
+    bool sawMixedPastEnd = false;
+    for (int i = 0; i < kNumExpressions; ++i) {
+      state.reset();
+      const auto args = generator.generate(signature, options, rng, state);
+      ASSERT_EQ(args.size(), 2);
+      EXPECT_EQ(args[0], nullptr);
+      const auto positionField =
+          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(args[1]);
+      ASSERT_NE(positionField, nullptr);
+      ASSERT_EQ(state.inputRowNames_.size(), 1);
+      EXPECT_EQ(positionField->name(), state.inputRowNames_.front());
+      ASSERT_EQ(state.customInputGenerators_.size(), 1);
+      const auto& positions = state.customInputGenerators_.front();
+      ASSERT_NE(positions, nullptr);
+
+      bool hasValid = false;
+      bool hasNegative = false;
+      bool hasPastEnd = false;
+      for (int j = 0; j < 20; ++j) {
+        const auto position = positions->generate().value<int32_t>();
+        EXPECT_GE(position, -1);
+        EXPECT_LE(position, width);
+        hasValid |= position >= 0 && position < width;
+        hasNegative |= position == -1;
+        hasPastEnd |= position == width;
+        sawZero |= position == 0;
+        sawInterior |= position > 0 && position < width - 1;
+        sawLastBit |= position == width - 1;
+      }
+      numValidExpressions += !hasNegative && !hasPastEnd;
+      sawMixedNegative |= hasValid && hasNegative;
+      sawMixedPastEnd |= hasValid && hasPastEnd;
+    }
+
+    EXPECT_GT(numValidExpressions, kNumExpressions * 3 / 4);
+    EXPECT_TRUE(sawMixedNegative);
+    EXPECT_TRUE(sawZero);
+    EXPECT_TRUE(sawInterior);
+    EXPECT_TRUE(sawLastBit);
+    EXPECT_TRUE(sawMixedPastEnd);
+  }
+}
+
 } // namespace
 } // namespace facebook::velox::fuzzer::test

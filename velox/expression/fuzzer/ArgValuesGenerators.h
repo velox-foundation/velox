@@ -266,4 +266,19 @@ class LevenshteinArgValuesGenerator : public ArgValuesGenerator {
       ExpressionFuzzerState& state) override;
 };
 
+/// Generates mostly valid Spark bit_get positions for the input type's width,
+/// including deliberate cases at and just outside the valid boundaries.
+class BitGetArgValuesGenerator : public ArgValuesGenerator {
+ public:
+  ~BitGetArgValuesGenerator() override = default;
+
+  /// Generates a position column while leaving the value argument
+  /// unconstrained.
+  std::vector<core::TypedExprPtr> generate(
+      const CallableSignature& signature,
+      const VectorFuzzer::Options& options,
+      FuzzerGenerator& rng,
+      ExpressionFuzzerState& state) override;
+};
+
 } // namespace facebook::velox::fuzzer
