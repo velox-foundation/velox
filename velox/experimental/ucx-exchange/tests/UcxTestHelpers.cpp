@@ -21,19 +21,34 @@
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <rmm/device_buffer.hpp>
+#include <cuda/buffer>
+#include <cuda/memory_resource>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
 using namespace facebook::velox::core;
 
 namespace facebook::velox::ucx_exchange {
+namespace {
+
+std::unordered_map<std::string, std::string> outputBufferConfig(
+    std::optional<uint64_t> maxOutputBufferBytes) {
+  std::unordered_map<std::string, std::string> configSettings;
+  if (maxOutputBufferBytes.has_value()) {
+    configSettings.emplace(
+        velox::core::QueryConfig::kMaxOutputBufferSize,
+        std::to_string(*maxOutputBufferBytes));
+  }
+  return configSettings;
+}
+
+} // namespace
 
 std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
     std::shared_ptr<memory::MemoryPool> pool,
     RowTypePtr rowType,
-    uint64_t kMaxOutputBufferSize) {
+    std::optional<uint64_t> maxOutputBufferBytes) {
   VLOG(3) << "Testing SourceTask";
   const size_t vectorSize = 10;
 
@@ -59,9 +74,7 @@ std::shared_ptr<Task> createSourceTask(
       std::make_shared<folly::CPUThreadPoolExecutor>(
           std::thread::hardware_concurrency()));
 
-  std::unordered_map<std::string, std::string> configSettings{
-      {velox::core::QueryConfig::kMaxOutputBufferSize,
-       std::to_string(kMaxOutputBufferSize)}};
+  auto configSettings = outputBufferConfig(maxOutputBufferBytes);
 
   auto queryCtx = core::QueryCtx::create(
       executor.get(), core::QueryConfig(std::move(configSettings)));
@@ -108,7 +121,7 @@ std::shared_ptr<Task> createPartitionedOutputTask(
     RowTypePtr rowType,
     int numPartitions,
     const std::vector<std::string>& partitionKeys,
-    uint64_t kMaxOutputBufferSize,
+    std::optional<uint64_t> maxOutputBufferBytes,
     const std::unordered_map<std::string, std::string>& extraConfig,
     bool replicateNullsAndAny) {
   VLOG(3) << "Creating PartitionedOutput task with " << numPartitions
@@ -138,9 +151,7 @@ std::shared_ptr<Task> createPartitionedOutputTask(
       std::make_shared<folly::CPUThreadPoolExecutor>(
           std::thread::hardware_concurrency()));
 
-  std::unordered_map<std::string, std::string> configSettings{
-      {velox::core::QueryConfig::kMaxOutputBufferSize,
-       std::to_string(kMaxOutputBufferSize)}};
+  auto configSettings = outputBufferConfig(maxOutputBufferBytes);
   configSettings.insert(extraConfig.begin(), extraConfig.end());
 
   auto queryCtx = core::QueryCtx::create(
@@ -186,12 +197,12 @@ template <typename T>
 std::unique_ptr<cudf::column> make_numeric_column_from_vector(
     const std::vector<T>& host_values,
     cuda::stream_ref stream = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr =
+    cuda::mr::device_resource_ref mr =
         cudf::get_current_device_resource_ref()) {
   size_t num_rows = host_values.size();
 
   // Allocate a device buffer of the correct size
-  rmm::device_buffer data(num_rows * sizeof(T), stream, mr);
+  cuda::device_buffer<T> data(stream, mr, num_rows, cuda::no_init);
 
   // Copy host -> device
   cudaMemcpyAsync(
@@ -215,10 +226,10 @@ std::unique_ptr<cudf::column> make_numeric_column_from_vector(
 }
 
 // Creates device buffer with concatenated string bytes from host vector
-rmm::device_buffer make_chars_buffer_from_host(
+cuda::device_buffer<char> make_chars_buffer_from_host(
     const std::vector<std::string>& host_strings,
     cuda::stream_ref stream = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr =
+    cuda::mr::device_resource_ref mr =
         cudf::get_current_device_resource_ref()) {
   // Compute total bytes needed
   size_t total_bytes = 0;
@@ -226,7 +237,8 @@ rmm::device_buffer make_chars_buffer_from_host(
     total_bytes += s.size();
 
   // Allocate device buffer of appropriate size
-  rmm::device_buffer chars_buffer(total_bytes, stream, mr);
+  cuda::device_buffer<char> chars_buffer(
+      stream, mr, total_bytes, cuda::no_init);
 
   // Copy host string data into one contiguous host buffer first
   std::vector<char> host_concat;

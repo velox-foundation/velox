@@ -16,6 +16,7 @@
 
 #include "velox/functions/sparksql/ArrayGetFunction.h"
 #include "velox/functions/lib/SubscriptUtil.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 
 namespace facebook::velox::functions::sparksql {
@@ -28,16 +29,19 @@ namespace {
 // array[index] throws for a negative or out-of-bounds index when ANSI mode is
 // enabled, so get_array_item picks the instance from the query config.
 // - failOnError = false: returns NULL for a negative or out-of-bounds index.
-// - failOnError = true: throws for a negative or out-of-bounds index.
+// - failOnError = true: throws for a negative or out-of-bounds index, with the
+//   error code SPARK:INVALID_ARRAY_INDEX.
 template <bool failOnError>
 class ArrayGetFunction : public SubscriptImpl<
                              /* allowNegativeIndices */ !failOnError,
-                             /* nullOnNegativeIndices */ !failOnError,
+                             /* nullOnIndicesBelowStart */ !failOnError,
                              /* allowOutOfBound */ !failOnError,
                              /* indexStartsAtOne */ false> {
  public:
   ArrayGetFunction()
-      : SubscriptImpl<!failOnError, !failOnError, !failOnError, false>(false) {}
+      : SubscriptImpl<!failOnError, !failOnError, !failOnError, false>(
+            false,
+            spark_error_code::kInvalidArrayIndex) {}
 
   static std::vector<std::shared_ptr<exec::FunctionSignature>> signatures() {
     std::vector<std::shared_ptr<exec::FunctionSignature>> signatures;

@@ -133,6 +133,7 @@ jobs:
     outputs:
       cudf-changes: ${{ steps.changes.outputs.cudf }}
       wave-nimble-changes: ${{ steps.wave-nimble-changes.outputs.wave-nimble }}
+      openzl-changes: ${{ steps.openzl-changes.outputs.openzl }}
       build-outcome: ${{ steps.build.outcome }}
       build-failure-details: ${{ steps.build-errors.outputs.build-failure-details }}
       test-outcome: ${{ steps.retry-tests.outcome != 'skipped' && steps.retry-tests.outcome || steps.tests.outcome }}
@@ -242,7 +243,7 @@ jobs:
           # Strip ANSI escape sequences before grepping — the build uses
           # -fdiagnostics-color=always which embeds SGR and erase (ESC[K)
           # codes that prevent matching literal ': error:'.
-          BUILD_ERRORS=$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/build-output.log | grep -E ' (error|fatal error):' | head -50 || true)
+          BUILD_ERRORS=$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/build-output.log | grep -E ' (error|fatal error):|undefined reference to' | head -50 || true)
           if [[ -n $BUILD_ERRORS ]]; then
             {
               echo 'build-failure-details<<EOF'
@@ -433,14 +434,16 @@ jobs:
       - name: Check Wave Nimble GPU Changes
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: wave-nimble-changes
-        # The Wave Nimble reader tests need a GPU; the wave-nimble-gpu-tests
-        # job runs them on the binaries this build uploads.
+        # The Wave tests need a GPU; the wave-nimble-gpu-tests job runs the
+        # Wave operator, expression fuzzer, Nimble and Parquet reader tests on
+        # the binaries this build uploads.
         if: ${{ inputs.is-full-mode && ! inputs.use-clang && always() }}
         with:
           filters: |
             wave-nimble:
               - 'velox/experimental/wave/**'
               - 'velox/dwio/nimble/**'
+              - 'velox/dwio/parquet/**'
               - '.github/scripts/check-gpu-test-log.sh'
 
       - name: Copy Shared Libraries for the Wave Nimble GPU Tests
@@ -451,7 +454,7 @@ jobs:
           mkdir -p "$WAVE_TESTS_DIR/wave-libs"
           # The libraries of the tests except those of the C runtime and the
           # CUDA driver, which the GPU runner has.
-          for exe in velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
+          for exe in velox_wave_exec_test velox_wave_expression_fuzzer_test velox_wave_nimble_test velox_wave_nimble_fuzzer_test velox_wave_parquet_test velox_wave_parquet_fuzzer_test; do
             ldd "$WAVE_TESTS_DIR/$exe"
           done |
             sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
@@ -467,10 +470,55 @@ jobs:
           name: wavenimblegputests
           path: |
             velox/experimental/wave/exec/tests/CMakeLists.txt
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_exec_test
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_expression_fuzzer_test
             _build/release/velox/experimental/wave/exec/tests/velox_wave_nimble_test
             _build/release/velox/experimental/wave/exec/tests/velox_wave_nimble_fuzzer_test
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_parquet_test
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_parquet_fuzzer_test
             _build/release/velox/experimental/wave/exec/tests/CTestTestfile.cmake
             _build/release/velox/experimental/wave/exec/tests/wave-libs.tar
+          retention-days: ${{ env.RETENTION }}
+
+      - name: Check OpenZL GPU Changes
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: openzl-changes
+        # The GPU OpenZL decoder test needs a GPU; the openzl-gpu-tests job
+        # runs it on the binary this build uploads.
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && always() }}
+        with:
+          filters: |
+            openzl:
+              - 'velox/experimental/openzl/**'
+              - 'CMake/resolve_dependency_modules/openzl.cmake'
+              - 'CMake/resolve_dependency_modules/openzl/**'
+              - '.github/scripts/check-gpu-test-log.sh'
+
+      - name: Copy Shared Libraries for the OpenZL GPU Test
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.openzl-changes.outputs.openzl == 'true' && always() }}
+        env:
+          OPENZL_DIR: _build/release/velox/experimental/openzl
+        run: |
+          mkdir -p "$OPENZL_DIR/openzl-libs"
+          # The libraries of the test except those of the C runtime and the
+          # CUDA driver, which the GPU runner has.
+          ldd "$OPENZL_DIR/tests/velox_openzl_gpu_test" |
+            sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
+            grep -vE '^/(lib|usr/lib|lib64)/(libcuda|librt\.so|libm\.so|libstdc\+\+\.so|ld-linux-x86-64\.so|libc\.so)' |
+            sort -u |
+            xargs -r -I {} cp -L {} "$OPENZL_DIR/openzl-libs/"
+          tar -cvf "$OPENZL_DIR/openzl-libs.tar" -C "$OPENZL_DIR" openzl-libs
+
+      - name: Upload the OpenZL GPU Test
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.openzl-changes.outputs.openzl == 'true' && always() }}
+        with:
+          name: openzlgputest
+          path: |
+            velox/experimental/openzl/tests/CMakeLists.txt
+            _build/release/velox/experimental/openzl/tests/velox_openzl_gpu_test
+            _build/release/velox/experimental/openzl/tests/CTestTestfile.cmake
+            _build/release/velox/experimental/openzl/openzl-libs.tar
           retention-days: ${{ env.RETENTION }}
 
   adapters-build-status:
@@ -623,11 +671,11 @@ jobs:
           ctest --output-on-failure
 
   wave-nimble-gpu-tests:
-    # Runs the Wave Nimble reader tests, which need a GPU, on the binaries of
-    # the adapters build. The adapters build compiles CUDA for sm_70, which the
-    # T4 (sm_75) runs. Wave compiles its kernels at run time with NVRTC, which
-    # needs the CUDA headers and NVRTC's builtins library of the CUDA version
-    # of the build.
+    # Runs the Wave Nimble and Parquet reader tests, which need a GPU, on the
+    # binaries of the adapters build. The adapters build compiles CUDA for
+    # sm_70, which the T4 (sm_75) runs. Wave compiles its kernels at run time
+    # with NVRTC, which needs the CUDA headers and NVRTC's builtins library of
+    # the CUDA version of the build.
     runs-on: 4-core-ubuntu-gpu-t4
     needs: adapters
     if: ${{ inputs.is-full-mode && ! inputs.use-clang && needs.adapters.outputs.wave-nimble-changes == 'true' && needs.adapters.result == 'success' && always() }}
@@ -658,7 +706,7 @@ jobs:
           # The test file names the build container's workspace.
           sed -i "s|/__w/velox/velox|${GITHUB_WORKSPACE}|g" "$WAVE_TESTS_DIR/CTestTestfile.cmake"
           (cd "$WAVE_TESTS_DIR" && tar -xf wave-libs.tar)
-          for exe in velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
+          for exe in velox_wave_exec_test velox_wave_expression_fuzzer_test velox_wave_nimble_test velox_wave_nimble_fuzzer_test velox_wave_parquet_test velox_wave_parquet_fuzzer_test; do
             patchelf --force-rpath --set-rpath '$ORIGIN/wave-libs' "$WAVE_TESTS_DIR/$exe"
             chmod +x "$WAVE_TESTS_DIR/$exe"
           done
@@ -673,9 +721,58 @@ jobs:
           # Verbose, so that the log shows the GPU and the kernel launches of
           # each test.
           ctest -V --no-tests=error --timeout 2400 \
-            -R '^velox_wave_nimble_(fuzzer_)?test$' 2>&1 | tee /tmp/wave-gpu-tests.log
+            -R '^velox_wave_(exec|expression_fuzzer|nimble|nimble_fuzzer|parquet|parquet_fuzzer)_test$' 2>&1 |
+            tee /tmp/wave-gpu-tests.log
           "$GITHUB_WORKSPACE/.github/scripts/check-gpu-test-log.sh" \
             /tmp/wave-gpu-tests.log "Wave GPU" "Wave GPU kernel launches in "
+
+  openzl-gpu-tests:
+    # Runs the GPU OpenZL decoder test, which needs a GPU, on the binary of
+    # the adapters build. The adapters build compiles CUDA for sm_70, which
+    # the T4 (sm_75) runs.
+    runs-on: 4-core-ubuntu-gpu-t4
+    needs: adapters
+    if: ${{ inputs.is-full-mode && ! inputs.use-clang && needs.adapters.outputs.openzl-changes == 'true' && needs.adapters.result == 'success' && always() }}
+    timeout-minutes: 30
+    env:
+      OPENZL_DIR: _build/release/velox/experimental/openzl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Install Packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake patchelf
+
+      - name: Check NVIDIA Driver Version
+        run: |
+          nvidia-smi
+
+      - name: Download the OpenZL GPU Test
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openzlgputest
+
+      - name: Adapt Downloaded Files
+        run: |
+          # The test file names the build container's workspace.
+          sed -i "s|/__w/velox/velox|${GITHUB_WORKSPACE}|g" "$OPENZL_DIR/tests/CTestTestfile.cmake"
+          (cd "$OPENZL_DIR" && tar -xf openzl-libs.tar)
+          exe="$OPENZL_DIR/tests/velox_openzl_gpu_test"
+          patchelf --force-rpath --set-rpath '$ORIGIN/../openzl-libs' "$exe"
+          chmod +x "$exe"
+
+      - name: Run the OpenZL GPU Test
+        run: |
+          set -o pipefail
+          cd "$OPENZL_DIR/tests"
+          # Verbose, so that the log shows the GPU and the frames each test
+          # decoded on it.
+          ctest -V --no-tests=error 2>&1 | tee /tmp/openzl-gpu-test.log
+          "$GITHUB_WORKSPACE/.github/scripts/check-gpu-test-log.sh" \
+            /tmp/openzl-gpu-test.log "OpenZL GPU" "OpenZL GPU frames in "
 
   faiss-gpu:
     # Builds FAISS GPU with cuVS, which the adapters build leaves out.
@@ -847,16 +944,9 @@ jobs:
           install_fmt
           install_boost
           install_fast_float
-          # Build folly (and its gflags) shared under Clang so it matches the
-          # shared libvelox.so. A static folly links gflags statically, which
-          # then collides with the shared gflags velox links
-          # (VELOX_GFLAGS_TYPE=shared), registering gflags' flags twice and
-          # aborting every test at startup.
-          if [[ "${USE_CLANG}" = "true" ]]; then
-            VELOX_BUILD_SHARED=ON install_folly
-          else
-            install_folly
-          fi
+          # Build folly shared so it and libvelox.so use the system shared
+          # gflags. Both compilers need a single gflags registry at startup.
+          VELOX_BUILD_SHARED=ON install_folly
           install_fizz
           install_wangle
           install_mvfst
@@ -878,13 +968,9 @@ jobs:
           VELOX_DEPENDENCY_SOURCE: SYSTEM
           ICU_SOURCE: SYSTEM
           LibXml2_SOURCE: BUNDLED
-          # Use BUNDLED gflags to provide PIC static gflags for .so plugins.
-          # The container's folly is built with -DGFLAGS_SHARED=FALSE so its
-          # exported config references gflags_static which BUNDLED gflags provides.
-          gflags_SOURCE: BUNDLED
-          # Keep system glog (container's glog is built against the same gflags
-          # version). Without this, BUNDLED gflags cascades to BUNDLED glog
-          # which conflicts with system glog loaded transitively.
+          # Use the same system shared gflags as folly.
+          gflags_SOURCE: SYSTEM
+          # Resolve glog from the system to share folly's gflags library.
           glog_SOURCE: SYSTEM
           MAKEFLAGS: NUM_THREADS=32 MAX_HIGH_MEM_JOBS=8 MAX_LINK_JOBS=6
         run: |
@@ -894,11 +980,6 @@ jobs:
           BUILD_PROFILE=ubuntu-debug USE_CLANG="${USE_CLANG}" source .github/scripts/cmake-flags.sh
           if [[ "${USE_CLANG}" = "true" ]]; then
              export CC=/usr/bin/clang-15; export CXX=/usr/bin/clang++-15;
-             # folly is now built shared (linking the system libgflags.so), so
-             # resolve gflags from SYSTEM here too. This keeps a single shared
-             # libgflags.so across folly, glog and velox instead of mixing a
-             # BUNDLED gflags into libvelox.so alongside the system one.
-             export gflags_SOURCE=SYSTEM;
           fi
           export EXTRA_CMAKE_FLAGS="${CMAKE_FLAGS[*]}"
 
@@ -938,7 +1019,7 @@ jobs:
           # Strip ANSI escape sequences before grepping — the build uses
           # -fdiagnostics-color=always which embeds SGR and erase (ESC[K)
           # codes that prevent matching literal ': error:'.
-          BUILD_ERRORS=$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/build-output.log | grep -E ' (error|fatal error):' | head -50 || true)
+          BUILD_ERRORS=$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/build-output.log | grep -E ' (error|fatal error):|undefined reference to' | head -50 || true)
           if [[ -n $BUILD_ERRORS ]]; then
             {
               echo 'build-failure-details<<EOF'
@@ -1080,6 +1161,16 @@ jobs:
         # Usually actions/checkout does this but as we run in a container
         # it doesn't work
         run: git config --global --add safe.directory ${GITHUB_WORKSPACE}
+
+      # The thrift compiler needs Folly's shared library from /usr/local/lib,
+      # which the loader of this image does not search.
+      # TODO: Remove this step once the image is rebuilt. Its Dockerfile now
+      # registers these directories.
+      - name: Register /usr/local with the loader
+        working-directory: ${{ github.workspace }}
+        run: |
+          printf '%s\n' /usr/local/lib /usr/local/lib64 > /etc/ld.so.conf.d/velox_deps.conf
+          ldconfig
 
       - name: Install Dependencies
         env:
@@ -1312,7 +1403,7 @@ jobs:
         id: build-errors
         if: failure() && steps.build.outcome == 'failure'
         run: |
-          BUILD_ERRORS=$(grep -E '^.*:(error|fatal error):' /tmp/build-output.log | head -50 || true)
+          BUILD_ERRORS=$(grep -E '^.*:(error|fatal error):|undefined reference to' /tmp/build-output.log | head -50 || true)
           if [[ -n $BUILD_ERRORS ]]; then
             {
               echo 'build-failure-details<<EOF'

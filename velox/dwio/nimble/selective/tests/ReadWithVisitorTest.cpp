@@ -45,6 +45,7 @@
 #include "velox/dwio/nimble/common/tests/NimbleFileWriter.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
+#include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
@@ -434,7 +435,7 @@ class ReadWithVisitorTest : public ::testing::Test,
   struct FileContext {
     std::string fileData;
     std::shared_ptr<ReaderBase> readerBase;
-    std::unique_ptr<StripeStreams> streams;
+    std::unique_ptr<FileStripeStreams> streams;
     dwio::common::SplitStats stats{dwio::common::FileFormat::NIMBLE};
     std::unique_ptr<RowSizeTracker> rowSizeTracker;
     EncodingFactory encodingFactory;
@@ -450,7 +451,7 @@ class ReadWithVisitorTest : public ::testing::Test,
         test::createNimbleFile(*rootPool_, input, std::move(writerOptions));
 
     auto readFile = std::make_shared<InMemoryReadFile>(ctx->fileData);
-    dwio::common::ReaderOptions readerOpts(pool());
+    dwio::common::ReaderOptions readerOpts(pool(), nullptr);
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     ctx->readerBase = ReaderBase::create(
@@ -458,7 +459,7 @@ class ReadWithVisitorTest : public ::testing::Test,
             readFile, FileIoContext{.pool = pool()}),
         readerOpts);
 
-    ctx->streams = std::make_unique<StripeStreams>(ctx->readerBase);
+    ctx->streams = std::make_unique<FileStripeStreams>(ctx->readerBase);
     ctx->streams->setStripe(0);
 
     ctx->rowSizeTracker =
@@ -817,9 +818,9 @@ class ReadWithVisitorTest : public ::testing::Test,
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
-        false,
         factory.get(),
-        pool());
+        pool(),
+        ChunkedDecoder::Options{});
     uint32_t selectedExceptions = 0;
     uint32_t skippedExceptions = 0;
     for (vector_size_t offset = 0; offset < numRows;) {
@@ -1094,9 +1095,9 @@ class ReadWithVisitorTest : public ::testing::Test,
             std::make_unique<dwio::common::SeekableArrayInputStream>(
                 streamData.data(), streamData.size()),
             nullptr,
-            false,
             &ctx->encodingFactory,
-            pool());
+            pool(),
+            ChunkedDecoder::Options{});
         decoder.readWithVisitor(visitor);
       } else {
         auto params = makeReadWithVisitorParams(visitor, selectedRows, pool());
@@ -2185,13 +2186,9 @@ class ReadWithVisitorTest : public ::testing::Test,
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
-        false,
         &ctx->encodingFactory,
         pool(),
-        /*decodingStats=*/nullptr,
-        /*dictionaryAlphabetLoader=*/nullptr,
-        /*dictionaryAwareReads=*/false,
-        scanFastPath);
+        ChunkedDecoder::Options{.scanFastPath = scanFastPath});
     constexpr vector_size_t kBatchSize{53};
     for (vector_size_t offset = 0; offset < totalRows; offset += kBatchSize) {
       SCOPED_TRACE(fmt::format("offset={}", offset));
@@ -5966,6 +5963,24 @@ TEST_F(ReadWithVisitorTest, encodingLevelDictionaryIndexEncodings) {
   }
 }
 
+// Checks that the hook of the regular dictionary read opts in to the bulk path
+// of the index encoding without scanFastPath, as the fused read does.
+// encodingLevelDictionaryIndexEncodings checks the values that it reads.
+TEST_F(ReadWithVisitorTest, dictionaryIndicesTakeBulkPathByDefault) {
+  using IndicesExtract =
+      dwio::common::ExtractToHook<nimble::detail::DictionaryIndicesHook>;
+  static_assert(nimble::detail::bulkFastPathByDefault<DecoderVisitor<
+                    int32_t,
+                    common::AlwaysTrue,
+                    IndicesExtract,
+                    /*dense=*/true>>());
+  static_assert(nimble::detail::bulkFastPathByDefault<DecoderVisitor<
+                    int32_t,
+                    common::AlwaysTrue,
+                    IndicesExtract,
+                    /*dense=*/false>>());
+}
+
 // Checks dictionary-aware reads with a filter that keeps nulls against a
 // row-by-row reference for every null pattern and every pass/fail pattern of 8
 // rows. Reads with nulls take the regular read and reads without take the fused
@@ -9013,9 +9028,67 @@ TEST_F(ReadWithVisitorTest, encodingLevelSubIntSplitInt32AlwaysTrueDense) {
   }
 }
 
-// Floating-point physical values cannot use SubIntSplit's integral bulk path.
-// Reading 257 values forces a second 256-value slow-path refill, then the
-// direct operations verify that prefetched values keep the shared cursor exact.
+TEST_F(ReadWithVisitorTest, encodingLevelSubIntSplitFloatingPointBulk) {
+  const auto check = [&]<typename T, bool kDense>() {
+    SCOPED_TRACE(
+        fmt::format(
+            "dataType={} dense={}", toString(TypeTraits<T>::dataType), kDense));
+    using PhysicalType = typename TypeTraits<T>::physicalType;
+    const std::vector<T> data{
+        T{1.5},
+        -T{0},
+        T{2.25},
+        T{-3.5},
+        T{0},
+        std::numeric_limits<T>::infinity(),
+        T{7.25},
+        std::numeric_limits<T>::quiet_NaN(),
+    };
+    const std::vector<vector_size_t> rowNumbers = kDense
+        ? std::vector<vector_size_t>{0, 1, 2, 3, 4, 5, 6, 7}
+        : std::vector<vector_size_t>{1, 3, 5, 7};
+    const RowSet rows(rowNumbers.data(), rowNumbers.size());
+    const auto input = makeRowVector({makeFlatVector<T>(data)});
+    const auto rowType = asRowType(input->type());
+    auto context = makeFileContext(input);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*rowType);
+    auto reader = buildFloatingPointReader<T>(*context, rowType, *scanSpec);
+    reader->doPrepareRead(0, rows, nullptr);
+
+    Buffer buffer(*pool());
+    auto encoding = makeSubIntSplitEncoding<T>(data, buffer, *pool());
+    common::AlwaysTrue filter;
+    dwio::common::ExtractToReader extractValues(reader.get());
+    DecoderVisitor<T, common::AlwaysTrue, dwio::common::ExtractToReader, kDense>
+        visitor(filter, reader.get(), rows, extractValues);
+    if constexpr (kDense) {
+      auto params = makeReadWithVisitorParams(visitor, rows, pool());
+      encoding->readWithVisitor(visitor, params);
+    } else {
+      // The floating-point dispatcher only selects the bulk path for dense
+      // visitors. Exercise the sparse gather directly.
+      encoding->template bulkScan<false>(
+          visitor, /*currentRow=*/0, rows.data(), rows.size(), nullptr);
+    }
+
+    const auto actual = getValues<T>(reader.get());
+    ASSERT_EQ(actual.size(), rows.size());
+    for (vector_size_t index = 0; index < rows.size(); ++index) {
+      EXPECT_EQ(
+          std::bit_cast<PhysicalType>(actual[index]),
+          std::bit_cast<PhysicalType>(data[rows[index]]))
+          << "row " << rows[index];
+    }
+  };
+  check.template operator()<float, true>();
+  check.template operator()<double, true>();
+  check.template operator()<float, false>();
+  check.template operator()<double, false>();
+}
+
+// Use a sparse visitor to force the slow path. The direct operations verify
+// that prefetched values keep the shared cursor exact.
 TEST_F(ReadWithVisitorTest, encodingLevelSubIntSplitDoubleSlowPath) {
   constexpr vector_size_t kRows = 600;
   constexpr vector_size_t kVisitorRows = 257;
@@ -9033,7 +9106,9 @@ TEST_F(ReadWithVisitorTest, encodingLevelSubIntSplitDoubleSlowPath) {
   auto reader = buildFloatingPointReader<double>(*context, rowType, *scanSpec);
 
   std::vector<vector_size_t> rowNumbers(kVisitorRows);
-  std::iota(rowNumbers.begin(), rowNumbers.end(), 0);
+  for (vector_size_t index = 0; index < kVisitorRows; ++index) {
+    rowNumbers[index] = 2 * index;
+  }
   const RowSet rows(rowNumbers.data(), rowNumbers.size());
   reader->doPrepareRead(0, rows, nullptr);
 
@@ -9048,24 +9123,25 @@ TEST_F(ReadWithVisitorTest, encodingLevelSubIntSplitDoubleSlowPath) {
       double,
       common::AlwaysTrue,
       dwio::common::ExtractToReader,
-      true>
+      /*isDense=*/false>
       visitor(filter, reader.get(), rows, extractValues);
   auto params = makeReadWithVisitorParams(visitor, rows, pool());
 
   encoding->readWithVisitor(visitor, params);
 
-  EXPECT_EQ(reader->numValues(), kVisitorRows);
+  ASSERT_EQ(reader->numValues(), kVisitorRows);
   const auto actual = getValues<double>(reader.get());
-  for (vector_size_t row = 0; row < kVisitorRows; ++row) {
-    EXPECT_EQ(actual[row], data[row]) << "row " << row;
+  for (vector_size_t index = 0; index < kVisitorRows; ++index) {
+    EXPECT_EQ(actual[index], data[rows[index]]) << "row " << rows[index];
   }
 
+  const auto nextRow = rows.back() + 1;
   double next;
   encoding->materialize(1, &next);
-  EXPECT_EQ(next, data[kVisitorRows]);
+  EXPECT_EQ(next, data[nextRow]);
   encoding->skip(17);
   encoding->materialize(1, &next);
-  EXPECT_EQ(next, data[kVisitorRows + 18]);
+  EXPECT_EQ(next, data[nextRow + 18]);
 
   encoding->reset();
   std::vector<double> resetValues(kRows);
@@ -9120,5 +9196,61 @@ TEST_F(ReadWithVisitorTest, encodingLevelSubIntSplitDeltaVisitor) {
   }
 }
 
+// PFOR and SimdForBitpack encode floating-point columns on their integer bit
+// patterns, as EncodingFactory::encode() allows, so the selective reader
+// dispatches them on the physical type.
+TEST_F(ReadWithVisitorTest, integralEncodingsOfFloatingPoint) {
+  const auto readBack = [&]<typename T>(const EncodingLayout& layout) {
+    SCOPED_TRACE(fmt::format("{} {}", layout.encodingType(), sizeof(T)));
+    constexpr vector_size_t kRows = 777;
+    // Mostly close bit patterns, with outliers that PFOR stores as
+    // exceptions.
+    auto input = makeRowVector({makeFlatVector<T>(
+        kRows,
+        [](vector_size_t row) {
+          return row % 97 == 0
+              ? static_cast<T>(-1e6 - row)
+              : static_cast<T>(1) + static_cast<T>(row % 64) / 128;
+        },
+        [](vector_size_t row) { return row % 11 == 0; })});
+    auto rowType = asRowType(input->type());
+    auto ctx = makeFileContext(input, makeSingleColumnWriterOptions(layout));
+    const auto captured = captureFirstColumnEncoding(*ctx);
+    ASSERT_TRUE(captured.has_value());
+    const auto encodingType = captured->encodingType() == EncodingType::Nullable
+        ? captured->child(EncodingIdentifiers::Nullable::Data)->encodingType()
+        : captured->encodingType();
+    ASSERT_EQ(encodingType, layout.encodingType());
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*rowType);
+    auto root = buildReader(*ctx, rowType, *scanSpec);
+    // A row reader finalizes the projection before reading.
+    ctx->rowSizeTracker->finalizeProjection();
+    std::vector<vector_size_t> rows(kRows);
+    std::iota(rows.begin(), rows.end(), 0);
+    root->read(0, RowSet(rows.data(), rows.size()), nullptr);
+    VectorPtr result = BaseVector::create(rowType, 0, pool());
+    root->getValues(root->outputRows(), &result);
+    const auto column =
+        BaseVector::loadedVectorShared(result->as<RowVector>()->childAt(0));
+    ASSERT_EQ(column->size(), kRows);
+    for (vector_size_t row = 0; row < kRows; ++row) {
+      ASSERT_TRUE(column->equalValueAt(input->childAt(0).get(), row, row))
+          << "row " << row << ": " << column->toString(row);
+    }
+  };
+  const EncodingLayout pfor{
+      EncodingType::PFOR,
+      {},
+      CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt}};
+  const EncodingLayout simdForBitpack{
+      EncodingType::SimdForBitpack, {}, CompressionType::Uncompressed};
+  for (const auto& layout : {pfor, simdForBitpack}) {
+    readBack.template operator()<float>(layout);
+    readBack.template operator()<double>(layout);
+  }
+}
 } // namespace
 } // namespace facebook::nimble

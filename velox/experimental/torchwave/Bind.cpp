@@ -119,8 +119,10 @@ std::vector<ValueEntry> staticShapeEntries(
 
 bool sameShapes(const Shape* lhs, const Shape* rhs, int32_t count) {
   for (int32_t i = 0; i < count; ++i) {
+    // The rank is negative if it is not known.
+    const auto rank = std::max<int32_t>(lhs[i].rank, 0);
     if (lhs[i].rank != rhs[i].rank ||
-        !std::equal(lhs[i].dims, lhs[i].dims + lhs[i].rank, rhs[i].dims)) {
+        !std::equal(lhs[i].dims, lhs[i].dims + rank, rhs[i].dims)) {
       return false;
     }
   }

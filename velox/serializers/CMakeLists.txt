@@ -15,13 +15,16 @@ velox_add_library(
   velox_key_encoder
   KeyDecoder.cpp
   KeyEncoder.cpp
+  KeyString.cpp
   HEADERS
   KeyDecoder.h
   KeyEncoder.h
+  KeyString.h
 )
 
 velox_link_libraries(
   velox_key_encoder
+  velox_buffer
   velox_common_base
   velox_core
   velox_memory

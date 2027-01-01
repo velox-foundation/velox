@@ -25,6 +25,8 @@
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/types.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <limits>
 
@@ -183,7 +185,7 @@ const cudf::ast::expression& createRangeExpr(
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::expression& columnRef,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
 
@@ -431,7 +433,7 @@ auto createFloatingPointRangeExpr(
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::expression& columnRef,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) -> const cudf::ast::expression& {
+    cuda::mr::device_resource_ref mr) -> const cudf::ast::expression& {
   return createRangeExpr<
       facebook::velox::common::FloatingPointRange<T>,
       cudf::numeric_scalar<T>>(filter, tree, scalars, columnRef, stream, mr);
@@ -443,7 +445,7 @@ const cudf::ast::expression& createBytesRangeExpr(
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::expression& columnRef,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   return createRangeExpr<
       facebook::velox::common::BytesRange,
       cudf::string_scalar>(filter, tree, scalars, columnRef, stream, mr);
@@ -460,7 +462,7 @@ std::reference_wrapper<const cudf::ast::expression> buildIntegerInListExpr(
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::expression& columnRef,
     cuda::stream_ref /*stream*/,
-    rmm::device_async_resource_ref /*mr*/,
+    cuda::mr::device_resource_ref /*mr*/,
     const TypePtr& columnTypePtr,
     std::optional<SubfieldFilterDecimalType> decimalType) {
   using NativeT = typename TypeTraits<Kind>::NativeType;
@@ -514,7 +516,8 @@ std::reference_wrapper<const cudf::ast::expression> buildIntegerInListExpr(
 }
 
 // MultiRange child null policies are ignored. Flatten nested MultiRanges and
-// omit IsNull leaves before building the non-null value predicate.
+// omit IsNull leaves before building the non-null value predicate. The host
+// row-group test relies on both; see createAstFromSubfieldFilterImpl().
 void collectValueFilters(
     const common::Filter& filter,
     std::vector<const common::Filter*>& filters) {
@@ -585,7 +588,7 @@ const cudf::ast::expression& compareTimestampTicks(
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::column_reference& columnRef,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   scalars.push_back(
       std::make_unique<cudf::timestamp_scalar<T>>(
           T{typename T::duration{static_cast<typename T::rep>(ticks)}},
@@ -609,7 +612,7 @@ const cudf::ast::expression& buildTimestampRangeExpr(
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::column_reference& columnRef,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
   using Rep = typename T::rep;
@@ -674,7 +677,7 @@ const cudf::ast::expression& buildTimestampNotEqualExpr(
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const cudf::ast::column_reference& columnRef,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
   using Rep = typename T::rep;
@@ -727,6 +730,13 @@ cudf::ast::expression const& createAstFromFiltersOr(
   return *result;
 }
 
+// pruneRowGroupsWithStatistics() in connectors/hive/CudfRowGroupPruning.cpp
+// prunes row groups on the host in place of cuDF's statistics pass over this
+// AST, so it repeats what each filter kind passes here: exclusive bounds, each
+// value of an IN list, nulls by the flag of the top-level filter only, and no
+// NaN in a REAL or DOUBLE range. A change here that passes more rows needs the
+// same change there, or a scan drops those rows. CudfRowGroupPruningTest
+// compares the row groups the two keep.
 cudf::ast::expression const& createAstFromSubfieldFilterImpl(
     const common::Subfield& subfield,
     const common::Filter& filter,

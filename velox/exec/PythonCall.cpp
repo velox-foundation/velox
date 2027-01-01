@@ -18,11 +18,12 @@
 #include "velox/expression/ExprConstants.h"
 
 #include <fmt/ranges.h>
+#include <folly/Conv.h>
 #include <folly/container/F14Map.h>
 #include <numeric>
 
 #include "velox/common/memory/MemoryArbitrator.h"
-#include "velox/exec/MemoryReclaimer.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/Task.h"
 
@@ -319,11 +320,6 @@ void PythonCall::initialize() {
   addRuntimeStat(
       PythonCallStatNames::kNumFunctions,
       RuntimeCounter(workerOptions_.functions.size()));
-  // Holds only reservations, so they add to what the operator allocates.
-  workerPool_ = pool()->parent()->addLeafChild(
-      fmt::format("{}.pythonWorker", pool()->name()),
-      /*threadSafe=*/true,
-      exec::MemoryReclaimer::create());
 }
 
 bool PythonCall::needsInput() const {
@@ -390,22 +386,41 @@ void PythonCall::accountForWorker() {
       unpickleRecorded_ = true;
     }
   }
-  // The worker's memory and the results buffered from it, which live outside
-  // any pool.
+  auto stats = worker_->processStats();
+  common::testutil::TestValue::adjust(
+      "facebook::velox::exec::PythonCall::accountForWorker", &stats);
+  recordWorkerTime(stats);
+  // The worker's private memory and the results buffered from it, which live
+  // outside any pool.
   const auto workerBytes =
-      worker_->processStats().peakMemoryBytes + worker_->bufferedBytes();
-  if (workerBytes <= reservedWorkerBytes_) {
+      folly::to<int64_t>(stats.privateMemoryBytes + worker_->bufferedBytes());
+  if (workerBytes > workerMemoryBytes_) {
+    pool()->reportExternalAllocation(workerBytes - workerMemoryBytes_);
+  } else if (workerBytes < workerMemoryBytes_) {
+    pool()->reportExternalFree(workerMemoryBytes_ - workerBytes);
+  }
+  workerMemoryBytes_ = workerBytes;
+}
+
+void PythonCall::recordWorkerTime(
+    const python::PythonWorker::ProcessStats& stats) {
+  // The final CPU time the worker reports may be below the last read from
+  // /proc.
+  const auto cpuNanos = std::max(stats.cpuNanos, recordedWorkerCpuNanos_);
+  const auto wallNanos =
+      std::max(stats.busyWallNanos, recordedWorkerWallNanos_);
+  if (cpuNanos == recordedWorkerCpuNanos_ &&
+      wallNanos == recordedWorkerWallNanos_) {
     return;
   }
-  // maybeReserve makes 'workerBytes' of the reservation unused; the pool never
-  // allocates, so that is the total reserved.
-  if (!workerPool_->maybeReserve(workerBytes)) {
-    VELOX_MEM_POOL_CAP_EXCEEDED(
-        fmt::format(
-            "Python worker memory exceeds what the query may use: {}",
-            succinctBytes(workerBytes)));
-  }
-  reservedWorkerBytes_ = workerBytes;
+  stats_.wlock()->backgroundTiming.add(
+      CpuWallTiming{
+          .count = 1,
+          .wallNanos = wallNanos - recordedWorkerWallNanos_,
+          .cpuNanos = cpuNanos - recordedWorkerCpuNanos_,
+      });
+  recordedWorkerCpuNanos_ = cpuNanos;
+  recordedWorkerWallNanos_ = wallNanos;
 }
 
 RowVectorPtr PythonCall::getOutput() {
@@ -479,9 +494,7 @@ void PythonCall::close() {
     // A worker that returned every result answers END with its final stats.
     worker_->stop(/*waitForEnd=*/noMoreInput_ && pending_.empty());
     const auto stats = worker_->processStats();
-    addRuntimeStat(
-        PythonCallStatNames::kWorkerCpuNanos,
-        RuntimeCounter(stats.cpuNanos, RuntimeCounter::Unit::kNanos));
+    recordWorkerTime(stats);
     addRuntimeStat(
         PythonCallStatNames::kWorkerPeakMemoryBytes,
         RuntimeCounter(stats.peakMemoryBytes, RuntimeCounter::Unit::kBytes));
@@ -489,9 +502,9 @@ void PythonCall::close() {
   }
   pending_.clear();
   workerResults_ = nullptr;
-  if (workerPool_ != nullptr) {
-    workerPool_->release();
-    workerPool_.reset();
+  if (workerMemoryBytes_ > 0) {
+    pool()->reportExternalFree(workerMemoryBytes_);
+    workerMemoryBytes_ = 0;
   }
   Operator::close();
 }

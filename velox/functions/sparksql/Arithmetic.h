@@ -80,14 +80,11 @@ struct IntegralRoundFunction {
     if (ansiEnabled_ &&
         (rounded < std::numeric_limits<T>::min() ||
          rounded > std::numeric_limits<T>::max())) {
-      if (threadSkipErrorDetails()) {
-        return Status::UserError();
-      }
-      return Status::UserError(
-                 "Arithmetic overflow: round({}, {})",
-                 static_cast<int64_t>(value),
-                 scale)
-          .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
+      return SPARK_USER_ERROR(
+          kArithmeticOverflow,
+          "Arithmetic overflow: round({}, {})",
+          static_cast<int64_t>(value),
+          scale);
     }
 
     // Unsigned conversion followed by bit_cast gives Java's two's-complement
@@ -117,12 +114,8 @@ struct AbsFunction {
       if (a == std::numeric_limits<T>::min()) [[unlikely]] {
         if (ansiEnabled_) {
           // In ANSI mode, returns an overflow error.
-          if (threadSkipErrorDetails()) {
-            return Status::UserError();
-          }
-          return Status::UserError("Arithmetic overflow: abs({})", a)
-              .withErrorCode(
-                  std::string(spark_error_code::kArithmeticOverflow));
+          return SPARK_USER_ERROR(
+              kArithmeticOverflow, "Arithmetic overflow: abs({})", a);
         }
         // In ANSI off mode, returns the same negative minimum value.
         result = a;
@@ -260,16 +253,14 @@ struct UnaryMinusFunction {
     if constexpr (std::is_integral_v<TInput>) {
       if (a == std::numeric_limits<TInput>::min()) [[unlikely]] {
         if (failOnError_) {
-          if (threadSkipErrorDetails()) {
-            return Status::UserError();
+          if (isInterval_) {
+            return SPARK_USER_ERROR(
+                kIntervalArithmeticOverflowWithoutSuggestion,
+                "Arithmetic overflow: -({})",
+                a);
           }
-          return Status::UserError("Arithmetic overflow: -({})", a)
-              .withErrorCode(
-                  std::string(
-                      isInterval_
-                          ? spark_error_code::
-                                kIntervalArithmeticOverflowWithoutSuggestion
-                          : spark_error_code::kArithmeticOverflow));
+          return SPARK_USER_ERROR(
+              kArithmeticOverflow, "Arithmetic overflow: -({})", a);
         }
         // In non-ANSI mode, return the minimum value unchanged.
         result = a;
@@ -288,14 +279,17 @@ struct UnaryMinusFunction {
   bool failOnError_ = false;
 };
 
+// Divides as DOUBLE, as Spark does for integers too. Returns null for a zero
+// divisor.
 template <typename T>
 struct DivideFunction {
+  template <typename TInput>
   FOLLY_ALWAYS_INLINE bool
-  call(double& result, const double num, const double denom) {
+  call(double& result, const TInput num, const TInput denom) {
     if (UNLIKELY(denom == 0)) {
       return false;
     }
-    result = num / denom;
+    result = static_cast<double>(num) / static_cast<double>(denom);
     return true;
   }
 };
@@ -347,11 +341,11 @@ FOLLY_ALWAYS_INLINE Status doubleToInt64(
   if (ansiEnabled && !std::isnan(value) &&
       (value >= kMinDoubleAboveInt64Max ||
        value < static_cast<double>(std::numeric_limits<int64_t>::min()))) {
-    if (threadSkipErrorDetails()) {
-      return Status::UserError();
-    }
-    return Status::UserError("Arithmetic overflow: {}({})", functionName, value)
-        .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
+    return SPARK_USER_ERROR(
+        kArithmeticOverflow,
+        "Arithmetic overflow: {}({})",
+        functionName,
+        value);
   }
   result = safeDoubleToInt64(value);
   return Status::OK();

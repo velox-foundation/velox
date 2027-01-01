@@ -48,7 +48,8 @@ class FormatStringCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& arguments,
       bool trackCpuUsage,
-      const core::QueryConfig& config) override;
+      const core::QueryConfig& config,
+      std::string_view tag) override;
 
   exec::VectorFunctionMetadata metadata() const override {
     return exec::VectorFunctionMetadataBuilder()

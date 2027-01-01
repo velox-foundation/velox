@@ -43,15 +43,16 @@ struct PaimonDataFile {
   ///
   /// Data files contain the current state of records. Changelog files
   /// contain the change history with RowKind tags. The coordinator sends
-  /// data files for batch reads and changelog files for streaming reads
-  /// (when changelog-producer=lookup is configured).
+  /// data files for batch reads, and changelog files in streaming splits for
+  /// streaming reads of a table that produces them.
   enum class Type {
     /// Regular data file containing current record state.
     kData,
 
     /// Changelog file containing records tagged with RowKind (+I/-U/+U/-D).
-    /// Only produced when changelog-producer=lookup is configured on the table.
-    /// The coordinator sends these for streaming reads instead of data files.
+    /// Written when the table option 'changelog-producer' is 'input',
+    /// 'lookup' or 'full-compaction'. Streaming scans read these instead of
+    /// data files.
     kChangelog,
   };
 
@@ -96,7 +97,13 @@ struct PaimonDataFile {
   /// without a format.
   dwio::common::FileFormat fileFormat{dwio::common::FileFormat::UNKNOWN};
 
-  /// Size of the file in bytes.
+  /// ID of the table schema the file was written with. Schema changes after
+  /// the file was written can change the types of its columns, which readers
+  /// check against that schema. Unset means the schema of the table handle.
+  std::optional<int64_t> schemaId;
+
+  /// Size of the file in bytes, or 0 if unknown. Reads use it only to count
+  /// the bytes of the files they skip.
   uint64_t size{0};
 
   /// Number of rows in this file.
@@ -116,6 +123,15 @@ struct PaimonDataFile {
   /// wins.
   int64_t minSequenceNumber{0};
   int64_t maxSequenceNumber{0};
+
+  /// Smallest and largest primary key of the rows of the file, as serialized
+  /// BinaryRows of the primary keys that are not partition columns, the form
+  /// in which Paimon Java's DataFileMeta and PaimonCommitMessage::DataFile
+  /// hold them. The files of an append-only table have rows of no fields.
+  /// Unset when the coordinator does not send them. A file has both or
+  /// neither.
+  std::optional<std::string> minKey;
+  std::optional<std::string> maxKey;
 
   /// Number of rows in this file with RowKind = DELETE or UPDATE_BEFORE.
   /// row_count = addRowCount + deleteRowCount, where addRowCount is the

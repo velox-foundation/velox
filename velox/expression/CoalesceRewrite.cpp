@@ -80,7 +80,7 @@ core::TypedExprPtr CoalesceRewrite::rewrite(const core::TypedExprPtr& expr) {
   }
 
   return std::make_shared<core::CallTypedExpr>(
-      expr->type(), std::move(deduplicatedInputs), kCoalesce);
+      expr->type(), std::move(deduplicatedInputs), kCoalesce, expr->tag());
 }
 
 void CoalesceRewrite::registerRewrite() {

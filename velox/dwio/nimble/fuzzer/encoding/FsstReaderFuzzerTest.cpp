@@ -297,6 +297,7 @@ class FsstReaderFuzzerTest : public ::testing::TestWithParam<bool> {
       bool cache,
       bool preserve,
       bool fastPath,
+      bool deferredDecoding,
       uint32_t batchSize) {
     auto spec = std::make_shared<dwio::common::ScanSpec>("root");
     spec->addField("id", 0);
@@ -312,8 +313,7 @@ class FsstReaderFuzzerTest : public ::testing::TestWithParam<bool> {
       spec->getOrCreateChild("gate")->setFilter(
           std::make_unique<common::BigintRange>(1, 1, false));
     }
-    dwio::common::ReaderOptions options(pool_.get());
-    options.setScanSpec(spec);
+    dwio::common::ReaderOptions options(pool_.get(), spec);
     auto reader =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
             ->createReader(
@@ -322,11 +322,11 @@ class FsstReaderFuzzerTest : public ::testing::TestWithParam<bool> {
                     FileIoContext{.pool = pool_.get()}),
                 options);
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(spec);
     rowOptions.setRequestedType(type);
     rowOptions.setNimbleFsstDecodeRepeatedPayloads(cache);
     rowOptions.setNimblePreserveDictionaryEncoding(preserve);
     rowOptions.setNimbleScanFastPath(fastPath);
+    rowOptions.setNimbleDeferredDecoding(deferredDecoding);
     auto rows = reader->createRowReader(rowOptions);
     const auto resultType = project
         ? ROW({{"id", BIGINT()}, {"value", VARCHAR()}})
@@ -380,11 +380,13 @@ void FsstReaderFuzzerTest::runFilteredReads(CompressionType compressionType) {
     const bool sparse = rng() % 2;
     const bool preserve = (iteration / 2) % 2;
     const bool fastPath = (iteration / 4) % 2;
+    const bool deferredDecoding = (iteration / 8) % 2;
     SCOPED_TRACE(
         ::testing::Message()
         << "seed=" << seed << " iteration=" << iteration << " dictionary="
         << GetParam() << " project=" << project << " sparse=" << sparse
-        << " preserve=" << preserve << " fastPath=" << fastPath);
+        << " preserve=" << preserve << " fastPath=" << fastPath
+        << " deferredDecoding=" << deferredDecoding);
     Buffer stringsBuffer(*pool_);
     std::vector<VectorPtr> batches;
     std::vector<std::optional<std::string>> source;
@@ -493,6 +495,7 @@ void FsstReaderFuzzerTest::runFilteredReads(CompressionType compressionType) {
               cache,
               preserve,
               fastPath,
+              deferredDecoding,
               batchSize),
           expected);
     }
@@ -506,6 +509,7 @@ void FsstReaderFuzzerTest::runFilteredReads(CompressionType compressionType) {
             false,
             false,
             false,
+            deferredDecoding,
             batchSize),
         expected);
   }
@@ -588,6 +592,7 @@ void FsstReaderFuzzerTest::runCorruptedDecodedLengths() {
 
     const bool preserve = iteration % 2;
     const bool fastPath = (iteration / 2) % 2;
+    const bool deferredDecoding = (iteration / 4) % 2;
     const uint32_t batchSize = iteration % 3 == 0 ? 1 : chunkRows * 3;
     const auto readAll = [&](const std::string& contents) {
       return read(
@@ -599,6 +604,7 @@ void FsstReaderFuzzerTest::runCorruptedDecodedLengths() {
           /*cache=*/false,
           preserve,
           fastPath,
+          deferredDecoding,
           batchSize);
     };
 
@@ -680,15 +686,19 @@ void FsstReaderFuzzerTest::runCorruptedDecodedLengths() {
   EXPECT_GT(numRejected, 0);
 }
 
-TEST_P(FsstReaderFuzzerTest, corruptedDecodedLengths) {
-  if (GetParam()) {
-    GTEST_SKIP() << "A dictionary keeps the decoded lengths of its alphabet, "
-                    "which its rows do not follow.";
-  }
+// Restricts row-length corruption to FSST because dictionary decoded lengths
+// describe its alphabet, whose lengths do not follow the input rows.
+class FsstReaderFuzzerFsstOnlyTest : public FsstReaderFuzzerTest {};
+
+TEST_P(FsstReaderFuzzerFsstOnlyTest, corruptedDecodedLengths) {
   runCorruptedDecodedLengths();
 }
 
 INSTANTIATE_TEST_SUITE_P(FsstLayouts, FsstReaderFuzzerTest, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(
+    FsstLayouts,
+    FsstReaderFuzzerFsstOnlyTest,
+    ::testing::Values(false));
 
 } // namespace
 } // namespace facebook::nimble::test

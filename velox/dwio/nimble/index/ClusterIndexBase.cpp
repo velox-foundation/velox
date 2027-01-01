@@ -601,6 +601,31 @@ IndexLookup::LookupResult ClusterIndexBase::lookup(
     const std::optional<KeyChunk>& keyChunk,
     SeekChunk* lowerBoundChunk) const {
   validateLookupRequest(request);
+  if (request.mode() == LookupRequest::Mode::PointLookup) {
+    std::vector<RowRange> keyRows(request.size());
+    for (uint32_t i = 0; i < request.size(); ++i) {
+      const auto encodedKey = request.pointKey(i);
+      const auto partitionId = lookupPartition(encodedKey);
+      if (!partitionId.has_value()) {
+        continue;
+      }
+      const auto* partition = loadPartition(partitionId.value());
+      const auto chunkLocation = lookupChunk(partition, encodedKey);
+      const auto chunk =
+          getDecodedChunk(partition, chunkLocation, keyChunk).data;
+      const auto rowsInChunk = chunk->reader->seek(encodedKey);
+      if (rowsInChunk.empty()) {
+        continue;
+      }
+      const auto chunkStartRow =
+          partitionRows_.at(partitionId.value()) + chunkLocation.rowOffset;
+      keyRows[i] = RowRange(
+          chunkStartRow + rowsInChunk.startRow,
+          chunkStartRow + rowsInChunk.endRow);
+    }
+    return buildLookupResult(request, keyRows);
+  }
+
   std::vector<PartitionLookup> partitionLookups;
   std::vector<RowRange> partitionRowRanges;
   lookupPartitions(request, partitionLookups, partitionRowRanges);
@@ -924,6 +949,34 @@ void ClusterIndexBase::initializePartition(
       partitionRows_.at(partitionId + 1) - partitionRows_.at(partitionId),
       "The stripes of a cluster index group must hold its rows");
   partitions_[partitionId] = std::move(group);
+}
+
+std::optional<std::vector<ClusterIndexBase::KeyChunkBound>>
+ClusterIndexBase::loadedKeyChunkBounds() const {
+  std::shared_lock l(mutex_);
+  std::vector<KeyChunkBound> bounds;
+  for (uint32_t partitionId = 0; partitionId < numPartitions_; ++partitionId) {
+    const auto* partition = partitions_[partitionId].get();
+
+    // Avoid loadPartition(): even a pinned index may still need metadata I/O.
+    if (partition == nullptr) {
+      return std::nullopt;
+    }
+    const auto& chunkKeys = partition->chunkKeys();
+    const auto chunkRows = partition->chunkRows();
+    for (uint32_t chunkIdx = 0; chunkIdx < chunkKeys.size(); ++chunkIdx) {
+      const auto endRow =
+          uint64_t{partitionRows_[partitionId]} + chunkRows[chunkIdx];
+      NIMBLE_CHECK_FILE_LE(
+          endRow,
+          partitionRows_[partitionId + 1],
+          "Key chunk extends beyond its partition");
+      bounds.push_back(
+          {chunkKeys.Get(chunkIdx)->string_view(),
+           static_cast<uint32_t>(endRow)});
+    }
+  }
+  return bounds;
 }
 
 const ClusterIndexBase::IndexPartitionBase* ClusterIndexBase::loadPartition(

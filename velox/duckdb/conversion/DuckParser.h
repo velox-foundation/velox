@@ -49,6 +49,11 @@ struct ParseOptions {
 // are lower-cased, what prevents you to use functions and column names
 // containing upper case letters (e.g: "concatRow" will be parsed as
 // "concatrow").
+//
+// The tag of each expression is the 0-based byte offset that DuckDB records
+// for it in the expression text, for example "2" for '+' in "a + b". An
+// expression DuckDB records no offset for gets no tag. This applies to all
+// parse functions below. See core::IExpr::tag().
 core::ExprPtr parseExpr(
     const std::string& exprString,
     const ParseOptions& options);

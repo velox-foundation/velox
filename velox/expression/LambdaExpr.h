@@ -33,7 +33,8 @@ class LambdaExpr : public SpecialForm {
       RowTypePtr&& signature,
       std::vector<std::shared_ptr<FieldReference>>&& capture,
       std::shared_ptr<Expr>&& body,
-      bool trackCpuUsage);
+      bool trackCpuUsage,
+      std::string tag);
 
   bool isConstantExpr() const override {
     return false;
@@ -51,6 +52,16 @@ class LambdaExpr : public SpecialForm {
 
   const ExprPtr& body() const {
     return body_;
+  }
+
+  /// Names and types of the parameters.
+  const RowTypePtr& signature() const {
+    return signature_;
+  }
+
+  /// References to the columns of the input row that 'body_' uses.
+  const std::vector<std::shared_ptr<FieldReference>>& captures() const {
+    return capture_;
   }
 
  protected:

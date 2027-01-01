@@ -216,6 +216,63 @@ TEST(RuntimeStatsTest, toRuntimeMetricMap) {
   EXPECT_EQ(formatMetric.max, 2'000);
 }
 
+// Each stat has its own value, so that a stat that mergeFrom() leaves out or
+// adds to another one fails. The first merge inserts the metrics and the second
+// adds to them.
+TEST(RuntimeStatsTest, mergeFrom) {
+  RuntimeStats other;
+  other.skippedSplits = 1;
+  other.processedSplits = 2;
+  other.skippedSplitBytes = 3;
+  other.skippedStrides = 4;
+  other.processedStrides = 5;
+  other.chunkSkippedRows = 6;
+  other.processedRows = 7;
+  other.footerBufferOverread = 8;
+  other.footerBufferUnderread = 9;
+  other.footerCacheHit = 10;
+  other.numStripes = 11;
+  other.unitLoaderStats.addCounter(
+      UnitLoaderStats::kProcessedUnits, facebook::velox::RuntimeCounter(12));
+  SplitStats splitStats{kExampleFormat};
+  splitStats.accumulateStat(kExampleFormatMetric, 13);
+  splitStats.getOrCreateColumnStats(1, TypeKind::BIGINT)
+      .accumulateStat(kExampleFormatMetric, 14);
+  splitStats.getOrCreateColumnStats(1, TypeKind::BIGINT)
+      .decodingStats.emplace()
+      .decodeCPUTimeNanos.increment(15);
+  other.mergeFrom(splitStats);
+
+  RuntimeStats stats;
+  stats.mergeFrom(other);
+  stats.mergeFrom(other);
+  EXPECT_EQ(stats.skippedSplits, 2);
+  EXPECT_EQ(stats.processedSplits, 4);
+  EXPECT_EQ(stats.skippedSplitBytes, 6);
+  EXPECT_EQ(stats.skippedStrides, 8);
+  EXPECT_EQ(stats.processedStrides, 10);
+  EXPECT_EQ(stats.chunkSkippedRows, 12);
+  EXPECT_EQ(stats.processedRows, 14);
+  EXPECT_EQ(stats.footerBufferOverread, 16);
+  EXPECT_EQ(stats.footerBufferUnderread, 18);
+  EXPECT_EQ(stats.footerCacheHit, 20);
+  EXPECT_EQ(stats.numStripes, 22);
+  const auto unitLoaderStats = stats.unitLoaderStats.stats();
+  EXPECT_EQ(
+      unitLoaderStats.at(std::string(UnitLoaderStats::kProcessedUnits)).sum,
+      24);
+  const std::string metricName{kExampleFormatMetricName};
+  const auto& formatMetric =
+      stats.formatSpecificStats.at(kExampleFormat).at(metricName);
+  EXPECT_EQ(formatMetric.sum, 26);
+  EXPECT_EQ(formatMetric.count, 2);
+  const auto& columnStats = stats.columnStats.at(1).at(kExampleFormat);
+  EXPECT_EQ(columnStats.typeKind, TypeKind::BIGINT);
+  EXPECT_EQ(columnStats.columnMetrics.at(metricName).sum, 28);
+  ASSERT_TRUE(columnStats.decodingStats.has_value());
+  EXPECT_EQ(columnStats.decodingStats->decodeCPUTimeNanos.sum(), 30);
+}
+
 TEST(IoCounterTest, mergeStats) {
   facebook::velox::io::IoCounter counter1;
   counter1.increment(5'000);

@@ -66,17 +66,12 @@ struct TransportKind {
   static constexpr std::string_view kHttp{kInMemory};
 };
 
-/// How a shuffle moves rows between tasks: the transport, its options and the
+/// How a shuffle moves rows between tasks: the transport and the
 /// serialization format.  Both ends of a shuffle name the same transport and
 /// serde.
 struct ShuffleOptions {
   /// See TransportKind.
   std::string transportKind{TransportKind::kInMemory};
-
-  /// Configuration of the transport's output side, which only the transport
-  /// interprets, e.g. a durable sink's root directory.  An exchange takes
-  /// none.
-  std::string transportOptions{};
 
   /// Serialization format of the shuffled rows; see VectorSerde.
   std::string serdeKind{"Presto"};
@@ -2330,26 +2325,11 @@ using GroupIdNodePtr = std::shared_ptr<const GroupIdNode>;
 class ExchangeNode : public PlanNode {
  public:
   /// @param shuffleOptions The transport and serde the exchange receives
-  /// rows with.  Transport options must be empty.
+  /// rows with.
   ExchangeNode(
       const PlanNodeId& id,
       RowTypePtr type,
       ShuffleOptions shuffleOptions);
-
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  ExchangeNode(
-      const PlanNodeId& id,
-      RowTypePtr type,
-      std::string serdeKind,
-      std::string transportKind)
-      : ExchangeNode(
-            id,
-            std::move(type),
-            ShuffleOptions{
-                .transportKind = std::move(transportKind),
-                .serdeKind = std::move(serdeKind)}) {}
-#endif
 
   class Builder {
    public:
@@ -2459,32 +2439,13 @@ using ExchangeNodePtr = std::shared_ptr<const ExchangeNode>;
 class MergeExchangeNode : public ExchangeNode {
  public:
   /// @param shuffleOptions The transport and serde the exchange receives
-  /// rows with.  Transport options must be empty.
+  /// rows with.
   MergeExchangeNode(
       const PlanNodeId& id,
       const RowTypePtr& type,
       const std::vector<FieldAccessTypedExprPtr>& sortingKeys,
       const std::vector<SortOrder>& sortingOrders,
       ShuffleOptions shuffleOptions);
-
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  MergeExchangeNode(
-      const PlanNodeId& id,
-      const RowTypePtr& type,
-      const std::vector<FieldAccessTypedExprPtr>& sortingKeys,
-      const std::vector<SortOrder>& sortingOrders,
-      std::string serdeKind,
-      std::string transportKind)
-      : MergeExchangeNode(
-            id,
-            type,
-            sortingKeys,
-            sortingOrders,
-            ShuffleOptions{
-                .transportKind = std::move(transportKind),
-                .serdeKind = std::move(serdeKind)}) {}
-#endif
 
   class Builder {
    public:
@@ -2944,8 +2905,8 @@ class PartitionedOutputNode : public PlanNode {
 
   VELOX_DECLARE_EMBEDDED_ENUM_NAME(Kind)
 
-  /// @param shuffleOptions The transport, its options and the serde the
-  /// output sends rows with.
+  /// @param shuffleOptions The transport and serde the output sends rows
+  /// with.
   PartitionedOutputNode(
       const PlanNodeId& id,
       Kind kind,
@@ -2956,33 +2917,6 @@ class PartitionedOutputNode : public PlanNode {
       RowTypePtr outputType,
       ShuffleOptions shuffleOptions,
       PlanNodePtr source);
-
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  PartitionedOutputNode(
-      const PlanNodeId& id,
-      Kind kind,
-      const std::vector<TypedExprPtr>& keys,
-      int numPartitions,
-      bool replicateNullsAndAny,
-      PartitionFunctionSpecPtr partitionFunctionSpec,
-      RowTypePtr outputType,
-      std::string serdeKind,
-      std::string transportKind,
-      PlanNodePtr source)
-      : PartitionedOutputNode(
-            id,
-            kind,
-            keys,
-            numPartitions,
-            replicateNullsAndAny,
-            std::move(partitionFunctionSpec),
-            std::move(outputType),
-            ShuffleOptions{
-                .transportKind = std::move(transportKind),
-                .serdeKind = std::move(serdeKind)},
-            std::move(source)) {}
-#endif
 
   static std::shared_ptr<PartitionedOutputNode> broadcast(
       const PlanNodeId& id,
@@ -3002,56 +2936,6 @@ class PartitionedOutputNode : public PlanNode {
       RowTypePtr outputType,
       ShuffleOptions shuffleOptions,
       PlanNodePtr source);
-
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  static std::shared_ptr<PartitionedOutputNode> broadcast(
-      const PlanNodeId& id,
-      int numPartitions,
-      RowTypePtr outputType,
-      std::string serdeKind,
-      std::string transportKind,
-      PlanNodePtr source) {
-    return broadcast(
-        id,
-        numPartitions,
-        std::move(outputType),
-        ShuffleOptions{
-            .transportKind = std::move(transportKind),
-            .serdeKind = std::move(serdeKind)},
-        std::move(source));
-  }
-
-  static std::shared_ptr<PartitionedOutputNode> arbitrary(
-      const PlanNodeId& id,
-      RowTypePtr outputType,
-      std::string serdeKind,
-      std::string transportKind,
-      PlanNodePtr source) {
-    return arbitrary(
-        id,
-        std::move(outputType),
-        ShuffleOptions{
-            .transportKind = std::move(transportKind),
-            .serdeKind = std::move(serdeKind)},
-        std::move(source));
-  }
-
-  static std::shared_ptr<PartitionedOutputNode> single(
-      const PlanNodeId& id,
-      RowTypePtr outputType,
-      std::string serdeKind,
-      std::string transportKind,
-      PlanNodePtr source) {
-    return single(
-        id,
-        std::move(outputType),
-        ShuffleOptions{
-            .transportKind = std::move(transportKind),
-            .serdeKind = std::move(serdeKind)},
-        std::move(source));
-  }
-#endif
 
   class Builder {
    public:
@@ -3067,7 +2951,6 @@ class PartitionedOutputNode : public PlanNode {
       outputType_ = other.outputType();
       serdeKind_ = other.serdeKind();
       transportKind_ = other.transportKind();
-      transportOptions_ = other.transportOptions();
       VELOX_CHECK_EQ(other.sources().size(), 1);
       source_ = other.sources()[0];
     }
@@ -3117,11 +3000,6 @@ class PartitionedOutputNode : public PlanNode {
       return *this;
     }
 
-    Builder& transportOptions(std::string transportOptions) {
-      transportOptions_ = std::move(transportOptions);
-      return *this;
-    }
-
     Builder& source(PlanNodePtr source) {
       source_ = std::move(source);
       return *this;
@@ -3163,7 +3041,6 @@ class PartitionedOutputNode : public PlanNode {
           outputType_.value(),
           ShuffleOptions{
               .transportKind = transportKind_.value(),
-              .transportOptions = transportOptions_.value_or(std::string{}),
               .serdeKind = serdeKind_.value()},
           source_.value());
     }
@@ -3178,7 +3055,6 @@ class PartitionedOutputNode : public PlanNode {
     std::optional<RowTypePtr> outputType_;
     std::optional<std::string> serdeKind_;
     std::optional<std::string> transportKind_;
-    std::optional<std::string> transportOptions_;
     std::optional<PlanNodePtr> source_;
   };
 
@@ -3221,7 +3097,7 @@ class PartitionedOutputNode : public PlanNode {
     return kind_;
   }
 
-  /// Transport, its options and serde this node's output is sent with.
+  /// Transport and serde this node's output is sent with.
   const ShuffleOptions& shuffleOptions() const {
     return shuffleOptions_;
   }
@@ -3233,11 +3109,6 @@ class PartitionedOutputNode : public PlanNode {
   /// Transport this node's output is sent over; see TransportKind.
   const std::string& transportKind() const {
     return shuffleOptions_.transportKind;
-  }
-
-  /// Opaque configuration interpreted by the selected output transport.
-  const std::string& transportOptions() const {
-    return shuffleOptions_.transportOptions;
   }
 
   /// Returns true if an arbitrary row and all rows with null keys must be

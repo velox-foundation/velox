@@ -64,8 +64,16 @@ class PartitionedEliasFanoEncodingView final : public TypedEncodingView<T> {
 
   // Searches the one partition that holds the range. The encoding checks that
   // the range stays within it, which makes the range non-decreasing.
-  uint32_t typedLowerBound(uint32_t begin, uint32_t end, T value, T& found)
-      const final {
+  uint32_t typedLowerBound(
+      uint32_t begin,
+      uint32_t end,
+      T value,
+      bool descending,
+      T& found) const final {
+    if (descending) {
+      return TypedEncodingView<T>::typedLowerBound(
+          begin, end, value, descending, found);
+    }
     physicalType physicalFound;
     const auto row = encoding_.lowerBound(
         begin, end, static_cast<physicalType>(value), physicalFound);

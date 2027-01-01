@@ -376,6 +376,7 @@ class ArrayAggAggregate : public exec::Aggregate {
 
     auto& values = value<ArrayAccumulator>(group)->elements;
     auto elements = arrayVector->elements();
+    auto tracker = trackRowSize(group);
     rows.applyToSelected([&](vector_size_t row) {
       if (!decodedIntermediate_.isNullAt(row)) {
         auto decodedRow = decodedIntermediate_.index(row);
@@ -445,6 +446,14 @@ void registerArrayAggAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
     bool overwrite) {
+  registerArrayAggAggregate(names, withCompanionFunctions, overwrite, {});
+}
+
+void registerArrayAggAggregate(
+    const std::vector<std::string>& names,
+    bool withCompanionFunctions,
+    bool overwrite,
+    std::string_view owner) {
   std::vector<std::shared_ptr<exec::AggregateFunctionSignature>> signatures{
       exec::AggregateFunctionSignatureBuilder()
           .typeVariable("E")
@@ -466,6 +475,7 @@ void registerArrayAggAggregate(
         return std::make_unique<ArrayAggAggregate>(
             resultType, PrestoQueryConfig{config}.arrayAggIgnoreNulls());
       },
+      {.owner = owner},
       withCompanionFunctions,
       overwrite);
 }

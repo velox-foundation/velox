@@ -66,15 +66,16 @@ MaterializedOutputBufferManager::buffer(const std::string& taskId) const {
   return it->second.buffer;
 }
 
-std::optional<folly::F14FastMap<int32_t, std::string>>
-MaterializedOutputBufferManager::outputLocations(
+std::optional<
+    folly::F14FastMap<int32_t, MaterializedOutputBuffer::PartitionOutput>>
+MaterializedOutputBufferManager::committedOutput(
     const std::string& taskId) const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto it = buffers_.find(taskId); it != buffers_.end()) {
     if (it->second.outputsRemoved) {
       return std::nullopt;
     }
-    return it->second.buffer->outputLocations();
+    return it->second.buffer->committedOutput();
   }
   if (auto it = completedOutputs_.find(taskId); it != completedOutputs_.end()) {
     return it->second;
@@ -99,26 +100,22 @@ MaterializedOutputBufferManager::transportEntry() {
 
 void MaterializedOutputBufferManager::initializeTask(
     std::shared_ptr<velox::exec::Task> task,
-    velox::core::PartitionedOutputNode::Kind /*kind*/,
+    velox::core::PartitionedOutputNode::Kind kind,
     int numDestinations,
     int numDrivers,
-    const std::string& /*transportOptions*/) {
+    const std::string& transportOptions) {
   // A PartitionedOutput has no consumer in its task, so it is the plan's root.
-  const auto* output = dynamic_cast<const core::PartitionedOutputNode*>(
-      task->planFragment().planNode.get());
+  const auto* output =
+      task->planFragment().planNode->as<core::PartitionedOutputNode>();
   VELOX_CHECK_NOT_NULL(
       output, "Materialized output must be the root of the task's plan");
-  VELOX_CHECK(
-      output->isPartitioned() || output->isBroadcast(),
-      "Unsupported materialized output kind: {}",
-      output->kind());
-  const bool broadcast = output->isBroadcast();
-  if (!broadcast) {
+  if (output->isPartitioned()) {
     VELOX_CHECK_EQ(numDestinations, output->numPartitions());
   }
   const auto partitions = numPartitions(*output);
   auto sinkPool = task->pool()->addLeafChild("materialized-output");
-  auto sink = sinkFactory_(*output, partitions, task->taskId(), sinkPool.get());
+  auto sink = sinkFactory_(
+      *output, partitions, task->taskId(), transportOptions, sinkPool.get());
   VELOX_CHECK_NOT_NULL(sink, "Exchange sink factory returned null");
   auto taskBuffer = std::make_shared<MaterializedOutputBuffer>(
       partitions,
@@ -136,7 +133,7 @@ void MaterializedOutputBufferManager::initializeTask(
                   .buffer = std::move(taskBuffer),
                   .sinkPool = std::move(sinkPool),
                   .maxBufferedBytes = maxBufferedBytes_,
-                  .broadcast = broadcast})
+                  .kind = kind})
           .second,
       "Materialized output is already configured for task: {}",
       task->taskId());
@@ -152,7 +149,7 @@ bool MaterializedOutputBufferManager::updateOutputBuffers(
       it != buffers_.end(),
       "Materialized output is not configured for task: {}",
       taskId);
-  if (!it->second.broadcast) {
+  if (it->second.kind == core::PartitionedOutputNode::Kind::kPartitioned) {
     VELOX_CHECK_EQ(it->second.buffer->numPartitions(), numDestinations);
   }
   VELOX_CHECK(noMoreBuffers);
@@ -173,7 +170,7 @@ void MaterializedOutputBufferManager::removeTask(const std::string& taskId) {
     return;
   }
   if (!it->second.outputsRemoved) {
-    completedOutputs_[taskId] = it->second.buffer->outputLocations();
+    completedOutputs_[taskId] = it->second.buffer->committedOutput();
   }
   buffers_.erase(it);
 }

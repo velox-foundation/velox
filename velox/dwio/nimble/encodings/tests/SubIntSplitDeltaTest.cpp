@@ -31,6 +31,7 @@
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/selection/Statistics.h"
 #include "velox/dwio/nimble/encodings/subintsplit/Format.h"
+#include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 
 using namespace facebook;
 using namespace facebook::nimble;
@@ -220,6 +221,37 @@ TEST_F(SubIntSplitDeltaTest, skipAdvancesDeltaStream) {
   decoder.skip(500);
   decoder.materialize(1, &actual);
   EXPECT_EQ(actual, values[518]);
+}
+
+// A view reads single values, which a delta-encoded stream does not store.
+TEST_F(SubIntSplitDeltaTest, viewRejectsDeltaStream) {
+  std::vector<uint64_t> values(1'024);
+  std::iota(values.begin(), values.end(), uint64_t{10'000});
+
+  Buffer buffer{*pool_};
+  const std::span<const uint64_t> input{values.data(), values.size()};
+  ManualEncodingSelectionPolicyFactory factory;
+  const auto encode = [&](bool deltaPreTransform) {
+    const Encoding::Options options{
+        .subIntSplitDeltaPreTransform = deltaPreTransform};
+    EncodingSelection<uint64_t> selection{
+        EncodingSelectionResult{.encodingType = EncodingType::SubIntSplit},
+        Statistics<uint64_t>::create(input),
+        factory.createPolicy(DataType::Uint64)};
+    return SubIntSplitEncoding<uint64_t>::encode(
+        selection, input, buffer, options);
+  };
+
+  const auto view = createEncodingView(
+      encode(/*deltaPreTransform=*/false), pool_.get(), /*options=*/{});
+  uint64_t value{0};
+  view->readAt(700, &value);
+  EXPECT_EQ(value, values[700]);
+
+  NIMBLE_ASSERT_THROW(
+      createEncodingView(
+          encode(/*deltaPreTransform=*/true), pool_.get(), /*options=*/{}),
+      "SubIntSplit view does not support delta-encoded streams.");
 }
 
 TEST_F(SubIntSplitDeltaTest, interleavedReadsCrossTinyChunkBoundaries) {

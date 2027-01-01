@@ -22,21 +22,30 @@ namespace facebook::velox::connector::paimon {
 
 /// Merge-on-read reader for primary-key splits of the partial-update and
 /// aggregation merge engines that are not rawConvertible. Merges the rows of
-/// each key into one row by column with PaimonMergeFunction.
+/// each key into one row by column with PaimonMergeFunction. Also merges the
+/// keys of the deduplicate and first-row merge engines, whose merges pick a
+/// row of each key as PaimonMergeSplitReader does, for the reads that need the
+/// merged rows in key order, such as compactions.
 ///
 /// Reads the merge columns, every column the scan reads and the columns the
 /// merge function needs to merge them from all files at once, in merge order
 /// as PaimonMergeSplitReader does, and buffers the rows of a key. As in Paimon
 /// Java, a key with one row returns the row unmerged. A key with more rows
 /// passes to the merge function the rows the lookup rule keeps when compaction
-/// looks up keys, as Paimon Java's LookupMergeFunction does. A key whose single
-/// or merged row is a DELETE or UPDATE_BEFORE is dropped, as Paimon Java's
-/// DropDeleteReader does, and rows deleted by a deletion vector take no part.
-/// The merged rows then take the filters, sampling and partition values of the
-/// scan. Paimon Java pushes only key filters below its merge, so filtering
-/// merged rows returns the same result.
+/// looks up keys, as Paimon Java's LookupMergeFunction does, and its merged row
+/// takes the sequence number of the last of them that the merge function does
+/// not skip, or 0 if it skips them all. A key whose single or merged row is a
+/// DELETE or UPDATE_BEFORE is dropped, as Paimon Java's DropDeleteReader does,
+/// unless the scan reads rowkind or _SEQUENCE_NUMBER, as Paimon Java's
+/// audit_log table keeps such rows. Rows deleted by a deletion vector take no
+/// part. The reads apply the filters that read only primary keys that are not
+/// partition columns, as PaimonMergeSplitReader's merge reads do. The merged
+/// rows then take every filter, sampling and partition values of the scan.
 class PaimonFieldMergeSplitReader : public PaimonSplitReader {
  public:
+  /// @param timestampPrecision Precision of the TIMESTAMP values that the
+  /// merge reads and returns, or nullopt for the precision of the session
+  /// property 'reader.timestamp_unit'.
   PaimonFieldMergeSplitReader(
       std::shared_ptr<const PaimonConnectorSplit> paimonSplit,
       const std::shared_ptr<const PaimonTableHandle>& tableHandle,
@@ -50,11 +59,13 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
       const std::shared_ptr<IoStats>& ioStats,
       FileHandleFactory* fileHandleFactory,
       folly::Executor* executor,
-      const std::shared_ptr<common::ScanSpec>& scanSpec);
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      std::optional<TimestampPrecision> timestampPrecision);
 
   /// Merges up to 'size' keys and returns their rows that pass the filters in
-  /// 'output'. Returns the number of file rows merged, which is 0 only at the
-  /// end of the split.
+  /// 'output'. Returns the number of file rows the reads scanned: those merged
+  /// and those the reads dropped by filters or deletion vectors. Returns 0
+  /// only at the end of the split.
   uint64_t next(uint64_t size, VectorPtr& output) override;
 
  private:
@@ -65,20 +76,39 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
     vector_size_t row;
     int32_t level;
     PaimonRowKind kind;
+    // Index of the data file of the row among the data files of the split.
+    size_t fileIndex;
   };
 
   // Sets the partition values of the scan and opens the file streams, which
-  // read 'batchSize' rows at a time. Returns false if a partition value fails
-  // its filter, so the split returns no row.
+  // read 'batchSize' rows at a time. Returns false if the split returns no
+  // row: a partition value fails its filter, or no file has rows to read.
   bool open(uint64_t batchSize);
+
+  // Returns merged_, ready for 'numRows' merged rows. Reuses the vector of the
+  // previous call unless something still refers to its columns.
+  RowVector* ensureMergeVector(vector_size_t numRows);
 
   // Writes the row of the current key, if any, to row numOutputRows_ of
   // 'output', and clears the rows of the key.
   void finishKey(RowVector& output);
 
-  // Returns the row of the current key the lookup rule keeps from the levels
-  // above 0: the first row of the lowest such level. Returns nullptr if the
-  // key has no row above level 0.
+  // Returns the row of the current key that the deduplicate or first-row merge
+  // engine keeps, as Paimon Java's DeduplicateMergeFunction and
+  // FirstRowMergeFunction do, or nullptr if it keeps none.
+  const KeyRow* pickRow() const;
+
+  // Returns the only row above level 0 of the current key that a merge of a
+  // table with lookup compaction takes: the first row of the lowest such level.
+  // Returns nullptr if the key has no row above level 0.
+  //
+  // Level 0 is the newest level. It holds the files that writes flush, whose
+  // rows have not merged with the older rows of their keys yet, so a merge
+  // takes all of them. The files of the levels above come from compactions,
+  // which look up the older row of each key in the levels above their output
+  // and merge it in. The row of the lowest level above 0 thus already includes
+  // those of the higher levels, and a merge skips them, as Paimon Java's
+  // LookupMergeFunction does.
   const KeyRow* pickHighLevelRow() const;
 
   // Copies row 'row' of 'batch' to row numOutputRows_ of 'output'. Copies of
@@ -89,7 +119,6 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   void flushCopies(RowVector& output);
 
   const std::shared_ptr<const PaimonConnectorSplit> paimonSplit_;
-  const std::shared_ptr<const PaimonTableHandle> paimonTableHandle_;
   // Columns the scan reads that the merge reads after the merge columns: all
   // but the partition columns, which take their values from the split, and the
   // merge columns. The merge function builds each of them from several rows of
@@ -99,13 +128,24 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // columns and then 'valueColumns_'.
   const PaimonMergeLayout layout_;
   // Merges every column of 'layout_' but _SEQUENCE_NUMBER and _VALUE_KIND.
+  // Null for the deduplicate and first-row merge engines.
   const std::unique_ptr<PaimonMergeFunction> mergeFunction_;
+  // Whether the scan reads rowkind, which the merged rows take from
+  // _VALUE_KIND.
+  const bool readsRowKinds_;
 
   // Null until the first next().
   std::unique_ptr<TreeOfLosers<PaimonMergeStream>> merge_;
+  // Streams of 'merge_', which owns them.
+  std::vector<const PaimonMergeStream*> streams_;
+  // Number of file rows that the streams had consumed at the end of the last
+  // next().
+  uint64_t numConsumedRows_{0};
   bool atEnd_{false};
 
   std::vector<KeyRow> keyRows_;
+  // Merged rows of next(), kept for reuse by the next call.
+  VectorPtr merged_;
   vector_size_t numOutputRows_{0};
   // Batch and ranges of the pending copies of copyRow().
   RowVectorPtr copySource_;

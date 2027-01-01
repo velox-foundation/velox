@@ -33,8 +33,8 @@
 /// condition, and document the code in the function's entry in
 /// velox/docs/functions/spark. Other user errors keep using VELOX_USER_RETURN*.
 /// Functions that throw instead of returning a Status use SPARK_USER_FAIL in
-/// place of VELOX_USER_FAIL. Functions that build the Status themselves attach
-/// the code with Status::withErrorCode().
+/// place of VELOX_USER_FAIL. Functions that build the Status themselves use
+/// SPARK_USER_ERROR.
 ///
 /// To add a code, add a constant k<Condition> with the value
 /// "SPARK:<CONDITION>" to SparkErrorCodes.h. The macros take the constant's
@@ -47,9 +47,9 @@
 
 namespace facebook::velox::functions::sparksql::detail {
 
-/// Builds the user error Status returned by the SPARK_USER_RETURN* macros.
-/// Without a message (error details are skipped, e.g. under TRY), no code is
-/// attached to keep TRY cheap.
+/// Builds the user error Status returned by the SPARK_USER_RETURN* macros and
+/// SPARK_USER_ERROR. Without a message (error details are skipped, e.g. under
+/// TRY), no code is attached to keep TRY cheap.
 struct SparkUserError {
   std::string_view errorCode;
 
@@ -58,8 +58,18 @@ struct SparkUserError {
   }
 
   Status operator()(std::string message) const {
-    return Status::UserError(std::move(message))
-        .withErrorCode(std::string(errorCode));
+    return Status::UserError(std::move(message)).withErrorCode(errorCode);
+  }
+
+  /// Returns operator()() when error details are skipped. Otherwise formats
+  /// the message from 'fmt' and 'args' and attaches the code.
+  template <typename... Args>
+  Status format(fmt::string_view fmt, Args&&... args) const {
+    if (threadSkipErrorDetails()) {
+      return (*this)();
+    }
+    return Status::UserError(fmt, std::forward<Args>(args)...)
+        .withErrorCode(errorCode);
   }
 };
 
@@ -90,6 +100,16 @@ struct SparkUserError {
   _SPARK_USER_RETURN_OP(errorCode, e1, e2, <, ##__VA_ARGS__)
 #define SPARK_USER_RETURN_LE(errorCode, e1, e2, ...) \
   _SPARK_USER_RETURN_OP(errorCode, e1, e2, <=, ##__VA_ARGS__)
+
+/// Returns the user error Status with the error code 'errorCode', the name of
+/// a constant in SparkErrorCodes.h, and the message formatted from the other
+/// arguments as with fmt::format. When error details are skipped, the message
+/// is not formatted and no code is attached. For example:
+///
+///   return SPARK_USER_ERROR(
+///       kArithmeticOverflow, "Arithmetic overflow: abs({})", a);
+#define SPARK_USER_ERROR(errorCode, ...) \
+  _SPARK_USER_ERROR(errorCode).format(__VA_ARGS__)
 
 /// Same as VELOX_USER_FAIL(...), but sets the error code 'errorCode', the name
 /// of a constant in SparkErrorCodes.h.

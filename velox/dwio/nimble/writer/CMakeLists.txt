@@ -55,7 +55,7 @@ target_link_libraries(
   nimble_tablet_writer
   nimble_velox_field_writer
   nimble_velox_layout_planner
-  nimble_velox_metadata_fb
+  nimble_velox_metadata_serialization
   nimble_velox_shared_dictionary_config
   nimble_velox_schema_serialization
   nimble_velox_stats_fb
@@ -96,6 +96,7 @@ target_link_libraries(
   nimble_velox_schema
   nimble_velox_stream_data
   nimble_velox_schema_builder
+  velox_common_hyperloglog
   velox_test_util
   Folly::folly
 )

@@ -71,35 +71,22 @@ class FunctionCallToSpecialForm {
 
   /// Given the output Type, the child expresssions, and whether or not to track
   /// CPU usage, returns the SpecialForm.
+  /// @param tag Tag of the call being compiled. The returned expression must
+  /// report it from Expr::tag(). See core::ITypedExpr::tag().
   virtual ExprPtr constructSpecialForm(
       const TypePtr& type,
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
-      const core::QueryConfig& config) = 0;
+      const core::QueryConfig& config,
+      std::string_view tag) = 0;
 
   /// Returns the properties of a call to this form as a whole.
   /// velox::isDeterministic and velox::isDefaultNullBehavior report them for
   /// the form's name.
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // Remove once Prestissimo's test AtTimezoneSpecialForm implements
-  // metadata().
-  virtual VectorFunctionMetadata metadata() const {
-    VELOX_FAIL("Special form does not implement metadata()");
-  }
-#else
   virtual VectorFunctionMetadata metadata() const = 0;
-#endif
 
   /// Returns this form's signatures, as SpecialFormSignatures describes them.
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo's test AtTimezoneSpecialForm implements
-  // signatures().
-  virtual SpecialFormSignatures signatures() const {
-    VELOX_FAIL("Special form does not implement signatures()");
-  }
-#else
   virtual SpecialFormSignatures signatures() const = 0;
-#endif
 };
 
 /// Returns the output Type of the SpecialForm associated with the functionName
@@ -123,7 +110,8 @@ ExprPtr constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool trackCpuUsage,
-    const core::QueryConfig& config);
+    const core::QueryConfig& config,
+    std::string_view tag);
 
 /// Returns true iff a FunctionCallToSpeicalForm object has been registered for
 /// the given functionName.

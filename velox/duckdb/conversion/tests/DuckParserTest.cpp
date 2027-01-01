@@ -29,6 +29,36 @@ std::shared_ptr<const core::IExpr> parseExpr(const std::string& exprString) {
   ParseOptions options;
   return parseExpr(exprString, options);
 }
+
+// Returns 'expr' with the tag of each node after '@', for example
+// plus@2("a"@0,"b"@4). Omits empty tags.
+std::string toTaggedString(const core::ExprPtr& expr) {
+  std::string name;
+  std::vector<core::ExprPtr> inputs;
+  for (const auto& input : expr->inputs()) {
+    if (!input->is(core::IExpr::Kind::kInput)) {
+      inputs.push_back(input);
+    }
+  }
+  if (const auto* call = expr->as<core::CallExpr>()) {
+    name = call->name();
+  } else if (const auto* field = expr->as<core::FieldAccessExpr>()) {
+    name = fmt::format("\"{}\"", field->name());
+  } else {
+    name = expr->dropAlias()->toString();
+  }
+  if (!expr->tag().empty()) {
+    name += "@" + expr->tag();
+  }
+  if (inputs.empty()) {
+    return name;
+  }
+  name += "(";
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    name += (i > 0 ? "," : "") + toTaggedString(inputs[i]);
+  }
+  return name + ")";
+}
 } // namespace
 
 TEST(DuckParserTest, constants) {
@@ -552,6 +582,43 @@ TEST(DuckParserTest, alias) {
       "cast(\"a\" as DOUBLE) AS a_double",
       parseExpr("cast(a AS DOUBLE) AS a_double")->toString());
   EXPECT_EQ("\"a\" AS b", parseExpr("a AS b")->toString());
+
+  // A node that becomes several calls sets its alias once, on the outer call.
+  for (const auto& sql :
+       {"a NOT LIKE 'x' AS s", "a NOT IN (1, 2) AS s", "a IS NOT NULL AS s"}) {
+    SCOPED_TRACE(sql);
+    const auto expr = parseExpr(sql);
+    ASSERT_EQ(expr->inputs().size(), 1);
+    EXPECT_EQ(expr->alias(), "s");
+    EXPECT_EQ(expr->inputs()[0]->alias(), std::nullopt);
+  }
+}
+
+// The tag is the offset of the node in the expression text, not in the SQL
+// query DuckDB parses it in.
+TEST(DuckParserTest, tag) {
+  const auto parse = [](const std::string& sql) {
+    return toTaggedString(parseExpr(sql));
+  };
+
+  EXPECT_EQ(
+      parse("a + foo(b, 1) * c"),
+      "plus@2(\"a\"@0,multiply@14(foo@4(\"b\"@8,1),\"c\"@16))");
+  EXPECT_EQ(
+      toTaggedString(parseOrderByExpr("  a + b DESC").expr),
+      "plus@4(\"a\"@2,\"b\"@6)");
+
+  // The nodes Velox builds from one DuckDB node share its tag.
+  EXPECT_EQ(parse("a NOT LIKE 'x'"), "not@2(like@2(\"a\"@0,x))");
+  EXPECT_EQ(parse("a NOT IN (1, 2)"), "not@2(in@2(\"a\"@0,{1, 2}))");
+  EXPECT_EQ(parse("a.b.c"), "\"c\"@0(\"b\"@0)");
+
+  // Aliases do not change the tag.
+  const auto aliased = parseExpr("a + b AS s");
+  EXPECT_EQ(aliased->tag(), "2");
+  EXPECT_EQ(aliased->dropAlias()->tag(), "2");
+  EXPECT_EQ(aliased->withAlias("t")->tag(), "2");
+  EXPECT_EQ(aliased->replaceInputs(aliased->inputs())->tag(), "2");
 }
 
 TEST(DuckParserTest, like) {
@@ -806,6 +873,10 @@ TEST(DuckParserTest, parseWithPrefix) {
   EXPECT_EQ("or(1,0)", parseExpr("1 or 0", options)->toString());
   EXPECT_EQ("dot(\"a\",\"b\")", parseExpr("(a).b", options)->toString());
   EXPECT_EQ("if(99,1,0)", parseExpr("if(99, 1, 0)", options)->toString());
+  EXPECT_EQ(
+      "case(\"a\",1,10,2,20,0)",
+      parseExpr("case a when 1 then 10 when 2 then 20 else 0 end", options)
+          ->toString());
   EXPECT_EQ(
       "switch(prefix.gt(\"a\",0),1,prefix.lt(\"a\",0),-1,0)",
       parseExpr("case when a > 0 then 1 when a < 0 then -1 else 0 end", options)

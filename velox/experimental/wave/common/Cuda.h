@@ -38,6 +38,7 @@ struct Device {
   int32_t minor;
   int32_t globalMB;
   int32_t numSM;
+  int32_t maxThreadsPerSM;
   int32_t sharedMemPerSM;
   int32_t L2Size;
   int32_t persistingL2MaxSize;
@@ -62,6 +63,10 @@ void* allocateHostMapped(size_t size, void** deviceAddress);
 
 /// Frees memory from allocateHostMapped.
 void freeHostMapped(void* hostAddress);
+
+/// Returns the end of the device allocation that contains 'address', or
+/// nullptr if 'address' is not in a device allocation.
+const char* deviceAllocationEnd(const void* address);
 
 class Stream {
  public:
@@ -216,6 +221,12 @@ class GpuAllocator {
     return false;
   }
 
+  /// True if freed memory stays allocated in a cache that others allocate from
+  /// too. Users then need no cache of their own.
+  virtual bool isCaching() const {
+    return false;
+  }
+
   class Deleter;
 
   template <typename T>
@@ -235,6 +246,12 @@ GpuAllocator* getAllocator(Device* device);
 
 // Returns an allocator that produces device memory on current device.
 GpuAllocator* getDeviceAllocator(Device* device);
+
+/// Makes getDeviceAllocator() return 'allocator', e.g. one that shares its
+/// memory with another library in the process. nullptr restores the default.
+/// Call before the first use of Wave: arenas keep the allocator they were made
+/// with. 'allocator' must stay valid for the rest of the process.
+void setDeviceAllocator(GpuAllocator* allocator);
 
 /// Returns an allocator that produces pinned host memory.
 GpuAllocator* getHostAllocator(Device* device);

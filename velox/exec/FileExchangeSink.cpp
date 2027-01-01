@@ -22,6 +22,7 @@
 #include <folly/json.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/exec/FileExchange.h"
 #include "velox/exec/FileExchangeFormat.h"
 
 namespace facebook::velox::exec {
@@ -122,14 +123,19 @@ void FileExchangeSink::append(
   ++totalPages_;
 }
 
-CommittedExchangeOutput FileExchangeSink::finish() {
+folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition>
+FileExchangeSink::finish() {
   std::lock_guard<std::mutex> lock(mutex_);
   VELOX_CHECK(!closed_, "File exchange sink is already closed");
+  VELOX_CHECK(
+      FileExchange::isLive(rootDir_),
+      "File exchange sink must commit into a live exchange: {}",
+      rootDir_);
 
-  CommittedExchangeOutput output;
+  folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition> output;
   for (int32_t partition = 0; partition < numPartitions_; ++partition) {
     if (auto outputFile = closeWriter(partition)) {
-      output.locations[partition] = outputFile->serialize();
+      output[partition].location = outputFile->serialize();
     }
   }
   closed_ = true;
@@ -155,16 +161,24 @@ folly::F14FastMap<std::string, int64_t> FileExchangeSink::stats() const {
   };
 }
 
+// static
 std::shared_ptr<ExchangeSink> FileExchangeSink::create(
     const core::PartitionedOutputNode& output,
     int32_t numPartitions,
     const std::string& taskId,
+    const std::string& transportOptions,
     memory::MemoryPool* /*pool*/) {
+  VELOX_CHECK(
+      !transportOptions.empty(),
+      "File exchange sink transport options must name a root directory: {}",
+      output.id());
+  auto rootDir = folly::parseJson(transportOptions)["rootDir"].asString();
+  VELOX_CHECK(
+      FileExchange::isLive(rootDir),
+      "File exchange sink must write into a live exchange: {}",
+      rootDir);
   return std::make_shared<FileExchangeSink>(
-      folly::parseJson(output.transportOptions())["rootDir"].asString(),
-      output.id(),
-      taskId,
-      numPartitions);
+      std::move(rootDir), output.id(), taskId, numPartitions);
 }
 
 } // namespace facebook::velox::exec

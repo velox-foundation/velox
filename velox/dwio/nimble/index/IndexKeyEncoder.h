@@ -25,7 +25,9 @@
 
 namespace facebook::nimble::index {
 
-/// Encodes index keys for writing and lookup using a consistent byte format.
+/// Encodes index keys for writing and lookup using a consistent byte format. An
+/// encoder is not thread-safe, as its calls reuse its buffers, so each thread
+/// needs its own.
 class IndexKeyEncoder {
  public:
   /// Allocates stable storage for one encoded batch.

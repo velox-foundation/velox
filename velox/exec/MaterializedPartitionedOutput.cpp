@@ -332,7 +332,7 @@ void MaterializedPartitionedOutput::flushRowGroup(
   }
   rowGroup->append(totalBytes);
 
-  buffer_->enqueue(partition, std::move(rowGroup));
+  buffer_->enqueue(partition, std::move(rowGroup), rowIndices.size());
   rowIndices.clear();
 }
 

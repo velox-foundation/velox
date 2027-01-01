@@ -249,10 +249,37 @@ endif()
 
 if(VELOX_ENABLE_TORCHWAVE)
   set(VELOX_ENABLE_WAVE ON)
-  if(DEFINED ENV{TORCH_DIR})
-    list(APPEND CMAKE_PREFIX_PATH "$ENV{TORCH_DIR}")
+  # TORCH_DIR is a hint for Torch only. On CMAKE_PREFIX_PATH it would also
+  # resolve other packages, e.g. protobuf, to the copies libtorch bundles,
+  # whose headers (fmt among them) would then shadow Velox's.
+  # Torch's CMake adds code for the GPUs in TORCH_CUDA_ARCH_LIST to every CUDA
+  # compile, by default down to sm_50, below the 7.0 Wave needs. Use the
+  # architectures Velox builds for instead, e.g. 70 -> 7.0, plus PTX of the
+  # last one so that newer GPUs can run the code. Symbolic values such as
+  # native or all have no Torch equivalent, so Torch keeps its default then.
+  set(velox_numeric_cuda_architectures FALSE)
+  if(DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(velox_numeric_cuda_architectures TRUE)
+    foreach(arch ${CMAKE_CUDA_ARCHITECTURES})
+      if(NOT arch MATCHES "^[0-9]+[0-9](-real|-virtual)?$")
+        set(velox_numeric_cuda_architectures FALSE)
+      endif()
+    endforeach()
   endif()
-  find_package(Torch REQUIRED)
+  if(
+    NOT DEFINED TORCH_CUDA_ARCH_LIST
+    AND NOT DEFINED ENV{TORCH_CUDA_ARCH_LIST}
+    AND velox_numeric_cuda_architectures
+  )
+    set(TORCH_CUDA_ARCH_LIST "")
+    foreach(arch ${CMAKE_CUDA_ARCHITECTURES})
+      string(REGEX REPLACE "^([0-9]+)([0-9])(-real|-virtual)?$" "\\1.\\2" arch "${arch}")
+      list(APPEND TORCH_CUDA_ARCH_LIST "${arch}")
+    endforeach()
+    list(POP_BACK TORCH_CUDA_ARCH_LIST last)
+    list(APPEND TORCH_CUDA_ARCH_LIST "${last}+PTX")
+  endif()
+  find_package(Torch REQUIRED HINTS "$ENV{TORCH_DIR}")
   message(STATUS "Found Torch: ${TORCH_INSTALL_PREFIX}")
 endif()
 
@@ -804,43 +831,17 @@ if(${VELOX_BUILD_TESTING})
   velox_resolve_dependency(gRPC)
 endif()
 
-# FBThrift is required by remote functions and LocalRunnerService.
+# Thrift is required by remote functions and LocalRunnerService.
 if(VELOX_ENABLE_REMOTE_FUNCTIONS OR VELOX_ENABLE_PARQUET OR VELOX_ENABLE_LOCAL_RUNNER_SERVICE)
-  set(VELOX_NEEDS_FBTHRIFT ON)
+  set(VELOX_NEEDS_THRIFT ON)
 endif()
 
-# TODO: Move this to use resolve_dependency(). For some reason, FBThrift
+# TODO: Move this to use resolve_dependency(). For some reason, Thrift
 # requires clients to explicitly install fizz and wangle.
-if(VELOX_NEEDS_FBTHRIFT)
+if(VELOX_NEEDS_THRIFT)
   find_package(fizz CONFIG REQUIRED)
   find_package(wangle CONFIG REQUIRED)
-  find_package(FBThrift CONFIG REQUIRED)
-
-  # Workaround for a missing edge in the system-installed FBThrift's
-  # exported CMake graph. At the pinned FB_OS_VERSION, fbthrift's own
-  # `target_link_libraries(thriftmetadata PUBLIC ...)` block does not
-  # declare an xxhash dep on `thriftmetadata` — the conditional
-  # `if(Xxhash_FOUND) target_link_libraries(thriftmetadata PUBLIC
-  # ${Xxhash_LIBRARY})` block was added later in fbthrift mainline.
-  # Meanwhile `libthriftmetadata.a` itself does call XXH3_64bits(),
-  # so the binary needs xxhash but the exported FBThriftTargets.cmake
-  # doesn't declare it. Symptom (only with VELOX_BUILD_SHARED=ON +
-  # VELOX_MONO_LIBRARY=ON, where libvelox.so doesn't drag xxhash in
-  # incidentally): `undefined reference to symbol 'XXH3_64bits'` on
-  # any test executable that links FBThrift through velox.
-  # Tracking: https://github.com/facebook/fbthrift/issues/651,
-  # https://github.com/facebookincubator/velox/issues/13153.
-  # Remove once FB_OS_VERSION is bumped past the commit that adds the
-  # `if(Xxhash_FOUND)` block AND the velox-dev container is rebuilt
-  # against that fixed fbthrift release.
-  if(TARGET FBThrift::thriftmetadata)
-    find_library(VELOX_XXHASH_LIB xxhash REQUIRED)
-    set_property(
-      TARGET FBThrift::thriftmetadata
-      APPEND
-      PROPERTY INTERFACE_LINK_LIBRARIES "${VELOX_XXHASH_LIB}"
-    )
-  endif()
+  find_package(thrift CONFIG REQUIRED)
 endif()
 
 if(VELOX_ENABLE_GCS)
@@ -915,6 +916,17 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
   velox_set_source(GTest)
   velox_resolve_dependency(GTest)
   set(VELOX_GTEST_INCUDE_DIR "${gtest_SOURCE_DIR}/include" PARENT_SCOPE)
+  if(DEFINED googletest_SOURCE_DIR)
+    # Prefer the pinned googletest headers over any system ones. System
+    # header/library pairs have shipped mismatched (and macOS ships no
+    # gmock headers at all), breaking tests that use gmock matchers.
+    include_directories(
+      BEFORE
+      SYSTEM
+      "${googletest_SOURCE_DIR}/googlemock/include"
+      "${googletest_SOURCE_DIR}/googletest/include"
+    )
+  endif()
 endif()
 
 velox_set_source(xsimd)
@@ -1004,8 +1016,8 @@ endif()
 # BUNDLED build of both succeeds. Nothing between here and add_subdirectory()
 # needs these targets.
 if(VELOX_ENABLE_NIMBLE)
-  # Nimble is the only consumer of both, so they are resolved here rather than
-  # unconditionally. FlatBuffers supplies both the runtime library and the flatc
+  # Nimble is the only consumer of FlatBuffers, so it is resolved here rather
+  # than unconditionally. FlatBuffers supplies both the runtime library and the flatc
   # code generator that turns Nimble's .fbs schemas into C++ headers. Nimble's
   # third dependency, FSST, is vendored under velox/external/fsst instead.
   velox_set_source(flatbuffers)
@@ -1022,8 +1034,18 @@ if(VELOX_ENABLE_NIMBLE)
   # the flatbuffers::flatc target or the flatc target, whichever the resolved
   # package provides.
   include(BuildFlatBuffers)
+endif()
 
+# Nimble and Wave's GPU OpenZL decoder (velox/experimental/openzl) need OpenZL.
+if(VELOX_ENABLE_NIMBLE OR VELOX_ENABLE_WAVE)
   velox_set_source(openzl)
+  # An installed OpenZL package links zstd::libzstd and LZ4::lz4 without
+  # finding them. A build without DWIO, e.g. TorchWave's, does not find them
+  # elsewhere.
+  if(NOT openzl_SOURCE STREQUAL "BUNDLED")
+    find_package(zstd CONFIG QUIET)
+    find_package(lz4 CONFIG QUIET)
+  endif()
   velox_resolve_dependency(openzl)
   # A bundled build exposes the bare target names while find_package() exposes
   # namespaced ones. Aliasing between them is not safe: a find_package() that

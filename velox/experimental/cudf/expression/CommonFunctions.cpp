@@ -22,6 +22,8 @@
 
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 namespace facebook::velox::cudf_velox {
 
 IsNullFunction::IsNullFunction(const core::TypedExprPtr& expr) {
@@ -31,7 +33,7 @@ IsNullFunction::IsNullFunction(const core::TypedExprPtr& expr) {
 ColumnOrView IsNullFunction::eval(
     std::vector<ColumnOrView>& inputColumns,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const {
+    cuda::mr::device_resource_ref mr) const {
   VELOX_CHECK_EQ(inputColumns.size(), 1, "is_null expects 1 input");
   return cudf::is_null(asView(inputColumns[0]), stream, mr);
 }
@@ -67,7 +69,20 @@ void registerArrayAccessFunction(
           const core::QueryConfig&) {
         return makeArrayAccessFunction(expr, policy, pool);
       },
-      signatures);
+      signatures,
+      /*overwrite=*/true,
+      /*canEvaluate=*/nullptr,
+      // An index of 0 where indices start at 1, or a negative or out-of-bounds
+      // index the policy does not map to NULL. A constant index is checked
+      // once, so only past the end of a row's array can it fail per row.
+      [policy](const core::TypedExprPtr& expr) {
+        if (expr->inputs()[1]->isConstantKind()) {
+          return !policy.allowOutOfBound;
+        }
+        return policy.indexStartsAtOne ||
+            (!policy.allowNegativeIndices && !policy.nullOnNegativeIndices) ||
+            !policy.allowOutOfBound;
+      });
 }
 
 } // namespace facebook::velox::cudf_velox

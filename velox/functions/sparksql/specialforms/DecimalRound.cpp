@@ -23,6 +23,7 @@
 #include "velox/expression/FunctionCallToSpecialForm.h"
 #include "velox/expression/SpecialFormRegistry.h"
 #include "velox/expression/VectorFunction.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/vector/DecodedVector.h"
 
@@ -180,13 +181,16 @@ class DecimalRoundFunction : public exec::VectorFunction {
     rows.applyToSelected([&](auto row) {
       const auto rounded =
           Policy::divide(input.valueAt<TInput>(row), factors_.divideFactor);
+      // Overflow raises an error regardless of ANSI mode, as in Spark. See
+      // SPARK-60202.
       if (rounded > factors_.limitBeforeMultiply ||
           rounded < -factors_.limitBeforeMultiply) {
         context.setStatus(
             row,
-            threadSkipErrorDetails()
-                ? Status::UserError()
-                : Status::UserError("Decimal overflow in {}.", name_));
+            SPARK_USER_ERROR(
+                kNumericValueOutOfRangeWithoutSuggestion,
+                "Decimal overflow in {}.",
+                name_));
         return;
       }
       rawResults[row] = static_cast<TResult>(rounded * factors_.multiplyFactor);
@@ -249,7 +253,8 @@ class DecimalRoundCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& args,
       bool trackCpuUsage,
-      const core::QueryConfig&) override {
+      const core::QueryConfig&,
+      std::string_view tag) override {
     VELOX_USER_CHECK(
         args.size() == 2 || (allowUnary_ && args.size() == 1),
         "{} expects {} arguments.",
@@ -275,7 +280,8 @@ class DecimalRoundCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       const auto constant =
           std::static_pointer_cast<exec::ConstantExpr>(args[1]);
       return std::make_shared<exec::ConstantExpr>(
-          BaseVector::createNullConstant(type, 1, constant->value()->pool()));
+          BaseVector::createNullConstant(type, 1, constant->value()->pool()),
+          std::string(tag));
     }
     auto function = DecimalRoundOps::createFunction<Policy>(
         args[0]->type(), scale.value(), type, name_);
@@ -285,7 +291,8 @@ class DecimalRoundCallToSpecialForm : public exec::FunctionCallToSpecialForm {
         std::move(function),
         metadata(),
         name_,
-        trackCpuUsage);
+        trackCpuUsage,
+        std::string(tag));
   }
 
  private:

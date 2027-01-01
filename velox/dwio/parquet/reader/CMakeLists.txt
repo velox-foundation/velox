@@ -64,5 +64,6 @@ velox_link_libraries(
   fmt::fmt
   arrow
   Snappy::snappy
+  ZLIB::ZLIB
   zstd::zstd
 )

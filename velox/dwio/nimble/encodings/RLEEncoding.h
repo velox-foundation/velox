@@ -683,7 +683,7 @@ class RLEEncoding final : public internal::RLEEncodingBase<T, RLEEncoding<T>> {
             runCount, statistics.minRepeat(), statistics.maxRepeat(), options);
 
     const uint64_t runValuesEncodingSize = estimateRunValuesSize(
-        runCount, statistics, options, runValueEncodingReadFactors);
+        runCount, statistics, runValueEncodingReadFactors, options);
     const uint64_t outerEncodingSize =
         EncodingPrefix::kFixedPrefixSize + sizeof(uint32_t);
     return outerEncodingSize + runValuesEncodingSize + runLengthsEncodingSize;
@@ -710,9 +710,9 @@ class RLEEncoding final : public internal::RLEEncodingBase<T, RLEEncoding<T>> {
   static uint64_t estimateRunValuesSize(
       uint64_t runCount,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options,
       std::span<const std::pair<EncodingType, float>>
-          runValueEncodingReadFactors) {
+          runValueEncodingReadFactors,
+      const Encoding::Options& options) {
     if constexpr (isStringType<physicalType>()) {
       return DictionaryEncoding<std::string_view>::estimateSize(
           runCount, statistics, options);
@@ -843,6 +843,12 @@ class RLEEncoding<bool> final
       const Vector<bool>& runValues,
       Buffer& buffer,
       const Encoding::Options& /* options */ = {}) {
+    // A replayed layout can put RLE on an empty stream, e.g. the values of a
+    // chunk that is all nulls. There is no first value to store.
+    if (runValues.empty()) {
+      NIMBLE_INCOMPATIBLE_ENCODING(
+          "RLE encoding of bool cannot be used with 0 rows.");
+    }
     char* reserved = buffer.reserve(sizeof(char));
     *reserved = runValues[0];
     return {reserved, 1};

@@ -49,35 +49,26 @@ PaimonRowKind paimonRowKindFromValue(int8_t value) {
   }
 }
 
-std::string paimonChangelogModeString(PaimonChangelogMode mode) {
-  switch (mode) {
-    case PaimonChangelogMode::kNone:
-      return "NONE";
-    case PaimonChangelogMode::kInput:
-      return "INPUT";
-    case PaimonChangelogMode::kLookup:
-      return "LOOKUP";
-    case PaimonChangelogMode::kFullCompaction:
-      return "FULL_COMPACTION";
-    default:
-      VELOX_FAIL("Unknown PaimonChangelogMode: {}", static_cast<int>(mode));
+PaimonRowKind paimonRowKindFromShortString(std::string_view value) {
+  if (value.size() == 2) {
+    const char sign = value[0];
+    const char letter = value[1] >= 'a' && value[1] <= 'z'
+        ? static_cast<char>(value[1] - 'a' + 'A')
+        : value[1];
+    if (sign == '+' && letter == 'I') {
+      return PaimonRowKind::kInsert;
+    }
+    if (sign == '-' && letter == 'U') {
+      return PaimonRowKind::kUpdateBefore;
+    }
+    if (sign == '+' && letter == 'U') {
+      return PaimonRowKind::kUpdateAfter;
+    }
+    if (sign == '-' && letter == 'D') {
+      return PaimonRowKind::kDelete;
+    }
   }
-}
-
-PaimonChangelogMode paimonChangelogModeFromString(const std::string& str) {
-  if (str == "NONE") {
-    return PaimonChangelogMode::kNone;
-  }
-  if (str == "INPUT") {
-    return PaimonChangelogMode::kInput;
-  }
-  if (str == "LOOKUP") {
-    return PaimonChangelogMode::kLookup;
-  }
-  if (str == "FULL_COMPACTION") {
-    return PaimonChangelogMode::kFullCompaction;
-  }
-  VELOX_FAIL("Unknown PaimonChangelogMode: {}", str);
+  VELOX_USER_FAIL("Paimon row kind must be +I, -U, +U or -D: {}", value);
 }
 
 } // namespace facebook::velox::connector::paimon

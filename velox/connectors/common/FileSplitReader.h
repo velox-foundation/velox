@@ -157,7 +157,6 @@ class FileSplitReader {
       const std::shared_ptr<const FileConfig>& fileConfig,
       const ConnectorQueryCtx* connectorQueryCtx,
       const std::shared_ptr<const FileConnectorSplit>& fileSplit,
-      const std::shared_ptr<common::ScanSpec>& scanSpec,
       std::shared_ptr<common::MetadataFilter> metadataFilter,
       const RowTypePtr& requestedType,
       folly::Executor* ioExecutor,
@@ -300,6 +299,11 @@ class FileSplitReader {
       const std::string& partitionKey,
       const std::optional<std::string>& value) const;
 
+  // Returns whether setPartitionValue() reads TIMESTAMP partition values as
+  // local time in the session time zone. The base implementation follows
+  // FileConfig::readTimestampPartitionValueAsLocalTime().
+  virtual bool readTimestampPartitionValueAsLocalTime() const;
+
   // Virtual hook called by initialize() to set format-specific reader options
   // on baseReaderOpts_. The base implementation calls configureReaderOptions()
   // without serde parameters. HiveSplitReader overrides it to pass the serde
@@ -355,6 +359,11 @@ class FileSplitReader {
   dwio::common::ReaderOptions baseReaderOpts_;
   dwio::common::RowReaderOptions baseRowReaderOpts_;
   bool emptySplit_;
+
+ private:
+  // Size in bytes of the file that createReader() opened. Bounds the bytes that
+  // a skipped split counts.
+  uint64_t fileSize_{0};
 };
 
 } // namespace facebook::velox::connector

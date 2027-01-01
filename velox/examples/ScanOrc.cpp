@@ -23,6 +23,7 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/dwio/common/Reader.h"
 #include "velox/dwio/common/ReaderFactory.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/dwrf/RegisterDwrfReader.h"
 #include "velox/vector/BaseVector.h"
 
@@ -52,7 +53,8 @@ int main(int argc, char** argv) {
   std::string filePath{argv[1]};
   auto dataIoStats = std::make_shared<io::IoStatistics>();
   auto metadataIoStats = std::make_shared<io::IoStatistics>();
-  dwio::common::ReaderOptions readerOpts(pool.get());
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  dwio::common::ReaderOptions readerOpts(pool.get(), scanSpec);
   readerOpts.setDataIoStats(dataIoStats);
   readerOpts.setMetadataIoStats(metadataIoStats);
   // To make DwrfReader reads ORC file, setFileFormat to FileFormat::ORC
@@ -64,7 +66,8 @@ int main(int argc, char** argv) {
                             FileIoContext{.pool = &readerOpts.memoryPool()}),
                         readerOpts);
 
-  VectorPtr batch;
+  scanSpec->addAllChildFields(*reader->rowType());
+  VectorPtr batch = BaseVector::create(reader->rowType(), 0, pool.get());
   RowReaderOptions rowReaderOptions;
   auto rowReader = reader->createRowReader(rowReaderOptions);
   while (rowReader->next(500, batch)) {

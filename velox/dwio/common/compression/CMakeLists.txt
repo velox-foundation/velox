@@ -30,4 +30,6 @@ velox_link_libraries(
   xsimd
   Folly::folly
   Snappy::snappy
+  ZLIB::ZLIB
+  zstd::zstd
 )

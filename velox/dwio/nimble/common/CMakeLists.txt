@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+if(VELOX_ENABLE_BENCHMARKS)
+  add_subdirectory(benchmarks)
+endif()
 if(NIMBLE_BUILD_TESTING)
   add_subdirectory(tests)
 endif()
@@ -172,6 +175,9 @@ target_include_directories(
   INTERFACE ${PROJECT_BINARY_DIR} ${FLATBUFFERS_INCLUDE_DIR}
 )
 add_dependencies(nimble_velox_stats_fb nimble_velox_stats_schema_fb)
+
+add_library(nimble_velox_metadata_serialization MetadataSerialization.cpp MetadataSerialization.h)
+target_link_libraries(nimble_velox_metadata_serialization nimble_common nimble_velox_metadata_fb)
 
 add_library(nimble_velox_schema_serialization SchemaSerialization.cpp SchemaSerialization.h)
 target_link_libraries(

@@ -15,6 +15,13 @@
  */
 #include "velox/dwio/nimble/common/Checksum.h"
 #include <gtest/gtest.h>
+#include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
+
+#include <algorithm>
+#include <string>
+#include <string_view>
+#include <vector>
 
 using namespace facebook::nimble;
 
@@ -110,6 +117,111 @@ TEST(ChecksumTests, incrementalUpdateMatchesSingleUpdate) {
 
   EXPECT_EQ(
       incrementalChecksum->getChecksum64(), singleChecksum->getChecksum64());
+}
+
+// Deserializing what serialize() returned and feeding the bytes from the
+// returned length on again must give the checksum of the whole input, wherever
+// serialize() was called and however the input was split. A saved size of
+// 11'969 leaves as few as the 64 bytes that the digest needs after the length.
+TEST(ChecksumTests, deserializeContinuesChecksum) {
+  std::string data(12'032, '\0');
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<char>(i * 131);
+  }
+  const std::string_view input{data};
+  const auto expected =
+      ChecksumFactory::create(ChecksumType::XXH3_64)->computeChecksum64(input);
+
+  for (const size_t chunkSize : {100, 12'000}) {
+    for (const size_t savedSize :
+         {0, 1, 64, 256, 257, 1'024, 1'025, 1'280, 4'096, 10'000, 11'969}) {
+      SCOPED_TRACE(
+          testing::Message()
+          << "chunk size " << chunkSize << ", saved size " << savedSize);
+      auto original = ChecksumFactory::create(ChecksumType::XXH3_64);
+      for (size_t offset = 0; offset < savedSize; offset += chunkSize) {
+        original->update(
+            input.substr(offset, std::min(chunkSize, savedSize - offset)));
+      }
+      const auto serialized = original->serialize();
+
+      auto resumed = ChecksumFactory::deserialize(serialized);
+      const uint64_t length = serialized["length"].getInt();
+      EXPECT_EQ(length % 64, 0);
+      EXPECT_LE(length, savedSize);
+      EXPECT_LE(savedSize - length, 256);
+      EXPECT_EQ(resumed->serialize(), serialized);
+      resumed->update(input.substr(length));
+      EXPECT_EQ(resumed->getChecksum64(), expected);
+    }
+  }
+}
+
+TEST(ChecksumTests, deserializeRejectsInvalidInput) {
+  const auto serialized =
+      ChecksumFactory::create(ChecksumType::XXH3_64)->serialize();
+  {
+    SCOPED_TRACE("no type");
+    auto noType = serialized;
+    noType.erase("type");
+    NIMBLE_ASSERT_FILE_THROW(
+        ChecksumFactory::deserialize(noType),
+        "Serialized checksum has no type");
+  }
+  {
+    SCOPED_TRACE("unknown type");
+    auto unknownType = serialized;
+    unknownType["type"] = "XXH3_128";
+    NIMBLE_ASSERT_UNSUPPORTED_THROW(
+        ChecksumFactory::deserialize(unknownType), "Unsupported checksum type");
+  }
+  {
+    SCOPED_TRACE("not an object");
+    NIMBLE_ASSERT_FILE_THROW(
+        ChecksumFactory::deserialize(folly::dynamic(5)),
+        "Serialized checksum is malformed");
+  }
+  {
+    SCOPED_TRACE("missing length");
+    auto missingLength = serialized;
+    missingLength.erase("length");
+    NIMBLE_ASSERT_FILE_THROW(
+        ChecksumFactory::deserialize(missingLength),
+        "Serialized checksum is malformed");
+  }
+  {
+    SCOPED_TRACE("missing accumulator");
+    auto missingAccumulator = serialized;
+    missingAccumulator["accumulators"].resize(7);
+    NIMBLE_ASSERT_FILE_THROW(
+        ChecksumFactory::deserialize(missingAccumulator),
+        "Serialized checksum has the wrong number of accumulators");
+  }
+}
+
+// Callers may persist what serialize() returns, so its fields must never
+// change. A fresh checksum holds XXH3's initial accumulators and a length of
+// 0. folly::dynamic holds integers as int64_t, so each accumulator keeps its 64
+// bits as an int64.
+TEST(ChecksumTests, serializeIsStable) {
+  const std::vector<uint64_t> accumulators{
+      0xC2B2AE3D,
+      0x9E3779B185EBCA87,
+      0xC2B2AE3D27D4EB4F,
+      0x165667B19E3779F9,
+      0x85EBCA77C2B2AE63,
+      0x85EBCA77,
+      0x27D4EB2F165667C5,
+      0x9E3779B1,
+  };
+  folly::dynamic expected =
+      folly::dynamic::object("type", "XXH3_64")("length", 0);
+  expected["accumulators"] = folly::dynamic::array;
+  for (const uint64_t accumulator : accumulators) {
+    expected["accumulators"].push_back(static_cast<int64_t>(accumulator));
+  }
+  EXPECT_EQ(
+      ChecksumFactory::create(ChecksumType::XXH3_64)->serialize(), expected);
 }
 
 TEST(ChecksumTests, explicitResetMatchesResetOnRead) {

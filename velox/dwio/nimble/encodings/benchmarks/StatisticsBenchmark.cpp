@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <random>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -132,6 +134,47 @@ void readCachedMostFrequent(uint32_t iters, const std::vector<T>& data) {
   }
 }
 
+// Measure both building and scanning the hash table. Generate inputs outside
+// the timed loop and keep the same prefixes across stream sizes.
+void addUniqueCountsBenchmarks(uint32_t numValues) {
+  const auto add = [numValues](
+                       const std::string& pattern,
+                       std::vector<uint64_t> values) {
+    folly::addBenchmark(
+        __FILE__,
+        "UniqueCounts_" + pattern + "_" + std::to_string(numValues),
+        [values = std::move(values)](unsigned iterations) {
+          for (unsigned i = 0; i < iterations; ++i) {
+            const auto statistics = Statistics<uint64_t>::create(values);
+            folly::doNotOptimizeAway(statistics.uniqueCounts()->mostFrequent());
+          }
+          return iterations;
+        });
+  };
+
+  std::mt19937_64 random{17};
+  std::vector<uint64_t> randomValues(numValues);
+  std::vector<uint64_t> fewValues(numValues);
+  for (uint32_t i = 0; i < numValues; ++i) {
+    randomValues[i] = random();
+
+    // Spread the keys out to avoid the dense range counter.
+    fewValues[i] = (random() % 40) << 40;
+  }
+  add("Random", std::move(randomValues));
+  add("Random40", std::move(fewValues));
+
+  for (const uint32_t averageRunLength : {4, 30}) {
+    std::vector<uint64_t> runs(numValues);
+    std::mt19937_64 generator{17};
+    for (uint32_t i = 0; i < numValues; ++i) {
+      runs[i] = i == 0 || generator() % averageRunLength == 0 ? generator()
+                                                              : runs[i - 1];
+    }
+    add("Runs" + std::to_string(averageRunLength), std::move(runs));
+  }
+}
+
 void prepareData() {
   int64DenseRange.resize(kValueCount);
   int64SingleValue.resize(kValueCount);
@@ -215,5 +258,8 @@ BENCHMARK_RELATIVE(MostFrequentCached_Int64SingleValue, iters) {
 int main(int argc, char** argv) {
   folly::Init init(&argc, &argv);
   prepareData();
+  for (const uint32_t numValues : {1'000, 10'000, 100'000, 1'000'000}) {
+    addUniqueCountsBenchmarks(numValues);
+  }
   folly::runBenchmarks();
 }

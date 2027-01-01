@@ -803,6 +803,8 @@ table write operations and returns the aggregated result.
    * - outputType
      - A list of output columns containing the metadata of the written data aggregated from multiple table write operations.
 
+.. _PartitionedOutputNode:
+
 PartitionedOutputNode
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -829,7 +831,11 @@ distribution fields.
    * - outputType
      - A list of output columns. This is a subset of input columns possibly in a different order.
    * - shuffleOptions
-     - Transport, transport options and serialization format of the output. The transport options configure the transport's output side, e.g. a durable sink's root directory. A materialized output writes a broadcast as one copy, which every consumer reads.
+     - Transport and serialization format of the output. A materialized output writes a broadcast as one copy, which every consumer reads.
+
+The operator for a PartitionedOutputNode comes from the transport named in
+shuffleOptions: PartitionedOutput for the in-memory transport,
+MaterializedPartitionedOutput for the materialized one. See :doc:`exchange`.
 
 ValuesNode
 ~~~~~~~~~~
@@ -850,6 +856,8 @@ The values operation returns specified data.
    * - repeatTimes
      - How many times each vector should be produced as input.
 
+.. _ExchangeNode:
+
 ExchangeNode
 ~~~~~~~~~~~~
 
@@ -866,7 +874,9 @@ streams are coming from remote exchange or shuffle.
    * - type
      - A list of columns in the input streams.
    * - shuffleOptions
-     - Transport and serialization format of the input streams. They match those of the PartitionedOutputNode that produces the streams. An exchange takes no transport options.
+     - Transport and serialization format of the input streams. They match those of the PartitionedOutputNode that produces the streams.
+
+.. _MergeExchangeNode:
 
 MergeExchangeNode
 ~~~~~~~~~~~~~~~~~

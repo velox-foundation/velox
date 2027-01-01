@@ -85,7 +85,7 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
       0,
       deleteFile.fileSizeInBytes);
 
-  dwio::common::ReaderOptions deleteReaderOpts(pool_);
+  dwio::common::ReaderOptions deleteReaderOpts(pool_, scanSpec);
   deleteReaderOpts.setDataIoStats(ioStatistics);
   deleteReaderOpts.setMetadataIoStats(ioStatistics);
   ::facebook::velox::connector::FileSplitReader::configureReaderOptions(
@@ -133,7 +133,6 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
       nullptr,
       nullptr,
       deleteSplit,
-      scanSpec,
       nullptr,
       deleteFileSchema,
       nullptr,
@@ -215,7 +214,7 @@ void CudfEqualityDeleteFileReader::buildHashJoin(cuda::stream_ref stream) {
       cudf::null_equality::EQUAL,
       0.5,
       stream,
-      get_temp_mr());
+      tempMrs());
 }
 
 void CudfEqualityDeleteFileReader::buildEqualityColumnIndices(
@@ -281,7 +280,7 @@ void CudfEqualityDeleteFileReader::applyDeletes(
       deleteHashJoin_->inner_join(probeTable, stream, tempMrs()).first;
 
   // Clear `deleteMask` at probe positions if any
-  if (not probeIndices->is_empty()) {
+  if (not probeIndices->empty()) {
     scatterDeletesToMask(deleteMask, *probeIndices, stream, get_temp_mr());
   }
 }

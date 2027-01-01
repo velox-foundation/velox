@@ -94,8 +94,9 @@ JSON Functions
           in "['field']" runs to the next single quote, e.g., "$['a.b]']" navigates to the
           field "a.b]".
         * The field name in "['field']" must not be empty or contain a single quote, and
-          the index in "[index]" must be one or more digits, e.g., "$['']", "$['a'b']",
-          "$[]" and "$[a]" are invalid. The index may have leading zeros, e.g., "$[01]".
+          the index in "[index]" must be one or more digits that fit in a BIGINT, e.g.,
+          "$['']", "$['a'b']", "$[]", "$[a]" and "$[9223372036854775808]" are invalid. The
+          index may have leading zeros, e.g., "$[01]".
         * Whitespace is skipped before a field name, an index, "['" and the end of the path,
           e.g., "$.  field", "$[' field']", "$[ 0]", "$ ['field']" and "$   ". Other text
           that is not part of a step makes the path invalid, e.g., "$ [0]" and "$['a']b".

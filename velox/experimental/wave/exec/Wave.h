@@ -36,6 +36,7 @@ DECLARE_bool(wave_timing);
 DECLARE_bool(wave_transfer_timing);
 DECLARE_bool(wave_trace_stream);
 DECLARE_bool(wave_check_executables);
+DECLARE_bool(wave_check_launches);
 
 namespace facebook::velox::wave {
 
@@ -278,6 +279,12 @@ struct OperatorState {
   /// to page boundary.
   virtual void* devicePtr() const = 0;
 
+  /// Empties a resettable sink after its contents are consumed, see
+  /// AdvanceResult::sinkFull. No kernel may use the state.
+  virtual void resetSink() {
+    VELOX_UNSUPPORTED("State is not a resettable sink");
+  }
+
   int32_t id;
 
   // Arena holding all memory for the resource if the resource is shared between
@@ -330,7 +337,21 @@ struct AggregateOperatorState : public OperatorState {
     return deviceHead;
   }
 
+  /// Empties a partial group by after its rows are read: clears the table,
+  /// the row allocator and the accumulator space, and restarts the reading.
+  /// Results of the read must no longer be referenced, e.g. array_agg results
+  /// point to the accumulator space.
+  void resetSink() override;
+
   bool isGrouped{false};
+
+  /// The row memory of a partial group by. The rows are allocated from it
+  /// again after resetSink().
+  WaveBufferPtr partialRows;
+
+  /// True after finish() has flushed a partial group by at the end of its
+  /// input.
+  bool inputFinished{false};
   int32_t rowSize;
   int32_t maxReadStreams{1};
 
@@ -478,6 +499,14 @@ struct Executable {
   // unified memory.
   Operand* deviceOperands{nullptr};
 
+  // The Operands of the children of each output operand, in the host image
+  // of 'operands', and the offset of their device copy.
+  std::vector<Operand*> outputChildren;
+  int64_t operandDeviceOffset{0};
+
+  // The device memory of 'operands' if not in a LaunchControl.
+  OperandBlockPtr operandBlock;
+
   // Index of first output operand in 'operands'.
   int32_t firstOutputOperandIdx{-1};
 
@@ -497,6 +526,10 @@ struct Executable {
 
   // If this represents data transfer, the ranges to transfer.
   std::vector<Transfer> transfers;
+
+  // True for the executable of a transfer of host data (startTransfer()),
+  // which the next transfer into the same operands replaces.
+  bool isTransfer{false};
 
   // The stream on which this is enqueued. Set by
   // WaveStream::installExecutables(). Cleared after the kernel containing this
@@ -522,8 +555,10 @@ struct ProgramState {
   /// the return indicates the instruction is not fully processed.
   int32_t instructionIdx;
 
-  // True if the state is shared across all streams, e.g. hash join build side.
-  bool isGlobal{true};
+  /// True if each WaveDriver has its own copy of the state, e.g. a partial
+  /// group by. If false, the state is shared by all WaveDrivers of the Task
+  /// pipeline, e.g. a hash join build side.
+  bool isDriverLocal{false};
   ///
 
   /// If non-0, size of device memory scratch area per TB.
@@ -647,6 +682,21 @@ class Program : public std::enable_shared_from_this<Program> {
     label_ = label_ + " " + label;
   }
 
+  /// Keeps the name and source of the kernel to report a launch that fails,
+  /// see FLAGS_wave_check_launches.
+  void setKernelSource(std::string name, std::string source) {
+    kernelName_ = std::move(name);
+    kernelSource_ = std::move(source);
+  }
+
+  const std::string& kernelName() const {
+    return kernelName_;
+  }
+
+  const std::string& kernelSource() const {
+    return kernelSource_;
+  }
+
   /// Fills 'ptrs' with device side global/stream states. Creates the states if
   /// necessary.
   void getOperatorStates(WaveStream& stream, std::vector<void*>& ptrs);
@@ -672,6 +722,10 @@ class Program : public std::enable_shared_from_this<Program> {
   /// 'control'.
   AdvanceResult
   canAdvance(WaveStream& stream, LaunchControl* control, int32_t programIdx);
+
+  /// Calls finish() on the instructions from last to first and returns the
+  /// first non-empty result. See AbstractInstruction::finish().
+  AdvanceResult finish(WaveStream& stream, int32_t programIdx);
 
   /// True if last non-return instruction is a sink, e.g. build, repartition. No
   /// output vectors, synced on 'hostReturnEvent_'.
@@ -753,6 +807,10 @@ class Program : public std::enable_shared_from_this<Program> {
 
   std::string label_;
 
+  // Set with FLAGS_wave_check_launches, see setKernelSource().
+  std::string kernelName_;
+  std::string kernelSource_;
+
   // Serializes 'prepared_'. Access on WaveStrea, is single threaded but sharing
   // Programs across WaveDrivers makes sense, so make the preallocated resource
   // thread safe.
@@ -786,6 +844,24 @@ class WaveSplitReader;
 struct LaunchControl;
 
 /// Represents consecutive data dependent kernel launches.
+/// The result of a Wave pipeline in device memory. The rows of the result are
+/// in blocks of kBlockSize. Block b has 'status'[b].numRows active rows. If
+/// 'indices'[i] has an entry for block b, its first numRows entries are the
+/// active rows of column i, as rows of 'vectors'[i]. Otherwise the active rows
+/// are the first numRows rows of the block. Valid until the stream runs again.
+struct WaveDeviceResult {
+  /// One vector per result column.
+  std::vector<WaveVector*> vectors;
+
+  /// Per result column, Operand::indices of its operand, or nullptr.
+  std::vector<const int32_t* const*> indices;
+
+  /// The BlockStatus of each block, in device memory.
+  const BlockStatus* status{nullptr};
+
+  int32_t numBlocks{0};
+};
+
 class WaveStream {
  public:
   /// Describes what 'this' is doing for purposes of stats collection.
@@ -802,15 +878,18 @@ class WaveStream {
 
   WaveStream(
       std::shared_ptr<GpuArena> arena,
-      GpuArena& deviceArena,
+      std::shared_ptr<GpuArena> deviceArena,
       const std::vector<std::unique_ptr<AbstractOperand>>* operands,
       OperatorStateMap* stateMap,
+      OperatorStateMap* driverStateMap,
       InstructionStatus state,
       int16_t streamIdx)
       : arena_(std::move(arena)),
-        deviceArena_(deviceArena),
+        deviceArenaHolder_(std::move(deviceArena)),
+        deviceArena_(*deviceArenaHolder_),
         operands_(operands),
         taskStateMap_(stateMap),
+        driverStateMap_(driverStateMap),
         instructionStatus_(state),
         streamIdx_(streamIdx) {
     operandNullable_.resize(operands_->size(), true);
@@ -878,6 +957,13 @@ class WaveStream {
       memory::MemoryPool& pool,
       folly::Range<const OperandId*> operands,
       VectorPtr* vectors);
+
+  /// Like getOutput() without a conversion to Velox: returns the device side
+  /// result of 'operands' of the last operator 'operatorId' after its
+  /// producers are done.
+  WaveDeviceResult getDeviceOutput(
+      int32_t operatorId,
+      folly::Range<const OperandId*> operands);
 
   Executable* operandExecutable(OperandId id) {
     auto it = operandToExecutable_.find(id);
@@ -992,10 +1078,24 @@ class WaveStream {
     int32_t numExtraWrap{0};
     int32_t firstExtraWrap{0};
     std::vector<void*> operatorStates;
+    // Bytes of the Operands of the children of local and output operands, in
+    // 'totalBytes' after the wrap indices.
+    int32_t childBytes{0};
+    // VarlenAllocator headers of the local and output operands, which go to
+    // the varlen part of the launch's control block, not in 'totalBytes'.
+    int32_t numVarlenHeaders{0};
   };
 
   void
   exeLaunchInfo(Executable& exe, int32_t blocksPerExe, ExeLaunchInfo& info);
+
+  /// Copies the device side of the statuses and VarlenAllocator headers of
+  /// the launches since the last call to their host images. Call when the
+  /// launches are complete, before the host reads their varlen state.
+  void refreshHostControls();
+
+  /// The blocks of Operands of the stream's launches and executables.
+  std::vector<OperandBlockPtr> operandBlocks() const;
 
   /// Writes the Operand pointers, Operands and wrap indices of 'exe' at
   /// 'start'. 'deviceOffset' is added to addresses inside the written block,
@@ -1048,20 +1148,14 @@ class WaveStream {
   /// 'state' is ready to use on device.
   void makeHashBuild(AbstractHashBuild& inst, HashTableHolder& state);
 
+  /// Drops the executable of the previous transfer of host data into
+  /// 'operands' with its vectors, if 'this' has one. Called when a new transfer
+  /// replaces the vectors or when the results made from them are consumed.
+  void releaseTransfer(const OperandSet& operands);
+
   std::unique_ptr<Executable> recycleExecutable(
       Program* program,
       int32_t numRows);
-
-  /// True if ends with a resettable sink like partial aggregation and the sink
-  /// is full.
-  bool isSinkFull() const {
-    return false;
-  }
-
-  /// Clears the state in final sink, e.g. partial agregation. The
-  /// stream can be continuable at this point and the new sink state
-  /// will get the data not produced so far.
-  void resetSink() {}
 
   // Releases and clears streams and events. Done at destruction or
   // before reuse. All device side activity is expected to be
@@ -1088,6 +1182,7 @@ class WaveStream {
 
   /// Returns the grid level return status for instruction with 'status' or
   /// nullptr if no status in place.
+
   template <typename T>
   T* gridStatus(const InstructionStatus& status) {
     if (!hostBlockStatus_) {
@@ -1128,6 +1223,18 @@ class WaveStream {
   /// Integrity check for Executables in 'this'.
   void checkExecutables() const;
 
+  /// Returns the stream's flag that a variable length call ran out of space
+  /// or gave up, see KernelParams::retryPending. In unified memory.
+  int32_t* retryPending();
+
+  /// Clears the flag of retryPending() and restarts the launch sequence.
+  /// Called before launching a wave.
+  void clearRetryPending();
+
+  /// Returns the indices array for 'wrap' allocated by another installed
+  /// Executable, or nullptr if there is none.
+  int32_t** FOLLY_NULLABLE sharedWrapArray(const Executable& exe, int32_t wrap);
+
   /// Integrity check for error codes and row counts in host/device side
   /// statuses.
   void checkBlockStatuses() const;
@@ -1138,6 +1245,11 @@ class WaveStream {
   /// Returns the Executable associated with 'this' whose Program contains
   /// 'instruction'. nullptr if not found.
   Executable* executableByInstruction(const AbstractInstruction* instruction);
+
+  /// States of the WaveDriver of 'this', see ProgramState::isDriverLocal.
+  OperatorStateMap* driverStateMap() const {
+    return driverStateMap_;
+  }
 
   OperatorStateMap* taskStateMap() const {
     return taskStateMap_;
@@ -1150,6 +1262,10 @@ class WaveStream {
 
   const std::shared_ptr<GpuArena>& arenaShared() const {
     return arena_;
+  }
+
+  const std::shared_ptr<GpuArena>& deviceArenaShared() const {
+    return deviceArenaHolder_;
   }
 
  private:
@@ -1183,6 +1299,8 @@ class WaveStream {
   std::shared_ptr<GpuArena> arena_;
 
   // Device memory.
+  // Owns 'deviceArena_', which results may outlive the stream with.
+  std::shared_ptr<GpuArena> deviceArenaHolder_;
   GpuArena& deviceArena_;
 
   const std::vector<std::unique_ptr<AbstractOperand>>* const operands_;
@@ -1192,8 +1310,8 @@ class WaveStream {
   // Task-wide states like join hash tables.
   OperatorStateMap* taskStateMap_;
 
-  // Stream level states like small partial aggregates.
-  OperatorStateMap streamStateMap_;
+  // States of the WaveDriver, like a partial group by.
+  OperatorStateMap* driverStateMap_;
 
   // Space reserved for per-instruction return state above BlockStatus array.
   InstructionStatus instructionStatus_;
@@ -1257,6 +1375,30 @@ class WaveStream {
   // Host side copy of BlockStatus.
   WaveBufferPtr hostBlockStatus_;
 
+  // True while filling the operands of a launch that retries lanes of the
+  // previous launch. Variable length results then keep their state.
+  bool isRetryLaunch_{false};
+
+  // The next free VarlenAllocator header slot of the launch being prepared,
+  // the end of its slots, the device offset and the host image of its control
+  // block. nullptr when not preparing a launch.
+  VarlenLevelHeader* varlenCursor_{nullptr};
+  VarlenLevelHeader* varlenEnd_{nullptr};
+  int64_t varlenDeviceOffset_{0};
+  WaveBufferPtr varlenBlock_;
+
+  // Unified memory for retryPending().
+  WaveBufferPtr retryPending_;
+
+  // Sequence number of the last launch in the current wave.
+  int32_t launchSeq_{0};
+
+  // The indices array for each wrap, by the Executable that allocated it.
+  // Executables with an output or local wrapped at the same wrap and no input
+  // with it share the array, so that a filter in a later kernel wraps
+  // operands of earlier kernels too.
+  folly::F14FastMap<int32_t, std::pair<Executable*, int32_t**>> wrapArrays_;
+
   // Time when host side activity last started on 'this'.
   WaveTime start_;
 
@@ -1303,13 +1445,20 @@ struct LaunchControl {
 
   /// Allocates 'deviceData' from 'deviceArena' and a zeroed pinned host image
   /// of the same size.
-  void allocate(int32_t size, GpuArena& deviceArena);
+  void allocate(int32_t size, const std::shared_ptr<GpuArena>& deviceArena);
 
   /// Returns the address in 'deviceData' for 'hostAddress' in 'hostData'.
   template <typename T>
   T* toDevice(T* hostAddress) const {
     return reinterpret_cast<T*>(
         reinterpret_cast<char*>(hostAddress) + deviceOffset());
+  }
+
+  /// Returns the address in 'hostData' for 'deviceAddress' in 'deviceData'.
+  template <typename T>
+  T* toHost(T* deviceAddress) const {
+    return reinterpret_cast<T*>(
+        reinterpret_cast<char*>(deviceAddress) - deviceOffset());
   }
 
   /// Difference of the start of 'deviceData' and the start of 'hostData'.
@@ -1329,12 +1478,36 @@ struct LaunchControl {
   /// Copies 'deviceData' to 'hostData' after the work on 'stream' is done.
   void copyToHost(Stream& stream);
 
+  /// Copies bytes ['hostReadBegin', 'hostReadEnd') of 'deviceData' to
+  /// 'hostData' and waits. The launch's work must be complete.
+  void refreshHost(Stream& stream);
+
+  /// Copies the 'bytes' of 'deviceData' that correspond to 'host' in
+  /// 'hostData' and waits. Does nothing if 'host' is not in 'hostData'.
+  void refreshHost(Stream& stream, const void* host, int64_t bytes);
+
+  // The part of the block that the host reads after the launch: the
+  // statuses, if the launch has them, and the VarlenAllocator headers, which
+  // follow them. Empty if the launch has no headers.
+  int32_t hostReadBegin{0};
+  int32_t hostReadEnd{0};
+
+  // The VarlenAllocator headers of the launch.
+  int32_t varlenBegin{0};
+  int32_t varlenEnd{0};
+
+  // True if the host image of the read part is older than the device's.
+  bool hostStale{false};
+
   // Storage for all the above in contiguous device memory.
   WaveBufferPtr deviceData;
 
   // Pinned host image of 'deviceData'. The host writes the control info here,
   // with pointers to 'deviceData', and copies it to 'deviceData'.
   WaveBufferPtr hostData;
+
+  // 'deviceData' and 'hostData' for results that reference their Operands.
+  OperandBlockPtr block;
 
   /// Staging for device side temp storage.
   ResultStaging tempStaging;
@@ -1347,6 +1520,11 @@ struct LaunchControl {
 
   /// Continue info for each Program in the launch.
   std::vector<ProgramLaunch> programInfo;
+
+  /// For a retry of variable length calls in a multibox kernel, true for
+  /// each box (branch) that has rows to retry. Boxes without return at once.
+  /// Empty if all boxes run.
+  std::vector<bool> retryBranches;
 };
 
 } // namespace facebook::velox::wave

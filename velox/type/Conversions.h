@@ -22,6 +22,7 @@
 #include <cctype>
 #include <string>
 #include <type_traits>
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/Status.h"
 #include "velox/type/CppToType.h"
@@ -185,25 +186,13 @@ struct Converter<TypeKind::BOOLEAN, void, TPolicy> {
   }
 
   static Expected<T> tryCast(const float& v) {
-    if constexpr (TPolicy::truncate) {
-      if (std::isnan(v)) {
-        return false;
-      }
-      return v != 0;
-    } else {
-      return detail::callFollyTo<T>(v);
-    }
+    // NaN is not equal to 0, so it becomes true.
+    return v != 0;
   }
 
   static Expected<T> tryCast(const double& v) {
-    if constexpr (TPolicy::truncate) {
-      if (std::isnan(v)) {
-        return false;
-      }
-      return v != 0;
-    } else {
-      return detail::callFollyTo<T>(v);
-    }
+    // NaN is not equal to 0, so it becomes true.
+    return v != 0;
   }
 
   static Expected<T> tryCast(const int8_t& v) {
@@ -271,6 +260,19 @@ struct Converter<
   }
 
   static Expected<T> convertStringToInt(const std::string_view v) {
+    const auto overflow = [](T left, char operation, int right) {
+      if (threadSkipErrorDetails()) {
+        return folly::makeUnexpected(Status::UserError());
+      }
+      return folly::makeUnexpected(
+          Status::UserError(
+              "{} overflow: {} {} {}",
+              CppToType<T>::name,
+              left,
+              operation,
+              right));
+    };
+
     // Handling integer target cases
     T result = 0;
     int index = 0;
@@ -308,8 +310,14 @@ struct Converter<
               Status::UserError("Encountered a non-digit character"));
         }
         if (!decimalPoint) {
-          result = checkedMultiply<T>(result, 10, CppToType<T>::name);
-          result = checkedMinus<T>(result, v[index] - '0', CppToType<T>::name);
+          T product;
+          if (mulWithOverflow(result, 10, &product)) [[unlikely]] {
+            return overflow(result, '*', 10);
+          }
+          const int digit = v[index] - '0';
+          if (subWithOverflow(product, digit, &result)) [[unlikely]] {
+            return overflow(product, '-', digit);
+          }
         }
       }
     } else {
@@ -326,8 +334,14 @@ struct Converter<
               Status::UserError("Encountered a non-digit character"));
         }
         if (!decimalPoint) {
-          result = checkedMultiply<T>(result, 10, CppToType<T>::name);
-          result = checkedPlus<T>(result, v[index] - '0', CppToType<T>::name);
+          T product;
+          if (mulWithOverflow(result, 10, &product)) [[unlikely]] {
+            return overflow(result, '*', 10);
+          }
+          const int digit = v[index] - '0';
+          if (addWithOverflow(product, digit, &result)) [[unlikely]] {
+            return overflow(product, '+', digit);
+          }
         }
       }
     }

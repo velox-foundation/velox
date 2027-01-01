@@ -19,6 +19,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <folly/container/F14Map.h>
@@ -30,21 +31,29 @@
 
 namespace facebook::velox::exec {
 
-/// Output produced after a durable sink finishes successfully.
-struct CommittedExchangeOutput {
-  folly::F14FastMap<int32_t, std::string> locations;
-};
-
 /// Writes partitioned data to a durable exchange backend.
 class ExchangeSink {
  public:
-  /// Creates the sink of task 'taskId' for 'output', which names the shuffle
-  /// and carries its transport options.  The sink writes 'numPartitions'
-  /// partitions.
+  /// The data the sink committed to one partition. A sink writes the output
+  /// of one producer task and commits it once.
+  struct CommittedPartition {
+    /// Backend-specific location of the task's data in the partition, such as
+    /// a shuffle service id or a file.
+    std::string location;
+
+    /// Size the sink stored after compression; std::nullopt when the sink
+    /// does not report it.
+    std::optional<int64_t> compressedBytes;
+  };
+
+  /// Creates the sink of task 'taskId' for 'output', which names the shuffle.
+  /// The sink writes 'numPartitions' partitions. 'transportOptions' configure
+  /// it; see core::PlanFragment::outputTransportOptions.
   using Factory = std::function<std::shared_ptr<ExchangeSink>(
       const core::PartitionedOutputNode& output,
       int32_t numPartitions,
       const std::string& taskId,
+      const std::string& transportOptions,
       velox::memory::MemoryPool* pool)>;
 
   virtual ~ExchangeSink() = default;
@@ -64,8 +73,9 @@ class ExchangeSink {
       int32_t partition,
       std::deque<std::unique_ptr<folly::IOBuf>> data);
 
-  /// Commits output and returns its backend-specific locations.
-  virtual CommittedExchangeOutput finish() = 0;
+  /// Commits output and returns the data committed to each partition, by
+  /// partition. A partition with no data has no entry.
+  virtual folly::F14FastMap<int32_t, CommittedPartition> finish() = 0;
 
   /// Aborts output and releases uncommitted backend resources.
   virtual void abort() = 0;

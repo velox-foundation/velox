@@ -17,6 +17,7 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/VectorFunction.h"
@@ -211,20 +212,27 @@ class MapSubscript {
 /// - allowNegativeIndices: if allowed, negative indices accesses elements
 /// from
 ///   last to the first; otherwise, throws.
-/// - nullOnNegativeIndices: returns NULL for negative indices instead of the
-///   behavior described above.
+/// - nullOnIndicesBelowStart: returns NULL for indices below the first valid
+///   index instead of the behavior described above. Covers negative indices,
+///   and index 0 when indexStartsAtOne is set. Only takes effect when
+///   allowNegativeIndices is set.
 /// - allowOutOfBound: if allowed, returns NULL for out of bound accesses; if
 ///   false, throws an exception.
 /// - indexStartsAtOne: whether indices start at zero or one.
+///
+/// The optional 'errorCode' constructor argument, e.g.
+/// "SPARK:INVALID_ARRAY_INDEX", is attached to the errors for a negative or
+/// out-of-bounds array index. Empty means no code.
 template <
     bool allowNegativeIndices,
-    bool nullOnNegativeIndices,
+    bool nullOnIndicesBelowStart,
     bool allowOutOfBound,
     bool indexStartsAtOne>
 class SubscriptImpl : public exec::Subscript {
  public:
-  explicit SubscriptImpl(bool allowCaching)
-      : mapSubscript_(detail::MapSubscript(allowCaching)) {}
+  explicit SubscriptImpl(bool allowCaching, std::string_view errorCode = {})
+      : mapSubscript_(detail::MapSubscript(allowCaching)),
+        errorCode_(errorCode) {}
 
   void apply(
       const SelectivityVector& rows,
@@ -409,12 +417,18 @@ class SubscriptImpl : public exec::Subscript {
   // Normalize indices from 1 or 0-based into always 0-based (according to
   // indexStartsAtOne template parameter - no-op if it's false).
   template <typename I>
-  vector_size_t adjustIndex(I index, bool& isZeroSubscriptError) const {
+  int64_t adjustIndex(I index, bool& isZeroSubscriptError) const {
     // If array indices start at 1.
     if constexpr (indexStartsAtOne) {
       if (UNLIKELY(index == 0)) {
-        isZeroSubscriptError = true;
-        return 0;
+        if constexpr (allowNegativeIndices && nullOnIndicesBelowStart) {
+          // Index 0 is below the valid range, like a negative index. Map it
+          // to -1 so that getIndex returns NULL for it.
+          return -1;
+        } else {
+          isZeroSubscriptError = true;
+          return 0;
+        }
       }
 
       // If larger than zero, adjust it.
@@ -432,7 +446,7 @@ class SubscriptImpl : public exec::Subscript {
   template <typename I>
   vector_size_t getIndex(
       I originalIndex,
-      vector_size_t index,
+      int64_t index,
       vector_size_t row,
       const vector_size_t* rawSizes,
       const vector_size_t* rawOffsets,
@@ -443,7 +457,7 @@ class SubscriptImpl : public exec::Subscript {
     if (index < 0) {
       // Check if we allow negative indices. If so, adjust.
       if constexpr (allowNegativeIndices) {
-        if constexpr (nullOnNegativeIndices) {
+        if constexpr (nullOnIndicesBelowStart) {
           return -1;
         } else {
           index += arraySize;
@@ -451,7 +465,7 @@ class SubscriptImpl : public exec::Subscript {
       } else {
         context.setStatus(
             row,
-            Status::UserError(
+            invalidIndexError(
                 "Array subscript index cannot be negative, Index: {}",
                 originalIndex));
         return -1;
@@ -466,7 +480,7 @@ class SubscriptImpl : public exec::Subscript {
       } else {
         context.setStatus(
             row,
-            Status::UserError(
+            invalidIndexError(
                 "Array subscript index out of bounds, Index: {} Array size: {}",
                 originalIndex,
                 arraySize));
@@ -476,11 +490,24 @@ class SubscriptImpl : public exec::Subscript {
 
     // Resultant index is the sum of the offset in the input array and the
     // index.
-    return rawOffsets[indices[row]] + index;
+    return rawOffsets[indices[row]] + static_cast<vector_size_t>(index);
   }
 
  private:
+  // Returns a user error with the message built from 'args' and 'errorCode_'
+  // attached. When error details are skipped, e.g. under TRY, neither the
+  // message nor the code is attached.
+  template <typename... Args>
+  Status invalidIndexError(Args&&... args) const {
+    if (threadSkipErrorDetails()) {
+      return Status::UserError();
+    }
+    return Status::UserError(std::forward<Args>(args)...)
+        .withErrorCode(errorCode_);
+  }
+
   detail::MapSubscript mapSubscript_;
+  const std::string errorCode_;
 };
 
 } // namespace facebook::velox::functions

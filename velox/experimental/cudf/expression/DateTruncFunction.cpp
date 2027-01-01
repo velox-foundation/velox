@@ -25,6 +25,8 @@
 #include <cudf/datetime.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 namespace facebook::velox::cudf_velox {
 
 using functions::DateTimeUnit;
@@ -69,9 +71,10 @@ bool DateTruncFunction::isTimezoneSensitive(const core::TypedExprPtr& expr) {
 
   const auto unitString = constantVarcharValue(expr->inputs()[0]);
   const auto unit = functions::fromDateTimeUnitString(*unitString, false);
-  return *unit == DateTimeUnit::kHour || *unit == DateTimeUnit::kDay ||
-      *unit == DateTimeUnit::kWeek || *unit == DateTimeUnit::kMonth ||
-      *unit == DateTimeUnit::kQuarter || *unit == DateTimeUnit::kYear;
+  return *unit == DateTimeUnit::kMinute || *unit == DateTimeUnit::kHour ||
+      *unit == DateTimeUnit::kDay || *unit == DateTimeUnit::kWeek ||
+      *unit == DateTimeUnit::kMonth || *unit == DateTimeUnit::kQuarter ||
+      *unit == DateTimeUnit::kYear;
 }
 
 DateTruncFunction::DateTruncFunction(
@@ -113,7 +116,7 @@ DateTruncFunction::DateTruncFunction(
 ColumnOrView DateTruncFunction::eval(
     std::vector<ColumnOrView>& inputColumns,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const {
+    cuda::mr::device_resource_ref mr) const {
   VELOX_CHECK_EQ(inputColumns.size(), 1, "date_trunc expects one column input");
   auto inputCol = asView(inputColumns[0]);
   auto outputType = inputCol.type();

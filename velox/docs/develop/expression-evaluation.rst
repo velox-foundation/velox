@@ -19,6 +19,7 @@ input expressions (child nodes in the tree). Each expression can be one of:
 * ConstantTypedExpr
 * CallTypedExpr
 * CastTypedExpr
+* NullIfTypedExpr
 * LambdaTypedExpr
 
 **FieldAccessTypedExpr** represents a column of the input RowVector. The column is
@@ -96,6 +97,11 @@ consistent results regardless of the order of the conjuncts.
 
 **CastTypedExpr** - Same as CAST expression above.
 
+**NullIfTypedExpr** represents NULLIF(a, b). Takes 2 input expressions and
+returns null for rows where a equals b, a otherwise. The comparison uses the
+common supertype of the inputs; the result has the type of a. Like COALESCE,
+it evaluates b only where needed: on rows where a is not null.
+
 **LambdaTypedExpr** represents a lambda expression specified by input types
 (signature of the lambda) and an expression (body of the lambda). This is
 always a leaf node in the tree.
@@ -139,6 +145,7 @@ CallTypedExpr           * CastExpr if function name is “cast”;
                         * TryExpr if function name is “try”;
                         * Expr if function name is none of the above.
 CastTypedExpr           CastExpr
+NullIfTypedExpr         NullIfExpr
 LambdaTypedExpr         LambdaExpr
 ======================  ===================
 
@@ -477,3 +484,20 @@ The hash is computed recursively:
   all input expressions
 
 This enables use cases like expression-based sampling and deduplication.
+
+Expression Tags
+```````````````
+
+Each expression can carry an optional opaque tag, a string passed to the
+constructor and read with ``tag()``. The caller that builds the plan chooses
+the tag, for example to point back to the place in the query text an
+expression came from. Velox never interprets it.
+
+When evaluation of a tagged expression fails, the error reports the tag in
+``ExpressionExceptionProperties::tag``. The error reports the tag of the
+innermost expression that throws, never that of an enclosing expression. If the
+expression that throws has no tag, the error has no tag either.
+
+The tag does not take part in ``hash()`` or ``operator==``. Expressions that
+differ only in their tags compile into one ``Expr``, which reports the tag of
+the first one.

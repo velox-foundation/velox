@@ -13,19 +13,29 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
+#pragma once
+
+#include <cstddef>
+#include <functional>
+#include <string_view>
+
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryCtx.h"
 
 namespace facebook::velox::expression {
 
 /// A callback invoked if execution failure is encountered during constant
-/// folding. The callback receives an error message and the result type of the
-/// expression that fails. The callback is expected to produce a replacement
-/// expression with the same result type. For example, Presto returns
-/// `cast(fail(errorMessage) as resultType)`.
-using MakeFailExpr = std::function<core::TypedExprPtr(
+/// folding. The callback receives an error message, the result type and the
+/// tag of the expression that fails. The callback is expected to produce a
+/// replacement expression with the same result type. Tag each node of the
+/// replacement with 'tag' so that the error it raises reports the tag. For
+/// example, Presto returns `cast(fail(errorMessage) as resultType)`. See
+/// core::ITypedExpr::tag().
+using MakeTaggedFailExpr = std::function<core::TypedExprPtr(
     const std::string& errorMessage,
-    const TypePtr& resultType)>;
+    const TypePtr& resultType,
+    std::string_view tag)>;
 
 /// Optimizes expression through a combination of constant folding and rewrites;
 /// all possible subtrees of the expression are constant folded first in a
@@ -41,5 +51,44 @@ core::TypedExprPtr optimize(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool,
-    const MakeFailExpr& makeFailExpr = nullptr);
+    const MakeTaggedFailExpr& makeFailExpr = nullptr);
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+/// Legacy callback without the tag. Use MakeTaggedFailExpr instead. Remove
+/// once Prestissimo has migrated.
+using MakeFailExpr = std::function<core::TypedExprPtr(
+    const std::string& errorMessage,
+    const TypePtr& resultType)>;
+
+/// Legacy overload. Use the MakeTaggedFailExpr overload instead. Remove once
+/// Prestissimo has migrated. An empty 'makeFailExpr' means no callback.
+inline core::TypedExprPtr optimize(
+    const core::TypedExprPtr& expr,
+    core::QueryCtx* queryCtx,
+    memory::MemoryPool* pool,
+    const MakeFailExpr& makeFailExpr) {
+  if (makeFailExpr == nullptr) {
+    return optimize(expr, queryCtx, pool, MakeTaggedFailExpr{});
+  }
+  return optimize(
+      expr,
+      queryCtx,
+      pool,
+      [&](const std::string& errorMessage,
+          const TypePtr& resultType,
+          std::string_view /*tag*/) {
+        return makeFailExpr(errorMessage, resultType);
+      });
+}
+
+/// Keeps optimize(..., nullptr) unambiguous while both overloads above exist.
+/// Remove together with them.
+inline core::TypedExprPtr optimize(
+    const core::TypedExprPtr& expr,
+    core::QueryCtx* queryCtx,
+    memory::MemoryPool* pool,
+    std::nullptr_t) {
+  return optimize(expr, queryCtx, pool, MakeTaggedFailExpr{});
+}
+#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
 } // namespace facebook::velox::expression

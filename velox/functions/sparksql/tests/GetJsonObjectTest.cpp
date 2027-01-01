@@ -285,6 +285,15 @@ TEST_F(GetJsonObjectTest, nullResult) {
   EXPECT_EQ(getJsonObject(R"({"ab": "3.5"})", "$['a']b"), std::nullopt);
   EXPECT_EQ(getJsonObject(R"({"0b": "3.5"})", "$[0]b"), std::nullopt);
   EXPECT_EQ(getJsonObject("[1, 2]", "$ [0]"), std::nullopt);
+  // Unquoted index that does not fit in a Long. simdjson wraps 2^64 to 0.
+  EXPECT_EQ(
+      getJsonObject("[1, 2, 3]", "$[18446744073709551616]"), std::nullopt);
+  EXPECT_EQ(
+      getJsonObject(R"({"a": [1, 2, 3]})", "$.a[18446744073709551617]"),
+      std::nullopt);
+  // Square brackets that are not closed.
+  EXPECT_EQ(getJsonObject(R"({"a": "3.5"})", "$.a["), std::nullopt);
+  EXPECT_EQ(getJsonObject(R"({"a": "3.5"})", "$['a'"), std::nullopt);
   // The first char is not '$'.
   EXPECT_EQ(getJsonObject(R"({"hello": "3.5"})", ".hello"), std::nullopt);
   // Contains '$' not in the first position.

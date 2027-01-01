@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 #include "velox/common/io/IoStatistics.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/dwio/dwrf/reader/DwrfReader.h"
 #include "velox/dwio/dwrf/writer/FlushPolicy.h"
@@ -119,10 +120,11 @@ namespace facebook::velox::dwrf {
 
   auto dataIoStats = std::make_shared<io::IoStatistics>();
   auto metadataIoStats = std::make_shared<io::IoStatistics>();
-  dwio::common::ReaderOptions readerOpts(&pool);
+  dwio::common::ReaderOptions readerOpts(&pool, ScanSpec::allFieldsRoot(*type));
   readerOpts.setDataIoStats(dataIoStats);
   readerOpts.setMetadataIoStats(metadataIoStats);
   RowReaderOptions rowReaderOpts;
+  rowReaderOpts.setTimestampPrecision(TimestampPrecision::kNanoseconds);
   auto reader = std::make_unique<DwrfReader>(readerOpts, std::move(input));
   EXPECT_GE(numStripesUpper, reader->getNumberOfStripes());
   EXPECT_LE(numStripesLower, reader->getNumberOfStripes());
@@ -154,7 +156,7 @@ namespace facebook::velox::dwrf {
 
   auto batchIndex = 0;
   auto rowIndex = 0;
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(reader->rowType(), 0, &pool);
   while (dwrfRowReader->next(1000, batch)) {
     for (int32_t i = 0; i < batch->size(); ++i) {
       ASSERT_TRUE(batches[batchIndex]->equalValueAt(batch.get(), rowIndex, i))

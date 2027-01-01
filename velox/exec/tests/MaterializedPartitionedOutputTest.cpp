@@ -86,17 +86,17 @@ class RecordingExchangeSink : public ExchangeSink {
         reinterpret_cast<const char*>(data->data()), data->length());
   }
 
-  CommittedExchangeOutput finish() override {
+  folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition> finish()
+      override {
     if (state_->failFinish) {
       VELOX_FAIL("Simulated sink finish failure");
     }
     state_->finished = true;
-    CommittedExchangeOutput output;
+    folly::F14FastMap<int32_t, ExchangeSink::CommittedPartition> output;
     for (int32_t partition = 0;
          partition < static_cast<int32_t>(state_->partitionData.size());
          ++partition) {
-      output.locations.emplace(
-          partition, fmt::format("partition:{}", partition));
+      output[partition].location = fmt::format("partition:{}", partition);
     }
     return output;
   }
@@ -118,6 +118,7 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
   struct RunResult {
     TaskPtr task;
     std::shared_ptr<RecordingSinkState> sink;
+    std::shared_ptr<MaterializedOutputBufferManager> manager;
   };
 
   // Creates a task that runs 'plan' with 'queryCtx'.
@@ -146,6 +147,7 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
             const core::PartitionedOutputNode&,
             int32_t,
             const std::string&,
+            const std::string&,
             memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
           return std::make_shared<RecordingExchangeSink>(sink);
         },
@@ -165,7 +167,7 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
     } else {
       EXPECT_TRUE(TaskMonitor::waitForCompletion(*task, 10'000'000));
     }
-    return {std::move(task), std::move(sink)};
+    return {std::move(task), std::move(sink), std::move(manager)};
   }
 
   RunResult runExchangeWrite(
@@ -219,8 +221,21 @@ TEST_F(MaterializedPartitionedOutputTest, basicEndToEnd) {
 
   auto result = runExchangeWrite({data}, 4, 2);
   EXPECT_TRUE(result.sink->finished);
-  assertEqualResults(
-      {data, data}, deserialize(result.sink, asRowType(data->type())));
+  assertEqualResults({data, data}, deserialize(result.sink, data->rowType()));
+
+  // The committed output counts each partition's rows and the bytes the sink
+  // received for it.
+  const auto output =
+      result.manager->committedOutput(result.task->taskId()).value();
+  const auto partitionData = result.sink->snapshotData();
+  int64_t numRows{0};
+  for (int32_t partition = 0; partition < 4; ++partition) {
+    const auto& partitionOutput = output.at(partition);
+    EXPECT_EQ(partitionOutput.rawBytes, partitionData[partition].size());
+    EXPECT_EQ(partitionOutput.compressedBytes, std::nullopt);
+    numRows += partitionOutput.numRows;
+  }
+  EXPECT_EQ(numRows, 2 * data->size());
 }
 
 TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
@@ -230,6 +245,7 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
       [sinkState](
           const core::PartitionedOutputNode&,
           int32_t,
+          const std::string&,
           const std::string&,
           memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
         return std::make_shared<RecordingExchangeSink>(sinkState);
@@ -248,7 +264,11 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
       std::move(plan),
       core::QueryCtx::create(driverExecutor_.get()));
   manager->initializeTask(
-      task, core::PartitionedOutputNode::Kind::kPartitioned, 4, 2);
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      4,
+      2,
+      /*transportOptions=*/"");
 
   const auto outputBufferDescription = manager->toString(task->taskId());
 
@@ -287,6 +307,7 @@ TEST_F(MaterializedPartitionedOutputTest, removeOutputs) {
       [](const core::PartitionedOutputNode&,
          int32_t numPartitions,
          const std::string&,
+         const std::string&,
          memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
         return std::make_shared<RecordingExchangeSink>(
             std::make_shared<RecordingSinkState>(numPartitions));
@@ -304,17 +325,30 @@ TEST_F(MaterializedPartitionedOutputTest, removeOutputs) {
     auto task =
         makeTask(taskId, plan, core::QueryCtx::create(driverExecutor_.get()));
     manager->initializeTask(
-        task, core::PartitionedOutputNode::Kind::kPartitioned, 2, 1);
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        2,
+        1,
+        /*transportOptions=*/"");
     manager->buffer(taskId)->noMoreDrivers();
     EXPECT_THAT(
-        manager->outputLocations(taskId).value(),
+        manager->committedOutput(taskId).value(),
         testing::UnorderedElementsAre(
-            testing::Pair(0, "partition:0"), testing::Pair(1, "partition:1")));
+            testing::Pair(
+                0,
+                testing::Field(
+                    &MaterializedOutputBuffer::PartitionOutput::location,
+                    "partition:0")),
+            testing::Pair(
+                1,
+                testing::Field(
+                    &MaterializedOutputBuffer::PartitionOutput::location,
+                    "partition:1"))));
     return task;
   };
 
   const auto committed = [&](const TaskPtr& task) {
-    return manager->outputLocations(task->taskId()).has_value();
+    return manager->committedOutput(task->taskId()).has_value();
   };
 
   // Outputs removed after the manager removes the task.
@@ -351,8 +385,7 @@ TEST_F(MaterializedPartitionedOutputTest, largeDataEndToEnd) {
 
   auto result = runExchangeWrite({data}, 8, 4);
   assertEqualResults(
-      {data, data, data, data},
-      deserialize(result.sink, asRowType(data->type())));
+      {data, data, data, data}, deserialize(result.sink, data->rowType()));
 }
 
 TEST_F(MaterializedPartitionedOutputTest, preservesManySmallInputBatches) {
@@ -367,8 +400,7 @@ TEST_F(MaterializedPartitionedOutputTest, preservesManySmallInputBatches) {
   }
 
   auto result = runExchangeWrite(data, 1);
-  assertEqualResults(
-      data, deserialize(result.sink, asRowType(data.front()->type())));
+  assertEqualResults(data, deserialize(result.sink, data.front()->rowType()));
 }
 
 TEST_F(MaterializedPartitionedOutputTest, recordsSharedSinkStatsOnce) {
@@ -412,17 +444,70 @@ TEST_F(MaterializedPartitionedOutputTest, boundsRowGroupsForLargeInputBatch) {
   for (const auto size : rowGroupSizes) {
     EXPECT_LE(size, MaterializedOutputBuffer::kDefaultDrainThreshold);
   }
-  assertEqualResults({data}, deserialize(result.sink, asRowType(data->type())));
+  assertEqualResults({data}, deserialize(result.sink, data->rowType()));
 }
 
+// A partitioned output with one partition, and an arbitrary output, write all
+// rows to partition 0.
 TEST_F(MaterializedPartitionedOutputTest, singlePartition) {
   auto data = makeRowVector({
       makeFlatVector<int32_t>({10, 20, 30}),
       makeFlatVector<std::string>({"x", "y", "z"}),
   });
 
-  auto result = runExchangeWrite({data}, 1);
-  assertEqualResults({data}, deserialize(result.sink, asRowType(data->type())));
+  {
+    auto result = runExchangeWrite({data}, 1);
+    assertEqualResults({data}, deserialize(result.sink, data->rowType()));
+  }
+  {
+    auto plan = PlanBuilder()
+                    .setShuffleOptions(
+                        {.transportKind = std::string(kTransport),
+                         .serdeKind = "CompactRow"})
+                    .values({data}, true)
+                    .partitionedOutputArbitrary()
+                    .planNode();
+    auto result = runPlan(std::move(plan), 1);
+    assertEqualResults({data}, deserialize(result.sink, data->rowType()));
+  }
+}
+
+// An arbitrary output writes one partition for any number of consumers.
+TEST_F(MaterializedPartitionedOutputTest, arbitraryConsumers) {
+  auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 4})});
+  auto sinkState = std::make_shared<RecordingSinkState>(1);
+  auto manager = std::make_shared<MaterializedOutputBufferManager>(
+      [sinkState](
+          const core::PartitionedOutputNode&,
+          int32_t,
+          const std::string&,
+          const std::string&,
+          memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
+        return std::make_shared<RecordingExchangeSink>(sinkState);
+      },
+      64L << 20);
+  auto plan = PlanBuilder()
+                  .setShuffleOptions(
+                      {.transportKind = std::string(kTransport),
+                       .serdeKind = "CompactRow"})
+                  .values({data})
+                  .partitionedOutputArbitrary()
+                  .planNode();
+  auto task = makeTask(
+      "materialized-output-arbitrary-test",
+      std::move(plan),
+      core::QueryCtx::create(driverExecutor_.get()));
+  manager->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kArbitrary,
+      4,
+      1,
+      /*transportOptions=*/"");
+
+  EXPECT_EQ(manager->buffer(task->taskId())->numPartitions(), 1);
+  EXPECT_TRUE(manager->updateOutputBuffers(task->taskId(), 4, true));
+
+  manager->removeTask(task->taskId());
 }
 
 TEST_F(MaterializedPartitionedOutputTest, manyPartitions) {
@@ -433,7 +518,7 @@ TEST_F(MaterializedPartitionedOutputTest, manyPartitions) {
   });
 
   auto result = runExchangeWrite({data}, 16);
-  assertEqualResults({data}, deserialize(result.sink, asRowType(data->type())));
+  assertEqualResults({data}, deserialize(result.sink, data->rowType()));
 }
 
 TEST_F(MaterializedPartitionedOutputTest, emptyInput) {
@@ -444,12 +529,12 @@ TEST_F(MaterializedPartitionedOutputTest, emptyInput) {
 
   auto result = runExchangeWrite({data}, 4);
   EXPECT_TRUE(result.sink->finished);
-  EXPECT_TRUE(deserialize(result.sink, asRowType(data->type())).empty());
+  EXPECT_TRUE(deserialize(result.sink, data->rowType()).empty());
 }
 
 TEST_F(MaterializedPartitionedOutputTest, zeroColumnOutput) {
   auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 4, 5, 6})});
-  auto sourceType = asRowType(data->type());
+  auto sourceType = data->rowType();
   auto source = PlanBuilder().values({data}).planNode();
   std::vector<core::TypedExprPtr> keys{
       std::make_shared<core::FieldAccessTypedExpr>(
@@ -485,7 +570,7 @@ TEST_F(MaterializedPartitionedOutputTest, replicateNullsAndAny) {
 
   auto result = runExchangeWrite({data}, 4, 1, true);
   std::map<std::string, int32_t> counts;
-  for (const auto& vector : deserialize(result.sink, asRowType(data->type()))) {
+  for (const auto& vector : deserialize(result.sink, data->rowType())) {
     auto* values = vector->childAt(1)->as<SimpleVector<StringView>>();
     for (vector_size_t row = 0; row < vector->size(); ++row) {
       ++counts[values->valueAt(row).str()];
@@ -508,7 +593,7 @@ TEST_F(MaterializedPartitionedOutputTest, replicateNullsAndAnyDisabled) {
 
   auto result = runExchangeWrite({data}, 4, 1, false);
   std::map<std::string, int32_t> counts;
-  for (const auto& vector : deserialize(result.sink, asRowType(data->type()))) {
+  for (const auto& vector : deserialize(result.sink, data->rowType())) {
     auto* values = vector->childAt(1)->as<SimpleVector<StringView>>();
     for (vector_size_t row = 0; row < vector->size(); ++row) {
       ++counts[values->valueAt(row).str()];
