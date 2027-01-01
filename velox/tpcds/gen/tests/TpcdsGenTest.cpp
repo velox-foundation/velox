@@ -94,6 +94,30 @@ TEST_F(TpcdsGenTest, lastBatch) {
   EXPECT_EQ(10000, rowVector->size());
 }
 
+TEST_F(TpcdsGenTest, customerEmail) {
+  auto rows =
+      genTpcdsData(tpcds::Table::TBL_CUSTOMER, 41, 0, pool_.get(), 1, 1, 1);
+  ASSERT_EQ(41, rows->size());
+  auto email = rows->childAt(16)->asFlatVector<StringView>();
+
+  ASSERT_FALSE(email->isNullAt(0));
+  EXPECT_EQ("Javier.Lewis@VFAxlnZEvOx.org", email->valueAt(0));
+  ASSERT_FALSE(email->isNullAt(2));
+  EXPECT_EQ("Latisha.Hamilton@V.com", email->valueAt(2));
+  EXPECT_TRUE(email->isNullAt(39));
+  ASSERT_FALSE(email->isNullAt(40));
+  EXPECT_EQ("Maxine.Carlson@StyP5lAokmQ29QHYMLa.edu", email->valueAt(40));
+
+  // Check a longer email at a nonzero offset.
+  rows =
+      genTpcdsData(tpcds::Table::TBL_CUSTOMER, 1, 74886, pool_.get(), 1, 1, 1);
+  ASSERT_EQ(1, rows->size());
+  email = rows->childAt(16)->asFlatVector<StringView>();
+  ASSERT_FALSE(email->isNullAt(0));
+  EXPECT_EQ(
+      "Christopher.Kirkpatrick@DdaLn44E2q4mFnf3pa.org", email->valueAt(0));
+}
+
 TEST_F(TpcdsGenTest, reproducible) {
   // Ensure data generated is reproducible.
   {

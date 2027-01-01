@@ -622,8 +622,8 @@ void genrand_email(
   gen_charset(&szCompany[0], ALPHANUM, 1, 20, nColumn, dsdGenContext);
   szCompany[nCompanyLength] = '\0';
 
-  if ((strlen(pFirst) + strlen(pLast) + szCompany.size() + strlen(pDomain) +
-       3) < (RS_C_EMAIL + 1)) {
+  if ((strlen(pFirst) + strlen(pLast) + strlen(szCompany.data()) +
+       strlen(pDomain) + 3) < (RS_C_EMAIL + 1)) {
     auto result = snprintf(
         pEmail,
         RS_C_EMAIL + 1,
