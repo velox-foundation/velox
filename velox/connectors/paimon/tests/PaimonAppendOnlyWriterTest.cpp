@@ -378,7 +378,8 @@ TEST_F(PaimonAppendOnlyWriterTest, abort) {
 }
 
 // close() rewrites the first 'compaction.min.file-num' files of the bucket by
-// sequence number, existing and new. The new files roll over at
+// sequence number, existing and new, or all files with
+// 'full-compaction.delta-commits'. The new files roll over at
 // 'target-file-size' after a batch of up to 'write.batch-size' rows, each of
 // which comes from one of the rewritten files.
 TEST_F(PaimonAppendOnlyWriterTest, compaction) {
@@ -398,6 +399,11 @@ TEST_F(PaimonAppendOnlyWriterTest, compaction) {
        2,
        {{0, 1, 2, 3, 4}}},
       {{{PaimonTableOptions::kCompactionMinFileNum, "3"}},
+       3,
+       {{0, 1, 2, 3, 4, 5, 6, 7}}},
+      // A full compaction takes the 3 files, fewer than the default of
+      // 'compaction.min.file-num'.
+      {{{PaimonTableOptions::kFullCompactionDeltaCommits, "1"}},
        3,
        {{0, 1, 2, 3, 4, 5, 6, 7}}},
       {{{PaimonTableOptions::kCompactionMinFileNum, "2"},

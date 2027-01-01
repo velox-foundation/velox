@@ -2097,8 +2097,9 @@ TEST_F(PaimonDataSinkTest, sequenceNumbers) {
 // A write to a fixed bucket of an append-only table compacts the bucket when
 // it closes, as Paimon Java's BucketedAppendCompactManager does before a
 // commit: the first 'compaction.min.file-num' files by sequence number,
-// existing and new. The rows of the new files take the sequence numbers from
-// those of the first rewritten file on. The new files roll over after batches
+// existing and new, or with 'full-compaction.delta-commits' all files if most
+// are small. The rows of the new files take the sequence numbers from those of
+// the first rewritten file on. The new files roll over after batches
 // of up to 'write.batch-size' rows, each of which comes from one of the
 // rewritten files, which have 2 rows each. An overwrite leaves out the existing
 // files.
@@ -2117,10 +2118,26 @@ TEST_F(PaimonDataSinkTest, appendCompaction) {
           "options {}, overwrite {}", fmt::join(options, ", "), overwrite);
     }
   };
+  // A full compaction leaves no files for another compaction of the write to
+  // pick. Files of 1 byte are not small, so only
+  // 'compaction.force-rewrite-all-files' rewrites them, each into a file of
+  // its own.
   const std::vector<TestParam> testSettings = {
       {{{"compaction.min.file-num", "2"}}, false, 2, 1},
       {{{"compaction.min.file-num", "4"}}, false, 4, 1},
       {{}, false, 0, 0},
+      {{{"full-compaction.delta-commits", "1"}}, false, 4, 1},
+      {{{"full-compaction.delta-commits", "1"},
+        {"compaction.min.file-num", "1"}},
+       false,
+       4,
+       1},
+      {{{"full-compaction.delta-commits", "1"},
+        {"compaction.force-rewrite-all-files", "true"},
+        {"target-file-size", "1 b"}},
+       false,
+       4,
+       4},
       {{{"compaction.min.file-num", "2"}, {"write-only", "true"}}, false, 0, 0},
       {{{"compaction.min.file-num", "2"}, {"bucket-append-ordered", "false"}},
        true,
@@ -2215,60 +2232,50 @@ TEST_F(PaimonDataSinkTest, appendCompaction) {
 }
 
 // Compactions of append-only tables rewrite timestamps with all their digits,
-// whatever precision the session reads them with. The second write compacts
-// the file of the first write and its own file into one file.
+// whatever precision the session reads them with. A full compaction rewrites
+// each of the 2 files of the write into a file of its own.
 TEST_F(PaimonDataSinkTest, appendCompactionTimestamps) {
   const auto rowType =
       ROW({{"id", BIGINT()}, {"ts6", TIMESTAMP()}, {"ts9", TIMESTAMP()}});
-  const auto makeTableHandle =
-      [&](std::unordered_map<std::string, std::string> options,
-          PaimonWriteRestore::Bucket bucket) {
-        options.insert({{"bucket", "1"}, {"bucket-key", "id"}});
-        return makeHandle({
-            .rowType = rowType,
-            .timestampPrecisions = {{"ts6", 6}, {"ts9", 9}},
-            .options = std::move(options),
-            .restore =
-                std::make_shared<RecordingWriteRestore>(std::move(bucket)),
-        });
-      };
-  const auto existingFiles =
-      write(
-          makeTableHandle({{"write-only", "true"}}, {}),
-          {makeRowVector(
-              rowType->names(),
-              {makeFlatVector<int64_t>({0}),
-               makeFlatVector<Timestamp>({Timestamp(1, 123'456'000)}),
-               makeFlatVector<Timestamp>({Timestamp(1, 123'456'789)})})})
-          .messages.at(0)
-          .dataIncrement.newFiles;
-  const auto written = write(
-      makeTableHandle(
-          {{"compaction.min.file-num", "2"}},
-          {.totalBuckets = 1,
-           .maxSequenceNumber = 0,
-           .dataFiles = existingFiles}),
-      {makeRowVector(
+  const std::vector<RowVectorPtr> batches = {
+      makeRowVector(
+          rowType->names(),
+          {makeFlatVector<int64_t>({0}),
+           makeFlatVector<Timestamp>({Timestamp(1, 123'456'000)}),
+           makeFlatVector<Timestamp>({Timestamp(1, 123'456'789)})}),
+      makeRowVector(
           rowType->names(),
           {makeFlatVector<int64_t>({1}),
            makeFlatVector<Timestamp>({Timestamp(-1, 999'999'000)}),
-           makeFlatVector<Timestamp>({Timestamp(-1, 999'999'999)})})});
+           makeFlatVector<Timestamp>({Timestamp(-1, 999'999'999)})}),
+  };
+  const auto written = write(
+      makeHandle({
+          .rowType = rowType,
+          .timestampPrecisions = {{"ts6", 6}, {"ts9", 9}},
+          .options =
+              {{"bucket", "1"},
+               {"bucket-key", "id"},
+               {"target-file-size", "1 b"},
+               {"full-compaction.delta-commits", "1"},
+               {"compaction.force-rewrite-all-files", "true"}},
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{}),
+      }),
+      batches);
   ASSERT_EQ(written.messages.size(), 1);
   const auto& compacted = written.messages[0].compactIncrement.filesToAdd;
-  ASSERT_EQ(compacted.size(), 1);
-  velox::test::assertEqualVectors(
-      makeRowVector(
-          rowType->names(),
-          {makeFlatVector<int64_t>({0, 1}),
-           makeFlatVector<Timestamp>(
-               {Timestamp(1, 123'456'000), Timestamp(-1, 999'999'000)}),
-           makeFlatVector<Timestamp>(
-               {Timestamp(1, 123'456'789), Timestamp(-1, 999'999'999)})}),
-      readDataFile(
-          written.paths.at(compacted[0].fileName),
-          dwio::common::FileFormat::PARQUET,
-          rowType,
-          makeFieldIds(*rowType)));
+  ASSERT_EQ(compacted.size(), batches.size());
+  for (size_t i = 0; i < compacted.size(); ++i) {
+    SCOPED_TRACE(compacted[i].fileName);
+    velox::test::assertEqualVectors(
+        batches[i],
+        readDataFile(
+            written.paths.at(compacted[i].fileName),
+            dwio::common::FileFormat::PARQUET,
+            rowType,
+            makeFieldIds(*rowType)));
+  }
 }
 
 // Writes do not support the compactions of Paimon Java that read the files
@@ -4135,6 +4142,81 @@ TEST_F(PaimonDataSinkTest, primaryKeyCompactionKeepsDeletes) {
           {static_cast<int8_t>(PaimonRowKind::kDelete),
            static_cast<int8_t>(PaimonRowKind::kInsert)}),
       rows->childAt("_VALUE_KIND"));
+}
+
+// With the 'full-compaction.delta-commits' table option, a write fully
+// compacts the bucket when it finishes, as the Flink sink of Paimon Java does
+// at the end of a batch write: all files of the bucket merge into a file of
+// the highest level, which drops the DELETE rows. Universal compaction picks
+// no files from the 3 sorted runs, fewer than its trigger of 5.
+TEST_F(PaimonDataSinkTest, primaryKeyFullCompaction) {
+  struct TestParam {
+    std::string deltaCommits;
+    bool fullCompaction;
+
+    std::string debugString() const {
+      return fmt::format(
+          "delta commits {}, full compaction {}", deltaCommits, fullCompaction);
+    }
+  };
+  // Paimon Java's Flink sink takes 0 as 1, and ignores negative values.
+  const std::vector<TestParam> testSettings = {
+      {"1", true},
+      {"0", true},
+      {"-1", false},
+  };
+  const auto tableType = primaryKeyTableType();
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto written = write(
+        makeHandle({
+            .rowType = tableType,
+            .primaryKeys = {"name", "id"},
+            .options =
+                {{"bucket", "1"},
+                 {"rowkind.field", "kind"},
+                 {"write-buffer-size", "1 b"},
+                 {"full-compaction.delta-commits", testData.deltaCommits}},
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        }),
+        {makeKeyRows({1, 2}, {10, 20}, {"+I", "+I"}),
+         makeKeyRows({2, 3}, {21, 30}, {"+I", "+I"}),
+         makeKeyRows({1}, {0}, {"-D"})});
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& message = written.messages[0];
+    const auto& newFiles = message.dataIncrement.newFiles;
+    ASSERT_EQ(newFiles.size(), 3);
+    if (!testData.fullCompaction) {
+      EXPECT_EQ(
+          message.compactIncrement, PaimonCommitMessage::CompactIncrement{});
+      continue;
+    }
+    EXPECT_THAT(
+        message.compactIncrement.filesToRemove,
+        testing::UnorderedElementsAreArray(newFiles));
+    ASSERT_EQ(message.compactIncrement.filesToAdd.size(), 1);
+    const auto& compacted = message.compactIncrement.filesToAdd[0];
+    EXPECT_EQ(maskUuid(compacted.fileName), "data-<uuid>-3.parquet");
+    // The table has 6 levels, one more than the trigger.
+    EXPECT_EQ(compacted.level, 5);
+    EXPECT_EQ(compacted.fileSource, PaimonDataFile::Source::kCompact);
+    EXPECT_EQ(compacted.deleteRowCount, 0);
+    const auto [fileType, fileFieldIds] =
+        primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+    const auto rows = readDataFile(
+        written.paths.at(compacted.fileName),
+        dwio::common::FileFormat::PARQUET,
+        fileType,
+        fileFieldIds);
+    velox::test::assertEqualVectors(
+        makeFlatVector<int64_t>({2, 3}), rows->childAt("id"));
+    velox::test::assertEqualVectors(
+        makeFlatVector<int32_t>({21, 30}), rows->childAt("v"));
+    velox::test::assertEqualVectors(
+        makeFlatVector<int64_t>({2, 3}), rows->childAt("_SEQUENCE_NUMBER"));
+  }
 }
 
 // Writes add level-0 files only with the 'write-only' table option, or with

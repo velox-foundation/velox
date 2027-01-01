@@ -366,6 +366,12 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
         /// rewrites the files of the highest level alone.
         bool forceRewriteAllFiles{false};
 
+        /// Whether a write fully compacts each bucket that it writes to when
+        /// it finishes, as the Flink sink of Paimon Java does at the end of a
+        /// batch write if the 'full-compaction.delta-commits' option is 0 or
+        /// more, or the 'changelog-producer' option is 'full-compaction'.
+        bool fullCompactionOnCommit{false};
+
         /// The 'chain-table.enabled' option: whether the table is a chain
         /// table, whose compactions keep DELETE and UPDATE_BEFORE rows in
         /// every level, as Paimon Java's do.
@@ -395,6 +401,15 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       /// The 'compaction.min.file-num' option: number of files that a
       /// compaction rewrites.
       int32_t minFileNum{5};
+
+      /// The 'compaction.force-rewrite-all-files' option: whether full
+      /// compactions rewrite all files of the bucket.
+      bool forceRewriteAllFiles{false};
+
+      /// Whether writes fully compact the buckets that they write when they
+      /// finish, with the 'full-compaction.delta-commits' option, as the
+      /// Flink sink of Paimon Java does at the end of a batch write.
+      bool fullCompactionOnCommit{false};
 
       bool operator==(const AppendCompaction& other) const = default;
     };

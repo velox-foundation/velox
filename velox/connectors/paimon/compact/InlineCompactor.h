@@ -54,6 +54,11 @@ namespace facebook::velox::connector::paimon::compact {
 /// A compaction of an append-only table rewrites files in a row, in the order
 /// of their sequence numbers, into new files. Their rows take the sequence
 /// numbers from the smallest of the first rewritten file on.
+///
+/// With the 'full-compaction.delta-commits' table option, finish() first
+/// compacts all files of the bucket, those of a primary-key table into files of
+/// the highest level, as the Flink sink of Paimon Java does at the end of a
+/// batch write.
 class InlineCompactor {
  public:
   /// Takes the metadata of a data file once its writer closes it.
@@ -107,8 +112,9 @@ class InlineCompactor {
   /// may be open.
   void compact();
 
-  /// Compacts the bucket at the end of the write, as compact() does, and
-  /// returns the files that all compactions removed from the bucket and added
+  /// Compacts the bucket at the end of the write: first all its files if the
+  /// table asks for full compactions on commit, and then as compact() does.
+  /// Returns the files that all compactions removed from the bucket and added
   /// to it, for the commit message of the write. As in Paimon Java's writers, a
   /// removed file is at the level the write found it, and may be a file of
   /// addNewFile(), and an added file is at its last level. No data file may be
@@ -150,6 +156,10 @@ class InlineCompactor {
     InlineCompactor* const compactor_;
   };
 
+  // Compacts the bucket once: all its files if 'fullCompaction', or else the
+  // files that the table options ask for, if any.
+  void compact(bool fullCompaction);
+
   // Merges the rows of 'sections', files of a primary-key table, into new data
   // files of level 'outputLevel', as Paimon Java's MergeTreeCompactRewriter
   // does.
@@ -184,6 +194,8 @@ class InlineCompactor {
   const CloseFileFn closeFileFn_;
   // Keeps the files of the bucket and compacts them.
   const std::unique_ptr<CompactManager> compactManager_;
+  // Whether finish() first compacts all files of the bucket.
+  const bool fullCompaction_;
   // 'compactManager_' took the existing files.
   const Options options_;
 

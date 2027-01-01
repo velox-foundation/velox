@@ -345,7 +345,9 @@ bool isWriteOnly(const Options& options) {
 // 'options'. Leaves checks of the settings to the writes that compact, as
 // Paimon Java does.
 PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction
-parseCompaction(const Options& options) {
+parseCompaction(
+    const Options& options,
+    PaimonChangelogProducer changelogProducer) {
   const auto intOption = [&](const std::string& key, int32_t defaultValue) {
     const auto* value = findOption(options, key);
     return value == nullptr ? defaultValue
@@ -391,6 +393,11 @@ parseCompaction(const Options& options) {
       memorySizeOption(PaimonTableOptions::kCompactionIncrementalSizeThreshold);
   compaction.forceRewriteAllFiles = booleanOption(
       options, PaimonTableOptions::kCompactionForceRewriteAllFiles, false);
+  // Paimon Java's Flink sink takes a 'full-compaction.delta-commits' of 0 as
+  // 1, though the option asks for more than 0.
+  compaction.fullCompactionOnCommit =
+      intOption(PaimonTableOptions::kFullCompactionDeltaCommits, -1) >= 0 ||
+      changelogProducer == PaimonChangelogProducer::kFullCompaction;
   compaction.keepDeletes =
       booleanOption(options, PaimonTableOptions::kChainTableEnabled, false);
   return compaction;
@@ -406,6 +413,16 @@ PaimonInsertTableHandle::WriteOptions::AppendCompaction parseAppendCompaction(
           findOption(options, PaimonTableOptions::kCompactionMinFileNum)) {
     compaction.minFileNum = PaimonTableOptions::parseInteger(
         PaimonTableOptions::kCompactionMinFileNum, *value);
+  }
+  compaction.forceRewriteAllFiles = booleanOption(
+      options, PaimonTableOptions::kCompactionForceRewriteAllFiles, false);
+  // Paimon Java's Flink sink takes a 'full-compaction.delta-commits' of 0 as
+  // 1, though the option asks for more than 0.
+  if (const auto* value = findOption(
+          options, PaimonTableOptions::kFullCompactionDeltaCommits)) {
+    compaction.fullCompactionOnCommit =
+        PaimonTableOptions::parseInteger(
+            PaimonTableOptions::kFullCompactionDeltaCommits, *value) >= 0;
   }
   return compaction;
 }
@@ -490,7 +507,8 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
         PaimonTableOptions::parseMemorySize(
             PaimonTableOptions::kWriteBufferSpillMaxDiskSize, *size);
   }
-  primaryKeyOptions.compaction = parseCompaction(options);
+  primaryKeyOptions.compaction =
+      parseCompaction(options, primaryKeyOptions.changelogProducer);
   return primaryKeyOptions;
 }
 

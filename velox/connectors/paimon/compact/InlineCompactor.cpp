@@ -85,14 +85,25 @@ std::unique_ptr<CompactManager> makeAppendCompactManager(
     std::vector<PaimonCommitMessage::DataFile> existingFiles,
     std::unique_ptr<AppendCompactManager::Rewriter> rewriter) {
   const auto& writeOptions = handle.writeOptions();
+  const auto& options = writeOptions.appendCompaction.value();
   return std::make_unique<AppendCompactManager>(
       toDataFilePtrs(std::move(existingFiles)),
       std::move(rewriter),
       CompactManager::Options{
           .compactionFileSize = compactionFileSize(handle),
-          .minFileNum = writeOptions.appendCompaction.value().minFileNum,
+          .forceRewriteAllFiles = options.forceRewriteAllFiles,
+          .minFileNum = options.minFileNum,
           .targetFileSize = writeOptions.targetFileSize,
       });
+}
+
+// Returns whether the table of 'handle' asks for a full compaction before each
+// commit.
+bool fullCompactionOnCommit(const PaimonInsertTableHandle& handle) {
+  const auto& options = handle.writeOptions();
+  return options.primaryKeyOptions.has_value()
+      ? options.primaryKeyOptions->compaction.fullCompactionOnCommit
+      : options.appendCompaction.value().fullCompactionOnCommit;
 }
 
 } // namespace
@@ -120,6 +131,7 @@ InlineCompactor::InlineCompactor(
                     handle,
                     std::move(options.existingFiles),
                     std::make_unique<AppendRewriter>(this))),
+      fullCompaction_(fullCompactionOnCommit(handle)),
       options_(std::move(options)) {
   VELOX_CHECK_NOT_NULL(options_.tableHandle);
   VELOX_CHECK(!options_.bucketDirectory.empty());
@@ -136,15 +148,22 @@ void InlineCompactor::addNewFile(const PaimonCommitMessage::DataFile& file) {
 }
 
 void InlineCompactor::compact() {
-  if (const auto result = compactManager_->compact(/*fullCompaction=*/false)) {
-    updateCompactResult(*result);
-  }
+  compact(/*fullCompaction=*/false);
 }
 
 PaimonCommitMessage::CompactIncrement InlineCompactor::finish() {
+  if (fullCompaction_) {
+    compact(/*fullCompaction=*/true);
+  }
   // Paimon Java compacts before each commit, even if the write has no rows.
-  compact();
+  compact(/*fullCompaction=*/false);
   return std::move(compactIncrement_);
+}
+
+void InlineCompactor::compact(bool fullCompaction) {
+  if (const auto result = compactManager_->compact(fullCompaction)) {
+    updateCompactResult(*result);
+  }
 }
 
 CompactionResult InlineCompactor::mergeRewrite(

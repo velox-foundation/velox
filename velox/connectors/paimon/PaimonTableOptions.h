@@ -341,6 +341,10 @@ class PaimonTableOptions {
   static constexpr const char* kCompactionMinFileNum =
       "compaction.min.file-num";
 
+  /// Number of commits after which writes compact all files of a bucket.
+  static constexpr const char* kFullCompactionDeltaCommits =
+      "full-compaction.delta-commits";
+
   /// Returns the kIgnoreDelete option of 'options', or the first of its
   /// fallback names that is set, as Paimon Java's CoreOptions.ignoreDelete()
   /// does. Returns false if none is set.

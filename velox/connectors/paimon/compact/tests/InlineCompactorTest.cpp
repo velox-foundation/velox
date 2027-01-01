@@ -312,6 +312,32 @@ TEST_F(InlineCompactorTest, appendOnlyTable) {
       makeRows({0, 1, 2, 3, 4, 5, 6, 7}), compactedRows[1]);
 }
 
+TEST_F(InlineCompactorTest, finish) {
+  const auto newFile = file("a", 0, 0, 9);
+  {
+    // Universal compaction does not pick the only file.
+    const auto handle = makeHandle(kMoveOptions);
+    auto compactor = makeCompactor(*handle, {});
+    compactor.addNewFile(newFile);
+    EXPECT_EQ(compactor.finish(), PaimonCommitMessage::CompactIncrement{});
+  }
+  {
+    // A full compaction moves it to the highest level.
+    auto options = kMoveOptions;
+    options.emplace("full-compaction.delta-commits", "1");
+    options.emplace("num-levels", "4");
+    const auto handle = makeHandle(options);
+    auto compactor = makeCompactor(*handle, {});
+    compactor.addNewFile(newFile);
+    compactor.compact();
+    const auto increment = compactor.finish();
+    auto movedFile = newFile;
+    movedFile.level = 3;
+    EXPECT_THAT(increment.filesToRemove, testing::ElementsAre(newFile));
+    EXPECT_THAT(increment.filesToAdd, testing::ElementsAre(movedFile));
+  }
+}
+
 TEST_F(InlineCompactorTest, invalidOptions) {
   const auto handle =
       makeHandle({{PaimonTableOptions::kNumSortedRunCompactionTrigger, "0"}});

@@ -205,7 +205,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   void flush() override;
 
   /// Writes the buffered rows to new data files, closes the current data file,
-  /// and compacts the bucket if the writer has compaction. Returns true.
+  /// and compacts the bucket if the writer has compaction, first fully if the
+  /// table asks for full compactions on commit. Returns true.
   bool finish() override;
 
   /// Returns nullptr: each data or changelog file has its own writer.

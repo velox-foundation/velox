@@ -756,16 +756,20 @@ TEST_F(PaimonInsertTableHandleTest, appendCompaction) {
     }
   };
   // Writes compact only fixed buckets, which data-evolution tables do not
-  // have in Paimon Java.
+  // have in Paimon Java. A 'full-compaction.delta-commits' of 0 counts as 1.
   const std::vector<TestParam> testSettings = {
       {{{"bucket", "4"}, {"bucket-key", "id"}}, AppendCompaction{}},
       {{{"bucket", "4"},
         {"bucket-key", "id"},
         {"write-only", "true"},
-        {"compaction.min.file-num", "3"}},
+        {"compaction.min.file-num", "3"},
+        {"compaction.force-rewrite-all-files", "true"},
+        {"full-compaction.delta-commits", "0"}},
        AppendCompaction{
            .writeOnly = true,
            .minFileNum = 3,
+           .forceRewriteAllFiles = true,
+           .fullCompactionOnCommit = true,
        }},
       {{}, std::nullopt},
       {{{"bucket", "4"},
@@ -985,6 +989,18 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
   EXPECT_EQ(compaction({}), Compaction{});
   EXPECT_TRUE(compaction({{"write-only", "true"}}).writeOnly);
   EXPECT_TRUE(compaction({{"write.compaction-skip", "true"}}).writeOnly);
+  // Paimon Java's Flink sink fully compacts on commit with a
+  // 'full-compaction.delta-commits' of 0 or more, or with the full-compaction
+  // changelog producer.
+  EXPECT_TRUE(compaction({{"full-compaction.delta-commits", "1"}})
+                  .fullCompactionOnCommit);
+  EXPECT_TRUE(compaction({{"full-compaction.delta-commits", "0"}})
+                  .fullCompactionOnCommit);
+  EXPECT_FALSE(compaction({{"full-compaction.delta-commits", "-1"}})
+                   .fullCompactionOnCommit);
+  EXPECT_TRUE(compaction({{"changelog-producer", "Full-Compaction"},
+                          {"write-only", "true"}})
+                  .fullCompactionOnCommit);
   // The number of levels is one more than the trigger unless set.
   EXPECT_EQ(
       compaction({{"num-sorted-run.compaction-trigger", "3"}}),
