@@ -201,6 +201,18 @@ class TabletReader {
     /// Whether to load the dense indexes during initialization. Default false.
     bool loadDenseIndexes{false};
 
+    /// If true, checks the metadata it reads before using it, and reports a
+    /// violation as CORRUPTED_FILE. It checks that the footer fits in the file,
+    /// before allocating a buffer for it. It checks that a compressed
+    /// section's Zstd frame records the uncompressed size that the section
+    /// starts with before decompressing it. It verifies the footer and the
+    /// file properties as FlatBuffers before walking them. Set it to open a
+    /// file whose bytes have not been checked, such as a suspended file at
+    /// resume. The stripes section and the checkpoint section, which
+    /// checkpoint() reads, are verified whether or not this is set. Other
+    /// sections, such as the schema, are not verified. Default false.
+    bool verifyMetadata{false};
+
     /// If true, pins parsed metadata objects (StripeGroup, ChunkStatsGroup)
     /// in the metadata cache with strong references so they are never evicted.
     /// This avoids re-reading and re-parsing metadata on every stripe access
@@ -582,6 +594,16 @@ class TabletReader {
       uint64_t& footerIoSize,
       uint64_t& footerOffset);
 
+  // With verifyMetadata, checks that the footer size in the postscript fits
+  // in the file, before the reader computes where the footer starts.
+  void verifyFooterSize() const;
+
+  // With verifyMetadata, checks that 'content' holds a well-formed FlatBuffer
+  // of type T, so walking it cannot read past its end. 'name' names the
+  // section in the error.
+  template <typename T>
+  void verifyFlatBuffer(std::string_view content, std::string_view name) const;
+
   // Stripes.
   //
   // Loads stripes_ from the speculative read buffer, falling back to
@@ -735,6 +757,8 @@ class TabletReader {
   const std::string clusterIndexName_;
   const bool loadChunkStats_;
   const bool loadDenseIndexes_;
+  // Copied from Options::verifyMetadata.
+  const bool verifyMetadata_;
   // Copied from Options::stripeGroupEncodingViewDeduplicationEnabled.
   const bool stripeGroupEncodingViewDeduplicationEnabled_;
   // IO options copied from Options.ioOptions (required, with non-null

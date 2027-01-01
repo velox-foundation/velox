@@ -38,6 +38,7 @@ add_library(nimble_writer_test_utils WriterTestUtils.cpp WriterTestUtils.h)
 target_link_libraries(
   nimble_writer_test_utils
   nimble_batch_reader
+  nimble_tablet_reader
   nimble_velox_schema_reader
   nimble_common
   nimble_encodings_tests_utils
@@ -92,6 +93,7 @@ add_executable(
   StreamLabelsTest.cpp
   TypeTest.cpp
   BatchReaderTest.cpp
+  WriterResumeTest.cpp
   WriterTest.cpp
   FieldWriterStatsTest.cpp
   TestUtils.h

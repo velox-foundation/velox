@@ -15,6 +15,9 @@
  */
 #include "velox/dwio/nimble/tablet/Checkpoint.h"
 
+#include <optional>
+#include <string>
+
 #include <gtest/gtest.h>
 #include "velox/common/file/File.h"
 #include "velox/common/memory/Memory.h"
@@ -60,6 +63,8 @@ struct DictionarySpillSpec {
 struct StateSpec {
   uint32_t nextStreamOffset{1};
   std::vector<DictionarySpillSpec> dictionarySpills;
+  // Every checkpoint that suspend() writes has one. Unset omits the field.
+  std::optional<std::string> dataChecksumState{"data checksum state"};
 };
 
 // Builds spill and malformed-input checkpoints that the production serializer
@@ -104,13 +109,21 @@ std::string serializeCheckpoint(
             section));
   }
 
+  flatbuffers::Offset<flatbuffers::Vector<uint8_t>> dataChecksumState;
+  if (state.dataChecksumState.has_value()) {
+    dataChecksumState = builder.CreateVector(
+        reinterpret_cast<const uint8_t*>(state.dataChecksumState->data()),
+        state.dataChecksumState->size());
+  }
+
   builder.Finish(
       serialization::CreateCheckpoint(
           builder,
           version,
           builder.CreateVector(spillOffsets),
           state.nextStreamOffset,
-          builder.CreateVector(dictionaryOffsets)));
+          builder.CreateVector(dictionaryOffsets),
+          dataChecksumState));
   return std::string{
       reinterpret_cast<const char*>(builder.GetBufferPointer()),
       builder.GetSize()};
@@ -123,6 +136,7 @@ TEST(CheckpointTest, basic) {
   EXPECT_TRUE(checkpoint.indexSpills().empty());
   EXPECT_EQ(checkpoint.nextStreamOffset(), 1);
   EXPECT_TRUE(checkpoint.dictionarySpills().empty());
+  EXPECT_EQ(checkpoint.dataChecksumState(), "data checksum state");
 }
 
 TEST(CheckpointTest, serializeRoundTrip) {
@@ -133,15 +147,7 @@ TEST(CheckpointTest, serializeRoundTrip) {
   EXPECT_EQ(checkpoint.nextStreamOffset(), 97);
   EXPECT_TRUE(checkpoint.indexSpills().empty());
   EXPECT_TRUE(checkpoint.dictionarySpills().empty());
-
-  const auto* root =
-      flatbuffers::GetRoot<serialization::Checkpoint>(serialized.data());
-  ASSERT_NE(root->data_checksum_state(), nullptr);
-  EXPECT_EQ(
-      std::string_view(
-          reinterpret_cast<const char*>(root->data_checksum_state()->data()),
-          root->data_checksum_state()->size()),
-      "data checksum state");
+  EXPECT_EQ(checkpoint.dataChecksumState(), "data checksum state");
 }
 
 TEST(CheckpointTest, roundTripWriterState) {
@@ -177,6 +183,18 @@ TEST(CheckpointTest, rejectsMissingNextStreamOffset) {
       "Checkpoint is missing the next stream offset.");
 }
 
+TEST(CheckpointTest, rejectsMissingDataChecksumState) {
+  NIMBLE_ASSERT_FILE_THROW(
+      Checkpoint::deserialize(serializeCheckpoint(
+          kCheckpointVersion,
+          /*spills=*/{},
+          StateSpec{
+              .nextStreamOffset = 1,
+              .dictionarySpills = {},
+              .dataChecksumState = std::nullopt})),
+      "Checkpoint is missing the data checksum state");
+}
+
 TEST(CheckpointTest, rejectsAbsentVersion) {
   NIMBLE_ASSERT_FILE_THROW(
       Checkpoint::deserialize(serializeCheckpoint(/*version=*/0)),
@@ -203,8 +221,8 @@ TEST(CheckpointTest, rejectsSpillWithoutUncompressedSize) {
       "Checkpoint section is missing an uncompressed size.");
 }
 
-// The checkpoint is read on a resume path where a torn tail is expected, so a
-// truncated buffer has to fail the verifier rather than be walked.
+// Verify a truncated section before walking it, since resume loads the
+// checkpoint from bytes that it has not checked against the file checksum.
 TEST(CheckpointTest, rejectsTruncatedBuffer) {
   const auto serialized = serializeCheckpoint(kCheckpointVersion);
   ASSERT_GT(serialized.size(), 4);

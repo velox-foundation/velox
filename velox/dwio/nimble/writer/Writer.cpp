@@ -23,12 +23,17 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "folly/ScopeGuard.h"
+#include <fmt/format.h>
+#include <folly/ExceptionString.h>
+#include <folly/Random.h>
+#include <glog/logging.h>
+
 #include "folly/container/F14Map.h"
 #include "folly/container/F14Set.h"
 #include "folly/json/json.h"
@@ -36,11 +41,15 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/base/SuccinctPrinter.h"
+#include "velox/common/file/File.h"
+#include "velox/common/file/FileSystems.h"
+#include "velox/common/io/IoStatistics.h"
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/common/time/CpuWallTimer.h"
 #include "velox/common/time/Timer.h"
 #include "velox/dwio/common/ExecutorBarrier.h"
+#include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/MetadataSerialization.h"
@@ -64,6 +73,7 @@
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/FileProperties.h"
 #include "velox/dwio/nimble/tablet/IndexGenerated.h"
+#include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/writer/BufferGrowthPolicy.h"
 #include "velox/dwio/nimble/writer/ChunkedStreamWriter.h"
 #include "velox/dwio/nimble/writer/FieldWriter.h"
@@ -274,6 +284,18 @@ class WriterContext : public FieldWriterContext {
 
   size_t getStripeIndex() const {
     return stripeIndex_;
+  }
+
+  // Continues the counters of a resumed file, whose size is 'fileSize' and
+  // whose stripes 'state' describes: its rows, its stripe numbering and its
+  // bytes.
+  void restore(uint64_t fileSize, const Checkpoint::State& state) {
+    rowsInFile_ = std::accumulate(
+        state.stripeRowCounts.begin(),
+        state.stripeRowCounts.end(),
+        uint64_t{0});
+    stripeIndex_ = state.stripeRowCounts.size();
+    bytesWritten_ = fileSize;
   }
 
  private:
@@ -2293,6 +2315,21 @@ Writer::Writer(
     std::unique_ptr<velox::WriteFile> file,
     velox::memory::MemoryPool& pool,
     WriterOptions options)
+    : Writer{
+          type,
+          *velox::checkedNotNull(file.get()),
+          /*state=*/nullptr,
+          pool,
+          std::move(options)} {
+  file_ = std::move(file);
+}
+
+Writer::Writer(
+    const velox::TypePtr& type,
+    velox::WriteFile& file,
+    const Checkpoint::State* state,
+    velox::memory::MemoryPool& pool,
+    WriterOptions options)
     : storedDataType_{storedDataType(type, options)},
       storedInputColumnIndices_{
           omitClusterIndexKeyColumnStorage(options)
@@ -2338,7 +2375,6 @@ Writer::Writer(
               storedDataType_,
               storedInputColumnIndices_,
               std::move(options)))},
-      file_{std::move(file)},
       clusterIndexWriter_{createClusterIndexWriter(
           context_->options(),
           type,
@@ -2352,74 +2388,84 @@ Writer::Writer(
           context_->options(),
           type,
           &(*context_->bufferMemoryPool()))},
-      tabletWriter_{TabletWriter::create(
-          file_.get(),
-          *encodingMemoryPool_,
-          {.layoutPlanner = std::make_unique<DefaultLayoutPlanner>(
-               &context_->schemaBuilder(),
-               context_->options().featureReordering),
-           .metadataFlushThreshold =
-               context_->options().metadataFlushThreshold.value_or(
-                   kMetadataFlushThreshold),
-           .metadataCompressionThreshold =
-               context_->options().metadataCompressionThreshold.value_or(
-                   kMetadataCompressionThreshold),
-           .streamChecksumsEnabled = context_->options().enableStreamChecksums,
-           .streamDeduplicationEnabled =
-               context_->options().enableStreamDeduplication,
-           .enableChunkStats = context_->options().enableChunkStats,
-           .chunkStatsVersion = context_->options().chunkStatsVersion,
-           .chunkStatsMinAvgChunks = context_->options().chunkStatsMinAvgChunks,
-           .maxChunkStringStatSize = context_->options().maxChunkStringStatSize,
-           .recordChunkBoundaryOrder =
-               context_->options().recordChunkBoundaryOrder,
-           .stripeGroupEncodingLayout =
-               context_->options().experimentalStripeGroupEncodingLayout,
-           .stripeGroupEncodingLayoutReadFactors =
-               context_->options()
-                   .experimentalStripeGroupEncodingLayoutReadFactors,
-           .stripeGroupMetadataDeduplicationEnabled =
-               context_->options().experimentalStripeGroupMetadataDeduplication,
-           .stripeGroupSparseLayoutEnabled =
-               context_->options().experimentalStripeGroupSparseLayout,
-           .stripeGroupFlushCallback =
-               (clusterIndexWriter_ != nullptr || !denseIndexWriters_.empty())
-               ? TabletWriter::StripeGroupFlushCallback(
-                     [this](
-                         const WriteDataFn& writeDataFn,
-                         const CreateMetadataSectionFn& createMetadataFn) {
-                       if (clusterIndexWriter_ != nullptr) {
-                         clusterIndexWriter_->finishStripeGroup(
-                             writeDataFn, createMetadataFn);
-                       }
-                       for (const auto& denseIndex : denseIndexWriters_) {
-                         denseIndex.writer->finishStripeGroup(
-                             writeDataFn, createMetadataFn);
-                       }
-                     })
-               : nullptr,
-           .closeCallback =
-               [this](
-                   const WriteDataFn& writeDataFn,
-                   const CreateMetadataSectionFn& createMetadataFn,
-                   const WriteOptionalSectionFn& writeMetadataFn) {
-                 writeDictionarySection(writeDataFn, writeMetadataFn);
-                 writeProperties(writeMetadataFn);
-                 writeIndexes(writeDataFn, createMetadataFn, writeMetadataFn);
+      tabletWriter_{
+          [&](TabletWriter::Options tabletOptions) {
+            return state == nullptr
+                ? TabletWriter::create(
+                      &file, *encodingMemoryPool_, std::move(tabletOptions))
+                : TabletWriter::restore(
+                      &file,
+                      *state,
+                      *encodingMemoryPool_,
+                      std::move(tabletOptions));
+          }({.layoutPlanner = std::make_unique<DefaultLayoutPlanner>(
+                 &context_->schemaBuilder(),
+                 context_->options().featureReordering),
+             .metadataFlushThreshold =
+                 context_->options().metadataFlushThreshold.value_or(
+                     kMetadataFlushThreshold),
+             .metadataCompressionThreshold =
+                 context_->options().metadataCompressionThreshold.value_or(
+                     kMetadataCompressionThreshold),
+             .streamChecksumsEnabled =
+                 context_->options().enableStreamChecksums,
+             .streamDeduplicationEnabled =
+                 context_->options().enableStreamDeduplication,
+             .enableChunkStats = context_->options().enableChunkStats,
+             .chunkStatsVersion = context_->options().chunkStatsVersion,
+             .chunkStatsMinAvgChunks =
+                 context_->options().chunkStatsMinAvgChunks,
+             .maxChunkStringStatSize =
+                 context_->options().maxChunkStringStatSize,
+             .recordChunkBoundaryOrder =
+                 context_->options().recordChunkBoundaryOrder,
+             .stripeGroupEncodingLayout =
+                 context_->options().experimentalStripeGroupEncodingLayout,
+             .stripeGroupEncodingLayoutReadFactors =
+                 context_->options()
+                     .experimentalStripeGroupEncodingLayoutReadFactors,
+             .stripeGroupMetadataDeduplicationEnabled =
+                 context_->options()
+                     .experimentalStripeGroupMetadataDeduplication,
+             .stripeGroupSparseLayoutEnabled =
+                 context_->options().experimentalStripeGroupSparseLayout,
+             .stripeGroupFlushCallback =
+                 (clusterIndexWriter_ != nullptr || !denseIndexWriters_.empty())
+                 ? TabletWriter::StripeGroupFlushCallback(
+                       [this](
+                           const WriteDataFn& writeDataFn,
+                           const CreateMetadataSectionFn& createMetadataFn) {
+                         if (clusterIndexWriter_ != nullptr) {
+                           clusterIndexWriter_->finishStripeGroup(
+                               writeDataFn, createMetadataFn);
+                         }
+                         for (const auto& denseIndex : denseIndexWriters_) {
+                           denseIndex.writer->finishStripeGroup(
+                               writeDataFn, createMetadataFn);
+                         }
+                       })
+                 : nullptr,
+             .closeCallback =
+                 [this](
+                     const WriteDataFn& writeDataFn,
+                     const CreateMetadataSectionFn& createMetadataFn,
+                     const WriteOptionalSectionFn& writeMetadataFn) {
+                   writeDictionarySection(writeDataFn, writeMetadataFn);
+                   writeProperties(writeMetadataFn);
+                   writeIndexes(writeDataFn, createMetadataFn, writeMetadataFn);
 
-                 // TODO: Iterate on the checkpoint placement. Written last,
-                 // its data checksum state covers every other section, so
-                 // resume cannot check those against the postscript
-                 // checksum.
-                 if (suspending_) {
-                   writeCheckpoint();
-                 }
-               }})},
+                   // TODO: Iterate on the checkpoint placement. Written
+                   // last, its data checksum state covers every other
+                   // section, so resume cannot check those against the
+                   // postscript checksum.
+                   if (suspending_) {
+                     writeCheckpoint();
+                   }
+                 }})},
       bufferPolicy_{
           context_->options().bufferPolicyFactory != nullptr
               ? context_->options().bufferPolicyFactory()
               : nullptr} {
-  NIMBLE_CHECK_NOT_NULL(file_);
   NIMBLE_USER_CHECK(
       !context_->options().enableChunkStats ||
           context_->options().enableChunking,
@@ -2919,9 +2965,9 @@ std::unique_ptr<velox::dwio::common::FileMetadata> Writer::close() {
   }
 
   // After checkRunning() and the lastException_ guard above, file_ is always
-  // set: the constructor asserts it, and the paths below null it out only while
-  // transitioning to kClosed or storing lastException_, so a later call is
-  // rejected by one of those guards before reaching here.
+  // set: the constructor asserts it or resume() sets it, and the paths below
+  // null it out only while transitioning to kClosed or storing lastException_,
+  // so a later call is rejected by one of those guards before reaching here.
   NIMBLE_CHECK_NOT_NULL(file_);
   try {
     if (bufferPolicy_ != nullptr) {
@@ -3014,14 +3060,219 @@ void Writer::suspend() {
   close();
 }
 
-// Keeps resume() linkable, so that a caller gets a clear error instead of a
-// link failure.
+void Writer::restore(
+    const Type& fileSchema,
+    const FileProperties& fileProperties,
+    uint64_t fileSize,
+    const Checkpoint::State& state) {
+  static_assert(
+      FileProperties::kSupportedRequiredFeatures.empty(),
+      "Writer::restore must carry required features into the final file properties");
+  NIMBLE_USER_CHECK(
+      context_->schemaBuilder().schemaNodes() ==
+          schemaNodes(fileSchema, context_->bufferMemoryPool().get()),
+      "'type' and 'options' lay out streams differently than the suspended file");
+  NIMBLE_USER_CHECK_EQ(
+      context_->options().experimentalCompactRowCountEncoding,
+      fileProperties.compactRowCountEncoding(),
+      "'options' must keep the compact row count encoding of the suspended file");
+  NIMBLE_USER_CHECK(
+      tabletWriter_->streamTrailerLayout().fields() ==
+          fileProperties.streamTrailerLayout().fields(),
+      "'options' must keep the stream trailer layout of the suspended file");
+  context_->restore(fileSize, state);
+  reportedBytesWritten_ = fileSize;
+
+  // The final file properties must keep the flag, which rows written after
+  // resume may also set.
+  hasTopLevelNulls_ = fileProperties.hasTopLevelNulls();
+}
+
+namespace {
+
+// Opens the suspended file that ends at 'suspendedSize' with TabletReader.
+// Resume does not check the file against its checksum, so the reader verifies
+// the metadata it walks.
+std::shared_ptr<TabletReader> openSuspendedFile(
+    const std::shared_ptr<velox::ReadFile>& file,
+    uint64_t suspendedSize,
+    velox::memory::MemoryPool& pool) {
+  // TODO: Drop the bytes past 'suspendedSize', such as ones a crash left, with
+  // WriteFile::truncate() once every check passes.
+  NIMBLE_CHECK_FILE_EQ(
+      file->size(),
+      suspendedSize,
+      "Suspended file must end at the size saved at suspend");
+
+  TabletReader::Options options;
+
+  // Read the postscript and then the footer, which locates the other tail
+  // sections, so that no read reaches the stripe data.
+  options.maxFooterIoBytes = 0;
+  options.preloadOptionalSections = {
+      std::string{kCheckpointSection}, std::string{kSchemaSection}};
+  options.loadChunkStats = false;
+  options.verifyMetadata = true;
+  options.ioOptions.emplace(&pool).setMetadataIoStats(
+      std::make_shared<velox::io::IoStatistics>());
+  return TabletReader::create(file, &pool, options);
+}
+
+// Returns the checksum of every byte of the suspended file that 'tablet' reads,
+// which the resumed writer continues. Restores it from 'dataChecksumState',
+// which the checkpoint saved, and feeds it the bytes of 'file' after the length
+// of that state.
+//
+// Does not check the file against its postscript checksum. A corrupt byte
+// before the length fails the checksum of the final file, but one after it
+// goes into that checksum.
+std::shared_ptr<Checksum> recoverChecksum(
+    const TabletReader& tablet,
+    const folly::dynamic& dataChecksumState,
+    velox::ReadFile& file) {
+  std::shared_ptr<Checksum> checksum =
+      ChecksumFactory::deserialize(dataChecksumState);
+  NIMBLE_CHECK_FILE_EQ(
+      checksum->getType(),
+      tablet.checksumType(),
+      "Checkpoint data checksum state has another checksum type than the file");
+  const uint64_t length = dataChecksumState["length"].getInt();
+
+  const uint64_t checksummedEnd =
+      tablet.fileSize() - kPostscriptSize + kPostscriptChecksumedSize;
+  NIMBLE_CHECK_FILE_LE(
+      length,
+      checksummedEnd,
+      "Checkpoint data checksum state covers bytes past the checksummed bytes");
+
+  // The restored checksum takes its last 64 bytes from the bytes fed after
+  // it.
+  NIMBLE_CHECK_FILE_GE(
+      checksummedEnd - length,
+      64,
+      "Checkpoint data checksum state must leave at least 64 bytes to rehash");
+
+  // The bytes include the old postscript's unhashed bytes, which become
+  // interior bytes of the resumed file that the final checksum must cover.
+  checksum->update(file.pread(length, tablet.fileSize() - length));
+  return checksum;
+}
+
+// Returns the schema of the suspended file that 'tablet' reads. Rejects the
+// checkpoint state and the columns that resume cannot restore yet. Decodes the
+// group keys of hybrid flat-map columns from 'pool'.
+std::shared_ptr<const Type> recoverSchema(
+    const TabletReader& tablet,
+    const Checkpoint& checkpoint,
+    velox::memory::MemoryPool& pool) {
+  if (!checkpoint.indexSpills().empty()) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Resuming checkpoint index spills is not supported yet.");
+  }
+  if (!checkpoint.dictionarySpills().empty()) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Resuming checkpoint dictionary spills is not supported yet.");
+  }
+  const auto schemaSection =
+      tablet.loadOptionalSection(std::string{kSchemaSection});
+  NIMBLE_CHECK_FILE(
+      schemaSection.has_value(),
+      "Suspended file is missing its schema section.");
+  auto fileSchema =
+      SchemaDeserializer::deserialize(schemaSection->content(), &pool);
+  const auto& rowSchema = fileSchema->asRow();
+  for (size_t column = 0; column < rowSchema.childrenCount(); ++column) {
+    const auto& columnSchema = *rowSchema.childAt(column);
+    NIMBLE_CHECK_NE(
+        columnSchema.kind(),
+        Kind::FlatMap,
+        "Resuming a file with flat-map columns is not supported yet.");
+
+    // A bitmap Default group adds the keys it sees to the schema, as a flat
+    // map does, and the resumed writer starts without them.
+    if (columnSchema.kind() == Kind::HybridFlatMap) {
+      NIMBLE_CHECK_NE(
+          columnSchema.asHybridFlatMap().defaultGroupKeyPresenceMode(),
+          HybridFlatMap::KeyPresenceMode::kBitmap,
+          "Resuming a file with a bitmap Default group in a hybrid flat-map column is not supported yet.");
+    }
+  }
+  return fileSchema;
+}
+
+// Returns the state of the suspended file that 'tablet' reads, which the
+// resumed writer continues. Restores its file checksum from
+// 'dataChecksumState', which the checkpoint saved, and the bytes of 'file'.
+Checkpoint::State recoverCheckpointState(
+    const TabletReader& tablet,
+    const folly::dynamic& dataChecksumState,
+    velox::ReadFile& file) {
+  Checkpoint::State state;
+  for (uint32_t stripe = 0; stripe < tablet.stripeCount(); ++stripe) {
+    state.stripeRowCounts.push_back(tablet.stripeRowCount(stripe));
+    state.stripeOffsets.push_back(tablet.stripeOffset(stripe));
+    state.stripeSizes.push_back(tablet.stripeSize(stripe));
+    state.stripeGroupIndices.push_back(tablet.stripeGroupIndex(stripe));
+  }
+  state.stripeGroups = tablet.stripeGroupsMetadata();
+  state.fileChecksum = recoverChecksum(tablet, dataChecksumState, file);
+  return state;
+}
+
+} // namespace
+
 std::unique_ptr<Writer> Writer::resume(
-    const velox::TypePtr& /* type */,
-    std::string_view /* path */,
-    velox::memory::MemoryPool& /* pool */,
-    const WriterOptions& /* options */) {
-  NIMBLE_NOT_IMPLEMENTED("Nimble writer resume is not implemented yet.");
+    const velox::TypePtr& type,
+    std::string_view path,
+    uint64_t suspendedSize,
+    velox::memory::MemoryPool& pool,
+    WriterOptions options) {
+  checkSuspendSupported(options);
+  const auto fileSystem =
+      velox::filesystems::getFileSystem(path, /*config=*/nullptr);
+
+  // Open a fresh read file without a size hint, so that it sees every byte of
+  // the file. A missing file fails here, before anything creates it.
+  const std::shared_ptr<velox::ReadFile> readFile =
+      fileSystem->openFileForRead(path);
+  auto resumePool = MemoryPoolHolder::create(pool, [](auto& parent) {
+    return parent.addLeafChild(
+        fmt::format("nimble_resume_{}", folly::Random::rand64()));
+  });
+  const auto tablet = openSuspendedFile(readFile, suspendedSize, *resumePool);
+  const auto checkpoint = tablet->checkpoint();
+  NIMBLE_USER_CHECK(
+      checkpoint.has_value(),
+      "Cannot resume a Nimble file without a checkpoint section");
+  const auto dataChecksumState =
+      folly::parseJson(checkpoint->dataChecksumState());
+  auto state = recoverCheckpointState(*tablet, dataChecksumState, *readFile);
+  const auto fileSchema = recoverSchema(*tablet, *checkpoint, *resumePool);
+
+  // Open the file for write only now that every check of its bytes has
+  // passed: some file systems, such as HDFS, replace an existing file that is
+  // opened for write.
+  velox::filesystems::FileOptions appendOptions;
+  appendOptions.shouldThrowOnFileAlreadyExists = false;
+  auto appendFile = fileSystem->openFileForWrite(path, appendOptions);
+
+  // A file system that replaced the file or opened a new one, or another
+  // writer that appended since the read, leaves the write file at another
+  // size.
+  NIMBLE_USER_CHECK_EQ(
+      appendFile->size(),
+      readFile->size(),
+      "File system must reopen the file at the end that resume read");
+
+  auto writer = std::unique_ptr<Writer>(
+      new Writer(type, *appendFile, &state, pool, std::move(options)));
+  writer->restore(*fileSchema, tablet->properties(), suspendedSize, state);
+
+  // The constructor above only borrows the file. file_ owns it, and close()
+  // closes it. Hand it over once restore() succeeds, so that a failed restore
+  // closes it through 'appendFile'.
+  writer->file_ = std::move(appendFile);
+  return writer;
 }
 
 void Writer::flush() {

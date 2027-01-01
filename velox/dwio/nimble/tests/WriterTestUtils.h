@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "velox/dwio/nimble/reader/BatchReader.h"
+#include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -52,5 +53,8 @@ ChunkSizeResults validateChunkSize(
     uint64_t minStreamChunkRawSize,
     uint64_t maxStreamChunkRawSize,
     std::vector<folly::F14FastMap<uint32_t, uint32_t>>* chunkCountsPerStripe);
+
+// Returns where the optional sections of the suspend that ends 'tablet' start.
+uint64_t suspendTailOffset(const nimble::TabletReader& tablet);
 
 } // namespace facebook

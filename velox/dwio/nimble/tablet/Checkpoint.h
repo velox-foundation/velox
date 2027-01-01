@@ -78,8 +78,11 @@ class Checkpoint {
     MetadataSection state;
   };
 
-  /// Describes an existing tablet that TabletWriter::restore() continues: its
-  /// completed stripes and stripe groups, and the checksum of its bytes.
+  /// Describes an existing tablet that a writer continues.
+  /// TabletWriter::restore() takes its stripes, stripe groups and file
+  /// checksum. Resume reads the stripe fields from the sections a reader
+  /// already consumes, and builds the file checksum from the data checksum
+  /// state in the checkpoint section and the file bytes after its length.
   struct State {
     /// Records the number of rows in each existing stripe.
     std::vector<uint32_t> stripeRowCounts;
@@ -124,6 +127,12 @@ class Checkpoint {
     return dictionarySpills_;
   }
 
+  /// Returns the data checksum state, the JSON of Checksum::serialize() for
+  /// the whole-file checksum.
+  const std::string& dataChecksumState() const {
+    return dataChecksumState_;
+  }
+
   /// Serializes a checkpoint with 'nextStreamOffset', 'dataChecksumState', the
   /// JSON of Checksum::serialize() for the data that the whole-file checksum
   /// has covered, and no spills.
@@ -132,8 +141,9 @@ class Checkpoint {
       std::string_view dataChecksumState);
 
   /// Deserializes the `columnar.checkpoint` optional section. Throws when the
-  /// section fails flatbuffers verification, or when it was written by a
-  /// newer format version than this build knows.
+  /// section fails flatbuffers verification, when it was written by a newer
+  /// format version than this build knows, or when it lacks the data checksum
+  /// state.
   static Checkpoint deserialize(std::string_view data);
 
  private:
@@ -143,6 +153,7 @@ class Checkpoint {
   std::vector<IndexSpill> indexSpills_;
   uint32_t nextStreamOffset_{0};
   std::vector<DictionarySpill> dictionarySpills_;
+  std::string dataChecksumState_;
 };
 
 } // namespace facebook::nimble

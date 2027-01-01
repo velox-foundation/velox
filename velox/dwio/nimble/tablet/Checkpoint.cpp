@@ -159,6 +159,14 @@ Checkpoint Checkpoint::deserialize(std::string_view data) {
 
   checkpoint.dictionarySpills_ =
       toDictionarySpills(serialized->dictionary_spills());
+
+  const auto* dataChecksumState = serialized->data_checksum_state();
+  NIMBLE_CHECK_FILE_NOT_NULL(
+      dataChecksumState,
+      "Checkpoint is missing the data checksum state that suspend() saves");
+  checkpoint.dataChecksumState_.assign(
+      reinterpret_cast<const char*>(dataChecksumState->data()),
+      dataChecksumState->size());
   return checkpoint;
 }
 
