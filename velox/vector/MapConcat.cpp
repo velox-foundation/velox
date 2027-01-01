@@ -17,12 +17,17 @@
 
 #include <folly/container/F14Map.h>
 
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/SimdUtil.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/FlatMapVector.h"
 
 namespace facebook::velox {
 namespace {
+
+// Names the count in the overflow error when the maps of a batch have more
+// entries than a vector can hold.
+constexpr const char* kEntryCount = "map entry count";
 
 struct UpdateSource {
   vector_size_t entryIndex;
@@ -235,7 +240,7 @@ MapVectorPtr mapConcatImpl(
         ++nonEmptyCount;
         nonEmptyIdx = inputIdx;
       }
-      totalEntries += size;
+      totalEntries = checkedPlus(totalEntries, size, kEntryCount);
     }
 
     if (totalEntries == 0) {
@@ -250,7 +255,7 @@ MapVectorPtr mapConcatImpl(
       auto offset = mapVector->offsetAt(decodedIndex);
       ranges[nonEmptyIdx].push_back({offset, numEntries, totalEntries});
       rawNewSizes[row] = totalEntries;
-      numEntries += totalEntries;
+      numEntries = checkedPlus(numEntries, totalEntries, kEntryCount);
       return;
     }
 
@@ -291,7 +296,7 @@ MapVectorPtr mapConcatImpl(
         auto size = mapVector->sizeAt(decodedIndex);
         if (size > 0) {
           ranges[inputIdx].push_back({offset, numEntries, size});
-          numEntries += size;
+          numEntries = checkedPlus(numEntries, size, kEntryCount);
         }
       }
       rawNewSizes[row] = totalEntries;
@@ -308,7 +313,7 @@ MapVectorPtr mapConcatImpl(
     });
     mapRow.clear();
     rawNewSizes[row] = newSize;
-    numEntries += newSize;
+    numEntries = checkedPlus(numEntries, newSize, kEntryCount);
   });
 
   // Step 5: Build result vectors.

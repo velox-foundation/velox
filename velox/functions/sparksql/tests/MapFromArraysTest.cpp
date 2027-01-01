@@ -21,13 +21,15 @@
 #include <gmock/gmock.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/lib/tests/MapEntryOverflowTestBase.h"
 #include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
 namespace {
 
-class MapFromArraysTest : public SparkFunctionBaseTest {
+class MapFromArraysTest
+    : public functions::test::MapEntryOverflowTestBase<SparkFunctionBaseTest> {
  protected:
   void testMapFromArrays(
       const VectorPtr& keys,
@@ -62,6 +64,10 @@ TEST_F(MapFromArraysTest, basic) {
       "{4: 40, 5: 50}",
   });
   testMapFromArrays(keys, values, expected);
+}
+
+TEST_F(MapFromArraysTest, tooManyEntries) {
+  testTooManyEntries("map_from_arrays");
 }
 
 TEST_F(MapFromArraysTest, emptyArrays) {

@@ -50,6 +50,8 @@ struct MapConcatConfig {
 /// first appear in the inputs, so a duplicate key keeps the position of its
 /// first occurrence. When the inputs mix the two, the result is a
 /// FlatMapVector, and the entries of each MapVector are copied into it.
+/// Throws an arithmetic user error if the MapVector result has more entries
+/// than a vector can hold.
 VectorPtr mapConcat(
     memory::MemoryPool* pool,
     const TypePtr& outputType,

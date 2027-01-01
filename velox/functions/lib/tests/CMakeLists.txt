@@ -60,3 +60,10 @@ target_link_libraries(
 )
 
 velox_add_library(velox_functions_lib_slice_test_base INTERFACE HEADERS SliceTestBase.h)
+
+velox_add_library(
+  velox_functions_lib_map_entry_overflow_test_base
+  INTERFACE
+  HEADERS
+  MapEntryOverflowTestBase.h
+)

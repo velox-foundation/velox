@@ -321,6 +321,30 @@ TEST_F(MapConcatTest, duplicateKeys) {
   test::assertEqualVectors(aMap, result);
 }
 
+TEST_F(MapConcatTest, tooManyEntries) {
+  // Every row reads the same 220,000 entries of c0 and an empty map of c1, for
+  // 2.2B entries in total. The maps are wrapped in different dictionaries, so
+  // the evaluator passes them as they are.
+  constexpr vector_size_t kNumRows = 10'000;
+  auto repeatFirstRow = [&](vector_size_t size) {
+    auto map = FunctionBaseTest::makeMapVector<int64_t, int64_t>(
+        1,
+        [&](auto /*row*/) { return size; },
+        [](auto i) { return i; },
+        [](auto i) { return i; });
+    return wrapInDictionary(
+        makeIndices(kNumRows, [](auto /*row*/) { return 0; }), kNumRows, map);
+  };
+  auto data = makeRowVector({repeatFirstRow(220'000), repeatFirstRow(0)});
+  VELOX_ASSERT_USER_THROW(
+      evaluate("map_concat(c0, c1)", data),
+      "map entry count overflow: 2147420000 + 220000");
+
+  auto result = evaluate("try(map_concat(c0, c1))", data);
+  test::assertEqualVectors(
+      BaseVector::createNullConstant(result->type(), kNumRows, pool()), result);
+}
+
 TEST_F(MapConcatTest, flatMapWithMap) {
   auto flatMap = makeFlatMapVectorFromJson<int64_t, int64_t>({
       "{1:10, 2:20}",

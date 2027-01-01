@@ -17,6 +17,7 @@
 #include <functional>
 #include <optional>
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/lib/tests/MapEntryOverflowTestBase.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
@@ -27,7 +28,7 @@ using namespace facebook::velox::functions::test;
 
 namespace {
 
-class MapTest : public FunctionBaseTest {
+class MapTest : public MapEntryOverflowTestBase<FunctionBaseTest> {
  public:
   template <typename T>
   void testFloatingPointCornerCases() {
@@ -98,6 +99,28 @@ TEST_F(MapTest, noNulls) {
 
   auto result = evaluate("map(c0, c1)", makeRowVector({keys, values}));
   assertEqualVectors(expectedMap, result);
+}
+
+TEST_F(MapTest, tooManyEntries) {
+  testTooManyEntries("map");
+
+  // Constant keys of 220,000 entries for every row. wrapInDictionary would fold
+  // a dictionary over a constant into the constant, and a constant next to a
+  // single dictionary lets the evaluator peel the input down to one row.
+  auto array = makeLargeArray();
+  auto keys = std::make_shared<DictionaryVector<ComplexType>>(
+      pool(),
+      nullptr,
+      kNumRows,
+      BaseVector::wrapInConstant(1, 0, array),
+      makeIndices(kNumRows, [](auto /*row*/) { return 0; }));
+  auto data = makeRowVector({keys, repeatFirstRow(array, kNumRows)});
+  VELOX_ASSERT_USER_THROW(
+      evaluate("map(c0, c1)", data),
+      "map entry count overflow: 10000 * 220000");
+  auto result = evaluate("try(map(c0, c1))", data);
+  assertEqualVectors(
+      BaseVector::createNullConstant(result->type(), kNumRows, pool()), result);
 }
 
 TEST_F(MapTest, emptyMap) {

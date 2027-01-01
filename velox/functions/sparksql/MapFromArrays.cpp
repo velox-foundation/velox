@@ -16,6 +16,7 @@
 #include "velox/functions/sparksql/MapFromArrays.h"
 
 #include "velox/expression/DecodedArgs.h"
+#include "velox/functions/lib/LambdaFunctionUtil.h"
 #include "velox/functions/lib/RowsTranslationUtil.h"
 #include "velox/functions/sparksql/LastWin.h"
 #include "velox/functions/sparksql/Map.h"
@@ -129,6 +130,10 @@ void MapFromArraysFunction::apply(
       valuesArray->elements(),
       throwExceptionOnDuplicateMapKeys_,
       normalizedKeys);
+  if (mapVector == nullptr) {
+    writeNullsOnOverflow(rows, outputType, context, result);
+    return;
+  }
   context.deselectErrors(*remainingRows);
   context.moveOrCopyResult(mapVector, *remainingRows, result);
 }

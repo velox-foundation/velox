@@ -16,6 +16,7 @@
 #include "velox/functions/lib/MapConcat.h"
 #include "velox/expression/DecodedArgs.h"
 #include "velox/expression/VectorFunction.h"
+#include "velox/functions/lib/LambdaFunctionUtil.h"
 #include "velox/vector/FlatMapVector.h"
 #include "velox/vector/MapConcat.h"
 
@@ -101,7 +102,19 @@ class MapConcatFunction : public exec::VectorFunction {
           ctx->queryConfig().throwExceptionOnDuplicateMapKeys();
     }
 
-    auto merged = mapConcat(context.pool(), outputType, inputs, rows, config);
+    VectorPtr merged;
+    try {
+      merged = mapConcat(context.pool(), outputType, inputs, rows, config);
+    } catch (const VeloxUserError& e) {
+      // The maps of the batch have more entries than a vector can hold. Other
+      // user errors, such as duplicate keys, still throw.
+      if (e.errorCode() != error_code::kArithmeticError) {
+        throw;
+      }
+      context.setErrors(rows, std::current_exception());
+      writeNullsOnOverflow(rows, outputType, context, result);
+      return;
+    }
     context.moveOrCopyResult(merged, rows, result);
   }
 
