@@ -5339,7 +5339,8 @@ TEST_P(ParameterizedExprTest, switchRowInputTypesAreTheSame) {
         exec::SwitchExpr(
             ROW("c0", BOOLEAN()),
             {condition->expr(0), thenBranch->expr(0), elseBranch->expr(0)},
-            false),
+            false,
+            ""),
         "Switch expression type different than then clause. "
         "Expected ROW<f1:BOOLEAN>, but got ROW<c0:BOOLEAN>.");
   }
@@ -5356,7 +5357,7 @@ TEST_P(ParameterizedExprTest, coalesceRowInputTypesAreTheSame) {
     auto expr2 = compileExpression(makeRow("f1"), {});
     VELOX_ASSERT_THROW(
         exec::CoalesceExpr(
-            ROW("c0", BOOLEAN()), {expr1->expr(0), expr2->expr(0)}, false),
+            ROW("c0", BOOLEAN()), {expr1->expr(0), expr2->expr(0)}, false, ""),
         "Coalesce expression type different than its inputs. "
         "Expected ROW<f1:BOOLEAN>, but got ROW<c0:BOOLEAN>.");
   }

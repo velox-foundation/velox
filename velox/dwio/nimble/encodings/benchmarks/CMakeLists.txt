@@ -127,10 +127,32 @@ if(VELOX_ENABLE_BENCHMARKS AND NIMBLE_BUILD_TESTING)
     fsst
   )
 
+  add_executable(nimble_delta_benchmark DeltaBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_delta_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
+  )
+
   add_executable(nimble_huffman_benchmark HuffmanBenchmark.cpp HuffmanBenchmarkData.h)
 
   target_link_libraries(
     nimble_huffman_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
+  )
+
+  add_executable(nimble_varint_encoding_benchmark VarintBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_varint_encoding_benchmark
     nimble_encodings
     nimble_common
     Folly::follybenchmark
@@ -150,6 +172,17 @@ if(VELOX_ENABLE_BENCHMARKS AND NIMBLE_BUILD_TESTING)
     velox_common_base
     velox_memory
     fmt::fmt
+  )
+
+  add_executable(nimble_rle_benchmark RLEBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_rle_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
   )
 
   add_executable(

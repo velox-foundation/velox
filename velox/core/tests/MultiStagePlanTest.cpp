@@ -34,9 +34,8 @@ class MultiStagePlanTest : public testing::Test {
   }
 
   PlanBuilder startValues() {
-    return PlanBuilder(idGenerator_)
-        .values({BaseVector::create<RowVector>(
-            ROW("a", BIGINT()), 1, pool_.get())});
+    return PlanBuilder().values(
+        {BaseVector::create<RowVector>(ROW("a", BIGINT()), 1, pool_.get())});
   }
 
   PlanNodePtr values() {
@@ -56,7 +55,7 @@ class MultiStagePlanTest : public testing::Test {
   }
 
   PlanNodePtr exchange() {
-    return PlanBuilder(idGenerator_).exchange(ROW("a", BIGINT())).planNode();
+    return PlanBuilder().exchange(ROW("a", BIGINT())).planNode();
   }
 
   // Returns a stage with 'id' whose plan is one exchange, fed by
@@ -82,10 +81,7 @@ class MultiStagePlanTest : public testing::Test {
     Stage stage{
         .id = id,
         .type = StageType::kSingle,
-        .plan = PlanBuilder(idGenerator_)
-                    .exchange(ROW("a", BIGINT()))
-                    .gather()
-                    .planNode(),
+        .plan = PlanBuilder().exchange(ROW("a", BIGINT())).gather().planNode(),
     };
     stage.inputs.push_back({stage.plan->sources()[0]->id(), producerId});
     return stage;
@@ -103,9 +99,6 @@ class MultiStagePlanTest : public testing::Test {
     };
   }
 
-  std::shared_ptr<PlanNodeIdGenerator> idGenerator_ =
-      std::make_shared<PlanNodeIdGenerator>();
-
   std::shared_ptr<memory::MemoryPool> pool_ =
       memory::memoryManager()->addLeafPool();
 };
@@ -114,6 +107,8 @@ TEST_F(MultiStagePlanTest, numTasks) {
   EXPECT_EQ(single(StageType::kSource).numTasks(7), 7);
   EXPECT_EQ(single(StageType::kSource, 5).numTasks(7), 5);
   EXPECT_EQ(single(StageType::kFixed, 4).numTasks(7), 4);
+  EXPECT_EQ(single(StageType::kSink).numTasks(7), 7);
+  EXPECT_EQ(single(StageType::kSink, 5).numTasks(7), 5);
   EXPECT_EQ(single(StageType::kSingle).numTasks(7), 1);
   EXPECT_EQ(single(StageType::kCoordinator).numTasks(7), 1);
 }
@@ -168,6 +163,72 @@ TEST_F(MultiStagePlanTest, numRemotePartitions) {
   EXPECT_NO_THROW(MultiStagePlan({single(StageType::kSource, 5)}));
 }
 
+TEST_F(MultiStagePlanTest, sink) {
+  EXPECT_NO_THROW(MultiStagePlan({
+      {.id = 1, .type = StageType::kSource, .plan = partitionedOutput(4)},
+      reader(2, StageType::kSink, std::nullopt, 1),
+  }));
+  EXPECT_NO_THROW(MultiStagePlan({
+      {.id = 1, .type = StageType::kSource, .plan = partitionedOutput(4)},
+      reader(2, StageType::kSink, 2, 1),
+  }));
+
+  VELOX_ASSERT_USER_THROW(
+      MultiStagePlan({single(StageType::kSink)}),
+      "SINK stage must read an exchange: 1");
+
+  PlanBuilder builder;
+  auto build = builder.newPlan().exchange(ROW("b", BIGINT())).planNode();
+  Stage scan{
+      .id = 2,
+      .type = StageType::kSink,
+      .plan = builder.tableScan(ROW("a", BIGINT()))
+                  .hashJoin("a = b", build, {"a"})
+                  .planNode(),
+  };
+  scan.inputs.push_back({scan.plan->sources()[1]->id(), 1});
+  VELOX_ASSERT_USER_THROW(
+      MultiStagePlan({
+          {.id = 1,
+           .type = StageType::kSource,
+           .plan = startValues()
+                       .project({"a AS b"})
+                       .partitionedOutputBroadcast()
+                       .planNode()},
+          scan,
+      }),
+      "SINK stage must not scan a table: 2");
+
+  Stage join{
+      .id = 3,
+      .type = StageType::kSink,
+      .plan = builder.newPlan()
+                  .exchange(ROW("a", BIGINT()))
+                  .hashJoin("a = b", build, {"a"})
+                  .planNode(),
+  };
+  join.inputs.push_back({join.plan->sources()[0]->id(), 1});
+  join.inputs.push_back({join.plan->sources()[1]->id(), 2});
+  auto buildOutput = [&](int32_t numPartitions) {
+    return startValues()
+        .project({"a AS b"})
+        .partitionedOutput({"b"}, numPartitions)
+        .planNode();
+  };
+  EXPECT_NO_THROW(MultiStagePlan({
+      {.id = 1, .type = StageType::kSource, .plan = partitionedOutput(4)},
+      {.id = 2, .type = StageType::kSource, .plan = buildOutput(4)},
+      join,
+  }));
+  VELOX_ASSERT_USER_THROW(
+      MultiStagePlan({
+          {.id = 1, .type = StageType::kSource, .plan = partitionedOutput(4)},
+          {.id = 2, .type = StageType::kSource, .plan = buildOutput(8)},
+          join,
+      }),
+      "SINK stage must read partitioned exchanges with the same partition count: 3");
+}
+
 TEST_F(MultiStagePlanTest, missingProducer) {
   VELOX_ASSERT_USER_THROW(
       MultiStagePlan({reader(1, StageType::kSingle, std::nullopt, 7)}),
@@ -219,6 +280,12 @@ TEST_F(MultiStagePlanTest, partitionCountMismatch) {
           reader(2, StageType::kFixed, 8, 1),
       }),
       "Partition count mismatch between producer 1 and consumer 2");
+  VELOX_ASSERT_USER_THROW(
+      MultiStagePlan({
+          {.id = 1, .type = StageType::kSource, .plan = partitionedOutput(4)},
+          reader(2, StageType::kSource, std::nullopt, 1),
+      }),
+      "Partition count mismatch between producer 1 and consumer 2");
 }
 
 TEST_F(MultiStagePlanTest, broadcastSkipsWidthCheck) {
@@ -240,8 +307,7 @@ TEST_F(MultiStagePlanTest, exchangeSchemaMismatch) {
   Stage consumer{
       .id = 2,
       .type = StageType::kSingle,
-      .plan =
-          PlanBuilder(idGenerator_).exchange(ROW("a", VARCHAR())).planNode(),
+      .plan = PlanBuilder().exchange(ROW("a", VARCHAR())).planNode(),
   };
   consumer.inputs.push_back({consumer.plan->id(), 1});
 

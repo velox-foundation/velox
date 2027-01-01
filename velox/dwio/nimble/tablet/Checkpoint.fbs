@@ -93,6 +93,13 @@ table Checkpoint {
   /// Partially built file-scope shared dictionaries. Finalization converts
   /// them into the serving-ready `columnar.dictionaries` catalog.
   dictionary_spills:[DictionarySpill];
+
+  /// The data checksum state: the JSON of Checksum::serialize() for the
+  /// whole-file checksum, which covers the data up to its "length". suspend()
+  /// saves it right before the checkpoint, which it writes after the other
+  /// sections. A resumed writer continues the checksum from it and rehashes
+  /// only the bytes that it does not cover.
+  data_checksum_state:[ubyte];
 }
 
 root_type Checkpoint;

@@ -72,7 +72,7 @@ core::TypedExprPtr ConjunctRewrite::rewrite(const core::TypedExprPtr& expr) {
     return nullptr;
   }
   return std::make_shared<core::CallTypedExpr>(
-      expr->type(), std::move(optimizedInputs), callExpr->name());
+      expr->type(), std::move(optimizedInputs), callExpr->name(), expr->tag());
 }
 
 void ConjunctRewrite::registerRewrite() {

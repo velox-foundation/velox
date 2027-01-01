@@ -24,12 +24,14 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <cuda/memory_resource>
+
 namespace facebook::velox::cudf_velox {
 
 std::unique_ptr<cudf::column> CudfJoinIndices::sequence(
     cudf::size_type numRows,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   return cudf::sequence(
       numRows,
       cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
@@ -42,7 +44,7 @@ std::unique_ptr<cudf::column> CudfJoinIndices::fromMask(
     cudf::column_view mask,
     MaskType maskType,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   auto seq = sequence(mask.size(), stream, get_temp_mr());
 
   auto indicesTable = maskType == MaskType::kTrue
@@ -55,13 +57,13 @@ std::unique_ptr<cudf::column> CudfJoinIndices::fromMask(
 }
 
 cudf::column_view CudfJoinIndices::view(
-    const rmm::device_uvector<cudf::size_type>& indices) {
+    const cuda::device_buffer<cudf::size_type>& indices) {
   return cudf::column_view{cudf::device_span<cudf::size_type const>{indices}};
 }
 
 std::pair<
-    std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-    std::unique_ptr<rmm::device_uvector<cudf::size_type>>>
+    std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+    std::unique_ptr<cuda::device_buffer<cudf::size_type>>>
 CudfJoinIndices::filter(
     cudf::table_view left,
     cudf::table_view right,

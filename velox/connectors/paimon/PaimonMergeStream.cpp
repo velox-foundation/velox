@@ -15,25 +15,17 @@
  */
 #include "velox/connectors/paimon/PaimonMergeStream.h"
 
-#include <folly/String.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
 #include "velox/common/base/BitUtil.h"
+#include "velox/connectors/paimon/PaimonSpecialFields.h"
 #include "velox/vector/DecodedVector.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
-
-// Returns 'name' in lowercase if 'lowerCase' is true.
-std::string systemColumnName(std::string_view name, bool lowerCase) {
-  std::string result{name};
-  if (lowerCase) {
-    folly::toLowerAscii(result);
-  }
-  return result;
-}
 
 // Returns true if a row of 'vector' is null.
 bool hasNulls(const BaseVector& vector) {
@@ -46,6 +38,7 @@ bool hasNulls(const BaseVector& vector) {
 // Checks that the key, _SEQUENCE_NUMBER and _VALUE_KIND columns of a merge
 // read have no nulls. Columns missing from the file read as nulls. Paimon
 // primary keys are not null, and null keys would merge every row into one key.
+// Nulls in rows that the filters of the read drop go unnoticed.
 void checkMergeColumnsNotNull(
     const RowVector& batch,
     const PaimonMergeLayout& layout,
@@ -68,13 +61,80 @@ void checkMergeColumnsNotNull(
       path);
 }
 
+// Compares values of type T as SimpleVector::compare() does in ascending
+// order.
+template <typename T>
+int32_t compareValues(
+    const void* left,
+    vector_size_t leftRow,
+    const void* right,
+    vector_size_t rightRow) {
+  const auto& leftValue = static_cast<const T*>(left)[leftRow];
+  const auto& rightValue = static_cast<const T*>(right)[rightRow];
+  return leftValue < rightValue ? -1 : (leftValue == rightValue ? 0 : 1);
+}
+
+// Returns compareValues<T> of the type of each column of 'layout' that orders
+// rows, or nullptr for a type that compares otherwise: with a custom
+// comparison, floating-point types, whose NaNs sort last, and booleans, whose
+// flat values are bits.
+template <typename CompareValues>
+std::vector<CompareValues> makeCompareValues(const PaimonMergeLayout& layout) {
+  std::vector<CompareValues> result;
+  for (column_index_t i = 0; i < layout.compareFlags.size(); ++i) {
+    const auto& type = *layout.type->childAt(i);
+    if (type.providesCustomComparison()) {
+      result.push_back(nullptr);
+      continue;
+    }
+    switch (type.kind()) {
+      case TypeKind::TINYINT:
+        result.push_back(&compareValues<int8_t>);
+        break;
+      case TypeKind::SMALLINT:
+        result.push_back(&compareValues<int16_t>);
+        break;
+      case TypeKind::INTEGER:
+        result.push_back(&compareValues<int32_t>);
+        break;
+      case TypeKind::BIGINT:
+        result.push_back(&compareValues<int64_t>);
+        break;
+      case TypeKind::HUGEINT:
+        result.push_back(&compareValues<int128_t>);
+        break;
+      case TypeKind::TIMESTAMP:
+        result.push_back(&compareValues<Timestamp>);
+        break;
+      case TypeKind::VARCHAR:
+      case TypeKind::VARBINARY:
+        result.push_back(&compareValues<StringView>);
+        break;
+      case TypeKind::BOOLEAN:
+      case TypeKind::REAL:
+      case TypeKind::DOUBLE:
+      case TypeKind::ARRAY:
+      case TypeKind::MAP:
+      case TypeKind::ROW:
+      case TypeKind::UNKNOWN:
+      case TypeKind::FUNCTION:
+      case TypeKind::OPAQUE:
+      case TypeKind::INVALID:
+        result.push_back(nullptr);
+        break;
+      default:
+        VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type.kind()));
+    }
+  }
+  return result;
+}
+
 } // namespace
 
 // static
 PaimonMergeLayout PaimonMergeLayout::create(
     const PaimonTableHandle& tableHandle,
-    const RowTypePtr& valueColumns,
-    bool lowerCaseSystemColumns) {
+    const RowTypePtr& valueColumns) {
   const auto& rowType = tableHandle.rowType();
   const auto& keys = tableHandle.nonPartitionPrimaryKeys();
   const auto& partitionKeys = tableHandle.partitionKeys();
@@ -104,11 +164,10 @@ PaimonMergeLayout PaimonMergeLayout::create(
     layout.compareFlags.push_back(
         {.nullsFirst = true, .ascending = options.sequenceFieldsAscending});
   }
-  names.push_back(
-      systemColumnName(kSequenceNumberColumn, lowerCaseSystemColumns));
+  names.emplace_back(PaimonSpecialFields::kSequenceNumberColumn);
   types.push_back(BIGINT());
   layout.compareFlags.push_back({.nullsFirst = true, .ascending = true});
-  names.push_back(systemColumnName(kValueKindColumn, lowerCaseSystemColumns));
+  names.emplace_back(PaimonSpecialFields::kValueKindColumn);
   types.push_back(TINYINT());
   for (column_index_t i = 0; i < valueColumns->size(); ++i) {
     const auto& name = valueColumns->nameOf(i);
@@ -127,21 +186,27 @@ PaimonMergeStream::PaimonMergeStream(
     std::unique_ptr<connector::FileSplitReader> reader,
     std::unique_ptr<PaimonDeletionVectorReader> deletionVectorReader,
     std::shared_ptr<const PaimonMergeLayout> layout,
+    bool filtered,
     uint64_t batchSize,
+    dwio::common::RuntimeStats& runtimeStats,
     memory::MemoryPool* pool)
     : fileIndex_(fileIndex),
       dataFile_(dataFile),
       reader_(std::move(reader)),
       layout_(std::move(layout)),
+      filtered_(filtered),
       batchSize_(batchSize),
+      runtimeStats_(runtimeStats),
       pool_(pool),
+      compareValues_(makeCompareValues<CompareValues>(*layout_)),
       deletionVectorReader_(std::move(deletionVectorReader)),
       deletedRows_(
-          deletionVectorReader_ != nullptr
-              ? AlignedBuffer::allocate<uint64_t>(bits::nwords(batchSize), pool)
-              : nullptr) {
-  // An empty split, such as a missing file the session ignores, has no row
-  // reader and adds no rows.
+          deletionVectorReader_ == nullptr ? nullptr
+                                           : AlignedBuffer::allocate<uint64_t>(
+                                                 bits::nwords(batchSize_),
+                                                 pool_)) {
+  // An empty split, such as a missing file the session ignores or a file the
+  // key filters skip, has no row reader and adds no rows.
   atEnd_ = reader_->emptySplit();
   if (!atEnd_) {
     skipDeletedRows();
@@ -195,18 +260,37 @@ int32_t PaimonMergeStream::compare(const MergeStream& other) const {
   for (column_index_t i = 0; i < compareFlags.size(); ++i) {
     const auto& flags = compareFlags[i];
     // NOLINTNEXTLINE(facebook-hte-MemberUncheckedArrayBounds)
-    const auto& column = *orderColumns_[i];
+    const auto& column = orderColumns_[i];
     // NOLINTNEXTLINE(facebook-hte-ParameterUncheckedArrayBounds)
-    const auto& otherColumn = *otherStream.orderColumns_[i];
-    const auto result =
-        column.compare(&otherColumn, row_, otherStream.row_, flags).value();
+    const auto& otherColumn = otherStream.orderColumns_[i];
+    int32_t result;
+    if (column.bigints != nullptr && otherColumn.bigints != nullptr) {
+      const auto value = column.bigints[row_];
+      const auto otherValue = otherColumn.bigints[otherStream.row_];
+      result = value < otherValue ? -1 : (value == otherValue ? 0 : 1);
+      if (!flags.ascending) {
+        result = -result;
+      }
+    } else if (column.values != nullptr && otherColumn.values != nullptr) {
+      // openBatch() sets 'values' only for a column with a CompareValues.
+      VELOX_DCHECK_NOT_NULL(compareValues_[i]);
+      result = compareValues_[i](
+          column.values, row_, otherColumn.values, otherStream.row_);
+      if (!flags.ascending) {
+        result = -result;
+      }
+    } else {
+      result = column.vector
+                   ->compare(otherColumn.vector, row_, otherStream.row_, flags)
+                   .value();
+      if (result == 0) {
+        const auto zeroSignResult = compareZeroSigns(
+            *column.vector, row_, *otherColumn.vector, otherStream.row_);
+        result = flags.ascending ? zeroSignResult : -zeroSignResult;
+      }
+    }
     if (result != 0) {
       return result;
-    }
-    const auto zeroSignResult =
-        compareZeroSigns(column, row_, otherColumn, otherStream.row_);
-    if (zeroSignResult != 0) {
-      return flags.ascending ? zeroSignResult : -zeroSignResult;
     }
   }
   // Rows of a key tie on sequence number when two writers of a bucket restore
@@ -227,10 +311,29 @@ int32_t PaimonMergeStream::compare(const MergeStream& other) const {
 bool PaimonMergeStream::hasSameKey(const RowVector& batch, vector_size_t row)
     const {
   for (column_index_t i = 0; i < layout_->numKeys; ++i) {
-    const auto& column = *batch_->childAt(i);
-    const auto& otherColumn = *batch.childAt(i);
-    if (!column.equalValueAt(&otherColumn, row_, row) ||
-        compareZeroSigns(column, row_, otherColumn, row) != 0) {
+    const auto& column = orderColumns_[i];
+    const auto* other = batch.childAt(i).get();
+    // Key columns have no nulls. Reads the values of 'other' directly only if
+    // it is flat. Other encodings, and REAL and DOUBLE, use the vector
+    // fallback.
+    if (column.bigints != nullptr && other->isFlatEncoding()) {
+      if (column.bigints[row_] !=
+          other->asUnchecked<FlatVector<int64_t>>()->rawValues()[row]) {
+        return false;
+      }
+      continue;
+    }
+    if (column.values != nullptr && other->isFlatEncoding()) {
+      // openBatch() sets 'values' only for a column with a CompareValues.
+      VELOX_DCHECK_NOT_NULL(compareValues_[i]);
+      if (compareValues_[i](column.values, row_, other->valuesAsVoid(), row) !=
+          0) {
+        return false;
+      }
+      continue;
+    }
+    if (!column.vector->equalValueAt(other, row_, row) ||
+        compareZeroSigns(*column.vector, row_, *other, row) != 0) {
       return false;
     }
   }
@@ -245,65 +348,131 @@ void PaimonMergeStream::skipDeletedRows() {
   for (;;) {
     if (row_ == numBatchRows_ && !loadBatch()) {
       atEnd_ = true;
+      reader_->updateRuntimeStats(runtimeStats_);
       return;
     }
     if (!hasDeletedRows_ ||
-        !bits::isBitSet(deletedRows_->as<uint64_t>(), row_)) {
+        !bits::isBitSet(
+            deletedRows_->as<uint64_t>(), fileRow() - fileRowAt(0))) {
       return;
     }
     ++row_;
   }
 }
 
+void PaimonMergeStream::setBatch(const RowVectorPtr& output) {
+  numBatchRows_ = output->size();
+  auto columns = output->children();
+  if (filtered_) {
+    VELOX_CHECK_EQ(columns.size(), layout_->type->size() + 1);
+    // NOLINTNEXTLINE(facebook-hte-LocalUncheckedArrayBounds)
+    auto rowNumbers = std::move(columns.back());
+    columns.pop_back();
+    // The file readers return flat row numbers, which flattenVector() leaves as
+    // they are. PaimonColumnsCaster wraps them in a dictionary when it drops
+    // rows by the filter of a key that it casts.
+    BaseVector::flattenVector(rowNumbers);
+    rowNumbers_ =
+        std::dynamic_pointer_cast<FlatVector<int64_t>>(std::move(rowNumbers));
+    VELOX_CHECK_NOT_NULL(rowNumbers_);
+  }
+  VELOX_USER_CHECK_LE(
+      fileRowAt(numBatchRows_ - 1) + 1,
+      dataFile_.rowCount,
+      "Paimon data file row count must match its metadata: {}",
+      dataFile_.path);
+  // The reader returns columns without a filter as LazyVectors, which can only
+  // load before its next read. Load them all now: the merge compares the merge
+  // columns right away, and a key whose rows span batches still needs the
+  // columns of its earlier rows after the next read.
+  for (auto& column : columns) {
+    column = BaseVector::loadedVectorShared(column);
+  }
+  batch_ = std::make_shared<RowVector>(
+      pool_,
+      layout_->type,
+      /*nulls=*/nullptr,
+      numBatchRows_,
+      std::move(columns));
+}
+
 bool PaimonMergeStream::loadBatch() {
-  batchStartRow_ += numBatchRows_;
   row_ = 0;
-  // Reuses the previous batch unless the current key still refers to it.
+  // Reuses the previous batch unless the current key still refers to it. A
+  // filtered read adds the row numbers to it.
   VectorPtr output = std::move(batch_);
   if (output == nullptr || output.use_count() > 1) {
     output = BaseVector::create(layout_->type, 0, pool_);
   }
-  numBatchRows_ = static_cast<vector_size_t>(reader_->next(batchSize_, output));
-  // The row count in the metadata of the file sizes its row selection, so the
-  // file must have exactly that many rows. Checking each batch fails before a
-  // row past the count can be selected.
-  if (numBatchRows_ == 0) {
-    VELOX_USER_CHECK_EQ(
-        batchStartRow_,
-        dataFile_.rowCount,
-        "Paimon data file row count must match its metadata: {}",
-        dataFile_.path);
+  // A filtered read may return none of the rows it scans.
+  // TODO: Return to the driver between reads that return no row, so that it can
+  // yield. When the filters drop most rows of a large file, this loop can hold
+  // the driver thread for long.
+  uint64_t numRowsRead{0};
+  do {
+    numRowsRead = reader_->next(batchSize_, output);
+    numScannedRows_ += numRowsRead;
+  } while (filtered_ && numRowsRead > 0 && output->size() == 0);
+  if (numRowsRead == 0) {
+    numBatchRows_ = 0;
+    // The row count in the metadata of the file sizes its row selection, so the
+    // file must have exactly that many rows. setBatch() fails on a row past the
+    // count. A filtered read cannot tell a file with fewer rows.
+    if (!filtered_) {
+      VELOX_USER_CHECK_EQ(
+          numScannedRows_,
+          dataFile_.rowCount,
+          "Paimon data file row count must match its metadata: {}",
+          dataFile_.path);
+    }
     return false;
   }
-  VELOX_USER_CHECK_LE(
-      batchStartRow_ + numBatchRows_,
-      dataFile_.rowCount,
-      "Paimon data file row count must match its metadata: {}",
-      dataFile_.path);
-  batch_ = std::static_pointer_cast<RowVector>(output);
-  VELOX_CHECK_EQ(batch_->size(), numBatchRows_);
-  for (auto& child : batch_->children()) {
-    child = BaseVector::loadedVectorShared(child);
+  if (!filtered_) {
+    VELOX_CHECK_EQ(numRowsRead, output->size());
   }
+  setBatch(std::static_pointer_cast<RowVector>(std::move(output)));
   checkMergeColumnsNotNull(*batch_, *layout_, dataFile_.path);
-  rowKinds_ = batch_->childAt(layout_->valueKindChannel())
-                  ->asChecked<SimpleVector<int8_t>>();
+  // Loaded TINYINT vectors of any encoding are SimpleVector<int8_t>.
+  const auto& rowKinds = *batch_->childAt(layout_->valueKindChannel());
+  rowKinds_ = rowKinds.asChecked<SimpleVector<int8_t>>();
+  rawRowKinds_ = rowKinds.isFlatEncoding()
+      ? rowKinds.asUnchecked<FlatVector<int8_t>>()->rawValues()
+      : nullptr;
   orderColumns_.clear();
   for (column_index_t i = 0; i < layout_->compareFlags.size(); ++i) {
-    orderColumns_.push_back(batch_->childAt(i).get());
+    const auto* vector = batch_->childAt(i).get();
+    // checkMergeColumnsNotNull() leaves nulls only in sequence fields.
+    const bool mayHaveNulls = i >= layout_->numKeys &&
+        i != layout_->sequenceNumberChannel() && vector->mayHaveNulls();
+    const bool readValues = compareValues_[i] != nullptr &&
+        vector->isFlatEncoding() && !mayHaveNulls;
+    const auto* values = readValues ? vector->valuesAsVoid() : nullptr;
+    orderColumns_.push_back(
+        {vector,
+         values,
+         values != nullptr && vector->typeKind() == TypeKind::BIGINT
+             ? static_cast<const int64_t*>(values)
+             : nullptr});
   }
+  readDeletedRows();
+  return true;
+}
 
+void PaimonMergeStream::readDeletedRows() {
   hasDeletedRows_ =
       deletionVectorReader_ != nullptr && !deletionVectorReader_->noMoreData();
-  if (hasDeletedRows_) {
-    std::memset(
-        deletedRows_->asMutable<uint64_t>(),
-        0,
-        bits::nwords(numBatchRows_) * sizeof(uint64_t));
-    deletionVectorReader_->readDeletePositions(
-        batchStartRow_, numBatchRows_, deletedRows_);
+  if (!hasDeletedRows_) {
+    return;
   }
-  return true;
+  // The rows of a batch lie among the rows that one read scans.
+  const auto firstRow = fileRowAt(0);
+  const auto numRows = fileRowAt(numBatchRows_ - 1) - firstRow + 1;
+  VELOX_CHECK_LE(numRows, batchSize_);
+  std::memset(
+      deletedRows_->asMutable<uint64_t>(),
+      0,
+      bits::nwords(numRows) * sizeof(uint64_t));
+  deletionVectorReader_->readDeletePositions(firstRow, numRows, deletedRows_);
 }
 
 } // namespace facebook::velox::connector::paimon

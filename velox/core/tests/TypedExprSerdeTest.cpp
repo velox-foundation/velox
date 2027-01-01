@@ -226,4 +226,57 @@ TEST_F(TypedExprSerDeTest, nullIf) {
   }
 }
 
+TEST_F(TypedExprSerDeTest, tag) {
+  // plus(first, second) + shared + shared, where 'first' and 'second' are
+  // equal casts with different tags and 'shared' is one tagged node.
+  const TypedExprPtr a = makeFieldExpr(VARCHAR(), "a");
+  const TypedExprPtr first =
+      std::make_shared<CastTypedExpr>(BIGINT(), a, false, "first");
+  const TypedExprPtr second =
+      std::make_shared<CastTypedExpr>(BIGINT(), a, false, "second");
+  const TypedExprPtr shared = std::make_shared<CallTypedExpr>(
+      BIGINT(), std::vector<TypedExprPtr>{first}, "negate", "shared");
+  const auto expression = std::make_shared<CallTypedExpr>(
+      BIGINT(),
+      std::vector<TypedExprPtr>{
+          std::make_shared<CallTypedExpr>(BIGINT(), "plus", first, second),
+          shared,
+          shared},
+      "plus",
+      "root");
+  testSerde(expression);
+
+  const auto copy = roundTrip(*expression);
+  EXPECT_EQ(copy->tag(), "root");
+  EXPECT_EQ(copy->inputs()[0]->tag(), "");
+  EXPECT_EQ(copy->inputs()[0]->inputs()[0]->tag(), "first");
+  EXPECT_EQ(copy->inputs()[0]->inputs()[1]->tag(), "second");
+  EXPECT_EQ(copy->inputs()[1], copy->inputs()[2]);
+  EXPECT_EQ(copy->inputs()[1]->tag(), "shared");
+
+  // An expression without a tag is written without one.
+  const auto serialized = a->serialize();
+  EXPECT_EQ(serialized.get_ptr("tag"), nullptr);
+
+  // Each kind of expression reads its tag back.
+  const std::vector<TypedExprPtr> tagged = {
+      std::make_shared<ConstantTypedExpr>(BIGINT(), Variant(1LL), "constant"),
+      std::make_shared<FieldAccessTypedExpr>(VARCHAR(), "a", "field"),
+      std::make_shared<DereferenceTypedExpr>(
+          BIGINT(), makeFieldExpr(ROW("x", BIGINT()), "r"), 0, "deref"),
+      std::make_shared<ConcatTypedExpr>(
+          std::vector<std::string>{"x"},
+          std::vector<TypedExprPtr>{a},
+          "concat"),
+      std::make_shared<LambdaTypedExpr>(
+          ROW("x", BIGINT()), makeFieldExpr(BIGINT(), "x"), "lambda"),
+      std::make_shared<NullIfTypedExpr>(a, a, VARCHAR(), "nullif"),
+  };
+  for (const auto& expr : tagged) {
+    SCOPED_TRACE(expr->toString());
+    testSerde(expr);
+    EXPECT_EQ(roundTrip(*expr)->tag(), expr->tag());
+  }
+}
+
 } // namespace facebook::velox::core::test

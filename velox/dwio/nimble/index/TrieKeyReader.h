@@ -32,10 +32,12 @@ namespace facebook::nimble::index {
 
 namespace detail {
 class ChildOffsets;
-class KeySequence;
+class IntegerSequence;
+class StringSequence;
 } // namespace detail
 
-/// Reads one trie chunk for a sorted integral composite key.
+/// Reads one trie chunk for a sorted composite key of integral and string
+/// columns.
 ///
 /// Each column level holds one encoded sequence of the distinct values under
 /// every parent value plus child offsets locating each parent's run of
@@ -48,10 +50,14 @@ class KeySequence;
 ///   offsets:  [0, 2, 3]            child runs of the level-0 values
 ///   runs:     [0, 2, 3, 4]         rows covered by each leaf value
 ///
+/// A level of a string column holds its strings the same way, and a lookup
+/// compares strings there.
+///
 /// Reads speak the keys of the reader's codec: by default the packed key
 /// format that the rest of the index uses, one zero flag byte followed by the
-/// native-width big-endian value bytes for each column. `get()` rebuilds a key
-/// and `seek()` accepts one.
+/// native-width big-endian value bytes for each column, or the escaped bytes
+/// of a string and a terminator. `get()` rebuilds a key and `seek()` accepts
+/// one.
 class TrieKeyReader final : public KeyReader {
  public:
   /// Opens a serialized index without materializing its keys. With
@@ -103,8 +109,8 @@ class TrieKeyReader final : public KeyReader {
   EncodingType testingValuesEncodingType(uint32_t level) const;
 
  private:
-  // Reads the byte width of each level.
-  void readLevelWidths(const char*& position, const char* end);
+  // Reads the type of each level.
+  void readLevelTypes(const char*& position, const char* end);
 
   // Reads the sequences in serialized order: level-0 values, then per level
   // the child offsets above it and its values, then leaf row offsets when keys
@@ -121,36 +127,85 @@ class TrieKeyReader final : public KeyReader {
   // rowCount_.
   uint32_t startRowOfSubtree(uint32_t level, uint32_t componentIndex) const;
 
-  // Returns [startRow, endRow) for an exact key match. A missing key returns
+  // Returns whether 'level' holds strings.
+  bool isStringLevel(uint32_t level) const;
+
+  // Returns the number of values of 'level', over all of its runs.
+  uint32_t numLevelValues(uint32_t level) const;
+
+  // Returns the index of the first value of the run [runBegin, runEnd) of
+  // 'level' that is at or after the value of a key, or 'runEnd', and whether it
+  // is that value. 'levels' and 'strings' hold the levels of the key.
+  std::pair<uint32_t, bool> findInRun(
+      uint32_t level,
+      uint32_t runBegin,
+      uint32_t runEnd,
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings) const;
+
+  // Returns [startRow, endRow) for an exact match of the key whose levels are
+  // 'levels', and 'strings' for its string levels. A missing key returns
   // [insertionRow, insertionRow).
   std::pair<uint32_t, uint32_t> seekBounds(
-      std::span<const uint64_t> target) const;
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings) const;
 
-  // Stores the normalized key components of a source row in 'levels', which
-  // holds numLevels() values.
-  void levelsAt(uint32_t row, std::span<uint64_t> levels) const;
+  // Stores the levels of 'target', the key of a seek, in 'levels', and those of
+  // its string levels in 'strings', which can point into 'buffer'. Returns what
+  // the codec's parseKey() returns.
+  bool parseKey(
+      std::string_view target,
+      std::span<uint64_t> levels,
+      std::span<std::string_view> strings,
+      velox::BufferPtr& buffer) const;
 
-  // Stores in 'levels' the values of the levels of the 'numRows' rows from
-  // 'startRow', those of each row after those of the row before. Reads the
-  // values that the rows span at each level, and their child offsets, together
-  // rather than one by one where the level changes.
-  void levelsOf(uint32_t startRow, uint32_t numRows, std::span<uint64_t> levels)
-      const;
+  // Does readKeys() for a chunk with string levels, whose keys vary in size.
+  void readStringKeys(
+      uint32_t startRow,
+      uint32_t numRows,
+      std::vector<std::string_view>& keys,
+      const KeyCursor::BufferAllocator& bufferAllocator) const;
+
+  // Stores the levels of a source row in 'levels', and those of its string
+  // levels in 'strings'. Each holds numLevels() entries.
+  void levelsAt(
+      uint32_t row,
+      std::span<uint64_t> levels,
+      std::span<std::string_view> strings) const;
+
+  // Stores in 'levels' the values of the integral levels of the 'numRows' rows
+  // from 'startRow', those of each row after those of the row before, and in
+  // 'strings' the strings of their string levels, laid out alike. Leaves the
+  // entries of the other levels as they are. 'strings' is not used without
+  // string levels. Reads the values that the rows span at each level, and their
+  // child offsets, together rather than one by one where the level changes.
+  void levelsOf(
+      uint32_t startRow,
+      uint32_t numRows,
+      std::span<uint64_t> levels,
+      std::span<std::string_view> strings) const;
 
   // Defines the keys that reads take and return for the values of the levels.
   const std::shared_ptr<const TrieKeyCodec> keyCodec_;
+  // Allocates the strings of a seek target that do not point into the target.
+  velox::memory::MemoryPool* const pool_;
 
   // Total source rows represented by the leaf values.
   uint32_t rowCount_{0};
   // Number of key columns and trie levels.
   uint32_t numLevels_{0};
-  // The byte width of each level.
-  std::vector<uint8_t> levelWidths_;
+  // The type of each level.
+  std::vector<TrieKeyFormat::LevelType> levelTypes_;
+  // Whether a level holds strings, which makes the size of a key vary.
+  bool hasStringLevels_{false};
   // Maps each value to its child range. The leaf level maps complete keys to
   // their source-row ranges and is the identity when every key is distinct.
   std::vector<detail::ChildOffsets> childOffsets_;
-  // Holds the values sequence of each level.
-  std::vector<std::unique_ptr<detail::KeySequence>> levelSequences_;
+  // Holds the integers of each integral level, and null for each string level.
+  std::vector<std::unique_ptr<detail::IntegerSequence>> levelIntegers_;
+  // Holds the strings of each string level, and null for each integral level.
+  // Empty without string levels.
+  std::vector<std::unique_ptr<detail::StringSequence>> levelStrings_;
 };
 
 /// Creates a TrieKeyReader; 'cacheEncodingViews' and 'keyCodec' are

@@ -643,9 +643,9 @@ void FileDataSource::setFromDataSource(
   // The old reader may borrow validation filters from the state being replaced.
   splitReader_.reset();
   split_ = std::move(source->split_);
-  runtimeStats_.skippedSplits += source->runtimeStats_.skippedSplits;
-  runtimeStats_.processedSplits += source->runtimeStats_.processedSplits;
-  runtimeStats_.skippedSplitBytes += source->runtimeStats_.skippedSplitBytes;
+  // The split may have finished some of its files, whose reader stats are
+  // already in the stats of 'source'.
+  runtimeStats_.mergeFrom(source->runtimeStats_);
   readerOutputType_ = std::move(source->readerOutputType_);
   extractionColumns_ = std::move(source->extractionColumns_);
   source->fileScanState_->scanSpec->moveAdaptationFrom(

@@ -168,7 +168,9 @@ it by enumerator name to `kAssignedRequiredFeatures` in
 `tablet/tests/FilePropertiesTest.cpp`, growing each array by one.
 `requiredFeaturesAreAppendOnly` fails unless the two lists match and each value
 equals its position. It cannot see an enumerator missing from both lists, so
-land Steps 1 to 3 together.
+land Steps 1 to 3 together. Also update `FileOpenMetrics::kCurrentCapabilities`
+in `common/MetricsLogger.h` if the feature should be advertised in reader `OPEN`
+telemetry for rollout gating.
 
 `kSupportedRequiredFeatures` speaks for every program built from this library.
 Adding the feature stops `TabletReader` from refusing files with the bit in all
@@ -221,9 +223,10 @@ to produce it unless its caller records the bit. `Writer` writes properties in
 the close callback, before the chunk statistics root, the stripes section and
 the footer, so whether the file uses the feature must be known by then.
 
-`Writer::suspend()` and `Writer::resume()` are not implemented yet. Whoever
-implements them must make a suspended file carry the bit for the stripes it
-holds, and make `resume()` restore whether earlier stripes used the feature.
+`Writer::suspend()` writes properties through the same close callback, so a
+suspended file carries the bit for the stripes it holds. `Writer::resume()`
+is not implemented yet. Whoever implements it must make `resume()` restore
+whether earlier stripes used the feature.
 
 ### Step 5: Test
 

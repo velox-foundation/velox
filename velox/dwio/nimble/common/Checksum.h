@@ -17,6 +17,8 @@
 
 #include "velox/dwio/nimble/common/Types.h"
 
+#include <folly/json/dynamic.h>
+
 #include <memory>
 #include <string>
 
@@ -49,6 +51,15 @@ class Checksum {
   /// change it once files exist.
   virtual uint32_t getChecksum32(bool reset = false) = 0;
 
+  /// Returns the progress of this checksum as an object: its "type", the
+  /// "length" of the input, from its start, that the progress covers, and the
+  /// fields of the type. This base writes the type, and each type adds the
+  /// length and its own fields. ChecksumFactory::deserialize() continues the
+  /// checksum from it.
+  ///
+  /// Callers may persist the object, so a type must never change its fields.
+  virtual folly::dynamic serialize() const;
+
   /// Returns the checksum of `data` alone, independent of anything previously
   /// accumulated. Discards accumulated state.
   virtual uint64_t computeChecksum64(std::string_view data) = 0;
@@ -63,6 +74,15 @@ class Checksum {
 class ChecksumFactory {
  public:
   static std::unique_ptr<Checksum> create(ChecksumType type);
+
+  /// Returns a checksum of the type that 'obj', a Checksum::serialize()
+  /// result, names, which continues from the progress in 'obj'. Reads the type
+  /// first, then the fields of that type. Feed the input from obj["length"] on
+  /// to update(), and at least 64 bytes of it before reading the checksum.
+  /// Throws CORRUPTED_FILE if 'obj' is not an object, has no type, or lacks a
+  /// field of the type or has one of the wrong type or size, and NOT_SUPPORTED
+  /// if this build does not know the type.
+  static std::unique_ptr<Checksum> deserialize(const folly::dynamic& obj);
 };
 
 } // namespace facebook::nimble

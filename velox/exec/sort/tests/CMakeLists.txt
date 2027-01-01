@@ -16,11 +16,12 @@ add_subdirectory(utils)
 
 add_executable(
   velox_exec_sort_test
-  PrefixEncoderTest.cpp
-  PrefixSortAlgorithmTest.cpp
-  PrefixSortTest.cpp
+  EntryQuickSortTest.cpp
+  ExternalSorterTest.cpp
+  KeyNormalizerTest.cpp
+  NormalizedKeyBufferTest.cpp
+  NormalizedKeyLayoutTest.cpp
   RowSorterTest.cpp
-  SortBufferTest.cpp
   SorterTest.cpp
 )
 

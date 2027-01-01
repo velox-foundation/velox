@@ -18,6 +18,7 @@
 
 #include <fmt/format.h>
 #include <folly/Conv.h>
+#include <algorithm>
 
 #include "velox/common/caching/CacheTTLController.h"
 #include "velox/connectors/common/BufferedInputBuilder.h"
@@ -259,6 +260,7 @@ void FileSplitReader::createReader(
     fileHandleCachePtr = fileHandleFactory_->generate(
         fileHandleKey, &fileProperties, ioStats_ ? ioStats_.get() : nullptr);
     VELOX_CHECK_NOT_NULL(fileHandleCachePtr.get());
+    fileSize_ = fileHandleCachePtr->file->size();
   } catch (const VeloxRuntimeError& e) {
     if (e.errorCode() == error_code::kFileNotFound &&
         fileConfig_->ignoreMissingFiles(
@@ -415,7 +417,11 @@ bool FileSplitReader::filterOnStats(
   VLOG(1) << "Skipping " << fileSplit_->filePath
           << " based on partition values, constants or file statistics";
   ++runtimeStats.skippedSplits;
-  runtimeStats.skippedSplitBytes += fileSplit_->length;
+  // A split may have a length past the end of its file, which means to read to
+  // the end, so count only its bytes in the file.
+  const auto start = std::min(fileSplit_->start, fileSize_);
+  runtimeStats.skippedSplitBytes +=
+      std::min(fileSplit_->length, fileSize_ - start);
   return false;
 }
 
@@ -697,6 +703,8 @@ void FileSplitReader::configureReaderOptions(
       fileConfig->nimbleDirectBufferedInputEnabled(sessionProperties));
   readerOptions.setNimbleLazyFileStats(
       fileConfig->nimbleLazyFileStats(sessionProperties));
+  readerOptions.setZeroCopyIOBufReads(
+      fileConfig->zeroCopyIOBufReads(sessionProperties));
   readerOptions.setCacheMetadata(
       fileConfig->cacheMetadata(sessionProperties) && fileSplit->cacheable);
   readerOptions.setPinMetadata(fileConfig->pinMetadata(sessionProperties));
@@ -807,6 +815,8 @@ void FileSplitReader::configureRowReaderOptions(
         fileConfig->nimbleDictionaryAwareReads(sessionProperties));
     rowReaderOptions.setNimbleScanFastPath(
         fileConfig->nimbleScanFastPath(sessionProperties));
+    rowReaderOptions.setNimbleIndexLookupEncodingView(
+        fileConfig->nimbleIndexLookupEncodingView(sessionProperties));
   }
 }
 

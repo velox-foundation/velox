@@ -13,10 +13,14 @@
 # limitations under the License.
 add_executable(
   nimble_velox_selective_tests
+  ../../../../expression/tests/Main.cpp
   ChunkedDecoderTest.cpp
+  ChunkPrunerTest.cpp
   ColumnReaderTest.cpp
   CustomColumnDecoderTest.cpp
+  EncodedColumnReaderTest.cpp
   EncodedStreamReaderTest.cpp
+  EncodedValuesDecoderTest.cpp
   # This requires VELOX_BUILD_TEST_UTILS=ON but it also requires
   # VELOX_ENABLE_EXEC=ON. VELOX_ENABLE_EXEC is OFF by
   # VELOX_BUILD_MINIMAL_WITH_DWIO=ON.
@@ -27,6 +31,7 @@ add_executable(
   FlatMapKeyNodeTest.cpp
   FloatingPointColumnReaderTest.cpp
   HybridFlatMapColumnReaderTest.cpp
+  LoadedStripeStreamsTest.cpp
   NimbleDataTest.cpp
   NullColumnReaderTest.cpp
   ReadWithVisitorTest.cpp
@@ -54,7 +59,6 @@ target_link_libraries(
   # velox_dwio_common_test_utils
   gmock
   gtest
-  gtest_main
   Folly::folly
 )
 

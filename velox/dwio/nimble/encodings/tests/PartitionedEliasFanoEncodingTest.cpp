@@ -291,7 +291,10 @@ class PartitionedEliasFanoEncodingTest : public ::testing::Test {
           ASSERT_EQ(static_cast<T>(found), input[expected]);
         }
         T viewFound{};
-        ASSERT_EQ(typedView.lowerBound(begin, end, value, viewFound), expected);
+        ASSERT_EQ(
+            typedView.lowerBound(
+                begin, end, value, /*descending=*/false, viewFound),
+            expected);
         if (expected < end) {
           ASSERT_EQ(viewFound, input[expected]);
         }

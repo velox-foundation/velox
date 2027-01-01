@@ -24,6 +24,8 @@
 #include <cudf/merge.hpp>
 #include <cudf/sorting.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <limits>
 
@@ -83,7 +85,7 @@ CudfVectorPtr CudfTopN::mergeTopK(
     std::vector<CudfVectorPtr> topNBatches,
     int32_t k,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   std::vector<cudf::table_view> tableViews;
   std::vector<cuda::stream_ref> inputStreams;
   tableViews.reserve(topNBatches.size());
@@ -101,10 +103,12 @@ CudfVectorPtr CudfTopN::mergeTopK(
   // Ensure input-stream deallocations don't race with merge stream.
   streamsWaitForStream(*cudaEvent_, inputStreams, stream);
   // slice it
-  auto topk =
-      cudf::split(
-          mergedTable->view(), {std::min(k, mergedTable->num_rows())}, stream)
-          .front();
+  auto topk = cudf::split(
+                  mergedTable->view(),
+                  {std::min(k, mergedTable->num_rows())},
+                  stream,
+                  tempMrs())
+                  .front();
   auto const size = topk.num_rows();
   return std::make_shared<CudfVector>(
       topNBatches[0]->pool(),
@@ -118,12 +122,13 @@ std::unique_ptr<cudf::table> CudfTopN::getTopK(
     cudf::table_view const& values,
     int32_t k,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   auto keys = values.select(sortKeys_);
   auto const indices = cudf::stable_sorted_order(
       keys, columnOrder_, nullOrder_, stream, withTempMr(mr));
   auto const kIndices =
-      cudf::split(indices->view(), {std::min(k, indices->size())}, stream)
+      cudf::split(
+          indices->view(), {std::min(k, indices->size())}, stream, tempMrs())
           .front();
   return cudf::gather(
       values,

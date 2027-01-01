@@ -204,7 +204,7 @@ VeloxUserError makeVeloxUserError(const Status& status) {
       __FILE__,
       __LINE__,
       __FUNCTION__,
-      "",
+      status.failingExpression(),
       status.message(),
       error_source::kErrorSourceUser,
       status.errorCode().empty()

@@ -73,3 +73,9 @@ RUN /bin/bash -c 'source /setup-fedora.sh && \
 RUN ln -s $(which python3) /usr/bin/python
 
 COPY --from=base-build /deps /usr/local
+
+# The thrift compiler needs the shared libraries copied above, and the loader
+# does not search these directories by default.
+RUN echo "/usr/local/lib" > /etc/ld.so.conf.d/velox_deps.conf \
+ && echo "/usr/local/lib64" >> /etc/ld.so.conf.d/velox_deps.conf \
+ && ldconfig

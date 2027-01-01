@@ -51,11 +51,16 @@ class IExpr {
 
   VELOX_DECLARE_EMBEDDED_ENUM_NAME(Kind)
 
+  /// @param tag Opaque tag. See tag().
   explicit IExpr(
       Kind kind,
       std::vector<ExprPtr> inputs,
-      std::optional<std::string> alias = std::nullopt)
-      : kind_{kind}, inputs_{std::move(inputs)}, alias_{std::move(alias)} {}
+      std::optional<std::string> alias = std::nullopt,
+      std::string tag = {})
+      : kind_{kind},
+        inputs_{std::move(inputs)},
+        alias_{std::move(alias)},
+        tag_{std::move(tag)} {}
 
   virtual ~IExpr() = default;
 
@@ -92,6 +97,15 @@ class IExpr {
 
   const std::optional<std::string>& alias() const {
     return alias_;
+  }
+
+  /// Opaque tag set by the parser that built the expression, for example the
+  /// position of the expression in the SQL text. Empty when unset.
+  /// Expressions::inferTypes() copies it to the typed expression it builds.
+  /// See ITypedExpr::tag(). replaceInputs(), withAlias() and dropAlias() keep
+  /// the tag. The tag does not take part in hash() or operator==.
+  const std::string& tag() const {
+    return tag_;
   }
 
   virtual std::string toString() const = 0;
@@ -160,6 +174,7 @@ class IExpr {
   const Kind kind_;
   const std::vector<ExprPtr> inputs_;
   const std::optional<std::string> alias_;
+  const std::string tag_;
 };
 
 /// Hash functor for IExpr to use with folly::F14HashMap and other hash

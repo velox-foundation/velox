@@ -16,83 +16,43 @@
 
 #pragma once
 
-#include <string>
 #include <string_view>
-#include <vector>
 
-#include "velox/common/base/BitUtil.h"
 #include "velox/common/memory/MemoryPool.h"
-#include "velox/experimental/wave/dwio/decode/DecodeOp.h"
+#include "velox/experimental/wave/dwio/EncodedStream.h"
 
 namespace facebook::velox::wave {
 
-/// Host side description of the chunks and encoding trees of one Nimble
-/// stream in a stripe, made from the encoding headers without decoding values.
-/// The chunk and node arrays are copied to device as is.
+/// Parses the encoding headers of a Nimble stream into an EncodedStream,
+/// without decoding values.
 struct NimbleStream {
   /// Parses the chunks of 'data', the bytes of one stream. Compressed leaf
   /// payloads are decompressed with memory from 'pool' into 'decompressed'.
   /// Throws if an encoding has no GPU implementation. If 'isNulls' is true,
   /// the chunks are bool encodings of the nulls of a struct and have no
   /// accessors.
-  static NimbleStream
+  static EncodedStream
   parse(std::string_view data, memory::MemoryPool* pool, bool isNulls = false);
 
-  /// Same as parse() but into 'result', reusing the memory of its members.
+  /// Same as parse() but into 'result', reusing the memory of its members. If
+  /// 'deferDecompression' is true, compressed payloads are not decompressed
+  /// and their nodes get the offset of the payload in 'data'. The caller then
+  /// points these at the payloads decompressed on the device.
   static void parse(
       std::string_view data,
       memory::MemoryPool* pool,
       bool isNulls,
-      NimbleStream& result);
+      EncodedStream& result,
+      bool deferDecompression);
 
-  /// Offset of 'decompressed' from the start of the stream on device. Node
-  /// offsets into decompressed payloads include this.
-  int64_t decompressedOffset() const {
-    return bits::roundUp(streamSize, sizeof(int64_t));
-  }
-
-  /// Returns the prepare function of node 'nodeIdx' and its template
-  /// arguments after the block size, e.g. "prepareRunEnds, NFbw<uint32_t>".
-  /// 'nodeIdx' may also be one of the GpuDecode::Encoded node constants. See
-  /// DecodeSignature::call().
-  std::string prepareFunction(int32_t nodeIdx) const;
-
-  /// Returns the size of the aux data that the prepare op of 'node' makes.
-  int32_t auxBytes(const EncodingNode& node) const;
-
-  /// Size of the aux data of a Nullable or MainlyConstant node of 'numRows'
-  /// rows. See RankBitmap.
-  static int32_t rankBitmapSize(int32_t numRows);
-
-  /// Returns the accessor types of the chunks as a comma separated list. The
-  /// shape of a chunk is the position of its accessor in the list.
-  std::string accessorList() const;
-
-  std::vector<ChunkDesc> chunks;
-  std::vector<EncodingNode> nodes;
-  /// Distinct accessor types of the chunks' trees, e.g. "NFbw<uint64_t>".
-  std::vector<std::string> accessors;
-  /// The accessor type of each node, e.g. "NFbw<uint32_t>" or
-  /// "NBoolRle<NFbw<uint32_t>>" for a bool node. Prepare ops read the
-  /// children of a node with these.
-  std::vector<std::string> nodeAccessors;
-  /// Nodes that need a prepare op before values can be read: Nullable,
-  /// MainlyConstant, RLE, Varint and Trivial strings. A node comes after the
-  /// nodes below it.
-  std::vector<int32_t> prepareNodes;
-  /// Nodes whose prepare op runs in a TB of its own, as {node, stage}, e.g. the
-  /// run tables of the hybrid streams of each Parquet page. A node's op runs
-  /// in prepare stage 'stage' and may read the aux data of the nodes of
-  /// earlier stages. The ops of 'prepareNodes' run in one TB in the stage
-  /// after the last of these. See ReadStream::prepareStage().
-  std::vector<std::pair<int32_t, int32_t>> pagePrepareNodes;
-  /// Decompressed payloads of compressed leaves. Copied to device after the
-  /// stream at decompressedOffset().
-  std::string decompressed;
-  int64_t streamSize{0};
-  int32_t numRows{0};
-  /// True if a chunk is Nullable.
-  bool hasNulls{false};
+  /// Completes 'stream', whose nodes and chunks the walk of a stripe on the
+  /// device made, to what parse() with deferred decompression makes: sets the
+  /// accessors, the shapes and first rows of the chunks, the prepare nodes,
+  /// the value types and 'hasNulls'. Reads no stream bytes. 'stream' has the
+  /// nodes of the chunks one after the other, with children and node indices
+  /// in 'extra' relative to the whole stream, and a chunk per root. Throws
+  /// like parse() if an encoding has no GPU implementation where it is.
+  static void finishDeviceTree(bool isNulls, EncodedStream& stream);
 };
 
 } // namespace facebook::velox::wave

@@ -46,6 +46,12 @@ class MetadataFilter {
           leafNodeResults,
       std::vector<uint64_t>& finalResult);
 
+  /// Returns true if no part of the expression converts to a filter, so the
+  /// filter skips nothing.
+  bool empty() const {
+    return root_ == nullptr;
+  }
+
   std::string toString() const;
 
  private:

@@ -54,14 +54,18 @@ class FieldAccessExpr : public IExpr {
   FieldAccessExpr(
       std::string name,
       std::optional<std::string> alias,
-      std::vector<ExprPtr> inputs)
-      : IExpr{IExpr::Kind::kFieldAccess, std::move(inputs), std::move(alias)},
+      std::vector<ExprPtr> inputs,
+      std::string tag = {})
+      : IExpr{IExpr::Kind::kFieldAccess, std::move(inputs), std::move(alias), std::move(tag)},
         name_{std::move(name)} {
     VELOX_USER_CHECK_EQ(IExpr::inputs().size(), 1);
   }
 
-  FieldAccessExpr(std::string name, std::optional<std::string> alias)
-      : IExpr{IExpr::Kind::kFieldAccess, {std::make_shared<const InputExpr>()}, std::move(alias)},
+  FieldAccessExpr(
+      std::string name,
+      std::optional<std::string> alias,
+      std::string tag = {})
+      : IExpr{IExpr::Kind::kFieldAccess, {std::make_shared<const InputExpr>()}, std::move(alias), std::move(tag)},
         name_{std::move(name)} {}
 
   const std::string& name() const {
@@ -81,15 +85,16 @@ class FieldAccessExpr : public IExpr {
   ExprPtr replaceInputs(std::vector<ExprPtr> newInputs) const override {
     VELOX_USER_CHECK_EQ(newInputs.size(), 1);
     return std::make_shared<FieldAccessExpr>(
-        name_, alias(), std::move(newInputs));
+        name_, alias(), std::move(newInputs), tag());
   }
 
   ExprPtr withAlias(const std::string& alias) const override {
-    return std::make_shared<FieldAccessExpr>(name_, alias, inputs());
+    return std::make_shared<FieldAccessExpr>(name_, alias, inputs(), tag());
   }
 
   ExprPtr dropAlias() const override {
-    return std::make_shared<FieldAccessExpr>(name_, std::nullopt, inputs());
+    return std::make_shared<FieldAccessExpr>(
+        name_, std::nullopt, inputs(), tag());
   }
 
   bool operator==(const IExpr& other) const override;
@@ -107,8 +112,9 @@ class CallExpr : public IExpr {
   CallExpr(
       std::string name,
       std::vector<ExprPtr> inputs,
-      std::optional<std::string> alias)
-      : IExpr{IExpr::Kind::kCall, std::move(inputs), std::move(alias)},
+      std::optional<std::string> alias,
+      std::string tag = {})
+      : IExpr{IExpr::Kind::kCall, std::move(inputs), std::move(alias), std::move(tag)},
         name_{std::move(name)} {
     VELOX_USER_CHECK(!name_.empty());
   }
@@ -122,15 +128,15 @@ class CallExpr : public IExpr {
   ExprPtr replaceInputs(std::vector<ExprPtr> newInputs) const override {
     VELOX_CHECK_EQ(newInputs.size(), inputs().size());
     return std::make_shared<CallExpr>(
-        folly::copy(name()), std::move(newInputs), alias());
+        folly::copy(name()), std::move(newInputs), alias(), tag());
   }
 
   ExprPtr withAlias(const std::string& alias) const override {
-    return std::make_shared<CallExpr>(name(), inputs(), alias);
+    return std::make_shared<CallExpr>(name(), inputs(), alias, tag());
   }
 
   ExprPtr dropAlias() const override {
-    return std::make_shared<CallExpr>(name(), inputs(), std::nullopt);
+    return std::make_shared<CallExpr>(name(), inputs(), std::nullopt, tag());
   }
 
   bool operator==(const IExpr& other) const override;
@@ -350,8 +356,12 @@ class WindowCallExpr : public CallExpr {
 class ConstantExpr : public IExpr,
                      public std::enable_shared_from_this<ConstantExpr> {
  public:
-  ConstantExpr(TypePtr type, Variant value, std::optional<std::string> alias)
-      : IExpr{IExpr::Kind::kConstant, {}, std::move(alias)},
+  ConstantExpr(
+      TypePtr type,
+      Variant value,
+      std::optional<std::string> alias,
+      std::string tag = {})
+      : IExpr{IExpr::Kind::kConstant, {}, std::move(alias), std::move(tag)},
         type_{std::move(type)},
         value_{std::move(value)} {}
 
@@ -367,15 +377,15 @@ class ConstantExpr : public IExpr,
 
   ExprPtr replaceInputs(std::vector<ExprPtr> newInputs) const override {
     VELOX_CHECK_EQ(newInputs.size(), 0);
-    return std::make_shared<ConstantExpr>(type(), value(), alias());
+    return std::make_shared<ConstantExpr>(type(), value(), alias(), tag());
   }
 
   ExprPtr withAlias(const std::string& alias) const override {
-    return std::make_shared<ConstantExpr>(type(), value(), alias);
+    return std::make_shared<ConstantExpr>(type(), value(), alias, tag());
   }
 
   ExprPtr dropAlias() const override {
-    return std::make_shared<ConstantExpr>(type(), value(), std::nullopt);
+    return std::make_shared<ConstantExpr>(type(), value(), std::nullopt, tag());
   }
 
   bool operator==(const IExpr& other) const override;
@@ -444,8 +454,9 @@ class CastExpr : public IExpr, public std::enable_shared_from_this<CastExpr> {
       const TypePtr& type,
       const ExprPtr& expr,
       bool isTryCast,
-      std::optional<std::string> alias)
-      : IExpr{IExpr::Kind::kCast, {expr}, std::move(alias)},
+      std::optional<std::string> alias,
+      std::string tag = {})
+      : IExpr{IExpr::Kind::kCast, {expr}, std::move(alias), std::move(tag)},
         type_(type),
         isTryCast_(isTryCast) {}
 
@@ -462,16 +473,17 @@ class CastExpr : public IExpr, public std::enable_shared_from_this<CastExpr> {
   ExprPtr replaceInputs(std::vector<ExprPtr> newInputs) const override {
     VELOX_CHECK_EQ(newInputs.size(), 1);
     return std::make_shared<CastExpr>(
-        type(), newInputs[0], isTryCast_, alias());
+        type(), newInputs[0], isTryCast_, alias(), tag());
   }
 
   ExprPtr withAlias(const std::string& alias) const override {
-    return std::make_shared<CastExpr>(type(), input(), isTryCast_, alias);
+    return std::make_shared<CastExpr>(
+        type(), input(), isTryCast_, alias, tag());
   }
 
   ExprPtr dropAlias() const override {
     return std::make_shared<CastExpr>(
-        type(), input(), isTryCast_, std::nullopt);
+        type(), input(), isTryCast_, std::nullopt, tag());
   }
 
   bool operator==(const IExpr& other) const override;
@@ -492,8 +504,11 @@ class CastExpr : public IExpr, public std::enable_shared_from_this<CastExpr> {
 class LambdaExpr : public IExpr,
                    public std::enable_shared_from_this<LambdaExpr> {
  public:
-  LambdaExpr(std::vector<std::string> arguments, ExprPtr body)
-      : IExpr(IExpr::Kind::kLambda, {}),
+  LambdaExpr(
+      std::vector<std::string> arguments,
+      ExprPtr body,
+      std::string tag = {})
+      : IExpr(IExpr::Kind::kLambda, {}, std::nullopt, std::move(tag)),
         arguments_{std::move(arguments)},
         body_{std::move(body)} {
     VELOX_USER_CHECK(!arguments_.empty());
@@ -509,11 +524,11 @@ class LambdaExpr : public IExpr,
 
   ExprPtr replaceInputs(std::vector<ExprPtr> newInputs) const override {
     VELOX_CHECK_EQ(newInputs.size(), 0);
-    return std::make_shared<LambdaExpr>(arguments(), body());
+    return std::make_shared<LambdaExpr>(arguments(), body(), tag());
   }
 
   ExprPtr dropAlias() const override {
-    return std::make_shared<LambdaExpr>(arguments(), body());
+    return std::make_shared<LambdaExpr>(arguments(), body(), tag());
   }
 
   std::string toString() const override;
@@ -533,8 +548,15 @@ class LambdaExpr : public IExpr,
 /// through the unresolved expression tree.
 class ConcatExpr : public IExpr {
  public:
-  ConcatExpr(std::vector<std::string> fieldNames, std::vector<ExprPtr> inputs)
-      : IExpr(IExpr::Kind::kConcat, std::move(inputs)),
+  ConcatExpr(
+      std::vector<std::string> fieldNames,
+      std::vector<ExprPtr> inputs,
+      std::string tag = {})
+      : IExpr(
+            IExpr::Kind::kConcat,
+            std::move(inputs),
+            std::nullopt,
+            std::move(tag)),
         fieldNames_(std::move(fieldNames)) {
     VELOX_CHECK_EQ(fieldNames_.size(), this->inputs().size());
   }
@@ -546,11 +568,12 @@ class ConcatExpr : public IExpr {
   std::string toString() const override;
 
   ExprPtr replaceInputs(std::vector<ExprPtr> newInputs) const override {
-    return std::make_shared<ConcatExpr>(fieldNames_, std::move(newInputs));
+    return std::make_shared<ConcatExpr>(
+        fieldNames_, std::move(newInputs), tag());
   }
 
   ExprPtr dropAlias() const override {
-    return std::make_shared<ConcatExpr>(fieldNames_, inputs());
+    return std::make_shared<ConcatExpr>(fieldNames_, inputs(), tag());
   }
 
   bool operator==(const IExpr& other) const override;

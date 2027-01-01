@@ -506,6 +506,9 @@ auto withDecompressStats(io::IoCounter* counter, F&& func)
 struct DecodingStats {
   io::IoCounter decompressCPUTimeNanos;
   io::IoCounter decodeCPUTimeNanos;
+  /// Bytes the decoder copied to join input that its stream returned split
+  /// across runs, e.g. a chunk spanning two IOBuf segments.
+  io::IoCounter inputCopyBytes;
 
   /// Merges stats from another DecodingStats instance.
   void merge(const DecodingStats& other);
@@ -634,6 +637,9 @@ struct RuntimeStats {
 
   /// Merges one split's format-specific and per-column statistics.
   void mergeFrom(const SplitStats& split);
+
+  /// Merges all statistics from another RuntimeStats instance.
+  void mergeFrom(const RuntimeStats& other);
 
   // Exports collected counters as runtime metrics.
   std::unordered_map<std::string, RuntimeMetric> toRuntimeMetricMap() const;

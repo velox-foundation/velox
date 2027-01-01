@@ -19,6 +19,7 @@
 
 #include "velox/common/base/Nulls.h"
 #include "velox/common/io/IoStatistics.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/dwio/dwrf/reader/DwrfReader.h"
 #include "velox/dwio/dwrf/writer/FlushPolicy.h"
@@ -102,10 +103,11 @@ void verifyStats(
   }
 
   // Verify Stride Stats.
+  ColumnSelector selector(rowReader.getReader().schema());
   StripeStreamsImpl streams{
       std::make_shared<StripeReadState>(
           rowReader.readerBaseShared(), std::move(stripeMetadata)),
-      &rowReader.getColumnSelector(),
+      &selector,
       nullptr,
       rowReader.rowReaderOptions(),
       stripeInfo.offset(),
@@ -197,7 +199,8 @@ class ColumnWriterStatsTest : public ::testing::Test {
     auto input = std::make_unique<BufferedInput>(
         readFile, FileIoContext{.pool = leafPool_.get()});
 
-    dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
+    dwio::common::ReaderOptions readerOpts(
+        leafPool_.get(), ScanSpec::allFieldsRoot(*type));
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     RowReaderOptions rowReaderOpts;

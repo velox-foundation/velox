@@ -307,7 +307,8 @@ These stats are reported only by Merge operator
 
 PythonCall
 ----------
-These stats are reported only by PythonCall operator.
+These stats are reported only by PythonCall operator. The worker process's CPU
+time and the wall time it was busy are in the operator's background timing.
 
 .. list-table::
    :widths: 50 25 50
@@ -326,9 +327,6 @@ These stats are reported only by PythonCall operator.
    * - pythonFunctionWallNanos
      - nanos
      - The time the worker spent in the functions, per batch.
-   * - pythonWorkerCpuNanos
-     - nanos
-     - The CPU time of the worker process, user and system.
    * - pythonWorkerPeakMemoryBytes
      - bytes
      - The peak resident memory of the worker process.
@@ -508,9 +506,9 @@ These stats are reported only by connector data or index sources.
      -
      - The total number of read segments across all stripes during index lookup.
        A read segment is a contiguous row range within a stripe that needs to be
-       read. When filters are present, overlapping request ranges are split at
-       boundaries to enable per-request output tracking. Without filters,
-       overlapping ranges are merged to minimize I/O.
+       read. Overlapping and adjacent request ranges are merged so that each row
+       is read once. With filters, each request takes the rows of its range
+       that pass.
    * - numIndexLookupRequests
      -
      - The number of index lookup requests submitted in startLookup(). Each
@@ -550,6 +548,14 @@ These stats are reported only by connector data or index sources.
        stripe instead of building new ones (Nimble). The index reader keeps the
        readers of each FlatMap key it read, and rebinds them to the next stripe
        that has the key. Reported only when greater than zero.
+   * - numChunkStatsBoundReads
+     -
+     - The number of chunks whose stored bounds chunk stats pruning read
+       (Nimble). Pruning reads the bounds of every chunk of a filtered column,
+       except in a stripe where the writer recorded that the column's chunk
+       bounds are sorted and the filter is a single range: there it
+       binary-searches them, reading at most about 2 * log2(chunks) chunks'
+       bounds. Reported only when greater than zero.
    * - indexStripeLoadWallNanos
      - nanos
      - Wall time spent loading stripes (or equivalent format-specific load
@@ -579,15 +585,57 @@ reported per column using ``column_<nodeId>`` and the column type. For example,
 ``parquet.pageLoadTimeNanos`` aggregates all Parquet columns, while
 ``parquet.column_2.BIGINT.pageLoadTimeNanos`` identifies one column.
 
-The Paimon connector reports the same stats. A Paimon split can hold several
-files, and its reader stats, such as ``skippedStrides`` and ``numStripes``, sum
-those of its files. A primary-key split is merged on read when it is not
-``rawConvertible``, or when one of its files, written by an older Paimon
-version, has no ``deleteRowCount``. Under the deduplicate and first-row merge
-engines, a merged split reads each file twice: once to merge the keys and once
-to return the merged rows. Both reads add to the IO stats, and only the second
-adds to the reader stats. Under the partial-update and aggregation merge
-engines, a merged split reads each file once and reports only IO stats.
+The Paimon connector sums reader stats such as ``skippedStrides`` and
+``numStripes`` across all file reads in a split. It merges primary-key splits
+on read when ``rawConvertible`` is false or an older file lacks
+``deleteRowCount``.
+
+- ``partial-update`` and ``aggregation`` read each file once. The raw input rows
+  of the scan include those that this read drops by filters or deletion vectors.
+- ``deduplicate`` and ``first-row`` first select the winning rows, then read
+  the files containing those rows. Both passes contribute to IO and reader
+  stats. A file read in both passes counts twice in ``processedSplits``. The
+  raw input rows of the scan are those that the second pass reads.
+
+When file statistics rule out a file, ``skippedSplitBytes`` includes its size
+on storage. The second pass skips files with no selected rows and adds their
+size from the split metadata, or zero if unknown. For example, if statistics
+rule out a 10 MB file in the first pass and the metadata also reports 10 MB,
+the two passes add 2 to ``skippedSplits`` and 20 MB to ``skippedSplitBytes``.
+Use ``storageReadBytes`` to measure physical reads.
+
+The reads that merge the keys apply the filters that read only primary keys
+that are not partition columns. Such a filter keeps every row of a key or none.
+A filter on another column could drop the latest row of a key and return an
+older one, so it applies after the merge. That holds even for files whose key
+ranges overlap no other file, to which Paimon Java and Paimon C++ apply every
+filter. A dynamic filter on a key applies to these reads if it arrives before
+the merge of the split starts, and to the merged rows otherwise.
+
+- Single-column filters such as ``id = 1`` and ``id IN (1, 2)`` can prune
+  files, DWRF and ORC strides, Parquet row groups, and Nimble stripes and chunks
+  using statistics. They can also filter individual rows.
+- The conjuncts of an ``AND`` apply separately, so ``id = 1 AND sub = 1`` is
+  two single-column filters.
+- Other filters on several key columns, such as ``id = 1 OR sub = 1``, can
+  prune DWRF and ORC strides and Parquet row groups using statistics. They prune
+  nothing in Nimble files. The scan evaluates them in full on the merged rows.
+- Filters that no statistics can test, such as ``id % 2 = 0``, apply only after
+  the merge.
+
+Skipping a stride increments ``skippedStrides``. It saves decoding, but not
+always IO: DWRF and ORC readers load a stripe before they test its strides, so
+they can read its data even if they then skip every stride in it. The selective
+Nimble reader uses V2 chunk statistics to skip stripes and chunks. It counts
+skipped stripes in ``skippedStrides`` and the rows of skipped stripes and chunks
+in ``chunkSkippedRows``. Paimon merge reads do not load the Nimble cluster
+index.
+
+With ``selective_nimble_reader_enabled`` set to false, the Nimble batch reader
+uses no statistics, so it prunes no files, stripes or chunks, and only filters
+the rows it has read. It does not return the file positions of rows, which a
+merge needs from reads that filter rows, so the merge reads that use it apply no
+key filters.
 
 .. list-table::
    :widths: 50 25 50
@@ -598,13 +646,17 @@ engines, a merged split reads each file once and reports only IO stats.
      - Description
    * - skippedSplits
      -
-     - The number of splits skipped based on file statistics.
+     - The number of splits skipped based on file statistics. A Paimon split
+       counts each read of a file skipped this way, and each file of which a
+       merge picks no row.
    * - processedSplits
      -
      - The number of splits processed.
    * - skippedSplitBytes
      - bytes
-     - The total bytes in splits skipped based on file statistics.
+     - Logical bytes skipped across the reads counted by ``skippedSplits``.
+       For a split skipped using file statistics, only bytes within the file
+       count.
    * - skippedStrides
      -
      - The number of strides (row groups) skipped based on statistics.
@@ -681,3 +733,10 @@ engines, a merged split reads each file once and reports only IO stats.
      - nanos
      - The CPU time spent decoding column data. Reported across all columns,
        and by column.
+   * - | nimble.inputCopyBytes
+       | nimble.column_<nodeId>.<type>.inputCopyBytes
+     - bytes
+     - The bytes the Nimble decoder copied to join column data that its input
+       stream returned in separate pieces, such as a chunk spanning two IOBuf
+       segments of a zero-copy read. Reported across all columns and by
+       column.

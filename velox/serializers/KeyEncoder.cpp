@@ -16,6 +16,7 @@
 #include "velox/serializers/KeyEncoder.h"
 
 #include "velox/common/base/SimdUtil.h"
+#include "velox/serializers/KeyString.h"
 #include "velox/type/Timestamp.h"
 #include "velox/vector/FlatVector.h"
 
@@ -225,23 +226,18 @@ FOLLY_ALWAYS_INLINE void encodeInt(T value, bool descending, char*& out) {
   out += sizeof(value);
 }
 
-template <bool kBounded>
 FOLLY_ALWAYS_INLINE bool encodeStringByte(
     uint8_t byte,
     bool descending,
     char*& out,
     const char* outEnd) {
-  if constexpr (kBounded) {
-    if (out >= outEnd) {
-      return false;
-    }
+  if (out >= outEnd) {
+    return false;
   }
   if (byte == 0 || byte == 1) {
     encodeByte(1, descending, out);
-    if constexpr (kBounded) {
-      if (out >= outEnd) {
-        return false;
-      }
+    if (out >= outEnd) {
+      return false;
     }
     encodeByte(static_cast<int8_t>(byte), descending, out);
   } else {
@@ -250,10 +246,9 @@ FOLLY_ALWAYS_INLINE bool encodeStringByte(
   return true;
 }
 
-// Shared string encoder for both unbounded full-key encoding (kBounded = false)
-// and bounded prefix encoding (kBounded = true).
-template <bool kBounded>
-FOLLY_ALWAYS_INLINE bool encodeStringImpl(
+// Writes what KeyString::encode() writes for a string, up to 'outEnd', and
+// returns false if that cuts it.
+FOLLY_ALWAYS_INLINE bool encodeStringPrefix(
     const char* data,
     size_t size,
     bool descending,
@@ -274,19 +269,14 @@ FOLLY_ALWAYS_INLINE bool encodeStringImpl(
       const auto needsEscape = (batch == zero) | (batch == one);
       const auto hasEscapes = !simd::none(needsEscape);
 
-      bool canBulkCopy = !hasEscapes;
-      if constexpr (kBounded) {
-        canBulkCopy =
-            canBulkCopy && (static_cast<size_t>(outEnd - out) >= kBatchSize);
-      }
-      if (canBulkCopy) {
+      if (!hasEscapes && static_cast<size_t>(outEnd - out) >= kBatchSize) {
         batch = batch ^ xorBatch;
         batch.store_unaligned(reinterpret_cast<uint8_t*>(out));
         out += kBatchSize;
         offset += kBatchSize;
       } else {
         for (size_t i{0}; i < kBatchSize; ++i) {
-          if (!encodeStringByte<kBounded>(
+          if (!encodeStringByte(
                   static_cast<uint8_t>(data[offset + i]),
                   descending,
                   out,
@@ -300,72 +290,17 @@ FOLLY_ALWAYS_INLINE bool encodeStringImpl(
   }
 
   for (; offset < size; ++offset) {
-    if (!encodeStringByte<kBounded>(
+    if (!encodeStringByte(
             static_cast<uint8_t>(data[offset]), descending, out, outEnd)) {
       return false;
     }
   }
 
-  if constexpr (kBounded) {
-    if (out >= outEnd) {
-      return false;
-    }
+  if (out >= outEnd) {
+    return false;
   }
   encodeByte(0, descending, out);
   return true;
-}
-
-FOLLY_ALWAYS_INLINE bool encodeString(
-    const char* data,
-    size_t size,
-    bool descending,
-    char*& out,
-    std::optional<size_t> maxBytes = std::nullopt) {
-  if (maxBytes.has_value()) {
-    return encodeStringImpl<true>(data, size, descending, out, out + *maxBytes);
-  }
-  encodeStringImpl<false>(data, size, descending, out, nullptr);
-  return true;
-}
-
-FOLLY_ALWAYS_INLINE size_t stringEncodedSize(const char* data, size_t size) {
-  size_t countZeros{0};
-  size_t countOnes{0};
-  size_t offset{0};
-
-  // Process bytes in SIMD batches
-  constexpr size_t kBatchSize = xsimd::batch<uint8_t>::size;
-  if (size >= kBatchSize) {
-    const auto zero = xsimd::batch<uint8_t>::broadcast(0);
-    const auto one = xsimd::batch<uint8_t>::broadcast(1);
-
-    for (; offset + kBatchSize <= size; offset += kBatchSize) {
-      auto batch = xsimd::batch<uint8_t>::load_unaligned(
-          reinterpret_cast<const uint8_t*>(data + offset));
-
-      // Count bytes that equal 0
-      const auto isZero = (batch == zero);
-      const auto zeroMask = simd::toBitMask(isZero);
-      countZeros += __builtin_popcount(zeroMask);
-
-      // Count bytes that equal 1
-      const auto isOne = (batch == one);
-      const auto oneMask = simd::toBitMask(isOne);
-      countOnes += __builtin_popcount(oneMask);
-    }
-  }
-
-  // Process remaining bytes using standard algorithms
-  const auto* remaining = reinterpret_cast<const uint8_t*>(data + offset);
-  const auto remainingSize = size - offset;
-
-  countZeros += std::count(remaining, remaining + remainingSize, 0);
-  countOnes += std::count(remaining, remaining + remainingSize, 1);
-
-  // Each 0 or 1 byte needs 2 bytes (escape byte + actual byte)
-  // Other bytes need 1 byte
-  // Plus 1 terminator byte
-  return size + countZeros + countOnes + 1;
 }
 
 FOLLY_ALWAYS_INLINE void encodeBool(bool value, char*& out) {
@@ -456,8 +391,7 @@ void addColumnEncodedSizeTyped(
   if constexpr (KIND == TypeKind::VARCHAR || KIND == TypeKind::VARBINARY) {
     for (auto i = 0; i < nonNullRows.size(); ++i) {
       const auto view = decodedSource.valueAt<StringView>(nonNullRows[i]);
-      *nonNullSizePtrs[i] +=
-          kNullByteSize + stringEncodedSize(view.data(), view.size());
+      *nonNullSizePtrs[i] += kNullByteSize + KeyString::encodedSize(view);
     }
   } else {
     // Fixed-width scalar types
@@ -752,7 +686,7 @@ void encodeStringType(
         // Encode non-null indicator followed by data
         encodeBool(!nullLast, rowOffsets[row]);
         const auto value = decodedVector.valueAt<StringView>(row);
-        encodeString(value.data(), value.size(), descending, rowOffsets[row]);
+        rowOffsets[row] = KeyString::encode(value, descending, rowOffsets[row]);
       }
     }
   } else {
@@ -760,7 +694,7 @@ void encodeStringType(
       // Encode non-null indicator followed by data
       encodeBool(!nullLast, rowOffsets[row]);
       const auto value = decodedVector.valueAt<StringView>(row);
-      encodeString(value.data(), value.size(), descending, rowOffsets[row]);
+      rowOffsets[row] = KeyString::encode(value, descending, rowOffsets[row]);
     }
   }
 }
@@ -768,7 +702,7 @@ void encodeStringType(
 // Encodes Timestamp type column for all rows in columnar fashion.
 // When comparing Timestamp, first compare seconds and then compare nanos, so
 // when encoding, just encode seconds and nanos in sequence (similar to
-// PrefixSortEncoder).
+// KeyNormalizer).
 void encodeTimestamp(
     const DecodedVector& decodedVector,
     vector_size_t numRows,
@@ -1415,82 +1349,148 @@ std::vector<EncodedKeyBounds> KeyEncoder::encodeIndexBounds(
 }
 
 namespace {
-template <TypeKind Kind>
-bool encodeTyped(
-    const DecodedVector& decoded,
-    vector_size_t row,
+template <typename T>
+FOLLY_ALWAYS_INLINE void
+encodeFixedWidthScalarValue(const T& value, bool descending, char*& outPtr) {
+  if constexpr (std::is_same_v<T, bool>) {
+    encodeByte(static_cast<int8_t>(value ? 2 : 1), descending, outPtr);
+  } else if constexpr (std::is_same_v<T, int8_t>) {
+    encodeByte(
+        static_cast<int8_t>(static_cast<uint8_t>(value) ^ 0x80u),
+        descending,
+        outPtr);
+  } else if constexpr (
+      std::is_same_v<T, int16_t> || std::is_same_v<T, int32_t> ||
+      std::is_same_v<T, int64_t>) {
+    encodeInt<T>(value, descending, outPtr);
+  } else if constexpr (std::is_same_v<T, int128_t>) {
+    encodeInt<int64_t>(HugeInt::upper(value), descending, outPtr);
+    encodeInt<uint64_t>(HugeInt::lower(value), descending, outPtr);
+  } else if constexpr (std::is_same_v<T, float>) {
+    encodeFloatValue(value, descending, outPtr);
+  } else if constexpr (std::is_same_v<T, double>) {
+    encodeDoubleValue(value, descending, outPtr);
+  } else if constexpr (std::is_same_v<T, Timestamp>) {
+    encodeInt<int64_t>(value.getSeconds(), descending, outPtr);
+    encodeInt<uint64_t>(value.getNanos(), descending, outPtr);
+  } else if constexpr (!std::is_same_v<T, StringView>) {
+    static_assert(!sizeof(T*), "Unsupported scalar type in KeyEncoder");
+  }
+}
+
+// A scalar key cell to encode. 'encodeCellTyped' is the single implementation
+// of the cell encoding; the cell sources below only differ in how they read
+// the cell.
+
+// Row 'row' of a decoded vector.
+struct DecodedCell {
+  const DecodedVector& decoded;
+  vector_size_t row;
+
+  bool isNull() const {
+    return decoded.isNullAt(row);
+  }
+
+  template <typename T>
+  T value() const {
+    return decoded.valueAt<T>(row);
+  }
+};
+
+// A value stored as the column's NativeType at 'ptr' (not read when 'null'),
+// e.g. a RowContainer cell.
+struct RawCell {
+  const void* ptr;
+  bool null;
+
+  bool isNull() const {
+    return null;
+  }
+
+  template <typename T>
+  T value() const {
+    T value{};
+    std::memcpy(&value, ptr, sizeof(T));
+    return value;
+  }
+};
+
+FOLLY_ALWAYS_INLINE uint8_t nullMarker(bool isNull, bool nullsFirst) {
+  return (isNull == nullsFirst) ? 0x00u : 0x01u;
+}
+
+// Shared cell encoder for both static KeyEncoder::encode overloads.
+template <TypeKind Kind, typename Cell>
+bool encodeCellTyped(
+    const Cell& cell,
+    bool includeNullByte,
     bool ascending,
     bool nullsFirst,
     uint8_t* out,
     uint32_t& offset,
     std::optional<uint32_t> maxBytes) {
   using T = typename TypeTraits<Kind>::NativeType;
-  const bool isNull = decoded.isNullAt(row);
+  const bool isNull = cell.isNull();
   const bool descending = !ascending;
+  // True if 'numBytes' more bytes fit below 'maxBytes'. Never subtracts when
+  // 'offset' is at or past 'maxBytes'.
+  const auto checkLimit = [&](uint32_t numBytes) {
+    return !maxBytes.has_value() ||
+        (offset < *maxBytes && *maxBytes - offset >= numBytes);
+  };
 
-  if constexpr (std::is_same_v<T, StringView>) {
-    if (maxBytes.has_value() && offset >= *maxBytes) {
+  if (includeNullByte) {
+    if (!checkLimit(1)) {
       return false;
     }
-    out[offset++] = (isNull == nullsFirst) ? 0x00u : 0x01u;
+    out[offset++] = nullMarker(isNull, nullsFirst);
     if (isNull) {
       return true;
     }
-    const auto value = decoded.valueAt<StringView>(row);
+  }
+  if constexpr (std::is_same_v<T, StringView>) {
+    // At least 1 byte is needed for the string terminator (empty string) or a
+    // truncated prefix byte.
+    if (!checkLimit(1)) {
+      return false;
+    }
+    const StringView value = cell.template value<StringView>();
     char* outPtr = reinterpret_cast<char*>(out + offset);
-    const bool complete = encodeString(
-        value.data(),
-        value.size(),
-        descending,
-        outPtr,
-        maxBytes.has_value() ? std::make_optional<size_t>(*maxBytes - offset)
-                             : std::nullopt);
+    bool complete{true};
+    if (maxBytes.has_value()) {
+      complete = encodeStringPrefix(
+          value.data(),
+          value.size(),
+          descending,
+          outPtr,
+          reinterpret_cast<const char*>(out + *maxBytes));
+    } else {
+      outPtr = KeyString::encode(value, descending, outPtr);
+    }
     offset =
         static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(outPtr) - out);
     return complete;
-  }
-
-  constexpr uint32_t kValueBytes = sizeof(T);
-  // Reserve full fixed-width capacity independently of 'isNull' so null and
-  // non-null rows at the same prefix offset always stop at the same key and
-  // never confuse zero-padding with a nulls-first 0x00 marker.
-  if (maxBytes.has_value() &&
-      (offset >= *maxBytes || *maxBytes - offset < 1 + kValueBytes)) {
-    return false;
-  }
-  out[offset++] = (isNull == nullsFirst) ? 0x00u : 0x01u;
-  if (!isNull) {
-    char* outPtr = reinterpret_cast<char*>(out + offset);
-    const T value = decoded.valueAt<T>(row);
-    if constexpr (std::is_same_v<T, bool>) {
-      encodeByte(static_cast<int8_t>(value ? 2 : 1), descending, outPtr);
-    } else if constexpr (std::is_same_v<T, int8_t>) {
-      encodeByte(
-          static_cast<int8_t>(static_cast<uint8_t>(value) ^ 0x80u),
-          descending,
-          outPtr);
-    } else if constexpr (
-        std::is_same_v<T, int16_t> || std::is_same_v<T, int32_t> ||
-        std::is_same_v<T, int64_t>) {
-      encodeInt<T>(value, descending, outPtr);
-    } else if constexpr (std::is_same_v<T, int128_t>) {
-      encodeInt<int64_t>(HugeInt::upper(value), descending, outPtr);
-      encodeInt<uint64_t>(HugeInt::lower(value), descending, outPtr);
-    } else if constexpr (std::is_same_v<T, float>) {
-      encodeFloatValue(value, descending, outPtr);
-    } else if constexpr (std::is_same_v<T, double>) {
-      encodeDoubleValue(value, descending, outPtr);
-    } else if constexpr (std::is_same_v<T, Timestamp>) {
-      encodeInt<int64_t>(value.getSeconds(), descending, outPtr);
-      encodeInt<uint64_t>(value.getNanos(), descending, outPtr);
-    } else if constexpr (!std::is_same_v<T, StringView>) {
-      static_assert(!sizeof(T*), "Unsupported scalar type in KeyEncoder");
+  } else {
+    constexpr uint32_t kValueBytes = sizeof(T);
+    if (!checkLimit(kValueBytes)) {
+      return false;
     }
+    char* outPtr = reinterpret_cast<char*>(out + offset);
+    encodeFixedWidthScalarValue<T>(
+        cell.template value<T>(), descending, outPtr);
+    offset += kValueBytes;
+    return true;
   }
-  offset += kValueBytes;
-  return true;
 }
 } // namespace
+
+// static
+bool KeyEncoder::canEncode(const TypePtr& type, const CompareFlags& flags) {
+  return type != nullptr && !flags.equalsOnly &&
+      flags.nullHandlingMode == CompareFlags::NullHandlingMode::kNullAsValue &&
+      !type->providesCustomComparison() && type->isPrimitiveType() &&
+      type->kind() != TypeKind::UNKNOWN;
+}
 
 // static
 bool KeyEncoder::encode(
@@ -1502,11 +1502,42 @@ bool KeyEncoder::encode(
     uint8_t* out,
     uint32_t& offset,
     std::optional<uint32_t> maxBytes) {
+  const DecodedCell cell{decoded, row};
   return VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
-      encodeTyped,
+      encodeCellTyped,
       typeKind,
-      decoded,
-      row,
+      cell,
+      /*includeNullByte=*/true,
+      ascending,
+      nullsFirst,
+      out,
+      offset,
+      maxBytes);
+}
+
+// static
+bool KeyEncoder::encode(
+    TypeKind typeKind,
+    const void* value,
+    bool isNull,
+    bool includeNullByte,
+    bool ascending,
+    bool nullsFirst,
+    uint8_t* out,
+    uint32_t& offset,
+    std::optional<uint32_t> maxBytes) {
+  VELOX_DCHECK(
+      includeNullByte || !isNull,
+      "Null cell requires includeNullByte to be true");
+  VELOX_DCHECK(
+      isNull || value != nullptr,
+      "Non-null cell requires non-null value pointer");
+  const RawCell cell{value, isNull};
+  return VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
+      encodeCellTyped,
+      typeKind,
+      cell,
+      includeNullByte,
       ascending,
       nullsFirst,
       out,

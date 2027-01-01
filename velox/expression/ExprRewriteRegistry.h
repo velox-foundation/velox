@@ -22,6 +22,13 @@ namespace facebook::velox::expression {
 
 /// An expression re-writer that takes an expression and returns an equivalent
 /// expression or nullptr if re-write is not possible.
+///
+/// Each expression the rewrite builds must take the tag of the expression it
+/// stands for, so that errors still report the tag of the original expression.
+/// For example, the calls that replace reduce() take the tag of reduce(). See
+/// core::ITypedExpr::tag(). The tag defaults to empty, so an expression built
+/// without passing a tag drops it. Constants, which cannot fail, may be built
+/// without a tag. Inputs reused as is keep their own tags.
 using ExpressionRewrite =
     std::function<core::TypedExprPtr(const core::TypedExprPtr)>;
 

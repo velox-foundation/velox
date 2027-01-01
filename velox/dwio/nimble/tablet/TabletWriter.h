@@ -21,6 +21,7 @@
 #include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/tablet/Checkpoint.h"
 #include "velox/dwio/nimble/tablet/Chunk.h"
 #include "velox/dwio/nimble/tablet/ChunkStatsWriter.h"
 #include "velox/dwio/nimble/tablet/FileProperties.h"
@@ -49,7 +50,7 @@ class LayoutPlanner {
 constexpr uint32_t kMetadataFlushThreshold = 8 * 1024 * 1024; // 8MB
 constexpr uint32_t kMetadataCompressionThreshold = 64 * 1024; // 64kB
 
-/// Writes a new nimble file.
+/// Writes stripes and footer metadata into a Nimble file.
 class TabletWriter {
  public:
   /// Called AFTER stripe group and chunk stats metadata are written.
@@ -101,6 +102,9 @@ class TabletWriter {
     // Maximum string or binary value length retained in per-chunk bounds.
     uint32_t maxChunkStringStatSize{
         ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize};
+    // Records the order of each stream's chunk bounds in each stripe. Only V2
+    // chunk stats record it.
+    bool recordChunkBoundaryOrder{false};
     // Selects how per-stripe-group stream offsets/sizes are serialized (default
     // kRaw); see StripeGroup::EncodingLayout.
     StripeGroup::EncodingLayout stripeGroupEncodingLayout{
@@ -137,6 +141,16 @@ class TabletWriter {
 
   static std::unique_ptr<TabletWriter> create(
       velox::WriteFile* file,
+      velox::memory::MemoryPool& pool,
+      TabletWriter::Options options);
+
+  /// Creates a writer that continues the tablet that 'state' describes in
+  /// 'file'. 'state.fileChecksum' must have hashed every byte of 'file', and
+  /// the stripes and stripe groups of 'state' must lie inside those bytes.
+  /// 'options.checksumType' must be the type of that checksum.
+  static std::unique_ptr<TabletWriter> restore(
+      velox::WriteFile* file,
+      const Checkpoint::State& state,
       velox::memory::MemoryPool& pool,
       TabletWriter::Options options);
 
@@ -184,6 +198,12 @@ class TabletWriter {
     return file_->size();
   }
 
+  /// Returns the whole-file checksum. Before close(), it has been fed every
+  /// byte written so far.
+  const Checksum& checksum() const {
+    return *checksum_;
+  }
+
   Stats stats() const {
     return stats_;
   }
@@ -210,6 +230,10 @@ class TabletWriter {
       velox::WriteFile* file,
       velox::memory::MemoryPool& pool,
       Options options);
+
+  // Takes over the checksum, stripes and stripe groups of 'state', which the
+  // static restore() checked against the file.
+  void restore(const Checkpoint::State& state);
 
   bool hasChunkStats() const {
     return chunkStatsWriter_ != nullptr;
@@ -292,7 +316,11 @@ class TabletWriter {
   velox::WriteFile* const file_;
   velox::memory::MemoryPool* const pool_;
   const Options options_;
-  const std::unique_ptr<Checksum> checksum_;
+  // Hashes every byte of the file except the last kPostscriptSize -
+  // kPostscriptChecksumedSize postscript bytes, which close() appends
+  // unhashed. restore() replaces it with the checksum of the existing bytes
+  // from the state.
+  std::shared_ptr<Checksum> checksum_;
   // Separate accumulator for per-stream checksums. Cannot share checksum_,
   // which must accumulate the whole file uninterrupted for the postscript.
   // Null when stream checksums are disabled.

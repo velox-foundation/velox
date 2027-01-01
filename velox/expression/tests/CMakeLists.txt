@@ -27,6 +27,7 @@ add_executable(
   ExprOptimizerTest.cpp
   ExprRewriteRegistryTest.cpp
   ExprStatsTest.cpp
+  ExprTagTest.cpp
   ExprTest.cpp
   ExprToSubfieldFilterTest.cpp
   EvalCtxTest.cpp

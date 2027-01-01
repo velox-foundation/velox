@@ -34,10 +34,11 @@ struct MaterializedOutputBatchConfig {
 };
 
 /// Owns materialized output buffers for all tasks using one exchange transport.
-/// A broadcast writes one partition, 0, which every consumer reads; see
-/// numPartitions().
+/// A broadcast or an arbitrary output writes one partition, 0. Every consumer
+/// of a broadcast reads all of it; the application divides an arbitrary
+/// output's partition among its consumers. See numPartitions().
 ///
-/// The manager keeps the output locations of a task that has ended until
+/// The manager keeps the committed output of a task that has ended until
 /// removeOutputs() or until the manager is destroyed. An application installs
 /// one manager per query, on its QueryCtx (see OutputTransportRegistry), and
 /// removes the outputs of a task once it no longer reads them, such as when it
@@ -54,37 +55,38 @@ class MaterializedOutputBufferManager final
   /// Returns the configured serialization batch size for a destination count.
   int64_t outputBatchSizeBytes(int32_t numDestinations) const;
 
-  /// Returns the number of partitions 'output' writes: 1 for a broadcast,
-  /// whose one copy every consumer reads, else the output's partition count.
+  /// Returns the number of partitions 'output' writes: 1 for a broadcast or an
+  /// arbitrary output, else the output's partition count.
   static int32_t numPartitions(const core::PartitionedOutputNode& output) {
-    return output.isBroadcast() ? 1 : output.numPartitions();
+    return output.isPartitioned() ? output.numPartitions() : 1;
   }
 
   /// Returns the partition of 'output' that consumer task 'consumer' reads: 0
-  /// for a broadcast, whose one copy every consumer reads, else 'consumer'.
+  /// for a broadcast or an arbitrary output, else 'consumer'.
   static int32_t consumerPartition(
       const core::PartitionedOutputNode& output,
       int32_t consumer) {
-    return output.isBroadcast() ? 0 : consumer;
+    return output.isPartitioned() ? consumer : 0;
   }
 
   /// Returns the task buffer used by its materialized output operators.
   std::shared_ptr<MaterializedOutputBuffer> buffer(
       const std::string& taskId) const;
 
-  /// Returns the committed output locations of 'taskId', by partition, once
-  /// its output has committed.  Returns std::nullopt before that, for a task
-  /// that ended without committing, and for a task this manager does not
-  /// know.  A partition with no rows has no location, so a committed task
-  /// with no rows returns an empty map.
-  std::optional<folly::F14FastMap<int32_t, std::string>> outputLocations(
-      const std::string& taskId) const;
+  /// Returns the committed output of 'taskId' once its output has committed.
+  /// Returns std::nullopt before that, for a task that ended without
+  /// committing, and for a task this manager does not know. A partition with
+  /// no rows has no entry, so a committed task with no rows returns an empty
+  /// map.
+  std::optional<
+      folly::F14FastMap<int32_t, MaterializedOutputBuffer::PartitionOutput>>
+  committedOutput(const std::string& taskId) const;
 
-  /// Forgets the output locations of 'taskId', whose output the application
-  /// no longer reads.  outputLocations() returns std::nullopt for it after
-  /// that.  May be called before the manager removes the task, which can
-  /// happen after the task completes: the manager then forgets the locations
-  /// as it removes the task.
+  /// Forgets the committed output of 'taskId', whose output the application
+  /// no longer reads. committedOutput() returns std::nullopt for it after
+  /// that. May be called before the manager removes the task, which can
+  /// happen after the task completes: the manager then forgets the output as
+  /// it removes the task.
   void removeOutputs(const std::string& taskId);
 
   /// Creates the Velox transport entry paired with this manager.
@@ -123,9 +125,8 @@ class MaterializedOutputBufferManager final
     std::shared_ptr<MaterializedOutputBuffer> buffer;
     std::shared_ptr<velox::memory::MemoryPool> sinkPool;
     int64_t maxBufferedBytes;
-    // Whether the output broadcasts: it writes one partition, which every
-    // consumer reads, for any number of consumers.
-    bool broadcast;
+    // The kind of the task's output.
+    core::PartitionedOutputNode::Kind kind;
     // Whether removeOutputs() was called before the task was removed, so that
     // removeTask() does not keep its locations.
     bool outputsRemoved{false};
@@ -136,11 +137,13 @@ class MaterializedOutputBufferManager final
   const int64_t maxBufferedBytes_;
   const MaterializedOutputBatchConfig outputBatchConfig_;
   std::unordered_map<std::string, TaskBuffer> buffers_;
-  // The committed output locations of each removed task whose outputs have
-  // not been removed; std::nullopt for a task removed without committing.
+  // The committed output of each removed task whose outputs have not been
+  // removed; std::nullopt for a task removed without committing.
   std::unordered_map<
       std::string,
-      std::optional<folly::F14FastMap<int32_t, std::string>>>
+      std::optional<folly::F14FastMap<
+          int32_t,
+          MaterializedOutputBuffer::PartitionOutput>>>
       completedOutputs_;
 };
 

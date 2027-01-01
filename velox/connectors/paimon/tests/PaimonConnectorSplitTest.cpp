@@ -145,6 +145,26 @@ TEST_F(PaimonConnectorSplitTest, fileWithoutFormatThrows) {
       "Paimon data file must have a format: data-001");
 }
 
+TEST_F(PaimonConnectorSplitTest, fileWithOneKeyThrows) {
+  for (const bool hasMinKey : {false, true}) {
+    SCOPED_TRACE(fmt::format("hasMinKey {}", hasMinKey));
+    PaimonDataFile file;
+    file.path = "data-001.orc";
+    file.fileFormat = FileFormat::ORC;
+    (hasMinKey ? file.minKey : file.maxKey) = "key";
+    VELOX_ASSERT_THROW(
+        std::make_shared<PaimonConnectorSplit>(
+            kConnectorId,
+            /*snapshotId=*/1,
+            PaimonTableType::kPrimaryKey,
+            std::vector<PaimonDataFile>{file},
+            PartitionKeys{},
+            /*tableBucketNumber=*/0),
+        "Paimon data file must have both or neither of minKey and maxKey: "
+        "data-001.orc");
+  }
+}
+
 TEST_F(PaimonConnectorSplitTest, notRawConvertibleWithDeleteRowCount) {
   PaimonDataFile file;
   file.path = "data-001.orc";
@@ -201,6 +221,7 @@ TEST_F(PaimonConnectorSplitTest, toStringOutput) {
 
   EXPECT_THAT(split->toString(), testing::HasSubstr("snapshot 42"));
   EXPECT_THAT(split->toString(), testing::HasSubstr("PRIMARY_KEY"));
+  EXPECT_THAT(split->toString(), testing::HasSubstr("isStreaming false"));
   EXPECT_THAT(split->toString(), testing::HasSubstr(kConnectorId));
   EXPECT_THAT(split->toString(), testing::HasSubstr("data-001.orc"));
   EXPECT_THAT(split->toString(), testing::HasSubstr("data-003.orc"));
@@ -242,10 +263,12 @@ TEST_F(PaimonConnectorSplitTest, builder) {
           .partitionKey("dt", "2024-01-01")
           .partitionKey("country", std::nullopt)
           .tableBucketNumber(3)
+          .isStreaming(true)
           .build();
 
   EXPECT_EQ(split->snapshotId(), 5);
   EXPECT_TRUE(split->rawConvertible());
+  EXPECT_TRUE(split->isStreaming());
 
   ASSERT_EQ(split->dataFiles().size(), 2);
   EXPECT_EQ(split->dataFiles()[0].path, "s3://bucket/data-001.parquet");
@@ -271,6 +294,7 @@ TEST_F(PaimonConnectorSplitTest, builderDefaults) {
   EXPECT_EQ(split->dataFiles()[0].fileFormat, FileFormat::NIMBLE);
   EXPECT_EQ(split->tableBucketNumber(), std::nullopt);
   EXPECT_TRUE(split->partitionKeys().empty());
+  EXPECT_FALSE(split->isStreaming());
 }
 
 TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
@@ -282,6 +306,9 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   meta.level = 2;
   meta.minSequenceNumber = 10;
   meta.maxSequenceNumber = 20;
+  // BinaryRows hold any bytes.
+  meta.minKey = std::string("\x00\x00\x00\x01\x00\xff", 6);
+  meta.maxKey = std::string("\x00\x00\x00\x01\x80\x7f", 6);
   meta.deleteRowCount = 5;
   meta.creationTimeMs = 1700000000;
   meta.source = PaimonDataFile::Source::kCompact;
@@ -298,7 +325,8 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
       files,
       partitionKeys,
       /*tableBucketNumber=*/7,
-      /*rawConvertible=*/false);
+      /*rawConvertible=*/false,
+      /*isStreaming=*/true);
 
   auto serialized = original->serialize();
   auto deserialized = PaimonConnectorSplit::create(serialized);
@@ -308,6 +336,7 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   EXPECT_EQ(deserialized->tableType(), PaimonTableType::kPrimaryKey);
   EXPECT_EQ(serialized.count("fileFormat"), 0);
   EXPECT_FALSE(deserialized->rawConvertible());
+  EXPECT_TRUE(deserialized->isStreaming());
   EXPECT_EQ(deserialized->tableBucketNumber(), 7);
 
   ASSERT_EQ(deserialized->dataFiles().size(), 1);
@@ -319,6 +348,8 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   EXPECT_EQ(file.level, 2);
   EXPECT_EQ(file.minSequenceNumber, 10);
   EXPECT_EQ(file.maxSequenceNumber, 20);
+  EXPECT_EQ(file.minKey, meta.minKey);
+  EXPECT_EQ(file.maxKey, meta.maxKey);
   EXPECT_EQ(file.deleteRowCount, 5);
   EXPECT_EQ(file.creationTimeMs, 1700000000);
   EXPECT_EQ(file.source, PaimonDataFile::Source::kCompact);
@@ -337,6 +368,10 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   ASSERT_EQ(deserialized->dataFiles().size(), 1);
   EXPECT_EQ(deserialized->dataFiles()[0].path, "s3://bucket/data-001.parquet");
   EXPECT_EQ(deserialized->dataFiles()[0].size, 4096);
+
+  // Splits serialized before the flag existed are batch splits.
+  serialized.erase("isStreaming");
+  EXPECT_FALSE(PaimonConnectorSplit::create(serialized)->isStreaming());
 }
 
 TEST_F(PaimonConnectorSplitTest, paimonTableTypeStringAndParse) {

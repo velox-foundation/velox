@@ -48,6 +48,11 @@ namespace facebook::velox::connector::paimon {
 // rawConvertible indicates that the planner-selected files can be read
 // without logical merging. It does not imply support for every file feature:
 // deletion vectors and changelog files require their own read semantics.
+//
+// isStreaming marks the splits of a streaming scan, whose files hold the rows
+// of the changes that the scan reads. A read returns all of them, without
+// merging the rows of a key or dropping DELETE and UPDATE_BEFORE rows, and the
+// rowkind column tells their kinds. Only streaming splits hold changelog files.
 
 enum class PaimonTableType {
   kAppendOnly,
@@ -96,6 +101,8 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
   /// @param tableBucketNumber Optional bucket identifier for this split.
   /// @param rawConvertible Planner-provided flag indicating that this split
   ///        can be read directly without logical merging.
+  /// @param isStreaming Whether a streaming scan planned this split, whose rows
+  ///        a read returns unmerged, as Paimon Java's MergeFileSplitRead does.
   PaimonConnectorSplit(
       const std::string& connectorId,
       int64_t snapshotId,
@@ -103,7 +110,8 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
       const std::vector<PaimonDataFile>& dataFiles,
       std::unordered_map<std::string, std::optional<std::string>> partitionKeys,
       std::optional<int32_t> tableBucketNumber,
-      bool rawConvertible = true);
+      bool rawConvertible = true,
+      bool isStreaming = false);
 
   int64_t snapshotId() const {
     return snapshotId_;
@@ -130,6 +138,10 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
     return rawConvertible_;
   }
 
+  bool isStreaming() const {
+    return isStreaming_;
+  }
+
   std::string toString() const override;
 
   folly::dynamic serialize() const override;
@@ -147,6 +159,7 @@ class PaimonConnectorSplit : public connector::ConnectorSplit {
       partitionKeys_;
   const std::optional<int32_t> tableBucketNumber_;
   const bool rawConvertible_;
+  const bool isStreaming_;
 };
 
 /// Builder for PaimonConnectorSplit construction.
@@ -174,6 +187,8 @@ class PaimonConnectorSplitBuilder {
 
   PaimonConnectorSplitBuilder& rawConvertible(bool value);
 
+  PaimonConnectorSplitBuilder& isStreaming(bool value);
+
   std::shared_ptr<PaimonConnectorSplit> build();
 
  private:
@@ -184,6 +199,7 @@ class PaimonConnectorSplitBuilder {
   std::unordered_map<std::string, std::optional<std::string>> partitionKeys_;
   std::optional<int32_t> tableBucketNumber_;
   bool rawConvertible_{true};
+  bool isStreaming_{false};
 };
 
 } // namespace facebook::velox::connector::paimon

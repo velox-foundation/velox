@@ -229,14 +229,16 @@ auto encodingTypeDispatchNonString(Encoding& encoding, F&& f) {
     case EncodingType::BlockBitPackingV2:
       return f(static_cast<BlockBitPackingV2Encoding<T>&>(encoding));
     case EncodingType::PFOR:
-      if constexpr (isIntegralType<T>()) {
+      // Encoded on the physical type, as EncodingFactory::encode() allows.
+      if constexpr (isIntegralType<typename TypeTraits<T>::physicalType>()) {
         return f(static_cast<PFOREncoding<T>&>(encoding));
       }
       NIMBLE_UNREACHABLE(
           "PFOR encoding only supports integral data types, got {}.",
           encoding.dataType());
     case EncodingType::SimdForBitpack:
-      if constexpr (isIntegralType<T>()) {
+      // Encoded on the physical type, as EncodingFactory::encode() allows.
+      if constexpr (isIntegralType<typename TypeTraits<T>::physicalType>()) {
         return f(static_cast<SimdForBitpackEncoding<T>&>(encoding));
       }
       NIMBLE_UNREACHABLE(

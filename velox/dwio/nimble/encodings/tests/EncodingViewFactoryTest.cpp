@@ -319,6 +319,46 @@ TEST_P(EncodingViewFactoryTest, sumsIntegerValues) {
   }
 }
 
+// Strings are the values that descend, in the levels of a trie index.
+TEST_P(EncodingViewFactoryTest, lowerBoundSearchesStrings) {
+  // Three sorted runs, with repeats and prefixes. The runs are not in order
+  // together. The strings are long and repeat a byte, as FSST falls back to
+  // Trivial unless it takes less.
+  const std::string prefix(100, 'p');
+  std::vector<std::string> strings{""};
+  for (const auto* suffix :
+       {"",
+        "a",
+        "a",
+        "a key",
+        "z",
+        "a",
+        "a",
+        "a",
+        "",
+        "a",
+        "a key",
+        "a keys"}) {
+    strings.push_back(prefix + suffix);
+  }
+  nimble::Vector<std::string_view> values{pool_.get()};
+  values.reserve(strings.size());
+  for (const auto& string : strings) {
+    values.push_back(string);
+  }
+  std::vector<LowerBoundRange> ranges{{0, 6}, {6, 9}, {9, 13}};
+  addSubRanges(ranges.size(), ranges);
+  expectLowerBounds<nimble::TrivialEncoding<std::string_view>>(values, ranges);
+  expectLowerBounds<nimble::DictionaryEncoding<std::string_view>>(
+      values, ranges);
+  expectLowerBounds<nimble::MainlyConstantEncoding<std::string_view>>(
+      values, ranges);
+  expectLowerBounds<nimble::RLEEncoding<std::string_view>>(values, ranges);
+  expectLowerBounds<nimble::FsstEncoding>(values, ranges);
+  expectLowerBounds<nimble::ConstantEncoding<std::string_view>>(
+      makeVector<std::string_view>({"key", "key", "key"}), {{0, 3}, {1, 2}});
+}
+
 TEST_P(EncodingViewFactoryTest, rejectsNonBoolStreamAsBoolView) {
   nimble::Vector<int32_t> values{pool_.get()};
   for (int32_t row = 0; row < 10; ++row) {
@@ -1080,7 +1120,7 @@ TEST_P(EncodingViewFactoryTest, rejectsSubIntSplitWithTooManySections) {
   const nimble::Encoding::Options options{
       .cacheEncodingView = cacheEncodingView()};
   // Each section holds at least one bit, so an Int32 encoding has at most 32.
-  // The payload holds the section count, then the reserved section-order byte.
+  // The payload holds the section count, then the flags.
   const std::string payload{static_cast<char>(40), '\0'};
   NIMBLE_ASSERT_FILE_THROW(
       nimble::createEncodingView(
@@ -1092,6 +1132,23 @@ TEST_P(EncodingViewFactoryTest, rejectsSubIntSplitWithTooManySections) {
           pool_.get(),
           options),
       "SubIntSplit section count exceeds the bit width of its data type.");
+}
+
+TEST_P(EncodingViewFactoryTest, rejectsSubIntSplitWithUnknownFlags) {
+  const nimble::Encoding::Options options{
+      .cacheEncodingView = cacheEncodingView()};
+  // The payload holds the section count, then the flags.
+  const std::string payload{'\1', static_cast<char>(0x80)};
+  NIMBLE_ASSERT_FILE_THROW(
+      nimble::createEncodingView(
+          withPrefix(
+              nimble::EncodingType::SubIntSplit,
+              nimble::DataType::Int32,
+              1,
+              payload),
+          pool_.get(),
+          options),
+      "SubIntSplit stream has unsupported flags.");
 }
 
 TEST_P(EncodingViewFactoryTest, rejectsNestedEncodingsPastTheEnd) {

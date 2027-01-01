@@ -172,12 +172,15 @@ std::string MapColumnStatistics::toString() const {
 void DecodingStats::merge(const DecodingStats& other) {
   decompressCPUTimeNanos.merge(other.decompressCPUTimeNanos);
   decodeCPUTimeNanos.merge(other.decodeCPUTimeNanos);
+  inputCopyBytes.merge(other.inputCopyBytes);
 }
 
 void DecodingStats::toRuntimeMetrics(
     std::string_view prefix,
     std::unordered_map<std::string, RuntimeMetric>& result) const {
-  const auto addCounter = [&](std::string_view name, const auto& counter) {
+  const auto addCounter = [&](std::string_view name,
+                              const auto& counter,
+                              RuntimeCounter::Unit unit) {
     if (counter.count() == 0) {
       return;
     }
@@ -188,11 +191,16 @@ void DecodingStats::toRuntimeMetrics(
             counter.count(),
             saturateCast(counter.min()),
             saturateCast(counter.max()),
-            RuntimeCounter::Unit::kNanos},
+            unit},
         result);
   };
-  addCounter("decompressCPUTimeNanos", decompressCPUTimeNanos);
-  addCounter("decodeCPUTimeNanos", decodeCPUTimeNanos);
+  addCounter(
+      "decompressCPUTimeNanos",
+      decompressCPUTimeNanos,
+      RuntimeCounter::Unit::kNanos);
+  addCounter(
+      "decodeCPUTimeNanos", decodeCPUTimeNanos, RuntimeCounter::Unit::kNanos);
+  addCounter("inputCopyBytes", inputCopyBytes, RuntimeCounter::Unit::kBytes);
 }
 
 void ColumnRuntimeStats::accumulateStat(
@@ -287,6 +295,36 @@ void RuntimeStats::mergeFrom(const SplitStats& split) {
     auto it =
         columnStats[nodeId].try_emplace(split.format, stats.typeKind).first;
     it->second.mergeFrom(stats);
+  }
+}
+
+void RuntimeStats::mergeFrom(const RuntimeStats& other) {
+  skippedSplits += other.skippedSplits;
+  processedSplits += other.processedSplits;
+  skippedSplitBytes += other.skippedSplitBytes;
+  skippedStrides += other.skippedStrides;
+  processedStrides += other.processedStrides;
+  chunkSkippedRows += other.chunkSkippedRows;
+  processedRows += other.processedRows;
+  footerBufferOverread += other.footerBufferOverread;
+  footerBufferUnderread += other.footerBufferUnderread;
+  footerCacheHit += other.footerCacheHit;
+  numStripes += other.numStripes;
+  unitLoaderStats.merge(other.unitLoaderStats);
+  for (const auto& [format, metrics] : other.formatSpecificStats) {
+    auto& target = formatSpecificStats[format];
+    for (const auto& [name, metric] : metrics) {
+      auto [it, inserted] = target.emplace(name, metric);
+      if (!inserted) {
+        it->second.merge(metric);
+      }
+    }
+  }
+  for (const auto& [nodeId, statsByFormat] : other.columnStats) {
+    auto& target = columnStats[nodeId];
+    for (const auto& [format, stats] : statsByFormat) {
+      target.try_emplace(format, stats.typeKind).first->second.mergeFrom(stats);
+    }
   }
 }
 

@@ -178,8 +178,11 @@ class TabletReader {
     /// Whether to load the cluster index during initialization. Default false.
     bool loadClusterIndex{false};
 
-    /// Cluster index implementation to load.
-    std::string clusterIndexName{index::kClusterIndexName};
+    /// Name of the cluster index to load. Empty loads the file's cluster index,
+    /// whatever its name, and a set name loads only the index of that name. A
+    /// file has at most one cluster index. Loading an index that this process
+    /// has no factory for throws.
+    std::string clusterIndexName;
 
     /// Whether to eagerly preload all per-partition metadata and decode all
     /// per-partition key streams during ClusterIndex construction. Only
@@ -307,6 +310,9 @@ class TabletReader {
   std::optional<MetadataSection> stripesMetadata() const;
 
   std::vector<MetadataSection> stripeGroupsMetadata() const;
+
+  /// Returns the index of the stripe group that holds stripe 'stripeIndex'.
+  uint32_t stripeGroupIndex(uint32_t stripeIndex) const;
 
   const std::unordered_map<std::string, MetadataSection>& optionalSections()
       const {
@@ -630,8 +636,6 @@ class TabletReader {
 
   // Stripe groups.
   //
-  uint32_t stripeGroupIndex(uint32_t stripeIndex) const;
-
   std::shared_ptr<StripeGroup> stripeGroup(uint32_t stripeGroupIndex) const;
 
   // Returns the metadata of each stripe of stripe group 'stripeGroupIndex',
@@ -648,11 +652,10 @@ class TabletReader {
   // Parses the shared index section and caches its runtime descriptors.
   void initIndexDescriptors();
 
-  // Finds the unique descriptor matching the family and name.
-  // Returns nullptr when no descriptor matches.
-  const index::IndexDescriptor* findIndexDescriptor(
-      index::IndexFamily family,
-      std::string_view indexName) const;
+  // Returns the descriptor of the cluster index to load: the file's cluster
+  // index, or null if the file has none or 'clusterIndexName_' is set and names
+  // another index.
+  const index::IndexDescriptor* findClusterIndexDescriptor() const;
 
   void initClusterIndex();
 

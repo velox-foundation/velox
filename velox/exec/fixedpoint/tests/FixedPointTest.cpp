@@ -219,18 +219,27 @@ class MaterializedExchanges {
     return owned.exchange->outputOptions();
   }
 
-  // Returns the splits of 'partition' of the exchange at 'directory', which
-  // the first call finishes with 'commits'.
-  std::vector<std::string> finish(
+  // Returns the splits that read 'partition' of 'commits', commits to the
+  // exchange at 'directory', which the first call finishes.
+  std::vector<std::string> makeSplits(
       const std::string& directory,
-      const std::vector<CommittedExchangeOutput>& commits,
+      const std::vector<folly::F14FastMap<
+          int32_t,
+          MaterializedOutputBuffer::PartitionOutput>>& commits,
       int32_t partition) {
     auto locked = exchanges_.wlock();
     auto& owned = locked->at(directory);
-    if (!owned.splits) {
-      owned.splits = owned.exchange->finish(commits);
+    if (!owned.finished) {
+      owned.exchange->finish();
+      owned.finished = true;
     }
-    return owned.splits->at(partition);
+    std::vector<std::string> records;
+    for (const auto& commit : commits) {
+      if (const auto it = commit.find(partition); it != commit.end()) {
+        records.push_back(it->second.location);
+      }
+    }
+    return owned.exchange->makeSplits(partition, records);
   }
 
   // Where a stage of a step writes: the directory of its exchange, and the
@@ -265,11 +274,13 @@ class MaterializedExchanges {
       std::vector<std::string> taskIds,
       int32_t partition,
       folly::CancellationToken cancel) {
-    std::vector<CommittedExchangeOutput> commits;
+    std::vector<
+        folly::F14FastMap<int32_t, MaterializedOutputBuffer::PartitionOutput>>
+        commits;
     for (const auto& taskId : taskIds) {
       while (true) {
-        if (auto locations = outputs->outputLocations(taskId)) {
-          commits.push_back({std::move(*locations)});
+        if (auto output = outputs->committedOutput(taskId)) {
+          commits.push_back(std::move(*output));
           break;
         }
         VELOX_CHECK(
@@ -280,17 +291,17 @@ class MaterializedExchanges {
       }
     }
     FixedPointOptions::InputSplits splits;
-    for (const auto& split : finish(directory, commits, partition)) {
+    for (const auto& split : makeSplits(directory, commits, partition)) {
       splits.push_back(std::make_shared<exec::RemoteConnectorSplit>(split));
     }
     co_return splits;
   }
 
  private:
-  // An exchange and, once it is finished, the splits of each partition.
+  // An exchange and whether it is finished.
   struct Owned {
     std::unique_ptr<FileExchange> exchange;
-    std::optional<std::vector<std::vector<std::string>>> splits;
+    bool finished{false};
   };
 
   // The exchanges, by directory.
@@ -409,13 +420,12 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     if (auto error = task->error()) {
       std::rethrow_exception(error);
     }
-    auto locations = materializedOutputs_->outputLocations(task->taskId());
-    VELOX_CHECK(
-        locations.has_value(), "Task did not commit: {}", task->taskId());
+    auto output = materializedOutputs_->committedOutput(task->taskId());
+    VELOX_CHECK(output.has_value(), "Task did not commit: {}", task->taskId());
     std::vector<exec::Split> splits;
-    for (const auto& split : materializedExchanges_->finish(
+    for (const auto& split : materializedExchanges_->makeSplits(
              outputDirectories_.at(task->planFragment().outputTransportOptions),
-             {{std::move(*locations)}},
+             {std::move(*output)},
              partition)) {
       splits.emplace_back(std::make_shared<exec::RemoteConnectorSplit>(split));
     }
@@ -2109,7 +2119,7 @@ TEST_P(FixedPointTest, shuffleByKey) {
   if (materializedOutputs_ != nullptr) {
     for (const auto& [iteration, taskIds] : *producers.rlock()) {
       for (const auto& taskId : taskIds) {
-        EXPECT_FALSE(materializedOutputs_->outputLocations(taskId).has_value())
+        EXPECT_FALSE(materializedOutputs_->committedOutput(taskId).has_value())
             << "Iteration " << iteration << ", task " << taskId;
       }
     }

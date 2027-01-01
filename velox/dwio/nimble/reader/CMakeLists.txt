@@ -26,6 +26,7 @@ target_link_libraries(
   nimble_velox_reader_factory
   nimble_velox_selective
   nimble_batch_reader
+  nimble_common
   nimble_encodings
   nimble_tablet_reader
   nimble_velox_common
@@ -61,7 +62,7 @@ target_link_libraries(
   nimble_velox_schema
   nimble_velox_schema_serialization
   nimble_velox_schema_fb
-  nimble_velox_metadata_fb
+  nimble_velox_metadata_serialization
   nimble_velox_field_reader
   nimble_tablet_reader
   nimble_common

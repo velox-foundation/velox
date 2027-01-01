@@ -25,6 +25,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/IntDecoder.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/TypeWithId.h"
 #include "velox/dwio/common/exception/Exception.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
@@ -2022,7 +2023,8 @@ std::unique_ptr<DwrfReader> getDwrfReader(
   writer.close();
 
   std::string data(sinkPtr->data(), sinkPtr->size());
-  dwio::common::ReaderOptions readerOpts{&leafPool, nullptr};
+  dwio::common::ReaderOptions readerOpts{
+      &leafPool, std::make_shared<common::ScanSpec>("root")};
   readerOpts.setDataIoStats(std::move(dataIoStats));
   readerOpts.setMetadataIoStats(std::move(metadataIoStats));
   return std::make_unique<DwrfReader>(

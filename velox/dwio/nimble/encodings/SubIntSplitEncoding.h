@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -351,17 +352,29 @@ void SubIntSplitEncoding<T>::readWithVisitor(
   constexpr bool kIsFluidCast = sizeof(OutputType) >= sizeof(physicalType) &&
       std::is_integral_v<OutputType> && std::is_integral_v<physicalType>;
 
-  // Fast path: bulk-decode for integral 4/8-byte physical types with a
-  // compatible (at-least-as-wide integral) output type.
-  // Float/double fall through here (kIsFluidCast is false for them) and use the
-  // slow path, which applies castFromPhysicalType. At runtime, visitors other
-  // than bulkFastPathByDefault need scanFastPath, and the useFastPath check
-  // additionally requires a deterministic filter, AVX2, and the bulk path
-  // being enabled with null+filter/hook compatibility.
+  // Integral 4/8-byte physical types can bulk-decode into an at-least-as-wide
+  // integral output. Visitors that do not opt in need scanFastPath; useFastPath
+  // checks AVX2 and filter, null, and hook compatibility.
   if constexpr (kIsSuitableWidth && kIsFluidCast) {
     auto* nulls = visitor.reader().rawNullsInReadRange();
     if ((detail::bulkFastPathByDefault<V>() || params.scanFastPath) &&
         velox::dwio::common::useFastPath(visitor, nulls)) {
+      detail::readWithVisitorFast(*this, visitor, params, nulls);
+      return;
+    }
+  }
+
+  // Float/double reading into the same type: the decoded bit patterns are the
+  // output values, under the same conditions ALPEncoding uses for its bulk
+  // path.
+  if constexpr (
+      std::is_floating_point_v<T> && std::is_same_v<OutputType, T> &&
+      V::dense && V::kHasBulkPath &&
+      std::is_same_v<
+          typename V::Extract,
+          velox::dwio::common::ExtractToReader>) {
+    auto* nulls = visitor.reader().rawNullsInReadRange();
+    if (velox::dwio::common::useFastPath(visitor, nulls)) {
       detail::readWithVisitorFast(*this, visitor, params, nulls);
       return;
     }
@@ -443,8 +456,12 @@ void SubIntSplitEncoding<T>::bulkScan(
     decodeBuf_.resize(spanLength);
     materialize(spanLength, decodeBuf_.data());
     for (vector_size_t i = 0; i < numSelected; ++i) {
-      values[i] = static_cast<OutputType>(
-          decodeBuf_[selectedRows[i] - selectedRows[0]]);
+      const physicalType value = decodeBuf_[selectedRows[i] - selectedRows[0]];
+      if constexpr (std::is_floating_point_v<OutputType>) {
+        values[i] = std::bit_cast<OutputType>(value);
+      } else {
+        values[i] = static_cast<OutputType>(value);
+      }
     }
   }
 

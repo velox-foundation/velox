@@ -55,6 +55,51 @@ class Xxh3_64Checksum : public Checksum {
     return narrow(getChecksum64(reset));
   }
 
+  // Adds the 8 accumulators, which every 64-byte stripe of input updates, and
+  // the number of bytes folded into them. XXH3 folds input in whole stripes
+  // and buffers the rest, at most 256 bytes, so the length is a multiple of
+  // 64. folly::dynamic holds integers as int64_t, so each accumulator keeps
+  // its 64 bits as an int64.
+  folly::dynamic serialize() const override {
+    folly::dynamic obj = Checksum::serialize();
+    folly::dynamic accumulators = folly::dynamic::array;
+    for (const uint64_t accumulator : state_->acc) {
+      accumulators.push_back(static_cast<int64_t>(accumulator));
+    }
+    obj["accumulators"] = std::move(accumulators);
+    obj["length"] =
+        static_cast<int64_t>(state_->totalLen - state_->bufferedSize);
+    return obj;
+  }
+
+  // Returns a checksum that continues from 'obj', which serialize() returned,
+  // with an empty buffer. The digest takes its last 64 bytes from the buffer,
+  // so it needs at least 64 bytes fed afterwards.
+  static std::unique_ptr<Checksum> create(const folly::dynamic& obj) {
+    NIMBLE_CHECK_EQ(
+        obj["type"].asString(),
+        toString(ChecksumType::XXH3_64),
+        "Serialized checksum of another type.");
+    const auto& accumulators = obj["accumulators"];
+    NIMBLE_CHECK_FILE_EQ(
+        accumulators.size(),
+        XXH_ACC_NB,
+        "Serialized checksum has the wrong number of accumulators.");
+    auto checksum = std::make_unique<Xxh3_64Checksum>();
+    auto* const state = checksum->state_;
+    for (size_t i = 0; i < XXH_ACC_NB; ++i) {
+      state->acc[i] = static_cast<uint64_t>(accumulators[i].getInt());
+    }
+    const auto length = static_cast<uint64_t>(obj["length"].getInt());
+    state->totalLen = length;
+
+    // The stripe's position in its block picks the secret for the next stripe
+    // and when the accumulators are next scrambled.
+    state->nbStripesSoFar =
+        (length / XXH_STRIPE_LEN) % state->nbStripesPerBlock;
+    return checksum;
+  }
+
   uint64_t computeChecksum64(std::string_view data) override {
     // The one-shot entry point skips the streaming state machine entirely and
     // reaches XXH3's specialized small-input paths. Reset so accumulated state
@@ -85,12 +130,36 @@ class Xxh3_64Checksum : public Checksum {
 };
 } // namespace
 
+folly::dynamic Checksum::serialize() const {
+  folly::dynamic obj = folly::dynamic::object;
+  obj["type"] = toString(getType());
+  return obj;
+}
+
 std::unique_ptr<Checksum> ChecksumFactory::create(ChecksumType type) {
   switch (type) {
     case ChecksumType::XXH3_64:
       return std::make_unique<Xxh3_64Checksum>();
     default:
-      NIMBLE_UNSUPPORTED("Unsupported checksum type: {}", toString(type));
+      NIMBLE_UNSUPPORTED("Unsupported checksum type: {}", type);
+  }
+}
+
+std::unique_ptr<Checksum> ChecksumFactory::deserialize(
+    const folly::dynamic& obj) {
+  // folly reports an object of the wrong shape, such as one that is not an
+  // object or lacks a field, with its own exceptions.
+  try {
+    NIMBLE_CHECK_FILE_EQ(
+        obj.count("type"), size_t{1}, "Serialized checksum has no type.");
+    if (obj["type"] == toString(ChecksumType::XXH3_64)) {
+      return Xxh3_64Checksum::create(obj);
+    }
+    NIMBLE_UNSUPPORTED("Unsupported checksum type: {}", obj["type"].asString());
+  } catch (const NimbleException&) {
+    throw;
+  } catch (const std::exception& error) {
+    NIMBLE_FILE_FAIL("Serialized checksum is malformed: {}", error.what());
   }
 }
 

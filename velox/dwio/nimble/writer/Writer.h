@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <string_view>
 
 #include "velox/buffer/BufferPool.h"
@@ -32,6 +33,7 @@
 #include "velox/dwio/nimble/writer/FieldWriter.h"
 #include "velox/dwio/nimble/writer/NimbleFileMetadata.h"
 #include "velox/dwio/nimble/writer/SharedDictionaryWriter.h"
+#include "velox/dwio/nimble/writer/StreamChunker.h"
 #include "velox/dwio/nimble/writer/WriterOptions.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/DecodedVector.h"
@@ -80,17 +82,20 @@ class Writer : public velox::dwio::common::Writer {
   /// bytes for the caller (or the sink) to discard.
   void abort() override;
 
-  /// Flushes the in-flight stripe, writes a footer and postscript plus a
-  /// `columnar.checkpoint` optional section, and closes the underlying file
-  /// without finalizing it. The storage object is left unsealed so that
-  /// resume() can append to it, and the writer rejects further writes.
+  /// Closes the file as close() does, with a `columnar.checkpoint` section
+  /// after the other sections, so that resume() can append to it. Then the
+  /// file is complete and readable. Its size is in
+  /// runtimeStats()[RuntimeStats::kWrittenBytes]. The writer rejects further
+  /// writes.
   ///
-  /// The result has a valid footer and remains structurally inspectable. It
-  /// may omit serving artifacts that require the complete file, such as the
-  /// finalized index and shared-dictionary catalogs. See
-  /// TabletReader::suspended().
+  /// Requires a backend that allows append after close(). Throws
+  /// NIMBLE_NOT_IMPLEMENTED before writing anything for features that cannot
+  /// cross a suspend yet: shared dictionaries, cluster, dense and vector
+  /// indexes, chunk statistics (including the chunk index) and column
+  /// statistics.
   ///
-  /// Not implemented yet.
+  /// NOTE: !!! This is under experimentation and please do not turn on in
+  /// production use case !!!
   void suspend();
 
   /// Reopens the suspended file at 'path' and rebuilds writer state from it,
@@ -365,6 +370,10 @@ class Writer : public velox::dwio::common::Writer {
   void writeColumnStats();
   // Writes the serialized Nimble schema section built from the writer context.
   void writeSchema();
+  // Writes the checkpoint section of a suspended file from the TabletWriter
+  // close callback, after the callback's other sections. Its data checksum
+  // state covers all but at most 256 bytes before the checkpoint.
+  void writeCheckpoint();
   // Writes the dictionary catalog and any file-scope alphabet payloads.
   // File-scope alphabet bytes go through writeDataFn so the catalog can point
   // at their final file offsets.
@@ -393,14 +402,81 @@ class Writer : public velox::dwio::common::Writer {
   // by sequential writes; parallel writes use one pool per concurrent encode
   // task because EncodingBufferPool is not thread-safe.
   std::unique_ptr<EncodingBufferPool> makeEncodingBufferPool() const;
-  uint32_t encodingConcurrency(uint32_t streamCount) const;
 
-  // Orders stream indices largest-first, so that parallel encode batches group
-  // comparably sized streams together. The streamCount overload orders the
-  // identity range [0, streamCount) without materializing it first.
+  // Returns whether encoding may dispatch work onto options.encodingExecutor.
+  bool canParallelEncode() const;
+
+  uint32_t encodingConcurrency(uint32_t workCount) const;
+
+  // Orders stream indices [0, streamCount) largest-first so parallel encode
+  // batches group comparably sized streams together.
   std::vector<uint32_t> encodeOrder(uint32_t streamCount) const;
-  std::vector<uint32_t> encodeOrder(
-      std::span<const uint32_t> streamIndices) const;
+
+  // Per-call encoding plan for writeChunks(). Large eligible streams are
+  // pre-sliced into disjoint chunk views so chunks can encode concurrently;
+  // all other streams become whole-stream tasks.
+  struct ChunkEncodingPlan {
+    struct SplitStream {
+      uint32_t streamIndex{0};
+      uint64_t initialMemoryUsed{0};
+      size_t chunkSlotOffset{0};
+      std::unique_ptr<StreamChunker> chunker;
+      std::vector<StreamDataView> chunkViews;
+    };
+
+    struct Task {
+      // Non-null when encoding one pre-sliced chunk; null for a whole-stream
+      // encode via encodeStreamChunk().
+      const SplitStream* splitStream{nullptr};
+
+      // Stream index in context_->streams() for whole-stream tasks
+      // (splitStream == nullptr). Split chunk tasks use
+      // splitStream->streamIndex instead.
+      uint32_t streamIndex{0};
+      uint32_t chunkIndex{0};
+      uint64_t estimatedSize{0};
+    };
+
+    // Deque preserves SplitStream address stability across emplace_back()
+    // for Task::splitStream pointers.
+    std::deque<SplitStream> splitStreams;
+    std::vector<Task> tasks;
+  };
+
+  // Builds the encoding plan for writeChunks(). When splitLargeStreams is
+  // true, eligible streams larger than maxChunkSize are pre-sliced into
+  // disjoint per-chunk tasks with pre-sized output slots so chunks can encode
+  // in parallel; all other streams become whole-stream tasks.
+  ChunkEncodingPlan prepareChunkEncodingPlan(
+      std::span<const uint32_t> streamIndices,
+      uint64_t minChunkSize,
+      uint64_t maxChunkSize,
+      bool ensureFullChunks,
+      bool lastChunk,
+      bool splitLargeStreams);
+
+  // Encodes one pre-sliced chunk or one whole stream from ChunkEncodingPlan
+  // using the caller's dedicated scratch/encoding buffer pools. Safe to invoke
+  // concurrently across distinct tasks from the same plan.
+  void encodeChunkEncodingTask(
+      const ChunkEncodingPlan::Task& task,
+      uint64_t minChunkSize,
+      uint64_t maxChunkSize,
+      bool ensureFullChunks,
+      bool lastChunk,
+      velox::BufferPool* encodingScratchBufferPool,
+      EncodingBufferPool* encodingBufferPool,
+      std::atomic_uint64_t& chunkBytes,
+      std::atomic_uint64_t& logicalBytes,
+      std::atomic_bool& writtenChunk);
+
+  // Finalizes chunk encoding after all tasks complete: compacts each split
+  // stream, accounts freed logical bytes, and flushes its encoded byte count to
+  // stats.
+  void finalizeChunkEncoding(
+      ChunkEncodingPlan& plan,
+      std::atomic_uint64_t& logicalBytes);
+
   void ensureEncodingScratchBufferPools(uint32_t poolCount);
   void ensureEncodingBufferPools(uint32_t poolCount);
   velox::BufferPool* encodingScratchBufferPool(uint32_t index = 0);
@@ -443,6 +519,9 @@ class Writer : public velox::dwio::common::Writer {
   std::unique_ptr<FieldWriter> rootWriter_;
   // Records null top-level rows that are preserved in the output streams.
   bool hasTopLevelNulls_{false};
+
+  // Set by suspend() so close() also writes the checkpoint section.
+  bool suspending_{false};
   std::unique_ptr<Buffer> encodingBuffer_;
 
   // Per-encode-task scratch vector buffer caches. They are retained across
@@ -470,5 +549,10 @@ class Writer : public velox::dwio::common::Writer {
 velox::RuntimeMetric runtimeStat(
     const folly::F14FastMap<std::string, velox::RuntimeMetric>& stats,
     std::string_view key);
+
+/// Returns whether a shared dictionary can hold values of 'type': integers and
+/// strings. Every other kind returns false, ARRAY, MAP and ROW included. A
+/// shared dictionary on an array or map column holds its innermost values.
+bool isSharedDictionaryLogicalType(const velox::Type& type);
 
 } // namespace facebook::nimble

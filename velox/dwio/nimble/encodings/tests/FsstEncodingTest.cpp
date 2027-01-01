@@ -117,6 +117,27 @@ class FsstEncodingTest : public ::testing::Test {
         {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
   }
 
+  // Encodes 'values' with FSST and 'symbolTableCache', checks that they read
+  // back, and returns the symbol table that the encoding stores.
+  std::string encodeWithSymbolTableCache(
+      const std::vector<std::string_view>& values,
+      FsstSymbolTableCache* symbolTableCache) {
+    Buffer buffer{*pool_};
+    const auto encoded = EncodingFactory::encode<std::string_view>(
+        createSelectionPolicy(),
+        values,
+        buffer,
+        {.fsstSymbolTableCache = symbolTableCache,
+         .fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+    auto encoding =
+        EncodingFactory().create(*pool_, encoded, createStringBufferFactory());
+    EXPECT_EQ(encoding->encodingType(), EncodingType::Fsst);
+    std::vector<std::string_view> decoded(values.size());
+    encoding->materialize(static_cast<uint32_t>(values.size()), decoded.data());
+    EXPECT_EQ(decoded, values);
+    return std::string{splitFsst(encoded).symbolTable};
+  }
+
   // The compression type of a serialized byte, without the decoded lengths
   // flag.
   static CompressionType compressionTypeOf(char serialized) {
@@ -1631,6 +1652,153 @@ TEST_F(FsstEncodingTest, rejectsCompressedDataLazily) {
   }
 }
 
+TEST_F(FsstEncodingTest, deferredDecodingValidatesRowsThatReadsDecode) {
+  const std::vector<std::string_view> values{
+      "common/fsst/blob/value/0000",
+      "common/fsst/blob/value/0001",
+      "common/fsst/blob/value/0002",
+  };
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  ASSERT_EQ(EncodingPrefix::encodingType(encoded), EncodingType::Fsst);
+  const auto sections = splitFsst(encoded);
+
+  for (const bool deferredDecoding : {false, true}) {
+    SCOPED_TRACE(fmt::format("deferredDecoding {}", deferredDecoding));
+    Encoding::Options options;
+    options.deferredDecoding = deferredDecoding;
+
+    // A read of rows 0 and 2 validates both rows. Only without deferred
+    // decoding does it also validate row 1, which it skips.
+    for (const size_t malformedRow : {0, 1, 2}) {
+      SCOPED_TRACE(fmt::format("malformedRow {}", malformedRow));
+      const auto malformed =
+          buildIncompleteEscapeEncoding(sections, malformedRow);
+      FsstEncoding encoding{
+          *pool_, malformed, createStringBufferFactory(), options};
+      StringReadWithVisitor visitor{{0, 2}};
+      ReadWithVisitorParams params{};
+      if (deferredDecoding && malformedRow == 1) {
+        encoding.readWithVisitor(visitor, params);
+        EXPECT_EQ(
+            visitor.values(),
+            (std::vector<std::string_view>{values[0], values[2]}));
+      } else {
+        NIMBLE_ASSERT_THROW(
+            encoding.readWithVisitor(visitor, params),
+            "FSST compressed string ends with an incomplete escape code.");
+      }
+    }
+
+    // Only without deferred decoding does skip() validate the rows it skips.
+    // The rows that a later read decodes are validated either way.
+    {
+      const auto malformed = buildIncompleteEscapeEncoding(sections, 0);
+      FsstEncoding encoding{
+          *pool_, malformed, createStringBufferFactory(), options};
+      if (deferredDecoding) {
+        encoding.skip(1);
+        std::vector<std::string_view> decoded(2);
+        encoding.materialize(2, decoded.data());
+        EXPECT_EQ(
+            decoded, (std::vector<std::string_view>{values[1], values[2]}));
+      } else {
+        NIMBLE_ASSERT_THROW(
+            encoding.skip(1),
+            "FSST compressed string ends with an incomplete escape code.");
+      }
+    }
+
+    // skip() checks that the skipped bytes are within the blob either way.
+    {
+      const auto oversized = buildOversizedLengthsEncoding(sections);
+      FsstEncoding encoding{
+          *pool_, oversized, createStringBufferFactory(), options};
+      NIMBLE_ASSERT_THROW(
+          encoding.skip(values.size()),
+          "FSST compressed length exceeds the remaining blob.");
+    }
+  }
+}
+
+// A corrupt length among the rows that a read skips moves the start of the
+// rows after them. The rows that the read takes are decoded from the same bytes
+// with and without deferred decoding, and the read stays within the blob.
+TEST_F(FsstEncodingTest, deferredDecodingReadsSameBytesAfterCorruptLength) {
+  const std::vector<std::string_view> values{
+      "common/fsst/blob/value/0000",
+      "common/fsst/blob/value/0001",
+      "common/fsst/blob/value/0002",
+      "common/fsst/blob/value/0003",
+      "common/fsst/blob/value/0004",
+      "common/fsst/blob/value/0005",
+  };
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  ASSERT_EQ(EncodingPrefix::encodingType(encoded), EncodingType::Fsst);
+  const auto sections = splitFsst(encoded);
+
+  // No byte of the blob is an escape code, so the escape check passes at any
+  // row end, and only the lengths say where each row starts.
+  ASSERT_EQ(
+      std::count(
+          sections.blob.begin(),
+          sections.blob.end(),
+          static_cast<char>(FSST_ESC)),
+      0);
+  const auto lengths = decodeLengths(sections.lengths);
+
+  // Row 1 takes the first byte of row 2, so rows 2 to 4 start one byte late.
+  // Row 5 gives up a byte, so the lengths still add up to the blob.
+  auto shiftedLengths = lengths;
+  ++shiftedLengths[1];
+  --shiftedLengths[5];
+  const auto shifted = rebuildFsst(
+      sections,
+      sections.symbolTable,
+      encodeTrivialChild<uint32_t>(shiftedLengths),
+      sections.blob);
+
+  // Row 2, which the read skips, claims more bytes than the blob holds.
+  auto oversizedLengths = lengths;
+  oversizedLengths[2] += static_cast<uint32_t>(sections.blob.size());
+  const auto oversized = rebuildFsst(
+      sections,
+      sections.symbolTable,
+      encodeTrivialChild<uint32_t>(oversizedLengths),
+      sections.blob);
+
+  std::vector<std::vector<std::string>> reads;
+  for (const bool deferredDecoding : {false, true}) {
+    SCOPED_TRACE(fmt::format("deferredDecoding {}", deferredDecoding));
+    Encoding::Options options;
+    options.deferredDecoding = deferredDecoding;
+    {
+      FsstEncoding encoding{
+          *pool_, shifted, createStringBufferFactory(), options};
+      StringReadWithVisitor visitor{{0, 3}};
+      ReadWithVisitorParams params{};
+      encoding.readWithVisitor(visitor, params);
+      reads.emplace_back(visitor.values().begin(), visitor.values().end());
+    }
+    {
+      FsstEncoding encoding{
+          *pool_, oversized, createStringBufferFactory(), options};
+      StringReadWithVisitor visitor{{0, 3}};
+      ReadWithVisitorParams params{};
+      NIMBLE_ASSERT_FILE_THROW(
+          encoding.readWithVisitor(visitor, params),
+          "FSST compressed length exceeds the remaining blob.");
+    }
+  }
+
+  // Row 3 is decoded from the moved bytes, the same way in both modes.
+  ASSERT_EQ(reads.size(), 2);
+  EXPECT_EQ(reads[0], reads[1]);
+  EXPECT_EQ(reads[1][0], values[0]);
+  EXPECT_NE(reads[1][1], values[3]);
+}
+
 TEST_F(FsstEncodingTest, rejectsCorruptDecodedLengths) {
   const auto storage = makePaths(20);
   const auto values = toViews(storage);
@@ -2249,6 +2417,172 @@ TEST_F(FsstEncodingTest, estimateAndEncodeHandleNullEmptyStringViews) {
   std::vector<std::string_view> decoded(values.size());
   encoding.materialize(encoding.rowCount(), decoded.data());
   EXPECT_EQ(decoded, values);
+}
+
+// Returns 'numPaths' paths with four-digit numbers drawn from a generator
+// seeded with 'seed'. Paths from different seeds differ but compress alike.
+std::vector<std::string> makeSeededPaths(uint32_t numPaths, uint32_t seed) {
+  std::mt19937 random{seed};
+  std::vector<std::string> paths;
+  paths.reserve(numPaths);
+  for (uint32_t i = 0; i < numPaths; ++i) {
+    const auto id = 1'000 + random() % 9'000;
+    paths.push_back(
+        fmt::format(
+            "fbcode/velox/dwio/nimble/encodings/dir{}/Module{}Test.cpp",
+            id % 17,
+            id));
+  }
+  return paths;
+}
+
+// Returns 'numQueries' SQL queries, which share no long substrings with the
+// paths above, with account numbers drawn like the paths' numbers.
+std::vector<std::string> makeSeededQueries(uint32_t numQueries, uint32_t seed) {
+  std::mt19937 random{seed};
+  std::vector<std::string> queries;
+  queries.reserve(numQueries);
+  for (uint32_t i = 0; i < numQueries; ++i) {
+    queries.push_back(
+        fmt::format(
+            "SELECT amount, currency FROM payments WHERE account = {}",
+            1'000 + random() % 9'000));
+  }
+  return queries;
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheReusesTableAcrossChunks) {
+  const auto firstPaths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto secondPaths = makeSeededPaths(1'000, /*seed=*/2);
+  const auto firstChunk = toViews(firstPaths);
+  const auto secondChunk = toViews(secondPaths);
+
+  // Without the cache, each chunk trains its own table. Were the two tables
+  // equal, the checks below would pass without any reuse.
+  const auto firstTable =
+      encodeWithSymbolTableCache(firstChunk, /*symbolTableCache=*/nullptr);
+  ASSERT_NE(
+      encodeWithSymbolTableCache(secondChunk, /*symbolTableCache=*/nullptr),
+      firstTable);
+
+  FsstSymbolTableCache cache;
+  EXPECT_EQ(encodeWithSymbolTableCache(firstChunk, &cache), firstTable);
+  EXPECT_EQ(encodeWithSymbolTableCache(secondChunk, &cache), firstTable);
+  EXPECT_EQ(cache.numReuses(), 1);
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheRetrainsWhenTableFitsWorse) {
+  const auto paths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto firstQueryStrings = makeSeededQueries(1'000, /*seed=*/1);
+  const auto secondQueryStrings = makeSeededQueries(1'000, /*seed=*/2);
+  const auto firstQueries = toViews(firstQueryStrings);
+  const auto secondQueries = toViews(secondQueryStrings);
+  const auto queryTable =
+      encodeWithSymbolTableCache(firstQueries, /*symbolTableCache=*/nullptr);
+
+  FsstSymbolTableCache cache;
+  ASSERT_NE(encodeWithSymbolTableCache(toViews(paths), &cache), queryTable);
+
+  // The path table compresses queries far worse than paths, so the queries
+  // train their own table.
+  EXPECT_EQ(encodeWithSymbolTableCache(firstQueries, &cache), queryTable);
+  EXPECT_EQ(cache.numReuses(), 0);
+
+  // The query table fits the next queries.
+  EXPECT_EQ(encodeWithSymbolTableCache(secondQueries, &cache), queryTable);
+  EXPECT_EQ(cache.numReuses(), 1);
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheRetrainsAfterMaxReuses) {
+  const auto firstPaths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto laterPaths = makeSeededPaths(1'000, /*seed=*/2);
+  const auto laterChunk = toViews(laterPaths);
+  const auto laterTable =
+      encodeWithSymbolTableCache(laterChunk, /*symbolTableCache=*/nullptr);
+
+  FsstSymbolTableCache cache;
+  const auto firstTable =
+      encodeWithSymbolTableCache(toViews(firstPaths), &cache);
+  ASSERT_NE(firstTable, laterTable);
+  for (uint32_t i = 0; i < FsstSymbolTableCache::kMaxReuses; ++i) {
+    ASSERT_EQ(encodeWithSymbolTableCache(laterChunk, &cache), firstTable);
+  }
+  EXPECT_EQ(cache.numReuses(), FsstSymbolTableCache::kMaxReuses);
+
+  // The first table has served its last reuse, though it still fits.
+  EXPECT_EQ(encodeWithSymbolTableCache(laterChunk, &cache), laterTable);
+  EXPECT_EQ(cache.numReuses(), 0);
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheKeepsTableForInputsWithoutBytes) {
+  const auto firstPaths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto laterPaths = makeSeededPaths(1'000, /*seed=*/2);
+  FsstSymbolTableCache cache;
+  const auto firstTable =
+      encodeWithSymbolTableCache(toViews(firstPaths), &cache);
+
+  // Empty strings give no bytes to measure the cached table on, nor to train a
+  // table that fits other inputs.
+  const std::vector<std::string_view> emptyStrings(16, "");
+  const Encoding::Options options{
+      .fsstSymbolTableCache = &cache,
+      .fsstCompressionTargetRatio = std::numeric_limits<double>::max()};
+  EXPECT_GT(
+      FsstEncoding::estimateSize(
+          emptyStrings,
+          Statistics<std::string_view>::create(emptyStrings),
+          options),
+      0);
+  Buffer buffer{*pool_};
+  EXPECT_FALSE(
+      EncodingFactory::encode<std::string_view>(
+          createSelectionPolicy(), emptyStrings, buffer, options)
+          .empty());
+  EXPECT_EQ(cache.numReuses(), 0);
+
+  EXPECT_EQ(
+      encodeWithSymbolTableCache(toViews(laterPaths), &cache), firstTable);
+  EXPECT_EQ(cache.numReuses(), 1);
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheRejectsInputsWithoutBytes) {
+  FsstSymbolTableCache cache;
+  NIMBLE_ASSERT_THROW(
+      cache.compress(
+          /*inputBytes=*/0,
+          [] { return FsstSymbolTableCache::EncoderPtr{}; },
+          [](fsst_encoder_t* /*encoder*/) { return uint64_t{0}; }),
+      "FSST symbol table cache needs an input with bytes.");
+  EXPECT_FALSE(cache.hasTable());
+}
+
+TEST_F(FsstEncodingTest, estimateSizeUsesSymbolTableCache) {
+  const auto firstPaths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto laterPaths = makeSeededPaths(1'000, /*seed=*/2);
+  const auto queries = makeSeededQueries(1'000, /*seed=*/1);
+  const auto laterChunk = toViews(laterPaths);
+  FsstSymbolTableCache cache;
+  const Encoding::Options options{.fsstSymbolTableCache = &cache};
+  const auto estimateSize = [&](const std::vector<std::string_view>& values) {
+    return FsstEncoding::estimateSize(
+        values, Statistics<std::string_view>::create(values), options);
+  };
+
+  // An empty cache keeps the table trained on the sample.
+  EXPECT_GT(estimateSize(toViews(firstPaths)), 0);
+  ASSERT_TRUE(cache.hasTable());
+  EXPECT_EQ(cache.numReuses(), 0);
+
+  // The table fits a chunk like the first, for both its estimate and its
+  // encoding.
+  EXPECT_GT(estimateSize(laterChunk), 0);
+  EXPECT_EQ(cache.numReuses(), 1);
+  encodeWithSymbolTableCache(laterChunk, &cache);
+  EXPECT_EQ(cache.numReuses(), 2);
+
+  // The path table fits no queries, so their sample trains a new table.
+  EXPECT_GT(estimateSize(toViews(queries)), 0);
+  EXPECT_EQ(cache.numReuses(), 0);
 }
 
 TEST_F(FsstEncodingTest, fsstCompressionTargetRatioFallsBackToTrivial) {

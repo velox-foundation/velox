@@ -16,6 +16,7 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/specialforms/DecimalRound.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
@@ -55,8 +56,10 @@ class DecimalCeilFloorTest : public SparkFunctionBaseTest {
       Mode mode,
       const VectorPtr& expected) {
     const auto call = createCall(input->type(), expected->type(), scale, mode);
-    VELOX_ASSERT_USER_THROW(
-        evaluate(call, makeRowVector({input})), "Decimal overflow");
+    VELOX_ASSERT_USER_THROW_CODE(
+        evaluate(call, makeRowVector({input})),
+        spark_error_code::kNumericValueOutOfRangeWithoutSuggestion,
+        "Decimal overflow");
     const auto tryCall = std::make_shared<core::CallTypedExpr>(
         call->type(), std::vector<core::TypedExprPtr>{call}, "try");
     testEncodings(tryCall, {input}, expected);

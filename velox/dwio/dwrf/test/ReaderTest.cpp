@@ -32,6 +32,7 @@
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/ParallelUnitLoader.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/dwio/dwrf/common/Common.h"
 #include "velox/dwio/dwrf/common/DwrfRuntimeStats.h"
@@ -111,6 +112,68 @@ groupSubfields(const std::vector<common::Subfield>& subfields) {
   return grouped;
 }
 
+std::string writeDwrfFile(
+    const std::vector<VectorPtr>& batches,
+    memory::MemoryPool* pool,
+    const std::shared_ptr<Config>& config = std::make_shared<Config>(),
+    std::function<std::unique_ptr<DWRFFlushPolicy>()> flushPolicy = nullptr) {
+  auto sink =
+      std::make_unique<MemorySink>(1 << 20, FileSink::Options{.pool = pool});
+  auto* sinkPtr = sink.get();
+  // The writer owns the sink and keeps it alive until we copy the data.
+  auto writer = E2EWriterTestUtil::writeData(
+      std::move(sink),
+      asRowType(batches.front()->type()),
+      batches,
+      config,
+      std::move(flushPolicy));
+  return std::string(sinkPtr->data(), sinkPtr->size());
+}
+
+std::unique_ptr<DwrfReader> openMemoryReader(
+    std::string data,
+    const dwio::common::ReaderOptions& options) {
+  return DwrfReader::create(
+      std::make_unique<BufferedInput>(
+          std::make_shared<InMemoryReadFile>(std::move(data)),
+          FileIoContext{.pool = &options.memoryPool()}),
+      options);
+}
+
+class ReaderTestBase : public testing::Test, public VectorTestBase {
+ protected:
+  static void SetUpTestCase() {
+    memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
+  }
+
+  dwio::common::ReaderOptions makeReaderOptions(
+      std::shared_ptr<common::ScanSpec> scanSpec) {
+    dwio::common::ReaderOptions options{pool(), std::move(scanSpec)};
+    options.setDataIoStats(dataIoStats_);
+    options.setMetadataIoStats(metadataIoStats_);
+    return options;
+  }
+
+  static std::unique_ptr<DwrfReader> openReader(
+      const std::string& path,
+      const dwio::common::ReaderOptions& options) {
+    return DwrfReader::create(
+        createFileBufferedInput(path, options.memoryPool()), options);
+  }
+
+  std::unique_ptr<DwrfReader> openReader(
+      const std::string& path,
+      const RowType& schema) {
+    return openReader(path, makeReaderOptions(ScanSpec::allFieldsRoot(schema)));
+  }
+
+ private:
+  std::shared_ptr<io::IoStatistics> dataIoStats_{
+      std::make_shared<io::IoStatistics>()};
+  std::shared_ptr<io::IoStatistics> metadataIoStats_{
+      std::make_shared<io::IoStatistics>()};
+};
+
 class TestReaderP
     : public testing::TestWithParam</* parallel decoding = */ bool>,
       public VectorTestBase {
@@ -134,18 +197,12 @@ class TestReaderP
 
  private:
   std::unique_ptr<folly::Executor> executor_;
-
- protected:
-  std::shared_ptr<io::IoStatistics> dataIoStats_{
-      std::make_shared<io::IoStatistics>()};
-  std::shared_ptr<io::IoStatistics> metadataIoStats_{
-      std::make_shared<io::IoStatistics>()};
 };
 
-class TestReader : public testing::Test, public VectorTestBase {
+class TestReader : public ReaderTestBase {
  protected:
   static void SetUpTestCase() {
-    memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
+    ReaderTestBase::SetUpTestCase();
     facebook::velox::common::testutil::TestValue::enable();
   }
 
@@ -160,10 +217,66 @@ class TestReader : public testing::Test, public VectorTestBase {
     return batches;
   }
 
-  std::shared_ptr<io::IoStatistics> dataIoStats_{
-      std::make_shared<io::IoStatistics>()};
-  std::shared_ptr<io::IoStatistics> metadataIoStats_{
-      std::make_shared<io::IoStatistics>()};
+  std::unique_ptr<DwrfReader> writeAndCreateReader(
+      const std::vector<VectorPtr>& batches,
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      const std::shared_ptr<Config>& config = std::make_shared<Config>(),
+      std::function<std::unique_ptr<DWRFFlushPolicy>()> flushPolicy =
+          E2EWriterTestUtil::simpleFlushPolicyFactory(true)) {
+    auto options = makeReaderOptions(scanSpec);
+    options.setFileFormat(FileFormat::DWRF);
+    return openMemoryReader(
+        writeDwrfFile(batches, pool(), config, std::move(flushPolicy)),
+        options);
+  }
+
+  void verifyFlatmapStructEncoding(
+      const std::string& path,
+      const std::vector<int32_t>& keysAsFields,
+      const std::vector<int32_t>& keysToSelect,
+      size_t batchSize = 1000);
+
+  RowVectorPtr readStructProjection(
+      const RowTypePtr& requestedType,
+      const RowTypePtr& projectedType,
+      const RowTypePtr& resultType);
+
+  uint64_t readBytes(
+      const std::string& data,
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      const TypePtr& resultType,
+      uint64_t batchSize) {
+    auto ioStats = std::make_shared<io::IoStatistics>();
+    // Read each stream separately so rawBytesRead measures stream-level I/O.
+    auto input = std::make_unique<BufferedInput>(
+        std::make_shared<InMemoryReadFile>(data),
+        FileIoContext{.pool = pool()},
+        MetricsLog::voidLog(),
+        ioStats.get(),
+        /*maxMergeDistance=*/0);
+    dwio::common::ReaderOptions options(pool(), scanSpec);
+    options.setDataIoStats(ioStats);
+    options.setMetadataIoStats(ioStats);
+    options.setFileFormat(FileFormat::DWRF);
+    // Preloading would bypass the stream-level reads for small files.
+    options.setFilePreloadThreshold(0);
+    auto reader = DwrfReader::create(std::move(input), options);
+    auto rowReader = reader->createRowReader();
+    auto result = BaseVector::create(resultType, 0, pool());
+    while (rowReader->next(batchSize, result) > 0) {
+    }
+    return ioStats->rawBytesRead();
+  }
+
+  struct FlatMapReaderWithKeyFilter {
+    std::unique_ptr<DwrfReader> reader;
+    std::unique_ptr<RowReader> rowReader;
+    VectorPtr batch;
+  };
+
+  FlatMapReaderWithKeyFilter createFlatMapReaderWithKeyFilter(
+      const std::vector<VectorPtr>& inputs,
+      std::shared_ptr<common::Filter> keyFilter);
 };
 
 TEST_F(TestReader, testWriterVersions) {
@@ -176,14 +289,17 @@ TEST_F(TestReader, testWriterVersions) {
 }
 
 TEST_F(TestReader, currentStripe) {
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMSmallFile(), readerOpts.memoryPool()),
-      readerOpts);
+  auto reader = openReader(
+      getFMSmallFile(),
+      makeReaderOptions(ScanSpec::allFieldsRoot(*getFlatmapSchema())));
   auto rowReader = reader->createRowReader();
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(getFlatmapSchema(), 0, pool());
   ASSERT_GT(rowReader->next(1000, batch), 0);
   EXPECT_LT(rowReader->currentStripe(), reader->getNumberOfStripes());
+}
+
+MapVector* readMapColumn(const VectorPtr& column) {
+  return column->loadedVector()->asChecked<MapVector>();
 }
 
 // This relies on schema and data inside of our fm_small and fm_large orc files,
@@ -192,8 +308,9 @@ void verifyFlatMapReading(
     DwrfRowReader* rowReader,
     const int32_t seeks[],
     const int32_t expectedBatchSize[],
-    const int32_t numBatches) {
-  VectorPtr batch;
+    const int32_t numBatches,
+    memory::MemoryPool* pool) {
+  auto batch = BaseVector::create(getFlatmapSchema(), 0, pool);
   int32_t batchId = 0;
   do {
     // for every read, it seek to the specified row
@@ -213,22 +330,25 @@ void verifyFlatMapReading(
     EXPECT_EQ(root->size(), expectedBatchSize[batchId++]);
 
     // try to read first map as map<int, list<float>>
-    auto map1 = root->childAt(1)->as<MapVector>();
+    auto map1 = readMapColumn(root->childAt(1));
     auto map1KeyInt = map1->mapKeys()->as<SimpleVector<int32_t>>();
     auto map1ValueList = map1->mapValues();
 
     // print all the map vector based on offsets
     EXPECT_EQ(map1KeyInt->size(), map1ValueList->size());
-    EXPECT_EQ(0, map1KeyInt->getNullCount().value());
+    EXPECT_EQ(
+        0, BaseVector::countNulls(map1KeyInt->nulls(), map1KeyInt->size()));
 
     // try to verify map2 as map<string, map<smallint, bigint>>
-    auto map2 = root->childAt(2)->as<MapVector>();
+    auto map2 = readMapColumn(root->childAt(2));
     auto map2Key = map2->mapKeys();
     FlatVectorPtr<StringView> map2KeyString =
         std::dynamic_pointer_cast<FlatVector<StringView>>(map2Key);
     auto map2ValueMap = map2->mapValues();
     EXPECT_EQ(map2KeyString->size(), map2ValueMap->size());
-    EXPECT_EQ(0, map2KeyString->getNullCount().value());
+    EXPECT_EQ(
+        0,
+        BaseVector::countNulls(map2KeyString->nulls(), map2KeyString->size()));
 
     // data - map2 always has string keys "key-1" and "key-nullable"
     // key-1 always has value map {1:1}
@@ -256,21 +376,23 @@ void verifyFlatMapReading(
     }
 
     // try to verify map3 as map<int, int>
-    auto map3 = root->childAt(3)->as<MapVector>();
+    auto map3 = readMapColumn(root->childAt(3));
     auto map3KeyInt = map3->mapKeys()->as<SimpleVector<int32_t>>();
     auto map3ValueInt = map3->mapValues()->as<SimpleVector<int32_t>>();
 
     EXPECT_EQ(map3KeyInt->size(), map3ValueInt->size());
-    EXPECT_EQ(0, map3KeyInt->getNullCount().value());
+    EXPECT_EQ(
+        0, BaseVector::countNulls(map3KeyInt->nulls(), map3KeyInt->size()));
 
     // try to verify map4 as
     // map<int,struct<field1:int,field2:float,field3:string>>
-    auto map4 = root->childAt(4)->as<MapVector>();
+    auto map4 = readMapColumn(root->childAt(4));
     auto map4KeyInt = map4->mapKeys()->as<SimpleVector<int32_t>>();
     auto map4ValueStruct = map4->mapValues();
 
     EXPECT_EQ(map4KeyInt->size(), map4ValueStruct->size());
-    EXPECT_EQ(0, map4KeyInt->getNullCount().value());
+    EXPECT_EQ(
+        0, BaseVector::countNulls(map4KeyInt->nulls(), map4KeyInt->size()));
 
     // data - map4 always has 9 keys [0-8]
     // each key maps the a internal struct with all fields the same value as key
@@ -291,34 +413,17 @@ void verifyFlatMapReading(
 //   memo varchar
 // }
 void verifyFlatMapReading(
-    memory::MemoryPool* pool,
-    const std::string& file,
+    DwrfReader& reader,
     const int32_t seeks[],
     const int32_t expectedBatchSize[],
-    const int32_t numBatches,
-    bool returnFlatVector,
-    const std::shared_ptr<io::IoStatistics>& dataIoStats,
-    const std::shared_ptr<io::IoStatistics>& metadataIoStats,
-    const std::vector<uint32_t>& expectedPrefetchRowSizes = {},
-    const std::vector<bool>& shouldTryPrefetch = {}) {
-  dwio::common::ReaderOptions readerOpts{pool, nullptr};
-  readerOpts.setDataIoStats(dataIoStats);
-  readerOpts.setMetadataIoStats(metadataIoStats);
-
-  /* If an extra sanity check is desired you can uncomment the 2 below lines and
-   * re-run */
-  // readerOpts.setFooterSpeculativeIoSize(257);
-  // readerOpts.setFilePreloadThreshold(0);
-
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.setReturnFlatVector(returnFlatVector);
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(getFlatmapSchema()));
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(file, readerOpts.memoryPool()), readerOpts);
-  auto rowReaderOwner = reader->createRowReader(rowReaderOpts);
-  auto rowReader = dynamic_cast<DwrfRowReader*>(rowReaderOwner.get());
-
-  verifyFlatMapReading(rowReader, seeks, expectedBatchSize, numBatches);
+    const int32_t numBatches) {
+  auto rowReader = reader.createDwrfRowReader();
+  verifyFlatMapReading(
+      rowReader.get(),
+      seeks,
+      expectedBatchSize,
+      numBatches,
+      &reader.testingReaderBase()->memoryPool());
 }
 
 /*
@@ -412,42 +517,25 @@ void verifyCachedIndexStreamReads(
   }
 }
 
-class TestFlatMapReader : public TestWithParam<bool>, public VectorTestBase {
- protected:
-  static void SetUpTestCase() {
-    memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
-  }
-
-  std::shared_ptr<io::IoStatistics> dataIoStats_{
-      std::make_shared<io::IoStatistics>()};
-  std::shared_ptr<io::IoStatistics> metadataIoStats_{
-      std::make_shared<io::IoStatistics>()};
-};
-
-TEST_P(TestFlatMapReader, testReadFlatMapEmptyMap) {
+TEST_F(TestReader, testReadFlatMapEmptyMap) {
   const std::string emptyFile(getExampleFilePath("empty_flatmap.orc"));
-  auto returnFlatVector = GetParam();
-
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.setReturnFlatVector(returnFlatVector);
   std::shared_ptr<const RowType> emptyFileType =
       std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse("struct<\
          id:int,\
      mapCol:map<int,int>,\
      ds:string>"));
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(emptyFileType));
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(emptyFile, readerOpts.memoryPool()), readerOpts);
-  auto rowReaderOwner = reader->createRowReader(rowReaderOpts);
-  auto rowReader = dynamic_cast<DwrfRowReader*>(rowReaderOwner.get());
-  VectorPtr batch;
+  auto scanSpec = ScanSpec::allFieldsRoot(*emptyFileType);
+  scanSpec->childByName("ds")->setConstantValue(
+      BaseVector::createNullConstant(VARCHAR(), 1, pool()));
+  auto readerOpts = makeReaderOptions(scanSpec);
+  readerOpts.setFileSchema(emptyFileType);
+  auto reader = openReader(emptyFile, readerOpts);
+  auto rowReader = reader->createDwrfRowReader();
+  auto batch = BaseVector::create(emptyFileType, 0, pool());
   rowReader->next(1, batch);
   auto root = batch->as<RowVector>();
 
-  auto map = root->childAt(1)->as<MapVector>();
+  auto map = readMapColumn(root->childAt(1));
   auto mapKeyInt = map->mapKeys()->as<SimpleVector<int32_t>>();
   auto mapValueInt = map->mapValues()->as<SimpleVector<int32_t>>();
 
@@ -456,23 +544,14 @@ TEST_P(TestFlatMapReader, testReadFlatMapEmptyMap) {
   EXPECT_EQ(mapKeyInt->getNullCount().has_value(), false);
 }
 
-TEST_P(TestFlatMapReader, testStringKeyLifeCycle) {
-  auto returnFlatVector = GetParam();
-
-  VectorPtr batch;
-  dwio::common::ReaderOptions readerOptions{pool(), nullptr};
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
+TEST_F(TestReader, testStringKeyLifeCycle) {
+  auto batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   {
-    RowReaderOptions rowReaderOptions;
-    rowReaderOptions.setReturnFlatVector(returnFlatVector);
-
-    auto reader = DwrfReader::create(
-        createFileBufferedInput(getFMSmallFile(), readerOptions.memoryPool()),
-        readerOptions);
-    auto rowReader = reader->createRowReader(rowReaderOptions);
+    auto reader = openReader(getFMSmallFile(), *getFlatmapSchema());
+    auto rowReader = reader->createRowReader();
     rowReader->next(100, batch);
+    batch->loadedVector();
   }
 
   // try to verify map2 as map<string, map<smallint, bigint>>
@@ -515,40 +594,30 @@ TEST_P(TestFlatMapReader, testStringKeyLifeCycle) {
   ASSERT_GE(rowFieldString->valueAt(0).str().size(), 0);
 }
 
-TEST_P(TestFlatMapReader, testReadFlatMapSampleSmallSkips) {
+TEST_F(TestReader, testReadFlatMapSampleSmallSkips) {
   // batch size is set as 1000 in reading
   const std::array<int32_t, 4> seeks{100, 700, 0, 0};
   const std::array<int32_t, 3> expectedBatchSize{200, 200, 100};
-  auto returnFlatVector = GetParam();
   verifyFlatMapReading(
-      pool(),
-      getFMSmallFile(),
+      *openReader(getFMSmallFile(), *getFlatmapSchema()),
       seeks.data(),
       expectedBatchSize.data(),
-      expectedBatchSize.size(),
-      returnFlatVector,
-      dataIoStats_,
-      metadataIoStats_);
+      expectedBatchSize.size());
 }
 
-TEST_P(TestFlatMapReader, testReadFlatMapSampleSmall) {
+TEST_F(TestReader, testReadFlatMapSampleSmall) {
   // batch size is set as 1000 in reading
   std::array<int32_t, 5> seeks;
   seeks.fill(0);
   const std::array<int32_t, 4> expectedBatchSize{300, 300, 300, 100};
-  auto returnFlatVector = GetParam();
   verifyFlatMapReading(
-      pool(),
-      getFMSmallFile(),
+      *openReader(getFMSmallFile(), *getFlatmapSchema()),
       seeks.data(),
       expectedBatchSize.data(),
-      expectedBatchSize.size(),
-      returnFlatVector,
-      dataIoStats_,
-      metadataIoStats_);
+      expectedBatchSize.size());
 }
 
-TEST_P(TestFlatMapReader, testReadFlatMapSampleLarge) {
+TEST_F(TestReader, testReadFlatMapSampleLarge) {
   // batch size is set as 1000 in reading
   // 3000 per stripe
   std::array<int32_t, 11> seeks;
@@ -556,87 +625,27 @@ TEST_P(TestFlatMapReader, testReadFlatMapSampleLarge) {
   // batch size is set as 1000 in reading
   const std::array<int32_t, 10> expectedBatchSize{
       1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000};
-  auto returnFlatVector = GetParam();
   verifyFlatMapReading(
-      pool(),
-      getFMLargeFile(),
+      *openReader(getFMLargeFile(), *getFlatmapSchema()),
       seeks.data(),
       expectedBatchSize.data(),
-      expectedBatchSize.size(),
-      returnFlatVector,
-      dataIoStats_,
-      metadataIoStats_);
+      expectedBatchSize.size());
 }
-
-VELOX_INSTANTIATE_TEST_SUITE_P(
-    FlatMapReaderTests,
-    TestFlatMapReader,
-    Values(true, false));
-
-class TestFlatMapReaderFlatLayout
-    : public TestWithParam<std::tuple<bool, size_t>>,
-      public VectorTestBase {
- protected:
-  static void SetUpTestCase() {
-    memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
-  }
-
-  std::shared_ptr<io::IoStatistics> dataIoStats_{
-      std::make_shared<io::IoStatistics>()};
-  std::shared_ptr<io::IoStatistics> metadataIoStats_{
-      std::make_shared<io::IoStatistics>()};
-};
-
-TEST_P(TestFlatMapReaderFlatLayout, testCompare) {
-  dwio::common::ReaderOptions readerOptions{pool(), nullptr};
-  readerOptions.setDataIoStats(dataIoStats_);
-  readerOptions.setMetadataIoStats(metadataIoStats_);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMSmallFile(), readerOptions.memoryPool()),
-      readerOptions);
-  RowReaderOptions rowReaderOptions;
-  auto param = GetParam();
-  rowReaderOptions.setReturnFlatVector(false);
-  auto rowReader = reader->createRowReader(rowReaderOptions);
-  rowReaderOptions.setReturnFlatVector(true);
-  auto rowReader2 = reader->createRowReader(rowReaderOptions);
-
-  VectorPtr vector1;
-  auto size = std::get<1>(param);
-  while (rowReader->next(size, vector1) > 0) {
-    VectorPtr vector2;
-    rowReader2->next(size, vector2);
-    ASSERT_EQ(vector1->size(), vector2->size());
-    VectorPtr comp1 = vector1;
-    VectorPtr comp2 = vector2;
-    for (auto i = 0; i < vector1->size(); ++i) {
-      ASSERT_TRUE(comp1->equalValueAt(comp2.get(), i, i)) << i;
-    }
-  }
-}
-
-VELOX_INSTANTIATE_TEST_SUITE_P(
-    FlatMapReaderFlatLayoutTests,
-    TestFlatMapReaderFlatLayout,
-    Combine(Bool(), Values(1, 100)));
 
 TEST_F(TestReader, testReadFlatMapWithKeyFilters) {
-  // batch size is set as 1000 in reading
-  // file has schema: a int, b struct<a:int, b:float, c:string>, c float
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  // set map key filter for map1 we only need key=1, and map2 only key-1
-  auto cs = std::make_shared<ColumnSelector>(
-      getFlatmapSchema(),
-      std::vector<std::string>{"map1#[1]", "map2#[\"key-1\"]"});
-  rowReaderOpts.select(cs);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMSmallFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
+  // Keep only key 1 in map1 and key "key-1" in map2.
+  auto scanSpec = std::make_shared<ScanSpec>("root");
+  scanSpec
+      ->addFieldRecursively("map1", *getFlatmapSchema()->findChild("map1"), 1)
+      ->childByName(ScanSpec::kMapKeysFieldName)
+      ->setFilter(common::Filter::equal(int64_t{1}));
+  scanSpec
+      ->addFieldRecursively("map2", *getFlatmapSchema()->findChild("map2"), 2)
+      ->childByName(ScanSpec::kMapKeysFieldName)
+      ->setFilter(common::Filter::equal(std::string("key-1")));
+  auto reader = openReader(getFMSmallFile(), makeReaderOptions(scanSpec));
+  auto rowReader = reader->createRowReader();
+  auto batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   do {
     bool result = rowReader->next(1000, batch);
@@ -649,7 +658,7 @@ TEST_F(TestReader, testReadFlatMapWithKeyFilters) {
 
     // verify map1
     {
-      auto map1 = root->childAt(1)->as<MapVector>();
+      auto map1 = readMapColumn(root->childAt(1));
       auto map1KeyInt = map1->mapKeys()->as<SimpleVector<int32_t>>();
 
       // every key value should be 1
@@ -662,7 +671,7 @@ TEST_F(TestReader, testReadFlatMapWithKeyFilters) {
 
     // verify map2
     {
-      auto map2 = root->childAt(2)->as<MapVector>();
+      auto map2 = readMapColumn(root->childAt(2));
       auto map2KeyString = map2->mapKeys()->as<SimpleVector<StringView>>();
 
       // every key value should be key-1
@@ -676,20 +685,14 @@ TEST_F(TestReader, testReadFlatMapWithKeyFilters) {
 }
 
 TEST_F(TestReader, testReadFlatMapWithKeyRejectList) {
-  // batch size is set as 1000 in reading
-  // file has schema: a int, b struct<a:int, b:float, c:string>, c float
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto cs = std::make_shared<ColumnSelector>(
-      getFlatmapSchema(), std::vector<std::string>{"map1#[\"!2\",\"!3\"]"});
-  rowReaderOpts.select(cs);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMSmallFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
+  auto scanSpec = std::make_shared<ScanSpec>("root");
+  scanSpec
+      ->addFieldRecursively("map1", *getFlatmapSchema()->findChild("map1"), 1)
+      ->childByName(ScanSpec::kMapKeysFieldName)
+      ->setFilter(common::Filter::notIn({2, 3}));
+  auto reader = openReader(getFMSmallFile(), makeReaderOptions(scanSpec));
+  auto rowReader = reader->createRowReader();
+  auto batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   const std::unordered_set<int32_t> map1RejectList{2, 3};
 
@@ -704,10 +707,9 @@ TEST_F(TestReader, testReadFlatMapWithKeyRejectList) {
 
     // verify map1
     {
-      auto map1 = root->childAt(1)->as<MapVector>();
+      auto map1 = readMapColumn(root->childAt(1));
       auto map1KeyInt = map1->mapKeys()->as<SimpleVector<int32_t>>();
 
-      // every key value should be 1
       EXPECT_GT(map1KeyInt->size(), 0);
       for (int32_t i = 0; i < map1KeyInt->size(); ++i) {
         // These keys should not exist
@@ -715,46 +717,6 @@ TEST_F(TestReader, testReadFlatMapWithKeyRejectList) {
       }
     }
   } while (true);
-}
-
-TEST_F(TestReader, testStatsCallbackFiredWithFiltering) {
-  RowReaderOptions rowReaderOpts;
-  // Apply feature projection
-  auto cs = std::make_shared<ColumnSelector>(
-      getFlatmapSchema(), std::vector<std::string>{"map2#[\"key-1\"]"});
-  rowReaderOpts.select(cs);
-
-  uint64_t totalKeyStreamsAggregate = 0;
-  uint64_t selectedKeyStreamsAggregate = 0;
-
-  rowReaderOpts.setKeySelectionCallback(
-      [&totalKeyStreamsAggregate, &selectedKeyStreamsAggregate](
-          facebook::velox::dwio::common::flatmap::FlatMapKeySelectionStats
-              keySelectionStats) {
-        totalKeyStreamsAggregate += keySelectionStats.totalKeys;
-        selectedKeyStreamsAggregate += keySelectionStats.selectedKeys;
-      });
-
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMSmallFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
-
-  do {
-    bool result = rowReader->next(1000, batch);
-    if (!result) {
-      break;
-    }
-  } while (true);
-
-  // Features were projected, so we expect selected keys > total keys
-  EXPECT_EQ(totalKeyStreamsAggregate, 16);
-  EXPECT_EQ(selectedKeyStreamsAggregate, 4);
 }
 
 TEST_F(TestReader, testBlockedIoCallbackFiredBlocking) {
@@ -775,17 +737,13 @@ TEST_F(TestReader, testBlockedIoCallbackFiredBlocking) {
       });
   rowReaderOpts.setEagerFirstStripeLoad(false);
 
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMLargeFile(), readerOpts.memoryPool()),
-      readerOpts);
+  auto reader = openReader(
+      getFMLargeFile(),
+      makeReaderOptions(ScanSpec::allFieldsRoot(*getFlatmapSchema())));
   auto rowReader = reader->createRowReader(rowReaderOpts);
   // We didn't preload first stripe, so we expect metric to not be populated yet
   EXPECT_EQ(metricToIncrement, std::nullopt);
-  VectorPtr batch;
+  VectorPtr batch = BaseVector::create(getFlatmapSchema(), 0, pool());
 
   auto lastMetric = metricToIncrement;
   do {
@@ -804,31 +762,17 @@ TEST_F(TestReader, testBlockedIoCallbackFiredBlocking) {
 }
 
 TEST_F(TestReader, testEstimatedSize) {
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
   {
-    auto reader = DwrfReader::create(
-        createFileBufferedInput(getFMSmallFile(), readerOpts.memoryPool()),
-        readerOpts);
-    auto cs = std::make_shared<ColumnSelector>(
-        getFlatmapSchema(), std::vector<std::string>{"map2"});
-    RowReaderOptions rowReaderOpts;
-    rowReaderOpts.select(cs);
-
-    auto rowReader = reader->createRowReader(rowReaderOpts);
+    const auto type = ROW("map2", getFlatmapSchema()->findChild("map2"));
+    auto reader = openReader(getFMSmallFile(), *type);
+    auto rowReader = reader->createRowReader();
     ASSERT_EQ(rowReader->estimatedRowSize(), 67);
   }
 
   {
-    auto reader = DwrfReader::create(
-        createFileBufferedInput(getFMSmallFile(), readerOpts.memoryPool()),
-        readerOpts);
-    auto cs = std::make_shared<ColumnSelector>(
-        getFlatmapSchema(), std::vector<std::string>{"id"});
-    RowReaderOptions rowReaderOpts;
-    rowReaderOpts.select(cs);
-    auto rowReader = reader->createRowReader(rowReaderOpts);
+    const auto type = ROW("id", INTEGER());
+    auto reader = openReader(getFMSmallFile(), *type);
+    auto rowReader = reader->createRowReader();
     ASSERT_EQ(rowReader->estimatedRowSize(), 4);
   }
 }
@@ -856,16 +800,8 @@ TEST_F(TestReader, testSubfieldEstimatedSize) {
       subfieldsByName = groupSubfields(subfields);
   auto scanSpec = velox::connector::FileDataSource::makeScanSpec(
       outputType, subfieldsByName, {}, schema, {}, {}, {}, true, pool());
-  dwio::common::ReaderOptions readerOpts{pool(), scanSpec};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  RowReaderOptions rowReaderOpts;
-
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = openReader(getStructFile(), makeReaderOptions(scanSpec));
+  auto rowReader = reader->createRowReader();
   ASSERT_EQ(rowReader->estimatedRowSize(), 8);
 
   // estimation with full struct field selection
@@ -874,87 +810,12 @@ TEST_F(TestReader, testSubfieldEstimatedSize) {
       subfields2ByName = groupSubfields(subfields2);
   auto scanSpec2 = velox::connector::FileDataSource::makeScanSpec(
       outputType, subfields2ByName, {}, schema, {}, {}, {}, true, pool());
-  dwio::common::ReaderOptions readerOpts2{pool(), scanSpec2};
-  readerOpts2.setDataIoStats(dataIoStats_);
-  readerOpts2.setMetadataIoStats(metadataIoStats_);
-
-  auto reader2 = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts2.memoryPool()),
-      readerOpts2);
-  RowReaderOptions rowReaderOpts2;
-
-  auto rowReader2 = reader2->createRowReader(rowReaderOpts2);
+  auto reader2 = openReader(getStructFile(), makeReaderOptions(scanSpec2));
+  auto rowReader2 = reader2->createRowReader();
   ASSERT_EQ(rowReader2->estimatedRowSize(), 15);
 }
 
-TEST_F(TestReader, testStatsCallbackFiredWithoutFiltering) {
-  RowReaderOptions rowReaderOpts;
-  // Don't apply feature projection here
-  auto cs = std::make_shared<ColumnSelector>(
-      getFlatmapSchema(), std::vector<std::string>{"map2"});
-  rowReaderOpts.select(cs);
-
-  uint64_t totalKeyStreamsAggregate = 0;
-  uint64_t selectedKeyStreamsAggregate = 0;
-
-  rowReaderOpts.setKeySelectionCallback(
-      [&totalKeyStreamsAggregate, &selectedKeyStreamsAggregate](
-          facebook::velox::dwio::common::flatmap::FlatMapKeySelectionStats
-              keySelectionStats) {
-        totalKeyStreamsAggregate += keySelectionStats.totalKeys;
-        selectedKeyStreamsAggregate += keySelectionStats.selectedKeys;
-      });
-
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getFMSmallFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
-
-  do {
-    bool result = rowReader->next(1000, batch);
-    if (!result) {
-      break;
-    }
-  } while (true);
-
-  // No features were projected, so we expect selected keys == total keys
-  EXPECT_EQ(totalKeyStreamsAggregate, 16);
-  EXPECT_EQ(selectedKeyStreamsAggregate, 16);
-}
-
 namespace {
-
-std::vector<std::string> stringify(const std::vector<int32_t>& values) {
-  std::vector<std::string> converted(values.size());
-  std::transform(
-      values.begin(), values.end(), converted.begin(), [](int32_t value) {
-        return folly::to<std::string>(value);
-      });
-  return converted;
-}
-
-std::unordered_map<uint32_t, std::vector<std::string>> makeStructEncodingOption(
-    const ColumnSelector& cs,
-    const std::string& columnName,
-    const std::vector<int32_t>& keys) {
-  const auto schema = cs.getSchemaWithId();
-  const auto names = schema->type()->as<TypeKind::ROW>().names();
-
-  for (uint32_t i = 0; i < names.size(); ++i) {
-    if (columnName == names[i]) {
-      std::unordered_map<uint32_t, std::vector<std::string>> config;
-      config[schema->childAt(i)->id()] = stringify(keys);
-      return config;
-    }
-  }
-
-  folly::assume_unreachable();
-}
 
 void verifyMapColumnEqual(
     MapVector* mapVector,
@@ -986,149 +847,148 @@ void verifyMapColumnEqual(
   }
 }
 
-void verifyFlatmapStructEncoding(
-    memory::MemoryPool* pool,
-    const std::string& filename,
+} // namespace
+
+void TestReader::verifyFlatmapStructEncoding(
+    const std::string& path,
     const std::vector<int32_t>& keysAsFields,
     const std::vector<int32_t>& keysToSelect,
-    const std::shared_ptr<io::IoStatistics>& dataIoStats,
-    const std::shared_ptr<io::IoStatistics>& metadataIoStats,
-    size_t batchSize = 1000) {
-  dwio::common::ReaderOptions readerOpts{pool, nullptr};
-  readerOpts.setDataIoStats(dataIoStats);
-  readerOpts.setMetadataIoStats(metadataIoStats);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(filename, readerOpts.memoryPool()), readerOpts);
+    size_t batchSize) {
+  const auto& mapColumnType = getFlatmapSchema()->findChild("map1");
+  const auto mapType = ROW("map1", mapColumnType);
+  std::vector<std::string> fieldNames;
+  for (const auto key : keysAsFields) {
+    fieldNames.push_back(std::to_string(key));
+  }
+  const auto structType =
+      ROW("map1", ROW(fieldNames, mapColumnType->childAt(1)));
 
-  const std::string projectedColumn = "map1";
-  const vector_size_t projectedColumnIndex = 1;
-  const std::vector<std::string> columnSelections = keysToSelect.empty()
-      ? std::vector<std::string>{projectedColumn}
-      : std::vector<std::string>{
-            projectedColumn + "#[" + folly::join(", ", keysToSelect) + "]"};
-
-  auto cs = std::make_shared<ColumnSelector>(
-      std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse("struct<\
-         id:int,\
-     map1:map<int, array<float>>,\
-     map2:map<string, map<smallint,bigint>>,\
-     map3:map<int,int>,\
-     map4:map<int,struct<field1:int,field2:float,field3:string>>,\
-     memo:string>")),
-      columnSelections);
-
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.select(cs);
-
-  auto mapEncodingReader = reader->createRowReader(rowReaderOpts);
-
-  rowReaderOpts.setFlatmapNodeIdsAsStruct(
-      makeStructEncodingOption(*cs, "map1", keysAsFields));
-  auto structEncodingReader = reader->createRowReader(rowReaderOpts);
-
-  const auto compare = [&]() {
-    VectorPtr batchMap;
-    VectorPtr batchStruct;
-
-    do {
-      bool resultMap = mapEncodingReader->next(batchSize, batchMap);
-      bool resultStruct = structEncodingReader->next(batchSize, batchStruct);
-
-      EXPECT_EQ(resultMap, resultStruct);
-      if (!resultMap) {
-        break;
+  auto mapSpec = ScanSpec::allFieldsRoot(*mapType);
+  auto structSpec = ScanSpec::allFieldsRoot(*structType);
+  auto* structColumn = structSpec->childByName("map1");
+  structColumn->setFlatMapAsStruct(true);
+  if (!keysToSelect.empty()) {
+    mapSpec->childByName("map1")
+        ->childByName(ScanSpec::kMapKeysFieldName)
+        ->setFilter(
+            common::Filter::in(
+                std::vector<int64_t>(
+                    keysToSelect.begin(), keysToSelect.end())));
+    for (const auto key : keysAsFields) {
+      if (std::find(keysToSelect.begin(), keysToSelect.end(), key) ==
+          keysToSelect.end()) {
+        structColumn->childByName(std::to_string(key))
+            ->setConstantValue(
+                BaseVector::createNullConstant(
+                    mapColumnType->childAt(1), 1, pool()));
       }
+    }
+  }
 
-      // verify current batch
-      auto rowMapEncoding = batchMap->as<RowVector>();
-      auto rowStructEncoding = batchStruct->as<RowVector>();
-
-      EXPECT_EQ(rowMapEncoding->size(), rowStructEncoding->size());
-
-      for (size_t i = 0; i < keysAsFields.size(); ++i) {
-        verifyMapColumnEqual(
-            rowMapEncoding->childAt(projectedColumnIndex)->as<MapVector>(),
-            rowStructEncoding->childAt(projectedColumnIndex)->as<RowVector>(),
-            keysAsFields[i],
-            i);
-      }
-    } while (true);
-  };
-  compare();
+  auto mapReader = openReader(path, makeReaderOptions(mapSpec));
+  auto structReader = openReader(path, makeReaderOptions(structSpec));
+  auto mapRows = mapReader->createRowReader();
+  auto structRows = structReader->createRowReader();
+  auto maps = BaseVector::create(mapType, 0, pool());
+  auto structs = BaseVector::create(structType, 0, pool());
+  while (const auto rows = mapRows->next(batchSize, maps)) {
+    ASSERT_EQ(structRows->next(batchSize, structs), rows);
+    auto* map = readMapColumn(maps->as<RowVector>()->childAt(0));
+    auto* row =
+        structs->loadedVector()->as<RowVector>()->childAt(0)->as<RowVector>();
+    for (vector_size_t i = 0; i < keysAsFields.size(); ++i) {
+      verifyMapColumnEqual(map, row, keysAsFields[i], i);
+    }
+  }
+  EXPECT_EQ(structRows->next(batchSize, structs), 0);
 }
-} // namespace
 
 TEST_F(TestReader, testFlatmapAsStructSmall) {
   verifyFlatmapStructEncoding(
-      pool(),
       getFMSmallFile(),
       {1, 2, 3, 4, 5, -99999999 /* does not exist */},
-      {} /* no key filtering */,
-      dataIoStats_,
-      metadataIoStats_);
+      {} /* no key filtering */);
 }
 
 TEST_F(TestReader, testFlatmapAsStructSmallEmptyInmap) {
   verifyFlatmapStructEncoding(
-      pool(),
       getFMSmallFile(),
       {1, 2, 3, 4, 5, -99999999 /* does not exist */},
       {} /* no key filtering */,
-      dataIoStats_,
-      metadataIoStats_,
       2);
 }
 
 TEST_F(TestReader, testFlatmapAsStructLarge) {
   verifyFlatmapStructEncoding(
-      pool(),
       getFMSmallFile(),
       {1, 2, 3, 4, 5, -99999999 /* does not exist */},
-      {} /* no key filtering */,
-      dataIoStats_,
-      metadataIoStats_);
+      {} /* no key filtering */);
 }
 
 TEST_F(TestReader, testFlatmapAsStructWithKeyProjection) {
   verifyFlatmapStructEncoding(
-      pool(),
       getFMSmallFile(),
       {1, 2, 3, 4, 5, -99999999 /* does not exist */},
-      {3, 5} /* select only these to read */,
-      dataIoStats_,
-      metadataIoStats_);
+      {3, 5} /* select only these to read */);
 }
 
-TEST_F(TestReader, testFlatmapAsStructRequiringKeyList) {
-  const std::unordered_map<uint32_t, std::vector<std::string>> emptyKeys = {
-      {0, {}}};
+namespace {
+
+RowVectorPtr prepareStructProjection(
+    ScanSpec& scanSpec,
+    const RowTypePtr& resultType,
+    memory::MemoryPool* pool) {
+  std::vector<VectorPtr> children(resultType->size());
+  for (auto& childSpec : scanSpec.children()) {
+    const auto channel = resultType->getChildIdx(childSpec->fieldName());
+    childSpec->setChannel(channel);
+    const auto& resultChildType = resultType->childAt(channel);
+    if (resultChildType->isRow() && !childSpec->isConstant()) {
+      children[channel] =
+          prepareStructProjection(*childSpec, asRowType(resultChildType), pool);
+    }
+  }
+  return std::make_shared<RowVector>(
+      pool, resultType, nullptr, 0, std::move(children));
+}
+
+} // namespace
+
+RowVectorPtr TestReader::readStructProjection(
+    const RowTypePtr& requestedType,
+    const RowTypePtr& projectedType,
+    const RowTypePtr& resultType) {
+  auto scanSpec = ScanSpec::allFieldsRoot(*projectedType);
+  auto reader = openReader(getStructFile(), makeReaderOptions(scanSpec));
+  for (auto& field : scanSpec->children()) {
+    const auto& name = field->fieldName();
+    if (!reader->rowType()->containsChild(name)) {
+      field->setConstantValue(
+          BaseVector::createNullConstant(
+              requestedType->findChild(name), 1, pool()));
+    }
+  }
+  VectorPtr batch = prepareStructProjection(*scanSpec, resultType, pool());
   RowReaderOptions rowReaderOpts;
-  EXPECT_THROW(
-      rowReaderOpts.setFlatmapNodeIdsAsStruct(emptyKeys), VeloxException);
+  rowReaderOpts.setRequestedType(requestedType);
+  auto rowReader = reader->createRowReader(rowReaderOpts);
+  EXPECT_EQ(rowReader->next(1, batch), 1);
+  batch->loadedVector();
+  return std::dynamic_pointer_cast<RowVector>(batch);
 }
 
-// TODO: replace with mock
 TEST_F(TestReader, testMismatchSchemaMoreFields) {
   // file has schema: a int, b struct<a:int, b:float, c:string>, c float
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
   std::shared_ptr<const RowType> requestedType =
       std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse(
           "struct<a:int,b:struct<a:int,b:float,c:string>,c:float,d:string>"));
-  rowReaderOpts.select(
-      std::make_shared<ColumnSelector>(
-          requestedType, std::vector<uint64_t>{1, 2, 3}));
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
-  rowReader->next(1, batch);
+  const auto projectedType =
+      ROW({"b", "c", "d"}, {requestedType->findChild("b"), REAL(), VARCHAR()});
+  auto batch =
+      readStructProjection(requestedType, projectedType, requestedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     EXPECT_EQ(4, root->childrenSize());
     EXPECT_EQ(1, root->size());
     // Column 3 should be filled with NULLs
@@ -1138,17 +998,12 @@ TEST_F(TestReader, testMismatchSchemaMoreFields) {
     EXPECT_FALSE(root->childAt(0));
   }
 
-  rowReaderOpts.setProjectSelectedType(true);
-  reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  rowReader = reader->createRowReader(rowReaderOpts);
-  rowReader->next(1, batch);
+  batch = readStructProjection(requestedType, projectedType, projectedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     // We should have 3 columns since projection is pushed
-    EXPECT_EQ(4, root->childrenSize());
+    EXPECT_EQ(3, root->childrenSize());
     EXPECT_EQ(1, root->size());
     // Column 2 should be filled with NULLs
     EXPECT_LT(0, root->childAt(2)->getNullCount().value());
@@ -1158,25 +1013,15 @@ TEST_F(TestReader, testMismatchSchemaMoreFields) {
 
 TEST_F(TestReader, testMismatchSchemaFewerFields) {
   // file has schema: a int, b struct<a:int, b:float, c:string>, c float
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
   std::shared_ptr<const RowType> requestedType =
       std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse(
           "struct<a:int,b:struct<a:int,b:float,c:string>>"));
-  rowReaderOpts.select(
-      std::make_shared<ColumnSelector>(
-          requestedType, std::vector<uint64_t>{1}));
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
-  rowReader->next(1, batch);
+  const auto projectedType = ROW("b", requestedType->findChild("b"));
+  auto batch =
+      readStructProjection(requestedType, projectedType, requestedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     EXPECT_EQ(2, root->childrenSize());
     EXPECT_EQ(1, root->size());
 
@@ -1184,16 +1029,10 @@ TEST_F(TestReader, testMismatchSchemaFewerFields) {
     EXPECT_FALSE(root->childAt(0));
   }
 
-  batch.reset();
-  rowReaderOpts.setProjectSelectedType(true);
-  reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  rowReader = reader->createRowReader(rowReaderOpts);
-  rowReader->next(1, batch);
+  batch = readStructProjection(requestedType, projectedType, projectedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     // We should have 1 column since projection is pushed
     EXPECT_EQ(1, root->childrenSize());
     EXPECT_EQ(1, root->size());
@@ -1202,26 +1041,18 @@ TEST_F(TestReader, testMismatchSchemaFewerFields) {
 
 TEST_F(TestReader, testMismatchSchemaNestedMoreFields) {
   // file has schema: a int, b struct<a:int, b:float>, c float
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
   std::shared_ptr<const RowType> requestedType =
       std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse(
           "struct<a:int,b:struct<a:int,b:float,c:string,d:binary>,c:float>"));
-  LOG(INFO) << requestedType->toString();
-  rowReaderOpts.select(
-      std::make_shared<ColumnSelector>(
-          requestedType, std::vector<std::string>{"b.b", "b.c", "b.d", "c"}));
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
-  rowReader->next(1, batch);
+  const auto projectedType = ROW({
+      {"b", ROW({{"b", REAL()}, {"c", VARCHAR()}, {"d", VARBINARY()}})},
+      {"c", REAL()},
+  });
+  auto batch =
+      readStructProjection(requestedType, projectedType, requestedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     EXPECT_EQ(3, root->childrenSize());
 
     auto nested = std::dynamic_pointer_cast<RowVector>(root->childAt(1));
@@ -1236,21 +1067,15 @@ TEST_F(TestReader, testMismatchSchemaNestedMoreFields) {
     EXPECT_FALSE(nested->childAt(0));
 
     // float column should be selected and not null
-    auto fv = std::dynamic_pointer_cast<FlatVector<float>>(root->childAt(2));
+    auto fv = root->childAt(2);
     EXPECT_EQ(1, fv->size());
     EXPECT_EQ(0, fv->getNullCount().value());
   }
 
-  batch.reset();
-  rowReaderOpts.setProjectSelectedType(true);
-  reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  rowReader = reader->createRowReader(rowReaderOpts);
-  rowReader->next(1, batch);
+  batch = readStructProjection(requestedType, projectedType, projectedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     EXPECT_EQ(2, root->childrenSize());
 
     auto nested = std::dynamic_pointer_cast<RowVector>(root->childAt(0));
@@ -1263,7 +1088,7 @@ TEST_F(TestReader, testMismatchSchemaNestedMoreFields) {
     EXPECT_TRUE(nested->childAt(2)->isNullAt(0));
 
     // float column should be selected and not null
-    auto fv = std::dynamic_pointer_cast<FlatVector<float>>(root->childAt(1));
+    auto fv = root->childAt(1);
     EXPECT_EQ(1, fv->size());
     EXPECT_EQ(0, fv->getNullCount().value());
   }
@@ -1271,25 +1096,18 @@ TEST_F(TestReader, testMismatchSchemaNestedMoreFields) {
 
 TEST_F(TestReader, testMismatchSchemaNestedFewerFields) {
   // file has schema: a int, b struct<a:int, b:float>, c float
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
   std::shared_ptr<const RowType> requestedType =
       std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse(
           "struct<a:int,b:struct<a:int,b:float>,c:float>"));
-  rowReaderOpts.select(
-      std::make_shared<ColumnSelector>(
-          requestedType, std::vector<std::string>{"b.b", "c"}));
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
-  rowReader->next(1, batch);
+  const auto projectedType = ROW({
+      {"b", ROW("b", REAL())},
+      {"c", REAL()},
+  });
+  auto batch =
+      readStructProjection(requestedType, projectedType, requestedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     EXPECT_EQ(3, root->childrenSize());
 
     auto nested = std::dynamic_pointer_cast<RowVector>(root->childAt(1));
@@ -1300,21 +1118,15 @@ TEST_F(TestReader, testMismatchSchemaNestedFewerFields) {
     EXPECT_FALSE(nested->childAt(0));
 
     // float column should be selected and not null
-    auto fv = std::dynamic_pointer_cast<FlatVector<float>>(root->childAt(2));
+    auto fv = root->childAt(2);
     EXPECT_EQ(1, fv->size());
     EXPECT_EQ(0, fv->getNullCount().value());
   }
 
-  batch.reset();
-  rowReaderOpts.setProjectSelectedType(true);
-  reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  rowReader = reader->createRowReader(rowReaderOpts);
-  rowReader->next(1, batch);
+  batch = readStructProjection(requestedType, projectedType, projectedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     EXPECT_EQ(2, root->childrenSize());
 
     auto nested = std::dynamic_pointer_cast<RowVector>(root->childAt(0));
@@ -1323,7 +1135,7 @@ TEST_F(TestReader, testMismatchSchemaNestedFewerFields) {
     EXPECT_EQ(1, nested->size());
 
     // float column should be selected and not null
-    auto fv = std::dynamic_pointer_cast<FlatVector<float>>(root->childAt(1));
+    auto fv = root->childAt(1);
     EXPECT_EQ(1, fv->size());
     EXPECT_EQ(0, fv->getNullCount().value());
   }
@@ -1331,25 +1143,15 @@ TEST_F(TestReader, testMismatchSchemaNestedFewerFields) {
 
 TEST_F(TestReader, testMismatchSchemaIncompatibleNotSelected) {
   // file has schema: a int, b struct<a:int, b:float>, c float
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
   std::shared_ptr<const RowType> requestedType =
       std::dynamic_pointer_cast<const RowType>(HiveTypeParser().parse(
           "struct<a:float,b:struct<a:string,b:float>,c:int>"));
-  rowReaderOpts.select(
-      std::make_shared<ColumnSelector>(
-          requestedType, std::vector<std::string>{"b.b"}));
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr batch;
-  rowReader->next(1, batch);
+  const auto projectedType = ROW("b", ROW("b", REAL()));
+  auto batch =
+      readStructProjection(requestedType, projectedType, requestedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     EXPECT_EQ(3, root->childrenSize());
 
     auto nested = std::dynamic_pointer_cast<RowVector>(root->childAt(1));
@@ -1367,16 +1169,10 @@ TEST_F(TestReader, testMismatchSchemaIncompatibleNotSelected) {
     EXPECT_FALSE(root->childAt(2));
   }
 
-  batch.reset();
-  rowReaderOpts.setProjectSelectedType(true);
-  reader = DwrfReader::create(
-      createFileBufferedInput(getStructFile(), readerOpts.memoryPool()),
-      readerOpts);
-  rowReader = reader->createRowReader(rowReaderOpts);
-  rowReader->next(1, batch);
+  batch = readStructProjection(requestedType, projectedType, projectedType);
 
   {
-    auto root = std::dynamic_pointer_cast<RowVector>(batch);
+    auto root = batch;
     EXPECT_EQ(1, root->childrenSize());
 
     auto nested = std::dynamic_pointer_cast<RowVector>(root->childAt(0));
@@ -1427,32 +1223,18 @@ std::pair<std::unique_ptr<DwrfReader>, RowVectorPtr> readWithColumnMapping(
     const RowVectorPtr& fileData,
     const RowTypePtr& tableSchema,
     dwio::common::ColumnMappingMode columnMappingMode) {
-  auto sink = std::make_unique<MemorySink>(
-      16 * 1024 * 1024, dwio::common::FileSink::Options{.pool = &pool});
-  auto* sinkPtr = sink.get();
-  // Writer owns sink. Keep the writer alive until the data is copied out,
-  // otherwise destroying the writer frees the sink and sinkPtr dangles.
-  auto writer = E2EWriterTestUtil::writeData(
-      std::move(sink),
-      asRowType(fileData->type()),
-      {fileData},
-      std::make_shared<dwrf::Config>());
-
-  dwio::common::ReaderOptions readerOpts(&pool, nullptr);
+  auto scanSpec = std::make_shared<ScanSpec>("root");
+  dwio::common::ReaderOptions readerOpts(&pool, scanSpec);
   readerOpts.setColumnMappingMode(columnMappingMode);
   readerOpts.setFileSchema(tableSchema);
-  std::string data(sinkPtr->data(), sinkPtr->size());
-  auto reader = std::make_unique<DwrfReader>(
-      readerOpts,
-      std::make_unique<BufferedInput>(
-          std::make_shared<InMemoryReadFile>(std::move(data)),
-          FileIoContext{.pool = &readerOpts.memoryPool()}));
+  auto reader = openMemoryReader(writeDwrfFile({fileData}, &pool), readerOpts);
 
   // Read all columns using the reader's (possibly renamed) schema.
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-  VectorPtr result;
+  scanSpec->addAllChildFields(*reader->rowType());
+  auto rowReader = reader->createRowReader();
+  auto result = BaseVector::create(reader->rowType(), 0, &pool);
   rowReader->next(fileData->size(), result);
+  result->loadedVector();
   return {std::move(reader), std::dynamic_pointer_cast<RowVector>(result)};
 }
 } // namespace
@@ -1530,33 +1312,29 @@ TEST_F(TestReader, columnMappingRealNamesMappedByPosition) {
 
 TEST_F(TestReader, fileColumnNamesReadAsLowerCase) {
   // upper.orc holds one columns (Bool_Val: BOOLEAN, b: BIGINT)
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
+  auto scanSpec = std::make_shared<ScanSpec>("root");
+  auto readerOpts = makeReaderOptions(scanSpec);
   readerOpts.setFileColumnNamesReadAsLowerCase(true);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(
-          getExampleFilePath("upper.orc"), readerOpts.memoryPool()),
-      readerOpts);
+  auto reader = openReader(getExampleFilePath("upper.orc"), readerOpts);
+  scanSpec->addAllChildFields(*reader->rowType());
   auto type = reader->typeWithId();
   auto col0 = type->childAt(0);
+  ASSERT_NE(col0, nullptr);
   EXPECT_EQ(type->childByName("bool_val"), col0);
 }
 
 TEST_F(TestReader, fileColumnNamesReadAsLowerCaseComplexStruct) {
   // upper_complex.orc holds type
   // Cc:struct<CcLong0:bigint,CcMap1:map<string,struct<CcArray2:array<struct<CcInt3:int>>>>>
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
+  auto scanSpec = std::make_shared<ScanSpec>("root");
+  auto readerOpts = makeReaderOptions(scanSpec);
   readerOpts.setFileColumnNamesReadAsLowerCase(true);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(
-          getExampleFilePath("upper_complex.orc"), readerOpts.memoryPool()),
-      readerOpts);
+  auto reader = openReader(getExampleFilePath("upper_complex.orc"), readerOpts);
+  scanSpec->addAllChildFields(*reader->rowType());
   auto type = reader->typeWithId();
 
   auto col0 = type->childAt(0);
+  ASSERT_NE(col0, nullptr);
   EXPECT_EQ(col0->type()->kind(), TypeKind::ROW);
   EXPECT_EQ(type->childByName("cc"), col0);
 
@@ -1586,17 +1364,13 @@ TEST_F(TestReader, fileColumnNamesReadAsLowerCaseComplexStruct) {
 }
 
 TEST_F(TestReader, testStripeSizeCallback) {
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  readerOpts.setFilePreloadThreshold(0);
-  readerOpts.setFooterSpeculativeIoSize(17);
-  RowReaderOptions rowReaderOpts;
-
   std::shared_ptr<const RowType> requestedType = std::dynamic_pointer_cast<
       const RowType>(HiveTypeParser().parse(
       "struct<int_column:int,string_column:string,string_column_2:string,ds:string>"));
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(requestedType));
+  auto readerOpts = makeReaderOptions(ScanSpec::allFieldsRoot(*requestedType));
+  readerOpts.setFilePreloadThreshold(0);
+  readerOpts.setFooterSpeculativeIoSize(17);
+  RowReaderOptions rowReaderOpts;
   rowReaderOpts.setEagerFirstStripeLoad(false);
   uint16_t stripeCount = 0;
   int numCalls = 0;
@@ -1605,28 +1379,21 @@ TEST_F(TestReader, testStripeSizeCallback) {
     ++numCalls;
   });
 
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(
-          getExampleFilePath("dict_encoded_strings.orc"),
-          readerOpts.memoryPool()),
-      readerOpts);
+  auto reader =
+      openReader(getExampleFilePath("dict_encoded_strings.orc"), readerOpts);
   auto rowReaderOwner = reader->createRowReader(rowReaderOpts);
   EXPECT_EQ(stripeCount, 3);
   EXPECT_EQ(numCalls, 1);
 }
 
 TEST_F(TestReader, testStripeSizeCallbackLimitsOneStripe) {
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  readerOpts.setFilePreloadThreshold(0);
-  readerOpts.setFooterSpeculativeIoSize(17);
-  RowReaderOptions rowReaderOpts;
-
   std::shared_ptr<const RowType> requestedType = std::dynamic_pointer_cast<
       const RowType>(HiveTypeParser().parse(
       "struct<int_column:int,string_column:string,string_column_2:string,ds:string>"));
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(requestedType));
+  auto readerOpts = makeReaderOptions(ScanSpec::allFieldsRoot(*requestedType));
+  readerOpts.setFilePreloadThreshold(0);
+  readerOpts.setFooterSpeculativeIoSize(17);
+  RowReaderOptions rowReaderOpts;
   rowReaderOpts.setEagerFirstStripeLoad(false);
   rowReaderOpts.range(600, 600);
   uint16_t stripeCount = 0;
@@ -1636,28 +1403,21 @@ TEST_F(TestReader, testStripeSizeCallbackLimitsOneStripe) {
     ++numCalls;
   });
 
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(
-          getExampleFilePath("dict_encoded_strings.orc"),
-          readerOpts.memoryPool()),
-      readerOpts);
+  auto reader =
+      openReader(getExampleFilePath("dict_encoded_strings.orc"), readerOpts);
   auto rowReaderOwner = reader->createRowReader(rowReaderOpts);
   EXPECT_EQ(stripeCount, 1);
   EXPECT_EQ(numCalls, 1);
 }
 
 TEST_F(TestReader, testStripeSizeCallbackLimitsTwoStripe) {
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  readerOpts.setFilePreloadThreshold(0);
-  readerOpts.setFooterSpeculativeIoSize(17);
-  RowReaderOptions rowReaderOpts;
-
   std::shared_ptr<const RowType> requestedType = std::dynamic_pointer_cast<
       const RowType>(HiveTypeParser().parse(
       "struct<int_column:int,string_column:string,string_column_2:string,ds:string>"));
-  rowReaderOpts.select(std::make_shared<ColumnSelector>(requestedType));
+  auto readerOpts = makeReaderOptions(ScanSpec::allFieldsRoot(*requestedType));
+  readerOpts.setFilePreloadThreshold(0);
+  readerOpts.setFooterSpeculativeIoSize(17);
+  RowReaderOptions rowReaderOpts;
   rowReaderOpts.setEagerFirstStripeLoad(false);
   rowReaderOpts.range(0, 600);
   uint16_t stripeCount = 0;
@@ -1667,11 +1427,8 @@ TEST_F(TestReader, testStripeSizeCallbackLimitsTwoStripe) {
     ++numCalls;
   });
 
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(
-          getExampleFilePath("dict_encoded_strings.orc"),
-          readerOpts.memoryPool()),
-      readerOpts);
+  auto reader =
+      openReader(getExampleFilePath("dict_encoded_strings.orc"), readerOpts);
   auto rowReaderOwner = reader->createRowReader(rowReaderOpts);
   EXPECT_EQ(stripeCount, 2);
   EXPECT_EQ(numCalls, 1);
@@ -1937,18 +1694,10 @@ TEST_F(TestReader, testEmptyFile) {
   DataBuffer<char> buf{*pool(), 1};
   buf.data()[0] = psLen;
   sink.write(std::move(buf));
-  std::string data(sink.data(), sink.size());
-  auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)),
-      FileIoContext{.pool = pool()});
-
-  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-
-  auto rowReader = DwrfReader::create(std::move(input), readerOpts)
-                       ->createRowReader(rowReaderOpts);
+  auto reader = openMemoryReader(
+      std::string(sink.data(), sink.size()),
+      makeReaderOptions(std::make_shared<common::ScanSpec>("root")));
+  auto rowReader = reader->createRowReader();
   VectorPtr batch;
   EXPECT_FALSE(rowReader->next(1, batch));
   EXPECT_FALSE(batch);
@@ -1958,12 +1707,6 @@ namespace {
 
 using IteraterCallback =
     std::function<void(const std::vector<BufferPtr>&, size_t)>;
-
-template <typename T>
-std::vector<BufferPtr> getBuffers(const VectorPtr& vector) {
-  auto flat = vector->asFlatVector<T>();
-  return {flat->nulls(), flat->values()};
-}
 
 size_t
 iterateVector(const VectorPtr& vector, IteraterCallback cb, size_t index = 0) {
@@ -1987,81 +1730,39 @@ iterateVector(const VectorPtr& vector, IteraterCallback cb, size_t index = 0) {
       index = iterateVector(map->mapValues(), cb, index);
       break;
     }
-    case TypeKind::BOOLEAN:
-      cb(getBuffers<bool>(vector), index++);
-      break;
-    case TypeKind::TINYINT:
-      cb(getBuffers<int8_t>(vector), index++);
-      break;
-    case TypeKind::SMALLINT:
-      cb(getBuffers<int16_t>(vector), index++);
-      break;
-    case TypeKind::INTEGER:
-      cb(getBuffers<int32_t>(vector), index++);
-      break;
-    case TypeKind::BIGINT:
-      cb(getBuffers<int64_t>(vector), index++);
-      break;
-    case TypeKind::REAL:
-      cb(getBuffers<float>(vector), index++);
-      break;
-    case TypeKind::DOUBLE:
-      cb(getBuffers<double>(vector), index++);
-      break;
-    case TypeKind::VARCHAR:
-    case TypeKind::VARBINARY:
-      cb(getBuffers<StringView>(vector), index++);
-      break;
-    case TypeKind::TIMESTAMP:
-      cb(getBuffers<Timestamp>(vector), index++);
-      break;
     default:
-      folly::assume_unreachable();
+      cb({vector->nulls(),
+          vector->encoding() == VectorEncoding::Simple::FLAT ? vector->values()
+                                                             : nullptr},
+         index++);
+      break;
   }
   return index;
 }
 
 void testBufferLifeCycle(
-    memory::MemoryPool* pool,
+    const dwio::common::ReaderOptions& readerOpts,
     const std::shared_ptr<const RowType>& schema,
     const std::shared_ptr<dwrf::Config>& config,
     std::mt19937& rng,
     size_t batchSize,
-    bool hasNull,
-    const std::shared_ptr<io::IoStatistics>& dataIoStats,
-    const std::shared_ptr<io::IoStatistics>& metadataIoStats) {
-  std::vector<VectorPtr> batches;
+    bool hasNull) {
   std::function<bool(vector_size_t)> isNullAt = nullptr;
   if (hasNull) {
     isNullAt = [](vector_size_t i) { return i % 2 == 0; };
   }
-  auto vector =
-      BatchMaker::createBatch(schema, batchSize * 2, *pool, rng, isNullAt);
-  batches.push_back(vector);
-
-  auto sink = std::make_unique<MemorySink>(
-      1024 * 1024, FileSink::Options{.pool = pool});
-  auto sinkPtr = sink.get();
-  auto writer =
-      E2EWriterTestUtil::writeData(std::move(sink), schema, batches, config);
-
-  std::string data(sinkPtr->data(), sinkPtr->size());
-  auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)),
-      FileIoContext{.pool = pool});
-
-  dwio::common::ReaderOptions readerOpts{pool, nullptr};
-  readerOpts.setDataIoStats(dataIoStats);
-  readerOpts.setMetadataIoStats(metadataIoStats);
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.setReturnFlatVector(true);
-  auto reader = std::make_unique<DwrfReader>(readerOpts, std::move(input));
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto& pool = readerOpts.memoryPool();
+  auto batch =
+      BatchMaker::createBatch(schema, batchSize * 2, pool, rng, isNullAt);
+  auto reader =
+      openMemoryReader(writeDwrfFile({batch}, &pool, config), readerOpts);
+  auto rowReader = reader->createRowReader();
 
   std::vector<BufferPtr> buffers;
   std::vector<size_t> bufferIndices;
-  VectorPtr result;
+  auto result = BaseVector::create(schema, 0, &pool);
   rowReader->next(batchSize, result);
+  result->loadedVector();
   // Iterate through the vector hierarchy to introduce additional buffer
   // reference randomly.
   iterateVector(
@@ -2073,6 +1774,7 @@ void testBufferLifeCycle(
       });
 
   rowReader->next(batchSize, result);
+  result->loadedVector();
   // Verify buffers are recreated instead of being reused.
   iterateVector(
       result, [&](const std::vector<BufferPtr>& vectorBuffers, size_t index) {
@@ -2084,123 +1786,33 @@ void testBufferLifeCycle(
       });
 }
 
-void testFlatmapAsMapFieldLifeCycle(
-    memory::MemoryPool* pool,
-    const std::shared_ptr<const RowType>& schema,
-    const std::shared_ptr<dwrf::Config>& config,
-    std::mt19937& rng,
-    size_t batchSize,
-    bool hasNull,
-    const std::shared_ptr<io::IoStatistics>& dataIoStats,
-    const std::shared_ptr<io::IoStatistics>& metadataIoStats) {
-  std::vector<VectorPtr> batches;
-  std::function<bool(vector_size_t)> isNullAt = nullptr;
-  if (hasNull) {
-    isNullAt = [](vector_size_t i) { return i % 2 == 0; };
-  }
-  auto vector =
-      BatchMaker::createBatch(schema, batchSize * 5, *pool, rng, isNullAt);
-  batches.push_back(vector);
-
-  auto sink = std::make_unique<MemorySink>(
-      1024 * 1024, FileSink::Options{.pool = pool});
-  auto sinkPtr = sink.get();
-  auto writer =
-      E2EWriterTestUtil::writeData(std::move(sink), schema, batches, config);
-
-  std::string data(sinkPtr->data(), sinkPtr->size());
-  auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)),
-      FileIoContext{.pool = pool});
-
-  dwio::common::ReaderOptions readerOpts{pool, nullptr};
-  readerOpts.setDataIoStats(dataIoStats);
-  readerOpts.setMetadataIoStats(metadataIoStats);
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.setReturnFlatVector(true);
-  auto reader = std::make_unique<DwrfReader>(readerOpts, std::move(input));
-  auto rowReader = reader->createRowReader(rowReaderOpts);
-
-  std::vector<BufferPtr> buffers;
-  std::vector<size_t> bufferIndices;
-  VectorPtr result;
-
-  EXPECT_TRUE(rowReader->next(batchSize, result));
-  auto child =
-      std::dynamic_pointer_cast<MapVector>(result->as<RowVector>()->childAt(0));
-  BaseVector* rowPtr = result.get();
-  Buffer* rawNulls = child->nulls().get();
-  BufferPtr sizes = child->sizes();
-  Buffer* rawOffsets = child->offsets().get();
-  BaseVector* keysPtr = child->mapKeys().get();
-  child.reset();
-
-  EXPECT_TRUE(rowReader->next(batchSize, result));
-  child =
-      std::dynamic_pointer_cast<MapVector>(result->as<RowVector>()->childAt(0));
-  EXPECT_EQ(rawNulls, child->nulls().get());
-  EXPECT_NE(sizes, child->sizes());
-  EXPECT_EQ(rawOffsets, child->offsets().get());
-  EXPECT_EQ(keysPtr, child->mapKeys().get());
-  // there is a TODO in FlatMapColumnReader next() (result is not reused)
-  // should be EQ; fix: https://fburl.com/code/wtrq8r5q
-  // EXPECT_EQ(childPtr, child.get());
-  EXPECT_EQ(rowPtr, result.get());
-
-  auto mapKeys = child->mapKeys();
-  auto rawSizes = child->sizes().get();
-  child.reset();
-
-  EXPECT_TRUE(rowReader->next(batchSize, result));
-  child =
-      std::dynamic_pointer_cast<MapVector>(result->as<RowVector>()->childAt(0));
-  EXPECT_EQ(rawNulls, child->nulls().get());
-  EXPECT_EQ(rawSizes, child->sizes().get());
-  EXPECT_EQ(rawOffsets, child->offsets().get());
-  EXPECT_NE(mapKeys, child->mapKeys());
-  // there is a TODO in FlatMapColumnReader next() (result is not reused)
-  // should be EQ; fix: https://fburl.com/code/wtrq8r5q
-  EXPECT_EQ(rowPtr, result.get());
-
-  EXPECT_TRUE(rowReader->next(batchSize, result));
-  auto childCurr =
-      std::dynamic_pointer_cast<MapVector>(result->as<RowVector>()->childAt(0));
-  EXPECT_TRUE(
-      (rawNulls != childCurr->nulls().get()) ||
-      (!rawNulls && !childCurr->nulls()));
-  EXPECT_NE(rawSizes, childCurr->sizes().get());
-  EXPECT_NE(rawOffsets, childCurr->offsets().get());
-  EXPECT_NE(keysPtr, childCurr->mapKeys().get());
-  EXPECT_EQ(rowPtr, result.get());
-}
-
 } // namespace
 
 TEST_F(TestReader, testBufferLifeCycle) {
   const size_t batchSize = 10;
   auto schema = ROW({
-      MAP(VARCHAR(), INTEGER()),
-      MAP(BIGINT(), ARRAY(VARCHAR())),
-      MAP(INTEGER(), MAP(TINYINT(), VARCHAR())),
-      MAP(SMALLINT(),
-          ROW({
-              VARCHAR(),
-              REAL(),
-              BOOLEAN(),
-          })),
-      BOOLEAN(),
-      TINYINT(),
-      SMALLINT(),
-      INTEGER(),
-      BIGINT(),
-      REAL(),
-      DOUBLE(),
-      VARCHAR(),
-      VARBINARY(),
-      TIMESTAMP(),
-      ARRAY(INTEGER()),
-      MAP(SMALLINT(), REAL()),
-      ROW({DOUBLE(), BIGINT()}),
+      {"string_map", MAP(VARCHAR(), INTEGER())},
+      {"array_value_map", MAP(BIGINT(), ARRAY(VARCHAR()))},
+      {"nested_map", MAP(INTEGER(), MAP(TINYINT(), VARCHAR()))},
+      {"row_value_map",
+       MAP(SMALLINT(),
+           ROW(
+               {{"label", VARCHAR()},
+                {"value", REAL()},
+                {"valid", BOOLEAN()}}))},
+      {"flag", BOOLEAN()},
+      {"tiny", TINYINT()},
+      {"small", SMALLINT()},
+      {"number", INTEGER()},
+      {"big", BIGINT()},
+      {"real_value", REAL()},
+      {"double_value", DOUBLE()},
+      {"text", VARCHAR()},
+      {"binary", VARBINARY()},
+      {"time", TIMESTAMP()},
+      {"numbers", ARRAY(INTEGER())},
+      {"real_map", MAP(SMALLINT(), REAL())},
+      {"record", ROW({{"value", DOUBLE()}, {"id", BIGINT()}})},
   });
 
   auto config = std::make_shared<dwrf::Config>();
@@ -2213,58 +1825,20 @@ TEST_F(TestReader, testBufferLifeCycle) {
 
   for (auto i = 0; i < 10; ++i) {
     testBufferLifeCycle(
-        pool(),
+        makeReaderOptions(ScanSpec::allFieldsRoot(*schema)),
         schema,
         config,
         rng,
         batchSize,
-        false,
-        dataIoStats_,
-        metadataIoStats_);
+        false);
     testBufferLifeCycle(
-        pool(),
+        makeReaderOptions(ScanSpec::allFieldsRoot(*schema)),
         schema,
         config,
         rng,
         batchSize,
-        true,
-        dataIoStats_,
-        metadataIoStats_);
+        true);
   }
-}
-
-TEST_F(TestReader, testFlatmapAsMapFieldLifeCycle) {
-  const size_t batchSize = 10;
-  auto schema = ROW({
-      MAP(VARCHAR(), INTEGER()),
-  });
-
-  auto config = std::make_shared<dwrf::Config>();
-  config->set(dwrf::Config::FLATTEN_MAP, true);
-  config->set(dwrf::Config::MAP_FLAT_COLS, {0});
-
-  auto seed = folly::Random::rand32();
-  LOG(INFO) << "seed: " << seed;
-  std::mt19937 rng{seed};
-
-  testFlatmapAsMapFieldLifeCycle(
-      pool(),
-      schema,
-      config,
-      rng,
-      batchSize,
-      false,
-      dataIoStats_,
-      metadataIoStats_);
-  testFlatmapAsMapFieldLifeCycle(
-      pool(),
-      schema,
-      config,
-      rng,
-      batchSize,
-      true,
-      dataIoStats_,
-      metadataIoStats_);
 }
 
 TEST_F(TestReader, testFooterWrapper) {
@@ -2324,45 +1898,12 @@ void verifyRowNumbers(
   ASSERT_EQ(numRows, expectedNumRows);
 }
 
-std::pair<std::unique_ptr<dwrf::Writer>, std::unique_ptr<DwrfReader>>
-createWriterReader(
-    const std::vector<VectorPtr>& batches,
-    const std::shared_ptr<common::ScanSpec>& scanSpec,
-    memory::MemoryPool* pool,
-    const std::shared_ptr<io::IoStatistics>& dataIoStats,
-    const std::shared_ptr<io::IoStatistics>& metadataIoStats,
-    const std::shared_ptr<dwrf::Config>& config =
-        std::make_shared<dwrf::Config>(),
-    std::function<std::unique_ptr<DWRFFlushPolicy>()> flushPolicy =
-        E2EWriterTestUtil::simpleFlushPolicyFactory(true)) {
-  auto sink =
-      std::make_unique<MemorySink>(1 << 20, FileSink::Options{.pool = pool});
-  auto* sinkPtr = sink.get();
-  auto writer = E2EWriterTestUtil::writeData(
-      std::move(sink),
-      asRowType(batches[0]->type()),
-      batches,
-      config,
-      std::move(flushPolicy));
-  std::string data(sinkPtr->data(), sinkPtr->size());
-  auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)),
-      FileIoContext{.pool = pool});
-  dwio::common::ReaderOptions readerOpts(pool, scanSpec);
-  readerOpts.setDataIoStats(dataIoStats);
-  readerOpts.setMetadataIoStats(metadataIoStats);
-  readerOpts.setFileFormat(FileFormat::DWRF);
-  auto reader = DwrfReader::create(std::move(input), readerOpts);
-  return std::make_pair(std::move(writer), std::move(reader));
-}
-
 TEST_F(TestReader, partitionColumnsWithExtraFileFields) {
   const auto fileData = makeRowVector(
       {"data", "$row_group_id", "$row_number"},
       {makeFlatVector<int64_t>({10, 20}),
        makeFlatVector<StringView>({"group-a", "group-b"}),
        makeFlatVector<int64_t>({0, 1})});
-  const auto contentSchema = ROW("data", BIGINT());
   const auto requestedSchema = ROW({
       {"data", BIGINT()},
       {"ds", VARCHAR()},
@@ -2375,71 +1916,132 @@ TEST_F(TestReader, partitionColumnsWithExtraFileFields) {
        makeNullConstant(TypeKind::VARCHAR, 2),
        makeNullConstant(TypeKind::VARCHAR, 2),
        makeNullConstant(TypeKind::VARCHAR, 2)});
-  auto [writer, reader] = createWriterReader(
-      {fileData}, nullptr, pool(), dataIoStats_, metadataIoStats_);
-
-  for (bool projectSelectedType : {false, true}) {
-    SCOPED_TRACE(projectSelectedType);
-    RowReaderOptions options;
-    options.select(
-        std::make_shared<ColumnSelector>(requestedSchema, contentSchema));
-    options.setProjectSelectedType(projectSelectedType);
-    auto rowReader = reader->createRowReader(options);
-    VectorPtr result;
-    ASSERT_EQ(2, rowReader->next(2, result));
-    assertEqualVectors(expected, result);
-    EXPECT_EQ(0, rowReader->next(2, result));
+  auto scanSpec = ScanSpec::allFieldsRoot(*requestedSchema);
+  for (const auto& name : {"ds", "pipeline", "ts"}) {
+    scanSpec->childByName(name)->setConstantValue(
+        BaseVector::createNullConstant(VARCHAR(), 1, pool()));
   }
+  auto reader = writeAndCreateReader({fileData}, scanSpec);
+
+  auto rowReader = reader->createRowReader();
+  auto result = BaseVector::create(requestedSchema, 0, pool());
+  ASSERT_EQ(2, rowReader->next(2, result));
+  assertEqualVectors(expected, result);
+  EXPECT_EQ(0, rowReader->next(2, result));
 }
 
-struct FlatMapReaderWithKeyFilter {
-  std::unique_ptr<dwrf::Writer> writer;
-  std::unique_ptr<DwrfReader> reader;
-  std::unique_ptr<dwio::common::RowReader> rowReader;
-  RowTypePtr schema;
-  VectorPtr batch;
-};
+} // namespace
 
-FlatMapReaderWithKeyFilter createFlatMapReaderWithKeyFilter(
+TestReader::FlatMapReaderWithKeyFilter
+TestReader::createFlatMapReaderWithKeyFilter(
     const std::vector<VectorPtr>& inputs,
-    std::shared_ptr<common::Filter> keyFilter,
-    memory::MemoryPool* pool,
-    const std::shared_ptr<io::IoStatistics>& dataIoStats,
-    const std::shared_ptr<io::IoStatistics>& metadataIoStats) {
+    std::shared_ptr<common::Filter> keyFilter) {
   auto config = std::make_shared<dwrf::Config>();
   config->set(dwrf::Config::FLATTEN_MAP, true);
   config->set(dwrf::Config::MAP_FLAT_COLS, {0});
 
   auto schema = asRowType(inputs.front()->type());
-  auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
-  scanSpec->addAllChildFields(*schema);
+  auto scanSpec = common::ScanSpec::allFieldsRoot(*schema);
   scanSpec->childByName("c0")
       ->childByName(common::ScanSpec::kMapKeysFieldName)
       ->setFilter(std::move(keyFilter));
 
-  auto [writer, reader] = createWriterReader(
-      inputs, scanSpec, pool, dataIoStats, metadataIoStats, config);
+  auto reader = writeAndCreateReader(inputs, scanSpec, config);
   RowReaderOptions rowReaderOptions;
   rowReaderOptions.setPreserveFlatMapsInMemory(true);
   auto rowReader = reader->createRowReader(rowReaderOptions);
-  auto batch = BaseVector::create(schema, 0, pool);
   return {
-      std::move(writer),
       std::move(reader),
       std::move(rowReader),
-      std::move(schema),
-      std::move(batch)};
+      BaseVector::create(schema, 0, pool())};
 }
 
-} // namespace
+TEST_F(TestReader, seekToRow) {
+  auto batches = createBatches(
+      {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+       {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}});
+  auto type = batches.front()->type();
+  auto reader =
+      writeAndCreateReader(batches, common::ScanSpec::allFieldsRoot(*type));
+  ASSERT_EQ(reader->getNumberOfStripes(), 2);
+
+  auto rowReader = reader->createDwrfRowReader();
+  auto result = BaseVector::create(type, 0, pool());
+
+  // Seeking within a stripe must advance the selective reader's read offset
+  // before the next read, including when no rows have been read yet.
+  ASSERT_EQ(rowReader->seekToRow(3), 3);
+  ASSERT_EQ(rowReader->next(2, result), 2);
+  assertEqualVectors(batches.front()->slice(3, 2), result);
+
+  ASSERT_EQ(rowReader->seekToRow(7), 7);
+  ASSERT_EQ(rowReader->next(2, result), 2);
+  assertEqualVectors(batches.front()->slice(7, 2), result);
+
+  // Seek into the middle of the second stripe.
+  ASSERT_EQ(rowReader->seekToRow(13), 13);
+  ASSERT_EQ(rowReader->next(2, result), 2);
+  assertEqualVectors(batches.back()->slice(3, 2), result);
+
+  // Seek back to the middle of the first stripe.
+  ASSERT_EQ(rowReader->seekToRow(3), 3);
+  ASSERT_EQ(rowReader->next(2, result), 2);
+  assertEqualVectors(batches.front()->slice(3, 2), result);
+
+  ASSERT_EQ(rowReader->seekToRow(19), 19);
+  ASSERT_EQ(rowReader->next(2, result), 1);
+  assertEqualVectors(batches.back()->slice(9, 1), result);
+  EXPECT_EQ(rowReader->next(2, result), 0);
+}
+
+TEST_F(TestReader, seekToRowAfterDeletedBatch) {
+  auto batches = createBatches({{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}});
+  auto type = batches.front()->type();
+  auto reader =
+      writeAndCreateReader(batches, common::ScanSpec::allFieldsRoot(*type));
+  auto rowReader = reader->createDwrfRowReader();
+  auto result = BaseVector::create(type, 0, pool());
+
+  ASSERT_EQ(rowReader->seekToRow(2), 2);
+  const uint64_t deletedRows = 0b11;
+  const Mutation mutation{.deletedRows = &deletedRows};
+  ASSERT_EQ(rowReader->next(2, result, &mutation), 2);
+  ASSERT_EQ(result->size(), 0);
+
+  ASSERT_NO_THROW(rowReader->seekToRow(7));
+  ASSERT_EQ(rowReader->next(2, result), 2);
+  assertEqualVectors(batches.front()->slice(7, 2), result);
+}
+
+TEST_F(TestReader, seekToRowWithStrideFilter) {
+  // Row groups contain 1, 0 in the first stripe and 0, 1 in the second.
+  auto input = makeRowVector({makeFlatVector<int32_t>(
+      4000, [](auto row) { return row < 1000 || row >= 3000; })});
+  auto config = std::make_shared<Config>();
+  config->set(Config::ROW_INDEX_STRIDE, 1000u);
+  auto scanSpec = common::ScanSpec::allFieldsRoot(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintRange>(1, 1, false));
+  auto reader = writeAndCreateReader({input}, scanSpec, config, [] {
+    return std::make_unique<RowThresholdFlushPolicy>(2000);
+  });
+  ASSERT_EQ(reader->getNumberOfStripes(), 2);
+
+  auto rowReader = reader->createDwrfRowReader();
+  auto result = BaseVector::create(input->type(), 0, pool());
+  ASSERT_EQ(rowReader->next(2, result), 2);
+
+  // The first stripe's bitmap must not skip matching rows in the second.
+  ASSERT_EQ(rowReader->seekToRow(3000), 3000);
+  ASSERT_EQ(rowReader->next(2, result), 2);
+  assertEqualVectors(input->slice(3000, 2), result);
+}
 
 TEST_F(TestReader, resetFilterCachesWithoutStripeInRange) {
   auto batches = createBatches({{0, 1, 2, 3}});
   auto schema = asRowType(batches.front()->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] =
-      createWriterReader(batches, spec, pool(), dataIoStats_, metadataIoStats_);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader(batches, spec);
   RowReaderOptions options;
   // The file is nonempty, but its header contains no stripe.
   options.range(0, 1);
@@ -2455,12 +2057,9 @@ TEST_F(TestReader, resetFilterCachesWithoutStripeInRange) {
 TEST_F(TestReader, resetFilterCachesAfterEof) {
   auto batches = createBatches({{0, 1, 2, 3}});
   auto schema = asRowType(batches.front()->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] =
-      createWriterReader(batches, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions options;
-  auto rowReader = reader->createRowReader(options);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader(batches, spec);
+  auto rowReader = reader->createRowReader();
   auto output = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(10, output), 4);
   assertEqualVectors(batches.front(), output);
@@ -2477,10 +2076,8 @@ TEST_F(TestReader, resetFilterCachesAfterEof) {
 TEST_F(TestReader, resetFilterCachesBeforeFirstStripeLoad) {
   auto batches = createBatches({{0, 1, 2, 3}});
   auto schema = asRowType(batches.front()->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] =
-      createWriterReader(batches, spec, pool(), dataIoStats_, metadataIoStats_);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader(batches, spec);
   RowReaderOptions options;
   options.setEagerFirstStripeLoad(false);
   auto rowReader = reader->createRowReader(options);
@@ -2498,15 +2095,12 @@ TEST_F(TestReader, resetFilterCachesOnActiveStripe) {
   auto input = makeRowVector({makeFlatVector<std::string>(
       1024, [](auto row) { return row % 2 == 0 ? "a" : "b"; })});
   auto schema = asRowType(input->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("c0")->setFilter(
       std::make_unique<common::BytesValues>(
           std::vector<std::string>{"a", "b"}, false));
-  auto [writer, reader] =
-      createWriterReader({input}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions options;
-  auto rowReader = reader->createRowReader(options);
+  auto reader = writeAndCreateReader({input}, spec);
+  auto rowReader = reader->createRowReader();
   auto output = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(128, output), 128);
   assertEqualVectors(input->slice(0, 128), output);
@@ -2543,12 +2137,10 @@ TEST_F(TestReader, alwaysTrueFilterKeepsNulls) {
     SCOPED_TRACE(column->toString());
     auto input = makeRowVector({column});
     auto schema = asRowType(input->type());
-    auto spec = std::make_shared<common::ScanSpec>("<root>");
-    spec->addAllChildFields(*schema);
+    auto spec = common::ScanSpec::allFieldsRoot(*schema);
     spec->childByName("c0")->setFilter(std::make_unique<common::AlwaysTrue>());
-    auto [writer, reader] = createWriterReader(
-        {input}, spec, pool(), dataIoStats_, metadataIoStats_);
-    auto rowReader = reader->createRowReader(RowReaderOptions{});
+    auto reader = writeAndCreateReader({input}, spec);
+    auto rowReader = reader->createRowReader();
     auto output = BaseVector::create(schema, 0, pool());
     ASSERT_EQ(rowReader->next(kSize, output), kSize);
     assertEqualVectors(input, output);
@@ -2563,14 +2155,12 @@ TEST_F(TestReader, alwaysTrueFilterWithRangeFilter) {
       makeFlatVector<int64_t>(kSize, std::identity{}),
   });
   auto schema = asRowType(input->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("c0")->setFilter(std::make_unique<common::AlwaysTrue>());
   spec->childByName("c1")->setFilter(
       std::make_unique<common::BigintRange>(100, 199, false));
-  auto [writer, reader] =
-      createWriterReader({input}, spec, pool(), dataIoStats_, metadataIoStats_);
-  auto rowReader = reader->createRowReader(RowReaderOptions{});
+  auto reader = writeAndCreateReader({input}, spec);
+  auto rowReader = reader->createRowReader();
   auto output = BaseVector::create(schema, 0, pool());
   // next() returns rows scanned, including those the BigintRange drops.
   ASSERT_EQ(rowReader->next(kSize, output), kSize);
@@ -2589,10 +2179,8 @@ TEST_F(TestReader, setRowNumberColumnInfo) {
   auto batches = createBatches(integerValues);
   auto schema = asRowType(batches[0]->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] =
-      createWriterReader(batches, spec, pool(), dataIoStats_, metadataIoStats_);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader(batches, spec);
   RowReaderOptions rowReaderOpts;
   RowNumberColumnInfo rowNumberColumnInfo;
   rowNumberColumnInfo.insertPosition = 1;
@@ -2618,10 +2206,8 @@ TEST_F(TestReader, reuseRowNumberColumn) {
   auto batches = createBatches(integerValues);
   auto schema = asRowType(batches[0]->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] =
-      createWriterReader(batches, spec, pool(), dataIoStats_, metadataIoStats_);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader(batches, spec);
   RowReaderOptions rowReaderOpts;
   RowNumberColumnInfo rowNumberColumnInfo;
   rowNumberColumnInfo.insertPosition = 1;
@@ -2683,18 +2269,13 @@ class SplitRowRangeTest : public TestReader {
     for (int32_t i = 0; i < 7'500; ++i) {
       values[i / 2'500].push_back(i);
     }
-    batches_ = createBatches(values);
-    schema_ = asRowType(batches_[0]->type());
+    auto batches = createBatches(values);
+    schema_ = asRowType(batches.front()->type());
     auto config = std::make_shared<dwrf::Config>();
     config->set(dwrf::Config::ROW_INDEX_STRIDE, static_cast<uint32_t>(1'000));
-    auto sink = std::make_unique<MemorySink>(
-        1 << 20, FileSink::Options{.pool = pool()});
-    auto* sinkPtr = sink.get();
-    writer_ = E2EWriterTestUtil::writeData(
-        std::move(sink), schema_, batches_, config, [] {
-          return std::make_unique<RowThresholdFlushPolicy>(2'500);
-        });
-    data_ = std::string(sinkPtr->data(), sinkPtr->size());
+    data_ = writeDwrfFile(batches, pool(), config, [] {
+      return std::make_unique<RowThresholdFlushPolicy>(2'500);
+    });
     reader_ = createReader(makeScanSpec());
     ASSERT_EQ(reader_->getFooter().stripesSize(), 3);
     for (int i = 0; i < 3; ++i) {
@@ -2706,22 +2287,15 @@ class SplitRowRangeTest : public TestReader {
   std::unique_ptr<DwrfReader> createReader(
       const std::shared_ptr<common::ScanSpec>& scanSpec,
       std::shared_ptr<random::RandomSkipTracker> randomSkip = nullptr) {
-    dwio::common::ReaderOptions readerOpts(pool(), scanSpec);
-    readerOpts.setDataIoStats(dataIoStats_);
-    readerOpts.setMetadataIoStats(metadataIoStats_);
+    auto readerOpts = makeReaderOptions(scanSpec);
     readerOpts.setFileFormat(FileFormat::DWRF);
     readerOpts.setRandomSkip(std::move(randomSkip));
-    return DwrfReader::create(
-        std::make_unique<BufferedInput>(
-            std::make_shared<InMemoryReadFile>(data_),
-            FileIoContext{.pool = pool()}),
-        readerOpts);
+    return openMemoryReader(data_, readerOpts);
   }
 
   std::shared_ptr<common::ScanSpec> makeScanSpec(
       std::unique_ptr<common::Filter> filter = nullptr) const {
-    auto spec = std::make_shared<common::ScanSpec>("<root>");
-    spec->addAllChildFields(*schema_);
+    auto spec = common::ScanSpec::allFieldsRoot(*schema_);
     if (filter) {
       spec->childByName("c0")->setFilter(std::move(filter));
     }
@@ -2759,9 +2333,7 @@ class SplitRowRangeTest : public TestReader {
 
   static constexpr uint64_t kAll{std::numeric_limits<uint64_t>::max()};
 
-  std::vector<VectorPtr> batches_;
   RowTypePtr schema_;
-  std::unique_ptr<dwrf::Writer> writer_;
   std::string data_;
   std::unique_ptr<DwrfReader> reader_;
 };
@@ -2780,7 +2352,7 @@ TEST_F(SplitRowRangeTest, selective) {
 }
 
 TEST_F(SplitRowRangeTest, nonSelective) {
-  auto reader = createReader(nullptr);
+  auto reader = createReader(makeScanSpec());
   EXPECT_EQ(
       read(*reader->createRowReader(options({1'500, 800}))),
       rows(1'500, 2'300));
@@ -2914,12 +2486,10 @@ TEST_F(TestReader, explicitRowNumberColumn) {
   spec->addField("c0", 0);
   spec->addField("$row_number", 1)
       ->setColumnType(common::ScanSpec::ColumnType::kRowIndex);
-  auto [writer, reader] =
-      createWriterReader(batches, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
+  auto reader = writeAndCreateReader(batches, spec);
   {
     SCOPED_TRACE("Selective no filter");
-    auto rowReader = reader->createRowReader(rowReaderOpts);
+    auto rowReader = reader->createRowReader();
     verifyRowNumbers(*rowReader, pool(), 16, true);
   }
   spec->childByName("c0")->setFilter(
@@ -2927,7 +2497,7 @@ TEST_F(TestReader, explicitRowNumberColumn) {
   spec->resetCachedValues(true);
   {
     SCOPED_TRACE("Selective with filter");
-    auto rowReader = reader->createRowReader(rowReaderOpts);
+    auto rowReader = reader->createRowReader();
     verifyRowNumbers(*rowReader, pool(), 6, true);
   }
 }
@@ -2947,17 +2517,14 @@ TEST_F(TestReader, failToReuseReaderNulls) {
       makeNamedRowVector("c", makeFlatIdentityVector<int64_t>(11)),
   });
   auto schema = asRowType(data->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("c0")->childByName("a")->setFilter(
       std::make_unique<common::BigintRange>(
           0, std::numeric_limits<int64_t>::max(), false));
   spec->childByName("c1")->childByName("c")->setFilter(
       std::make_unique<common::BigintRange>(0, 4, false));
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createRowReader();
   auto result = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(10, result), 10);
   ASSERT_EQ(result->size(), 5);
@@ -2999,16 +2566,13 @@ TEST_F(TestReader, readFlatMapsSomeEmpty) {
   config->set(dwrf::Config::MAP_FLAT_COLS, {0});
 
   auto schema = asRowType(row->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("a")
       ->childByName(common::ScanSpec::kMapKeysFieldName)
       ->setFilter(common::createBigintValues({1, 2, 3}, false));
-  auto [writer, reader] = createWriterReader(
-      {row}, spec, pool(), dataIoStats_, metadataIoStats_, config);
-  RowReaderOptions rowReaderOpts;
+  auto reader = writeAndCreateReader({row}, spec, config);
 
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(schema, 0, pool());
 
   ASSERT_TRUE(rowReader->next(4, batch));
@@ -3064,16 +2628,13 @@ TEST_F(TestReader, readFlatMapsWithNullMaps) {
   config->set(dwrf::Config::MAP_FLAT_COLS, {0});
 
   auto schema = asRowType(row->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("a")
       ->childByName(common::ScanSpec::kMapKeysFieldName)
       ->setFilter(common::createBigintValues({1, 2, 3}, false));
-  auto [writer, reader] = createWriterReader(
-      {row}, spec, pool(), dataIoStats_, metadataIoStats_, config);
-  RowReaderOptions rowReaderOpts;
+  auto reader = writeAndCreateReader({row}, spec, config);
 
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(schema, 0, pool());
 
   ASSERT_TRUE(rowReader->next(8, batch));
@@ -3120,11 +2681,9 @@ TEST_F(TestReader, readFlatMapsAsFlatMaps) {
     config->set(dwrf::Config::MAP_FLAT_COLS, {0});
 
     auto schema = asRowType(input->type());
-    auto spec = std::make_shared<common::ScanSpec>("<root>");
-    spec->addAllChildFields(*schema);
+    auto spec = common::ScanSpec::allFieldsRoot(*schema);
 
-    auto [writer, reader] = createWriterReader(
-        {input}, spec, pool(), dataIoStats_, metadataIoStats_, config);
+    auto reader = writeAndCreateReader({input}, spec, config);
     RowReaderOptions rowReaderOpts;
     rowReaderOpts.setPreserveFlatMapsInMemory(true);
 
@@ -3181,11 +2740,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsWithKeyFilter) {
   });
   auto input = makeRowVector({flatMap->toMapVector()});
   auto result = createFlatMapReaderWithKeyFilter(
-      {input},
-      common::createBigintValues({1, 2}, false),
-      pool(),
-      dataIoStats_,
-      metadataIoStats_);
+      {input}, common::createBigintValues({1, 2}, false));
 
   ASSERT_EQ(
       result.rowReader->next(flatMap->size(), result.batch), flatMap->size());
@@ -3246,8 +2801,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsWithFilter) {
   }
 
   auto verify = [&](bool filterMap, bool filterOther) {
-    auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
-    scanSpec->addAllChildFields(*schema);
+    auto scanSpec = common::ScanSpec::allFieldsRoot(*schema);
     if (filterMap) {
       scanSpec->childByName("c0")->setFilter(
           std::make_unique<common::IsNotNull>());
@@ -3266,8 +2820,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsWithFilter) {
       }
     }
     ASSERT_LT(passing.size(), static_cast<size_t>(kNumRows));
-    auto [writer, reader] = createWriterReader(
-        {input}, scanSpec, pool(), dataIoStats_, metadataIoStats_, config);
+    auto reader = writeAndCreateReader({input}, scanSpec, config);
     RowReaderOptions rowReaderOptions;
     rowReaderOptions.setPreserveFlatMapsInMemory(true);
     auto rowReader = reader->createRowReader(rowReaderOptions);
@@ -3312,10 +2865,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsWithStringKeyFilter) {
   auto result = createFlatMapReaderWithKeyFilter(
       {input},
       std::make_unique<common::BytesValues>(
-          std::vector<std::string>{"a", "c"}, false),
-      pool(),
-      dataIoStats_,
-      metadataIoStats_);
+          std::vector<std::string>{"a", "c"}, false));
 
   ASSERT_EQ(
       result.rowReader->next(flatMap->size(), result.batch), flatMap->size());
@@ -3341,11 +2891,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsKeyFilterExcludesAllKeys) {
   });
   auto input = makeRowVector({flatMap->toMapVector()});
   auto result = createFlatMapReaderWithKeyFilter(
-      {input},
-      common::createBigintValues({99}, false),
-      pool(),
-      dataIoStats_,
-      metadataIoStats_);
+      {input}, common::createBigintValues({99}, false));
 
   ASSERT_EQ(
       result.rowReader->next(flatMap->size(), result.batch), flatMap->size());
@@ -3375,11 +2921,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsWithKeyFilterAndNullMaps) {
   });
   auto input = makeRowVector({flatMap->toMapVector()});
   auto result = createFlatMapReaderWithKeyFilter(
-      {input},
-      common::createBigintValues({1, 2, 3}, false),
-      pool(),
-      dataIoStats_,
-      metadataIoStats_);
+      {input}, common::createBigintValues({1, 2, 3}, false));
 
   ASSERT_EQ(
       result.rowReader->next(flatMap->size(), result.batch), flatMap->size());
@@ -3414,11 +2956,7 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsMultiStripeWithKeyFilter) {
 
   // simpleFlushPolicyFactory(true) produces one stripe per batch.
   auto result = createFlatMapReaderWithKeyFilter(
-      {stripe1, stripe2},
-      common::createBigintValues({1, 2}, false),
-      pool(),
-      dataIoStats_,
-      metadataIoStats_);
+      {stripe1, stripe2}, common::createBigintValues({1, 2}, false));
   ASSERT_EQ(result.reader->getNumberOfStripes(), 2);
 
   uint64_t totalRows = 0;
@@ -3467,11 +3005,9 @@ TEST_F(TestReader, readFlatMapMultiStripeDifferentKeys) {
   // simpleFlushPolicyFactory(true) produces one stripe per batch.
 
   auto schema = asRowType(stripe1->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
 
-  auto [writer, reader] = createWriterReader(
-      {stripe1, stripe2}, spec, pool(), dataIoStats_, metadataIoStats_, config);
+  auto reader = writeAndCreateReader({stripe1, stripe2}, spec, config);
   ASSERT_EQ(reader->getNumberOfStripes(), 2);
   RowReaderOptions rowReaderOpts;
   rowReaderOpts.setPreserveFlatMapsInMemory(true);
@@ -3505,12 +3041,10 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsWithSharedMapValues) {
   config->set(dwrf::Config::FLATTEN_MAP, true);
   config->set(dwrf::Config::MAP_FLAT_COLS, {0});
   auto schema = asRowType(row->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("c1")->setFilter(
       std::make_unique<common::BigintRange>(8, 19, false));
-  auto [writer, reader] = createWriterReader(
-      {row}, spec, pool(), dataIoStats_, metadataIoStats_, config);
+  auto reader = writeAndCreateReader({row}, spec, config);
   RowReaderOptions rowReaderOpts;
   rowReaderOpts.setPreserveFlatMapsInMemory(true);
   auto rowReader = reader->createRowReader(rowReaderOpts);
@@ -3554,13 +3088,11 @@ TEST_F(TestReader, deltaUpdateOfAllNullColumnWithPreviousBatchHeld) {
       makeFlatVector<int64_t>(kNumRows, std::identity{}),
   });
   auto schema = asRowType(input->type());
-  auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
-  scanSpec->addAllChildFields(*schema);
+  auto scanSpec = common::ScanSpec::allFieldsRoot(*schema);
   ExclusiveUpdater updater;
   scanSpec->childByName("c0")->setDeltaUpdate(&updater);
-  auto [writer, reader] = createWriterReader(
-      {input}, scanSpec, pool(), dataIoStats_, metadataIoStats_);
-  auto rowReader = reader->createRowReader(RowReaderOptions{});
+  auto reader = writeAndCreateReader({input}, scanSpec);
+  auto rowReader = reader->createRowReader();
 
   VectorPtr batch = BaseVector::create(schema, 0, pool());
   VectorPtr previousValues;
@@ -3630,14 +3162,12 @@ TEST_F(TestReader, readFlatMapsAsFlatMapsReusingBuffers) {
 
   auto makeRowReader = [&](std::string_view filteredColumn,
                            std::unique_ptr<common::Filter> filter) {
-    auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
-    scanSpec->addAllChildFields(*schema);
+    auto scanSpec = common::ScanSpec::allFieldsRoot(*schema);
     if (filter) {
       scanSpec->childByName(std::string(filteredColumn))
           ->setFilter(std::move(filter));
     }
-    auto [writer, reader] = createWriterReader(
-        {input}, scanSpec, pool(), dataIoStats_, metadataIoStats_, config);
+    auto reader = writeAndCreateReader({input}, scanSpec, config);
     RowReaderOptions rowReaderOptions;
     rowReaderOptions.setPreserveFlatMapsInMemory(true);
     return reader->createRowReader(rowReaderOptions);
@@ -3782,13 +3312,11 @@ TEST_F(TestReader, readPlainColumnReusingResults) {
           [](auto row) { return row / kBatchSize % 2 == 0 && row % 3 == 0; }),
   });
   auto schema = asRowType(input->type());
-  auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
-  scanSpec->addAllChildFields(*schema);
+  auto scanSpec = common::ScanSpec::allFieldsRoot(*schema);
   scanSpec->childByName("c0")->setFilter(
       std::make_unique<common::BigintRange>(0, kNumRows, true));
-  auto [writer, reader] = createWriterReader(
-      {input}, scanSpec, pool(), dataIoStats_, metadataIoStats_);
-  auto rowReader = reader->createRowReader(RowReaderOptions{});
+  auto reader = writeAndCreateReader({input}, scanSpec);
+  auto rowReader = reader->createRowReader();
 
   VectorPtr batch = BaseVector::create(schema, 0, pool());
   const BaseVector* lastColumn{nullptr};
@@ -3844,15 +3372,12 @@ TEST_F(TestReader, readStructWithWholeBatchFiltered) {
   auto row = makeNamedRowVector("c0", c0);
 
   auto schema = asRowType(row->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   // Create a filter that will filter out all rows in the first batch.
   spec->childByName("c0")->setFilter(std::make_unique<common::IsNotNull>());
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
+  auto reader = writeAndCreateReader({row}, spec);
 
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(schema, 0, pool());
 
   ASSERT_TRUE(rowReader->next(batchSize, batch));
@@ -3895,20 +3420,15 @@ TEST_F(TestReader, readStringDictionaryAsFlat) {
           nullptr, indices, 200, makeFlatVector(dictionary)),
   });
   auto rowType = asRowType(batch->type());
-  auto spec = std::make_shared<common::ScanSpec>("root");
-  spec->addAllChildFields(*rowType);
-  auto [writer, reader] = createWriterReader(
+  auto spec = common::ScanSpec::allFieldsRoot(*rowType);
+  auto reader = writeAndCreateReader(
       {batch},
       spec,
-      pool(),
-      dataIoStats_,
-      metadataIoStats_,
       std::make_shared<dwrf::Config>(),
       // The always true flush policy would disable dictionary encoding at least
       // for first batch.
       E2EWriterTestUtil::simpleFlushPolicyFactory(false));
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
   auto actual = BaseVector::create(rowType, 0, pool());
   ASSERT_EQ(rowReader->next(20, actual), 20);
   ASSERT_EQ(actual->size(), 20);
@@ -3927,7 +3447,7 @@ TEST_F(TestReader, readStringDictionaryAsFlat) {
       std::make_unique<common::BytesValues>(
           std::vector<std::string>{"aaaaaaaaaaaaaaaaaaaa"}, false));
   spec->resetCachedValues(true);
-  rowReader = reader->createRowReader(rowReaderOpts);
+  rowReader = reader->createRowReader();
   ASSERT_EQ(rowReader->next(20, actual), 20);
   ASSERT_EQ(actual->size(), 1);
   ASSERT_TRUE(actual->as<RowVector>()->childAt(0)->isFlatEncoding());
@@ -3953,12 +3473,9 @@ TEST_F(TestReader, missingSubfieldsNoResultReusing) {
       }),
   });
   auto schema = ROW({{"c0", ROW({{"c0", BIGINT()}, {"c1", VARCHAR()}})}});
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] =
-      createWriterReader({batch}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader({batch}, spec);
+  auto rowReader = reader->createRowReader();
   auto actual = BaseVector::create(schema, 0, pool());
   // Hold a second reference to result so it cannot be reused.
   auto actual2 = actual;
@@ -3972,6 +3489,107 @@ TEST_F(TestReader, missingSubfieldsNoResultReusing) {
   assertEqualVectors(expected, actual);
 }
 
+// A subfield missing in the middle of a file struct reads as null, and the
+// subfields after it bind by name. In position mode, a file schema first
+// renames the file subfields by position. In field-ID mode, the field IDs
+// rename them.
+TEST_F(TestReader, missingSubfieldInMiddle) {
+  constexpr int kSize = 10;
+  const auto batch = makeRowVector({
+      makeRowVector(
+          {"a", "c"},
+          {
+              makeFlatIdentityVector<int64_t>(kSize),
+              makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; }),
+          }),
+  });
+  auto sink =
+      std::make_unique<MemorySink>(1 << 20, FileSink::Options{.pool = pool()});
+  auto* sinkPtr = sink.get();
+  auto dwrfOptions =
+      std::make_shared<DwrfWriterOptions>(std::make_shared<dwrf::Config>());
+  // Stamps the field IDs of c0, a and c, keyed by pre-order node ID.
+  dwrfOptions->schemaAttributes = {
+      {1, {{"iceberg.id", "1"}}},
+      {2, {{"iceberg.id", "2"}}},
+      {3, {{"iceberg.id", "4"}}},
+  };
+  dwio::common::WriterOptions writerOptions;
+  writerOptions.schema = batch->type();
+  writerOptions.formatSpecificOptions = dwrfOptions;
+  dwrf::Writer writer{writerOptions, std::move(sink), *rootPool_};
+  writer.write(batch);
+  writer.close();
+  const std::string data(sinkPtr->data(), sinkPtr->size());
+
+  const auto requestedType =
+      ROW("c0", ROW({{"a", BIGINT()}, {"b", BIGINT()}, {"c", BIGINT()}}));
+  // Field IDs of 'requestedType', which only field-ID mode reads.
+  const std::vector<FieldId> fieldIds{{1, {{2, {}}, {3, {}}, {4, {}}}}};
+  const auto byName = makeRowVector({
+      makeRowVector(
+          {"a", "b", "c"},
+          {
+              makeFlatIdentityVector<int64_t>(kSize),
+              BaseVector::createNullConstant(BIGINT(), kSize, pool()),
+              makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; }),
+          }),
+  });
+  const auto byPosition = makeRowVector({
+      makeRowVector(
+          {"a", "b", "c"},
+          {
+              makeFlatIdentityVector<int64_t>(kSize),
+              makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; }),
+              BaseVector::createNullConstant(BIGINT(), kSize, pool()),
+          }),
+  });
+
+  struct TestParam {
+    ColumnMappingMode mappingMode;
+    // Names the file subfields take by position, or null to keep the file
+    // names.
+    RowTypePtr fileSchema;
+    RowVectorPtr expected;
+
+    std::string debugString() const {
+      return fmt::format(
+          "mappingMode {}, fileSchema {}",
+          mappingMode,
+          fileSchema == nullptr ? "null" : fileSchema->toString());
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {ColumnMappingMode::kPosition, nullptr, byName},
+      {ColumnMappingMode::kPosition,
+       ROW("c0", ROW({{"a", BIGINT()}, {"c", BIGINT()}, {"b", BIGINT()}})),
+       byName},
+      {ColumnMappingMode::kPosition, requestedType, byPosition},
+      {ColumnMappingMode::kName, requestedType, byName},
+      {ColumnMappingMode::kFieldId, requestedType, byName},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto spec = std::make_shared<common::ScanSpec>("<root>");
+    spec->addAllChildFields(*requestedType);
+    dwio::common::ReaderOptions readerOpts(pool(), spec);
+    readerOpts.setFileFormat(FileFormat::DWRF);
+    readerOpts.setColumnMappingMode(testData.mappingMode);
+    readerOpts.setFileSchema(testData.fileSchema);
+    readerOpts.setFieldIds(fieldIds);
+    auto reader = DwrfReader::create(
+        std::make_unique<BufferedInput>(
+            std::make_shared<InMemoryReadFile>(data),
+            FileIoContext{.pool = pool()}),
+        readerOpts);
+    RowReaderOptions rowReaderOpts;
+    auto rowReader = reader->createRowReader(rowReaderOpts);
+    VectorPtr actual = BaseVector::create(requestedType, 0, pool());
+    ASSERT_EQ(rowReader->next(1'024, actual), kSize);
+    assertEqualVectors(testData.expected, actual);
+  }
+}
+
 // Ensure there is enough data before switching to fast path.
 TEST_F(TestReader, selectiveStringDirectFastPath) {
   auto genStr = [](auto i) {
@@ -3982,13 +3600,10 @@ TEST_F(TestReader, selectiveStringDirectFastPath) {
       makeFlatVector<StringView>(17, genStr),
   });
   auto schema = asRowType(batch->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] =
-      createWriterReader({batch}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader({batch}, spec);
   spec->childByName("c0")->setFilter(common::createBigintValues({1}, false));
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
   auto actual = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(1024, actual), batch->size());
   auto expected = makeRowVector({
@@ -4008,13 +3623,10 @@ TEST_F(TestReader, selectiveStringDirect) {
       makeFlatVector<StringView>(17, genStr),
   });
   auto schema = asRowType(batch->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] =
-      createWriterReader({batch}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader({batch}, spec);
   spec->childByName("c0")->setFilter(common::createBigintValues({1}, false));
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto rowReader = reader->createRowReader();
   auto actual = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(1024, actual), batch->size());
   auto expected = makeRowVector({
@@ -4032,12 +3644,9 @@ TEST_F(TestReader, selectiveFlatMapFastPathAllInlinedStringKeys) {
   config->set(dwrf::Config::FLATTEN_MAP, true);
   config->set(dwrf::Config::MAP_FLAT_COLS, {0});
   auto schema = asRowType(row->type());
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
-  auto [writer, reader] = createWriterReader(
-      {row}, spec, pool(), dataIoStats_, metadataIoStats_, config);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
+  auto reader = writeAndCreateReader({row}, spec, config);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(10, batch), 2);
   assertEqualVectors(batch, row);
@@ -4046,19 +3655,13 @@ TEST_F(TestReader, selectiveFlatMapFastPathAllInlinedStringKeys) {
 TEST_F(TestReader, skipLongString) {
   // c0 in long_string.dwrf has 25 rows of 200,000,000 character long strings,
   // whose values are repeated 'a' to 'y' respectively.
-  auto input = std::make_unique<BufferedInput>(
-      std::make_shared<LocalReadFile>(getExampleFilePath("long_string.dwrf")),
-      FileIoContext{.pool = pool()});
   auto spec = std::make_shared<common::ScanSpec>("<root>");
   spec->addField("c0", 0);
   spec->getOrCreateChild("c1")->setFilter(
       std::make_unique<common::BoolValue>(true, false));
-  dwio::common::ReaderOptions readerOpts(pool(), spec);
-  readerOpts.setDataIoStats(dataIoStats_);
-  readerOpts.setMetadataIoStats(metadataIoStats_);
+  auto readerOpts = makeReaderOptions(spec);
   readerOpts.setFileFormat(FileFormat::DWRF);
-  RowReaderOptions rowReaderOpts;
-  auto reader = DwrfReader::create(std::move(input), readerOpts);
+  auto reader = openReader(getExampleFilePath("long_string.dwrf"), readerOpts);
   VectorPtr batch = BaseVector::create(ROW({"c0"}, {VARCHAR()}), 0, pool());
   auto validate = [](const VectorPtr& batch) {
     ASSERT_EQ(batch->size(), 1);
@@ -4074,7 +3677,7 @@ TEST_F(TestReader, skipLongString) {
   };
   {
     SCOPED_TRACE("Skip");
-    auto rowReader = reader->createRowReader(rowReaderOpts);
+    auto rowReader = reader->createRowReader();
     ASSERT_EQ(rowReader->next(24, batch), 24);
     ASSERT_EQ(batch->size(), 0);
     ASSERT_EQ(rowReader->next(2, batch), 1);
@@ -4082,7 +3685,7 @@ TEST_F(TestReader, skipLongString) {
   }
   {
     SCOPED_TRACE("Filter");
-    auto rowReader = reader->createRowReader(rowReaderOpts);
+    auto rowReader = reader->createRowReader();
     ASSERT_EQ(rowReader->next(26, batch), 25);
     validate(batch);
   }
@@ -4093,13 +3696,10 @@ TEST_F(TestReader, mapAsStruct) {
       makeMapVector<int32_t, int64_t>({{{1, 4}, {2, 5}}, {{1, 6}, {3, 7}}}),
   });
   auto outType = ROW({"c0"}, {ROW({"3", "1"}, BIGINT())});
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   spec->childByName("c0")->setFlatMapAsStruct(true);
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(rowReader->next(10, batch), 2);
   auto expected = makeRowVector({
@@ -4121,16 +3721,13 @@ TEST_F(TestReader, mapAsStructFilterAfterRead) {
   });
   auto outType =
       ROW({"c0", "c1"}, {ROW({"3", "1"}, BIGINT()), ROW({"c0"}, BIGINT())});
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   auto* c0Spec = spec->childByName("c0");
   c0Spec->setFlatMapAsStruct(true);
   c0Spec->setFilter(std::make_shared<common::IsNotNull>());
   spec->childByName("c1")->setFilter(std::make_shared<common::IsNotNull>());
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(rowReader->next(10, batch), 3);
   auto expected = makeRowVector({
@@ -4164,16 +3761,13 @@ TEST_F(TestReader, mapAsStructNullChildrenWithReuse) {
   });
   auto outType =
       ROW({"c0", "c1"}, {ROW({"3", "1"}, BIGINT()), ROW({"c0"}, BIGINT())});
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   auto* c0Spec = spec->childByName("c0");
   c0Spec->setFlatMapAsStruct(true);
   c0Spec->setFilter(std::make_shared<common::IsNotNull>());
   spec->childByName("c1")->setFilter(std::make_shared<common::IsNotNull>());
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   // Hold a second reference so the result is not singly referenced; this forces
   // prepareResult() down the fillRowVectorChildren() path, producing a
@@ -4195,13 +3789,10 @@ TEST_F(TestReader, mapAsStructNullChildrenWithReuse) {
 TEST_F(TestReader, mapAsStructAllEmpty) {
   auto row = makeRowVector({makeMapVector<int32_t, int64_t>({{}, {}})});
   auto outType = ROW({"c0"}, {ROW({"1"}, BIGINT())});
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   spec->childByName("c0")->setFlatMapAsStruct(true);
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(rowReader->next(10, batch), 2);
   auto expected = makeRowVector({
@@ -4217,16 +3808,13 @@ TEST_F(TestReader, mapAsStructConstantField) {
       makeMapVector<int32_t, int64_t>({{{1, 4}, {2, 5}}, {{1, 6}, {3, 7}}}),
   });
   auto outType = ROW("c0", ROW({"3", "1"}, BIGINT()));
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   auto* c0Spec = spec->childByName("c0");
   c0Spec->setFlatMapAsStruct(true);
   c0Spec->childByName("1")->setConstantValue(
       BaseVector::createNullConstant(BIGINT(), 1, pool()));
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(rowReader->next(10, batch), 2);
   auto expected = makeRowVector({
@@ -4247,16 +3835,13 @@ TEST_F(TestReader, mapAsStructConstantFieldCleared) {
       makeMapVector<int32_t, int64_t>({{{1, 4}, {2, 5}}, {{1, 6}, {3, 7}}}),
   });
   auto outType = ROW("c0", ROW({"3", "1"}, BIGINT()));
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   auto* c0Spec = spec->childByName("c0");
   c0Spec->setFlatMapAsStruct(true);
   auto* field1 = c0Spec->childByName("1");
   field1->setConstantValue(BaseVector::createNullConstant(BIGINT(), 1, pool()));
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(rowReader->next(1, batch), 1);
   assertEqualVectors(
@@ -4295,13 +3880,10 @@ TEST_F(TestReader, mapAsStructKeySubsetExtraction) {
   // Project only keys "3" and "1"; keys 2, 4, 5 are unprojected and must be
   // filtered out of the element decode.
   auto outType = ROW({"c0"}, {ROW({"3", "1"}, BIGINT())});
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*outType);
+  auto spec = common::ScanSpec::allFieldsRoot(*outType);
   spec->childByName("c0")->setFlatMapAsStruct(true);
-  auto [writer, reader] =
-      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({row}, spec);
+  auto rowReader = reader->createRowReader();
   VectorPtr batch = BaseVector::create(outType, 0, pool());
   ASSERT_EQ(rowReader->next(10, batch), 5);
   // Rows missing a projected key and empty maps yield a non-null struct with
@@ -4327,25 +3909,21 @@ TEST_F(TestReader, boundedPrefetchReadsAfterRejectedEstimation) {
     batches.push_back(makeRowVector({makeFlatVector<int64_t>(
         100, [stripe](auto row) { return stripe * 100 + row; })}));
   }
-  auto sink =
-      std::make_unique<MemorySink>(1 << 20, FileSink::Options{.pool = pool()});
-  auto* sinkPtr = sink.get();
   auto config = std::make_shared<dwrf::Config>();
   config->set(Config::STRIPE_CACHE_MODE, StripeCacheMode::NA);
-  auto writer = E2EWriterTestUtil::writeData(
-      std::move(sink),
-      asRowType(batches[0]->type()),
+  const auto data = writeDwrfFile(
       batches,
+      pool(),
       config,
       E2EWriterTestUtil::simpleFlushPolicyFactory(true));
-  const std::string data(sinkPtr->data(), sinkPtr->size());
   for (bool preload : {false, true}) {
     SCOPED_TRACE(preload);
     auto readFile =
         std::make_shared<velox::tests::utils::CountingReadFile>(data);
     auto input = std::make_unique<BufferedInput>(
         readFile, FileIoContext{.pool = pool()});
-    dwio::common::ReaderOptions readerOptions(pool(), nullptr);
+    const auto schema = asRowType(batches.front()->type());
+    auto readerOptions = makeReaderOptions(ScanSpec::allFieldsRoot(*schema));
     readerOptions.setFileFormat(FileFormat::DWRF);
     readerOptions.setFilePreloadThreshold(0);
     auto reader = DwrfReader::create(std::move(input), readerOptions);
@@ -4368,7 +3946,7 @@ TEST_F(TestReader, boundedPrefetchReadsAfterRejectedEstimation) {
     auto rowReader = reader->createRowReader(rowOptions);
     for (const auto& expected : batches) {
       const vector_size_t batchSize = 10;
-      VectorPtr result;
+      auto result = BaseVector::create(schema, 0, pool());
       ASSERT_EQ(rowReader->next(batchSize, result), batchSize);
       assertEqualVectors(expected->slice(0, batchSize), result);
       const auto reads = readFile->numReads();
@@ -4406,37 +3984,17 @@ TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
     }));
   }
 
-  // Write the DWRF file - force each batch into its own stripe
-  auto config = std::make_shared<dwrf::Config>();
-
-  auto sink =
-      std::make_unique<MemorySink>(1 << 20, FileSink::Options{.pool = pool()});
-  auto* sinkPtr = sink.get();
-  auto writer = E2EWriterTestUtil::writeData(
-      std::move(sink),
-      asRowType(batches[0]->type()),
-      batches,
-      config,
-      // Force flush after each batch to create separate stripes
-      E2EWriterTestUtil::simpleFlushPolicyFactory(true));
-
-  std::string data(sinkPtr->data(), sinkPtr->size());
-  auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(std::move(data)),
-      FileIoContext{.pool = pool()});
-
   size_t numCompletedLoads{0};
   size_t numScheduledPrefetches{0};
   // Keep speculative loads queued until reader-owned dependencies are freed.
   folly::ManualExecutor executor;
 
-  // Make sure ReaderOptions and DwrfRowReader are freed after {} scope
+  // Destroy the readers before draining the queued loads.
   {
-    dwio::common::ReaderOptions readerOpts(pool(), nullptr);
-    readerOpts.setDataIoStats(dataIoStats_);
-    readerOpts.setMetadataIoStats(metadataIoStats_);
-    readerOpts.setFileFormat(FileFormat::DWRF);
-    auto reader = DwrfReader::create(std::move(input), readerOpts);
+    // Write each batch to its own stripe.
+    const auto schema = asRowType(batches.front()->type());
+    auto reader =
+        writeAndCreateReader(batches, ScanSpec::allFieldsRoot(*schema));
 
     RowReaderOptions rowReaderOpts;
     rowReaderOpts.setUnitLoaderFactory(
@@ -4452,7 +4010,7 @@ TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
             }}));
     auto rowReader = reader->createRowReader(rowReaderOpts);
 
-    VectorPtr batch;
+    auto batch = BaseVector::create(schema, 0, pool());
     ASSERT_EQ(rowReader->next(50, batch), 50);
     EXPECT_EQ(numCompletedLoads, 1);
     EXPECT_EQ(numScheduledPrefetches, 1);
@@ -4473,16 +4031,13 @@ TEST_F(TestReader, extractionTransformMapKeys) {
   auto data = makeNamedRowVector("col", mapVector);
   auto schema = asRowType(data->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
 
   spec->childByName("col")->setExtractionType(
       common::ScanSpec::ExtractionType::kKeys);
 
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createRowReader();
 
   auto result = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(10, result), 2);
@@ -4508,8 +4063,7 @@ TEST_F(TestReader, extractionTransformAfterScanSpecReorder) {
        makeFlatVector<int64_t>(kNumRows, [](auto row) { return 100 + row; }),
        makeFlatIdentityVector<int64_t>(kNumRows)});
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*data->type());
+  auto spec = common::ScanSpec::allFieldsRoot(*data->type());
   spec->childByName("constant")
       ->setConstantValue(BaseVector::createNullConstant(BIGINT(), 1, pool()));
   spec->childByName("id")->setFilter(
@@ -4540,10 +4094,8 @@ TEST_F(TestReader, extractionTransformAfterScanSpecReorder) {
       },
       outputType);
 
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions options;
-  auto rowReader = reader->createRowReader(options);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createRowReader();
   auto result = BaseVector::create(data->type(), 0, pool());
   DecodedVector expectedKeys(*maps->mapKeys());
   int batches = 0;
@@ -4604,16 +4156,13 @@ TEST_F(TestReader, extractionTransformSize) {
   auto data = makeNamedRowVector("col", mapVector);
   auto schema = asRowType(data->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
 
   spec->childByName("col")->setExtractionType(
       common::ScanSpec::ExtractionType::kSize);
 
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createRowReader();
 
   auto result = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(10, result), 2);
@@ -4646,15 +4195,12 @@ TEST_F(TestReader, extractionMapKeySizeWithSeek) {
   auto data = makeNamedRowVector("col", mapVector);
   auto schema = asRowType(data->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("col")->setExtractionType(
       common::ScanSpec::ExtractionType::kSize);
 
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createDwrfRowReader();
 
   // Read & materialize the first 20 rows.
   auto result = BaseVector::create(schema, 0, pool());
@@ -4665,7 +4211,7 @@ TEST_F(TestReader, extractionMapKeySizeWithSeek) {
   // for the 30-row gap.  Without the fix, this VELOX_FAILs at
   // SelectiveMapColumnReaderBase::skip with "repeated reader with no
   // children".
-  ASSERT_NO_THROW(dynamic_cast<DwrfRowReader*>(rowReader.get())->seekToRow(50));
+  ASSERT_NO_THROW(rowReader->seekToRow(50));
 }
 
 TEST_F(TestReader, extractionTransformMapValuesStructField) {
@@ -4682,8 +4228,7 @@ TEST_F(TestReader, extractionTransformMapValuesStructField) {
   auto data = makeNamedRowVector("col", mapVector);
   auto schema = asRowType(data->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
 
   using connector::applyExtractionChain;
   using connector::configureExtractionScanSpec;
@@ -4712,10 +4257,8 @@ TEST_F(TestReader, extractionTransformMapValuesStructField) {
       },
       ARRAY(INTEGER()));
 
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createRowReader();
 
   auto result = BaseVector::create(schema, 0, pool());
   ASSERT_EQ(rowReader->next(10, result), 2);
@@ -4751,15 +4294,12 @@ TEST_F(TestReader, extractionSizeResultVectorReuse) {
   auto data = makeNamedRowVector("col", mapVector);
   auto schema = asRowType(data->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("col")->setExtractionType(
       common::ScanSpec::ExtractionType::kSize);
 
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createRowReader();
 
   auto result = BaseVector::create(schema, 0, pool());
 
@@ -4803,15 +4343,12 @@ TEST_F(TestReader, extractionMapKeysMultipleBatches) {
   auto data = makeNamedRowVector("col", mapVector);
   auto schema = asRowType(data->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("col")->setExtractionType(
       common::ScanSpec::ExtractionType::kKeys);
 
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createRowReader();
 
   auto result = BaseVector::create(schema, 0, pool());
 
@@ -4858,15 +4395,12 @@ TEST_F(TestReader, extractionMapKeysIoReduction) {
   auto data = makeNamedRowVector("col", mapVector);
   auto schema = asRowType(data->type());
 
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
   spec->childByName("col")->setExtractionType(
       common::ScanSpec::ExtractionType::kKeys);
 
-  auto [writer, reader] =
-      createWriterReader({data}, spec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({data}, spec);
+  auto rowReader = reader->createRowReader();
 
   auto result = BaseVector::create(schema, 0, pool());
   uint64_t totalRows = 0;
@@ -4883,52 +4417,19 @@ TEST_F(TestReader, extractionMapKeysIoReduction) {
 
   // Validate IO reduction: MapKeys extraction should read fewer bytes than
   // a full scan because the values stream is not requested.
-  auto sink =
-      std::make_unique<MemorySink>(1 << 20, FileSink::Options{.pool = pool()});
-  auto* sinkPtr = sink.get();
-  auto writerObj = E2EWriterTestUtil::writeData(
-      std::move(sink),
-      schema,
+  const auto fileData = writeDwrfFile(
       {data},
-      std::make_shared<dwrf::Config>(),
+      pool(),
+      std::make_shared<Config>(),
       E2EWriterTestUtil::simpleFlushPolicyFactory(true));
-  std::string fileData(sinkPtr->data(), sinkPtr->size());
 
-  auto runWithSpec =
-      [&](const std::shared_ptr<common::ScanSpec>& scanSpec) -> uint64_t {
-    auto ioStats = std::make_shared<io::IoStatistics>();
-    // Disable coalescing (maxMergeDistance=0) so each stream is read
-    // separately and rawBytesRead reflects actual stream-level I/O.
-    // Disable file preloading so small files don't bypass per-stream IO.
-    auto input = std::make_unique<BufferedInput>(
-        std::make_shared<InMemoryReadFile>(fileData),
-        FileIoContext{.pool = pool()},
-        MetricsLog::voidLog(),
-        ioStats.get(),
-        /*maxMergeDistance=*/0);
-    dwio::common::ReaderOptions readerOpts(pool(), scanSpec);
-    readerOpts.setDataIoStats(ioStats);
-    readerOpts.setMetadataIoStats(ioStats);
-    readerOpts.setFileFormat(FileFormat::DWRF);
-    readerOpts.setFilePreloadThreshold(0);
-    RowReaderOptions rro;
-    auto rdr = DwrfReader::create(std::move(input), readerOpts);
-    auto rr = rdr->createRowReader(rro);
-    auto res = BaseVector::create(schema, 0, pool());
-    while (rr->next(kNumRows, res) > 0) {
-    }
-    return ioStats->rawBytesRead();
-  };
+  auto fullSpec = common::ScanSpec::allFieldsRoot(*schema);
+  auto fullBytes = readBytes(fileData, fullSpec, schema, kNumRows);
 
-  auto fullSpec = std::make_shared<common::ScanSpec>("<root>");
-  fullSpec->addAllChildFields(*schema);
-  auto fullBytes = runWithSpec(fullSpec);
-
-  auto extSpec = std::make_shared<common::ScanSpec>("<root>");
-  extSpec->addAllChildFields(*schema);
+  auto extSpec = common::ScanSpec::allFieldsRoot(*schema);
   extSpec->childByName("col")->setExtractionType(
       common::ScanSpec::ExtractionType::kKeys);
-  auto extBytes = runWithSpec(extSpec);
+  auto extBytes = readBytes(fileData, extSpec, schema, kNumRows);
 
   ASSERT_GT(fullBytes, 0);
   ASSERT_LT(extBytes, fullBytes)
@@ -4953,8 +4454,7 @@ TEST_F(TestReader, extractionNestedChainScanSpec) {
   auto schema = ROW({{"a", mapType}, {"b", INTEGER()}});
 
   // Build the ScanSpec.
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*schema);
+  auto spec = common::ScanSpec::allFieldsRoot(*schema);
 
   // Build extraction.
   using connector::configureExtractionScanSpec;
@@ -5042,8 +4542,7 @@ TEST_F(TestReader, extractionNestedChainScanSpec) {
   // applied to the column's spec (not the root), so we configure "a"'s
   // spec directly with the sub-chain after StructField("a").
   using connector::applyExtractionChain;
-  auto readSpec = std::make_shared<common::ScanSpec>("<root>");
-  readSpec->addAllChildFields(*schema);
+  auto readSpec = common::ScanSpec::allFieldsRoot(*schema);
   auto* readASpec = readSpec->childByName("a");
 
   // Sub-chain starting from the MAP type: [MapValues, AE, SF("y"), Size].
@@ -5069,10 +4568,8 @@ TEST_F(TestReader, extractionNestedChainScanSpec) {
       },
       BIGINT());
 
-  auto [writer, reader] = createWriterReader(
-      {batch}, readSpec, pool(), dataIoStats_, metadataIoStats_);
-  RowReaderOptions rowReaderOpts;
-  auto rowReader = reader->createRowReader(rowReaderOpts);
+  auto reader = writeAndCreateReader({batch}, readSpec);
+  auto rowReader = reader->createRowReader();
 
   auto result = BaseVector::create(schema, 0, pool());
   ASSERT_TRUE(rowReader->next(kNumRows, result));
@@ -5127,54 +4624,22 @@ TEST_F(TestReader, extractionNestedChainScanSpec) {
   auto largeBCol = makeFlatIdentityVector<int32_t>(kLargeNumRows);
   auto largeBatch = makeRowVector({"a", "b"}, {largeMap, largeBCol});
 
-  auto largeSink =
-      std::make_unique<MemorySink>(1 << 20, FileSink::Options{.pool = pool()});
-  auto* largeSinkPtr = largeSink.get();
-  auto largeWriter = E2EWriterTestUtil::writeData(
-      std::move(largeSink),
-      schema,
+  const auto fileData = writeDwrfFile(
       {largeBatch},
-      std::make_shared<dwrf::Config>(),
+      pool(),
+      std::make_shared<Config>(),
       E2EWriterTestUtil::simpleFlushPolicyFactory(true));
-  std::string largeFileData(largeSinkPtr->data(), largeSinkPtr->size());
-
-  auto runLargeWithSpec =
-      [&](const std::shared_ptr<common::ScanSpec>& scanSpec) -> uint64_t {
-    auto ioStats = std::make_shared<io::IoStatistics>();
-    // Disable coalescing so each stream is read separately.
-    // Disable file preloading so small files don't bypass per-stream IO.
-    auto input = std::make_unique<BufferedInput>(
-        std::make_shared<InMemoryReadFile>(largeFileData),
-        FileIoContext{.pool = pool()},
-        MetricsLog::voidLog(),
-        ioStats.get(),
-        /*maxMergeDistance=*/0);
-    dwio::common::ReaderOptions readerOpts(pool(), scanSpec);
-    readerOpts.setDataIoStats(ioStats);
-    readerOpts.setMetadataIoStats(ioStats);
-    readerOpts.setFileFormat(FileFormat::DWRF);
-    readerOpts.setFilePreloadThreshold(0);
-    RowReaderOptions rro;
-    auto rdr = DwrfReader::create(std::move(input), readerOpts);
-    auto rr = rdr->createRowReader(rro);
-    auto res = BaseVector::create(schema, 0, pool());
-    while (rr->next(kLargeNumRows, res) > 0) {
-    }
-    return ioStats->rawBytesRead();
-  };
 
   // Full scan: read all columns.
-  auto fullSpec2 = std::make_shared<common::ScanSpec>("<root>");
-  fullSpec2->addAllChildFields(*schema);
-  auto fullBytes = runLargeWithSpec(fullSpec2);
+  auto fullSpec2 = common::ScanSpec::allFieldsRoot(*schema);
+  auto fullBytes = readBytes(fileData, fullSpec2, schema, kLargeNumRows);
 
   // Extraction scan with nested pushdown.
-  auto extSpec2 = std::make_shared<common::ScanSpec>("<root>");
-  extSpec2->addAllChildFields(*schema);
+  auto extSpec2 = common::ScanSpec::allFieldsRoot(*schema);
   configureExtractionScanSpec(schema, extractions, *extSpec2, pool());
   extSpec2->childByName("b")->setConstantValue(
       BaseVector::createNullConstant(INTEGER(), 1, pool()));
-  auto extBytes = runLargeWithSpec(extSpec2);
+  auto extBytes = readBytes(fileData, extSpec2, schema, kLargeNumRows);
 
   ASSERT_GT(fullBytes, 0);
   ASSERT_LT(extBytes, fullBytes)

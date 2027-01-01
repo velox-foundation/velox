@@ -15,6 +15,7 @@
  */
 
 #include <exception>
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -157,6 +158,39 @@ TEST_F(EvalCtxTest, setErrors) {
     } else {
       ASSERT_EQ(*ex.value(), firstEx);
     }
+  }
+}
+
+TEST_F(EvalCtxTest, setStatusFromReturnMacro) {
+  const auto status = []() -> Status {
+    VELOX_USER_RETURN_GT(2, 1, "Too big.");
+    return Status::OK();
+  }();
+
+  const auto throwsExpectedError =
+      ::testing::Throws<VeloxUserError>(::testing::AllOf(
+          ::testing::Property(&VeloxUserError::message, "(2 vs. 1) Too big."),
+          ::testing::Property(&VeloxUserError::failingExpression, "2 > 1"),
+          ::testing::Property(
+              &VeloxUserError::what,
+              ::testing::AllOf(
+                  ::testing::HasSubstr("\nReason: (2 vs. 1) Too big.\n"),
+                  ::testing::HasSubstr("\nExpression: 2 > 1\n")))));
+
+  {
+    EvalCtx context(&execCtx_);
+    EXPECT_THAT([&] { context.setStatus(0, status); }, throwsExpectedError);
+  }
+
+  {
+    EvalCtx context(&execCtx_);
+    *context.mutableThrowOnError() = false;
+    context.setStatus(0, status);
+    auto error = context.errors()->errorAt(0);
+    ASSERT_TRUE(error.has_value());
+    ASSERT_NE(nullptr, error.value());
+    EXPECT_THAT(
+        [&] { std::rethrow_exception(*error.value()); }, throwsExpectedError);
   }
 }
 

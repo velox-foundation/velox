@@ -44,6 +44,28 @@ TEST(PaimonRowKindTest, rowKindFromValue) {
       paimonRowKindFromValue(-1), "Unknown PaimonRowKind value: -1");
 }
 
+TEST(PaimonRowKindTest, rowKindFromShortString) {
+  EXPECT_EQ(paimonRowKindFromShortString("+I"), PaimonRowKind::kInsert);
+  EXPECT_EQ(paimonRowKindFromShortString("-U"), PaimonRowKind::kUpdateBefore);
+  EXPECT_EQ(paimonRowKindFromShortString("+U"), PaimonRowKind::kUpdateAfter);
+  EXPECT_EQ(paimonRowKindFromShortString("-D"), PaimonRowKind::kDelete);
+  // Paimon Java takes the letter in either case.
+  EXPECT_EQ(paimonRowKindFromShortString("+i"), PaimonRowKind::kInsert);
+  EXPECT_EQ(paimonRowKindFromShortString("-u"), PaimonRowKind::kUpdateBefore);
+  EXPECT_EQ(paimonRowKindFromShortString("+u"), PaimonRowKind::kUpdateAfter);
+  EXPECT_EQ(paimonRowKindFromShortString("-d"), PaimonRowKind::kDelete);
+
+  // Values of another size, swapped characters, a sign that does not go with
+  // the letter, another sign and another letter.
+  for (const std::string value :
+       {"", "+", "+II", " +I", "+I ", "I+", "-I", "+D", "*U", "+X", "+x"}) {
+    SCOPED_TRACE(value);
+    VELOX_ASSERT_USER_THROW(
+        paimonRowKindFromShortString(value),
+        fmt::format("Paimon row kind must be +I, -U, +U or -D: {}", value));
+  }
+}
+
 TEST(PaimonRowKindTest, rowKindStreamAndFormat) {
   {
     std::ostringstream os;
@@ -74,52 +96,4 @@ TEST(PaimonRowKindTest, isRetract) {
   EXPECT_TRUE(isRetract(PaimonRowKind::kUpdateBefore));
   EXPECT_FALSE(isRetract(PaimonRowKind::kUpdateAfter));
   EXPECT_TRUE(isRetract(PaimonRowKind::kDelete));
-}
-
-TEST(PaimonRowKindTest, changelogModeStringAndParse) {
-  EXPECT_EQ(paimonChangelogModeString(PaimonChangelogMode::kNone), "NONE");
-  EXPECT_EQ(paimonChangelogModeString(PaimonChangelogMode::kInput), "INPUT");
-  EXPECT_EQ(paimonChangelogModeString(PaimonChangelogMode::kLookup), "LOOKUP");
-  EXPECT_EQ(
-      paimonChangelogModeString(PaimonChangelogMode::kFullCompaction),
-      "FULL_COMPACTION");
-
-  EXPECT_EQ(paimonChangelogModeFromString("NONE"), PaimonChangelogMode::kNone);
-  EXPECT_EQ(
-      paimonChangelogModeFromString("INPUT"), PaimonChangelogMode::kInput);
-  EXPECT_EQ(
-      paimonChangelogModeFromString("LOOKUP"), PaimonChangelogMode::kLookup);
-  EXPECT_EQ(
-      paimonChangelogModeFromString("FULL_COMPACTION"),
-      PaimonChangelogMode::kFullCompaction);
-
-  VELOX_ASSERT_THROW(
-      paimonChangelogModeFromString("UNKNOWN"),
-      "Unknown PaimonChangelogMode: UNKNOWN");
-}
-
-TEST(PaimonRowKindTest, changelogModeStreamAndFormat) {
-  {
-    std::ostringstream os;
-    os << PaimonChangelogMode::kNone;
-    EXPECT_EQ(os.str(), "NONE");
-  }
-  {
-    std::ostringstream os;
-    os << PaimonChangelogMode::kLookup;
-    EXPECT_EQ(os.str(), "LOOKUP");
-  }
-
-  EXPECT_EQ(fmt::format("{}", PaimonChangelogMode::kNone), "NONE");
-  EXPECT_EQ(fmt::format("{}", PaimonChangelogMode::kInput), "INPUT");
-  EXPECT_EQ(fmt::format("{}", PaimonChangelogMode::kLookup), "LOOKUP");
-  EXPECT_EQ(
-      fmt::format("{}", PaimonChangelogMode::kFullCompaction),
-      "FULL_COMPACTION");
-}
-
-TEST(PaimonRowKindTest, specialColumnNames) {
-  EXPECT_EQ(kKeyColumnPrefix, "_KEY_");
-  EXPECT_EQ(kSequenceNumberColumn, "_SEQUENCE_NUMBER");
-  EXPECT_EQ(kValueKindColumn, "_VALUE_KIND");
 }

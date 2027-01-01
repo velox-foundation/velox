@@ -31,6 +31,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace facebook::nimble {
@@ -54,15 +55,15 @@ struct DictionarySpillSpec {
   uint32_t stateVersion{0};
 };
 
-// The residual writer state a Checkpoint carries beyond its version and
-// index spills.
+// Describes the residual writer state, other than the data checksum state, that
+// a Checkpoint carries beyond its version and index spills.
 struct StateSpec {
   uint32_t nextStreamOffset{1};
   std::vector<DictionarySpillSpec> dictionarySpills;
 };
 
-// Serializes a Checkpoint table. There is no production serializer yet, so
-// the tests drive the generated builder directly.
+// Builds spill and malformed-input checkpoints that the production serializer
+// does not emit, driving the generated builder directly.
 std::string serializeCheckpoint(
     uint32_t version,
     const std::vector<SpillSpec>& spills = {},
@@ -122,6 +123,25 @@ TEST(CheckpointTest, basic) {
   EXPECT_TRUE(checkpoint.indexSpills().empty());
   EXPECT_EQ(checkpoint.nextStreamOffset(), 1);
   EXPECT_TRUE(checkpoint.dictionarySpills().empty());
+}
+
+TEST(CheckpointTest, serializeRoundTrip) {
+  const auto serialized =
+      Checkpoint::serialize(97, /*dataChecksumState=*/"data checksum state");
+  const auto checkpoint = Checkpoint::deserialize(serialized);
+  EXPECT_EQ(checkpoint.version(), kCheckpointVersion);
+  EXPECT_EQ(checkpoint.nextStreamOffset(), 97);
+  EXPECT_TRUE(checkpoint.indexSpills().empty());
+  EXPECT_TRUE(checkpoint.dictionarySpills().empty());
+
+  const auto* root =
+      flatbuffers::GetRoot<serialization::Checkpoint>(serialized.data());
+  ASSERT_NE(root->data_checksum_state(), nullptr);
+  EXPECT_EQ(
+      std::string_view(
+          reinterpret_cast<const char*>(root->data_checksum_state()->data()),
+          root->data_checksum_state()->size()),
+      "data checksum state");
 }
 
 TEST(CheckpointTest, roundTripWriterState) {

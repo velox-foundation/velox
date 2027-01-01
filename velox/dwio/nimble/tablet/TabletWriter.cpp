@@ -41,6 +41,92 @@ std::unique_ptr<TabletWriter> TabletWriter::create(
       new TabletWriter(file, pool, std::move(options)));
 }
 
+namespace {
+
+// Checks that 'state' describes each stripe once, in one of its stripe groups,
+// and that every stripe and stripe group lies inside the 'existingFileSize'
+// bytes of the file. New stripes go after those bytes. A stripe or stripe group
+// that ends past them cannot be read now, but would read the new bytes once the
+// writer appends.
+void checkpointStateCheck(
+    const Checkpoint::State& state,
+    uint64_t existingFileSize) {
+  NIMBLE_CHECK_FILE(
+      state.fileChecksum != nullptr,
+      "Checkpoint state is missing the file checksum.");
+  const auto numStripes = state.stripeOffsets.size();
+  NIMBLE_CHECK_FILE_EQ(
+      state.stripeRowCounts.size(),
+      numStripes,
+      "Stripe row counts differ in number from stripe offsets.");
+  NIMBLE_CHECK_FILE_EQ(
+      state.stripeSizes.size(),
+      numStripes,
+      "Stripe sizes differ in number from stripe offsets.");
+  NIMBLE_CHECK_FILE_EQ(
+      state.stripeGroupIndices.size(),
+      numStripes,
+      "Stripe group indices differ in number from stripe offsets.");
+  for (size_t stripe = 0; stripe < numStripes; ++stripe) {
+    const auto offset = state.stripeOffsets[stripe];
+    NIMBLE_CHECK_FILE_LE(
+        offset, existingFileSize, "Stripe offset exceeds file size.");
+    NIMBLE_CHECK_FILE_LE(
+        state.stripeSizes[stripe],
+        existingFileSize - offset,
+        "Stripe end exceeds file size.");
+    NIMBLE_CHECK_FILE_LT(
+        state.stripeGroupIndices[stripe],
+        state.stripeGroups.size(),
+        "Stripe group index exceeds stripe group count.");
+  }
+  for (const auto& group : state.stripeGroups) {
+    NIMBLE_CHECK_FILE_LE(
+        group.offset(),
+        existingFileSize,
+        "Stripe group offset exceeds file size.");
+    NIMBLE_CHECK_FILE_LE(
+        group.size(),
+        existingFileSize - group.offset(),
+        "Stripe group end exceeds file size.");
+
+    // close() writes each stripe group's uncompressed size into the footer.
+    NIMBLE_CHECK_FILE(
+        group.uncompressedSize().has_value(),
+        "Stripe group uncompressed size is missing.");
+  }
+}
+
+} // namespace
+
+std::unique_ptr<TabletWriter> TabletWriter::restore(
+    velox::WriteFile* file,
+    const Checkpoint::State& state,
+    velox::memory::MemoryPool& pool,
+    TabletWriter::Options options) {
+  checkpointStateCheck(state, file->size());
+
+  // The writer continues the state's checksum and declares
+  // 'options.checksumType' in the postscript, so the two must agree.
+  NIMBLE_USER_CHECK_EQ(
+      options.checksumType,
+      state.fileChecksum->getType(),
+      "Writer checksum type differs from the checkpoint state's.");
+  auto writer = create(file, pool, std::move(options));
+  writer->restore(state);
+  return writer;
+}
+
+void TabletWriter::restore(const Checkpoint::State& state) {
+  checksum_ = state.fileChecksum;
+  stripeRowCounts_ = state.stripeRowCounts;
+  stripeOffsets_ = state.stripeOffsets;
+  stripeSizes_ = state.stripeSizes;
+  stripeGroupIndices_ = state.stripeGroupIndices;
+  stripeGroups_ = state.stripeGroups;
+  stripeGroupIndex_ = static_cast<uint32_t>(stripeGroups_.size());
+}
+
 TabletWriter::TabletWriter(
     velox::WriteFile* file,
     velox::memory::MemoryPool& pool,
@@ -62,6 +148,8 @@ TabletWriter::TabletWriter(
                         .minAvgChunksPerStream =
                             options_.chunkStatsMinAvgChunks,
                         .maxStringStatSize = options_.maxChunkStringStatSize,
+                        .recordChunkBoundaryOrder =
+                            options_.recordChunkBoundaryOrder,
                     })
               : nullptr},
       stripeGroupFlushPolicy_{options_.metadataFlushThreshold} {
@@ -204,6 +292,35 @@ struct StreamEqual {
   }
 };
 
+// Returns the bytes of all chunks of 'stream'.
+uint64_t streamContentSize(const Stream& stream) {
+  uint64_t size{0};
+  for (const auto& chunk : stream.chunks) {
+    size += chunk.contentSize();
+  }
+  return size;
+}
+
+// Returns, for each stream of 'streams', whether another stream has its size.
+// Only streams of equal size can be equal, so the other streams need no hash of
+// their bytes to find duplicates. This saves a pass over the bytes of a stripe
+// whose streams all differ in size, such as one with a single large stream.
+std::vector<bool> streamsWithSharedSize(const std::vector<Stream>& streams) {
+  std::vector<uint64_t> sizes;
+  sizes.reserve(streams.size());
+  folly::F14FastMap<uint64_t, uint32_t> numStreamsBySize;
+  numStreamsBySize.reserve(streams.size());
+  for (const auto& stream : streams) {
+    sizes.push_back(streamContentSize(stream));
+    ++numStreamsBySize[sizes.back()];
+  }
+  std::vector<bool> sharedSize(streams.size());
+  for (size_t i = 0; i < streams.size(); ++i) {
+    sharedSize[i] = numStreamsBySize[sizes[i]] > 1;
+  }
+  return sharedSize;
+}
+
 } // namespace
 
 void TabletWriter::close() {
@@ -335,11 +452,16 @@ void TabletWriter::writeStripe(uint32_t rowCount, std::vector<Stream> streams) {
   }
 
   // Maps a stream's content to the index of the original, the first copy
-  // written in this stripe. Empty unless stream deduplication is enabled.
+  // written in this stripe. Holds only streams whose size another stream of the
+  // stripe shares, and is empty unless stream deduplication is enabled.
   folly::F14FastMap<const Stream*, uint32_t, StreamHash, StreamEqual>
       uniqueStreams;
+  const auto sharedSize = options_.streamDeduplicationEnabled
+      ? streamsWithSharedSize(streams)
+      : std::vector<bool>{};
 
-  for (const auto& stream : streams) {
+  for (size_t streamIndex = 0; streamIndex < streams.size(); ++streamIndex) {
+    const auto& stream = streams[streamIndex];
     const uint32_t index = stream.offset;
     NIMBLE_DCHECK_GT(
         stripeStreamOffsets.size(),
@@ -354,7 +476,7 @@ void TabletWriter::writeStripe(uint32_t rowCount, std::vector<Stream> streams) {
     // Keep each stream's own chunk stats, including duplicates.
     addStreamChunkStats(index, stream.chunks);
 
-    if (options_.streamDeduplicationEnabled) {
+    if (options_.streamDeduplicationEnabled && sharedSize[streamIndex]) {
       const auto [it, inserted] = uniqueStreams.emplace(&stream, index);
       if (!inserted) {
         // This is a duplicate stream, so it references the original stream

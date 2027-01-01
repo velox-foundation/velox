@@ -213,6 +213,7 @@ std::unique_ptr<WaveGraph> WaveGraph::optimizeOnly(
     rewriteDisjointCopies(graph, *wg);
   }
   wg->normalizeAndAnnotateGraph();
+  wg->idToValue_.clear();
   for (auto* v : graph.values()) {
     wg->idToValue_[v->id()] = v;
   }
@@ -267,6 +268,8 @@ WaveGraph::WaveGraph(ModelContext* modelContext)
     pass(*graph_, *this);
   }
   normalizeAndAnnotateGraph();
+  // The rewrites above may have deleted or renumbered values they registered.
+  idToValue_.clear();
   for (auto* v : graph_->values()) {
     idToValue_[v->id()] = v;
   }
