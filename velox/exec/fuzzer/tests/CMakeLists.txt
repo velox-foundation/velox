@@ -27,6 +27,17 @@ target_link_libraries(
   GTest::gtest_main
 )
 
+add_executable(aggregation_fuzzer_runner_test AggregationFuzzerRunnerTest.cpp)
+add_test(aggregation_fuzzer_runner_test aggregation_fuzzer_runner_test)
+target_link_libraries(
+  aggregation_fuzzer_runner_test
+  velox_aggregation_fuzzer
+  velox_aggregates
+  GTest::gmock
+  GTest::gtest
+  GTest::gtest_main
+)
+
 add_executable(presto_sql_test PrestoSqlTest.cpp)
 add_test(presto_sql_test presto_sql_test)
 
