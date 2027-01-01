@@ -79,26 +79,7 @@ class ComparisonMatcher : public Matcher {
   std::string* op_;
 };
 
-class AnySingleInputMatcher : public Matcher {
- public:
-  AnySingleInputMatcher(
-      core::TypedExprPtr* expr,
-      core::FieldAccessTypedExprPtr* input)
-      : expr_{expr}, input_{input} {}
-
-  bool match(const core::TypedExprPtr& expr) override;
-
- private:
-  static void collectInputs(
-      const core::TypedExprPtr& expr,
-      std::unordered_set<core::FieldAccessTypedExprPtr>& inputs);
-
-  core::TypedExprPtr* const expr_;
-  core::FieldAccessTypedExprPtr* const input_;
-};
-
-/// Matches constant expression that represents values 1, 0, or -1 of type
-/// BIGINT.
+/// Matches an INTEGER or BIGINT constant whose value is -1, 0, or 1.
 class ComparisonConstantMatcher : public Matcher {
  public:
   explicit ComparisonConstantMatcher(int64_t* value) : value_{value} {}
@@ -119,12 +100,6 @@ class SimpleComparisonChecker {
       const std::shared_ptr<Matcher>& elseClause) {
     return std::make_shared<IfMatcher>(std::vector<std::shared_ptr<Matcher>>{
         condition, thenClause, elseClause});
-  }
-
-  std::shared_ptr<Matcher> anySingleInput(
-      core::TypedExprPtr* expr,
-      core::FieldAccessTypedExprPtr* input) {
-    return std::make_shared<AnySingleInputMatcher>(expr, input);
   }
 
   std::shared_ptr<Matcher> comparisonConstant(int64_t* value) {
@@ -181,7 +156,8 @@ class SimpleComparisonChecker {
   ///     (x, y) -> if(expr(x) = expr(y), 0, if(expr(y) > expr(x), -1, 1))
   ///
   /// Returns std::nullopt if expression is not recognized as a simple
-  /// comparator.
+  /// comparator. Each operand must use the same deterministic transform of
+  /// one comparator parameter, with the same captures.
   ///
   /// Can be used to re-write generic lambda expressions passed to array_sort
   /// into simpler ones that can be evaluated more efficiently.

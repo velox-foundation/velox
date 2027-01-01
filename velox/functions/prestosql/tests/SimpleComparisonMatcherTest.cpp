@@ -15,6 +15,8 @@
  */
 #include <gtest/gtest.h>
 
+#include "velox/core/Expressions.h"
+#include "velox/expression/ExprConstants.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/lib/SimpleComparisonMatcher.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -141,6 +143,86 @@ TEST_F(SimpleComparisonMatcherTest, basic) {
   testMatcher("if(x.f = y.f, 1, if(x.f > y.f, -1, 0))", std::nullopt);
   testMatcher("if(x.f > (y.f + 5), 1, if(x.f < y.f, -1, 0))", std::nullopt);
   testMatcher("x.f + y.f", std::nullopt);
+}
+
+TEST_F(SimpleComparisonMatcherTest, transformSafety) {
+  const auto inputType = ROW({
+      {"a", ARRAY(INTEGER())},
+      {"scale", INTEGER()},
+      {"other_scale", INTEGER()},
+      {"weights", ARRAY(INTEGER())},
+  });
+  SimpleComparisonChecker checker;
+  const auto matches = [&](const std::string& comparator) {
+    auto parsed = parseExpression(
+        fmt::format("array_sort(a, (x, y) -> {})", comparator), inputType);
+    const auto* lambda =
+        parsed->inputs()[1]->asUnchecked<core::LambdaTypedExpr>();
+    return checker.isSimpleComparison(prefix_, *lambda).has_value();
+  };
+  const auto checkTransforms =
+      [&](const std::string& left, const std::string& right, bool expected) {
+        SCOPED_TRACE(fmt::format("{} versus {}", left, right));
+        EXPECT_EQ(
+            expected,
+            matches(
+                fmt::format(
+                    "if({0} < {1}, -1, if({0} > {1}, 1, 0))", left, right)));
+      };
+
+  checkTransforms("x * scale", "y * scale", true);
+  checkTransforms("x * scale", "y * other_scale", false);
+  checkTransforms("x * x", "y * y", true);
+  checkTransforms("x + y", "y + x", false);
+  checkTransforms("x", "x", false);
+  checkTransforms("scale", "other_scale", false);
+  checkTransforms("x + random()", "y + random()", false);
+  checkTransforms(
+      "element_at(transform(weights, w -> w * x), 1)",
+      "element_at(transform(weights, w -> w * y), 1)",
+      true);
+  // Renaming 'x' to 'y' would bind it to the nested lambda parameter.
+  checkTransforms(
+      "element_at(transform(weights, y -> x), 1)",
+      "element_at(transform(weights, y -> y), 1)",
+      false);
+}
+
+TEST_F(SimpleComparisonMatcherTest, comparatorShape) {
+  const auto inputType = ROW("a", ARRAY(INTEGER()));
+  SimpleComparisonChecker checker;
+  const auto matches = [&](const core::LambdaTypedExpr& lambda) {
+    return checker.isSimpleComparison(prefix_, lambda).has_value();
+  };
+
+  const auto lambda = std::dynamic_pointer_cast<const core::LambdaTypedExpr>(
+      parseExpression(
+          "array_sort(a, (x, y) -> if(x < y, -1, if(x > y, 1, 0)))", inputType)
+          ->inputs()[1]);
+  EXPECT_TRUE(matches(*lambda));
+  EXPECT_FALSE(matches(
+      core::LambdaTypedExpr(ROW({"x", "y", "z"}, INTEGER()), lambda->body())));
+
+  // The SQL parser rejects two-argument IF, but plans may contain it.
+  const auto withoutElse = [](const core::TypedExprPtr& ifExpr) {
+    return std::make_shared<core::CallTypedExpr>(
+        ifExpr->type(),
+        expression::kIf,
+        ifExpr->inputs()[0],
+        ifExpr->inputs()[1]);
+  };
+  const auto& body = lambda->body();
+  EXPECT_FALSE(
+      matches(core::LambdaTypedExpr(lambda->signature(), withoutElse(body))));
+  EXPECT_FALSE(matches(
+      core::LambdaTypedExpr(
+          lambda->signature(),
+          std::make_shared<core::CallTypedExpr>(
+              body->type(),
+              expression::kIf,
+              body->inputs()[0],
+              body->inputs()[1],
+              withoutElse(body->inputs()[2])))));
 }
 
 } // namespace

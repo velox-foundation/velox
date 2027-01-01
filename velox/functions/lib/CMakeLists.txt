@@ -107,6 +107,7 @@ velox_add_library(
 velox_link_libraries(
   velox_functions_lib
   velox_expression
+  velox_function_registry
   velox_functions_util
   velox_functions_utf8_utils
   velox_vector
