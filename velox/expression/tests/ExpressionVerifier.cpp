@@ -106,6 +106,14 @@ bool defaultNullRowsSkipped(const exec::ExprSet& exprSet) {
   return false;
 }
 
+// Returns whether the reference database evaluates every argument of a
+// function even on rows where another argument is NULL, so it can raise errors
+// that Velox's default-null behavior suppresses.
+bool evaluatesArgumentsOfNullRows(ReferenceQueryRunner::RunnerType runnerType) {
+  return runnerType == ReferenceQueryRunner::RunnerType::kPrestoQueryRunner ||
+      runnerType == ReferenceQueryRunner::RunnerType::kSparkQueryRunner;
+}
+
 // Returns a RowVector with only the rows specified in 'rows'. Does not maintain
 // encodings.
 RowVectorPtr reduceToSelectedRows(
@@ -338,8 +346,7 @@ ExpressionVerifier::verify(
     // cannot be suppressed by default nulls.
     bool unsupportedInputUncatchableError{false};
     // Whether default null behavior takes place in the common evaluation path.
-    // If so, errors from Presto are allowed because Presto doesn't suppress
-    // error by default nulls.
+    // If so, the reference database may raise errors that Velox suppressed.
     bool defaultNull{false};
     try {
       // If we need to transform types into intermediate types, do so here
@@ -445,8 +452,8 @@ ExpressionVerifier::verify(
               verificationStates.push_back(
                   VerificationState::kReferencePathUnsupported);
               if (!(defaultNull &&
-                    referenceQueryRunner_->runnerType() ==
-                        ReferenceQueryRunner::RunnerType::kPrestoQueryRunner)) {
+                    evaluatesArgumentsOfNullRows(
+                        referenceQueryRunner_->runnerType()))) {
                 LOG(ERROR) << fmt::format(
                     "Only {} path threw exception",
                     exceptionCommonPtr ? "common" : "reference");
