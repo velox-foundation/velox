@@ -62,6 +62,7 @@ class HybridFlatMapTypeBuilder;
 class ArrayWithOffsetsTypeBuilder;
 class MapWithOffsetsTypeBuilder;
 class SlidingWindowArrayTypeBuilder;
+class KeyPackTypeBuilder;
 
 class StreamContext {
  public:
@@ -150,6 +151,7 @@ class TypeBuilder {
   HybridFlatMapTypeBuilder& asHybridFlatMap();
   ArrayWithOffsetsTypeBuilder& asArrayWithOffsets();
   SlidingWindowArrayTypeBuilder& asSlidingWindowArray();
+  KeyPackTypeBuilder& asKeyPack();
   const ScalarTypeBuilder& asScalar() const;
   const TimestampMicroNanoTypeBuilder& asTimestampMicroNano() const;
   const ArrayTypeBuilder& asArray() const;
@@ -160,6 +162,7 @@ class TypeBuilder {
   const HybridFlatMapTypeBuilder& asHybridFlatMap() const;
   const ArrayWithOffsetsTypeBuilder& asArrayWithOffsets() const;
   const SlidingWindowArrayTypeBuilder& asSlidingWindowArray() const;
+  const KeyPackTypeBuilder& asKeyPack() const;
 
  protected:
   TypeBuilder(SchemaBuilder& schemaBuilder, Kind kind);
@@ -489,6 +492,41 @@ class SlidingWindowArrayTypeBuilder : public TypeBuilder {
   friend class SchemaBuilder;
 };
 
+/// Builds an KeyPack node: ARRAY(ARRAY(BIGINT)) rows whose present rows are
+/// coded, one stripe at a time, as an key pack codec container. For
+/// example, a flat map value MAP(INTEGER, ARRAY(ARRAY(BIGINT))) of event-based
+/// features gives one KeyPack node per key, each with its own two streams.
+class KeyPackTypeBuilder : public TypeBuilder {
+ public:
+  /// Returns the stream marking which rows are present (not null). A writer
+  /// may omit it when no row of the stripe is null.
+  const StreamDescriptorBuilder& nullsDescriptor() const;
+
+  /// Returns the stream holding each stripe's codec container, whose bytes
+  /// are written as is rather than through a Nimble encoding.
+  const StreamDescriptorBuilder& codecDescriptor() const;
+
+  /// Marks the node as holding ARRAY(BIGINT) id lists, coded as key packs
+  /// whose events each hold one id.
+  void setIdList(bool idList) {
+    idList_ = idList;
+  }
+
+  /// Returns whether the node holds ARRAY(BIGINT) id lists.
+  bool isIdList() const {
+    return idList_;
+  }
+
+ private:
+  explicit KeyPackTypeBuilder(SchemaBuilder& schemaBuilder);
+
+  StreamDescriptorBuilder nullsDescriptor_;
+  StreamDescriptorBuilder codecDescriptor_;
+  bool idList_{false};
+
+  friend class SchemaBuilder;
+};
+
 class SchemaBuilder {
  public:
   /// Builds schemas whose Hybrid FlatMap nodes serialize their groups with
@@ -514,6 +552,9 @@ class SchemaBuilder {
   // Create an array with offsets builder
   std::shared_ptr<ArrayWithOffsetsTypeBuilder>
   createArrayWithOffsetsTypeBuilder();
+
+  /// Creates an KeyPack builder.
+  std::shared_ptr<KeyPackTypeBuilder> createKeyPackTypeBuilder();
 
   // Create a row (struct) builder, with fixed number of children
   // |childrenCount|.
@@ -621,6 +662,7 @@ class SchemaBuilder {
   friend class HybridFlatMapTypeBuilder;
   friend class MapWithOffsetsTypeBuilder;
   friend class SlidingWindowArrayTypeBuilder;
+  friend class KeyPackTypeBuilder;
   friend std::ostream& operator<<(
       std::ostream& out,
       const SchemaBuilder& schema);

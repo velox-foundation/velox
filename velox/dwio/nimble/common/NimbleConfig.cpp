@@ -385,6 +385,32 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
     "nimble.shared_dictionary.compress_alphabet",
     false);
 
+/* static */ Config::Entry<const std::vector<std::string>>
+    Config::KEYPACK_COLUMNS(
+        "nimble.keypack.columns",
+        {},
+        [](const std::vector<std::string>& val) {
+          return folly::join(",", val);
+        },
+        [](const std::string& /* key */, const std::string& val) {
+          return parseVector<std::string>(val);
+        });
+
+/* static */ Config::Entry<bool> Config::WHITE_BOX_SKIP_UNSUPPORTED(
+    "nimble.whitebox.skip.unsupported",
+    true);
+
+/* static */ Config::Entry<const std::vector<std::string>>
+    Config::WHITE_BOX_COLUMNS(
+        "nimble.whitebox.columns",
+        {},
+        [](const std::vector<std::string>& val) {
+          return folly::join(",", val);
+        },
+        [](const std::string& /* key */, const std::string& val) {
+          return parseVector<std::string>(val);
+        });
+
 /* static */ Config::Entry<std::string> Config::FLUSH_POLICY_CONFIG(
     "nimble.flush_policy_config",
     "");
@@ -588,4 +614,17 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
 /* static */ Config::Entry<bool> Config::ENABLE_STREAM_CHECKSUMS(
     "nimble.stream_checksums.enabled",
     false);
+
+/* static */ Config::Entry<const std::vector<uint32_t>>
+    Config::WHITE_BOX_LIGHTWEIGHT_COLS(
+        "nimble.whitebox.lightweight_cols",
+        {},
+        [](const std::vector<uint32_t>& val) { return folly::join(",", val); },
+        [](const std::string& /* key */, const std::string& val) {
+          return parseVector<uint32_t>(val);
+        });
+
+/* static */ Config::Entry<uint32_t> Config::ALP_PARAMETER_CANDIDATE_REUSES(
+    "nimble.alp.parameter_candidate_reuses",
+    0);
 } // namespace facebook::nimble

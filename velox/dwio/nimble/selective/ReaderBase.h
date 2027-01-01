@@ -390,6 +390,19 @@ class FileStripeStreams : public StripeStreams {
   DictionaryAlphabetLoader dictionaryAlphabetLoader(
       uint32_t valueStreamId) override;
 
+  /// Enqueues 'streamId' like enqueue() and returns a loader of its whole
+  /// bytes, readable after load(). Returns nullptr when the stripe has no such
+  /// stream. Used by readers that decode a stream as one unit.
+  std::unique_ptr<StreamLoader> enqueueWholeStream(
+      int streamId,
+      bool lazyColumnIo) override;
+
+  /// Reads 'streamId' right away, outside the enqueued batch, and returns a
+  /// loader of its whole bytes. For streams found to be needed only after
+  /// load(), such as the leader of an KeyPack follower that the query does
+  /// not project. Returns nullptr when the stripe has no such stream.
+  std::unique_ptr<StreamLoader> readWholeStream(int streamId) const override;
+
  private:
   struct DictionaryInput {
     // Enqueued stripe dictionary stream held until its alphabet is first

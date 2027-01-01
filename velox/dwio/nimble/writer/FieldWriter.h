@@ -16,18 +16,23 @@
 
 #pragma once
 
+#include <atomic>
 #include <cmath>
 #include <set>
+#include <vector>
 
 #include "folly/container/F14Map.h"
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/dwio/common/TypeWithId.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/NimbleConfig.h"
 #include "velox/dwio/nimble/common/OrderedRanges.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
+#include "velox/dwio/nimble/encodings/KeyPackCodecProvider.h"
+#include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/stats/ColumnStatistics.h"
 #include "velox/dwio/nimble/stats/ColumnStatsUtils.h"
 #include "velox/dwio/nimble/writer/BufferGrowthPolicy.h"
@@ -304,6 +309,136 @@ class FieldWriterContext {
     slidingWindowArrayNodeIds_.reserve(size);
   }
 
+  /// Marks node 'nodeId', an ARRAY(ARRAY(BIGINT)), to be written as an
+  /// KeyPack.
+  void addKeyPackNodeId(uint32_t nodeId) {
+    keyPackNodeIds_.insert(nodeId);
+  }
+
+  inline bool hasKeyPackNodeId(uint32_t nodeId) const {
+    return keyPackNodeIds_.contains(nodeId);
+  }
+
+  /// Sets the cross-feature key groups of flat map node 'nodeId', whose values
+  /// are KeyPacks.
+  void setKeyPackGroups(
+      uint32_t nodeId,
+      std::vector<std::vector<std::string>> groups) {
+    keyPackGroups_[nodeId] = std::move(groups);
+  }
+
+  /// Returns the cross-feature key groups of flat map node 'nodeId', or nullptr
+  /// when it has none.
+  const std::vector<std::vector<std::string>>* keyPackGroups(
+      uint32_t nodeId) const {
+    auto it = keyPackGroups_.find(nodeId);
+    return it == keyPackGroups_.end() ? nullptr : &it->second;
+  }
+
+  /// Marks the nodes with IDs in ['firstNodeId', 'lastNodeId'] (a top-level
+  /// column of WriterOptions::whiteBoxColumns) as written without a
+  /// general-purpose compressor.
+  void addWhiteBoxNodes(uint32_t firstNodeId, uint32_t lastNodeId) {
+    whiteBoxNodeRanges_.emplace_back(firstNodeId, lastNodeId);
+  }
+
+  /// Records that a stream or container of a white-box column was encoded,
+  /// which may use CompressionType::FieldLz. Thread-safe.
+  void recordWhiteBoxStreamEncoded() {
+    whiteBoxStreamEncoded_.store(true, std::memory_order_relaxed);
+  }
+
+  /// Returns whether a stream or container of a white-box column was encoded.
+  bool whiteBoxStreamEncoded() const {
+    return whiteBoxStreamEncoded_.load(std::memory_order_relaxed);
+  }
+
+  /// Returns whether node 'nodeId' is in a white-box column.
+  bool isWhiteBoxNode(uint32_t nodeId) const {
+    return std::any_of(
+        whiteBoxNodeRanges_.begin(),
+        whiteBoxNodeRanges_.end(),
+        [nodeId](const auto& range) {
+          return nodeId >= range.first && nodeId <= range.second;
+        });
+  }
+
+  /// Returns whether the stream at 'offset' belongs to a white-box column.
+  bool isWhiteBoxStream(offset_size offset) const {
+    return whiteBoxStreamOffsets_.contains(offset);
+  }
+
+  /// Records the stream of 'descriptor' as white-box when node 'nodeId' is in
+  /// a column of WriterOptions::whiteBoxColumns, and as a stream of the
+  /// WriterOptions::whiteBoxColumnConfigs column holding the node, if any.
+  /// Every stream creator calls it, including for flat map keys met while
+  /// writing.
+  void recordWhiteBoxStream(
+      const StreamDescriptorBuilder& descriptor,
+      uint32_t nodeId) {
+    if (isWhiteBoxNode(nodeId)) {
+      whiteBoxStreamOffsets_.insert(descriptor.offset());
+    }
+    for (uint32_t i = 0; i < whiteBoxColumns_.size(); ++i) {
+      if (nodeId >= whiteBoxColumns_[i].firstNodeId &&
+          nodeId <= whiteBoxColumns_[i].lastNodeId) {
+        whiteBoxStreamColumns_.emplace(descriptor.offset(), i);
+        return;
+      }
+    }
+  }
+
+  /// Returns the options the KeyPack node 'nodeId' is coded with: with
+  /// white-box coders only when the node is in a white-box column. Records the
+  /// use of the white-box options. Set by the writer when the file has
+  /// KeyPack columns.
+  inline const keypack::KeyPackEncodeOptions& keyPackEncodeOptions(
+      uint32_t nodeId) {
+    const bool whiteBox = isWhiteBoxNode(nodeId);
+    if (whiteBox) {
+      recordWhiteBoxStreamEncoded();
+    }
+    const auto& options =
+        whiteBox ? whiteBoxKeyPackEncodeOptions_ : keyPackEncodeOptions_;
+    NIMBLE_CHECK_NOT_NULL(options, "KeyPack encode options are not set.");
+    return *options;
+  }
+
+  /// Records that a stripe stored an KeyPack codec container. Thread-safe:
+  /// containers are coded on encoding threads.
+  void recordKeyPackWritten() {
+    keyPackWritten_.store(true, std::memory_order_relaxed);
+  }
+
+  /// Returns whether any KeyPack codec container was stored.
+  bool keyPackWritten() const {
+    return keyPackWritten_.load(std::memory_order_relaxed);
+  }
+
+  /// Encoding of the streams of one top-level white-box column, resolved
+  /// once from its WhiteBoxColumnConfig.
+  struct WhiteBoxColumn {
+    /// IDs of the column's nodes: ['firstNodeId', 'lastNodeId'].
+    uint32_t firstNodeId;
+    uint32_t lastNodeId;
+    /// Selection policies of the column's streams.
+    EncodingSelectionPolicyCreator streamPolicyCreator;
+  };
+
+  /// Adds the white-box column 'column'. Called for every white-box column
+  /// before any stream is created.
+  void addWhiteBoxColumn(WhiteBoxColumn column) {
+    whiteBoxColumns_.push_back(std::move(column));
+  }
+
+  /// Returns the white-box column of the stream at 'offset', or nullptr when
+  /// the stream is not in a white-box column.
+  const WhiteBoxColumn* whiteBoxColumn(offset_size offset) const {
+    const auto it = whiteBoxStreamColumns_.find(offset);
+    return it == whiteBoxStreamColumns_.end() ? nullptr
+                                              : &whiteBoxColumns_[it->second];
+  }
+
   inline bool ignoreTopLevelNulls() const {
     return ignoreTopLevelNulls_;
   }
@@ -400,6 +535,7 @@ class FieldWriterContext {
   inline NullsStreamData& createNullsStreamData(
       const StreamDescriptorBuilder& descriptor,
       uint32_t nodeId) {
+    recordWhiteBoxStream(descriptor, nodeId);
     return static_cast<NullsStreamData&>(
         *streams_
              .emplace_back(
@@ -413,6 +549,7 @@ class FieldWriterContext {
   ContentStreamData<T>& createContentStreamData(
       const StreamDescriptorBuilder& descriptor,
       uint32_t nodeId) {
+    recordWhiteBoxStream(descriptor, nodeId);
     return static_cast<ContentStreamData<T>&>(
         *streams_
              .emplace_back(
@@ -426,6 +563,7 @@ class FieldWriterContext {
   NullableContentStreamData<T>& createNullableContentStreamData(
       const StreamDescriptorBuilder& descriptor,
       uint32_t nodeId) {
+    recordWhiteBoxStream(descriptor, nodeId);
     return static_cast<NullableContentStreamData<T>&>(
         *streams_
              .emplace_back(
@@ -435,10 +573,25 @@ class FieldWriterContext {
              .second);
   }
 
+  /// Creates a stream whose bytes 'source' produces at stripe flush.
+  PreEncodedStreamData& createPreEncodedStreamData(
+      const StreamDescriptorBuilder& descriptor,
+      uint32_t nodeId,
+      PreEncodedStreamSource& source) {
+    recordWhiteBoxStream(descriptor, nodeId);
+    return static_cast<PreEncodedStreamData&>(
+        *streams_
+             .emplace_back(
+                 nodeId,
+                 std::make_unique<PreEncodedStreamData>(descriptor, source))
+             .second);
+  }
+
   nimble::NullableContentStringStreamData&
   createNullableContentStringStreamData(
       const nimble::StreamDescriptorBuilder& descriptor,
       uint32_t nodeId) {
+    recordWhiteBoxStream(descriptor, nodeId);
     return static_cast<nimble::NullableContentStringStreamData&>(
         *streams_
              .emplace_back(
@@ -555,7 +708,29 @@ class FieldWriterContext {
   folly::F14FastMap<uint32_t, std::set<std::string>> flatMapNodes_;
   folly::F14FastSet<uint32_t> dictionaryArrayNodeIds_;
   folly::F14FastSet<uint32_t> deduplicatedMapNodeIds_;
+  folly::F14FastSet<uint32_t> keyPackNodeIds_;
+  // Cross-feature key groups by flat map node ID.
+  folly::F14FastMap<uint32_t, std::vector<std::vector<std::string>>>
+      keyPackGroups_;
+  // Resolved by the build's KeyPackCodecProvider; null without KeyPack
+  // columns.
+  std::shared_ptr<const keypack::KeyPackEncodeOptions> keyPackEncodeOptions_;
+  // The same, with the integer streams encoded with the white-box policy, for
+  // KeyPack nodes of white-box columns.
+  std::shared_ptr<const keypack::KeyPackEncodeOptions>
+      whiteBoxKeyPackEncodeOptions_;
+  std::atomic<bool> keyPackWritten_{false};
+  // Node ID ranges of WriterOptions::whiteBoxColumns.
+  std::vector<std::pair<uint32_t, uint32_t>> whiteBoxNodeRanges_;
+  // Offsets of the streams created for nodes of white-box columns.
+  folly::F14FastSet<offset_size> whiteBoxStreamOffsets_;
+  std::atomic<bool> whiteBoxStreamEncoded_{false};
   folly::F14FastSet<uint32_t> slidingWindowArrayNodeIds_;
+  // Columns of WriterOptions::whiteBoxColumnConfigs.
+  std::vector<WhiteBoxColumn> whiteBoxColumns_;
+  // Index in 'whiteBoxColumns_' of the column of each stream created for a
+  // node of a white-box column, by stream offset.
+  folly::F14FastMap<offset_size, uint32_t> whiteBoxStreamColumns_;
   bool ignoreTopLevelNulls_{false};
   bool disableSharedStringBuffers_{false};
   uint32_t maxFlatMapKeys_{kDefaultMaxFlatMapKeys};

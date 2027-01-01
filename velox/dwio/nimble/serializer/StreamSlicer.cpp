@@ -126,6 +126,10 @@ uint32_t maxStreamOffset(const StreamDescriptor& descriptor) {
 
 uint32_t maxStreamOffset(const Type& type) {
   switch (type.kind()) {
+    case Kind::KeyPack:
+      return std::max(
+          maxStreamOffset(type.asKeyPack().nullsDescriptor()),
+          maxStreamOffset(type.asKeyPack().codecDescriptor()));
     case Kind::Scalar:
       return maxStreamOffset(type.asScalar().scalarDescriptor());
     case Kind::TimestampMicroNano:

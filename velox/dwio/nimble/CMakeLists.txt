@@ -37,12 +37,13 @@ if(NOT TARGET absl::flat_hash_map)
   velox_resolve_dependency(absl)
 endif()
 
-# Nimble's OSS build has no access to the Meta-internal compressor. This is read
-# by widely included headers (compression/CompressionPolicy.h,
-# encodings/selection/EncodingSelectionPolicy.h), so every translation unit that
-# sees those headers must agree on it.
+# Nimble's OSS build has no access to the Meta-internal compressor or scalar
+# group codec. The compressor macro is read by widely included headers
+# (compression/CompressionPolicy.h, encodings/selection/EncodingSelectionPolicy.h),
+# so every translation unit that sees those headers must agree on it.
 add_compile_definitions(
   DISABLE_META_INTERNAL_COMPRESSOR=1
+  DISABLE_META_INTERNAL_KEY_PACK=1
   DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN=1
 )
 
@@ -58,7 +59,8 @@ if(VELOX_MONO_LIBRARY AND TARGET velox)
   # elsewhere, so the definitions have to be applied to it explicitly.
   target_compile_definitions(
     velox
-    PUBLIC DISABLE_META_INTERNAL_COMPRESSOR=1 DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN=1
+    PUBLIC DISABLE_META_INTERNAL_COMPRESSOR=1 DISABLE_META_INTERNAL_KEY_PACK=1
+           DISABLE_META_INTERNAL_FAISS_IVF_RABITQ_FAST_SCAN=1
   )
   if(NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS)
     target_compile_definitions(velox PUBLIC NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS)

@@ -130,6 +130,12 @@ void aggregateStats(
       offset = scalar.scalarDescriptor().offset();
       break;
     }
+    case Kind::KeyPack: {
+      const auto& keyPack = builder.asKeyPack();
+      offset = keyPack.nullsDescriptor().offset();
+      updateStats(keyPack.codecDescriptor().offset(), offset.value());
+      break;
+    }
     case Kind::TimestampMicroNano: {
       const auto& timestamp = builder.asTimestampMicroNano();
       offset = timestamp.microsDescriptor().offset();

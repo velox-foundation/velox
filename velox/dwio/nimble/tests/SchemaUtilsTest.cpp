@@ -762,6 +762,45 @@ TEST(SchemaUtilsTest, projectColumnBesideSlidingWindowArray) {
           sourceRow.childAt(0)->asScalar().scalarDescriptor().offset()));
 }
 
+TEST(SchemaUtilsTest, convertKeyPackToVelox) {
+  SchemaBuilder schemaBuilder;
+  auto root = schemaBuilder.createRowTypeBuilder(1);
+  root->addChild("events", schemaBuilder.createKeyPackTypeBuilder());
+  auto nimbleType = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  EXPECT_EQ(
+      *convertToVeloxType(*nimbleType->asRow().childAt(0)),
+      *velox::ARRAY(velox::ARRAY(velox::BIGINT())));
+}
+
+TEST(SchemaUtilsTest, convertKeyPackIdListToVelox) {
+  SchemaBuilder schemaBuilder;
+  auto root = schemaBuilder.createRowTypeBuilder(1);
+  auto ids = schemaBuilder.createKeyPackTypeBuilder();
+  ids->setIdList(true);
+  root->addChild("ids", ids);
+  auto nimbleType = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  EXPECT_EQ(
+      *convertToVeloxType(*nimbleType->asRow().childAt(0)),
+      *velox::ARRAY(velox::BIGINT()));
+}
+
+TEST(SchemaUtilsTest, keyPackProjectionIsUnsupported) {
+  SchemaBuilder schemaBuilder;
+  auto root = schemaBuilder.createRowTypeBuilder(2);
+  root->addChild(
+      "id", schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+  root->addChild("events", schemaBuilder.createKeyPackTypeBuilder());
+  const auto schema = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  NIMBLE_ASSERT_USER_THROW(
+      buildProjectedNimbleType(schema.get(), makeSubfields({"events"})),
+      "KeyPack projection is not supported");
+
+  // Other columns of a file with KeyPack columns still project.
+  const auto projection =
+      buildProjectedNimbleType(schema.get(), makeSubfields({"id"}));
+  EXPECT_EQ(projection.nimbleType->asRow().childrenCount(), 1);
+}
+
 TEST(SchemaUtilsTest, convertMapToVelox) {
   SchemaBuilder schemaBuilder;
   NIMBLE_SCHEMA(

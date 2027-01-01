@@ -58,6 +58,8 @@ const StreamDescriptor& getMainDescriptor(const Type& type) {
       return type.asSlidingWindowArray().offsetsDescriptor();
     case Kind::MapWithOffsets:
       return type.asMapWithOffsets().offsetsDescriptor();
+    case Kind::KeyPack:
+      NIMBLE_UNSUPPORTED("Deserializing KeyPack columns is not supported.");
     default:
       NIMBLE_UNREACHABLE("Unknown schema type: {}.", type.kind());
   }

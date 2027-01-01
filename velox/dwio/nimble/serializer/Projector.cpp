@@ -168,6 +168,10 @@ std::shared_ptr<const Type> updateRowColumnNames(
 std::shared_ptr<const Type> updateArrayColumnNames(
     const std::shared_ptr<const Type>& inputType,
     const velox::ArrayType& veloxArray) {
+  if (inputType->kind() == Kind::KeyPack) {
+    // The events and values of an KeyPack have no schema nodes to rename.
+    return inputType;
+  }
   if (inputType->kind() == Kind::ArrayWithOffsets) {
     const auto& array = inputType->asArrayWithOffsets();
     auto newElements =

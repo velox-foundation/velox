@@ -100,6 +100,12 @@ void appendAllNestedStreams(
       }
       break;
     }
+    case Kind::KeyPack: {
+      const auto& keyPack = type.asKeyPack();
+      childrenOffsets.push_back(keyPack.nullsDescriptor().offset());
+      childrenOffsets.push_back(keyPack.codecDescriptor().offset());
+      break;
+    }
   }
 }
 

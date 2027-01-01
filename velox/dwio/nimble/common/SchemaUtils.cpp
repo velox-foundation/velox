@@ -292,6 +292,14 @@ void appendProjectionStreams(
       }
       return;
     }
+    case Kind::KeyPack: {
+      // The codec container holds whole stripes, so a batch holding it is
+      // decoded on its own.
+      const auto& keyPack = type.asKeyPack();
+      append(keyPack.nullsDescriptor(), /*isBarrierStream=*/true);
+      append(keyPack.codecDescriptor(), /*isBarrierStream=*/true);
+      return;
+    }
     case Kind::HybridFlatMap:
       NIMBLE_UNSUPPORTED(
           "Hybrid FlatMap projection requires group-aware projection");
@@ -379,6 +387,7 @@ const TypeBuilder& allSubscriptValueType(
     case Kind::Row:
     case Kind::FlatMap:
     case Kind::HybridFlatMap:
+    case Kind::KeyPack:
       NIMBLE_USER_FAIL(
           "Value stream subfield path cannot apply [*] to {}: '{}'.",
           type.kind(),
@@ -501,6 +510,10 @@ velox::TypePtr convertToVeloxType(const Type& type) {
           convertToVeloxScalarType(hybridFlatMapType.keyScalarKind()),
           convertToVeloxType(hybridFlatMapType.valueType()));
     }
+    case Kind::KeyPack:
+      return type.asKeyPack().isIdList()
+          ? velox::ARRAY(velox::BIGINT())
+          : velox::ARRAY(velox::ARRAY(velox::BIGINT()));
     default:
       NIMBLE_UNREACHABLE("Unknown type kind {}.", toString(type.kind()));
   }
@@ -1070,6 +1083,11 @@ std::shared_ptr<TypeBuilder> buildHybridFlatMapValueType(
       result->setChildren(std::move(keys), std::move(values));
       return withAttributes(std::move(result));
     }
+    case Kind::KeyPack: {
+      auto result = builder.createKeyPackTypeBuilder();
+      result->setIdList(source.asKeyPack().isIdList());
+      return withAttributes(std::move(result));
+    }
     case Kind::FlatMap:
     case Kind::HybridFlatMap:
       NIMBLE_UNSUPPORTED(
@@ -1548,6 +1566,8 @@ void emitPlaceholderStreamOffsets(
           map.values().get(), projectedStreamOffsets, barrierStreams);
       return;
     }
+    case Kind::KeyPack:
+      NIMBLE_UNSUPPORTED("KeyPack projection is not supported.");
     case Kind::FlatMap:
     case Kind::HybridFlatMap:
       // Value subtrees of a FlatMap are not themselves FlatMaps per the
@@ -1790,6 +1810,17 @@ NimbleTypeProjection buildProjectedNimbleType(
   NIMBLE_CHECK(
       !selectedColumnIndices.empty(),
       "No top-level columns resolved from projectedSubfields");
+
+  for (const auto columnIndex : selectedColumnIndices) {
+    const auto& column = *rootRow.childAt(columnIndex);
+    const bool isKeyPackColumn = column.isKeyPack() ||
+        (column.isFlatMap() && column.asFlatMap().childrenCount() > 0 &&
+         column.asFlatMap().childAt(0)->isKeyPack());
+    NIMBLE_USER_CHECK(
+        !isKeyPackColumn,
+        "KeyPack projection is not supported: {}",
+        rootRow.nameAt(columnIndex));
+  }
 
   ProjectedHybridFlatMaps projectedHybridFlatMaps;
   for (const auto columnIndex : selectedColumnIndices) {

@@ -20,6 +20,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
@@ -85,6 +86,12 @@ class StreamData {
     return false;
   }
 
+  /// Returns true when data() holds the stream's final bytes, which the writer
+  /// stores as one uncompressed chunk instead of encoding them.
+  virtual bool isPreEncoded() const {
+    return false;
+  }
+
   /// Returns whether this stream must remain one encoding chunk per stripe.
   bool noChunking() const {
     return noChunking_;
@@ -107,6 +114,90 @@ class StreamData {
   const StreamDescriptorBuilder& descriptor_;
   // Marks metadata that readers consume atomically with sibling streams.
   bool noChunking_{false};
+};
+
+/// Produces the bytes of a pre-encoded stream, once per stripe.
+class PreEncodedStreamSource {
+ public:
+  virtual ~PreEncodedStreamSource() = default;
+
+  /// Returns the stripe's final stream bytes, or an empty string when the
+  /// stripe has no rows for this stream. Called once per stripe after the
+  /// last write, possibly from an encoding thread.
+  virtual std::string encode() = 0;
+
+  /// Returns the number of rows buffered for the stripe.
+  virtual uint32_t rowCount() const = 0;
+
+  /// Returns the memory the buffered rows use, for the flush policy.
+  virtual uint64_t memoryUsed() const = 0;
+
+  /// Drops the buffered rows after the stripe is written.
+  virtual void discard() = 0;
+};
+
+/// A stream whose bytes come from a PreEncodedStreamSource rather than from a
+/// Nimble encoding. The writer keeps it in one chunk per stripe, so a reader
+/// gets the source's bytes back as the stripe's only chunk.
+class PreEncodedStreamData final : public StreamData {
+ public:
+  PreEncodedStreamData(
+      const StreamDescriptorBuilder& descriptor,
+      PreEncodedStreamSource& source)
+      : StreamData(descriptor), source_{&source} {
+    disableChunking();
+  }
+
+  std::string_view data() const override {
+    return bytes_;
+  }
+
+  std::span<const bool> nonNulls() const override {
+    return {};
+  }
+
+  bool hasNulls() const override {
+    return false;
+  }
+
+  bool empty() const override {
+    return bytes_.empty() && source_->rowCount() == 0;
+  }
+
+  uint64_t memoryUsed() const override {
+    return bytes_.size() + source_->memoryUsed();
+  }
+
+  uint32_t rowCount() const override {
+    return rowCount_.value_or(source_->rowCount());
+  }
+
+  bool isPreEncoded() const override {
+    return true;
+  }
+
+  /// Asks the source for the stripe's bytes. Later calls in the same stripe
+  /// keep the first result.
+  void materialize() override {
+    if (rowCount_.has_value()) {
+      return;
+    }
+    rowCount_ = source_->rowCount();
+    bytes_ = source_->encode();
+  }
+
+  void reset() override {
+    bytes_.clear();
+    rowCount_.reset();
+    source_->discard();
+  }
+
+ private:
+  PreEncodedStreamSource* const source_;
+  // The stripe's bytes, set by materialize().
+  std::string bytes_;
+  // The row count when materialize() ran; unset before it runs.
+  std::optional<uint32_t> rowCount_;
 };
 
 class MutableStreamData : public StreamData {

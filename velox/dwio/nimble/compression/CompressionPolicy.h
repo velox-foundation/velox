@@ -141,6 +141,8 @@ struct CompressionOptions {
   /// skip the verification, as does a rate of 0.
   std::vector<std::pair<DataType, int32_t>>
       internalDecompressionVerificationRateOverrides{};
+  /// Smallest data the FieldLz white-box value coder codes.
+  uint64_t fieldLzMinCompressionSize = 64;
   uint64_t openzlMinCompressionSize = kOpenZLMinCompressionSize;
   int32_t openzlCompressionLevel = 6;
   int32_t openzlDecompressionLevel = 3;

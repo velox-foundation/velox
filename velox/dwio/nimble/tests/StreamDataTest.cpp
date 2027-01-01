@@ -908,4 +908,55 @@ TEST(StreamDataUtilTest, isAllFalseBoolStream) {
   EXPECT_FALSE(isAllFalseBoolStream(""));
 }
 
+namespace {
+
+// Hands out a fixed byte string and counts how often it was asked for.
+class FakePreEncodedSource : public PreEncodedStreamSource {
+ public:
+  std::string encode() override {
+    ++numEncodes;
+    return bytes;
+  }
+
+  uint32_t rowCount() const override {
+    return numRows;
+  }
+
+  uint64_t memoryUsed() const override {
+    return numRows;
+  }
+
+  void discard() override {
+    ++numDiscards;
+    numRows = 0;
+  }
+
+  std::string bytes{"\x01\x02\x03"};
+  uint32_t numRows{3};
+  int numEncodes{0};
+  int numDiscards{0};
+};
+
+} // namespace
+
+TEST_F(rowCountTest, preEncodedStreamDataEncodesOncePerStripe) {
+  const auto builder = schemaBuilder_->createKeyPackTypeBuilder();
+  FakePreEncodedSource source;
+  PreEncodedStreamData stream{builder->codecDescriptor(), source};
+  EXPECT_TRUE(stream.isPreEncoded());
+  EXPECT_TRUE(stream.noChunking());
+  EXPECT_EQ(stream.rowCount(), 3);
+
+  stream.materialize();
+  stream.materialize();
+  EXPECT_EQ(source.numEncodes, 1);
+  EXPECT_EQ(stream.data(), source.bytes);
+  EXPECT_EQ(stream.rowCount(), 3);
+
+  stream.reset();
+  EXPECT_EQ(source.numDiscards, 1);
+  EXPECT_TRUE(stream.data().empty());
+  EXPECT_TRUE(stream.empty());
+}
+
 } // namespace facebook::nimble

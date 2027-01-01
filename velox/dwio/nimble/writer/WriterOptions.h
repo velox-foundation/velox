@@ -23,6 +23,7 @@
 #include "velox/dwio/nimble/common/NimbleConfig.h"
 #include "velox/dwio/nimble/common/SharedDictionaryConfig.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/encodings/KeyPackCodecProvider.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/index/IndexConfig.h"
@@ -35,6 +36,7 @@
 #include "velox/dwio/nimble/writer/BufferPolicy.h"
 #include "velox/dwio/nimble/writer/EncodingLayoutTree.h"
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
+#include "velox/dwio/nimble/writer/WhiteBoxColumnConfig.h"
 #include "velox/dwio/nimble/writer/WriterDefaultMetadata.h"
 
 #include <memory>
@@ -47,6 +49,19 @@
 #include "velox/type/Type.h"
 
 namespace facebook::nimble {
+
+/// Returns the default compression of WriterOptions::whiteBoxColumns: the
+/// FieldLz white-box value coder, or none in builds without it
+/// (DISABLE_META_INTERNAL_COMPRESSOR).
+inline std::optional<CompressionOptions> defaultWhiteBoxCompressionOptions() {
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+  CompressionOptions options;
+  options.compressionType = CompressionType::FieldLz;
+  return options;
+#else
+  return std::nullopt;
+#endif
+}
 
 /// Options used by Velox writer that affect the output file format.
 /// NOTE: The object could be large when encodingOverrides are supplied. It's
@@ -295,6 +310,76 @@ struct WriterOptions {
   /// deduplicatedMapColumns apply to the arrays and maps in its values.
   /// Experimental: Hybrid FlatMap files are not production-ready yet.
   folly::F14FastMap<std::string, HybridFlatMap> hybridFlatMapColumns{};
+
+  /// Columns of type ARRAY(ARRAY(BIGINT)), or flat map columns with such
+  /// values, written as KeyPack nodes: each stripe's present rows are coded
+  /// as one key pack codec container (see
+  /// encodings/KeyPackCodecProvider.h). The value lists groups of flat-map
+  /// keys, by key string, whose values are coded together so that keys can be
+  /// predicted from a parallel leader key. An empty value codes every key on
+  /// its own.
+  ///
+  /// NOTE: Files with KeyPack nodes set RequiredFeature::kKeyPack, so only
+  /// readers that support it can read them. Off by default and not settable
+  /// from nimble::Config until readers have rolled out. Needs a build with an
+  /// KeyPackCodecProvider; the writer refuses KeyPack columns otherwise.
+  std::map<std::string, std::vector<std::vector<std::string>>> keyPackColumns{};
+
+  /// How KeyPack columns are coded, as defined by the build's
+  /// KeyPackCodecProvider. Empty uses the provider's defaults. When its
+  /// encodingSelectionPolicyCreator is empty, the writer's
+  /// encodingSelectionPolicyCreator encodes the codecs' integer streams.
+  std::shared_ptr<keypack::KeyPackEncodeOptions> keyPackEncodeOptions{};
+
+  /// When a 'keyPackColumns' column has a type its
+  /// layout does not support, writes the column without that layout and logs
+  /// a warning instead of failing the write. For example, a MAP(INTEGER,
+  /// ARRAY(REAL)) column listed in 'keyPackColumns' is written as a plain flat
+  /// map. Lets one table-independent configuration be applied to many tables.
+  bool skipUnsupportedWhiteBoxColumns{false};
+
+  /// Top-level columns written without a general-purpose compressor (Zstd,
+  /// MetaInternal, OpenZL, ...): every stream under them, including the
+  /// in-map streams of flat map keys met while writing, and the integer
+  /// streams inside their KeyPack containers, are encoded with
+  /// 'whiteBoxEncodingSelectionPolicyCreator'.
+  ///
+  /// NOTE: When FieldLz may code these streams, files set
+  /// RequiredFeature::kFieldLz. Off by default and not settable from
+  /// nimble::Config until readers have rolled out.
+  folly::F14FastSet<std::string> whiteBoxColumns{};
+
+  /// Compression of the streams of 'whiteBoxColumns' when replaying an
+  /// encoding layout: FieldLz, or none (nullopt). The writer refuses any other
+  /// compression type.
+  std::optional<CompressionOptions> whiteBoxCompressionOptions =
+      defaultWhiteBoxCompressionOptions();
+
+  /// Encoding selection of the streams of 'whiteBoxColumns'. It must use
+  /// 'whiteBoxCompressionOptions' (FieldLz or no compression) at every level.
+  /// Defaults to the manual policy's default read factors with those options.
+  EncodingSelectionPolicyCreator whiteBoxEncodingSelectionPolicyCreator =
+      [encodingFactory =
+           ManualEncodingSelectionPolicyFactory{
+               ManualEncodingSelectionPolicyFactory::
+                   defaultEncodingReadFactors(),
+               defaultWhiteBoxCompressionOptions()}](
+          DataType dataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
+    return encodingFactory.createPolicy(dataType);
+  };
+
+  /// White-box columns: top-level columns written without a general-purpose
+  /// compressor (Zstd, MetaInternal, OpenZL, ...), each with the config of its
+  /// streams. For example, {"floats": WhiteBoxColumnConfig{}} stores the
+  /// streams of "floats", including those of flat map keys met while writing,
+  /// as RLE, ALP, Dictionary and the like, whichever stores the fewest bytes.
+  /// A config without its own read factors selects from the manual policy's
+  /// default read factors. A replayed layout (encodingLayoutTree or the
+  /// selection cache) that names a compressor is not used for these streams;
+  /// an uncompressed one is replayed as is. Streams with a shared dictionary
+  /// config keep the dictionary's encoding. Off by default.
+  /// nimble::Config::WHITE_BOX_LIGHTWEIGHT_COLS lists such columns by index.
+  folly::F14FastMap<std::string, WhiteBoxColumnConfig> whiteBoxColumnConfigs{};
 
   /// The metric logger would come populated with access descriptor information,
   /// application generated query id or specific sampling configs.
@@ -587,6 +672,12 @@ struct WriterOptions {
   /// memory pool for each stream that uses FSST, until the writer closes. See
   /// FsstSymbolTableCache.
   bool enableFsstSymbolTableCache{false};
+
+  /// Times an ALP (exponent, factor) search of a floating-point stream may
+  /// reuse the candidate pairs of the stream's last full search, across chunks
+  /// and stripes, before searching every pair again. 0 searches every pair
+  /// each time. Reuse can select a different pair than a full search.
+  uint32_t alpParameterCandidateReuses{0};
 };
 
 } // namespace facebook::nimble

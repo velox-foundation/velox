@@ -165,6 +165,26 @@ class Config : public velox::config::ConfigBase {
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<bool> SHARED_DICTIONARY_COMPRESS_ALPHABET;
 
+  /// Top-level flat map columns written as KeyPack nodes, each key coded on
+  /// its own (WriterOptions::keyPackColumns). Files with KeyPack nodes set
+  /// RequiredFeature::kKeyPack, so only readers that support it can read them.
+  /// EXPERIMENTAL: for benchmarking only, until readers have rolled out.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<const std::vector<std::string>> KEYPACK_COLUMNS;
+
+  /// Writes KEYPACK_COLUMNS columns whose types the layout does not support
+  /// without the layout, instead of failing the write
+  /// (WriterOptions::skipUnsupportedWhiteBoxColumns). On by default, so one
+  /// column list can be set on tables with different schemas.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<bool> WHITE_BOX_SKIP_UNSUPPORTED;
+
+  /// Top-level columns written without a general-purpose compressor
+  /// (WriterOptions::whiteBoxColumns). Files may set RequiredFeature::kFieldLz.
+  /// EXPERIMENTAL: for benchmarking only, until readers have rolled out.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<const std::vector<std::string>> WHITE_BOX_COLUMNS;
+
   /// Selects and tunes the writer flush policy via a comma-separated
   /// "key:value" spec whose "type" key chooses the policy. An absent key keeps
   /// the standard size-based behavior. Test-only types: "type:test_per_batch"
@@ -422,6 +442,19 @@ class Config : public velox::config::ConfigBase {
 
   /// Maps to WriterOptions::enableStreamChecksums.
   static Entry<bool> ENABLE_STREAM_CHECKSUMS;
+
+  /// Indices of float-valued top-level columns (REAL or DOUBLE, or maps or
+  /// arrays of them) written as white-box columns with only lightweight
+  /// encodings and no compression, e.g. "3,7". Empty (default) writes none.
+  /// Applied by the writer option builder that reads this config into
+  /// WriterOptions::whiteBoxColumnConfigs.
+  static Entry<const std::vector<uint32_t>> WHITE_BOX_LIGHTWEIGHT_COLS;
+
+  /// Maps to WriterOptions::alpParameterCandidateReuses, which applies to
+  /// every floating-point stream of the table, white-box or not. 0 (default)
+  /// searches every ALP parameter pair each time.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<uint32_t> ALP_PARAMETER_CANDIDATE_REUSES;
 
   static constexpr const char* kNimbleWriteTargetRawStripeSize =
       "nimble_write_target_raw_stripe_size";

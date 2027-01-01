@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
+
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -154,6 +156,13 @@ CompressionType EncodingLayout::compressionType() const {
 
 uint8_t EncodingLayout::childrenCount() const {
   return children_.size();
+}
+
+bool EncodingLayout::isUncompressed() const {
+  return compressionType_ == CompressionType::Uncompressed &&
+      std::ranges::all_of(children_, [](const auto& child) {
+           return !child.has_value() || child->isUncompressed();
+         });
 }
 
 const std::optional<const EncodingLayout>& EncodingLayout::child(

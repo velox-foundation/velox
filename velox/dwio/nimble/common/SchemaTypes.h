@@ -20,6 +20,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -56,6 +57,11 @@ enum class Kind : uint8_t {
   MapWithOffsets,
   HybridFlatMap,
   SlidingWindowArray,
+  /// A flat-map key whose data in each stripe is one container coded by a
+  /// key pack codec instead of per-node Nimble streams: EBF event lists and
+  /// id lists. See
+  /// encodings/KeyPackCodecProvider.h.
+  KeyPack,
 };
 
 std::string toString(ScalarKind kind);

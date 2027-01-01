@@ -346,6 +346,10 @@ class Writer : public velox::dwio::common::Writer {
       velox::BufferPool* encodingScratchBufferPool,
       EncodingBufferPool* encodingBufferPool);
 
+  // Writes the bytes of a materialized pre-encoded stream as one uncompressed
+  // chunk. Returns the number of bytes written to the chunk.
+  uint32_t writePreEncodedChunk(const StreamData& streamData, Chunk& chunk);
+
   void encodeStream(
       StreamData& streamData,
       velox::BufferPool* encodingScratchBufferPool,

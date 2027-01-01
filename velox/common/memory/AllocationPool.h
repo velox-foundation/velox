@@ -36,6 +36,13 @@ class AllocationPool {
 
   void clear();
 
+  /// Like clear(), but keeps the last (largest) huge-page allocation with its
+  /// grown pages for the allocations that follow. A caller that frees and
+  /// reallocates about the same amount each round, such as a reader loading
+  /// one stripe after another, then reuses mapped pages instead of mapping
+  /// new ones that the kernel zeroes on first touch.
+  void clearRetainingLargeAllocation();
+
   // Allocate a buffer from this pool, optionally aligned.  The alignment can
   // only be power of 2.
   char* allocateFixed(uint64_t bytes, int32_t alignment = 1);

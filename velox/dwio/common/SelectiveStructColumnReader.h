@@ -316,6 +316,15 @@ class SelectiveFlatMapColumnReaderHelper {
       vector_size_t* rawOffsets,
       BaseVector& values);
 
+  // Returns the number of array elements the copy ranges from 'firstRange' on
+  // take from 'source'.
+  vector_size_t countElements(const BaseVector& source, size_t firstRange)
+      const;
+
+  // Copies the arrays of every key read into 'values', with the elements'
+  // room reserved once for all keys.
+  void copyPendingArrays(ArrayVector& values);
+
   SelectiveStructColumnReaderBase& reader_;
   std::vector<KeyNode> keyNodes_;
   VectorPtr childValues_;
@@ -323,6 +332,11 @@ class SelectiveFlatMapColumnReaderHelper {
   std::vector<uint64_t> columnRowBits_;
   int columnBitsWords_;
   std::vector<BaseVector::CopyRange> copyRanges_;
+  // ARRAY values of the keys read but not yet copied, with the end of each
+  // key's ranges in 'copyRanges_'.
+  std::vector<std::pair<VectorPtr, size_t>> pendingValues_;
+  size_t pendingRangesEnd_{0};
+  vector_size_t numPendingElements_{0};
 };
 
 template <typename T, typename KeyNode, typename FormatData>
@@ -503,6 +517,13 @@ void SelectiveFlatMapColumnReaderHelper<T, KeyNode, FormatData>::copyValues(
       strKeySize = 0;
     }
   }
+  if constexpr (kKind == TypeKind::ARRAY) {
+    // Drops what an earlier call that threw left behind.
+    pendingValues_.clear();
+    copyRanges_.clear();
+    pendingRangesEnd_ = 0;
+    numPendingElements_ = 0;
+  }
   detail::FlatMapDirectCopyHelper<ValueType> directCopy;
   if constexpr (kDirectCopy) {
     VELOX_CHECK(values.isFlatEncoding());
@@ -546,11 +567,60 @@ void SelectiveFlatMapColumnReaderHelper<T, KeyNode, FormatData>::copyValues(
           bits::setNull(directCopy.targetNulls, rawOffsets[i] - 1);
         });
       }
+    } else if constexpr (kKind == TypeKind::ARRAY) {
+      numPendingElements_ += countElements(*childValues_, pendingRangesEnd_);
+      pendingValues_.push_back({std::move(childValues_), copyRanges_.size()});
+      pendingRangesEnd_ = copyRanges_.size();
     } else {
       values.copyRanges(childValues_.get(), copyRanges_);
       copyRanges_.clear();
     }
   }
+  if constexpr (kKind == TypeKind::ARRAY) {
+    copyPendingArrays(*values.asUnchecked<ArrayVector>());
+  }
+}
+
+template <typename T, typename KeyNode, typename FormatData>
+vector_size_t
+SelectiveFlatMapColumnReaderHelper<T, KeyNode, FormatData>::countElements(
+    const BaseVector& source,
+    size_t firstRange) const {
+  const auto* arrays = source.wrappedVector()->asUnchecked<ArrayVectorBase>();
+  vector_size_t numElements = 0;
+  for (auto i = firstRange; i < copyRanges_.size(); ++i) {
+    const auto row = copyRanges_[i].sourceIndex;
+    if (!source.isNullAt(row)) {
+      numElements += arrays->sizeAt(source.wrappedIndex(row));
+    }
+  }
+  return numElements;
+}
+
+template <typename T, typename KeyNode, typename FormatData>
+void SelectiveFlatMapColumnReaderHelper<T, KeyNode, FormatData>::
+    copyPendingArrays(ArrayVector& values) {
+  // Appending every key's arrays to the elements grows them once per key,
+  // copying the elements written so far each time. Reserving the total first
+  // makes each key's copy land in place.
+  if (auto& elements = values.elements();
+      elements != nullptr && elements.use_count() == 1) {
+    const auto size = elements->size();
+    elements->resize(size + numPendingElements_);
+    elements->resize(size);
+  }
+  size_t rangesBegin = 0;
+  for (auto& [keyValues, rangesEnd] : pendingValues_) {
+    values.copyRanges(
+        keyValues.get(),
+        folly::Range<const BaseVector::CopyRange*>(
+            copyRanges_.data() + rangesBegin, copyRanges_.data() + rangesEnd));
+    rangesBegin = rangesEnd;
+  }
+  pendingValues_.clear();
+  copyRanges_.clear();
+  pendingRangesEnd_ = 0;
+  numPendingElements_ = 0;
 }
 
 template <typename T, typename KeyNode, typename FormatData>

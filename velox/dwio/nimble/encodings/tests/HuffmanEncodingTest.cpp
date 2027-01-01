@@ -234,6 +234,42 @@ TEST_F(HuffmanEncodingTest, skipAndPartialReadsCrossCheckpoints) {
   EXPECT_TRUE(std::equal(second.begin(), second.end(), values.begin() + 510));
 }
 
+TEST_F(HuffmanEncodingTest, bulkReadsMatchAcrossChunkSizesAndStreamEnd) {
+  // A skewed 200-symbol byte alphabet gives codes from 1 to 12 bits, so the
+  // four-symbol bulk path refills at varying bit offsets, and odd read sizes
+  // hand the remainder to the per-symbol path, including near the end of the
+  // stream where the bulk path must stop.
+  Vector<uint8_t> values{pool_.get()};
+  uint32_t state = 12345;
+  for (uint32_t i = 0; i < 10'007; ++i) {
+    state = state * 1'103'515'245 + 12'345;
+    const uint32_t draw = (state >> 16) % 1'000;
+    values.push_back(static_cast<uint8_t>(draw < 500 ? draw % 3 : draw % 200));
+  }
+
+  for (const uint32_t chunk : {1u, 3u, 4u, 7u, 255u, 1'000u, 10'007u}) {
+    SCOPED_TRACE(chunk);
+    auto encoding = encode(values);
+    Vector<uint8_t> result{pool_.get(), values.size()};
+    for (uint32_t row = 0; row < values.size(); row += chunk) {
+      const auto count =
+          std::min<uint32_t>(chunk, static_cast<uint32_t>(values.size()) - row);
+      encoding->materialize(count, result.data() + row);
+    }
+    EXPECT_TRUE(std::equal(result.begin(), result.end(), values.begin()));
+  }
+
+  {
+    // Skips put the cursor mid-checkpoint before a bulk read.
+    auto encoding = encode(values);
+    encoding->skip(4'321);
+    Vector<uint8_t> result{pool_.get(), 5'000};
+    encoding->materialize(5'000, result.data());
+    EXPECT_TRUE(
+        std::equal(result.begin(), result.end(), values.begin() + 4'321));
+  }
+}
+
 TEST_F(HuffmanEncodingTest, interleavedSkipsAndReads) {
   Vector<uint64_t> values{pool_.get()};
   for (uint32_t i = 0; i < 900; ++i) {

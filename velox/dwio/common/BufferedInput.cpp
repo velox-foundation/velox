@@ -135,7 +135,10 @@ void BufferedInput::load(const LogType logType) {
 
   offsets_.clear();
   buffers_.clear();
-  allocPool_->clear();
+  // Readers load one stripe after another into similar amounts of memory.
+  // Keeping the last large allocation spares mapping fresh pages, which the
+  // kernel zeroes on first touch, for every load.
+  allocPool_->clearRetainingLargeAllocation();
 
   sortRegions();
   mergeRegions();

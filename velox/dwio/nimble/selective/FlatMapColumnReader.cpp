@@ -24,6 +24,7 @@
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 #include "velox/dwio/nimble/selective/ColumnReader.h"
 #include "velox/dwio/nimble/selective/FlatMapKeyNode.h"
+#include "velox/dwio/nimble/selective/KeyPackColumnReader.h"
 #include "velox/dwio/nimble/selective/StructColumnReader.h"
 
 namespace facebook::nimble {
@@ -184,6 +185,17 @@ std::vector<KeyNode<T>> makeKeyNodes(
 
   auto* keyNodePool = params.flatMapKeyNodePool();
 
+  // The KeyPack values of a flat map share one cache, so that a follower
+  // key can decode its leader key whether or not the leader is projected.
+  std::shared_ptr<KeyPackStripeCache> keyPackStripeCache;
+  if (childrenCount > 0 && nimbleType.childAt(0)->isKeyPack()) {
+    keyPackStripeCache = std::make_shared<KeyPackStripeCache>(
+        params.nimbleType(),
+        params.streams(),
+        fileValueType->type(),
+        params.pool());
+  }
+
   // Create column readers for each stream and populate the keyNodes vector.
   for (int i = 0; i < childrenCount; ++i) {
     KeyNode<T> node(
@@ -232,6 +244,9 @@ std::vector<KeyNode<T>> makeKeyNodes(
     }
     auto childParams = params.makeChildParams(nimbleType.childAt(i));
     childParams.setInMapDecoder(node.inMap.get());
+    if (keyPackStripeCache != nullptr) {
+      childParams.setKeyPackKey(keyPackStripeCache, nimbleType.nameAt(i));
+    }
     node.reader = buildColumnReader(
         requestedValueType, fileValueType, childParams, *childSpec, false);
 

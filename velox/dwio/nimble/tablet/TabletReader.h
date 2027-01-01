@@ -220,6 +220,14 @@ class TabletReader {
     /// independently of cacheMetadata.
     bool pinMetadata{false};
 
+    /// If true, keeps a strong reference to the stripe group (and chunk
+    /// stats) loaded last, so a reader that scans stripes in order loads and
+    /// decompresses each group's metadata once instead of once per stripe.
+    /// Holds at most one group's metadata beyond what callers hold. Set by
+    /// the scan readers; long-lived readers that serve point lookups, such as
+    /// index projections, leave it off so unused groups are released.
+    bool retainLastStripeGroup{false};
+
     /// If true, kStreamMajor stripe groups build one EncodingView per distinct
     /// encoded offsets or sizes payload instead of one per stream, so streams
     /// whose arrays TabletWriter deduplicated share a view. Reduces resident
@@ -781,6 +789,14 @@ class TabletReader {
   std::unique_ptr<MetadataBuffer> stripes_;
 
   mutable MetadataCache<uint32_t, StripeGroup> stripeGroupCache_;
+  // Options::retainLastStripeGroup.
+  const bool retainLastStripeGroup_;
+  // The stripe group (and chunk stats) loaded last, held when
+  // 'retainLastStripeGroup_'. The caches above only hold weak references, and
+  // scan readers release a stripe before loading the next, so without this
+  // every stripe of a group would load and decompress the group's metadata
+  // again.
+  mutable folly::Synchronized<StripeGroupMetadata> lastStripeGroup_;
 
   uint64_t tabletRowCount_{0};
   uint32_t stripeCount_{0};

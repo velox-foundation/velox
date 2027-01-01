@@ -646,6 +646,8 @@ bool sameLogicalType(const TypeLike& lhs, const TypeLike& rhs) {
     }
     case Kind::HybridFlatMap:
       return false;
+    case Kind::KeyPack:
+      return true;
   }
   NIMBLE_UNREACHABLE("Unknown type kind: {}.", lhs.kind());
 }

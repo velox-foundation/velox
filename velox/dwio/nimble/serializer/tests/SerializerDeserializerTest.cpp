@@ -1063,6 +1063,12 @@ void collectStreamOffsets(
     const nimble::Type& type,
     std::set<uint32_t>& offsets) {
   switch (type.kind()) {
+    case nimble::Kind::KeyPack: {
+      const auto& keyPack = type.asKeyPack();
+      offsets.insert(keyPack.nullsDescriptor().offset());
+      offsets.insert(keyPack.codecDescriptor().offset());
+      break;
+    }
     case nimble::Kind::Scalar:
       offsets.insert(type.asScalar().scalarDescriptor().offset());
       break;

@@ -163,6 +163,30 @@ class ForceSubIntSplitPolicy final : public nimble::EncodingSelectionPolicy<T> {
 
 } // namespace
 
+// A layout is uncompressed only when none of its nodes names a compressor.
+TEST(EncodingLayoutTests, isUncompressed) {
+  using nimble::CompressionType;
+  using nimble::EncodingLayout;
+  using nimble::EncodingType;
+  const EncodingLayout plain{
+      EncodingType::Trivial, {}, CompressionType::Uncompressed};
+  const EncodingLayout zstd{EncodingType::Trivial, {}, CompressionType::Zstd};
+  EXPECT_TRUE(plain.isUncompressed());
+  EXPECT_FALSE(zstd.isUncompressed());
+  EXPECT_TRUE(EncodingLayout(
+                  EncodingType::Dictionary,
+                  {},
+                  CompressionType::Uncompressed,
+                  {plain, std::nullopt})
+                  .isUncompressed());
+  EXPECT_FALSE(EncodingLayout(
+                   EncodingType::Dictionary,
+                   {},
+                   CompressionType::Uncompressed,
+                   {plain, zstd})
+                   .isUncompressed());
+}
+
 TEST(EncodingLayoutTests, trivial) {
   {
     nimble::EncodingLayout expected{

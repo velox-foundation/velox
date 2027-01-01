@@ -371,6 +371,62 @@ TEST_F(ChunkedDecoderTest, ensureInputReallocation) {
 
 // Test fixture for ChunkedDecoder data operations with parameterized
 // stream index support.
+TEST_F(ChunkedDecoderTest, decodedBools) {
+  constexpr uint32_t kSize = 150;
+  bool values[kSize];
+  for (uint32_t i = 0; i < kSize; ++i) {
+    values[i] = i % 3 == 0;
+  }
+  int numLoads{0};
+  auto decoder = ChunkedDecoder::fromDecodedBools(
+      [&]() {
+        ++numLoads;
+        return DecodedBools{.values = values, .size = kSize};
+      },
+      &encodingFactory(),
+      &pool());
+  EXPECT_EQ(decoder->estimateRowCount(), std::nullopt);
+
+  // The first 70 rows, then 80 rows of which every other one is an incoming
+  // null, so 40 bools are read and scattered to the non-null rows.
+  uint64_t bits[2];
+  decoder->nextBools(bits, 70, /*incomingNulls=*/nullptr);
+  for (uint32_t i = 0; i < 70; ++i) {
+    EXPECT_EQ(velox::bits::isBitSet(bits, i), values[i]) << i;
+  }
+  uint64_t incomingNulls[2];
+  for (uint32_t i = 0; i < 80; ++i) {
+    velox::bits::setBit(incomingNulls, i, i % 2 == 0);
+  }
+  decoder->nextBools(bits, 80, incomingNulls);
+  for (uint32_t i = 0; i < 80; ++i) {
+    const bool expected = i % 2 == 0 && values[70 + i / 2];
+    EXPECT_EQ(velox::bits::isBitSet(bits, i), expected) << i;
+  }
+  EXPECT_EQ(numLoads, 1);
+  EXPECT_EQ(decoder->estimateRowCount(), kSize);
+
+  // 110 of the 150 bools are read.
+  NIMBLE_ASSERT_FILE_THROW(
+      decoder->nextBools(bits, 41, /*incomingNulls=*/nullptr),
+      "Decoded bools have fewer values than the reader reads");
+  NIMBLE_ASSERT_THROW(
+      decoder->skip(1), "A decoder of decoded bools supports only nextBools()");
+}
+
+TEST_F(ChunkedDecoderTest, decodedConstantBools) {
+  for (const bool constant : {false, true}) {
+    SCOPED_TRACE(constant);
+    auto decoder = ChunkedDecoder::fromDecodedBools(
+        [&]() { return DecodedBools{.constant = constant, .size = 100}; },
+        &encodingFactory(),
+        &pool());
+    uint64_t bits[2];
+    decoder->nextBools(bits, 100, /*incomingNulls=*/nullptr);
+    EXPECT_EQ(velox::bits::countBits(bits, 0, 100), constant ? 100 : 0);
+  }
+}
+
 class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
                                public testing::WithParamInterface<bool> {
  protected:

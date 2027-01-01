@@ -43,50 +43,62 @@ using namespace facebook::velox;
 namespace {
 const std::string kSchemaSectionString(kSchemaSection);
 
+// Gives a stream's bytes contiguously, copying them only when the input
+// returns them in several ranges. Reads the input on the first getStream(), so
+// an enqueued input can be wrapped before BufferedInput::load().
 class SeekableStreamLoader final : public StreamLoader {
  public:
   SeekableStreamLoader(
       std::unique_ptr<dwio::common::SeekableInputStream> input,
       uint64_t size,
       memory::MemoryPool* pool)
-      : input_{std::move(input)} {
+      : input_{std::move(input)}, size_{size}, pool_{pool} {}
+
+  const std::string_view getStream() const final {
+    if (!loaded_) {
+      load();
+    }
+    return stream_;
+  }
+
+ private:
+  void load() const {
+    loaded_ = true;
     const void* data;
     int32_t length;
     const bool hasData = input_->Next(&data, &length);
-    NIMBLE_CHECK(hasData, "Shared dictionary stream ended early.");
+    NIMBLE_CHECK(hasData, "Stream ended early.");
     NIMBLE_CHECK_GT(length, 0);
     const auto contiguousSize = static_cast<uint64_t>(length);
-    NIMBLE_CHECK_LE(contiguousSize, size);
-    if (contiguousSize == size) {
-      stream_ = {static_cast<const char*>(data), size};
+    NIMBLE_CHECK_LE(contiguousSize, size_);
+    if (contiguousSize == size_) {
+      stream_ = {static_cast<const char*>(data), size_};
       return;
     }
 
-    buffer_ = AlignedBuffer::allocateExact<char>(size, pool);
+    buffer_ = AlignedBuffer::allocateExact<char>(size_, pool_);
     std::memcpy(buffer_->asMutable<char>(), data, contiguousSize);
     uint64_t copied{contiguousSize};
-    while (copied < size) {
+    while (copied < size_) {
       const bool hasMoreData = input_->Next(&data, &length);
-      NIMBLE_CHECK(hasMoreData, "Shared dictionary stream ended early.");
+      NIMBLE_CHECK(hasMoreData, "Stream ended early.");
       NIMBLE_CHECK_GT(length, 0);
       const auto chunkSize = static_cast<uint64_t>(length);
-      NIMBLE_CHECK_LE(copied + chunkSize, size);
+      NIMBLE_CHECK_LE(copied + chunkSize, size_);
       std::memcpy(buffer_->asMutable<char>() + copied, data, chunkSize);
       copied += chunkSize;
     }
     stream_ = {buffer_->as<char>(), buffer_->size()};
   }
 
-  const std::string_view getStream() const final {
-    return stream_;
-  }
-
- private:
   // Keeps a contiguous range returned by Next() alive.
   const std::unique_ptr<dwio::common::SeekableInputStream> input_;
+  const uint64_t size_;
+  memory::MemoryPool* const pool_;
+  mutable bool loaded_{false};
   // Allocated only when the input spans multiple ranges.
-  BufferPtr buffer_;
-  std::string_view stream_;
+  mutable BufferPtr buffer_;
+  mutable std::string_view stream_;
 };
 
 std::shared_ptr<const facebook::nimble::Type> loadSchema(
@@ -128,6 +140,7 @@ void collectFieldIds(
   switch (nimbleType.kind()) {
     case Kind::Scalar:
     case Kind::TimestampMicroNano:
+    case Kind::KeyPack:
       return;
     case Kind::Row: {
       const auto& row = nimbleType.asRow();
@@ -336,6 +349,7 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
 
   auto tabletOptions = TabletReader::configureOptions(options);
   tabletOptions.fileIoContext = input->getInputStream()->fileIoContext();
+  tabletOptions.retainLastStripeGroup = true;
 
   auto tablet = TabletReader::create(
       tabletReadFile(*input), &options.memoryPool(), tabletOptions);
@@ -842,6 +856,33 @@ DictionaryAlphabetLoader FileStripeStreams::dictionaryAlphabetLoader(
   return [_dictionaryAlphabet = std::move(dictionaryAlphabet)] {
     return _dictionaryAlphabet;
   };
+}
+
+std::unique_ptr<StreamLoader> FileStripeStreams::enqueueWholeStream(
+    int streamId,
+    bool lazyColumnIo) {
+  const auto region = streamRegion(streamId);
+  if (!region.has_value()) {
+    return nullptr;
+  }
+  dwio::common::StreamIdentifier sid(streamId);
+  auto& input =
+      lazyColumnIo ? *lazyInput_->bufferedInput() : readerBase_->input();
+  return std::make_unique<SeekableStreamLoader>(
+      input.enqueue(*region, &sid), region->length, readerBase_->pool());
+}
+
+std::unique_ptr<StreamLoader> FileStripeStreams::readWholeStream(
+    int streamId) const {
+  const auto region = streamRegion(streamId);
+  if (!region.has_value()) {
+    return nullptr;
+  }
+  return std::make_unique<SeekableStreamLoader>(
+      readerBase_->input().read(
+          region->offset, region->length, dwio::common::LogType::STREAM),
+      region->length,
+      readerBase_->pool());
 }
 
 std::vector<std::optional<StreamLocation>> FileStripeStreams::locateStreams(

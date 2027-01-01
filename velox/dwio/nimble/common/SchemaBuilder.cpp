@@ -68,6 +68,10 @@ SlidingWindowArrayTypeBuilder& TypeBuilder::asSlidingWindowArray() {
   return dynamic_cast<SlidingWindowArrayTypeBuilder&>(*this);
 }
 
+KeyPackTypeBuilder& TypeBuilder::asKeyPack() {
+  return dynamic_cast<KeyPackTypeBuilder&>(*this);
+}
+
 const ScalarTypeBuilder& TypeBuilder::asScalar() const {
   return dynamic_cast<const ScalarTypeBuilder&>(*this);
 }
@@ -106,6 +110,10 @@ const ArrayWithOffsetsTypeBuilder& TypeBuilder::asArrayWithOffsets() const {
 
 const SlidingWindowArrayTypeBuilder& TypeBuilder::asSlidingWindowArray() const {
   return dynamic_cast<const SlidingWindowArrayTypeBuilder&>(*this);
+}
+
+const KeyPackTypeBuilder& TypeBuilder::asKeyPack() const {
+  return dynamic_cast<const KeyPackTypeBuilder&>(*this);
 }
 
 Kind TypeBuilder::kind() const {
@@ -250,6 +258,21 @@ void SlidingWindowArrayTypeBuilder::setChildren(
       elements_, "SlidingWindowArrayTypeBuilder elements already initialized.");
   schemaBuilder_.registerChild(elements);
   elements_ = std::move(elements);
+}
+
+KeyPackTypeBuilder::KeyPackTypeBuilder(SchemaBuilder& schemaBuilder)
+    : TypeBuilder(schemaBuilder, Kind::KeyPack),
+      nullsDescriptor_{schemaBuilder_.allocateStreamOffset(), ScalarKind::Bool},
+      codecDescriptor_{
+          schemaBuilder_.allocateStreamOffset(),
+          ScalarKind::Binary} {}
+
+const StreamDescriptorBuilder& KeyPackTypeBuilder::nullsDescriptor() const {
+  return nullsDescriptor_;
+}
+
+const StreamDescriptorBuilder& KeyPackTypeBuilder::codecDescriptor() const {
+  return codecDescriptor_;
 }
 
 RowTypeBuilder::RowTypeBuilder(
@@ -580,6 +603,16 @@ SchemaBuilder::createSlidingWindowArrayTypeBuilder() {
 
   // This new type builder is not attached to a parent, therefore it is a new
   // tree "root" (as of now), so we add it to the roots list.
+  roots_.insert(type);
+  return type;
+}
+
+std::shared_ptr<KeyPackTypeBuilder> SchemaBuilder::createKeyPackTypeBuilder() {
+  struct MakeSharedEnabler : public KeyPackTypeBuilder {
+    explicit MakeSharedEnabler(SchemaBuilder& schemaBuilder)
+        : KeyPackTypeBuilder{schemaBuilder} {}
+  };
+  auto type = std::make_shared<MakeSharedEnabler>(*this);
   roots_.insert(type);
   return type;
 }
@@ -956,6 +989,27 @@ void addSchemaNode(
           nodes, schemaChild(array.elements()), /*name=*/std::nullopt, pool);
       break;
     }
+    case Kind::KeyPack: {
+      const auto& keyPack = type.asKeyPack();
+      auto attributes = type.attributes();
+      if (keyPack.isIdList()) {
+        attributes.emplace_back(
+            KeyPackType::kValueAttributeName, KeyPackType::kIdListValue);
+      }
+      nodes.emplace_back(
+          type.kind(),
+          keyPack.nullsDescriptor().offset(),
+          ScalarKind::Bool,
+          std::move(name),
+          /*childrenCount*/ 0,
+          std::move(attributes));
+      nodes.emplace_back(
+          Kind::Scalar,
+          keyPack.codecDescriptor().offset(),
+          ScalarKind::Binary,
+          std::nullopt);
+      break;
+    }
     case Kind::Row: {
       const auto& row = type.asRow();
       nodes.emplace_back(
@@ -1184,6 +1238,13 @@ void printType(
           << "]SLIDINGWINDOWARRAY\n";
       printType(out, array.elements(), indentation + 2, "elements");
       out << "\n";
+      break;
+    }
+    case Kind::KeyPack: {
+      const auto& keyPack = builder.asKeyPack();
+      out << "[n:" << keyPack.nullsDescriptor().offset()
+          << ",c:" << keyPack.codecDescriptor().offset() << "]KEYPACK"
+          << (keyPack.isIdList() ? "(IDLIST)" : "") << "\n";
       break;
     }
   }

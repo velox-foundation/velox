@@ -81,6 +81,10 @@ bool Type::isMapWithOffsets() const {
   return kind_ == Kind::MapWithOffsets;
 }
 
+bool Type::isKeyPack() const {
+  return kind_ == Kind::KeyPack;
+}
+
 const ScalarType& Type::asScalar() const {
   NIMBLE_CHECK(
       isScalar(),
@@ -153,6 +157,14 @@ const MapWithOffsetsType& Type::asMapWithOffsets() const {
       "Cannot cast to MapWithOffsets. Current type is {}.",
       toString(kind_));
   return dynamic_cast<const MapWithOffsetsType&>(*this);
+}
+
+const KeyPackType& Type::asKeyPack() const {
+  NIMBLE_CHECK(
+      isKeyPack(),
+      "Cannot cast to KeyPack. Current type is {}.",
+      toString(kind_));
+  return dynamic_cast<const KeyPackType&>(*this);
 }
 
 ScalarType::ScalarType(
@@ -503,7 +515,50 @@ const std::shared_ptr<const Type>& SlidingWindowArrayType::elements() const {
   return elements_;
 }
 
+KeyPackType::KeyPackType(
+    StreamDescriptor nullsDescriptor,
+    StreamDescriptor codecDescriptor,
+    std::vector<std::pair<std::string, std::string>> attributes,
+    bool idList)
+    : Type(Kind::KeyPack, std::move(attributes)),
+      nullsDescriptor_{std::move(nullsDescriptor)},
+      codecDescriptor_{std::move(codecDescriptor)},
+      idList_{idList} {}
+
+const StreamDescriptor& KeyPackType::nullsDescriptor() const {
+  return nullsDescriptor_;
+}
+
+const StreamDescriptor& KeyPackType::codecDescriptor() const {
+  return codecDescriptor_;
+}
+
 namespace {
+
+// The values of an KeyPack node other than key packs.
+struct KeyPackValue {
+  bool idList{false};
+};
+
+// Removes KeyPackType::kValueAttributeName from `attributes`, the attributes
+// of an KeyPack schema node, and returns the values it marks.
+KeyPackValue takeKeyPackValue(
+    std::vector<std::pair<std::string, std::string>>& attributes) {
+  const auto it = std::find_if(
+      attributes.begin(), attributes.end(), [](const auto& attribute) {
+        return attribute.first == KeyPackType::kValueAttributeName;
+      });
+  if (it == attributes.end()) {
+    return {};
+  }
+  NIMBLE_CHECK_FILE(
+      it->second == KeyPackType::kIdListValue,
+      "Unknown KeyPack value kind: {}",
+      it->second);
+  KeyPackValue value{.idList = true};
+  attributes.erase(it);
+  return value;
+}
 
 // Moves the value of HybridFlatMapType::kAttributeName, which must appear once,
 // out of `attributes`, the attributes of a Hybrid FlatMap schema node, and
@@ -753,6 +808,23 @@ NamedType getType(
           .name = node.name()};
     }
 
+    case Kind::KeyPack: {
+      NIMBLE_CHECK_LT(index, nodes.size(), "Index out of range.");
+      const auto& codecNode = nodes[index++];
+      NIMBLE_CHECK(
+          codecNode.kind() == Kind::Scalar &&
+              codecNode.scalarKind() == ScalarKind::Binary,
+          "KeyPack codec field must have a binary scalar type.");
+      auto value = takeKeyPackValue(attributes);
+      return {
+          .type = std::make_shared<KeyPackType>(
+              StreamDescriptor{offset, ScalarKind::Bool},
+              StreamDescriptor{codecNode.offset(), codecNode.scalarKind()},
+              std::move(attributes),
+              value.idList),
+          .name = node.name()};
+    }
+
     default: {
       NIMBLE_UNREACHABLE("Unknown node kind: ", toString(kind));
     }
@@ -778,7 +850,8 @@ void traverseSchema(
   switch (type->kind()) {
     case Kind::Scalar:
       break;
-    case Kind::TimestampMicroNano: {
+    case Kind::TimestampMicroNano:
+    case Kind::KeyPack: {
       ++index;
       break;
     }
@@ -929,6 +1002,11 @@ std::ostream& operator<<(
           out << "[o:" << array.offsetsDescriptor().offset()
               << ",l:" << array.lengthsDescriptor().offset() << "]"
               << "SLIDINGWINDOWARRAY\n";
+        } else if (type.isKeyPack()) {
+          const auto& keyPack = type.asKeyPack();
+          out << "[n:" << keyPack.nullsDescriptor().offset()
+              << ",c:" << keyPack.codecDescriptor().offset() << "]"
+              << "KEYPACK" << (keyPack.isIdList() ? "(IDLIST)" : "") << "\n";
         } else if (type.isRow()) {
           auto& row = type.asRow();
           out << "[" << row.nullsDescriptor().offset() << "]" << "ROW[";

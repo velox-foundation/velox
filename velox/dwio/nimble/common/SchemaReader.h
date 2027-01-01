@@ -51,6 +51,7 @@ class FlatMapType;
 class HybridFlatMapType;
 class MapWithOffsetsType;
 class SlidingWindowArrayType;
+class KeyPackType;
 
 class Type {
  public:
@@ -66,6 +67,7 @@ class Type {
   bool isHybridFlatMap() const;
   bool isMapWithOffsets() const;
   bool isSlidingWindowArray() const;
+  bool isKeyPack() const;
 
   const ScalarType& asScalar() const;
   const TimestampMicroNanoType& asTimestampMicroNano() const;
@@ -77,6 +79,7 @@ class Type {
   const HybridFlatMapType& asHybridFlatMap() const;
   const MapWithOffsetsType& asMapWithOffsets() const;
   const SlidingWindowArrayType& asSlidingWindowArray() const;
+  const KeyPackType& asKeyPack() const;
 
   /// Returns the per-type string-keyed attribute bag. Insertion order
   /// matches the writer-side `TypeBuilder::attributes()` it was sourced
@@ -399,6 +402,43 @@ class SlidingWindowArrayType : public Type {
   std::shared_ptr<const Type> elements_;
 };
 
+/// An KeyPack node: ARRAY(ARRAY(BIGINT)) rows whose present rows are coded,
+/// one stripe at a time, as an key pack codec container. An id-list node
+/// holds ARRAY(BIGINT) rows instead, coded as key packs whose events each
+/// hold one id.
+class KeyPackType : public Type {
+ public:
+  /// Reserved schema attribute marking an id-list node, with value
+  /// kIdListValue. The schema reader parses it into isIdList(); attributes()
+  /// leaves it out.
+  static constexpr std::string_view kValueAttributeName{"keyPackValue"};
+  static constexpr std::string_view kIdListValue{"idList"};
+
+  KeyPackType(
+      StreamDescriptor nullsDescriptor,
+      StreamDescriptor codecDescriptor,
+      std::vector<std::pair<std::string, std::string>> attributes = {},
+      bool idList = false);
+
+  /// Returns whether the rows are ARRAY(BIGINT) id lists rather than
+  /// ARRAY(ARRAY(BIGINT)) key packs.
+  bool isIdList() const {
+    return idList_;
+  }
+
+  /// Returns the stream marking which rows are present. A stripe may omit it
+  /// when no row is null.
+  const StreamDescriptor& nullsDescriptor() const;
+
+  /// Returns the stream holding each stripe's codec container.
+  const StreamDescriptor& codecDescriptor() const;
+
+ private:
+  StreamDescriptor nullsDescriptor_;
+  StreamDescriptor codecDescriptor_;
+  bool idList_;
+};
+
 class SchemaReader {
  public:
   // Construct type tree from an ordered list of schema nodes.
@@ -500,6 +540,8 @@ bool visitValueStreamLeaves(const TypeT& type, Visitor& visit) {
       return visit(type.asMap().lengthsDescriptor().offset());
     case Kind::MapWithOffsets:
       return visit(type.asMapWithOffsets().offsetsDescriptor().offset());
+    case Kind::KeyPack:
+      return visit(type.asKeyPack().codecDescriptor().offset());
     case Kind::Row: {
       const auto& row = type.asRow();
       NIMBLE_CHECK_GT(
@@ -604,6 +646,11 @@ bool visitPresenceStreamOffsets(
                  *map.keys(), level + 1, visitType, visitStream) ||
           visitPresenceStreamOffsets(
                  *map.values(), level + 1, visitType, visitStream);
+    }
+    case Kind::KeyPack: {
+      const auto& keyPack = type.asKeyPack();
+      return visitStream(keyPack.nullsDescriptor().offset()) ||
+          visitStream(keyPack.codecDescriptor().offset());
     }
     case Kind::Row: {
       const auto& row = type.asRow();

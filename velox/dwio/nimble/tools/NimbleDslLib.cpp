@@ -475,6 +475,12 @@ void NimbleDslLib::describe() {
     // Build stream offset string.
     std::string offsets;
     switch (childType->kind()) {
+      case Kind::KeyPack: {
+        const auto& keyPack = childType->asKeyPack();
+        offsets = "n:" + std::to_string(keyPack.nullsDescriptor().offset()) +
+            ",c:" + std::to_string(keyPack.codecDescriptor().offset());
+        break;
+      }
       case Kind::Scalar:
         offsets =
             std::to_string(childType->asScalar().scalarDescriptor().offset());

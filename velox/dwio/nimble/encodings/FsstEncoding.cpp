@@ -144,6 +144,9 @@ CompressionType readFsstCompressionType(
     case CompressionType::Lz4:
     case CompressionType::OpenZL:
       return compressionType;
+    case CompressionType::FieldLz:
+      // FieldLz codes 32- and 64-bit values, never FSST's string blob.
+      break;
   }
   NIMBLE_FAIL("Unsupported FSST compression type: {}.", compressionTypeAndFlag);
 }

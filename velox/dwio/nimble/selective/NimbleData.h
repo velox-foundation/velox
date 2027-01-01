@@ -27,6 +27,7 @@
 namespace facebook::nimble {
 
 class ChunkedDecoder;
+class KeyPackStripeCache;
 class FlatMapKeyNodePool;
 
 class NimbleData : public velox::dwio::common::FormatData {
@@ -353,6 +354,24 @@ class NimbleParams : public velox::dwio::common::FormatParams {
     return flatMapKeyNodePool_;
   }
 
+  /// Makes this column the KeyPack value of flat map key 'key', decoded
+  /// through 'cache', which the flat map's keys share so that a follower key
+  /// can decode its leader key.
+  void setKeyPackKey(
+      std::shared_ptr<KeyPackStripeCache> cache,
+      std::string key) {
+    keyPackStripeCache_ = std::move(cache);
+    keyPackKey_ = std::move(key);
+  }
+
+  const std::shared_ptr<KeyPackStripeCache>& keyPackStripeCache() const {
+    return keyPackStripeCache_;
+  }
+
+  const std::string& keyPackKey() const {
+    return keyPackKey_;
+  }
+
   bool preserveFlatMapsInMemory() const {
     return preserveFlatMapsInMemory_;
   }
@@ -430,6 +449,10 @@ class NimbleParams : public velox::dwio::common::FormatParams {
   // makeChildParams() so nested streams inherit the parent's routing.
   bool lazyColumnIo_{false};
   ChunkedDecoder* inMapDecoder_{nullptr};
+  // Set for the KeyPack values of a flat map's keys; null otherwise.
+  std::shared_ptr<KeyPackStripeCache> keyPackStripeCache_;
+  // Flat map key of an KeyPack value; empty otherwise.
+  std::string keyPackKey_;
 };
 
 } // namespace facebook::nimble

@@ -531,6 +531,14 @@ void NimbleDumpLib::emitSchema(bool collapseFlatMap) {
   auto emitOffsets = [](const Type& type) {
     std::string offsets;
     switch (type.kind()) {
+      case Kind::KeyPack: {
+        offsets = "n:" +
+            folly::to<std::string>(
+                      type.asKeyPack().nullsDescriptor().offset()) +
+            ",c:" +
+            folly::to<std::string>(type.asKeyPack().codecDescriptor().offset());
+        break;
+      }
       case Kind::Scalar: {
         offsets =
             folly::to<std::string>(type.asScalar().scalarDescriptor().offset());

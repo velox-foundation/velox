@@ -24,6 +24,7 @@
 
 #ifndef DISABLE_META_INTERNAL_COMPRESSOR
 #include "fb_velox/dwio/nimble/compression/MetaInternalCompressor.h"
+#include "fb_velox/dwio/nimble/encodings/experimental/compression/FieldLzCompressor.h"
 #endif
 
 namespace facebook::nimble {
@@ -43,6 +44,8 @@ struct CompressorRegistry {
     compressors.emplace(
         CompressionType::MetaInternal,
         std::make_unique<MetaInternalCompressor>());
+    compressors.emplace(
+        CompressionType::FieldLz, std::make_unique<FieldLzCompressor>());
 #endif
   }
 

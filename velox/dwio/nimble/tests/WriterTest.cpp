@@ -938,6 +938,85 @@ void testAlpE2EWriterSelection(
   }
 }
 
+// A white-box column selects from its own candidates by stored bytes and
+// compresses nothing, while other columns keep the writer's selection.
+TEST_F(WriterTest, whiteBoxColumnSelectsLightweightEncodings) {
+  velox::test::VectorMaker maker{leafPool_.get()};
+  // Small integers stored as floats, which ALP stores as small integers.
+  auto values = maker.flatVector<float>(
+      1024, [](auto row) { return static_cast<float>(row % 200); });
+  auto vector = maker.rowVector({"plain", "whiteBox"}, {values, values});
+  nimble::WriterOptions options;
+  options.encodingSelectionPolicyCreator =
+      makeEncodingSelectionPolicyCreator(nimble::EncodingType::Trivial);
+  options.whiteBoxColumnConfigs = {
+      {"whiteBox",
+       {.candidates = {
+            .readFactors =
+                std::vector<std::pair<nimble::EncodingType, float>>{
+                    {nimble::EncodingType::Trivial, 1.0},
+                    {nimble::EncodingType::FixedBitWidth, 1.0}},
+            .extraEncodings = {nimble::EncodingType::ALP}}}}};
+  const auto file = writeWithWriterOptions(*rootPool_, vector, options);
+
+  EXPECT_EQ(
+      captureColumnEncoding(file, *leafPool_, 0).encodingType(),
+      nimble::EncodingType::Trivial);
+  const auto whiteBox = captureColumnEncoding(file, *leafPool_, 1);
+  EXPECT_EQ(whiteBox.encodingType(), nimble::EncodingType::ALP);
+  EXPECT_TRUE(whiteBox.isUncompressed());
+  expectRoundTrip(file, *leafPool_, vector);
+}
+
+// A replayed layout that compresses a white-box stream is dropped, and the
+// stream is selected afresh from the column's candidates.
+TEST_F(WriterTest, whiteBoxColumnDropsCompressedLayout) {
+  velox::test::VectorMaker maker{leafPool_.get()};
+  auto values =
+      maker.flatVector<int64_t>(1024, [](auto row) { return row % 100; });
+  auto vector = maker.rowVector({"c0"}, {values});
+  nimble::WriterOptions options;
+  options.encodingLayoutTree.emplace(
+      nimble::Kind::Row,
+      std::unordered_map<
+          nimble::EncodingLayoutTree::StreamIdentifier,
+          nimble::EncodingLayout>{},
+      "",
+      std::vector<nimble::EncodingLayoutTree>{nimble::EncodingLayoutTree{
+          nimble::Kind::Scalar,
+          {{nimble::EncodingLayoutTree::StreamIdentifiers::Scalar::ScalarStream,
+            nimble::EncodingLayout{
+                nimble::EncodingType::Trivial,
+                {},
+                nimble::CompressionType::Zstd}}},
+          "c0"}});
+  options.whiteBoxColumnConfigs = {
+      {"c0",
+       {.candidates = {
+            .readFactors =
+                std::vector<std::pair<nimble::EncodingType, float>>{
+                    {nimble::EncodingType::FixedBitWidth, 1.0}},
+            .extraEncodings = {}}}}};
+  const auto file = writeWithWriterOptions(*rootPool_, vector, options);
+
+  const auto layout = captureColumnEncoding(file, *leafPool_, 0);
+  EXPECT_EQ(layout.encodingType(), nimble::EncodingType::FixedBitWidth);
+  EXPECT_TRUE(layout.isUncompressed());
+  expectRoundTrip(file, *leafPool_, vector);
+}
+
+// A white-box column must name a top-level column of the schema.
+TEST_F(WriterTest, whiteBoxColumnMustBeTopLevel) {
+  velox::test::VectorMaker maker{leafPool_.get()};
+  auto vector = maker.rowVector(
+      {"c0"}, {maker.flatVector<float>(10, [](auto row) { return row; })});
+  nimble::WriterOptions options;
+  options.whiteBoxColumnConfigs = {{"missing", {}}};
+  NIMBLE_ASSERT_USER_THROW(
+      writeWithWriterOptions(*rootPool_, vector, options),
+      "White-box column must be a top-level column of the schema: missing");
+}
+
 TEST_F(WriterTest, emptyFile) {
   auto type = velox::ROW({{"simple", velox::INTEGER()}});
 
@@ -7387,6 +7466,75 @@ DEBUG_ONLY_TEST_F(WriterTest, cachedConstantLayoutReplaysAsMainlyConstant) {
   // attempt the replay, throw, and run a second full selection.
   EXPECT_EQ(fullSelectionCount, 1);
   EXPECT_GT(replayCount, 0);
+}
+
+// A compressed layout of a white-box stream is not replayed: the first chunk
+// runs a fresh selection, which the selection cache then replays.
+DEBUG_ONLY_TEST_F(WriterTest, whiteBoxColumnCachesFreshSelection) {
+  velox::common::testutil::TestValue::enable();
+  constexpr int kRowsPerChunk = 1000;
+  std::vector<int64_t> chunk(kRowsPerChunk);
+  for (int i = 0; i < kRowsPerChunk; ++i) {
+    chunk[i] = i % 100;
+  }
+  const auto type = velox::ROW({{"c0", velox::BIGINT()}});
+  const auto batches = bigintBatches({chunk, chunk});
+
+  int fullSelectionCount = 0;
+  int replayCount = 0;
+  {
+    SCOPED_TESTVALUE_SET(
+        "facebook::nimble::encode",
+        std::function<void(const bool*)>([&](const bool* hasEncodingLayout) {
+          if (*hasEncodingLayout) {
+            ++replayCount;
+          } else {
+            ++fullSelectionCount;
+          }
+        }));
+
+    nimble::WriterOptions options;
+    options.enableEncodingSelectionCache = true;
+    options.enableChunking = true;
+    options.minStreamChunkRawSize = 0;
+    options.flushPolicyFactory = [] {
+      return std::make_unique<nimble::LambdaFlushPolicy>(
+          /*flushLambda=*/[](auto&) { return false; },
+          /*chunkLambda=*/[](auto&) { return true; });
+    };
+    options.encodingLayoutTree.emplace(
+        nimble::Kind::Row,
+        std::unordered_map<
+            nimble::EncodingLayoutTree::StreamIdentifier,
+            nimble::EncodingLayout>{},
+        "",
+        std::vector<nimble::EncodingLayoutTree>{nimble::EncodingLayoutTree{
+            nimble::Kind::Scalar,
+            {{nimble::EncodingLayoutTree::StreamIdentifiers::Scalar::
+                  ScalarStream,
+              nimble::EncodingLayout{
+                  nimble::EncodingType::Trivial,
+                  {},
+                  nimble::CompressionType::Zstd}}},
+            "c0"}});
+    options.whiteBoxColumnConfigs = {
+        {"c0",
+         {.candidates = {
+              .readFactors =
+                  std::vector<std::pair<nimble::EncodingType, float>>{
+                      {nimble::EncodingType::FixedBitWidth, 1.0}},
+              .extraEncodings = {}}}}};
+
+    const auto layouts = writeAndCaptureChunkLayouts(
+        type, batches, std::move(options), /*expectedStripeCount=*/1);
+    ASSERT_EQ(layouts.size(), 2);
+    for (const auto& layout : layouts) {
+      EXPECT_EQ(layout.encodingType(), nimble::EncodingType::FixedBitWidth);
+      EXPECT_TRUE(layout.isUncompressed());
+    }
+  }
+  EXPECT_EQ(fullSelectionCount, 1);
+  EXPECT_EQ(replayCount, 1);
 }
 
 DEBUG_ONLY_TEST_F(WriterTest, cachedConstantBoolLayoutIsNotGeneralized) {

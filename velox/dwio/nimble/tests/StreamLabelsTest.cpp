@@ -115,6 +115,19 @@ TEST(StreamLabelsTest, array) {
       "/0");
 }
 
+TEST(StreamLabelsTest, keyPack) {
+  nimble::SchemaBuilder builder;
+  auto row = builder.createRowTypeBuilder(1);
+  row->addChild("events", builder.createKeyPackTypeBuilder());
+
+  auto labels = buildLabels(builder);
+  auto root = nimble::SchemaReader::getSchema(builder.schemaNodes());
+
+  const auto& events = root->asRow().childAt(0)->asKeyPack();
+  EXPECT_EQ(labels.streamLabel(events.nullsDescriptor().offset()), "/0");
+  EXPECT_EQ(labels.streamLabel(events.codecDescriptor().offset()), "/0");
+}
+
 TEST(StreamLabelsTest, map) {
   nimble::SchemaBuilder builder;
   NIMBLE_SCHEMA(

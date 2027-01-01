@@ -17,6 +17,7 @@
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
 #include "velox/common/base/Counters.h"
+#include "velox/common/base/SimdUtil.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/BufferUtil.h"
@@ -277,6 +278,61 @@ void ChunkedDecoder::prepareInputBuffer(int32_t size) {
   }
 }
 
+namespace {
+
+// Packs 'numValues' bools into bits, one SIMD register of bools per step.
+void packBools(const bool* values, int64_t numValues, uint64_t* output) {
+  using Batch = xsimd::batch<uint8_t>;
+  constexpr int64_t kBatchSize = Batch::size;
+  static_assert(kBatchSize % 8 == 0);
+  auto* outputBytes = reinterpret_cast<uint8_t*>(output);
+  int64_t i = 0;
+  for (; i + kBatchSize <= numValues; i += kBatchSize) {
+    const auto batch =
+        Batch::load_unaligned(reinterpret_cast<const uint8_t*>(values + i));
+    const auto mask = simd::toBitMask(batch != Batch::broadcast(0));
+    std::memcpy(outputBytes + i / 8, &mask, kBatchSize / 8);
+  }
+  for (; i < numValues; ++i) {
+    velox::bits::setBit(output, i, values[i]);
+  }
+}
+
+} // namespace
+
+std::unique_ptr<ChunkedDecoder> ChunkedDecoder::fromDecodedBools(
+    DecodedBoolsLoader loader,
+    const EncodingFactory* encodingFactory,
+    velox::memory::MemoryPool* pool) {
+  NIMBLE_CHECK_NOT_NULL(loader);
+  auto decoder = std::make_unique<ChunkedDecoder>(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          /*list=*/static_cast<const char*>(nullptr), /*length=*/0),
+      /*streamIndex=*/nullptr,
+      encodingFactory,
+      pool,
+      Options{});
+  decoder->decodedBoolsLoader_ = std::move(loader);
+  return decoder;
+}
+
+void ChunkedDecoder::nextDecodedBools(uint64_t* data, int64_t numValues) {
+  if (decodedBoolsLoader_ != nullptr) {
+    decodedBools_ = decodedBoolsLoader_();
+    decodedBoolsLoader_ = nullptr;
+  }
+  NIMBLE_CHECK_FILE_LE(
+      rowPosition_ + numValues,
+      decodedBools_->size,
+      "Decoded bools have fewer values than the reader reads");
+  if (decodedBools_->values == nullptr) {
+    velox::bits::fillBits(data, 0, numValues, decodedBools_->constant);
+  } else {
+    packBools(decodedBools_->values + rowPosition_, numValues, data);
+  }
+  rowPosition_ += numValues;
+}
+
 void ChunkedDecoder::nextBools(
     uint64_t* data,
     int64_t count,
@@ -285,15 +341,20 @@ void ChunkedDecoder::nextBools(
     const int64_t totalNumValues = !incomingNulls
         ? count
         : velox::bits::countNonNulls(incomingNulls, 0, count);
-    for (int64_t i = 0; i < totalNumValues;) {
-      if (remainingValues_ == 0) [[unlikely]] {
-        loadNextChunk();
-        NIMBLE_CHECK_EQ(ensureEncoding()->dataType(), DataType::Bool);
+    if (decodedBoolsLoader_ != nullptr || decodedBools_.has_value())
+        [[unlikely]] {
+      nextDecodedBools(data, totalNumValues);
+    } else {
+      for (int64_t i = 0; i < totalNumValues;) {
+        if (remainingValues_ == 0) [[unlikely]] {
+          loadNextChunk();
+          NIMBLE_CHECK_EQ(ensureEncoding()->dataType(), DataType::Bool);
+        }
+        const auto numValues = std::min(totalNumValues - i, remainingValues_);
+        ensureEncoding()->materializeBoolsAsBits(numValues, data, i);
+        advancePosition(numValues);
+        i += numValues;
       }
-      const auto numValues = std::min(totalNumValues - i, remainingValues_);
-      ensureEncoding()->materializeBoolsAsBits(numValues, data, i);
-      advancePosition(numValues);
-      i += numValues;
     }
     if (incomingNulls != nullptr) {
       // 'data' and 'incomingNulls' are the reader's AlignedBuffers.
@@ -370,6 +431,9 @@ void ChunkedDecoder::skip(
   if (numValues == 0) {
     return;
   }
+  NIMBLE_CHECK(
+      decodedBoolsLoader_ == nullptr && !decodedBools_.has_value(),
+      "A decoder of decoded bools supports only nextBools()");
 
   if (streamIndex_ != nullptr) {
     skipWithIndex(numValues, onChunkBoundary);
@@ -480,6 +544,12 @@ void ChunkedDecoder::seekToChunk(
 }
 
 std::optional<size_t> ChunkedDecoder::estimateRowCount() const {
+  if (decodedBools_.has_value()) {
+    return decodedBools_->size;
+  }
+  if (decodedBoolsLoader_ != nullptr) {
+    return std::nullopt;
+  }
   // Peek at the chunk header only at the stream start. With a chunk open, the
   // input is past its header, and after a skip it can be at the stream end.
   if (hasChunk() || rowPosition_ != 0) {

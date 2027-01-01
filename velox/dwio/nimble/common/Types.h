@@ -258,6 +258,10 @@ enum class CompressionType : uint8_t {
   MetaInternal = 2,
   Lz4 = 3,
   OpenZL = 4,
+  // White-box coding of 32- or 64-bit values (LZ over whole values with
+  // entropy-coded byte lanes), not a general-purpose compressor. Files that
+  // use it set RequiredFeature::kFieldLz.
+  FieldLz = 5,
 };
 
 std::string toString(CompressionType compressionType);

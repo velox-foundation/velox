@@ -69,6 +69,7 @@ constexpr auto kCompressionTypes =
         {CompressionType::MetaInternal, "MetaInternal"},
         {CompressionType::Lz4, "Lz4"},
         {CompressionType::OpenZL, "OpenZL"},
+        {CompressionType::FieldLz, "FieldLz"},
     });
 
 } // namespace

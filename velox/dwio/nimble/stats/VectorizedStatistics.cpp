@@ -709,6 +709,15 @@ struct SchemaInfo {
 
 namespace {
 
+// Returns the number of type nodes below 'type'.
+uint32_t countDescendants(const velox::Type& type) {
+  uint32_t count{0};
+  for (size_t i = 0; i < type.size(); ++i) {
+    count += 1 + countDescendants(*type.childAt(i));
+  }
+  return count;
+}
+
 void populateSchemaInfo(
     const velox::TypePtr& schema,
     const std::shared_ptr<const nimble::Type>& nimbleType,
@@ -742,6 +751,12 @@ void populateSchemaInfo(
     }
 
     case velox::TypeKind::ARRAY: {
+      if (nimbleType->isKeyPack()) {
+        // The events and values have no schema nodes, but their Velox types
+        // still number the nodes after them.
+        nodeId += countDescendants(*schema);
+        break;
+      }
       if (nimbleType->isArrayWithOffsets()) {
         schemaInfo.arrayWithOffsetsNodeIds.push_back(currentNodeId);
         populateSchemaInfo(

@@ -1067,6 +1067,45 @@ TEST_P(TabletTest, sparseStripeIdentifiers) {
   }
 }
 
+TEST_P(TabletTest, sequentialStripesLoadTheirGroupOnce) {
+  constexpr uint32_t kNumStripes{6};
+
+  // Groups of three stripes (see stripeGroupDescriptors). With more than one
+  // group, opening the file pins none of them.
+  const auto file = writeOneStreamStripes(
+      *pool_,
+      kNumStripes,
+      /*metadataFlushThreshold=*/4 + 3 * 13,
+      kNoMetadataCompression);
+
+  // Reads stripes 3-5 (group 1) the way a scan does, releasing each stripe
+  // before taking the next, and returns the metadata reads after stripe 3.
+  const auto readsAfterFirstStripe = [&](bool retainLastStripeGroup) {
+    nimble::TabletReader::Options options;
+    options.retainLastStripeGroup = retainLastStripeGroup;
+    auto tablet = createTabletReader(file, options);
+    EXPECT_EQ(tablet->stripeGroupsMetadata().size(), 2);
+    {
+      const auto first = tablet->stripeIdentifier(3);
+      EXPECT_EQ(tablet->streamSize(first, 0), kStreamBytes + 3);
+    }
+    const auto before = metadataIoStats_->read().count();
+    for (uint32_t stripe{4}; stripe < kNumStripes; ++stripe) {
+      SCOPED_TRACE(stripe);
+      const auto identifier = tablet->stripeIdentifier(stripe);
+      EXPECT_EQ(tablet->streamSize(identifier, 0), kStreamBytes + stripe);
+    }
+    return metadataIoStats_->read().count() - before;
+  };
+
+  // Retaining the last group loads it once for all of its stripes.
+  EXPECT_EQ(readsAfterFirstStripe(/*retainLastStripeGroup=*/true), 0);
+  if (!expectHasCache()) {
+    // By default an unused group is released, so each stripe loads it again.
+    EXPECT_EQ(readsAfterFirstStripe(/*retainLastStripeGroup=*/false), 2);
+  }
+}
+
 TEST_P(TabletTest, stripeGroupDescriptors) {
   constexpr uint32_t kNumStripes{4};
 

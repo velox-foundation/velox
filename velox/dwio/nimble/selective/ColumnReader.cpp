@@ -29,6 +29,7 @@
 #include "velox/dwio/nimble/selective/FloatingPointColumnReader.h"
 #include "velox/dwio/nimble/selective/HybridFlatMapColumnReader.h"
 #include "velox/dwio/nimble/selective/IntegerColumnReader.h"
+#include "velox/dwio/nimble/selective/KeyPackColumnReader.h"
 #include "velox/dwio/nimble/selective/NullColumnReader.h"
 #include "velox/dwio/nimble/selective/StringColumnReader.h"
 #include "velox/dwio/nimble/selective/StructColumnReader.h"
@@ -149,6 +150,15 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
       return std::make_unique<StructColumnReader>(
           requestedType, fileType, params, scanSpec, isRoot);
     case TypeKind::ARRAY: {
+      if (nimbleType->isKeyPack()) {
+        if (!params.streams().hasStream(
+                nimbleType->asKeyPack().codecDescriptor().offset())) {
+          return std::make_unique<NullColumnReader>(
+              requestedType, fileType, params, scanSpec);
+        }
+        return std::make_unique<KeyPackColumnReader>(
+            requestedType, fileType, params, scanSpec);
+      }
       if (nimbleType->isSlidingWindowArray()) {
         if (!params.streams().hasStream(nimbleType->asSlidingWindowArray()
                                             .offsetsDescriptor()

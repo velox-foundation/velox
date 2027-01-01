@@ -98,7 +98,55 @@ class StreamTrailerLayout {
 /// these bits after it parses the postscript, the footer, the stripes section
 /// and possibly the first stripe group, so a bit cannot gate changes to those.
 /// See ADDING_REQUIRED_FEATURE.md in this directory before adding a feature.
-enum class RequiredFeature : uint32_t {};
+enum class RequiredFeature : uint32_t {
+  /// The file has KeyPack schema nodes (Kind::KeyPack), whose codec
+  /// streams hold key pack codec containers instead of Nimble encodings.
+  kKeyPack = 0,
+  /// Reserved: scalar group KeyPack nodes, an experimental layout that was
+  /// never supported by released readers. No reader supports it, so files
+  /// with it are refused. Do not reuse.
+  kScalarGroup = 1,
+  /// Some streams are coded with CompressionType::FieldLz, the white-box value
+  /// coder. Builds without it (DISABLE_META_INTERNAL_COMPRESSOR) do not
+  /// support it.
+  kFieldLz = 2,
+  /// Reserved: map group KeyPack nodes, the MAP-valued variant of
+  /// kScalarGroup. No reader supports it, so files with it are refused. Do
+  /// not reuse.
+  kMapGroup = 3,
+};
+
+namespace detail {
+
+#ifndef DISABLE_META_INTERNAL_KEY_PACK
+inline constexpr bool kKeyPackSupported{true};
+#else
+inline constexpr bool kKeyPackSupported{false};
+#endif
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+inline constexpr bool kFieldLzSupported{true};
+#else
+inline constexpr bool kFieldLzSupported{false};
+#endif
+
+inline constexpr size_t kNumSupportedRequiredFeatures =
+    size_t{kKeyPackSupported} + size_t{kFieldLzSupported};
+
+// Returns the features this build supports, in bit order.
+constexpr std::array<RequiredFeature, kNumSupportedRequiredFeatures>
+supportedRequiredFeatures() {
+  std::array<RequiredFeature, kNumSupportedRequiredFeatures> features{};
+  size_t numFeatures{0};
+  if constexpr (kKeyPackSupported) {
+    features[numFeatures++] = RequiredFeature::kKeyPack;
+  }
+  if constexpr (kFieldLzSupported) {
+    features[numFeatures++] = RequiredFeature::kFieldLz;
+  }
+  return features;
+}
+
+} // namespace detail
 
 /// File-level properties that readers need before loading other optional
 /// metadata.
@@ -106,8 +154,13 @@ class FileProperties {
  public:
   /// Features this reader supports, in bit order. A new feature is appended
   /// here together with its reader support. Entries are never removed, so every
-  /// later reader supports them too.
-  static constexpr std::array<RequiredFeature, 0> kSupportedRequiredFeatures{};
+  /// later reader supports them too; the reserved kScalarGroup and kMapGroup
+  /// were never supported. kKeyPack needs the KeyPack codecs and kFieldLz the
+  /// FieldLz coder, so a build without them (DISABLE_META_INTERNAL_KEY_PACK,
+  /// DISABLE_META_INTERNAL_COMPRESSOR, as in the OSS CMake build) refuses files
+  /// that use them.
+  static constexpr auto kSupportedRequiredFeatures =
+      detail::supportedRequiredFeatures();
 
   /// `requiredFeatures` must be in increasing bit order, each once.
   FileProperties(

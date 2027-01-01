@@ -112,6 +112,41 @@ TEST_F(AllocationPoolTest, hugePages) {
   EXPECT_EQ(0, pool_->usedBytes());
 }
 
+TEST_F(AllocationPoolTest, clearRetainingLargeAllocation) {
+  auto allocationPool = std::make_unique<memory::AllocationPool>(pool_.get());
+  allocationPool->setHugePageThreshold(128 << 10);
+  constexpr uint64_t kBytes = 8 << 20;
+
+  // Without a large allocation it clears everything.
+  allocationPool->allocateFixed(64 << 10);
+  allocationPool->clearRetainingLargeAllocation();
+  EXPECT_EQ(allocationPool->numRanges(), 0);
+  EXPECT_EQ(pool_->usedBytes(), 0);
+
+  // The first round maps a large allocation after two small runs.
+  allocationPool->allocateFixed(64 << 10);
+  allocationPool->allocateFixed(64 << 10);
+  setByte(allocationPool->allocateFixed(kBytes) + kBytes - 1);
+  EXPECT_EQ(allocationPool->numRanges(), 3);
+
+  // Only the large allocation stays, still reserved in the memory pool.
+  allocationPool->clearRetainingLargeAllocation();
+  ASSERT_EQ(allocationPool->numRanges(), 1);
+  EXPECT_GE(pool_->usedBytes(), kBytes);
+  EXPECT_EQ(allocationPool->allocatedBytes(), pool_->usedBytes());
+  const char* retained = allocationPool->rangeAt(0).data();
+
+  // The second round fits in the retained mapping.
+  allocationPool->allocateFixed(64 << 10);
+  allocationPool->allocateFixed(64 << 10);
+  const char* data = allocationPool->allocateFixed(kBytes);
+  EXPECT_EQ(allocationPool->numRanges(), 1);
+  EXPECT_EQ(data, retained + (128 << 10));
+
+  allocationPool->clear();
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
 // This test relies on TestValue, so needs to be run in debug mode.
 DEBUG_ONLY_TEST_F(AllocationPoolTest, oomCleanUp) {
   // Test that when an OOM happens while growing an allocation in the

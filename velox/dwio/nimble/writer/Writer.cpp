@@ -59,7 +59,9 @@
 #include "velox/dwio/nimble/common/SchemaTypes.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/encodings/AlpParameterCache.h"
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
+#include "velox/dwio/nimble/encodings/KeyPackCodecRegistry.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryCatalog.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
@@ -151,6 +153,18 @@ class WriterContext : public FieldWriterContext {
     ignoreTopLevelNulls_ = options_.ignoreTopLevelNulls;
     disableSharedStringBuffers_ = options_.disableSharedStringBuffers;
     maxFlatMapKeys_ = options_.maxFlatMapKeys;
+    if (!options_.keyPackColumns.empty()) {
+      const auto& provider =
+          keypack::requireKeyPackCodecProvider("write KeyPack columns");
+      keyPackEncodeOptions_ = provider.resolveOptions(
+          options_.keyPackEncodeOptions,
+          options_.encodingSelectionPolicyCreator);
+      if (!options_.whiteBoxColumns.empty()) {
+        whiteBoxKeyPackEncodeOptions_ = provider.resolveWhiteBoxOptions(
+            options_.keyPackEncodeOptions,
+            options_.whiteBoxEncodingSelectionPolicyCreator);
+      }
+    }
   }
 
   const WriterOptions& options() const {
@@ -796,6 +810,17 @@ class WriterStreamContext : public StreamContext {
     return sharedDictionaryWriter_.get();
   }
 
+  // Returns this stream's ALP parameter cache, created on first use with
+  // 'maxCandidateReuses'. Kept across stripes so that later encodes of the
+  // stream reuse the candidate pairs of its earlier full searches.
+  AlpParameterCache& alpParameterCache(uint32_t maxCandidateReuses) {
+    if (alpParameterCache_ == nullptr) {
+      alpParameterCache_ =
+          std::make_unique<AlpParameterCache>(maxCandidateReuses);
+    }
+    return *alpParameterCache_;
+  }
+
   // Returns whether this value stream's shared dictionary is stripe scoped.
   bool usesStripeSharedDictionary() const {
     return sharedDictionaryConfig_.has_value() &&
@@ -848,6 +873,7 @@ class WriterStreamContext : public StreamContext {
   std::optional<SharedDictionaryConfig> sharedDictionaryConfig_;
   std::unique_ptr<SharedDictionaryWriter> sharedDictionaryWriter_;
   FsstSymbolTableCache fsstSymbolTableCache_;
+  std::unique_ptr<AlpParameterCache> alpParameterCache_;
 };
 
 // Context attached to one FlatMap TypeBuilder node. It carries the per-key
@@ -893,6 +919,39 @@ Encoding::Options makeEncodingOptions(
   return encodingOptions;
 }
 
+// Keeps a stream's ALP candidate pairs across stripes when reuse is enabled.
+// Drops sampled values at the end of each encode so they do not stay in memory
+// between stripes.
+class EncodeAlpParameterCache {
+ public:
+  EncodeAlpParameterCache(
+      const WriterOptions& options,
+      const StreamData& streamData)
+      : streamCache_{
+            options.alpParameterCandidateReuses == 0
+                ? nullptr
+                : &streamContext(streamData.descriptor())
+                       .alpParameterCache(
+                           options.alpParameterCandidateReuses)} {}
+
+  EncodeAlpParameterCache(const EncodeAlpParameterCache&) = delete;
+  EncodeAlpParameterCache& operator=(const EncodeAlpParameterCache&) = delete;
+
+  ~EncodeAlpParameterCache() {
+    if (streamCache_ != nullptr) {
+      streamCache_->clearSearches();
+    }
+  }
+
+  AlpParameterCache* get() const {
+    return streamCache_;
+  }
+
+ private:
+  // The stream's own cache with candidate reuse on, else nullptr.
+  AlpParameterCache* const streamCache_;
+};
+
 // Creates the encoding selection policy for a stream that carries no
 // state of its own beyond an optional layout to replay.
 template <typename T>
@@ -929,7 +988,12 @@ bool usesStripeSharedDictionary(const StreamData& streamData) {
 bool canParallelEncodeChunks(
     const StreamData& streamData,
     const WriterOptions& options) {
-  if (streamData.noChunking()) {
+  if (streamData.noChunking() || streamData.isPreEncoded()) {
+    return false;
+  }
+  if (options.alpParameterCandidateReuses > 0 &&
+      (streamData.descriptor().scalarKind() == ScalarKind::Float ||
+       streamData.descriptor().scalarKind() == ScalarKind::Double)) {
     return false;
   }
   const auto* writerStreamContext =
@@ -1120,6 +1184,57 @@ void evaluateStripeDictionary(
       "Shared dictionary configuration accepted unsupported {}.", scalarKind);
 }
 
+// Returns whether every node of 'layout' is uncompressed or FieldLz-coded, so
+// that replaying it keeps a white-box stream free of general-purpose
+// compressors.
+bool hasOnlyWhiteBoxCompression(const EncodingLayout& layout) {
+  if (layout.compressionType() != CompressionType::Uncompressed &&
+      layout.compressionType() != CompressionType::FieldLz) {
+    return false;
+  }
+  for (uint8_t i = 0; i < layout.childrenCount(); ++i) {
+    if (layout.child(i).has_value() &&
+        !hasOnlyWhiteBoxCompression(*layout.child(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Creates the encoding selection policy of a white-box stream. Its streams
+// never use a general-purpose compressor, including when replaying a layout: a
+// layout that names one is dropped and the stream is selected afresh. A stream
+// of a WriterOptions::whiteBoxColumnConfigs column is selected by its column's
+// policy.
+template <typename T>
+std::unique_ptr<EncodingSelectionPolicy<T>> createWhiteBoxEncodingPolicy(
+    bool hasEncodingLayout,
+    std::optional<EncodingLayout> encodingLayout,
+    bool whiteBox,
+    const FieldWriterContext::WhiteBoxColumn* whiteBoxColumn,
+    detail::WriterContext& context) {
+  if (whiteBox) {
+    context.recordWhiteBoxStreamEncoded();
+    if (hasEncodingLayout && !hasOnlyWhiteBoxCompression(*encodingLayout)) {
+      hasEncodingLayout = false;
+    }
+  }
+  const auto& policyCreator = whiteBoxColumn != nullptr
+      ? whiteBoxColumn->streamPolicyCreator
+      : context.options().whiteBoxEncodingSelectionPolicyCreator;
+  if (hasEncodingLayout) {
+    std::optional<CompressionOptions> compressionOptions;
+    if (whiteBoxColumn == nullptr) {
+      compressionOptions = context.options().whiteBoxCompressionOptions;
+    }
+    return std::make_unique<ReplayedEncodingSelectionPolicy<T>>(
+        std::move(encodingLayout.value()), compressionOptions, policyCreator);
+  }
+  return std::unique_ptr<EncodingSelectionPolicy<T>>(
+      static_cast<EncodingSelectionPolicy<T>*>(
+          policyCreator(TypeTraits<T>::dataType).release()));
+}
+
 template <typename T>
 std::unique_ptr<EncodingSelectionPolicy<T>>
 WriterStreamContext::createEncodingPolicy(
@@ -1202,6 +1317,7 @@ void configureDictionary(
     case Kind::Row:
     case Kind::FlatMap:
     case Kind::HybridFlatMap:
+    case Kind::KeyPack:
       NIMBLE_USER_FAIL(
           "Shared dictionary value must resolve to an integer or string "
           "scalar, array element, or map value, got {}.",
@@ -1286,7 +1402,19 @@ std::string_view encode(
 
   auto* writerStreamContext =
       streamData.descriptor().context<WriterStreamContext>();
-  auto policy = writerStreamContext != nullptr
+  const auto offset = streamData.descriptor().offset();
+  const bool whiteBox = context.isWhiteBoxStream(offset);
+  const auto* whiteBoxColumn = context.whiteBoxColumn(offset);
+  const bool sharedDictionary = writerStreamContext != nullptr &&
+      writerStreamContext->usesSharedDictionary();
+  auto policy = !sharedDictionary && (whiteBox || whiteBoxColumn != nullptr)
+      ? createWhiteBoxEncodingPolicy<T>(
+            hasEncodingLayout,
+            std::move(encodingLayout),
+            whiteBox,
+            whiteBoxColumn,
+            context)
+      : writerStreamContext != nullptr
       ? writerStreamContext->createEncodingPolicy<T>(
             std::move(encodingLayout),
             context,
@@ -1299,6 +1427,11 @@ std::string_view encode(
   auto encodingOptions = makeEncodingOptions(
       context.options(), encodingScratchBufferPool, encodingBufferPool);
   encodingOptions.fsstSymbolTableCache = fsstSymbolTableCache;
+  std::optional<EncodeAlpParameterCache> alpParameterCache;
+  if constexpr (isFloatingPointType<T>()) {
+    alpParameterCache.emplace(context.options(), streamData);
+    encodingOptions.alpParameterCache = alpParameterCache->get();
+  }
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::Writer::encode", &encodingOptions);
 
@@ -1387,6 +1520,17 @@ EncodingLayout cacheEncodingLayout(EncodingLayout captured) {
   }
 }
 
+// Returns whether 'layout' may be replayed for the stream of 'streamData'. A
+// layout that compresses a stream of a white-box column may not: the stream is
+// selected afresh, and with the selection cache on the new layout replaces it.
+bool isReplayable(
+    const detail::WriterContext& context,
+    const StreamData& streamData,
+    const EncodingLayout& layout) {
+  return context.whiteBoxColumn(streamData.descriptor().offset()) == nullptr ||
+      layout.isUncompressed();
+}
+
 template <typename T>
 std::string_view encodeStreamTyped(
     detail::WriterContext& context,
@@ -1416,7 +1560,8 @@ std::string_view encodeStreamTyped(
   // TODO: Replace the exception-based best-effort replay in encodeWithFallback
   // with a non-throwing compatibility check before the replay attempt.
   if (!usesSharedDictionary && writerStreamContext != nullptr &&
-      writerStreamContext->encoding() != nullptr) {
+      writerStreamContext->encoding() != nullptr &&
+      isReplayable(context, streamData, *writerStreamContext->encoding())) {
     return encodeWithFallback<T>(
         writerStreamContext->encoding(),
         context,
@@ -1803,6 +1948,8 @@ void configureAddedType(
             flatMapKeyEncodingLayouts) {
   if (type.kind() == Kind::Row) {
     streamContext(type.asRow().nullsDescriptor()).setIsNullStream(true);
+  } else if (type.kind() == Kind::KeyPack) {
+    streamContext(type.asKeyPack().nullsDescriptor()).setIsNullStream(true);
   } else if (type.kind() == Kind::HybridFlatMap) {
     streamContext(type.asHybridFlatMap().nullsDescriptor())
         .setIsNullStream(true);
@@ -1865,6 +2012,86 @@ void configureAddedType(
   }
 }
 
+// Returns whether 'type' is ARRAY(BIGINT), an id list.
+bool isIdListType(const velox::Type& type) {
+  return type.isArray() && type.childAt(0)->kind() == velox::TypeKind::BIGINT;
+}
+
+// Returns whether 'type' is ARRAY(ARRAY(BIGINT)), a key pack.
+bool isKeyPackType(const velox::Type& type) {
+  return type.isArray() && isIdListType(*type.childAt(0));
+}
+
+// Returns why 'column' cannot be written as KeyPack, or nullopt if it can.
+// For example, MAP(INTEGER, ARRAY(REAL)) gives "KeyPack values must be
+// ARRAY(BIGINT) or ARRAY(ARRAY(BIGINT))".
+std::optional<std::string_view> keyPackUnsupportedReason(
+    const velox::dwio::common::TypeWithId& column,
+    bool hasGroups,
+    const detail::WriterContext& context) {
+  if (hasGroups && !context.hasFlatMapNodeId(column.id())) {
+    return "KeyPack key groups require a flat map column";
+  }
+  const bool isMap = column.type()->kind() == velox::TypeKind::MAP;
+  const auto& packed = isMap ? *column.type()->childAt(1) : *column.type();
+  if (!isKeyPackType(packed) && !isIdListType(packed)) {
+    return "KeyPack values must be ARRAY(BIGINT) or ARRAY(ARRAY(BIGINT))";
+  }
+  if (hasGroups && !isKeyPackType(packed)) {
+    return "KeyPack key groups require ARRAY(ARRAY(BIGINT)) values";
+  }
+  return std::nullopt;
+}
+
+// Returns whether to apply a white-box layout to 'column'. Throws when
+// 'unsupportedReason' is set, unless the options skip unsupported columns, in
+// which case the column is written without the layout.
+bool acceptWhiteBoxColumn(
+    std::optional<std::string_view> unsupportedReason,
+    const std::string& column,
+    const velox::Type& columnType,
+    const detail::WriterContext& context) {
+  if (!unsupportedReason.has_value()) {
+    return true;
+  }
+  NIMBLE_USER_CHECK(
+      context.options().skipUnsupportedWhiteBoxColumns,
+      "{}: {}",
+      *unsupportedReason,
+      column);
+  LOG(WARNING) << "Writing column without its white-box layout. "
+               << *unsupportedReason << ": " << column << " "
+               << columnType.toString();
+  return false;
+}
+
+// Resolves the config of each of WriterOptions::whiteBoxColumnConfigs into a
+// white-box column of 'context'. White-box columns without their own read
+// factors select from the manual policy's default ones.
+void addWhiteBoxColumns(
+    const velox::dwio::common::TypeWithId& type,
+    detail::WriterContext& context) {
+  const auto& configs = context.options().whiteBoxColumnConfigs;
+  if (configs.empty()) {
+    return;
+  }
+  const auto defaultReadFactors =
+      ManualEncodingSelectionPolicyFactory::defaultEncodingReadFactors();
+  const auto& rowType = type.type()->asRow();
+  for (const auto& [column, config] : configs) {
+    NIMBLE_USER_CHECK(
+        rowType.containsChild(column),
+        "White-box column must be a top-level column of the schema: {}",
+        column);
+    const auto& columnType = type.childByName(column);
+    context.addWhiteBoxColumn({
+        .firstNodeId = columnType->id(),
+        .lastNodeId = columnType->maxId(),
+        .streamPolicyCreator = config.streamPolicyCreator(defaultReadFactors),
+    });
+  }
+}
+
 std::unique_ptr<FieldWriter> createRootFieldWriter(
     const std::shared_ptr<const velox::dwio::common::TypeWithId>& type,
     detail::WriterContext& context) {
@@ -1923,6 +2150,42 @@ std::unique_ptr<FieldWriter> createRootFieldWriter(
 
   context.addHybridFlatMapColumns(
       *type, context.options().hybridFlatMapColumns);
+  addWhiteBoxColumns(*type, context);
+
+  for (const auto& [column, groups] : context.options().keyPackColumns) {
+    const auto& columnType = type->childByName(column);
+    NIMBLE_USER_CHECK(
+        !context.options().dictionaryArrayColumns.contains(column),
+        "Column cannot be both an KeyPack and a dictionary array column: {}",
+        column);
+    if (!acceptWhiteBoxColumn(
+            keyPackUnsupportedReason(*columnType, !groups.empty(), context),
+            column,
+            *columnType->type(),
+            context)) {
+      continue;
+    }
+    const bool isMap = columnType->type()->kind() == velox::TypeKind::MAP;
+    // A map's values are the key packs.
+    context.addKeyPackNodeId(
+        isMap ? columnType->childAt(1)->id() : columnType->id());
+    if (!groups.empty()) {
+      context.setKeyPackGroups(columnType->id(), groups);
+    }
+  }
+
+  if (const auto& compression = context.options().whiteBoxCompressionOptions;
+      compression.has_value()) {
+    NIMBLE_USER_CHECK(
+        compression->compressionType == CompressionType::Uncompressed ||
+            compression->compressionType == CompressionType::FieldLz,
+        "White-box columns must not use a general-purpose compressor: {}",
+        compression->compressionType);
+  }
+  for (const auto& column : context.options().whiteBoxColumns) {
+    const auto& columnType = type->childByName(column);
+    context.addWhiteBoxNodes(columnType->id(), columnType->maxId());
+  }
 
   if (context.options().enableStatsCollection) {
     context.initStatsCollectors(type);
@@ -2119,6 +2382,15 @@ void initializeEncodingLayouts(
           initializeEncodingLayouts(
               arrayBuilder.elements(), encodingLayoutTree.child(0));
         }
+        break;
+      }
+      case Kind::KeyPack: {
+        NIMBLE_CHECK_EQ(
+            encodingLayoutTree.schemaKind(),
+            Kind::KeyPack,
+            "Incompatible encoding layout node. Expecting KeyPack node.");
+        SET_STREAM_CONTEXT(
+            typeBuilder.asKeyPack(), nullsDescriptor, KeyPack::NullsStream);
         break;
       }
       case Kind::FlatMap: {
@@ -2882,8 +3154,25 @@ void Writer::writeProperties(const WriteOptionalSectionFn& writeMetadataFn) {
   // trailer cannot drift from what was actually written.
   auto streamTrailerLayout = tabletWriter_->streamTrailerLayout();
 
+  std::vector<RequiredFeature> requiredFeatures;
+  if (context_->keyPackWritten()) {
+    requiredFeatures.push_back(RequiredFeature::kKeyPack);
+  }
+  // Set whenever FieldLz may have coded a stream, even if it paid off for
+  // none: over-marking only makes older readers refuse a file they could read.
+  const bool whiteBoxFieldLz = context_->whiteBoxStreamEncoded() &&
+      context_->options().whiteBoxCompressionOptions.has_value() &&
+      context_->options().whiteBoxCompressionOptions->compressionType ==
+          CompressionType::FieldLz;
+  if (context_->options().compressionOptions.compressionType ==
+          CompressionType::FieldLz ||
+      whiteBoxFieldLz) {
+    requiredFeatures.push_back(RequiredFeature::kFieldLz);
+  }
+
   if (!compactRowCountEncoding && !clusterIndexKeyColumnStorageOmitted &&
-      streamTrailerLayout.empty() && !hasTopLevelNulls_) {
+      streamTrailerLayout.empty() && !hasTopLevelNulls_ &&
+      requiredFeatures.empty()) {
     return;
   }
 
@@ -2893,7 +3182,8 @@ void Writer::writeProperties(const WriteOptionalSectionFn& writeMetadataFn) {
           clusterIndexKeyColumnStorageOmitted,
           std::move(clusterIndexKeyColumnsWithOmittedStorage),
           std::move(streamTrailerLayout),
-          hasTopLevelNulls_}
+          hasTopLevelNulls_,
+          std::move(requiredFeatures)}
           .serialize();
   writeMetadataFn(std::string(kPropertiesSection), serialized);
 }
@@ -3908,6 +4198,23 @@ bool Writer::encodeStreamChunk(
       encodingScratchBufferPool,
       encodingBufferPool);
 
+  if (streamData.isPreEncoded()) {
+    streamData.materialize();
+    if (streamData.data().empty()) {
+      streamData.reset();
+      return false;
+    }
+    NIMBLE_CHECK(
+        encodedStream.chunks.empty(),
+        "A pre-encoded stream must be written once per stripe.");
+    const auto encodedChunkBytes =
+        writePreEncodedChunk(streamData, encodedStream.chunks.emplace_back());
+    streamBytes += encodedChunkBytes;
+    chunkBytes += encodedChunkBytes;
+    streamData.reset();
+    return true;
+  }
+
   bool writtenChunk{false};
   logicalBytes += streamData.memoryUsed();
   auto& streamChunks = encodedStream.chunks;
@@ -4022,6 +4329,9 @@ uint32_t Writer::encodeChunk(
     Chunk& chunk,
     velox::BufferPool* encodingScratchBufferPool,
     EncodingBufferPool* encodingBufferPool) {
+  if (chunkView.isPreEncoded()) {
+    return writePreEncodedChunk(chunkView, chunk);
+  }
   std::string_view encoded = encodeStreamData(
       *context_,
       *encodingBuffer_,
@@ -4190,6 +4500,24 @@ void Writer::finalizeChunkEncoding(
       statsCollector->addPhysicalSize(encodedBytes);
     }
   }
+}
+
+uint32_t Writer::writePreEncodedChunk(
+    const StreamData& streamData,
+    Chunk& chunk) {
+  NIMBLE_CHECK(!streamData.data().empty(), "Pre-encoded stream is empty.");
+  chunk.rowCount = streamData.rowCount();
+  chunk.nullCount = 0;
+  uint32_t chunkBytes{0};
+  // The chunk views its input until the stripe is written, and the stream's
+  // bytes are released with the stream.
+  const auto bytes = encodingBuffer_->writeString(streamData.data());
+  ChunkedStreamWriter chunkWriter{*encodingBuffer_};
+  for (auto& buffer : chunkWriter.encode(bytes)) {
+    chunkBytes += buffer.size();
+    chunk.content.push_back(std::move(buffer));
+  }
+  return chunkBytes;
 }
 
 bool Writer::writeChunks(

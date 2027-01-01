@@ -70,6 +70,8 @@ inline uint32_t getTypeStorageWidth(const Type& type) {
     case Kind::Map:
     case Kind::MapWithOffsets:
       return 4;
+    case Kind::KeyPack:
+      NIMBLE_UNSUPPORTED("Deserializing KeyPack streams is not supported.");
   }
   NIMBLE_UNREACHABLE("Unsupported type kind: {}.", type.kind());
 }

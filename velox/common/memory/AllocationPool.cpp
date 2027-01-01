@@ -48,6 +48,20 @@ void AllocationPool::clear() {
   usedBytes_ = 0;
 }
 
+void AllocationPool::clearRetainingLargeAllocation() {
+  if (largeAllocations_.empty()) {
+    clear();
+    return;
+  }
+  auto retained = std::move(largeAllocations_.back());
+  clear();
+  const auto range = retained.hugePageRange().value();
+  startOfRun_ = range.data();
+  bytesInRun_ = range.size();
+  usedBytes_ = retained.size();
+  largeAllocations_.push_back(std::move(retained));
+}
+
 char* AllocationPool::allocateFixed(uint64_t bytes, int32_t alignment) {
   VELOX_CHECK_GT(bytes, 0, "Cannot allocate zero bytes");
   if (freeAddressableBytes() >= bytes && alignment == 1) {

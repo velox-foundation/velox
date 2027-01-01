@@ -59,6 +59,13 @@ CompressionConfig ConfiguredCompressionPolicy::config() const {
     return config;
   }
 
+  // Explicit, so that FieldLz never falls through to MetaInternal below.
+  if (compressionOptions_.compressionType == CompressionType::FieldLz) {
+    return {
+        .compressionType = CompressionType::FieldLz,
+        .minCompressionSize = compressionOptions_.fieldLzMinCompressionSize};
+  }
+
   CompressionConfig config{
       .compressionType = CompressionType::MetaInternal,
       .minCompressionSize = compressionOptions_.internalMinCompressionSize};
@@ -137,6 +144,13 @@ CompressionConfig ReplayedCompressionPolicy::config() const {
     config.parameters.openzl.formatVersion =
         compressionOptions_.openzlFormatVersion;
     return config;
+  }
+
+  // Explicit, so that a replayed FieldLz layout never becomes MetaInternal.
+  if (compressionType_ == CompressionType::FieldLz) {
+    return {
+        .compressionType = CompressionType::FieldLz,
+        .minCompressionSize = compressionOptions_.fieldLzMinCompressionSize};
   }
 
 #ifdef DISABLE_META_INTERNAL_COMPRESSOR

@@ -34,6 +34,12 @@ void addNamedTypes(
     std::string prefix,
     std::vector<std::tuple<uint32_t, std::string>>& result) {
   switch (node.kind()) {
+    case nimble::Kind::KeyPack: {
+      const auto& keyPack = node.asKeyPack();
+      result.emplace_back(keyPack.nullsDescriptor().offset(), prefix + "e.n");
+      result.emplace_back(keyPack.codecDescriptor().offset(), prefix + "e.c");
+      break;
+    }
     case nimble::Kind::Scalar: {
       result.emplace_back(
           node.asScalar().scalarDescriptor().offset(), prefix + "s");

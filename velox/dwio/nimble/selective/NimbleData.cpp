@@ -61,6 +61,10 @@ const StreamDescriptor* nullsDescriptor(const Type& type) {
       return &type.asFlatMap().nullsDescriptor();
     case Kind::HybridFlatMap:
       return &type.asHybridFlatMap().nullsDescriptor();
+    case Kind::KeyPack:
+      // The codec stream holds only the present rows, so the nulls stream is
+      // separate. A stripe without null rows omits it.
+      return &type.asKeyPack().nullsDescriptor();
     default:
       NIMBLE_UNSUPPORTED("{}", toString(type.kind()));
   }
@@ -275,13 +279,13 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeNullsDecoder() {
     return nullptr;
   }
 
-  // Rows, flat maps and Hybrid FlatMaps decode only their nulls. The other
-  // kinds decode their lengths or offsets with their nulls.
+  // Rows, flat maps, Hybrid FlatMaps and KeyPacks decode only their nulls.
+  // The other kinds decode their lengths or offsets with their nulls.
   const auto kind = nimbleType_->kind();
   return makeDecoder(
       *nullsDescriptor_,
       /*decodeValuesWithNulls=*/kind != Kind::Row && kind != Kind::FlatMap &&
-          kind != Kind::HybridFlatMap);
+          kind != Kind::HybridFlatMap && kind != Kind::KeyPack);
 }
 
 bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
@@ -340,6 +344,7 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
     case Kind::Map:
     case Kind::FlatMap:
     case Kind::HybridFlatMap:
+    case Kind::KeyPack:
       break;
   }
   NIMBLE_UNREACHABLE(

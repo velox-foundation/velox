@@ -29,6 +29,7 @@
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/SchemaTypes.h"
 #include "velox/dwio/nimble/writer/DeduplicationUtils.h"
+#include "velox/dwio/nimble/writer/KeyPackFieldWriter.h"
 #include "velox/dwio/nimble/writer/RawSizeUtils.h"
 #include "velox/dwio/nimble/writer/VectorAdapters.h"
 #include "velox/vector/ComplexVector.h"
@@ -1489,6 +1490,19 @@ class FlatMapFieldWriter : public FieldWriter {
         NIMBLE_CHECK(context.getStatsCollector(id)->shared());
       }
     }
+    if (const auto* groups = context.keyPackGroups(nodeId_)) {
+      for (const auto& keys : *groups) {
+        keyPackGroups_.push_back(
+            std::make_unique<detail::KeyPackGroupEncoder>(context));
+        for (const auto& key : keys) {
+          const bool inserted =
+              keyPackGroupOfKey_.emplace(key, keyPackGroups_.back().get())
+                  .second;
+          NIMBLE_USER_CHECK(
+              inserted, "KeyPack key is in more than one group: {}", key);
+        }
+      }
+    }
   }
 
   void write(const velox::VectorPtr& vector, const OrderedRanges& ranges)
@@ -1550,6 +1564,7 @@ class FlatMapFieldWriter : public FieldWriter {
           "Duplicate predefined key: {}",
           keyName);
       auto valueFieldWriter = FieldWriter::create(context_, valueType_);
+      detail::joinKeyPackGroup(*valueFieldWriter, keyName, keyPackGroupOfKey_);
       const auto& inMapDescriptor = typeBuilder_->asFlatMap().addChild(
           keyName, valueFieldWriter->typeBuilder());
       context_.handleFlatmapFieldAddEvent(
@@ -2004,6 +2019,9 @@ class FlatMapFieldWriter : public FieldWriter {
     nullsStream_.reset();
     nonNullCount_ = 0;
     currentValueFields_.clear();
+    for (auto& group : keyPackGroups_) {
+      group->reset();
+    }
   }
 
   void close() override {
@@ -2073,6 +2091,8 @@ class FlatMapFieldWriter : public FieldWriter {
           maxFlatMapKeys);
 
       auto valueFieldWriter = FieldWriter::create(context_, valueType_);
+      detail::joinKeyPackGroup(
+          *valueFieldWriter, stringKey, keyPackGroupOfKey_);
       const auto& inMapDescriptor = typeBuilder_->asFlatMap().addChild(
           stringKey, valueFieldWriter->typeBuilder());
       context_.handleFlatmapFieldAddEvent(
@@ -2118,6 +2138,10 @@ class FlatMapFieldWriter : public FieldWriter {
       allValueFields_;
   SharedStatisticsCollector* statisticsCollector_{nullptr};
   SharedStatisticsCollector* keyStatisticsCollector_{nullptr};
+  // Cross-feature groups of KeyPack keys, and each grouped key's group.
+  std::vector<std::unique_ptr<detail::KeyPackGroupEncoder>> keyPackGroups_;
+  folly::F14FastMap<std::string, detail::KeyPackGroupEncoder*>
+      keyPackGroupOfKey_;
 };
 
 // Returns the Hybrid FlatMap configuration of node `nodeId`. Fails when the
@@ -3899,7 +3923,9 @@ std::unique_ptr<FieldWriter> FieldWriter::create(
       break;
     }
     case velox::TypeKind::ARRAY: {
-      if (context.hasSlidingWindowArrayNodeId(type->id())) {
+      if (context.hasKeyPackNodeId(type->id())) {
+        field = detail::createKeyPackFieldWriter(context, type);
+      } else if (context.hasSlidingWindowArrayNodeId(type->id())) {
         field = createSlidingWindowArrayFieldWriter(context, type);
       } else if (context.hasDictionaryArrayNodeId(type->id())) {
         field = createArrayWithOffsetsFieldWriter(context, type);

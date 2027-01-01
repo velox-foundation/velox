@@ -20,6 +20,7 @@ add_library(
   EncodedColumnReader.cpp
   EncodedStreamReader.cpp
   EncodedValuesDecoder.cpp
+  KeyPackColumnReader.cpp
   FlatMapColumnReader.cpp
   FlatMapKeyNode.cpp
   HybridFlatMapColumnReader.cpp
@@ -58,6 +59,7 @@ add_library(
   FlatMapColumnReader.h
   CustomColumnDecoder.h
   ColumnReader.h
+  KeyPackColumnReader.h
   ColumnLoader.h
   EncodedColumnReader.h
   EncodedStreamReader.h
@@ -76,6 +78,7 @@ target_link_libraries(
   nimble_velox_common
   nimble_velox_hybrid_flat_map
   velox_functions_string
+  nimble_encodings
 )
 
 if(NIMBLE_BUILD_TESTING)

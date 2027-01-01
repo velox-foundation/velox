@@ -32,6 +32,9 @@ add_library(
   AlpParameterCache.cpp
   ConstantEncoding.cpp
   EncodingSliceFactory.cpp
+  KeyPackCodecProvider.cpp
+  KeyPackCodecProvider.h
+  KeyPackCodecRegistry.h
   FsstEncoding.cpp
   HuffmanEncoding.h
   MainlyConstantEncoding.cpp

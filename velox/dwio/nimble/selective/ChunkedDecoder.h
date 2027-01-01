@@ -53,8 +53,28 @@ using SaveStringBufferCallback =
 
 class ChunkedDecoderTestHelper;
 
+/// A stream of bools that is already decoded, such as in-map flags decoded
+/// from a container. 'values' holds 'size' bools; nullptr means every
+/// bool equals 'constant'.
+struct DecodedBools {
+  const bool* values{nullptr};
+  bool constant{false};
+  uint32_t size{0};
+};
+
+/// Returns the decoded bools of a DecodedBools-backed ChunkedDecoder. Called
+/// once, on the first read. The bools must outlive the decoder.
+using DecodedBoolsLoader = std::function<DecodedBools()>;
+
 class ChunkedDecoder {
  public:
+  /// Returns a decoder whose nextBools() serves the bools 'loader' returns,
+  /// instead of decoding encoded chunks. Supports only nextBools().
+  static std::unique_ptr<ChunkedDecoder> fromDecodedBools(
+      DecodedBoolsLoader loader,
+      const EncodingFactory* encodingFactory,
+      velox::memory::MemoryPool* pool);
+
   /// How a decoder decodes its stream.
   struct Options {
     /// Per-column decoding statistics, owned by SplitStats and valid for the
@@ -917,6 +937,10 @@ class ChunkedDecoder {
   // Returns true if loadNextChunk() can be called:
   // - a skip left a chunk to open, or
   // - the input stream has at least one more chunk header available.
+  // nextBools() of a decoder made by fromDecodedBools(): copies the next
+  // 'numValues' decoded bools into 'data' as bits.
+  void nextDecodedBools(uint64_t* data, int64_t numValues);
+
   bool hasMoreChunks() {
     return hasLazyChunkSeek_ || ensureInput(kChunkHeaderSize);
   }
@@ -1100,6 +1124,10 @@ class ChunkedDecoder {
   DictionaryAlphabetLoader dictionaryAlphabetLoader_;
   // Cached alphabet returned by dictionaryAlphabetLoader_.
   std::shared_ptr<const SharedDictionaryAlphabet> dictionaryAlphabet_;
+  // Set for a decoder made by fromDecodedBools(). Reset once the bools are in
+  // 'decodedBools_'.
+  DecodedBoolsLoader decodedBoolsLoader_;
+  std::optional<DecodedBools> decodedBools_;
   friend class ChunkedDecoderTestHelper;
 };
 

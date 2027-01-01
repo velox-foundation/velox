@@ -484,6 +484,13 @@ struct PhysicalStreamRoles {
 // Collects the physical stream roles represented by a serialized schema.
 void collectPhysicalStreamRoles(const Type& type, PhysicalStreamRoles& roles) {
   switch (type.kind()) {
+    case Kind::KeyPack: {
+      const auto& keyPack = type.asKeyPack();
+      roles.nullStreams.insert(keyPack.nullsDescriptor().offset());
+      roles.kinds.emplace(keyPack.nullsDescriptor().offset(), "KeyPack.nulls");
+      roles.kinds.emplace(keyPack.codecDescriptor().offset(), "KeyPack.codec");
+      return;
+    }
     case Kind::Scalar: {
       const auto& descriptor = type.asScalar().scalarDescriptor();
       roles.scalarStreams.insert(descriptor.offset());

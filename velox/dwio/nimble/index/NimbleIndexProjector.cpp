@@ -362,6 +362,16 @@ NimbleIndexProjector::NimbleIndexProjector(
         "NimbleIndexProjector does not support shared dictionary encoding");
   }
 
+  // Clients decode slices with Deserializer, which has no KeyPack read path
+  // and cannot see the file's required features.
+  const auto& requiredFeatures = tablet_->properties().requiredFeatures();
+  if (std::find(
+          requiredFeatures.begin(),
+          requiredFeatures.end(),
+          RequiredFeature::kKeyPack) != requiredFeatures.end()) {
+    NIMBLE_UNSUPPORTED("NimbleIndexProjector does not support KeyPack");
+  }
+
   NIMBLE_CHECK_EQ(
       projection_->streamOffsets.size(),
       projection_->barrierStreams.size(),

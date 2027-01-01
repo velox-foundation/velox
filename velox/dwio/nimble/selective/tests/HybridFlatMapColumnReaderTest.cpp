@@ -32,8 +32,10 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <set>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <folly/Random.h>
 #include <gtest/gtest.h>
 
@@ -523,6 +525,59 @@ class HybridFlatMapColumnReaderTest
     for (; inputRow < input.size(); ++inputRow) {
       ASSERT_FALSE(keep(inputRow)) << "Missing row " << inputRow;
     }
+  }
+
+  // Writes 'stripes' with 'column' as a plain flat map, one stripe per vector.
+  std::string writeMultiStripeFlatMapFile(
+      const std::vector<VectorPtr>& stripes,
+      const std::string& column = "c0") {
+    WriterOptions writerOptions;
+    writerOptions.flatMapColumns.emplace(column, std::set<std::string>{});
+    return test::createNimbleFile(*rootPool(), stripes, writerOptions);
+  }
+
+  // Reads every row of 'file' in batches of 'batchSize' with 'scanSpec',
+  // requesting the type of 'fileRows', and returns them as one vector of
+  // 'outputType'.
+  VectorPtr readAll(
+      const RowVectorPtr& fileRows,
+      const std::string& file,
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      const TypePtr& outputType,
+      int batchSize) {
+    auto readers = makeReaders(fileRows, file, scanSpec);
+    auto all = BaseVector::create(outputType, 0, pool());
+    auto batch = BaseVector::create(outputType, 0, pool());
+    while (readers.rowReader->next(batchSize, batch) > 0) {
+      auto loaded = BaseVector::loadedVectorShared(batch);
+      loaded->validate();
+      const auto size = all->size();
+      all->resize(size + loaded->size());
+      all->copy(loaded.get(), size, 0, loaded->size());
+    }
+    return all;
+  }
+
+  // Checks that 'actual' holds the rows of 'expected'.
+  static void expectEqualRows(
+      const BaseVector& expected,
+      const BaseVector& actual) {
+    ASSERT_EQ(expected.size(), actual.size());
+    for (vector_size_t row = 0; row < expected.size(); ++row) {
+      ASSERT_TRUE(actual.equalValueAt(&expected, row, row))
+          << "Mismatch at row " << row << ": expected "
+          << expected.toString(row) << " got " << actual.toString(row);
+    }
+  }
+
+  // Returns a scan spec reading 'c0' as a struct of 'keys', with 'c1' read
+  // as is when the file has it.
+  static std::shared_ptr<common::ScanSpec> makeStructScanSpec(
+      const RowTypePtr& outputType) {
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*outputType);
+    scanSpec->childByName("c0")->setFlatMapAsStruct(true);
+    return scanSpec;
   }
 
   const std::shared_ptr<io::IoStatistics> dataIoStats_{
@@ -1188,7 +1243,90 @@ TEST_P(HybridFlatMapColumnReaderTest, readFuzz) {
   }
 }
 
-TEST_P(HybridFlatMapColumnReaderTest, asStructRejected) {
+// A Hybrid FlatMap read as a struct returns the same rows as a flat map read
+// as a struct: requested keys from several explicit groups and from Default,
+// a requested key no row holds (an all-null field), null and empty maps, null
+// values, several stripes whose key sets differ, and batch sizes that split
+// stripes.
+TEST_P(HybridFlatMapColumnReaderTest, asStruct) {
+  const auto isNullAt = [](vector_size_t row) { return row % 11 == 0; };
+  const auto isEmptyAt = [](vector_size_t row) { return row % 7 == 0; };
+  std::vector<VectorPtr> stripes;
+  std::vector<RowVectorPtr> rowStripes;
+  int64_t firstId{0};
+  for (const auto& [size, keys] :
+       std::vector<std::pair<vector_size_t, std::vector<int64_t>>>{
+           {150, {1, 2, 3, 5, 7, 9, 11}},
+           {40, {2, 9}},
+           {97, {1, 3, 5, 11, 13}}}) {
+    auto stripe = makeRowVector({
+        makeNullableMapVector<int64_t, int64_t>(
+            makeMapRows(size, keys, isNullAt, isEmptyAt)),
+        makeFlatVector<int64_t>(size, [&](auto row) { return firstId + row; }),
+    });
+    firstId += size;
+    stripes.push_back(stripe);
+    rowStripes.push_back(stripe);
+  }
+  const auto hybridFile = writeMultiStripeHybridFlatMapFile(stripes);
+  const auto flatMapFile = writeMultiStripeFlatMapFile(stripes);
+  const auto& fileRows = rowStripes.front();
+
+  for (const std::vector<std::string>& keys :
+       std::vector<std::vector<std::string>>{
+           {"1", "3", "9", "42"},
+           {"5"},
+           {"11", "2", "7", "1", "3", "5", "9", "13"},
+           {"42"}}) {
+    SCOPED_TRACE(fmt::format("keys {}", fmt::join(keys, ",")));
+    const auto outputType =
+        ROW({"c0", "c1"},
+            {ROW(std::vector<std::string>(keys),
+                 std::vector<TypePtr>(keys.size(), BIGINT())),
+             BIGINT()});
+    for (const int batchSize : {1, 13, 10'000}) {
+      SCOPED_TRACE(fmt::format("batchSize {}", batchSize));
+      const auto expected = readAll(
+          fileRows,
+          flatMapFile,
+          makeStructScanSpec(outputType),
+          outputType,
+          batchSize);
+      const auto actual = readAll(
+          fileRows,
+          hybridFile,
+          makeStructScanSpec(outputType),
+          outputType,
+          batchSize);
+      ASSERT_EQ(expected->size(), firstId);
+      expectEqualRows(*expected, *actual);
+    }
+  }
+
+  // Rows that a filter on another column drops are not returned.
+  {
+    SCOPED_TRACE("id filter");
+    const auto outputType =
+        ROW({"c0", "c1"}, {ROW({"1", "9"}, {BIGINT(), BIGINT()}), BIGINT()});
+    std::vector<int64_t> ids;
+    for (int64_t id = 0; id < firstId; id += 3) {
+      ids.push_back(id);
+    }
+    const auto makeSpec = [&] {
+      auto scanSpec = makeStructScanSpec(outputType);
+      scanSpec->childByName("c1")->setFilter(
+          common::createBigintValues(ids, false));
+      return scanSpec;
+    };
+    expectEqualRows(
+        *readAll(fileRows, flatMapFile, makeSpec(), outputType, 17),
+        *readAll(fileRows, hybridFile, makeSpec(), outputType, 17));
+  }
+}
+
+// A filter on a struct field cannot be applied, since all keys of a group
+// share one value reader.
+TEST_P(HybridFlatMapColumnReaderTest, asStructFieldFilterRejected) {
   auto input = makeRowVector({makeMapVector<int32_t, int64_t>({
       {{1, 10}, {2, 20}},
       {{2, 30}},
@@ -1198,13 +1336,77 @@ TEST_P(HybridFlatMapColumnReaderTest, asStructRejected) {
   auto scanSpec = std::make_shared<common::ScanSpec>("root");
   scanSpec->addAllChildFields(*outType);
   scanSpec->childByName("c0")->setFlatMapAsStruct(true);
+  scanSpec->childByName("c0")->childByName("2")->setFilter(
+      std::make_unique<common::BigintRange>(20, 20, false));
   NIMBLE_ASSERT_USER_THROW(
       ([&] {
         auto readers = makeReaders(input, file, scanSpec);
         VectorPtr batch = BaseVector::create(outType, 0, pool());
         readers.rowReader->next(10, batch);
       })(),
-      "Hybrid FlatMap does not support struct output.");
+      "Hybrid FlatMap does not support filters on struct fields.");
+}
+
+// Map values that are themselves maps, from keys in three or more groups,
+// are placed one group after another in the stripe values, with and without
+// a keys filter.
+TEST_P(HybridFlatMapColumnReaderTest, mapValuesFromSeveralGroups) {
+  constexpr vector_size_t kSize = 300;
+  const std::vector<int32_t> keys{1, 2, 3, 5, 7, 9};
+  std::vector<vector_size_t> offsets;
+  std::vector<int32_t> mapKeys;
+  std::vector<vector_size_t> valueOffsets;
+  std::vector<int64_t> innerKeys;
+  std::vector<float> innerValues;
+  std::vector<vector_size_t> nullRows;
+  for (vector_size_t row = 0; row < kSize; ++row) {
+    offsets.push_back(static_cast<vector_size_t>(mapKeys.size()));
+    if (row % 17 == 0) {
+      nullRows.push_back(row);
+      continue;
+    }
+    for (const auto key : keys) {
+      if ((row + key) % 3 == 0) {
+        continue;
+      }
+      mapKeys.push_back(key);
+      valueOffsets.push_back(static_cast<vector_size_t>(innerKeys.size()));
+      for (int entry = 0; entry < (row + key) % 5; ++entry) {
+        innerKeys.push_back(row * 10 + entry);
+        innerValues.push_back(
+            static_cast<float>(row) + 0.5f * static_cast<float>(key));
+      }
+    }
+  }
+  auto values = makeMapVector(
+      valueOffsets,
+      makeFlatVector<int64_t>(innerKeys),
+      makeFlatVector<float>(innerValues));
+  auto input = makeRowVector({makeMapVector(
+      offsets, makeFlatVector<int32_t>(mapKeys), values, nullRows)});
+  const std::vector<VectorPtr> stripes{input};
+  const auto hybridFile = writeMultiStripeHybridFlatMapFile(stripes);
+  const auto flatMapFile = writeMultiStripeFlatMapFile(stripes);
+  for (const int batchSize : {1, 13, 10'000}) {
+    SCOPED_TRACE(fmt::format("batchSize {}", batchSize));
+    {
+      SCOPED_TRACE("all keys");
+      auto scanSpec = std::make_shared<common::ScanSpec>("root");
+      scanSpec->addAllChildFields(*input->type());
+      auto readers = makeReaders(input, hybridFile, scanSpec);
+      validate(*input, batchSize, *readers.rowReader);
+    }
+    {
+      SCOPED_TRACE("keys from three groups");
+      const auto makeSpec = [&] {
+        return makeKeyFilterScanSpec(
+            input->type(), common::createBigintValues({1, 3, 9}, false));
+      };
+      expectEqualRows(
+          *readAll(input, flatMapFile, makeSpec(), input->type(), batchSize),
+          *readAll(input, hybridFile, makeSpec(), input->type(), batchSize));
+    }
+  }
 }
 
 TEST_P(HybridFlatMapColumnReaderTest, valueFilterRejected) {

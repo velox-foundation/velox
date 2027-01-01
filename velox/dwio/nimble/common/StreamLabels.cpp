@@ -192,6 +192,19 @@ void addLabels(
       addLabels(array.elements(), labelIndex, "", labels, offsetToLabel);
       break;
     }
+    case Kind::KeyPack: {
+      const auto& keyPack = node->asKeyPack();
+      const auto nullsOffset = keyPack.nullsDescriptor().offset();
+      const auto codecOffset = keyPack.codecDescriptor().offset();
+      NIMBLE_DCHECK_LT(labelIndex, labels.size(), "Unexpected label index.");
+      NIMBLE_DCHECK_GT(offsetToLabel.size(), nullsOffset, "Unexpected offset.");
+      NIMBLE_DCHECK_GT(offsetToLabel.size(), codecOffset, "Unexpected offset.");
+      labels.emplace_back(labels[labelIndex] + name);
+      labelIndex = labels.size() - 1;
+      offsetToLabel[nullsOffset] = labelIndex;
+      offsetToLabel[codecOffset] = labelIndex;
+      break;
+    }
   }
 }
 } // namespace
@@ -281,6 +294,14 @@ StreamLabels::StreamLabels(const std::shared_ptr<const Type>& root) {
                 std::max<size_t>(maxOffset, array.offsetsDescriptor().offset());
             maxOffset =
                 std::max<size_t>(maxOffset, array.lengthsDescriptor().offset());
+            break;
+          }
+          case Kind::KeyPack: {
+            const auto& keyPack = type.asKeyPack();
+            maxOffset =
+                std::max<size_t>(maxOffset, keyPack.nullsDescriptor().offset());
+            maxOffset =
+                std::max<size_t>(maxOffset, keyPack.codecDescriptor().offset());
             break;
           }
         }

@@ -54,6 +54,7 @@ add_executable(
   EncodingSliceTest.cpp
   EncodingViewFactoryTest.cpp
   EncodingViewUtilsTest.cpp
+  KeyPackCodecProviderTest.cpp
   CompressionTest.cpp
   EncodingTest.cpp
   EncodingPrefixTest.cpp

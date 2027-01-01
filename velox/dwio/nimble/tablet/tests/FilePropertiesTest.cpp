@@ -23,7 +23,9 @@
 
 #include "flatbuffers/flatbuffers.h"
 
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
@@ -446,21 +448,85 @@ TEST(FilePropertiesTest, zeroBytesRequireNoFeatures) {
 // Every RequiredFeature ever assigned, by enumerator name and in bit order.
 // Files on disk depend on these numbers: append only; never change or remove an
 // entry.
-constexpr std::array<RequiredFeature, 0> kAssignedRequiredFeatures{};
+constexpr std::array<RequiredFeature, 4> kAssignedRequiredFeatures{
+    RequiredFeature::kKeyPack,
+    RequiredFeature::kScalarGroup,
+    RequiredFeature::kFieldLz,
+    RequiredFeature::kMapGroup,
+};
+
+// Features a build does not support: the reserved kScalarGroup and
+// kMapGroup, which no reader supports, and those whose implementation the
+// build lacks: kKeyPack needs the KeyPack codecs and kFieldLz the FieldLz
+// coder, which the OSS CMake build lacks.
+std::vector<RequiredFeature> featuresWithoutImplementation() {
+  std::vector<RequiredFeature> features;
+#ifdef DISABLE_META_INTERNAL_KEY_PACK
+  features.push_back(RequiredFeature::kKeyPack);
+#endif
+  features.push_back(RequiredFeature::kScalarGroup);
+#ifdef DISABLE_META_INTERNAL_COMPRESSOR
+  features.push_back(RequiredFeature::kFieldLz);
+#endif
+  features.push_back(RequiredFeature::kMapGroup);
+  return features;
+}
 
 // Entry i of kAssignedRequiredFeatures must be bit i, so renumbering a feature
-// fails here. Readers support every feature ever assigned, so dropping one from
-// FileProperties::kSupportedRequiredFeatures fails too.
+// fails here. Readers support every feature ever assigned whose implementation
+// they have, so dropping one from FileProperties::kSupportedRequiredFeatures
+// fails too.
 TEST(FilePropertiesTest, requiredFeaturesAreAppendOnly) {
   uint32_t position{0};
   for (const auto feature : kAssignedRequiredFeatures) {
     EXPECT_EQ(static_cast<uint32_t>(feature), position++)
         << "Give each new RequiredFeature the next bit; never renumber one.";
   }
+  const auto withoutImplementation = featuresWithoutImplementation();
+  std::vector<RequiredFeature> expected;
+  std::ranges::copy_if(
+      kAssignedRequiredFeatures,
+      std::back_inserter(expected),
+      [&](RequiredFeature feature) {
+        return std::ranges::find(withoutImplementation, feature) ==
+            withoutImplementation.end();
+      });
   EXPECT_THAT(
       FileProperties::kSupportedRequiredFeatures,
-      testing::ElementsAreArray(kAssignedRequiredFeatures))
+      testing::ElementsAreArray(expected))
       << "Append each new feature to both lists; never remove one.";
+}
+
+// A build without the KeyPack codecs refuses files that need them when it
+// opens them.
+TEST(FilePropertiesTest, keyPackNeedsCodecs) {
+  const auto serialized =
+      withRequiredFeatures({RequiredFeature::kKeyPack}).serialize();
+#ifndef DISABLE_META_INTERNAL_KEY_PACK
+  EXPECT_THAT(
+      FileProperties::deserialize(serialized).requiredFeatures(),
+      testing::ElementsAre(RequiredFeature::kKeyPack));
+#else
+  NIMBLE_ASSERT_USER_THROW(
+      FileProperties::deserialize(serialized),
+      "File requires features this reader does not support. Count: 1, lowest bit: 0");
+#endif
+}
+
+// A build without the FieldLz coder refuses files that use it when it opens
+// them.
+TEST(FilePropertiesTest, fieldLzNeedsCoder) {
+  const auto serialized =
+      withRequiredFeatures({RequiredFeature::kFieldLz}).serialize();
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+  EXPECT_THAT(
+      FileProperties::deserialize(serialized).requiredFeatures(),
+      testing::ElementsAre(RequiredFeature::kFieldLz));
+#else
+  NIMBLE_ASSERT_USER_THROW(
+      FileProperties::deserialize(serialized),
+      "File requires features this reader does not support. Count: 1, lowest bit: 2");
+#endif
 }
 
 } // namespace

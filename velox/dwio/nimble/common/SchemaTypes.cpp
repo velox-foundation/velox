@@ -61,6 +61,7 @@ std::string toString(Kind kind) {
     CASE(MapWithOffsets);
     CASE(HybridFlatMap);
     CASE(SlidingWindowArray);
+    CASE(KeyPack);
 #undef CASE
   }
   NIMBLE_UNREACHABLE("Unknown: {}.", static_cast<int32_t>(kind));

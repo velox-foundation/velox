@@ -20,6 +20,7 @@
 #include <memory>
 
 #include "folly/Function.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
 
 namespace facebook::velox::dwio::common {
 class SeekableInputStream;
@@ -33,6 +34,7 @@ class StreamIndex;
 
 class LazyInput;
 class SharedDictionaryAlphabet;
+class StreamLoader;
 
 /// Loads a shared dictionary alphabet when its first encoded chunk is read.
 using DictionaryAlphabetLoader =
@@ -72,6 +74,22 @@ class StripeStreams {
 
   /// Loads the lazy input clone, if one exists. Idempotent.
   virtual void loadLazyInput() = 0;
+  /// Enqueues 'streamId' like enqueue() and returns a loader of its whole
+  /// bytes, readable after the stripe loads. Returns nullptr when the stripe
+  /// has no such stream. Used by readers that decode a stream as one unit.
+  virtual std::unique_ptr<StreamLoader> enqueueWholeStream(
+      int /*streamId*/,
+      bool /*lazyColumnIo*/) {
+    NIMBLE_UNSUPPORTED("Whole-stream reads are not supported here.");
+  }
+
+  /// Reads 'streamId' right away, outside the enqueued batch, and returns a
+  /// loader of its whole bytes. Returns nullptr when the stripe has no such
+  /// stream.
+  virtual std::unique_ptr<StreamLoader> readWholeStream(
+      int /*streamId*/) const {
+    NIMBLE_UNSUPPORTED("Whole-stream reads are not supported here.");
+  }
 };
 
 } // namespace facebook::nimble

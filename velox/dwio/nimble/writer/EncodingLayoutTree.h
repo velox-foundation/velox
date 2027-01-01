@@ -58,6 +58,10 @@ class EncodingLayoutTree {
       constexpr static StreamIdentifier OffsetsStream = 0;
       constexpr static StreamIdentifier LengthsStream = 1;
     };
+    /// The codec stream holds pre-encoded bytes and has no encoding layout.
+    struct KeyPack {
+      constexpr static StreamIdentifier NullsStream = 0;
+    };
   };
 
   EncodingLayoutTree(

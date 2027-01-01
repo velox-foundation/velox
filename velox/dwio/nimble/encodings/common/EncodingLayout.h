@@ -60,6 +60,9 @@ class EncodingLayout {
 
   uint8_t childrenCount() const;
 
+  /// Returns whether no node of the layout names a compressor.
+  bool isUncompressed() const;
+
   const std::optional<const EncodingLayout>& child(
       NestedEncodingIdentifier identifier) const;
 
