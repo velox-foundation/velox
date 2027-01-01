@@ -17,6 +17,8 @@ velox_add_library(
   BloomFilter.cpp
   LevelComparison.cpp
   LevelConversion.cpp
+  RebaseDateTime.cpp
+  RebaseDateTimeTables.cpp
   XxHasher.cpp
   HEADERS
   BitStreamUtilsInternal.h
@@ -27,6 +29,8 @@ velox_add_library(
   LevelConversionUtil.h
   ParquetConfig.h
   ParquetRuntimeStats.h
+  RebaseDateTime.h
+  RebaseDateTimeTables.h
   RleEncodingInternal.h
   XxHasher.h
 )

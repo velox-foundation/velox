@@ -61,6 +61,61 @@ class ParquetConfig {
       false,
       "When name-based mapping is enabled and all requested struct children are missing, return NULL struct instead of a non-null struct with all-null children.")
 
+  VELOX_FORMAT_CONFIG_PROPERTY(
+      kDatetimeRebaseModeInReadSession,
+      kDatetimeRebaseModeInRead,
+      "datetime_rebase_mode_in_read",
+      "datetime-rebase-mode-in-read",
+      std::string_view,
+      "",
+      "Spark's datetimeRebaseModeInRead: EXCEPTION, LEGACY or CORRECTED. "
+      "Applies to DATE and INT64 TIMESTAMP columns of files that carry no "
+      "Spark version in their footer; files with one decide for themselves, "
+      "like Spark. Empty (default) reads the values as they are, without any "
+      "of the Spark rebase logic.")
+
+  VELOX_FORMAT_CONFIG_PROPERTY(
+      kInt96RebaseModeInReadSession,
+      kInt96RebaseModeInRead,
+      "int96_rebase_mode_in_read",
+      "int96-rebase-mode-in-read",
+      std::string_view,
+      "",
+      "Spark's int96RebaseModeInRead, for INT96 TIMESTAMP columns; see "
+      "datetime_rebase_mode_in_read.")
+
+  VELOX_FORMAT_CONFIG_PROPERTY(
+      kRebaseTimeZoneSession,
+      kRebaseTimeZone,
+      "rebase_time_zone",
+      "rebase-time-zone",
+      std::string_view,
+      "",
+      "The ID of the time zone in which timestamps of a file are rebased when "
+      "the file says nothing about it. Spark uses the default time zone of the "
+      "JVM.")
+
+  static std::optional<std::string> datetimeRebaseModeInRead(
+      const config::ConfigBase& connectorConfig,
+      const config::ConfigBase& session) {
+    return nonEmpty(session.getWithFallback<std::string>(
+        kDatetimeRebaseModeInReadSession, connectorConfig));
+  }
+
+  static std::optional<std::string> int96RebaseModeInRead(
+      const config::ConfigBase& connectorConfig,
+      const config::ConfigBase& session) {
+    return nonEmpty(session.getWithFallback<std::string>(
+        kInt96RebaseModeInReadSession, connectorConfig));
+  }
+
+  static std::optional<std::string> rebaseTimeZone(
+      const config::ConfigBase& connectorConfig,
+      const config::ConfigBase& session) {
+    return nonEmpty(session.getWithFallback<std::string>(
+        kRebaseTimeZoneSession, connectorConfig));
+  }
+
   static constexpr uint64_t kDefaultFooterMemoryTrackingThreshold =
       std::numeric_limits<uint64_t>::max();
   VELOX_FORMAT_CONFIG(
@@ -329,6 +384,20 @@ class ParquetConfig {
     dwio::common::registerFormatConfigProperty<
         kNullStructIfAllFieldsMissingSessionProperty>(
         properties, sessionPrefix);
+    dwio::common::registerFormatConfigProperty<
+        kDatetimeRebaseModeInReadSessionProperty>(properties, sessionPrefix);
+    dwio::common::registerFormatConfigProperty<
+        kInt96RebaseModeInReadSessionProperty>(properties, sessionPrefix);
+    dwio::common::registerFormatConfigProperty<kRebaseTimeZoneSessionProperty>(
+        properties, sessionPrefix);
+  }
+
+ private:
+  static std::optional<std::string> nonEmpty(std::optional<std::string> value) {
+    if (value.has_value() && value->empty()) {
+      return std::nullopt;
+    }
+    return value;
   }
 };
 

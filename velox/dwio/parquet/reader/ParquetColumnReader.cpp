@@ -22,6 +22,7 @@
 
 #include "velox/dwio/common/SelectiveColumnReaderInternal.h"
 #include "velox/dwio/parquet/reader/BooleanColumnReader.h"
+#include "velox/dwio/parquet/reader/DateColumnReader.h"
 #include "velox/dwio/parquet/reader/FloatingPointColumnReader.h"
 #include "velox/dwio/parquet/reader/IntegerColumnReader.h"
 #include "velox/dwio/parquet/reader/RepeatedColumnReader.h"
@@ -57,6 +58,12 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> ParquetColumnReader::build(
 
   switch (fileType->type()->kind()) {
     case TypeKind::INTEGER:
+      if (fileType->type()->isDate() && params.rebase().datetime.active()) {
+        return std::make_unique<DateColumnReader>(
+            requestedType, fileType, params, scanSpec);
+      }
+      return std::make_unique<IntegerColumnReader>(
+          requestedType, fileType, params, scanSpec);
     case TypeKind::BIGINT:
     case TypeKind::SMALLINT:
     case TypeKind::TINYINT:

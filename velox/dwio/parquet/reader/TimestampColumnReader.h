@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/dwio/parquet/reader/DatetimeRebase.h"
 #include "velox/dwio/parquet/reader/IntegerColumnReader.h"
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
@@ -48,7 +49,41 @@ Timestamp toInt96Timestamp(const int128_t& value) {
   return Timestamp::fromDaysAndNanos(days, nanos);
 }
 
-// Range filter for Parquet Timestamp.
+template <typename T>
+Timestamp decodeAndRebaseTimestamp(
+    const int128_t& encoded,
+    TimestampPrecision filePrecision,
+    TimestampPrecision requestedPrecision,
+    bool needsConversion,
+    RebaseMode mode,
+    const std::optional<MicrosRebaser>& rebaser) {
+  if constexpr (std::is_same_v<T, int32_t>) {
+    auto days = static_cast<int32_t>(encoded);
+    if (mode == RebaseMode::kLegacy) {
+      days = rebaseJulianToGregorianDays(days);
+    } else if (mode == RebaseMode::kException && days < kLastSwitchJulianDay) {
+      throwAncientDatetimeInRead(/*int96=*/false);
+    }
+    return toDateTimestamp(days);
+  } else {
+    Timestamp ts;
+    if constexpr (std::is_same_v<T, int64_t>) {
+      ts = toInt64Timestamp(static_cast<int64_t>(encoded), filePrecision);
+      if (needsConversion) {
+        ts = ts.toPrecision(requestedPrecision);
+      }
+    } else {
+      ts = toInt96Timestamp(encoded).toPrecision(requestedPrecision);
+    }
+    if (mode != RebaseMode::kCorrected) {
+      ts =
+          rebaseTimestampInRead(ts, mode, rebaser, std::is_same_v<T, int128_t>);
+    }
+    return ts;
+  }
+}
+
+// Range filter for Parquet Timestamp (non-rebased path).
 template <typename T>
 class ParquetTimestampRange final : public common::TimestampRange {
  public:
@@ -57,10 +92,6 @@ class ParquetTimestampRange final : public common::TimestampRange {
       std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
       std::is_same_v<T, int128_t>);
 
-  // @param lower Lower end of the range, inclusive.
-  // @param upper Upper end of the range, inclusive.
-  // @param nullAllowed Null values are passing the filter if true.
-  // @param timestampUnit Unit of the Int64 Timestamp.
   ParquetTimestampRange(
       const Timestamp& lower,
       const Timestamp& upper,
@@ -74,7 +105,7 @@ class ParquetTimestampRange final : public common::TimestampRange {
     if constexpr (std::is_same_v<T, int32_t>) {
       ts = toDateTimestamp(static_cast<int32_t>(value));
     } else if constexpr (std::is_same_v<T, int64_t>) {
-      ts = toInt64Timestamp(value, filePrecision_);
+      ts = toInt64Timestamp(static_cast<int64_t>(value), filePrecision_);
     } else if constexpr (std::is_same_v<T, int128_t>) {
       ts = toInt96Timestamp(value);
     }
@@ -84,6 +115,66 @@ class ParquetTimestampRange final : public common::TimestampRange {
  private:
   // Only used when T is int64_t.
   const TimestampPrecision filePrecision_;
+};
+
+// Wraps any Timestamp filter so decoded values are rebased (kLegacy) or
+// checked (kException) before testing the inner filter.
+template <typename T>
+class RebasedTimestampFilter final : public common::Filter {
+ public:
+  static_assert(
+      std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
+      std::is_same_v<T, int128_t>);
+
+  RebasedTimestampFilter(
+      const common::Filter& inner,
+      TimestampPrecision filePrecision,
+      TimestampPrecision requestedPrecision,
+      bool needsConversion,
+      RebaseMode mode,
+      const std::optional<MicrosRebaser>& rebaser)
+      : Filter(inner.isDeterministic(), inner.nullAllowed(), inner.kind()),
+        inner_(inner),
+        filePrecision_(filePrecision),
+        requestedPrecision_(requestedPrecision),
+        needsConversion_(needsConversion),
+        mode_(mode),
+        rebaser_(rebaser) {}
+
+  std::unique_ptr<Filter> clone(
+      std::optional<bool> /*nullAllowed*/) const final {
+    VELOX_UNREACHABLE();
+  }
+
+  bool testingEquals(const Filter& /*other*/) const final {
+    VELOX_UNREACHABLE();
+  }
+
+  folly::dynamic serialize() const final {
+    VELOX_UNREACHABLE();
+  }
+
+  bool testInt128(const int128_t& value) const final {
+    const auto ts = decodeAndRebaseTimestamp<T>(
+        value,
+        filePrecision_,
+        requestedPrecision_,
+        needsConversion_,
+        mode_,
+        rebaser_);
+    if (inner_.kind() == common::FilterKind::kIsNotNull) {
+      return true;
+    }
+    return inner_.testTimestamp(ts);
+  }
+
+ private:
+  const common::Filter& inner_;
+  const TimestampPrecision filePrecision_;
+  const TimestampPrecision requestedPrecision_;
+  const bool needsConversion_;
+  const RebaseMode mode_;
+  const std::optional<MicrosRebaser>& rebaser_;
 };
 
 } // namespace
@@ -103,6 +194,21 @@ class TimestampColumnReader : public IntegerColumnReader {
       common::ScanSpec& scanSpec)
       : IntegerColumnReader(requestedType, fileType, params, scanSpec),
         requestedPrecision_(params.timestampPrecision()) {
+    const auto& rebase = std::is_same_v<T, int128_t> ? params.rebase().int96
+                                                     : params.rebase().datetime;
+    if constexpr (std::is_same_v<T, int32_t>) {
+      rebaseMode_ = rebase.mode;
+    } else {
+      rebaseMode_ =
+          isRebasedTimestamp(static_cast<const ParquetTypeWithId&>(*fileType_))
+          ? rebase.mode
+          : RebaseMode::kCorrected;
+      if (rebaseMode_ == RebaseMode::kLegacy) {
+        rebaser_.emplace(
+            MicrosRebaser::create(
+                MicrosRebaser::Direction::kJulianToGregorian, rebase.timeZone));
+      }
+    }
     if constexpr (std::is_same_v<T, int64_t>) {
       const auto typeWithId =
           std::static_pointer_cast<const ParquetTypeWithId>(fileType_);
@@ -141,6 +247,17 @@ class TimestampColumnReader : public IntegerColumnReader {
     return false;
   }
 
+  bool readsNullsOnly() const override {
+    if (needsRebasedFilter(scanSpec_->filter())) {
+      return false;
+    }
+    return IntegerColumnReader::readsNullsOnly();
+  }
+
+  bool supportsValueHook() const override {
+    return rebaseMode_ == RebaseMode::kCorrected;
+  }
+
   void getValues(const RowSet& rows, VectorPtr* result) override {
     getFlatValues<Timestamp, Timestamp>(rows, result, requestedType_);
     if (allNull_) {
@@ -157,17 +274,13 @@ class TimestampColumnReader : public IntegerColumnReader {
       }
 
       const int128_t encoded = reinterpret_cast<int128_t&>(rawValues[i]);
-      if constexpr (std::is_same_v<T, int32_t>) {
-        rawValues[i] = toDateTimestamp(static_cast<int32_t>(encoded));
-      } else if constexpr (std::is_same_v<T, int64_t>) {
-        rawValues[i] = toInt64Timestamp(encoded, filePrecision_);
-        if (needsConversion_) {
-          rawValues[i] = rawValues[i].toPrecision(requestedPrecision_);
-        }
-      } else if constexpr (std::is_same_v<T, int128_t>) {
-        rawValues[i] =
-            toInt96Timestamp(encoded).toPrecision(requestedPrecision_);
-      }
+      rawValues[i] = decodeAndRebaseTimestamp<T>(
+          encoded,
+          filePrecision_,
+          requestedPrecision_,
+          needsConversion_,
+          rebaseMode_,
+          rebaser_);
     }
   }
 
@@ -194,8 +307,9 @@ class TimestampColumnReader : public IntegerColumnReader {
         auto* multiRange = dynamic_cast<const common::MultiRange*>(filter)) {
       std::vector<std::unique_ptr<common::Filter>> filters;
       filters.reserve(multiRange->filters().size());
-      for (const auto& filter : multiRange->filters()) {
-        if (auto* range = dynamic_cast<common::TimestampRange*>(filter.get())) {
+      for (const auto& subFilter : multiRange->filters()) {
+        if (auto* range =
+                dynamic_cast<common::TimestampRange*>(subFilter.get())) {
           filters.emplace_back(
               std::make_unique<ParquetTimestampRange<T>>(
                   range->lower(),
@@ -203,7 +317,7 @@ class TimestampColumnReader : public IntegerColumnReader {
                   range->nullAllowed(),
                   filePrecision_));
         } else {
-          filters.emplace_back(filter->clone(filter->nullAllowed()));
+          filters.emplace_back(subFilter->clone(subFilter->nullAllowed()));
         }
       }
       auto newMultiRange =
@@ -233,11 +347,84 @@ class TimestampColumnReader : public IntegerColumnReader {
       const uint64_t* /*incomingNulls*/) override {
     // Use int128_t as a workaround. Timestamp in Velox is of 16-byte length.
     prepareRead<int128_t>(offset, rows, nullptr);
-    readCommon<TimestampColumnReader, true>(rows);
+    const auto* filter = scanSpec_->filter();
+    if (needsRebasedFilter(filter)) {
+      VELOX_CHECK_NULL(
+          scanSpec_->valueHook(),
+          "ValueHook pushdown is not supported on rebased Parquet TIMESTAMP columns");
+      const bool isDense = rows.back() == rows.size() - 1;
+      RebasedTimestampFilter<T> wrapped(
+          *filter,
+          filePrecision_,
+          requestedPrecision_,
+          needsConversion_,
+          rebaseMode_,
+          rebaser_);
+      if (scanSpec_->keepValues()) {
+        if (isDense) {
+          this->readWithVisitor(
+              rows,
+              dwio::common::ColumnVisitor<
+                  int128_t,
+                  common::Filter,
+                  dwio::common::ExtractToReader,
+                  true>(
+                  wrapped, this, rows, dwio::common::ExtractToReader(this)));
+        } else {
+          this->readWithVisitor(
+              rows,
+              dwio::common::ColumnVisitor<
+                  int128_t,
+                  common::Filter,
+                  dwio::common::ExtractToReader,
+                  false>(
+                  wrapped, this, rows, dwio::common::ExtractToReader(this)));
+        }
+      } else {
+        if (isDense) {
+          this->readWithVisitor(
+              rows,
+              dwio::common::ColumnVisitor<
+                  int128_t,
+                  common::Filter,
+                  dwio::common::DropValues,
+                  true>(wrapped, this, rows, dwio::common::DropValues()));
+        } else {
+          this->readWithVisitor(
+              rows,
+              dwio::common::ColumnVisitor<
+                  int128_t,
+                  common::Filter,
+                  dwio::common::DropValues,
+                  false>(wrapped, this, rows, dwio::common::DropValues()));
+        }
+      }
+    } else {
+      readCommon<TimestampColumnReader, true>(rows);
+    }
     readOffset_ += rows.back() + 1;
   }
 
  private:
+  bool needsRebasedFilter(const common::Filter* filter) const {
+    if (rebaseMode_ == RebaseMode::kCorrected || filter == nullptr) {
+      return false;
+    }
+    switch (filter->kind()) {
+      case common::FilterKind::kAlwaysTrue:
+      case common::FilterKind::kAlwaysFalse:
+      case common::FilterKind::kIsNull:
+        return false;
+      case common::FilterKind::kIsNotNull:
+        // In kException mode on a filter-only column, getValues() is never
+        // called, so non-null values must be checked during read().
+        return rebaseMode_ == RebaseMode::kException &&
+            !scanSpec_->keepValues();
+      default:
+        return true;
+    }
+  }
+
   // The requested precision can be specified from HiveConfig to read timestamp
   // from Parquet.
   const TimestampPrecision requestedPrecision_;
@@ -246,7 +433,11 @@ class TimestampColumnReader : public IntegerColumnReader {
   TimestampPrecision filePrecision_{TimestampPrecision::kNanoseconds};
 
   // Whether Int64 Timestamp needs to be converted to the requested precision.
-  bool needsConversion_ = false;
+  bool needsConversion_{false};
+
+  // Rebase policy for values stored in the hybrid Julian/Gregorian calendar.
+  RebaseMode rebaseMode_{RebaseMode::kCorrected};
+  std::optional<MicrosRebaser> rebaser_;
 };
 
 } // namespace facebook::velox::parquet

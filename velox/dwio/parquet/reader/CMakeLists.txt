@@ -14,6 +14,8 @@
 
 velox_add_library(
   velox_dwio_native_parquet_reader
+  DateColumnReader.cpp
+  DatetimeRebase.cpp
   Metadata.cpp
   NestedStructureDecoder.cpp
   ParquetReader.cpp
@@ -31,6 +33,8 @@ velox_add_library(
   BooleanColumnReader.h
   BooleanDecoder.h
   ByteStreamSplitDecoder.h
+  DateColumnReader.h
+  DatetimeRebase.h
   DeltaBpDecoder.h
   DeltaByteArrayDecoder.h
   FloatingPointColumnReader.h

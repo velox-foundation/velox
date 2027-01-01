@@ -689,6 +689,24 @@ std::string FileMetaDataPtr::keyValueMetadataValue(
   VELOX_FAIL("Input key {} is not in the key value metadata", key);
 }
 
+std::optional<std::string> FileMetaDataPtr::keyValueMetadataFind(
+    const std::string_view key) const {
+  auto keyValues = thriftFileMetaDataPtr(ptr_)->key_value_metadata();
+  if (!keyValues.has_value()) {
+    return std::nullopt;
+  }
+  std::optional<std::string> result;
+  for (const auto& kv : *keyValues) {
+    if (*kv.key() == key) {
+      // Match Java Map.put semantics: a later entry replaces an earlier one,
+      // even with a missing value.
+      result = kv.value().has_value() ? std::optional<std::string>(*kv.value())
+                                      : std::nullopt;
+    }
+  }
+  return result;
+}
+
 std::string FileMetaDataPtr::createdBy() const {
   return apache::thrift::can_throw(*thriftFileMetaDataPtr(ptr_)->created_by());
 }

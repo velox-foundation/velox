@@ -453,6 +453,13 @@ class SelectiveColumnReader {
     return true;
   }
 
+  /// Returns true if 'this' supports pushing a ValueHook into read() and
+  /// bypassing getValues(). Readers that transform decoded values in
+  /// getValues() (such as datetime rebasing) override this to return false.
+  virtual bool supportsValueHook() const {
+    return true;
+  }
+
   // Used by decoders to set encoding-related data to be kept between calls to
   // read().
   ScanState& scanState() {

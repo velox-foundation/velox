@@ -35,7 +35,7 @@ class ColumnLoader : public VectorLoader {
   virtual ~ColumnLoader() = default;
 
   bool supportsHook() const override {
-    return true;
+    return fieldReader_->supportsValueHook();
   }
 
  protected:
