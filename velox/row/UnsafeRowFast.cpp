@@ -21,6 +21,7 @@ namespace facebook::velox::row {
 
 namespace {
 static const int32_t kFieldWidth = 8;
+static const int32_t kHugeintSize = sizeof(int128_t);
 using TRowSize = uint32_t;
 
 int32_t alignBits(int32_t numBits) {
@@ -32,14 +33,17 @@ int32_t alignBytes(int32_t numBytes) {
 }
 
 bool isFixedWidth(const TypePtr& type) {
-  return type->isFixedWidth() && !type->isLongDecimal();
+  return type->isFixedWidth() && !type->isHugeint();
 }
 } // namespace
 
 // static
 std::optional<int32_t> UnsafeRowFast::fixedRowSize(const RowTypePtr& rowType) {
+  int32_t payloadSize = 0;
   for (const auto& child : rowType->children()) {
-    if (!isFixedWidth(child)) {
+    if (child->isHugeint() && !child->isLongDecimal()) {
+      payloadSize += kHugeintSize;
+    } else if (!isFixedWidth(child)) {
       return std::nullopt;
     }
   }
@@ -47,7 +51,7 @@ std::optional<int32_t> UnsafeRowFast::fixedRowSize(const RowTypePtr& rowType) {
   const size_t numFields = rowType->size();
   const size_t nullLength = alignBits(numFields);
 
-  return nullLength + numFields * kFieldWidth;
+  return nullLength + numFields * kFieldWidth + payloadSize;
 }
 
 UnsafeRowFast::UnsafeRowFast(const RowVectorPtr& vector)
@@ -117,7 +121,8 @@ void UnsafeRowFast::initialize(const TypePtr& type) {
       fixedWidthTypeKind_ = true;
       break;
     case TypeKind::HUGEINT:
-      [[fallthrough]];
+      isRawHugeint_ = !type->isLongDecimal();
+      break;
     case TypeKind::VARCHAR:
       [[fallthrough]];
     case TypeKind::VARBINARY:
@@ -157,6 +162,9 @@ int32_t UnsafeRowFast::variableWidthRowSize(vector_size_t index) const {
       return alignBytes(value.size());
     }
     case TypeKind::HUGEINT:
+      if (isRawHugeint_) {
+        return kHugeintSize;
+      }
       return DecimalUtil::getByteArrayLength(decoded_.valueAt<int128_t>(index));
     case TypeKind::ARRAY:
       return arrayRowSize(index);
@@ -223,6 +231,10 @@ int32_t UnsafeRowFast::serializeVariableWidth(vector_size_t index, char* buffer)
     }
     case TypeKind::HUGEINT: {
       auto value = decoded_.valueAt<int128_t>(index);
+      if (isRawHugeint_) {
+        memcpy(buffer, &value, kHugeintSize);
+        return kHugeintSize;
+      }
       return DecimalUtil::toByteArray(value, buffer);
     }
     case TypeKind::ARRAY:
@@ -392,7 +404,9 @@ int32_t UnsafeRowFast::rowRowSize(vector_size_t index) const {
   int32_t size = rowNullBytes_ + numFields * kFieldWidth;
 
   for (auto i = 0; i < numFields; ++i) {
-    if (!childIsFixedWidth_[i] && !children_[i].isNullAt(childIndex)) {
+    if (children_[i].isRawHugeint_) {
+      size += kHugeintSize;
+    } else if (!childIsFixedWidth_[i] && !children_[i].isNullAt(childIndex)) {
       size += alignBytes(children_[i].variableWidthRowSize(childIndex));
     }
   }
@@ -409,9 +423,12 @@ int32_t UnsafeRowFast::serializeRow(vector_size_t index, char* buffer) const {
     auto& child = children_[i];
 
     // Write null bit.
-    if (child.isNullAt(childIndex)) {
+    const auto isNull = child.isNullAt(childIndex);
+    if (isNull) {
       bits::setBit(buffer, i, true);
-      continue;
+      if (!child.isRawHugeint_) {
+        continue;
+      }
     }
 
     // Write value.
@@ -419,8 +436,9 @@ int32_t UnsafeRowFast::serializeRow(vector_size_t index, char* buffer) const {
       child.serializeFixedWidth(
           childIndex, buffer + rowNullBytes_ + i * kFieldWidth);
     } else {
-      auto size = child.serializeVariableWidth(
-          childIndex, buffer + variableWidthOffset);
+      auto size = isNull ? kHugeintSize
+                         : child.serializeVariableWidth(
+                               childIndex, buffer + variableWidthOffset);
       // Write size and offset.
       uint64_t sizeAndOffset = variableWidthOffset << 32 | size;
       reinterpret_cast<uint64_t*>(buffer + rowNullBytes_)[i] = sizeAndOffset;
@@ -619,15 +637,21 @@ inline void readString(
 }
 
 // Reads the offset to start and length from buffer, set rawValue[index].
-void readLongDecimal(
+void readHugeint(
     const char* buffer,
     const char* start,
     int128_t* rawValue,
-    vector_size_t index) {
+    vector_size_t index,
+    bool rawHugeint) {
   const auto* sizeAndOffset = readInt32Ptr(buffer);
   auto length = sizeAndOffset[0];
   const uint8_t* bytesValue =
       reinterpret_cast<const uint8_t*>(start + sizeAndOffset[1]);
+  if (rawHugeint) {
+    VELOX_USER_CHECK_EQ(length, kHugeintSize, "Invalid HUGEINT UnsafeRow size");
+    memcpy(&rawValue[index], bytesValue, kHugeintSize);
+    return;
+  }
   int128_t bigEndianValue = static_cast<int8_t>(bytesValue[0]) >= 0 ? 0 : -1;
   memcpy(
       reinterpret_cast<char*>(&bigEndianValue) + sizeof(int128_t) - length,
@@ -679,7 +703,7 @@ VectorPtr deserializeStrings(
   return flatVector;
 }
 
-VectorPtr deserializeLongDecimal(
+VectorPtr deserializeHugeints(
     const TypePtr& type,
     const std::vector<char*>& data,
     const BufferPtr& nulls,
@@ -689,6 +713,7 @@ VectorPtr deserializeLongDecimal(
   auto flatVector =
       BaseVector::create<FlatVector<int128_t>>(type, numRows, pool);
   auto rawValues = flatVector->mutableRawValues();
+  const auto rawHugeint = !type->isLongDecimal();
 
   auto* rawNulls = nulls->as<uint64_t>();
 
@@ -696,7 +721,7 @@ VectorPtr deserializeLongDecimal(
     if (bits::isBitNull(rawNulls, i)) {
       flatVector->setNull(i, true);
     } else {
-      readLongDecimal(data[i] + offsets[i], data[i], rawValues, i);
+      readHugeint(data[i] + offsets[i], data[i], rawValues, i, rawHugeint);
     }
     offsets[i] += kFieldWidth;
   }
@@ -716,7 +741,7 @@ VectorPtr deserializeUnknownArrays(
   return BaseVector::createNullConstant(UNKNOWN(), total, pool);
 }
 
-VectorPtr deserializeLongDecimalArrays(
+VectorPtr deserializeHugeintArrays(
     const TypePtr& type,
     const std::vector<char*>& data,
     const BufferPtr& sizes,
@@ -730,6 +755,7 @@ VectorPtr deserializeLongDecimalArrays(
 
   auto flatVector = BaseVector::create<FlatVector<int128_t>>(type, total, pool);
   auto rawValues = flatVector->mutableRawValues();
+  const auto rawHugeint = !type->isLongDecimal();
 
   vector_size_t index = 0;
   for (auto i = 0; i < numRows; ++i) {
@@ -746,11 +772,12 @@ VectorPtr deserializeLongDecimalArrays(
         if (bits::isBitSet(rawElementNulls, j)) {
           flatVector->setNull(index, true);
         } else {
-          readLongDecimal(
+          readHugeint(
               data[i] + arrayStartOffsets[i] + arrayDataOffsets[i],
               data[i] + arrayStartOffsets[i],
               rawValues,
-              index);
+              index,
+              rawHugeint);
         }
         arrayDataOffsets[i] += kFieldWidth;
       }
@@ -932,7 +959,7 @@ ArrayVectorPtr deserializeArrays(
   } else {
     switch (elementType->kind()) {
       case TypeKind::HUGEINT:
-        elements = deserializeLongDecimalArrays(
+        elements = deserializeHugeintArrays(
             elementType,
             data,
             arraySizes,
@@ -1024,7 +1051,7 @@ VectorPtr deserialize(
 
   switch (typeKind) {
     case TypeKind::HUGEINT:
-      return deserializeLongDecimal(type, data, nulls, offsets, pool);
+      return deserializeHugeints(type, data, nulls, offsets, pool);
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY:
       return deserializeStrings(type, data, nulls, offsets, pool);

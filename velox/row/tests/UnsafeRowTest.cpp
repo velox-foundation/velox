@@ -197,6 +197,80 @@ TEST_F(UnsafeRowTest, nullArrayValuesHaveCanonicalBytes) {
   testRoundTrip(data);
 }
 
+TEST_F(UnsafeRowTest, hugeintLayout) {
+  auto values = makeNullableFlatVector<int128_t>(
+      {0,
+       1,
+       -1,
+       int128_t{1} << 100,
+       std::numeric_limits<int128_t>::min(),
+       std::numeric_limits<int128_t>::max(),
+       std::nullopt});
+  auto data = makeRowVector({
+      values,
+      makeFlatVector<StringView>(7, [](auto) { return "after"; }),
+  });
+  UnsafeRowFast serializer(data);
+  for (vector_size_t i = 0; i < data->size(); ++i) {
+    SCOPED_TRACE(fmt::format("row={}", i));
+    ASSERT_EQ(serializer.rowSize(i), 48);
+    auto buffer = AlignedBuffer::allocate<char>(48, pool_.get(), 0);
+    ASSERT_EQ(serializer.serialize(i, buffer->asMutable<char>()), 48);
+    const auto* words = buffer->as<uint64_t>();
+    EXPECT_EQ(words[1], (uint64_t{24} << 32) | 16);
+    EXPECT_EQ(words[2], (uint64_t{40} << 32) | 5);
+    if (!values->isNullAt(i)) {
+      int128_t actual;
+      memcpy(&actual, buffer->as<char>() + 24, sizeof(actual));
+      EXPECT_EQ(actual, values->valueAt(i));
+    }
+  }
+  testRoundTrip(data);
+  auto arrays = makeArrayVector({0, 2, 2, 3, 4, 5, 6}, values);
+  auto maps = makeMapVector(
+      {0, 2, 2, 3, 4, 5, 6},
+      makeFlatVector<int32_t>({1, 2, 3, 4, 5, 6, 7}),
+      values);
+  testRoundTrip(makeRowVector({arrays, maps, makeRowVector({values})}));
+  auto rows = makeRowVector({BaseVector::wrapInDictionary(
+      nullptr, makeIndices({6, 0, 5}), 3, values)});
+  ASSERT_EQ(UnsafeRowFast::fixedRowSize(asRowType(rows->type())), 32);
+  testRoundTrip(rows);
+  testRoundTrip(makeRowVector({BaseVector::wrapInConstant(3, 0, values)}));
+}
+
+TEST_F(UnsafeRowTest, hugeintPayloadSize) {
+  auto data = makeRowVector({makeFlatVector<int128_t>({1})});
+  UnsafeRowFast serializer(data);
+  auto buffer = AlignedBuffer::allocate<char>(32, pool_.get(), 0);
+  ASSERT_EQ(serializer.serialize(0, buffer->asMutable<char>()), 32);
+  for (const uint64_t size : {0, 15, 17}) {
+    buffer->asMutable<uint64_t>()[1] = (uint64_t{16} << 32) | size;
+    VELOX_ASSERT_THROW(
+        UnsafeRowFast::deserialize(
+            {buffer->asMutable<char>()}, asRowType(data->type()), pool_.get()),
+        "Invalid HUGEINT UnsafeRow size");
+  }
+}
+
+TEST_F(UnsafeRowTest, longDecimalLayout) {
+  auto data =
+      makeRowVector({makeFlatVector<int128_t>({128, -129}, DECIMAL(38, 0))});
+  UnsafeRowFast serializer(data);
+  const std::vector<std::vector<uint8_t>> expected{{0x00, 0x80}, {0xff, 0x7f}};
+  for (vector_size_t i = 0; i < data->size(); ++i) {
+    auto buffer = AlignedBuffer::allocate<char>(24, pool_.get(), 0);
+    ASSERT_EQ(serializer.rowSize(i), 24);
+    ASSERT_EQ(serializer.serialize(i, buffer->asMutable<char>()), 24);
+    EXPECT_EQ(buffer->as<uint64_t>()[1], (uint64_t{16} << 32) | 2);
+    EXPECT_EQ(
+        std::vector<uint8_t>(
+            buffer->as<uint8_t>() + 16, buffer->as<uint8_t>() + 18),
+        expected[i]);
+  }
+  testRoundTrip(data);
+}
+
 TEST_F(UnsafeRowTest, fuzz) {
   auto rowType = ROW({
       BOOLEAN(),

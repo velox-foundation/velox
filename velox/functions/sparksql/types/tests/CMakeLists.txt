@@ -20,6 +20,7 @@ target_link_libraries(
   velox_spark_types_test
   velox_spark_types
   velox_spark_type_registration
+  velox_row_fast
   velox_functions_test_lib
   velox_vector_test_lib
   velox_expression
@@ -36,6 +37,8 @@ target_link_libraries(
   velox_spark_types_registration_test
   velox_spark_types
   velox_spark_type_registration
+  velox_row_fast
+  velox_vector_test_lib
   GTest::gtest
   GTest::gtest_main
 )

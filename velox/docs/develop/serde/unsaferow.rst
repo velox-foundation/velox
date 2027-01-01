@@ -24,7 +24,7 @@ fixed-width columns that fit within 8 bytes(booleans, integers, floating point n
 are stored directly.
 
 Values of the variable-width columns (strings, arrays, maps)
-and fixed-width columns that are wider than 8 bytes (long decimals) are split between
+and fixed-width columns that are wider than 8 bytes (long decimals and INTERVAL) are split between
 fixed-width and variable-width sections. 8 bytes of the fixed-width section
 store the size and location of the value in the variable-width section.
 
@@ -73,6 +73,27 @@ bytes for the value.
 Long decimals are stored as binary, the content is serialized java BigInteger
 which has function ``toByteArray`` to serialize and constructor ``BigInteger(byte[] var)`` to deserialize.
 
+Calendar Intervals
+------------------
+
+Spark's ``INTERVAL`` (CalendarInterval) uses a 16-byte payload in the
+variable-width section. The payload contains months as a signed 32-bit integer
+at offset 0, days as a signed 32-bit integer at offset 4, and microseconds as a
+signed 64-bit integer at offset 8. These integers are little endian, matching
+the packed non-decimal HUGEINT representation in Velox.
+
+An INTERVAL row field always reserves 16 payload bytes, including when null.
+Its 8-byte field slot stores the payload's row-relative offset in the upper
+32 bits and the size, 16, in the lower 32 bits. A null value also has its null
+bit set. Retaining the payload offset and reserved space allows Spark's
+``UnsafeRow.setInterval()`` to replace an initially null value in place without
+overwriting the next field. This also applies to INTERVAL fields of non-null
+nested structs, including structs inside arrays and maps.
+
+Direct INTERVAL array elements and map keys or values use an 8-byte
+size-and-offset slot and a 16-byte payload for each non-null value. Null
+elements only set their null bit and do not reserve payload storage.
+
 Examples
 --------
 
@@ -80,6 +101,10 @@ A row with two columns, INTEGER and BIGINT, has fixed serialized size of 24
 bytes. 8 bytes for null flags. 8 bytes for the value of the first column.
 8 bytes for the value of the second column. Note that we use at least 8 bytes
 for any value, including BOOLEAN and TINYINT.
+
+A row with a single INTERVAL has a fixed serialized size of 32 bytes, even
+when the interval is null: 8 bytes for null flags, 8 bytes for the field slot,
+and 16 bytes for the payload. Its field slot is ``(16 << 32) | 16``.
 
 A row with a single ARRAY of BIGINT has variable serialized size. An array
 of 10 elements [0, 11, 22, 33, 44, 55, 66, 77, 88, 99] uses 112 bytes.

@@ -31,12 +31,12 @@ class UnsafeRowFast {
       const folly::Range<const vector_size_t*>& rows,
       vector_size_t** sizes) const;
 
-  /// Returns row size if all fields are fixed width. Return std::nullopt if
-  /// there are variable-width fields.
+  /// Returns serialized row size if it is independent of field values and
+  /// nullness. Returns std::nullopt otherwise.
   static std::optional<int32_t> fixedRowSize(const RowTypePtr& rowType);
 
-  /// Returns serialized size of the row at specified index. Use only if
-  /// 'fixedRowSize' returned std::nullopt.
+  /// Returns serialized size of the row at specified index. Prefer
+  /// 'fixedRowSize' when it is available.
   int32_t rowSize(vector_size_t index) const;
 
   /// Serializes row at specified index into 'buffer'.
@@ -120,6 +120,8 @@ class UnsafeRowFast {
 
   const TypeKind typeKind_;
   DecodedVector decoded_;
+
+  bool isRawHugeint_{false};
 
   /// True if values of 'typeKind_' have fixed width.
   bool fixedWidthTypeKind_{false};
