@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <folly/container/F14Set.h>
 #include <algorithm>
 #include <limits>
 #include <memory>
@@ -875,6 +876,7 @@ BigintValuesUsingHashTable::BigintValuesUsingHashTable(
     hashTable_[sizeMask_ + 1 + i] = hashTable_[sizeMask_];
   }
   std::sort(values_.begin(), values_.end());
+  values_.erase(std::unique(values_.begin(), values_.end()), values_.end());
 }
 
 bool BigintValuesUsingHashTable::testInt64Range(
@@ -1081,14 +1083,6 @@ std::unique_ptr<Filter> createBigintValuesFilter(
     }
     return notNullOrTrue(nullAllowed);
   }
-  if (values.size() == 1) {
-    if (negated) {
-      return std::make_unique<NegatedBigintRange>(
-          values.front(), values.front(), nullAllowed);
-    }
-    return std::make_unique<BigintRange>(
-        values.front(), values.front(), nullAllowed);
-  }
   int64_t min = values[0];
   int64_t max = values[0];
   for (int i = 1; i < values.size(); ++i) {
@@ -1098,6 +1092,12 @@ std::unique_ptr<Filter> createBigintValuesFilter(
       min = values[i];
     }
   }
+  if (min == max) {
+    if (negated) {
+      return std::make_unique<NegatedBigintRange>(min, max, nullAllowed);
+    }
+    return std::make_unique<BigintRange>(min, max, nullAllowed);
+  }
   // If bitmap would have more than 4 words per set bit, we prefer a
   // hash table. If bitmap fits in under 32 words, we use bitmap anyhow.
   int64_t range;
@@ -1105,10 +1105,16 @@ std::unique_ptr<Filter> createBigintValuesFilter(
   if (LIKELY(!overflow)) {
     // all accepted/rejected values form one contiguous block
     if (static_cast<uint64_t>(range) + 1 == values.size()) {
-      if (negated) {
-        return std::make_unique<NegatedBigintRange>(min, max, nullAllowed);
+      const bool allDistinct = std::is_sorted(values.begin(), values.end())
+          ? std::adjacent_find(values.begin(), values.end()) == values.end()
+          : folly::F14FastSet<int64_t>(values.begin(), values.end()).size() ==
+              values.size();
+      if (allDistinct) {
+        if (negated) {
+          return std::make_unique<NegatedBigintRange>(min, max, nullAllowed);
+        }
+        return std::make_unique<BigintRange>(min, max, nullAllowed);
       }
-      return std::make_unique<BigintRange>(min, max, nullAllowed);
     }
 
     if (range < 32 * 64 || range < values.size() * 4 * 64) {
@@ -2098,7 +2104,7 @@ std::unique_ptr<Filter> BigintValuesUsingHashTable::mergeWith(
 
         if (min <= max) {
           for (int64_t v : values_) {
-            if (range->testInt64(v)) {
+            if (v != kEmptyMarker && range->testInt64(v)) {
               valuesToKeep.emplace_back(v);
             }
           }
