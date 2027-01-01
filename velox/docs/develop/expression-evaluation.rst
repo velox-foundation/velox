@@ -419,8 +419,8 @@ Special forms support flat-no-nulls fast path in some cases, but not all.
 It is possible for some sub-expressions to take the fast path while others
 go through the regular path.
 
-Error Handling in AND, OR, TRY
-``````````````````````````````
+Error Handling in AND, OR, CASE, TRY
+````````````````````````````````````
 
 When evaluating AND expression, If some input generates an error for a row on
 which another input returns false, the error is suppressed.
@@ -431,12 +431,20 @@ which another input returns true, the error is suppressed.
 The error suppression logic in the AND and OR expressions is designed to deliver
 consistent results regardless of the order of the conjuncts.
 
+For simple CASE with a comparable result type, if its subject generates an
+error, the error is suppressed when every THEN clause and the ELSE clause
+produce the same value for that row; an omitted ELSE produces NULL. Two nulls
+are considered the same value. For example,
+``case 1 / 0 when 5 then c0 when 6 then c0 else c0 end`` returns ``c0``.
+Presto Java and Spark may raise these subject errors. Inside TRY, Presto Java
+may return null for these rows.
+
 TRY expression handles the exceptions by setting the result to null in the
-corresponding rows. Error handling in AND, OR and TRY expressions relies on all
-expressions and vector functions to properly support EvalCtx::throwOnError
-flag. When set to false, the expression and vector functions should not throw
-exceptions if a row’s data is invalid, but record the error by calling
-EvalCtx::setError(row, exception).
+corresponding rows. Error handling in AND, OR, CASE and TRY expressions relies
+on all expressions and vector functions to properly support
+EvalCtx::throwOnError flag. When set to false, the expression and vector
+functions should not throw exceptions if a row’s data is invalid, but record
+the error by calling EvalCtx::setError(row, exception).
 
 Adaptive Conjunct Reordering in AND and OR
 ``````````````````````````````````````````

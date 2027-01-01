@@ -2074,11 +2074,8 @@ TEST_P(ParameterizedExprTest, caseExprExceptionHandling) {
     EXPECT_TRUE(result->isNullAt(2));
   }
 
-  // Null propagation masks WHEN-value exceptions.
-  // All THEN/ELSE reference c0, subject is c0, WHEN value uses c0 → subset
-  // of THEN/ELSE fields → propagatesNulls_ is true.
-  // Rows where c0 is null are pre-deselected so always_throws_bigint is never
-  // called for them, and they return null cleanly.
+  // A null subject skips WHEN values. Both result branches also return null
+  // when c0 is null, so these rows can be pruned before evaluating any clause.
   //
   // c0 = {0, null, 2}.
   {
@@ -2125,6 +2122,100 @@ TEST_P(ParameterizedExprTest, caseExprExceptionHandling) {
     EXPECT_TRUE(result->isNullAt(0));
     EXPECT_TRUE(result->isNullAt(1));
   }
+}
+
+TEST_P(ParameterizedExprTest, caseConditionErrorsWithNullResults) {
+  const auto input = makeRowVector(
+      {makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt}),
+       makeFlatVector<int64_t>({1, 1})});
+  const auto expected =
+      BaseVector::createNullConstant(BIGINT(), input->size(), pool());
+  auto evaluateSimplified = [&](const std::string& expression) {
+    auto exprSet = compileExpression<exec::ExprSetSimplified>(
+        expression, asRowType(input->type()));
+    return evaluate(exprSet.get(), input);
+  };
+
+  // Use two WHEN clauses to exercise CaseExpr rather than lowering to IF.
+  for (
+      const auto* expression :
+      {"switch(1 / 0 > 0, c0)",
+       "case 1 when 1 / 0 then c0 when 2 then c0 else c0 end",
+       "if(coalesce(c0, 1) / 0 > 0, c0, c0)",
+       "if(c1 / 0 > 0, c0 + c1, c0 + c1)",
+       "case 1 when coalesce(c0, 1) / 0 then c0 when 2 then c0 else c0 end",
+       "case c1 when c1 / 0 then c0 + c1 when 2 then c0 * c1 else c0 - c1 end"}) {
+    SCOPED_TRACE(expression);
+    VELOX_ASSERT_USER_THROW(evaluate(expression, input), "division by zero");
+    VELOX_ASSERT_USER_THROW(evaluateSimplified(expression), "division by zero");
+    // Distinguish an error from a successful null result inside TRY.
+    const auto tryExpression = fmt::format("try(coalesce({}, 0))", expression);
+    assertEqualVectors(expected, evaluate(tryExpression, input));
+    assertEqualVectors(expected, evaluateSimplified(tryExpression));
+  }
+}
+
+TEST_P(ParameterizedExprTest, caseNullSubject) {
+  const auto input = makeRowVector(
+      {makeNullableFlatVector<int64_t>({std::nullopt, 1, 2, 3}),
+       makeFlatVector<int64_t>({10, 10, 10, 10})});
+  const auto check = [&](const std::string& expression,
+                         const VectorPtr& expected) {
+    SCOPED_TRACE(expression);
+    assertEqualVectors(expected, evaluate(expression, input));
+    auto simplified = compileExpression<exec::ExprSetSimplified>(
+        expression, asRowType(input->type()));
+    assertEqualVectors(expected, evaluate(simplified.get(), input));
+  };
+
+  // The first WHEN value divides by zero for a null subject. That row must
+  // skip both WHEN clauses even when the result fields differ from the subject.
+  check(
+      "case c0 when coalesce(c0, 1) / coalesce(c0, 0) "
+      "then c0 + c1 when 2 then c0 * c1 else c0 - c1 end",
+      makeNullableFlatVector<int64_t>({std::nullopt, 11, 20, -7}));
+  check(
+      "case c0 when coalesce(c0, 1) / coalesce(c0, 0) "
+      "then 11 when 2 then 33 else 22 end",
+      makeFlatVector<int64_t>({22, 11, 33, 22}));
+}
+
+TEST_P(ParameterizedExprTest, caseSubjectErrorWithEqualResults) {
+  const auto input = makeRowVector(
+      {makeNullableFlatVector<int64_t>({0, 1, -2, std::nullopt, 7, -9}),
+       makeNullableFlatVector<int64_t>({0, 0, 0, std::nullopt, 2, 5})});
+  auto evaluateSimplified = [&](const std::string& expression) {
+    auto exprSet = compileExpression<exec::ExprSetSimplified>(
+        expression, asRowType(input->type()));
+    return evaluate(exprSet.get(), input);
+  };
+
+  const auto check = [&](const std::string& expression,
+                         const VectorPtr& expected) {
+    SCOPED_TRACE(expression);
+    assertEqualVectors(expected, evaluate(expression, input));
+    assertEqualVectors(expected, evaluateSimplified(expression));
+  };
+
+  const auto equalResults =
+      "case coalesce(c0, 1) / 0 when 5 then c0 when 6 then c0 else c0 end";
+  check(equalResults, input->childAt(0));
+  check(fmt::format("try({})", equalResults), input->childAt(0));
+  check(
+      "case 1 / 0 when 5 then cast(null as bigint) "
+      "when 6 then cast(null as bigint) end",
+      BaseVector::createNullConstant(BIGINT(), input->size(), pool()));
+
+  const auto differentResults =
+      "case 10 / c1 when 5 then c0 when 2 then abs(c0) else c0 end";
+  VELOX_ASSERT_USER_THROW(
+      evaluate(differentResults, input), "division by zero");
+  VELOX_ASSERT_USER_THROW(
+      evaluateSimplified(differentResults), "division by zero");
+  check(
+      fmt::format("try({})", differentResults),
+      makeNullableFlatVector<int64_t>(
+          {0, 1, std::nullopt, std::nullopt, 7, 9}));
 }
 
 TEST_P(ParameterizedExprTest, switchExprWithNull) {
@@ -4704,11 +4795,13 @@ TEST_P(ParameterizedExprTest, cseOverLazyDictionary) {
       makeFlatVector<int64_t>({1, 2, 10, 11, 12}),
   });
 
-  // if (c1 > 10, c0 + c1, c0 - c1) is a null-propagating conditional CSE.
+  const std::string conditional = "if (c1 > c0, c0 + c1, c0 - c1)";
+  EXPECT_TRUE(
+      propagatesNulls(parseExpression(conditional, asRowType(input->type()))));
+
   auto result = evaluate(
-      "if (c2 > 10::bigint, "
-      "   if (c1 > 10, c0 + c1, c0 - c1) + c2, "
-      "   if (c1 > 10, c0 + c1, c0 - c1) - c2)",
+      fmt::format(
+          "if (c2 > 10::bigint, {} + c2, {} - c2)", conditional, conditional),
       input);
 
   auto expected = makeFlatVector<int64_t>({21, 19, -10, 12, 14});
@@ -4940,22 +5033,25 @@ TEST_P(ParameterizedExprTest, peelingWithSmallerConstantInput) {
   assertEqualVectors(c1, result);
 }
 
-TEST_P(ParameterizedExprTest, ifWithLazyNulls) {
-  // Makes a null-propagating switch. Evaluates it so that null propagation
-  // masks out errors.
+TEST_P(ParameterizedExprTest, caseConditionErrorsWithLazyNulls) {
+  // WHEN errors must be reported for flat and lazy inputs, even when the
+  // result branches propagate nulls from another field.
   constexpr int32_t kSize = 100;
   const char* kExpr =
-      "CASE WHEN 10 % (c0 - 2) < 0 then c0 + c1 when 10 % (c0 - 4) = 3 then c0 + c1 * 2 else c0 + c1 end";
+      "CASE WHEN 10 % (c0 - 2) < 0 then c0 + c1 "
+      "when 10 % (c0 - 4) = 3 then c0 + c1 * 2 "
+      "else c0 + c1 end";
   auto c0 = makeFlatVector<int64_t>(kSize, [](auto row) { return row % 10; });
   auto c1 = makeFlatVector<int64_t>(
       kSize,
       [](auto row) { return row; },
       [](auto row) { return row % 10 == 2 || row % 10 == 4; });
 
-  auto result = evaluate(kExpr, makeRowVector({c0, c1}));
-  auto resultFromLazy =
-      evaluate(kExpr, makeRowVector({c0, wrapInLazyDictionary(c1)}));
-  assertEqualVectors(result, resultFromLazy);
+  VELOX_ASSERT_THROW(
+      evaluate(kExpr, makeRowVector({c0, c1})), "Cannot divide by 0");
+  VELOX_ASSERT_THROW(
+      evaluate(kExpr, makeRowVector({c0, wrapInLazyDictionary(c1)})),
+      "Cannot divide by 0");
 }
 
 template <typename T>
