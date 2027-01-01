@@ -28,9 +28,11 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <fmt/format.h>
 #include <folly/Random.h>
+#include <folly/ScopeGuard.h>
 #include <folly/String.h>
 #include <folly/Unicode.h>
 #include <folly/lang/Bits.h>
+#include <glog/logging.h>
 
 #include "velox/common/Casts.h"
 #include "velox/common/base/Exceptions.h"
@@ -804,29 +806,6 @@ std::vector<int32_t> keyTimestampPrecisions(
   return precisions;
 }
 
-// Returns the sink that writes the new file 'path'. Adds its writes to
-// 'ioStats', unless null, and to 'fileSystemStats'.
-std::unique_ptr<dwio::common::FileSink> createFileSink(
-    const std::string& path,
-    const PaimonConfig& config,
-    memory::MemoryPool* pool,
-    io::IoStatistics* ioStats,
-    IoStats* fileSystemStats) {
-  return dwio::common::FileSink::create(
-      path,
-      {
-          // TODO: Revisit whether the sink should buffer the writes.
-          .bufferWrite = false,
-          .connectorProperties = config.config(),
-          .fileCreateConfig = "",
-          .pool = pool,
-          .metricLogger = dwio::common::MetricsLog::voidLog(),
-          .stats = ioStats,
-          .fileSystemStats = fileSystemStats,
-          .storageParameters = {},
-      });
-}
-
 } // namespace
 
 // Collects what the metadata of a data file of a primary-key table holds about
@@ -1201,6 +1180,76 @@ DataSink::Stats PaimonDataSink::stats() const {
   return stats;
 }
 
+std::vector<std::string> PaimonDataSink::close() {
+  SCOPE_FAIL {
+    // The table writer does not abort a sink that it failed to close.
+    for (size_t i = 0; i < writers_.size(); ++i) {
+      const auto& writer = writers_[i];
+      if (writer == nullptr ||
+          writer->state() == dwio::common::Writer::State::kClosed) {
+        continue;
+      }
+      memory::NonReclaimableSectionGuard nonReclaimableGuard(
+          writerInfo_[i]->nonReclaimableSectionHolder.get());
+      try {
+        writer->abort();
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "Failed to abort Paimon writer: " << e.what();
+      }
+    }
+    deleteFiles();
+  };
+  auto messages = FileDataSink::close();
+  // The commit of the write takes over the files.
+  filePaths_.clear();
+  return messages;
+}
+
+void PaimonDataSink::abort() {
+  // Deletes the files even if a writer fails to abort.
+  SCOPE_EXIT {
+    deleteFiles();
+  };
+  FileDataSink::abort();
+}
+
+void PaimonDataSink::deleteFiles() {
+  for (const auto& path : filePaths_) {
+    try {
+      const auto fileSystem =
+          filesystems::getFileSystem(path, paimonConfig_->config());
+      // A compaction may have deleted a file that an earlier one wrote.
+      if (fileSystem->exists(path)) {
+        deleteQuietly(path, *fileSystem);
+      }
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "Failed to look up Paimon file " << path << ": "
+                   << e.what();
+    }
+  }
+  filePaths_.clear();
+}
+
+std::unique_ptr<dwio::common::FileSink> PaimonDataSink::createFileSink(
+    std::string path,
+    memory::MemoryPool* pool,
+    io::IoStatistics* ioStats) {
+  const auto& filePath = filePaths_.emplace_back(std::move(path));
+  return dwio::common::FileSink::create(
+      filePath,
+      {
+          // TODO: Revisit whether the sink should buffer the writes.
+          .bufferWrite = false,
+          .connectorProperties = paimonConfig_->config(),
+          .fileCreateConfig = "",
+          .pool = pool,
+          .metricLogger = dwio::common::MetricsLog::voidLog(),
+          .stats = ioStats,
+          .fileSystemStats = fileSystemStats_.get(),
+          .storageParameters = {},
+      });
+}
+
 PaimonCommitMessage::DataFile PaimonDataSink::makeDataFile(
     const std::string& fileName,
     uint64_t fileSize,
@@ -1450,10 +1499,8 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
   auto writer = writerFactory_->createWriter(
       createFileSink(
           bucketFilePath(info->writerParameters.targetDirectory(), fileName),
-          *paimonConfig_,
           info->sinkPool.get(),
-          ioStats_[writerIndex].get(),
-          fileSystemStats_.get()),
+          ioStats_[writerIndex].get()),
       options);
   return std::make_unique<FileMetaWriter>(
       std::move(writer),
@@ -1503,10 +1550,8 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createChangelogFileWriter(
   auto fileWriter = writerFactory_->createWriter(
       createFileSink(
           bucketFilePath(info.writerParameters.targetDirectory(), fileName),
-          *paimonConfig_,
           info.sinkPool.get(),
-          writer.changelogIoStats.get(),
-          fileSystemStats_.get()),
+          writer.changelogIoStats.get()),
       options);
   return std::make_unique<FileMetaWriter>(
       std::move(fileWriter),
@@ -1551,10 +1596,8 @@ std::string PaimonDataSink::writeIndexFile(
   // of the data file from them after the writer closes the file.
   auto sink = createFileSink(
       bucketFilePath(info->writerParameters.targetDirectory(), indexFileName),
-      *paimonConfig_,
       info->sinkPool.get(),
-      /*ioStats=*/nullptr,
-      fileSystemStats_.get());
+      /*ioStats=*/nullptr);
   dwio::common::DataBuffer<char> buffer(*info->sinkPool);
   buffer.append(0, bytes.data(), bytes.size());
   sink->write(std::move(buffer));

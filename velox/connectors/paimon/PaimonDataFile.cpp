@@ -15,8 +15,6 @@
  */
 #include "velox/connectors/paimon/PaimonDataFile.h"
 
-#include <vector>
-
 #include <fmt/format.h>
 #include <glog/logging.h>
 
@@ -66,6 +64,16 @@ PaimonDataFile toPaimonDataFile(
   return dataFile;
 }
 
+void deleteQuietly(
+    const std::string& path,
+    filesystems::FileSystem& fileSystem) {
+  try {
+    fileSystem.remove(path);
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "Failed to delete Paimon file " << path << ": " << e.what();
+  }
+}
+
 void deleteDataFile(
     const std::string& path,
     const PaimonCommitMessage::DataFile& file,
@@ -73,17 +81,9 @@ void deleteDataFile(
   // The directory of 'path' with the slash after it, or an empty string if
   // 'path' has no slash.
   const auto directory = path.substr(0, path.rfind('/') + 1);
-  std::vector<std::string> paths{path};
+  deleteQuietly(path, fileSystem);
   for (const auto& extraFile : file.extraFiles) {
-    paths.emplace_back(directory + extraFile);
-  }
-  for (const auto& filePath : paths) {
-    try {
-      fileSystem.remove(filePath);
-    } catch (const std::exception& e) {
-      LOG(WARNING) << "Failed to delete Paimon data file " << filePath << ": "
-                   << e.what();
-    }
+    deleteQuietly(directory + extraFile, fileSystem);
   }
 }
 

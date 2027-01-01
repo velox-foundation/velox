@@ -44,11 +44,17 @@ PaimonDataFile toPaimonDataFile(
     const PaimonCommitMessage::DataFile& file,
     std::string path);
 
+/// Deletes the file 'path' of 'fileSystem', which no commit lists. Logs a
+/// failure, as Paimon Java's FileIO.deleteQuietly() does: such a file is only
+/// an orphan.
+void deleteQuietly(
+    const std::string& path,
+    filesystems::FileSystem& fileSystem);
+
 /// Deletes 'file', a data file at 'path' that no commit lists, and its extra
-/// files, which are next to it. 'fileSystem' is the file system of 'path'.
-/// Deletes one file at a time, as file systems have no batch delete. Logs
-/// failures, as Paimon Java's FileIO.deleteQuietly() does: such a file is only
-/// an orphan. Paimon Java 1.4.1 leaves the extra files behind as orphans, and
+/// files, which are next to it, with deleteQuietly(). 'fileSystem' is the file
+/// system of 'path'. Deletes one file at a time, as file systems have no batch
+/// delete. Paimon Java 1.4.1 leaves the extra files behind as orphans, and
 /// newer versions delete them too.
 void deleteDataFile(
     const std::string& path,

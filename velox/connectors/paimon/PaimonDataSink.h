@@ -121,6 +121,14 @@ class PaimonDataSink : public hive::FileDataSink {
   /// Counts the changelog files and their bytes with the data files.
   Stats stats() const override;
 
+  /// Closes the writers and returns the commit messages of the write. Deletes
+  /// the files of the write if it fails.
+  std::vector<std::string> close() override;
+
+  /// Aborts the writers and deletes the files of the write, as Paimon Java's
+  /// writers do. Files that fail to delete stay as orphans.
+  void abort() override;
+
  protected:
   // Returns a commit message for each writer that wrote files.
   std::vector<std::string> commitMessage() const override;
@@ -241,6 +249,16 @@ class PaimonDataSink : public hive::FileDataSink {
     std::vector<PaimonCommitMessage::DataFile> changelogFiles;
   };
 
+  // Returns the sink that writes the new file 'path', which abort() deletes.
+  // Adds its writes to 'ioStats', unless null, and to 'fileSystemStats_'.
+  std::unique_ptr<dwio::common::FileSink> createFileSink(
+      std::string path,
+      memory::MemoryPool* pool,
+      io::IoStatistics* ioStats);
+
+  // Deletes the files 'filePaths_'. Logs failures.
+  void deleteFiles();
+
   // Fails as Paimon Java does if the existing files of the bucket of writer
   // 'id' were written with 'restoredBuckets' buckets, which are not the
   // buckets of the table.
@@ -327,6 +345,11 @@ class PaimonDataSink : public hive::FileDataSink {
   // Writers in the order of 'writers_'. ensureWriter() adds a writer here
   // before the base class creates its file writer.
   std::vector<BucketWriter> bucketWriters_;
+
+  // Paths of all files that the sink created: data, changelog and index files,
+  // including those that compactions deleted since. Empty once close() returns
+  // the commit messages, which list the files.
+  std::vector<std::string> filePaths_;
 };
 
 } // namespace facebook::velox::connector::paimon
