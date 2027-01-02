@@ -1916,7 +1916,10 @@ class ParquetRowReader::Impl {
   }
 
   void resetFilterCaches() {
-    columnReader_->resetFilterCaches();
+    // An empty file has no column reader when a dynamic filter arrives.
+    if (columnReader_) {
+      columnReader_->resetFilterCaches();
+    }
   }
 
   bool isRowGroupBuffered(int32_t rowGroupIndex) const {

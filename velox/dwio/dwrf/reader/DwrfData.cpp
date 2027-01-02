@@ -165,7 +165,7 @@ void DwrfData::filterRowGroups(
   }
 
   ensureRowGroupIndex();
-  auto* filter = scanSpec.filter();
+  auto* filter = scanSpec.filterForMetadata();
   auto* dwrfContext = reinterpret_cast<const StatsContext*>(&writerContext);
   result.totalCount = std::max(result.totalCount, index_->entry_size());
   const auto nwords = bits::nwords(result.totalCount);

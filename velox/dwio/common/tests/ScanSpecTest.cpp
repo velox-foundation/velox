@@ -408,6 +408,38 @@ TEST_F(ScanSpecTest, testFiltersIsNullWithInconsistentStatistics) {
   EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{100, true}));
 }
 
+TEST_F(ScanSpecTest, advisoryBloomBypassPreservesMetadataFilter) {
+  ScanSpec scanSpec("<root>");
+  auto* key = scanSpec.addField("key", 0);
+  auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  bloom->insert(0);
+  key->setFilter(bloom);
+
+  dwio::common::IntegerColumnStatistics allNull(
+      /*valueCount=*/0,
+      /*hasNull=*/true,
+      /*rawSize=*/std::nullopt,
+      /*size=*/std::nullopt,
+      /*min=*/std::nullopt,
+      /*max=*/std::nullopt,
+      /*sum=*/std::nullopt);
+
+  ASSERT_TRUE(scanSpec.hasFilter());
+  key->setAdvisoryBloomBypassed(true);
+  scanSpec.resetCachedValues(true);
+  EXPECT_FALSE(scanSpec.hasFilter());
+  EXPECT_EQ(key->filter(), nullptr);
+  EXPECT_EQ(key->filterForMetadata(), bloom.get());
+  EXPECT_FALSE(testFilter(key->filterForMetadata(), &allNull, 2, BIGINT()));
+
+  auto required = std::make_shared<BigintRange>(0, 0, false);
+  key->setFilter(required);
+  scanSpec.resetCachedValues(true);
+  EXPECT_TRUE(scanSpec.hasFilter());
+  EXPECT_EQ(key->filter(), required.get());
+  EXPECT_EQ(key->filterForMetadata(), required.get());
+}
+
 // A child added after a snapshot was taken appears at the end of the next one.
 TEST_F(ScanSpecTest, stableChildrenAfterAddingChild) {
   ScanSpec scanSpec("<root>");

@@ -17,6 +17,7 @@
 #include "velox/connectors/common/FileDataSource.h"
 
 #include <fmt/ranges.h>
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 
@@ -499,7 +500,9 @@ std::optional<RowVectorPtr> FileDataSource::next(
   if (scanBatchCallback_) {
     lastReadStart_ = splitReader_->nextRowNumber();
   }
-  const auto rowsScanned = splitReader_->next(size, output_);
+  const auto rowsScanned = advisoryBloomFilter_
+      ? nextWithBloomFilter(size)
+      : splitReader_->next(size, output_);
   completedRows_ += rowsScanned;
   if (rowsScanned == 0) {
     splitReader_->updateRuntimeStats(runtimeStats_);
@@ -563,12 +566,116 @@ std::optional<RowVectorPtr> FileDataSource::next(
 void FileDataSource::addDynamicFilter(
     column_index_t outputChannel,
     const std::shared_ptr<common::Filter>& filter) {
+  if (advisoryBloomFilter_ && advisoryBloomFilter_->channel == outputChannel) {
+    resetBloomPolicy();
+    advisoryBloomFilter_.reset();
+  }
   auto& fieldSpec = fileScanState_->scanSpec->getChildByChannel(outputChannel);
   fieldSpec.setFilter(filter);
   fileScanState_->scanSpec->resetCachedValues(true);
   if (splitReader_) {
     splitReader_->resetFilterCaches();
   }
+}
+
+void FileDataSource::addAdvisoryDynamicFilter(
+    column_index_t outputChannel,
+    const common::FilterPtr& filter,
+    uint64_t minRows,
+    uint32_t passPercent) {
+  if (advisoryBloomFilter_ && advisoryBloomFilter_->channel != outputChannel) {
+    resetBloomPolicy();
+    advisoryBloomFilter_.reset();
+    advisoryBloomConflict_ = true;
+  }
+
+  auto& field = fileScanState_->scanSpec->getChildByChannel(outputChannel);
+  const auto* previousFilter = field.filterForMetadata();
+  const bool replacesUnrelatedFilter = previousFilter &&
+      previousFilter != filter.get() &&
+      (!advisoryBloomFilter_ ||
+       previousFilter != advisoryBloomFilter_->filter.get());
+
+  // Use the connector's ordinary delivery path for both eligible and
+  // ineligible bindings. Only the exact filter installed there may adapt.
+  addDynamicFilter(outputChannel, filter);
+
+  const auto& name = field.fieldName();
+  const auto* bloom =
+      dynamic_cast<const common::BigintValuesUsingBloomFilter*>(field.filter());
+  if (advisoryBloomConflict_ || replacesUnrelatedFilter || !bloom ||
+      bloom != filter.get() || bloom->hasExactFilter() || !minRows ||
+      !passPercent || passPercent > 100 || !field.projectOut() ||
+      field.hasTransform() ||
+      field.columnType() != common::ScanSpec::ColumnType::kRegular ||
+      columnPostProcessors_[outputChannel] ||
+      extractionColumns_.contains(outputChannel) ||
+      remainingFilterColumns_.contains(name) ||
+      std::any_of(
+          fileScanState_->filters.begin(),
+          fileScanState_->filters.end(),
+          [&](const auto& entry) { return entry.first.baseName() == name; })) {
+    return;
+  }
+  advisoryBloomFilter_ =
+      AdvisoryBloomFilter{outputChannel, filter, minRows, passPercent};
+}
+
+void FileDataSource::resetBloomPolicy() {
+  if (!bloomPolicy_) {
+    return;
+  }
+  auto& spec = *fileScanState_->scanSpec;
+  auto& field = spec.getChildByChannel(advisoryBloomFilter_->channel);
+  if (field.advisoryBloomBypassed()) {
+    field.setAdvisoryBloomBypassed(false);
+    spec.resetCachedValues(true);
+    splitReader_->resetFilterCaches();
+  }
+  bloomPolicy_.reset();
+}
+
+uint64_t FileDataSource::nextWithBloomFilter(uint64_t size) {
+  const auto& binding = *advisoryBloomFilter_;
+  auto& spec = *fileScanState_->scanSpec;
+  auto& field = spec.getChildByChannel(binding.channel);
+  if (!bloomPolicy_) {
+    if (randomSkip_ || !splitReader_->supportsAdvisoryBloomFilter() ||
+        field.filter() != binding.filter.get() || !field.readFromFile() ||
+        field.deltaUpdate() || field.valueHook() ||
+        field.numMetadataFilters()) {
+      return splitReader_->next(size, output_);
+    }
+    bloomPolicy_.emplace(binding.minRows, binding.passPercent);
+  }
+
+  using Decision = BloomFilterBypassPolicy::Decision;
+  if (bloomPolicy_->decision() == Decision::kKeep) {
+    return splitReader_->next(size, output_);
+  }
+  if (bloomPolicy_->decision() == Decision::kBypass) {
+    if (!field.advisoryBloomBypassed()) {
+      field.setAdvisoryBloomBypassed(true);
+      spec.resetCachedValues(true);
+      splitReader_->resetFilterCaches();
+    }
+    const auto rows = splitReader_->next(size, output_);
+    bloomRowsBypassed_ += rows;
+    return rows;
+  }
+
+  // Selectivity follows the field across splits, including moveAdaptationFrom.
+  // Count only rows reaching this filter during this call.
+  const auto& stats = field.selectivity();
+  const auto beforeIn = stats.numIn();
+  const auto beforeOut = stats.numOut();
+  const auto rows = splitReader_->next(size, output_);
+  const auto tested = stats.numIn() - beforeIn;
+  const auto accepted = stats.numOut() - beforeOut;
+  bloomRowsTested_ += tested;
+  bloomRowsAccepted_ += accepted;
+  bloomPolicy_->observe(tested, accepted);
+  return rows;
 }
 
 void FileDataSource::fireScanBatchCallback(core::ScanBatchEvent event) {
@@ -607,6 +714,13 @@ void FileDataSource::fireScanBatchCallback(core::ScanBatchEvent event) {
 std::unordered_map<std::string, RuntimeMetric>
 FileDataSource::getRuntimeStats() {
   auto res = runtimeStats_.toRuntimeMetricMap();
+  if (bloomRowsTested_) {
+    res.emplace("adaptiveBloomRowsTested", RuntimeMetric(bloomRowsTested_));
+    res.emplace("adaptiveBloomRowsAccepted", RuntimeMetric(bloomRowsAccepted_));
+  }
+  if (bloomRowsBypassed_) {
+    res.emplace("adaptiveBloomBypassedRows", RuntimeMetric(bloomRowsBypassed_));
+  }
   io::addIoStatsToRuntimeStats(*dataIoStats_, "", res);
   io::addIoStatsToRuntimeStats(*metadataIoStats_, kMetadataPrefix, res);
   res.insert(
@@ -700,6 +814,7 @@ vector_size_t FileDataSource::evaluateRemainingFilter(RowVectorPtr& rowVector) {
 }
 
 void FileDataSource::resetSplit() {
+  resetBloomPolicy();
   split_.reset();
   if (splitReader_) {
     splitReader_->resetSplit();

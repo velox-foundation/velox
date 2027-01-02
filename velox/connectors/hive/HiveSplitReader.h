@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <typeinfo>
+
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/hive/HivePartitionFunction.h"
 
@@ -64,6 +66,10 @@ class HiveSplitReader : public connector::FileSplitReader {
   }
 
  protected:
+  bool supportsAdvisoryBloomFilter() const override {
+    return typeid(*this) == typeid(HiveSplitReader) && bucketChannels_.empty();
+  }
+
   void configureBaseReaderOptions() override;
 
   void configureBaseRowReaderOptions(

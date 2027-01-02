@@ -1212,7 +1212,8 @@ std::unordered_set<column_index_t> Driver::canPushdownFilters(
 int Driver::pushdownFilters(
     Operator* filterSource,
     const std::vector<column_index_t>& channels,
-    const std::function<common::FilterPtr(column_index_t)>& makeFilter) {
+    const std::function<common::FilterPtr(column_index_t)>& makeFilter,
+    const common::FilterPtr& advisoryFilter) {
   const int filterSourceIndex = operatorIndex(filterSource);
   int numFiltersProduced = 0;
   std::vector<int> numFiltersAccepted(filterSourceIndex);
@@ -1242,7 +1243,7 @@ int Driver::pushdownFilters(
     if (lkSource->producedFilters.contains(i)) {
       // Another driver of the node produced the filter.
       auto lkTarget = pushdownFilters_->at(j).rlock();
-      VELOX_CHECK_NOT_NULL(lkTarget->filters.at(channel));
+      VELOX_CHECK_NOT_NULL(lkTarget->binding(channel).filter);
       VELOX_CHECK(lkTarget->dynamicFilteredColumns.contains(channel));
     } else {
       auto filter = makeFilter(i);
@@ -1250,7 +1251,7 @@ int Driver::pushdownFilters(
         continue;
       }
       auto lkTarget = pushdownFilters_->at(j).wlock();
-      common::Filter::merge(filter, lkTarget->filters[channel]);
+      lkTarget->mergeFilter(channel, filter, filter == advisoryFilter);
       lkTarget->dynamicFilteredColumns.insert(channel);
       lkSource->producedFilters.insert(i);
     }

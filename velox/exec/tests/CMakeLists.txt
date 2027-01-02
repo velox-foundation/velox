@@ -246,6 +246,7 @@ add_executable(
   OutputTransportTest.cpp
   PlanBuilderTest.cpp
   PrestoQueryRunnerTest.cpp
+  PushdownFiltersTest.cpp
   QueryAssertionsTest.cpp
   TaskTest.cpp
   TreeOfLosersTest.cpp

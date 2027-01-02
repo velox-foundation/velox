@@ -55,7 +55,8 @@ void ParquetData::filterRowGroups(
     result.metadataFilterResults.emplace_back(
         scanSpec.metadataFilterNodeAt(i), std::vector<uint64_t>(nwords));
   }
-  if (scanSpec.filter() || scanSpec.numMetadataFilters() > 0) {
+  const auto* filter = scanSpec.filterForMetadata();
+  if (filter || scanSpec.numMetadataFilters() > 0) {
     for (auto i = 0; i < fileMetaDataPtr_.numRowGroups(); ++i) {
       // Already excluded by another column or by the caller (e.g. row group
       // outside the split range, empty row group). Skip statistics build and
@@ -65,7 +66,7 @@ void ParquetData::filterRowGroups(
       if (bits::isBitSet(result.filterResult.data(), i)) {
         continue;
       }
-      if (scanSpec.filter() && !rowGroupMatches(i, scanSpec.filter())) {
+      if (filter && !rowGroupMatches(i, filter)) {
         bits::setBit(result.filterResult.data(), i);
         continue;
       }

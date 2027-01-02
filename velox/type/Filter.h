@@ -1586,6 +1586,11 @@ class BigintValuesUsingBloomFilter final : public Filter {
     return blocks_.size() * sizeof(SplitBlockBloomFilter::Block);
   }
 
+  /// Whether the Bloom filter also enforces a mandatory exact predicate.
+  bool hasExactFilter() const {
+    return exact_ != nullptr;
+  }
+
  private:
   static uint64_t hash(int64_t value) {
     // Simple multiplication hash like the one in BigintValuesUsingHashTable

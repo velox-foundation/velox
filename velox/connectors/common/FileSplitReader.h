@@ -174,6 +174,9 @@ class FileSplitReader {
       std::shared_ptr<random::RandomSkipTracker> randomSkip,
       const folly::F14FastSet<std::string>& remainingFilterColumns);
 
+  /// Only plain file scans without row mutations can bypass advisory filters.
+  virtual bool supportsAdvisoryBloomFilter() const;
+
   /// This function is used by different table formats like Iceberg and Hudi to
   /// do additional preparations before reading the split, e.g. Open delete
   /// files or log files, and add column adaptations for metadata columns. It

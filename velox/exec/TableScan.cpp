@@ -16,6 +16,7 @@
 #include "velox/exec/TableScan.h"
 
 #include <folly/ScopeGuard.h>
+#include <optional>
 
 #include "velox/common/testutil/TestValue.h"
 #include "velox/common/time/Timer.h"
@@ -30,13 +31,23 @@ namespace facebook::velox::exec {
 
 namespace {
 
+void installOrdinaryDynamicFilters(
+    connector::DataSource& dataSource,
+    const PushdownFilters& filters) {
+  for (const auto channel : filters.dynamicFilteredColumns) {
+    dataSource.addDynamicFilter(channel, filters.binding(channel).filter);
+  }
+}
+
+template <typename InstallFilters>
 std::unique_ptr<connector::DataSource> createDataSource(
     folly::Synchronized<PushdownFilters>& pushdownFilters,
     connector::Connector& connector,
     const RowTypePtr& outputType,
     const connector::ConnectorTableHandlePtr& tableHandle,
     const connector::ColumnHandleMap& columnHandles,
-    connector::ConnectorQueryCtx* connectorQueryCtx) {
+    connector::ConnectorQueryCtx* connectorQueryCtx,
+    InstallFilters installFilters) {
   auto dataSource = connector.createDataSource(
       outputType, tableHandle, columnHandles, connectorQueryCtx);
   auto* staticFilters = dataSource->getFilters();
@@ -47,9 +58,7 @@ std::unique_ptr<connector::DataSource> createDataSource(
   {
     auto lk = pushdownFilters.rlock();
     if (lk->staticFiltersInitialized) {
-      for (auto outIndex : lk->dynamicFilteredColumns) {
-        dataSource->addDynamicFilter(outIndex, lk->filters.at(outIndex));
-      }
+      installFilters(*dataSource, *lk);
       return dataSource;
     }
   }
@@ -60,14 +69,12 @@ std::unique_ptr<connector::DataSource> createDataSource(
       VELOX_CHECK(handle != columnHandles.end());
       auto field = common::Subfield::create(handle->second->name());
       if (auto it = staticFilters->find(*field); it != staticFilters->end()) {
-        common::Filter::merge(it->second, lk->filters[i]);
+        lk->mergeFilter(i, it->second);
       }
     }
     lk->staticFiltersInitialized = true;
   }
-  for (auto outIndex : lk->dynamicFilteredColumns) {
-    dataSource->addDynamicFilter(outIndex, lk->filters.at(outIndex));
-  }
+  installFilters(*dataSource, *lk);
   return dataSource;
 }
 
@@ -106,6 +113,10 @@ TableScan::TableScan(
       driverCtx_(driverCtx),
       maxSplitPreloadPerDriver_(
           driverCtx_->queryConfig().maxSplitPreloadPerDriver()),
+      adaptiveBloomFilterMinRows_(
+          driverCtx_->queryConfig().scanAdaptiveBloomFilterMinRows()),
+      adaptiveBloomFilterPassPercent_(
+          driverCtx_->queryConfig().scanAdaptiveBloomFilterPassPercent()),
       maxReadBatchSize_(driverCtx_->queryConfig().maxOutputBatchRows()),
       connectorPool_(driverCtx_->task->addConnectorPoolLocked(
           planNodeId(),
@@ -224,6 +235,9 @@ RowVectorPtr TableScan::getOutput() {
     {
       MicrosecondWallTimer timer(&ioTimeUs);
       auto lk = driverCtx_->driver->pushdownFilters()->at(0).rlock();
+      if (adaptiveBloomFilterEnabled()) {
+        installDynamicFilters(*dataSource_, *lk);
+      }
       dataOptional = dataSource_->next(readBatchSize, blockingFuture_);
     }
 
@@ -386,7 +400,10 @@ bool TableScan::getSplit() {
         outputType_,
         tableHandle_,
         columnHandles_,
-        connectorQueryCtx_.get());
+        connectorQueryCtx_.get(),
+        [this](connector::DataSource& source, const PushdownFilters& filters) {
+          installDynamicFilters(source, filters);
+        });
     if (const auto& callback =
             operatorCtx_->driverCtx()->task->queryCtx()->scanBatchCallback()) {
       dataSource_->setScanBatchCallback(callback);
@@ -427,11 +444,16 @@ bool TableScan::getSplit() {
             connectorSplit->dataSource->prepareTiming().wallNanos,
             RuntimeCounter::Unit::kNanos));
     dataSource_->setFromDataSource(std::move(preparedDataSource));
+    // The adopted reader opened with ordinary filters. Refresh its bindings.
+    dynamicFilterCursor_ = {};
   } else {
     uint64_t addSplitTimeUs{0};
     {
       MicrosecondWallTimer timer(&addSplitTimeUs);
       auto lk = driverCtx_->driver->pushdownFilters()->at(0).rlock();
+      if (adaptiveBloomFilterEnabled()) {
+        installDynamicFilters(*dataSource_, *lk);
+      }
       dataSource_->addSplit(connectorSplit);
     }
     stats_.wlock()->addRuntimeStat(
@@ -499,7 +521,8 @@ void TableScan::preload(
             type,
             table,
             columns,
-            ctx.get());
+            ctx.get(),
+            installOrdinaryDynamicFilters);
         if (task->isCancelled()) {
           return nullptr;
         }
@@ -540,11 +563,37 @@ void TableScan::addDynamicFilterLocked(
     const core::PlanNodeId& producer,
     const PushdownFilters& filters) {
   if (dataSource_) {
-    for (auto channel : filters.dynamicFilteredColumns) {
-      dataSource_->addDynamicFilter(channel, filters.filters.at(channel));
-    }
+    installDynamicFilters(*dataSource_, filters);
   }
   stats_.wlock()->dynamicFilterStats.producerNodeIds.emplace(producer);
+}
+
+bool TableScan::adaptiveBloomFilterEnabled() const {
+  return adaptiveBloomFilterMinRows_ > 0 && adaptiveBloomFilterPassPercent_ > 0;
+}
+
+void TableScan::installDynamicFilters(
+    connector::DataSource& source,
+    const PushdownFilters& filters) {
+  if (!adaptiveBloomFilterEnabled()) {
+    installOrdinaryDynamicFilters(source, filters);
+    return;
+  }
+  dynamicFilterCursor_.forEachChanged(
+      filters,
+      [&](column_index_t channel,
+          const common::FilterPtr& filter,
+          bool advisory) {
+        if (advisory) {
+          source.addAdvisoryDynamicFilter(
+              channel,
+              filter,
+              adaptiveBloomFilterMinRows_,
+              adaptiveBloomFilterPassPercent_);
+        } else {
+          source.addDynamicFilter(channel, filter);
+        }
+      });
 }
 
 int32_t TableScan::calculateBatchSize() {

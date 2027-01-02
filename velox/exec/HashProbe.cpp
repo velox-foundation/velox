@@ -447,12 +447,23 @@ void HashProbe::initializeResultIter() {
 
 void HashProbe::pushdownDynamicFilters() {
   auto* driver = operatorCtx_->driverCtx()->driver;
+  const auto& queryConfig = operatorCtx_->driverCtx()->queryConfig();
   const bool hashProbeStringDynamicFilterPushdownEnabled =
-      operatorCtx_->driverCtx()
-          ->queryConfig()
-          .hashProbeStringDynamicFilterPushdownEnabled();
+      queryConfig.hashProbeStringDynamicFilterPushdownEnabled();
+  common::FilterPtr advisoryFilter;
+  if (isInnerJoin(joinType_) && keyChannels_.size() == 1 && !filter_ &&
+      queryConfig.scanAdaptiveBloomFilterMinRows() > 0 &&
+      queryConfig.scanAdaptiveBloomFilterPassPercent() > 0) {
+    const auto& hasher = *table_->hashers().front();
+    if (hasher.typeKind() == TypeKind::INTEGER ||
+        hasher.typeKind() == TypeKind::BIGINT) {
+      advisoryFilter = hasher.getBloomFilter();
+    }
+  }
   auto numFilters = driver->pushdownFilters(
-      this, keyChannels_, [&](column_index_t keyIndex) -> common::FilterPtr {
+      this,
+      keyChannels_,
+      [&](column_index_t keyIndex) -> common::FilterPtr {
         auto& hasher = *table_->hashers()[keyIndex];
         if (hasher.typeKind() == TypeKind::VARCHAR ||
             hasher.typeKind() == TypeKind::VARBINARY) {
@@ -492,7 +503,8 @@ void HashProbe::pushdownDynamicFilters() {
               RuntimeCounter(bloomFilter->blocksByteSize()));
         }
         return filter;
-      });
+      },
+      advisoryFilter);
   // The join can be completely replaced with a pushed down filter when the
   // following conditions are met:
   //  * the join emits exactly the probe rows that have a match, each once

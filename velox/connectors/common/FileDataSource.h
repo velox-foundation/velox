@@ -18,6 +18,7 @@
 #include <folly/container/F14Set.h>
 #include <unordered_set>
 
+#include "velox/common/base/BloomFilterBypassPolicy.h"
 #include "velox/common/base/RandomUtil.h"
 #include "velox/common/caching/FileHandle.h"
 #include "velox/common/file/FileSystems.h"
@@ -150,6 +151,12 @@ class FileDataSource : public DataSource {
   void addDynamicFilter(
       column_index_t outputChannel,
       const std::shared_ptr<common::Filter>& filter) override;
+
+  void addAdvisoryDynamicFilter(
+      column_index_t outputChannel,
+      const common::FilterPtr& filter,
+      uint64_t minRows,
+      uint32_t passPercent) override;
 
   uint64_t getCompletedBytes() override {
     return dataIoStats_->rawBytesRead();
@@ -312,6 +319,23 @@ class FileDataSource : public DataSource {
   folly::F14FastSet<std::string> remainingFilterColumns_;
 
   std::shared_ptr<random::RandomSkipTracker> randomSkip_;
+
+  struct AdvisoryBloomFilter {
+    column_index_t channel;
+    common::FilterPtr filter;
+    uint64_t minRows;
+    uint32_t passPercent;
+  };
+
+  void resetBloomPolicy();
+  uint64_t nextWithBloomFilter(uint64_t size);
+
+  std::optional<AdvisoryBloomFilter> advisoryBloomFilter_;
+  std::optional<BloomFilterBypassPolicy> bloomPolicy_;
+  uint64_t bloomRowsTested_{0};
+  uint64_t bloomRowsAccepted_{0};
+  uint64_t bloomRowsBypassed_{0};
+  bool advisoryBloomConflict_{false};
 
   /// Reusable memory for remaining filter evaluation.
   VectorPtr filterResult_;

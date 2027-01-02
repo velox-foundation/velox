@@ -999,6 +999,28 @@ class QueryConfig {
       0,
       "Maximum byte size of Bloom filter from hash probe. 0 disables.")
 
+  /// Minimum rows sampled per file split before deciding whether to bypass
+  /// an eligible native join Bloom filter. Zero disables adaptive bypass.
+  VELOX_QUERY_CONFIG(
+      kScanAdaptiveBloomFilterMinRows,
+      scanAdaptiveBloomFilterMinRows,
+      "scan_adaptive_bloom_filter_min_rows",
+      uint64_t,
+      0,
+      "Minimum rows sampled per file split for adaptive Bloom filter bypass. "
+      "Zero disables adaptive bypass.")
+
+  /// Bypass an eligible native join Bloom filter at or above this observed
+  /// pass percentage. Zero disables adaptive bypass.
+  VELOX_QUERY_CONFIG(
+      kScanAdaptiveBloomFilterPassPercent,
+      scanAdaptiveBloomFilterPassPercent,
+      "scan_adaptive_bloom_filter_pass_percent",
+      uint32_t,
+      0,
+      "Minimum observed pass percentage for adaptive scan Bloom filter "
+      "bypass. Zero disables adaptive bypass.")
+
   /// Number of probe rows used to decide whether to bypass the build-side
   /// Bloom filter for left joins and non-null-aware left semi-project and left
   /// anti joins. 0 disables local Bloom filter probing.
