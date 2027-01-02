@@ -142,6 +142,10 @@ class ParquetReader : public dwio::common::Reader {
   std::unique_ptr<dwio::common::ColumnStatistics> columnStatistics(
       uint32_t index) const override;
 
+  std::unique_ptr<dwio::common::ColumnStatistics> columnStatisticsForPruning(
+      uint32_t index,
+      const Type& requestedType) const override;
+
   const velox::RowTypePtr& rowType() const override;
 
   const std::shared_ptr<const dwio::common::TypeWithId>& typeWithId()
@@ -153,6 +157,11 @@ class ParquetReader : public dwio::common::Reader {
   FileMetaDataPtr fileMetaData() const;
 
  private:
+  std::unique_ptr<dwio::common::ColumnStatistics>
+  columnStatisticsWithRequestedKind(
+      uint32_t index,
+      std::optional<TypeKind> requestedKind) const;
+
   std::shared_ptr<ReaderBase> readerBase_;
 };
 

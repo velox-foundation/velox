@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <arrow/io/memory.h>
 #include <folly/init/Init.h>
 #include <algorithm>
 #include <memory>
@@ -36,6 +37,9 @@
 
 #include "velox/connectors/hive/HiveConfig.h" // @manual=//velox/connectors/hive:velox_hive_connector_parquet
 #include "velox/dwio/parquet/writer/Writer.h" // @manual
+#include "velox/dwio/parquet/writer/arrow/ColumnWriter.h"
+#include "velox/dwio/parquet/writer/arrow/FileWriter.h"
+#include "velox/dwio/parquet/writer/arrow/Schema.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -2442,6 +2446,79 @@ TEST_F(ParquetTableScanTest, statsBasedFileSkipping) {
   testFileSkipping("c2 = 'z'", 2, 0);
   // Matches both files, no files skipped.
   testFileSkipping("c0 >= 0", 0, 2);
+}
+
+TEST_F(ParquetTableScanTest, unsignedFilePruningUsesScanProjection) {
+  namespace parquet_arrow = facebook::velox::parquet::arrow;
+  using parquet_arrow::ConvertedType;
+  using parquet_arrow::Repetition;
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+
+  struct TestCase {
+    ConvertedType::type annotation;
+    int32_t value;
+    TypePtr narrowType;
+  };
+  for (const auto& [annotation, value, narrowType] :
+       {TestCase{ConvertedType::kUint8, 255, TINYINT()},
+        TestCase{ConvertedType::kUint16, 65535, SMALLINT()}}) {
+    SCOPED_TRACE(value);
+    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+        "schema",
+        Repetition::kRequired,
+        {PrimitiveNode::make(
+            "c0",
+            Repetition::kRequired,
+            parquet_arrow::Type::kInt32,
+            annotation)}));
+    auto sink = parquet_arrow::createOutputStream();
+    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(1, nullptr, nullptr, &value);
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+    const auto file = TempFilePath::create();
+    LocalWriteFile out(file->getPath(), true, false);
+    out.append(data->ToString());
+    out.close();
+
+    const auto fileSchema = ROW({"c0"}, {BIGINT()});
+    const auto project = [&](const TypePtr& type,
+                             const std::vector<std::string>& filters) {
+      return PlanBuilder(pool_.get())
+          .tableScan(ROW({"c0"}, {type}), filters, "", fileSchema)
+          .planNode();
+    };
+    const VectorPtr narrowValue = narrowType == TINYINT()
+        ? VectorPtr(makeFlatVector<int8_t>({-1}))
+        : makeFlatVector<int16_t>({-1});
+    AssertQueryBuilder(project(narrowType, {}))
+        .split(makeSplit(file->getPath()))
+        .assertResults(makeRowVector({"c0"}, {narrowValue}));
+
+    const auto scan = [&](const TypePtr& type, int64_t key, bool skipped) {
+      SCOPED_TRACE(key);
+      std::shared_ptr<Task> task;
+      auto rows =
+          AssertQueryBuilder(project(type, {"c0 = " + std::to_string(key)}))
+              .split(makeSplit(file->getPath()))
+              .copyResults(pool_.get(), task);
+      auto stats =
+          task->taskStats().pipelineStats[0].operatorStats[0].runtimeStats;
+      EXPECT_EQ(stats["skippedSplits"].sum, skipped);
+      EXPECT_EQ(stats["processedSplits"].sum, !skipped);
+      return rows;
+    };
+    // Check split pruning only for the wrapped value. Row filtering before
+    // narrowing is tracked separately in #21134.
+    scan(narrowType, -1, false);
+    assertEqualVectors(
+        makeRowVector({"c0"}, {makeFlatVector<int64_t>({value})}),
+        scan(BIGINT(), value, false));
+    EXPECT_EQ(scan(BIGINT(), value - 1, true)->size(), 0);
+  }
 }
 
 TEST_F(ParquetTableScanTest, fileFormatRuntimeStats) {

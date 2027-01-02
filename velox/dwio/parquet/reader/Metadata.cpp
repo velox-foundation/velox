@@ -233,6 +233,47 @@ inline std::optional<std::string> getMax(
       : columnChunkStats.max().to_optional();
 }
 
+// The logical annotation takes precedence over the legacy converted type.
+std::optional<int32_t> narrowUnsignedMax(
+    std::optional<thrift::ConvertedType> convertedType,
+    const std::optional<thrift::LogicalType>& logicalType) {
+  if (logicalType) {
+    if (logicalType->getType() != thrift::LogicalType::Type::INTEGER ||
+        *logicalType->INTEGER()->isSigned()) {
+      return std::nullopt;
+    }
+    switch (*logicalType->INTEGER()->bitWidth()) {
+      case 8:
+        return std::numeric_limits<uint8_t>::max();
+      case 16:
+        return std::numeric_limits<uint16_t>::max();
+      default:
+        return std::nullopt;
+    }
+  }
+  if (convertedType == thrift::ConvertedType::UINT_8) {
+    return std::numeric_limits<uint8_t>::max();
+  }
+  if (convertedType == thrift::ConvertedType::UINT_16) {
+    return std::numeric_limits<uint16_t>::max();
+  }
+  return std::nullopt;
+}
+
+std::optional<int64_t> decodeNarrowUnsignedBound(
+    const std::optional<std::string>& bytes,
+    int32_t maximum) {
+  if (!bytes || bytes->size() != sizeof(int32_t)) {
+    return std::nullopt;
+  }
+  // Parquet encodes both UINT_8 and UINT_16 bounds as physical INT32.
+  const auto value = load<int32_t>(bytes->data());
+  if (value < 0 || value > maximum) {
+    return std::nullopt;
+  }
+  return value;
+}
+
 std::optional<Timestamp> integerToTimestamp(
     std::optional<int64_t> value,
     std::optional<thrift::ConvertedType> convertedType,
@@ -272,7 +313,8 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
     uint64_t numRowsInRowGroup,
     thrift::Type physicalType,
     std::optional<thrift::ConvertedType> convertedType,
-    const std::optional<thrift::LogicalType>& logicalType) {
+    const std::optional<thrift::LogicalType>& logicalType,
+    std::optional<TypeKind> requestedKind) {
   std::optional<uint64_t> nullCount =
       columnChunkStats.null_count().to_optional();
   std::optional<uint64_t> valueCount = nullCount
@@ -281,6 +323,46 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
   std::optional<bool> hasNull = columnChunkStats.null_count()
       ? std::optional<bool>(*columnChunkStats.null_count() > 0)
       : std::nullopt;
+
+  if (physicalType == thrift::Type::INT32) {
+    if (const auto unsignedMax =
+            narrowUnsignedMax(convertedType, logicalType)) {
+      std::optional<int64_t> minimum;
+      std::optional<int64_t> maximum;
+      std::optional<int64_t> signedMax;
+      if (requestedKind == TypeKind::TINYINT) {
+        signedMax = std::numeric_limits<int8_t>::max();
+      } else if (
+          requestedKind == TypeKind::SMALLINT &&
+          *unsignedMax == std::numeric_limits<uint16_t>::max()) {
+        signedMax = std::numeric_limits<int16_t>::max();
+      }
+      if (signedMax || requestedKind == TypeKind::BIGINT ||
+          requestedKind == TypeKind::INTEGER ||
+          (requestedKind == TypeKind::SMALLINT &&
+           *unsignedMax <= std::numeric_limits<int16_t>::max())) {
+        minimum = decodeNarrowUnsignedBound(
+            getMin<std::string>(columnChunkStats), *unsignedMax);
+        maximum = decodeNarrowUnsignedBound(
+            getMax<std::string>(columnChunkStats), *unsignedMax);
+        // When the unsigned domain exceeds the signed target, a read can
+        // wrap. Both bounds must establish that every non-null value fits.
+        if ((minimum && maximum && *minimum > *maximum) ||
+            (signedMax && (!minimum || !maximum || *maximum > *signedMax))) {
+          minimum.reset();
+          maximum.reset();
+        }
+      }
+      return std::make_unique<dwio::common::IntegerColumnStatistics>(
+          valueCount,
+          hasNull,
+          std::nullopt,
+          std::nullopt,
+          minimum,
+          maximum,
+          std::nullopt);
+    }
+  }
 
   switch (type.kind()) {
     case TypeKind::BOOLEAN:
@@ -449,7 +531,8 @@ ColumnChunkMetaDataPtr::getColumnStatistics(
     const TypePtr type,
     int64_t numRows,
     std::optional<thrift::ConvertedType> convertedType,
-    const std::optional<thrift::LogicalType>& logicalType) {
+    const std::optional<thrift::LogicalType>& logicalType,
+    std::optional<TypeKind> requestedKind) {
   VELOX_CHECK(hasStatistics());
   const auto& metaData =
       apache::thrift::can_throw(*thriftColumnChunkPtr(ptr_)->meta_data());
@@ -459,7 +542,8 @@ ColumnChunkMetaDataPtr::getColumnStatistics(
       numRows,
       apache::thrift::can_throw(*metaData.type()),
       convertedType,
-      logicalType);
+      logicalType,
+      requestedKind);
 }
 
 std::string ColumnChunkMetaDataPtr::getColumnMetadataStatsMinValue() {

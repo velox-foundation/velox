@@ -46,6 +46,49 @@ using namespace facebook::velox::parquet;
 
 class ParquetReaderTest : public ParquetTestBase {
  public:
+  static std::string writeUnsignedValue(
+      facebook::velox::parquet::arrow::ConvertedType::type annotation,
+      int32_t value) {
+    namespace parquet_arrow = facebook::velox::parquet::arrow;
+    using parquet_arrow::Repetition;
+    using parquet_arrow::schema::GroupNode;
+    using parquet_arrow::schema::PrimitiveNode;
+
+    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+        "schema",
+        Repetition::kRequired,
+        {PrimitiveNode::make(
+            "key",
+            Repetition::kRequired,
+            parquet_arrow::Type::kInt32,
+            annotation)}));
+    auto sink = parquet_arrow::createOutputStream();
+    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(1, nullptr, nullptr, &value);
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+
+    return data->ToString();
+  }
+
+  ParquetReader makeUnsignedReader(
+      const std::string& data,
+      const RowTypePtr& projection,
+      std::shared_ptr<common::ScanSpec> scanSpec,
+      bool allowNarrowing = false) {
+    auto readerOptions = makeDefaultReaderOptions(std::move(scanSpec));
+    readerOptions.setFileSchema(projection);
+    auto parquetOptions = std::make_shared<ParquetReaderOptions>();
+    parquetOptions->setAllowInt32Narrowing(allowNarrowing);
+    readerOptions.setFormatSpecificOptions(std::move(parquetOptions));
+    auto input = std::make_unique<BufferedInput>(
+        std::make_shared<InMemoryReadFile>(data),
+        FileIoContext{.pool = &readerOptions.memoryPool()});
+    return ParquetReader(std::move(input), readerOptions);
+  }
+
   struct RepDefSourceInfo {
     uint32_t column;
     TypeKind kind;
@@ -1292,10 +1335,12 @@ TEST_F(ParquetReaderTest, parseUnsignedInt1) {
   // uint.parquet holds unsigned integer columns (uint8: TINYINT, uint16:
   // SMALLINT, uint32: INTEGER, uint64: BIGINT) and 3 rows. Data is in plain
   // uncompressed format:
-  //   uint8: [255, 3, 3]
+  //   uint8: [255, 2, 3]
   //   uint16: [65535, 2000, 3000]
   //   uint32: [4294967295, 2000000000, 3000000000]
   //   uint64: [18446744073709551615, 2000000000000000000, 3000000000000000000]
+  // Same-width reads preserve the bits in signed Velox vectors. Widening
+  // must zero-extend the unsigned input before materializing the result.
   auto rowType =
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {TINYINT(), SMALLINT(), INTEGER(), BIGINT()});
@@ -1313,13 +1358,11 @@ TEST_F(ParquetReaderTest, parseUnsignedInt1) {
   EXPECT_EQ(col3->type()->kind(), TypeKind::BIGINT);
 
   auto expected = makeRowVector(
-      {makeFlatVector<uint8_t>({255, 2, 3}),
-       makeFlatVector<uint16_t>({65535, 2000, 3000}),
-       makeFlatVector<uint32_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint64_t>(
-           {18446744073709551615ULL,
-            2000000000000000000ULL,
-            3000000000000000000ULL})});
+      {makeFlatVector<int8_t>({-1, 2, 3}),
+       makeFlatVector<int16_t>({-1, 2000, 3000}),
+       makeFlatVector<int32_t>({-1, 2000000000, -1294967296}),
+       makeFlatVector<int64_t>(
+           {-1, 2000000000000000000LL, 3000000000000000000LL})});
   assertReadWithReaderAndExpected(
       rowType, *readerBundle.rowReader, expected, *pool_);
 }
@@ -1329,13 +1372,11 @@ TEST_F(ParquetReaderTest, parseUnsignedInt2) {
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {SMALLINT(), SMALLINT(), INTEGER(), BIGINT()});
   auto expected = makeRowVector(
-      {makeFlatVector<uint16_t>({255, 2, 3}),
-       makeFlatVector<uint16_t>({65535, 2000, 3000}),
-       makeFlatVector<uint32_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint64_t>(
-           {18446744073709551615ULL,
-            2000000000000000000ULL,
-            3000000000000000000ULL})});
+      {makeFlatVector<int16_t>({255, 2, 3}),
+       makeFlatVector<int16_t>({-1, 2000, 3000}),
+       makeFlatVector<int32_t>({-1, 2000000000, -1294967296}),
+       makeFlatVector<int64_t>(
+           {-1, 2000000000000000000LL, 3000000000000000000LL})});
   assertReadWithExpected("uint.parquet", rowType, expected);
 }
 
@@ -1344,13 +1385,11 @@ TEST_F(ParquetReaderTest, parseUnsignedInt3) {
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {SMALLINT(), INTEGER(), INTEGER(), BIGINT()});
   auto expected = makeRowVector(
-      {makeFlatVector<uint16_t>({255, 2, 3}),
-       makeFlatVector<uint32_t>({65535, 2000, 3000}),
-       makeFlatVector<uint32_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint64_t>(
-           {18446744073709551615ULL,
-            2000000000000000000ULL,
-            3000000000000000000ULL})});
+      {makeFlatVector<int16_t>({255, 2, 3}),
+       makeFlatVector<int32_t>({65535, 2000, 3000}),
+       makeFlatVector<int32_t>({-1, 2000000000, -1294967296}),
+       makeFlatVector<int64_t>(
+           {-1, 2000000000000000000LL, 3000000000000000000LL})});
   assertReadWithExpected("uint.parquet", rowType, expected);
 }
 
@@ -1359,10 +1398,10 @@ TEST_F(ParquetReaderTest, parseUnsignedInt4) {
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {SMALLINT(), INTEGER(), INTEGER(), DECIMAL(20, 0)});
   auto expected = makeRowVector(
-      {makeFlatVector<uint16_t>({255, 2, 3}),
-       makeFlatVector<uint32_t>({65535, 2000, 3000}),
-       makeFlatVector<uint32_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint128_t>(
+      {makeFlatVector<int16_t>({255, 2, 3}),
+       makeFlatVector<int32_t>({65535, 2000, 3000}),
+       makeFlatVector<int32_t>({-1, 2000000000, -1294967296}),
+       makeFlatVector<int128_t>(
            {18446744073709551615ULL,
             2000000000000000000ULL,
             3000000000000000000ULL})});
@@ -1374,14 +1413,204 @@ TEST_F(ParquetReaderTest, parseUnsignedInt5) {
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {SMALLINT(), INTEGER(), BIGINT(), DECIMAL(20, 0)});
   auto expected = makeRowVector(
-      {makeFlatVector<uint16_t>({255, 2, 3}),
-       makeFlatVector<uint32_t>({65535, 2000, 3000}),
-       makeFlatVector<uint64_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint128_t>(
+      {makeFlatVector<int16_t>({255, 2, 3}),
+       makeFlatVector<int32_t>({65535, 2000, 3000}),
+       makeFlatVector<int64_t>({4294967295, 2000000000, 3000000000}),
+       makeFlatVector<int128_t>(
            {18446744073709551615ULL,
             2000000000000000000ULL,
             3000000000000000000ULL})});
   assertReadWithExpected("uint.parquet", rowType, expected);
+}
+
+TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnWidening) {
+  using facebook::velox::parquet::arrow::ConvertedType;
+
+  struct TestCase {
+    ConvertedType::type annotation;
+    int32_t value;
+    TypePtr narrowType;
+  };
+  for (const auto& [annotation, value, narrowType] :
+       {TestCase{ConvertedType::kUint8, 255, TINYINT()},
+        TestCase{ConvertedType::kUint16, 65535, SMALLINT()}}) {
+    SCOPED_TRACE(value);
+    const auto data = writeUnsignedValue(annotation, value);
+
+    const auto wideType = ROW({"key"}, {BIGINT()});
+    auto reader = makeUnsignedReader(data, wideType, makeScanSpec(wideType));
+    ASSERT_EQ(reader.fileMetaData().numRowGroups(), 1);
+    const auto& column =
+        static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
+    const auto expectBounds = [&](const auto& stats) {
+      const auto* integerStats =
+          dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+      ASSERT_NE(integerStats, nullptr);
+      EXPECT_EQ(integerStats->getMinimum(), value);
+      EXPECT_EQ(integerStats->getMaximum(), value);
+    };
+    expectBounds(reader.columnStatistics(column.id()));
+
+    auto group = reader.fileMetaData().rowGroup(0);
+    auto chunk = group.columnChunk(0);
+    ASSERT_TRUE(column.logicalType_.has_value());
+    ASSERT_TRUE(column.convertedType_.has_value());
+    expectBounds(chunk.getColumnStatistics(
+        narrowType,
+        group.numRows(),
+        std::nullopt,
+        column.logicalType_,
+        TypeKind::BIGINT));
+    expectBounds(chunk.getColumnStatistics(
+        narrowType,
+        group.numRows(),
+        column.convertedType_,
+        std::nullopt,
+        TypeKind::BIGINT));
+
+    auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+    bloom->insert(value);
+    ASSERT_FALSE(bloom->testInt64(-1));
+    const auto expected =
+        makeNamedRowVector("key", makeFlatVector<int64_t>({value}));
+    for (const FilterPtr& filter :
+         {FilterPtr(std::make_shared<BigintRange>(value, value, false)),
+          FilterPtr(bloom)}) {
+      SCOPED_TRACE(filter->kindName());
+      auto scanSpec = makeScanSpec(wideType);
+      scanSpec->childByName("key")->setFilter(filter);
+      auto filterReader = makeUnsignedReader(data, wideType, scanSpec);
+      EXPECT_TRUE(common::testFilters(*scanSpec, filterReader));
+      auto options = makeRowReaderOpts(wideType);
+      auto rowReader = filterReader.createRowReader(options);
+      assertReadWithReaderAndExpected(
+          wideType, *rowReader, expected, *leafPool_);
+      dwio::common::RuntimeStats runtimeStats;
+      rowReader->updateRuntimeStats(runtimeStats);
+      EXPECT_EQ(runtimeStats.skippedStrides, 0);
+      EXPECT_EQ(runtimeStats.processedStrides, 1);
+    }
+
+    const auto narrowSchema = ROW({"key"}, {narrowType});
+    auto narrowReader =
+        makeUnsignedReader(data, narrowSchema, makeScanSpec(narrowSchema));
+    auto narrowStats = narrowReader.columnStatistics(
+        narrowReader.typeWithId()->childAt(0)->id());
+    auto* narrowIntegers =
+        dynamic_cast<IntegerColumnStatistics*>(narrowStats.get());
+    ASSERT_NE(narrowIntegers, nullptr);
+    EXPECT_FALSE(narrowIntegers->getMinimum().has_value());
+    EXPECT_FALSE(narrowIntegers->getMaximum().has_value());
+  }
+}
+
+TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnSignedProjection) {
+  using facebook::velox::parquet::arrow::ConvertedType;
+
+  struct TestCase {
+    ConvertedType::type annotation;
+    TypePtr type;
+    bool allowNarrowing{false};
+  };
+  for (const auto& [annotation, type, allowNarrowing] :
+       {TestCase{ConvertedType::kUint8, TINYINT()},
+        TestCase{ConvertedType::kUint16, SMALLINT()},
+        TestCase{ConvertedType::kUint16, TINYINT(), true}}) {
+    SCOPED_TRACE(type->toString());
+    SCOPED_TRACE(annotation);
+    constexpr int32_t kValue = 7;
+    const auto projection = ROW({"key"}, {type});
+    auto scanSpec = makeScanSpec(projection);
+    scanSpec->childByName("key")->setFilter(
+        std::make_shared<BigintRange>(kValue + 1, kValue + 1, false));
+    auto reader = makeUnsignedReader(
+        writeUnsignedValue(annotation, kValue),
+        projection,
+        scanSpec,
+        allowNarrowing);
+    const auto& column =
+        static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
+    ASSERT_TRUE(column.logicalType_.has_value());
+    ASSERT_TRUE(column.convertedType_.has_value());
+
+    const auto group = reader.fileMetaData().rowGroup(0);
+    auto chunk = group.columnChunk(0);
+    for (const bool logical : {false, true}) {
+      SCOPED_TRACE(logical);
+      auto stats = chunk.getColumnStatistics(
+          column.type(),
+          group.numRows(),
+          logical ? std::nullopt : column.convertedType_,
+          logical ? column.logicalType_ : std::nullopt,
+          type->kind());
+      const auto* integers =
+          dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+      ASSERT_NE(integers, nullptr);
+      EXPECT_EQ(integers->getMinimum(), kValue);
+      EXPECT_EQ(integers->getMaximum(), kValue);
+    }
+
+    EXPECT_FALSE(common::testFilters(*scanSpec, reader));
+
+    auto options = makeRowReaderOpts(projection);
+    auto rowReader = reader.createRowReader(options);
+    VectorPtr output = BaseVector::create(projection, 0, leafPool_.get());
+    EXPECT_EQ(rowReader->next(1, output), 0);
+    dwio::common::RuntimeStats runtimeStats;
+    rowReader->updateRuntimeStats(runtimeStats);
+    EXPECT_EQ(runtimeStats.skippedStrides, 1);
+    EXPECT_EQ(runtimeStats.processedStrides, 0);
+  }
+}
+
+TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsValidateBounds) {
+  const auto encode = [](int32_t value) {
+    return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  const auto signedMax = std::numeric_limits<int8_t>::max();
+  struct TestCase {
+    std::optional<std::string> min;
+    std::optional<std::string> max;
+    bool keepBounds;
+  };
+  for (const auto& [min, max, keepBounds] :
+       {TestCase{encode(0), encode(signedMax), true},
+        TestCase{encode(0), encode(signedMax + 1), false},
+        TestCase{std::nullopt, encode(signedMax), false},
+        TestCase{encode(0), std::nullopt, false},
+        TestCase{"x", encode(signedMax), false},
+        TestCase{encode(-1), encode(signedMax), false},
+        TestCase{encode(0), encode(256), false},
+        TestCase{encode(6), encode(5), false}}) {
+    thrift::ColumnChunk column;
+    auto& metadata = column.meta_data().ensure();
+    metadata.type() = thrift::Type::INT32;
+    auto& statistics = metadata.statistics().ensure();
+    statistics.null_count() = 1;
+    if (min) {
+      statistics.min_value() = *min;
+    }
+    if (max) {
+      statistics.max_value() = *max;
+    }
+    const auto stats = ColumnChunkMetaDataPtr(&column).getColumnStatistics(
+        TINYINT(),
+        2,
+        thrift::ConvertedType::UINT_8,
+        std::nullopt,
+        TypeKind::TINYINT);
+    const auto* integers =
+        dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+    ASSERT_NE(integers, nullptr);
+    EXPECT_EQ(integers->hasNull(), true);
+    EXPECT_EQ(integers->getNumberOfValues(), 1);
+    EXPECT_EQ(
+        integers->getMinimum(),
+        keepBounds ? std::optional{int64_t{0}} : std::nullopt);
+    EXPECT_EQ(
+        integers->getMaximum(),
+        keepBounds ? std::optional<int64_t>{signedMax} : std::nullopt);
+  }
 }
 
 TEST_F(ParquetReaderTest, parseDate) {
