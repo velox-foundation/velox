@@ -162,7 +162,7 @@ TEST_F(HashTableCacheTest, putNotifiesWaiters) {
   ASSERT_TRUE(future2.valid());
 
   // Put the table.
-  cache->put(key, nullptr, false);
+  cache->put(*entry, nullptr, false);
 
   // Entry should now be marked complete.
   EXPECT_TRUE(entry->buildComplete);
@@ -178,8 +178,8 @@ TEST_F(HashTableCacheTest, getAfterBuildComplete) {
 
   // First caller creates and builds.
   ContinueFuture future1 = ContinueFuture::makeEmpty();
-  cache->get(key, "task1", queryCtx_.get(), &future1);
-  cache->put(key, nullptr, true);
+  auto builderEntry = cache->get(key, "task1", queryCtx_.get(), &future1);
+  cache->put(*builderEntry, nullptr, true);
 
   // Later caller should get completed entry without waiting.
   ContinueFuture future2 = ContinueFuture::makeEmpty();
@@ -307,7 +307,7 @@ TEST_F(HashTableCacheTest, concurrentWaiters) {
   }
 
   // Put the table.
-  cache->put(key, nullptr, false);
+  cache->put(*entry, nullptr, false);
 
   // All waiters should be notified.
   for (int i = 0; i < kNumWaiters; ++i) {
@@ -496,7 +496,7 @@ TEST_F(HashTableCacheTest, existApiReflectsCacheState) {
   EXPECT_FALSE(cache->exist(getPutKey))
       << "Placeholder entry should not exist until build completes";
 
-  cache->put(getPutKey, nullptr, false);
+  cache->put(*entry, nullptr, false);
   EXPECT_TRUE(cache->exist(getPutKey));
 
   cache->drop(getPutKey);

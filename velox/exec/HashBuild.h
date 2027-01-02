@@ -254,15 +254,6 @@ class HashBuild final : public Operator {
     return !cacheKey_.empty();
   }
 
-  // Returns the hash table cache key for this operator.
-  // Only valid if useHashTableCache() returns true.
-  const std::string& cacheKey() const {
-    VELOX_CHECK(
-        useHashTableCache(),
-        "cacheKey() called when table caching is not enabled");
-    return cacheKey_;
-  }
-
   // Determines the memory pool to use for the hash table.
   // For cached hash tables, uses query-level pool so the table can
   // outlive the task. For regular joins, uses operator pool.

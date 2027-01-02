@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <folly/executors/ManualExecutor.h>
 #include <gtest/gtest.h>
 #include <thread>
 
@@ -691,6 +692,66 @@ DEBUG_ONLY_TEST_F(HashJoinWithCacheTest, cachePoolArbitration) {
 
   TaskMonitor::waitForAllTasksDeleted();
   queryCtx.reset();
+}
+
+DEBUG_ONLY_TEST_F(HashJoinWithCacheTest, retrySurvivesLateBuilderPublish) {
+  folly::ManualExecutor executor;
+  auto queryCtx = core::QueryCtx::create(&executor);
+  const std::string key = "retrySurvivesLateBuilderPublish";
+  PlanBuilder builder;
+  auto buildRow = makeRowVector({"u_k"}, {makeFlatVector<int32_t>({1})});
+  auto build =
+      builder.newPlan().values({buildRow}, /*parallelizable=*/true).planNode();
+  auto join = builder.tableScan(ROW({"t_k"}, {INTEGER()}))
+                  .hashJoin({"t_k"}, {"u_k"}, build, "", {"t_k"})
+                  .planNode();
+  auto cachedJoin = core::HashJoinNode::Builder(*join->as<core::HashJoinNode>())
+                        .useHashTableCache(true)
+                        .cacheKey(key)
+                        .build();
+  auto task = Task::create(
+      "old_builder",
+      core::PlanFragment{cachedJoin},
+      0,
+      queryCtx,
+      Task::ExecutionMode::kParallel);
+
+  auto* cache = HashTableCache::instance();
+  // Keep the old pool alive through cleanup in case its table is published.
+  std::shared_ptr<HashTableCacheEntry> oldEntry;
+  std::shared_ptr<HashTableCacheEntry> retryEntry;
+  ContinueFuture waiter;
+  SCOPE_EXIT {
+    task->requestAbort().wait();
+    executor.drain();
+    cache->drop(key);
+  };
+
+  // The last build driver has taken the peer's table but has yet to publish.
+  // Cancel the task so the waiting peer drops the old entry before the retry.
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::HashTable::setHashMode",
+      std::function<void(BaseHashTable::HashMode*)>([&](auto*) {
+        if (oldEntry) {
+          return;
+        }
+        ContinueFuture future;
+        oldEntry = cache->get(key, task->taskId(), queryCtx.get(), &future);
+        task->requestAbort();
+        retryEntry = cache->get(key, "retry", queryCtx.get(), &future);
+        cache->get(key, "waiter", queryCtx.get(), &waiter);
+      }));
+
+  task->start(2);
+  executor.drain();
+
+  ASSERT_NE(retryEntry, nullptr);
+  ASSERT_EQ(retryEntry->builderTaskId, "retry");
+  ASSERT_TRUE(waiter.valid());
+  EXPECT_FALSE(retryEntry->buildComplete);
+  EXPECT_FALSE(waiter.isReady());
+  ASSERT_NO_THROW(cache->put(*retryEntry, nullptr, false));
+  EXPECT_TRUE(waiter.isReady());
 }
 
 } // namespace
