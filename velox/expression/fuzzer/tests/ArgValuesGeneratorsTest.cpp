@@ -17,8 +17,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <unordered_set>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
+#include "velox/core/QueryConfig.h"
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
 
 namespace facebook::velox::fuzzer::test {
@@ -122,6 +125,173 @@ TEST(ArgValuesGeneratorsTest, levenshtein) {
       }
     }
   }
+}
+
+TEST(ArgValuesGeneratorsTest, regexCacheTooSmall) {
+  for (uint64_t limit = 0; limit < 4; ++limit) {
+    VELOX_ASSERT_THROW(
+        RegexArgValuesGenerator(limit),
+        "Regex cache must fit the pattern pool");
+  }
+}
+
+TEST(ArgValuesGeneratorsTest, regex) {
+  VectorFuzzer::Options options;
+  options.nullRatio = 0;
+  FuzzerGenerator rng{0};
+  ExpressionFuzzerState state{rng, 5};
+  for (const auto& args : std::vector<std::vector<TypePtr>>{
+           {VARCHAR(), VARCHAR()},
+           {VARCHAR(), VARCHAR(), VARCHAR()},
+           {VARCHAR(), VARCHAR(), VARCHAR(), INTEGER()},
+       }) {
+    const CallableSignature signature{
+        .name = args.size() == 2 ? "regexp_instr" : "regexp_replace",
+        .args = args,
+        .returnType = args.size() == 2 ? INTEGER() : args.front(),
+        .constantArgs = std::vector<bool>(args.size(), false),
+    };
+    for (auto limit : std::vector<uint64_t>{
+             4, core::QueryConfig({}).exprMaxCompiledRegexes()}) {
+      SCOPED_TRACE(limit);
+      RegexArgValuesGenerator generator(limit);
+      bool sawLiteral = false;
+      bool sawColumn = false;
+      bool delegatedSubject = false;
+      bool delegatedReplacement = false;
+      for (int i = 0; i < 20; ++i) {
+        state.reset();
+        // An existing VARCHAR column must not supply unrestricted patterns.
+        state.inputRowNames_.push_back("c0");
+        state.inputRowTypes_.push_back(VARCHAR());
+        state.customInputGenerators_.push_back(nullptr);
+        auto replayRng = rng;
+        const auto inputs = generator.generate(signature, options, rng, state);
+        ExpressionFuzzerState replay{replayRng, 5};
+        const auto replayInputs =
+            generator.generate(signature, options, replayRng, replay);
+        ASSERT_EQ(inputs.size(), args.size());
+        ASSERT_EQ(replayInputs.size(), args.size());
+        ASSERT_NE(inputs[1], nullptr);
+        ASSERT_NE(replayInputs[1], nullptr);
+        ASSERT_EQ(
+            inputs[1]->isFieldAccessKind(),
+            replayInputs[1]->isFieldAccessKind());
+
+        size_t column = 1;
+        for (size_t j = 0; j < inputs.size(); ++j) {
+          if (!inputs[j]) {
+            ASSERT_TRUE(j == 0 || j == 2);
+            EXPECT_EQ(replayInputs[j], nullptr);
+            delegatedSubject |= j == 0;
+            delegatedReplacement |= j == 2;
+            continue;
+          }
+          if (auto literal =
+                  std::dynamic_pointer_cast<const core::ConstantTypedExpr>(
+                      inputs[j])) {
+            ASSERT_EQ(j, 1);
+            EXPECT_FALSE(literal->isNull());
+            EXPECT_EQ(literal->toString(), replayInputs[j]->toString());
+            sawLiteral = true;
+            continue;
+          }
+
+          const auto field =
+              std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(
+                  inputs[j]);
+          ASSERT_NE(field, nullptr);
+          ASSERT_LT(column, state.inputRowNames_.size());
+          EXPECT_EQ(field->name(), state.inputRowNames_[column]);
+          ASSERT_LT(column, state.customInputGenerators_.size());
+          const auto& source = state.customInputGenerators_[column++];
+          ASSERT_NE(source, nullptr);
+          if (j == 1) {
+            sawColumn = true;
+            // Consecutive batches share a cache. Count their union.
+            std::unordered_set<std::string> patterns;
+            for (int batch = 0; batch < 2; ++batch) {
+              for (int row = 0; row < 100; ++row) {
+                const auto pattern = source->generate().value<std::string>();
+                EXPECT_EQ(
+                    pattern,
+                    replay.customInputGenerators_.at(column - 2)
+                        ->generate()
+                        .value<std::string>());
+                patterns.insert(pattern);
+              }
+            }
+            EXPECT_EQ(patterns.size(), 4);
+          } else if (j == 3) {
+            EXPECT_GE(source->generate().value<int32_t>(), 0);
+          }
+        }
+        EXPECT_EQ(state.inputRowTypes_.size(), column);
+        EXPECT_EQ(state.inputRowNames_.size(), column);
+        EXPECT_EQ(state.customInputGenerators_.size(), column);
+      }
+      EXPECT_TRUE(sawLiteral);
+      EXPECT_TRUE(sawColumn);
+      EXPECT_TRUE(delegatedSubject);
+      EXPECT_EQ(delegatedReplacement, args.size() >= 3);
+
+      options.nullRatio = 1;
+      bool checkedPattern = false;
+      for (int attempt = 0; attempt < 20; ++attempt) {
+        state.reset();
+        if (generator.generate(signature, options, rng, state)[1]
+                ->isFieldAccessKind()) {
+          checkedPattern = true;
+          break;
+        }
+      }
+      ASSERT_TRUE(checkedPattern);
+      for (const auto& source : state.customInputGenerators_) {
+        EXPECT_TRUE(source->generate().isNull());
+      }
+      options.nullRatio = 0;
+    }
+  }
+}
+
+TEST(ArgValuesGeneratorsTest, independentRegexPatternColumns) {
+  VectorFuzzer::Options options;
+  options.nullRatio = 0;
+  const CallableSignature instr{
+      .name = "regexp_instr",
+      .args = {VARCHAR(), VARCHAR()},
+      .returnType = INTEGER(),
+      .constantArgs = {false, false}};
+  const CallableSignature replace{
+      .name = "regexp_replace",
+      .args = {VARCHAR(), VARCHAR(), VARCHAR()},
+      .returnType = VARCHAR(),
+      .constantArgs = {false, false, false}};
+
+  FuzzerGenerator rng{0};
+  RegexArgValuesGenerator generator(4);
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    ExpressionFuzzerState state{rng, 5};
+    const auto first = generator.generate(instr, options, rng, state);
+    if (!first.at(1)->isFieldAccessKind()) {
+      continue;
+    }
+    const auto second = generator.generate(replace, options, rng, state);
+    if (!second.at(1)->isFieldAccessKind()) {
+      continue;
+    }
+    const auto row = ROW(state.inputRowNames_, state.inputRowTypes_);
+    auto source = [&](const auto& expr) {
+      auto field =
+          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(expr);
+      return state.customInputGenerators_.at(row->getChildIdx(field->name()));
+    };
+    ASSERT_NE(source(first[1]), nullptr);
+    ASSERT_NE(source(second[1]), nullptr);
+    EXPECT_NE(source(first[1]), source(second[1]));
+    return;
+  }
+  FAIL() << "Expected two pattern columns";
 }
 
 } // namespace
