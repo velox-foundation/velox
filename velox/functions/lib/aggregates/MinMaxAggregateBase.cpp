@@ -346,6 +346,13 @@ class MinMaxAggregateBase : public exec::Aggregate {
       VectorPtr& result) const override {
     const auto& input = args[0];
 
+    // Leave a lazy input unloaded when the mask excludes every row.
+    if (!rows.hasSelections()) {
+      result = BaseVector::createNullConstant(
+          input->type(), rows.size(), allocator_->pool());
+      return;
+    }
+
     if (throwOnNestedNulls_) {
       DecodedVector decoded(*input, rows, true);
       auto indices = decoded.indices();
@@ -370,7 +377,11 @@ class MinMaxAggregateBase : public exec::Aggregate {
     auto* rawIndices = indices->asMutable<vector_size_t>();
     std::iota(rawIndices, rawIndices + rows.size(), 0);
 
-    result = BaseVector::wrapInDictionary(nulls, indices, rows.size(), input);
+    // Aggregates over the same column get the same input vector, and only one
+    // top-level vector may wrap an unloaded lazy vector, so wrap the loaded
+    // vector.
+    result = BaseVector::wrapInDictionary(
+        nulls, indices, rows.size(), BaseVector::loadedVectorShared(input));
   }
 
   void extractValues(char** groups, int32_t numGroups, VectorPtr* result)

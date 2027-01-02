@@ -520,5 +520,84 @@ TEST_F(MinMaxAggregationTest, partialCompanionAbandonPartialAggregation) {
       0);
 }
 
+// After partial aggregation is abandoned, spark_min_partial and
+// spark_max_partial with the same mask over one unloaded lazy column must not
+// both wrap it in a dictionary: only one top-level vector may wrap an unloaded
+// lazy vector. The column whose mask is false for all rows must stay unloaded.
+TEST_F(MinMaxAggregationTest, partialCompanionMaskedLazyInput) {
+  constexpr vector_size_t kBatchSize = 10;
+  const auto makeData = [&](bool lazy) {
+    std::vector<RowVectorPtr> data;
+    for (auto batch = 0; batch < 3; ++batch) {
+      const std::function<StringView(vector_size_t)> valueAt =
+          [batch](auto row) {
+            return StringView::makeInline(
+                fmt::format("s{}", (row * 7 + batch * 3) % 10));
+          };
+      const std::function<bool(vector_size_t)> isNullAt = [](auto row) {
+        return row % 5 == 4;
+      };
+      const auto makeStrings = [&](vector_size_t expectedSize) -> VectorPtr {
+        if (lazy) {
+          return makeLazyFlatVector<StringView>(
+              kBatchSize, valueAt, isNullAt, expectedSize);
+        }
+        return makeFlatVector<StringView>(kBatchSize, valueAt, isNullAt);
+      };
+      // The loader of 's' checks that it loads all rows. The loader of 't'
+      // fails if it loads any row.
+      data.push_back(makeRowVector(
+          {"k", "s", "m", "t", "f"},
+          {makeFlatVector<int64_t>(
+               kBatchSize, [](auto row) { return row % 4; }),
+           makeStrings(kBatchSize),
+           makeFlatVector<bool>(
+               kBatchSize,
+               [batch](auto row) { return (row + batch) % 3 != 0; }),
+           makeStrings(0),
+           makeFlatVector<bool>(
+               kBatchSize, [](auto /*row*/) { return false; })}));
+    }
+    return data;
+  };
+  createDuckDbTable(makeData(false));
+
+  for (const bool abandon : {false, true}) {
+    SCOPED_TRACE(fmt::format("abandon: {}", abandon));
+    core::PlanNodeId partialNodeId;
+    auto plan = PlanBuilder()
+                    .values(makeData(true))
+                    .partialAggregation(
+                        {"k"},
+                        {"spark_min_partial(s)",
+                         "spark_max_partial(s)",
+                         "spark_max_partial(s)",
+                         "spark_min_partial(t)"},
+                        {"m", "m", "", "f"})
+                    .capturePlanNodeId(partialNodeId)
+                    .finalAggregation()
+                    .planNode();
+    AssertQueryBuilder builder(plan, duckDbQueryRunner_);
+    builder.maxDrivers(1);
+    if (abandon) {
+      builder.config(core::QueryConfig::kAbandonPartialAggregationMinRows, 1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0);
+    }
+    auto task = builder.assertResults(
+        "SELECT k, min(s) FILTER (WHERE m), max(s) FILTER (WHERE m), max(s), "
+        "min(t) FILTER (WHERE f) FROM tmp GROUP BY k");
+    if (abandon) {
+      // The last two batches go through toIntermediate() of all four
+      // aggregates.
+      EXPECT_EQ(
+          8,
+          exec::PlanNodeStats::extract(task->taskStats(), partialNodeId)
+              .customSum(
+                  exec::HashAggregationStatNames::
+                      kToIntermediateFastPathCalls));
+    }
+  }
+}
+
 } // namespace
 } // namespace facebook::velox::functions::aggregate::sparksql::test
