@@ -131,6 +131,13 @@ void StripedSplitReader::schedule(WaveStream& waveStream, int32_t maxRows) {
   }
   ReadStream::launch(std::move(exe), nextRow_, rowSet);
   nextRow_ += numRows;
+  if (nextRow_ >= stripeRows_) {
+    // The ReadStreams of the stripe own it from here and free it when their
+    // batches are complete.
+    completedRows_ += stripeRows_;
+    nextRow_ = 0;
+    binding_ = nullptr;
+  }
 }
 
 std::unique_ptr<ReadStream> StripedSplitReader::makeReadStream(

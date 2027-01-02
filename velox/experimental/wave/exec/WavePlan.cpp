@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <folly/container/F14Set.h>
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/FilterProject.h"
 #include "velox/exec/HashBuild.h"
@@ -22,6 +23,7 @@
 #include "velox/experimental/wave/exec/TableScan.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/Values.h"
+#include "velox/experimental/wave/exec/WaveCarry.h"
 #include "velox/expression/CoalesceExpr.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/FieldReference.h"
@@ -419,13 +421,35 @@ CompileState::dereferenceOperand(const Expr& expr, Scope* scope) {
   auto* baseOperand = exprToOperand(*current, scope);
   VELOX_CHECK_NOT_NULL(baseOperand);
   auto& segment = segments_[baseOperand->definingSegment];
-  if (segment.boundary != BoundaryType::kSource || segment.steps.empty() ||
-      segment.steps[0]->kind() != StepKind::kTableScan) {
+  if (segment.boundary != BoundaryType::kSource || segment.steps.empty()) {
     return nullptr;
   }
   auto path = baseOperand->label;
   for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
     path += *it;
+  }
+  if (segment.steps[0]->kind() == StepKind::kValues &&
+      segment.steps[0]->as<ValuesStep>().node == nullptr &&
+      segment.steps[0]->as<ValuesStep>().provider == nullptr &&
+      dynamic_cast<const exec::FieldReference*>(&expr)) {
+    // A struct field of a column of the Velox operators before. HostInput
+    // takes the field of the column.
+    auto& input = segment.steps[0]->as<ValuesStep>();
+    for (auto* result : input.results) {
+      if (result->label == path) {
+        return markUse(result);
+      }
+    }
+    auto* op = newOperand(expr.type(), path);
+    op->definingSegment = baseOperand->definingSegment;
+    op->sourceNullable = true;
+    op->needsStore = true;
+    input.results.push_back(op);
+    segment.topLevelDefined.push_back(op);
+    return markUse(op);
+  }
+  if (segment.steps[0]->kind() != StepKind::kTableScan) {
+    return nullptr;
   }
   auto* subfield = toSubfield(path);
   auto& scan = segment.steps[0]->as<TableScanStep>();
@@ -479,7 +503,8 @@ AbstractOperand* CompileState::exprToOperand(const Expr& expr, Scope* scope) {
     auto* result = dereferenceOperand(expr, scope);
     VELOX_CHECK_NOT_NULL(
         result,
-        "Only struct fields of scan columns are supported: {}",
+        "Only struct fields of scan columns and of the input of Velox "
+        "operators are supported: {}",
         expr.toString());
     return result;
   }
@@ -845,6 +870,38 @@ void CompileState::planJoinFilter(const Expr& filter, JoinExpand& expand) {
   }
 }
 
+bool isWaveSupported(const Expr& expr) {
+  if (auto* field = dynamic_cast<const exec::FieldReference*>(&expr)) {
+    return field->inputs().empty() || isWaveSupported(*field->inputs()[0]);
+  }
+  if (auto* constant = dynamic_cast<const exec::ConstantExpr*>(&expr)) {
+    return constant->type()->isPrimitiveType();
+  }
+  if (auto* lambda = dynamic_cast<const exec::LambdaExpr*>(&expr)) {
+    return isWaveSupported(*lambda->body());
+  }
+  if (expr.isSpecialForm()) {
+    const bool supported = dynamic_cast<const exec::SwitchExpr*>(&expr) ||
+        expr.isAnd() || expr.isOr() ||
+        dynamic_cast<const exec::CoalesceExpr*>(&expr) ||
+        dynamic_cast<const exec::TryExpr*>(&expr);
+    if (!supported) {
+      return false;
+    }
+  } else if (
+      exprMetadata(expr) == nullptr &&
+      !(expr.name() == "element_at" && expr.inputs().size() == 2 &&
+        expr.inputs()[0]->type()->isMap())) {
+    return false;
+  }
+  for (const auto& input : expr.inputs()) {
+    if (!isWaveSupported(*input)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void CompileState::tryFilter(const Expr& expr, const RowTypePtr& outputType) {
   auto& last = addSegment(BoundaryType::kExpr, nullptr, nullptr);
   last.topLevelDefined.push_back(exprToOperand(expr, &topScope_));
@@ -895,6 +952,18 @@ std::vector<AbstractOperand*> CompileState::tryExprSet(
   return result;
 }
 
+namespace {
+bool hasDuplicateNames(const RowType& type) {
+  folly::F14FastSet<std::string_view> names;
+  for (const auto& name : type.names()) {
+    if (!names.insert(name).second) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
 std::unordered_map<std::string, std::string> makeRenames(
     const std::vector<IdentityProjection>& identities,
     const RowTypePtr inputType,
@@ -907,15 +976,30 @@ std::unordered_map<std::string, std::string> makeRenames(
   return map;
 }
 
-void CompileState::tryFilterProject(
+bool CompileState::tryFilterProject(
     exec::Operator* op,
     RowTypePtr& outputType,
     int32_t& nodeIndex) {
   auto inputType = outputType;
   auto* filterProject = op->as<exec::FilterProject>();
   VELOX_CHECK_NOT_NULL(filterProject);
-  outputType = driverFactory_.planNodes[nodeIndex]->outputType();
   auto data = filterProject->exprsAndProjection();
+  for (const auto& expr : data.exprs->exprs()) {
+    if (!isWaveSupported(*expr)) {
+      return false;
+    }
+  }
+  // The results of a project are found by name, so results with the same
+  // name, e.g. s1.a and s2.a, would be one operand.
+  const auto& nodes = driverFactory_.planNodes;
+  const auto& opNode = op->planNodeId() == nodes[nodeIndex]->id() ||
+          nodeIndex + 1 >= nodes.size()
+      ? nodes[nodeIndex]
+      : nodes[nodeIndex + 1];
+  if (hasDuplicateNames(*opNode->outputType())) {
+    return false;
+  }
+  outputType = driverFactory_.planNodes[nodeIndex]->outputType();
   auto& identityProjections = filterProject->identityProjections();
   int32_t firstProjection = 0;
   if (data.hasFilter) {
@@ -925,7 +1009,7 @@ void CompileState::tryFilterProject(
     // only renames and dropped columns has no exprs but its own output type.
     // The operator has the id of the project if there is one.
     if (op->planNodeId() == driverFactory_.planNodes[nodeIndex]->id()) {
-      return;
+      return true;
     }
     firstProjection = 1;
     ++nodeIndex;
@@ -943,6 +1027,7 @@ void CompileState::tryFilterProject(
       outputType);
   renames_.push_back(makeRenames(identityProjections, inputType, outputType));
   topScopes_.push_back(std::move(topScope_));
+  return true;
 }
 
 namespace {
@@ -1018,7 +1103,9 @@ bool CompileState::tryPlanOperator(
       segments_.back().steps.push_back(step);
     }
   } else if (name == "FilterProject") {
-    tryFilterProject(op, outputType, nodeIndex);
+    if (!tryFilterProject(op, outputType, nodeIndex)) {
+      return false;
+    }
   } else if (name == "HashBuild") {
     auto* node = inputPlanNode<core::HashJoinNode>(nodeIndex);
     VELOX_CHECK_NOT_NULL(node);
@@ -1210,13 +1297,68 @@ bool CompileState::tryPlanOperator(
   return true;
 }
 
+int32_t CompileState::planNodeIndex(exec::Operator* op) const {
+  const auto& nodes = driverFactory_.planNodes;
+  for (auto i = 0; i < nodes.size(); ++i) {
+    if (nodes[i]->id() != op->planNodeId()) {
+      continue;
+    }
+    if (i > 0 && dynamic_cast<const core::FilterNode*>(nodes[i - 1].get()) &&
+        dynamic_cast<const core::ProjectNode*>(nodes[i].get()) &&
+        op->operatorType() == "FilterProject" &&
+        op->as<exec::FilterProject>()->exprsAndProjection().hasFilter) {
+      return i - 1;
+    }
+    return i;
+  }
+  VELOX_FAIL("Operator without a plan node: {}", op->planNodeId());
+}
+
+bool CompileState::mayRunOnWave(const exec::Operator& op, int32_t nodeIndex) {
+  if (op.operatorType() != "FilterProject") {
+    return true;
+  }
+  // A FilterProject is a Filter and a Project, or one of them.
+  // Not the Task's pools, which must not allocate before the drivers run.
+  auto pool = memory::memoryManager()->addLeafPool();
+  const auto& nodes = driverFactory_.planNodes;
+  for (auto i = nodeIndex; i < nodes.size(); ++i) {
+    if (!isWaveRunnable(*nodes[i], *pool)) {
+      return false;
+    }
+    if (nodes[i]->id() == op.planNodeId()) {
+      break;
+    }
+  }
+  return true;
+}
+
 bool CompileState::makeSegments(int32_t& operatorIndex) {
   auto operators = driver_.operators();
   int32_t nodeIndex = 0;
   RowTypePtr outputType;
   RowTypePtr inputType;
+  if (hostInputType_ != nullptr) {
+    // A source without a plan node, of the Velox operators' output.
+    addSegment(BoundaryType::kSource, nullptr, hostInputType_);
+    auto step = makeStep<ValuesStep>();
+    step->node = nullptr;
+    step->results = rowTypeToOperands(hostInputType_);
+    segments_.back().steps.push_back(step);
+    outputType = hostInputType_;
+    VELOX_CHECK_LT(operatorIndex, operators.size());
+    nodeIndex = planNodeIndex(operators[operatorIndex]);
+    startNodeId_ = operators[operatorIndex]->planNodeId();
+  }
   for (; operatorIndex < operators.size(); ++operatorIndex) {
-    if (!tryPlanOperator(operators[operatorIndex], nodeIndex, outputType)) {
+    auto* op = operators[operatorIndex];
+    if (!op->isInitialized()) {
+      if (!mayRunOnWave(*op, nodeIndex)) {
+        break;
+      }
+      op->initialize();
+    }
+    if (!tryPlanOperator(op, nodeIndex, outputType)) {
       break;
     }
     if (startNodeId_.empty()) {
@@ -1224,8 +1366,9 @@ bool CompileState::makeSegments(int32_t& operatorIndex) {
     }
     ++nodeIndex;
   }
-  if (segments_.empty()) {
-    // The first operator is not supported, e.g. a local exchange.
+  if (segments_.empty() ||
+      (hostInputType_ != nullptr && operatorIndex == firstOperator_)) {
+    // A synthetic host input alone does not replace any Velox operators.
     return false;
   }
   if (!segments_.back().outputType) {
