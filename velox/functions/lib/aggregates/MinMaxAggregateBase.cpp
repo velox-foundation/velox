@@ -20,6 +20,7 @@
 #include "velox/functions/lib/CheckNestedNulls.h"
 #include "velox/functions/lib/aggregates/Compare.h"
 #include "velox/functions/lib/aggregates/SimpleNumericAggregate.h"
+#include "velox/functions/lib/aggregates/SingleStringAccumulator.h"
 #include "velox/functions/lib/aggregates/SingleValueAccumulator.h"
 #include "velox/type/FloatingPointUtil.h"
 #include "velox/vector/AggregationHook.h"
@@ -310,6 +311,24 @@ template <>
 const double SimpleNumericMinAggregate<double>::kInitialValue_ =
     MinMaxTrait<double>::quiet_NaN();
 
+// Returns 'input' as the intermediate result for 'rows', with NULL in the rows
+// that are not selected. Wraps 'input' in a dictionary instead of copying it,
+// which would deep copy complex types.
+VectorPtr maskedInputAsIntermediate(
+    const SelectivityVector& rows,
+    const VectorPtr& input,
+    memory::MemoryPool* pool) {
+  if (rows.isAllSelected()) {
+    return input;
+  }
+  BufferPtr nulls = allocateNulls(rows.size(), pool, bits::kNull);
+  rows.clearNulls(nulls);
+  BufferPtr indices = allocateIndices(rows.size(), pool);
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  std::iota(rawIndices, rawIndices + rows.size(), 0);
+  return BaseVector::wrapInDictionary(nulls, indices, rows.size(), input);
+}
+
 class MinMaxAggregateBase : public exec::Aggregate {
  public:
   explicit MinMaxAggregateBase(
@@ -355,22 +374,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
       });
     }
 
-    if (rows.isAllSelected()) {
-      result = input;
-      return;
-    }
-
-    auto* pool = allocator_->pool();
-
-    // Set result to NULL for rows that are masked out.
-    BufferPtr nulls = allocateNulls(rows.size(), pool, bits::kNull);
-    rows.clearNulls(nulls);
-
-    BufferPtr indices = allocateIndices(rows.size(), pool);
-    auto* rawIndices = indices->asMutable<vector_size_t>();
-    std::iota(rawIndices, rawIndices + rows.size(), 0);
-
-    result = BaseVector::wrapInDictionary(nulls, indices, rows.size(), input);
+    result = maskedInputAsIntermediate(rows, input, allocator_->pool());
   }
 
   void extractValues(char** groups, int32_t numGroups, VectorPtr* result)
@@ -618,7 +622,214 @@ class MinAggregate : public MinMaxAggregateBase {
   }
 };
 
+// min / max of VARCHAR and VARBINARY. Compares StringViews directly, without
+// deserializing the current value for every input row.
+template <bool isMax>
+class StringMinMaxAggregate : public exec::Aggregate {
+ public:
+  explicit StringMinMaxAggregate(const TypePtr& resultType)
+      : exec::Aggregate(resultType) {}
+
+  // A value past the inline limit is held in the HashStringAllocator.
+  bool isFixedSize() const override {
+    return false;
+  }
+
+  int32_t accumulatorFixedWidthSize() const override {
+    return sizeof(SingleStringAccumulator);
+  }
+
+  int32_t accumulatorAlignmentSize() const override {
+    return alignof(SingleStringAccumulator);
+  }
+
+  bool supportsToIntermediate() const override {
+    return true;
+  }
+
+  bool supportsFillEmptyIntermediate() const override {
+    return true;
+  }
+
+  void fillEmptyIntermediate(const SelectivityVector& rows, VectorPtr& result)
+      const override {
+    result->addNulls(rows);
+  }
+
+  void toIntermediate(
+      const SelectivityVector& rows,
+      std::vector<VectorPtr>& args,
+      VectorPtr& result) const override {
+    result = maskedInputAsIntermediate(rows, args[0], allocator_->pool());
+  }
+
+  void extractValues(char** groups, int32_t numGroups, VectorPtr* result)
+      override {
+    VELOX_CHECK_NOT_NULL(result);
+    VELOX_CHECK_NOT_NULL(*result);
+    auto* flatResult = (*result)->asFlatVector<StringView>();
+    VELOX_CHECK_NOT_NULL(flatResult);
+    flatResult->resize(numGroups);
+    for (auto i = 0; i < numGroups; ++i) {
+      char* group = groups[i];
+      if (isNull(group)) {
+        flatResult->setNull(i, true);
+      } else {
+        flatResult->set(i, value<SingleStringAccumulator>(group)->value());
+      }
+    }
+  }
+
+  void extractAccumulators(char** groups, int32_t numGroups, VectorPtr* result)
+      override {
+    // Partial and final aggregations are the same.
+    extractValues(groups, numGroups, result);
+  }
+
+  void addRawInput(
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool /*mayPushdown*/) override {
+    decoded_.decode(*args[0], rows);
+    if (decoded_.isConstantMapping()) {
+      if (decoded_.isNullAt(0)) {
+        return;
+      }
+      const auto value = decoded_.valueAt<StringView>(0);
+      rows.applyToSelected([&](vector_size_t i) { update(groups[i], value); });
+      return;
+    }
+    forEachNonConstant(rows, [&](vector_size_t i, StringView value) {
+      update(groups[i], value);
+    });
+  }
+
+  void addIntermediateResults(
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    addRawInput(groups, rows, args, mayPushdown);
+  }
+
+  void addSingleGroupRawInput(
+      char* group,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool /*mayPushdown*/) override {
+    decoded_.decode(*args[0], rows);
+    if (decoded_.isConstantMapping()) {
+      if (!decoded_.isNullAt(0)) {
+        update(group, decoded_.valueAt<StringView>(0));
+      }
+      return;
+    }
+
+    const bool groupIsNull = isNull(group);
+    bool hasValue = !groupIsNull;
+    StringView best = hasValue ? value<SingleStringAccumulator>(group)->value()
+                               : StringView();
+    bool updated{false};
+    forEachNonConstant(rows, [&](vector_size_t /*i*/, StringView candidate) {
+      if (!hasValue || (isMax ? candidate > best : candidate < best)) {
+        best = candidate;
+        hasValue = true;
+        updated = true;
+      }
+    });
+    if (updated) {
+      writeValue(group, best, groupIsNull);
+    }
+  }
+
+  void addSingleGroupIntermediateResults(
+      char* group,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    addSingleGroupRawInput(group, rows, args, mayPushdown);
+  }
+
+ protected:
+  void initializeNewGroupsInternal(
+      char** groups,
+      folly::Range<const vector_size_t*> indices) override {
+    exec::Aggregate::setAllNulls(groups, indices);
+    for (auto i : indices) {
+      new (groups[i] + offset_) SingleStringAccumulator();
+    }
+  }
+
+  void destroyInternal(folly::Range<char**> groups) override {
+    for (auto group : groups) {
+      if (isInitialized(group)) {
+        value<SingleStringAccumulator>(group)->destroy(allocator_);
+      }
+    }
+  }
+
+ private:
+  template <typename TCallback>
+  void forEachNonConstant(const SelectivityVector& rows, TCallback&& callback) {
+    if (decoded_.isIdentityMapping()) {
+      const auto* data = decoded_.data<StringView>();
+      if (data == nullptr) {
+        return;
+      }
+      if (const auto* rawNulls = decoded_.nulls(&rows)) {
+        rows.applyToSelected([&](vector_size_t i) {
+          if (!bits::isBitNull(rawNulls, i)) {
+            callback(i, data[i]);
+          }
+        });
+      } else {
+        rows.applyToSelected([&](vector_size_t i) { callback(i, data[i]); });
+      }
+      return;
+    }
+
+    if (decoded_.mayHaveNulls()) {
+      rows.applyToSelected([&](vector_size_t i) {
+        if (!decoded_.isNullAt(i)) {
+          callback(i, decoded_.valueAt<StringView>(i));
+        }
+      });
+    } else {
+      rows.applyToSelected([&](vector_size_t i) {
+        callback(i, decoded_.valueAt<StringView>(i));
+      });
+    }
+  }
+
+  void writeValue(char* group, StringView newValue, bool groupIsNull) {
+    auto* accumulator = value<SingleStringAccumulator>(group);
+    if (accumulator->value().isInline() && newValue.isInline()) {
+      accumulator->write(newValue, allocator_);
+    } else {
+      auto tracker = trackRowSize(group);
+      accumulator->write(newValue, allocator_);
+    }
+    if (groupIsNull) {
+      clearNull(group);
+    }
+  }
+
+  void update(char* group, StringView newValue) {
+    auto* accumulator = value<SingleStringAccumulator>(group);
+    const bool groupIsNull = isNull(group);
+    if (groupIsNull ||
+        (isMax ? newValue > accumulator->value()
+               : newValue < accumulator->value())) {
+      writeValue(group, newValue, groupIsNull);
+    }
+  }
+
+  DecodedVector decoded_;
+};
+
 template <
+    bool isMax,
     template <typename T> class TSimpleNumericAggregate,
     template <
         CompareFlags::NullHandlingMode nullHandlingMode> typename TAggregate>
@@ -663,9 +874,7 @@ exec::AggregateFunctionFactory getMinMaxFunctionFactoryInternal(
       case TypeKind::VARBINARY:
         [[fallthrough]];
       case TypeKind::VARCHAR:
-        return std::make_unique<
-            TAggregate<CompareFlags::NullHandlingMode::kNullAsIndeterminate>>(
-            inputType, false);
+        return std::make_unique<StringMinMaxAggregate<isMax>>(resultType);
       case TypeKind::ARRAY:
         [[fallthrough]];
       case TypeKind::ROW:
@@ -698,6 +907,7 @@ exec::AggregateFunctionFactory getMinFunctionFactory(
     CompareFlags::NullHandlingMode nullHandlingMode,
     TimestampPrecision precision) {
   return getMinMaxFunctionFactoryInternal<
+      /*isMax=*/false,
       SimpleNumericMinAggregate,
       MinAggregate>(name, nullHandlingMode, precision);
 }
@@ -707,6 +917,7 @@ exec::AggregateFunctionFactory getMaxFunctionFactory(
     CompareFlags::NullHandlingMode nullHandlingMode,
     TimestampPrecision precision) {
   return getMinMaxFunctionFactoryInternal<
+      /*isMax=*/true,
       SimpleNumericMaxAggregate,
       MaxAggregate>(name, nullHandlingMode, precision);
 }

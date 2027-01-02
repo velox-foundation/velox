@@ -972,13 +972,14 @@ Consequently, ValueList’s destructor cannot release the memory back to the
 arena and requires the user to explicitly call the free
 (HashStringAllocator*) method.
 
-min, max, and SingleValueAccumulator
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+min, max, SingleValueAccumulator, and SingleStringAccumulator
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :func:`min` and :func:`max` functions store a single value in the accumulator
-(the current min or max value). They use SingleValueAccumulator to store
-strings, arrays, maps and structs. When processing a new value, we compare
-it with the stored value and replace the stored value if necessary.
+(the current min or max value). For complex types (arrays, maps, and structs)
+and types with custom comparison, they use SingleValueAccumulator. When
+processing a new value, we compare it with the stored value and replace the
+stored value if necessary.
 
 Similar to ValueList, SingleValueAccumulator serializes the values using
 ContainerRowSerde. SingleValueAccumulator provides a compare method to compare
@@ -986,6 +987,14 @@ stored value with a row of a DecodedVector.
 
 This accumulator is also used in the implementation of the :func:`arbitrary`
 aggregate function which stores the first value in the accumulator.
+
+For VARCHAR and VARBINARY values without custom comparison, :func:`min` and
+:func:`max` use SingleStringAccumulator instead. SingleStringAccumulator stores
+a single StringView directly in the row: strings up to StringView::kInlineSize
+bytes stay inline without touching the arena, while longer strings are copied
+into HashStringAllocator and reuse the existing buffer in place when a new
+value fits. This avoids ContainerRowSerde serialization and allows direct
+StringView comparison.
 
 set_agg, set_union, Strings and AddressableNonNullValueList
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1127,8 +1136,9 @@ Both :func:`map_agg` and :func:`map_union` functions are implemented using
 MapAccumulator.
 
 When implementing new aggregate functions, consider using ValueList,
-SingleValueAccumulator, Strings, AddressableNonNullValueList and F14
-containers to put together an accumulator that uses memory efficiently.
+SingleValueAccumulator, SingleStringAccumulator, Strings,
+AddressableNonNullValueList and F14 containers to put together an accumulator
+that uses memory efficiently.
 
 Tracking Memory Usage
 ~~~~~~~~~~~~~~~~~~~~~

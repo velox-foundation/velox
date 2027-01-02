@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/exec/Aggregate.h"
+#include "velox/exec/RowContainer.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -31,17 +33,49 @@ std::string max(const std::string& column) {
   return fmt::format("max({})", column);
 }
 
+// Runs 'name' over 'input' in a single group and returns the variable-length
+// bytes retained in the group's HashStringAllocator.
+uint64_t retainedAllocatorBytes(
+    memory::MemoryPool* pool,
+    const std::string& name,
+    const VectorPtr& input) {
+  VELOX_CHECK_GT(input->size(), 0);
+  const auto& type = input->type();
+  const core::QueryConfig queryConfig({});
+  auto aggregate = exec::Aggregate::create(
+      name,
+      core::AggregationNode::Step::kSingle,
+      {type},
+      type,
+      queryConfig,
+      /*constantInputs=*/{});
+  exec::RowContainer rows(
+      /*keyTypes=*/std::vector<TypePtr>{},
+      std::vector<exec::Accumulator>{exec::Accumulator{aggregate.get(), type}},
+      /*dependentTypes=*/std::vector<TypePtr>{},
+      pool,
+      exec::RowContainer::Options{});
+  aggregate->setAllocator(&rows.stringAllocator());
+  aggregate->setOffsets(rows.columnAt(0), rows.rowSizeOffset());
+  char* group = rows.newRow();
+  const std::vector<vector_size_t> initIndices{0};
+  aggregate->initializeNewGroups(&group, initIndices);
+  const SelectivityVector selection(input->size());
+  std::vector<char*> groups(selection.size(), group);
+  aggregate->addRawInput(groups.data(), selection, {input}, false);
+  return rows.stringAllocator().currentBytes();
+}
+
 class MinMaxTest : public functions::aggregate::test::AggregationTestBase {
  protected:
   void SetUp() override {
     AggregationTestBase::SetUp();
+    fuzzerOptions_.vectorSize = 1'000;
+    fuzzerOptions_.nullRatio = 0.1;
   }
 
   std::vector<RowVectorPtr> fuzzData(const RowTypePtr& rowType) {
-    VectorFuzzer::Options options;
-    options.vectorSize = 1'000;
-    options.nullRatio = 0.1;
-    VectorFuzzer fuzzer(options, pool());
+    VectorFuzzer fuzzer(fuzzerOptions_, pool());
     std::vector<RowVectorPtr> vectors(10);
     for (auto i = 0; i < 10; ++i) {
       vectors[i] = fuzzer.fuzzInputRow(rowType);
@@ -298,6 +332,9 @@ class MinMaxTest : public functions::aggregate::test::AggregationTestBase {
           .assertResults(expected);
     }
   }
+
+  // Options of the input that doTest() generates.
+  VectorFuzzer::Options fuzzerOptions_;
 };
 
 TEST_F(MinMaxTest, maxTinyint) {
@@ -374,6 +411,14 @@ TEST_F(MinMaxTest, minBoolean) {
   doTest(min, BOOLEAN());
 }
 
+TEST_F(MinMaxTest, variableLengthVarchar) {
+  // Mixes strings that are inline in a StringView with strings that are not.
+  fuzzerOptions_.stringVariableLength = true;
+  fuzzerOptions_.stringLength = 30;
+  doTest(min, VARCHAR());
+  doTest(max, VARCHAR());
+}
+
 TEST_F(MinMaxTest, constVarchar) {
   // Create two batches of the source data for the aggregation:
   // Column c0 with 1K of "apple" and 1K of "banana".
@@ -391,6 +436,260 @@ TEST_F(MinMaxTest, constVarchar) {
       .inputs(constVectors)
       .aggregates({"min(c0)", "max(c0)", "min(c1)", "max(c1)"})
       .assertResults("SELECT 'apple', 'banana', null, null");
+}
+
+// Updates the min and max of each group with strings that alternate between
+// inline and out of line, exercising buffer growth, reuse, and release.
+TEST_F(MinMaxTest, stringSequences) {
+  const std::string huge(4'000, 'h');
+  const std::string sharedPrefix{"abcdefghijklmnopqrstuvwxyz"};
+
+  // Rows of the same group in input order. Each value of 'c1' is a new max
+  // and each value of 'c2' is a new min, except where noted.
+  const std::vector<int64_t> keys{
+      0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3};
+  const std::vector<std::optional<std::string>> maxInputs{
+      // Short, long, longer, short, long, then a smaller value.
+      "b",
+      std::string(20, 'c'),
+      std::string(40, 'd'),
+      "e",
+      std::string(16, 'f'),
+      std::string(30, 'a'),
+      // Same prefix, then same prefix and longer, then a smaller value.
+      sharedPrefix + "1",
+      sharedPrefix + "2",
+      sharedPrefix + "2x",
+      sharedPrefix + "1zzzzzzzzzz",
+      // All NULL.
+      std::nullopt,
+      std::nullopt,
+      // Larger than HashStringAllocator::kMaxAlloc, then inline, then long.
+      huge,
+      huge + "i",
+      "j",
+      std::string(20, 'k'),
+  };
+  const std::vector<std::optional<std::string>> minInputs{
+      "y",
+      std::string(20, 'x'),
+      std::string(40, 'w'),
+      "v",
+      std::string(16, 'u'),
+      std::string(30, 'z'),
+      sharedPrefix + "2",
+      sharedPrefix + "1",
+      sharedPrefix + "0x",
+      sharedPrefix + "1",
+      std::nullopt,
+      std::nullopt,
+      "t" + huge,
+      "s" + huge,
+      "r",
+      std::string(20, 'q'),
+  };
+
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    SCOPED_TRACE(type->toString());
+    const auto makeStrings =
+        [&](const std::vector<std::optional<std::string>>& values) {
+          return makeNullableFlatVector<std::string>(values, type);
+        };
+
+    // Each row in its own batch, so that the rows of a group update the
+    // accumulator one after another.
+    std::vector<RowVectorPtr> inputs;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      inputs.push_back(makeRowVector({
+          makeFlatVector<int64_t>({keys[i]}),
+          makeStrings({maxInputs[i]}),
+          makeStrings({minInputs[i]}),
+      }));
+    }
+    // All the rows in one batch.
+    inputs.push_back(makeRowVector({
+        makeFlatVector<int64_t>(keys),
+        makeStrings(maxInputs),
+        makeStrings(minInputs),
+    }));
+
+    const auto expected = makeRowVector({
+        makeFlatVector<int64_t>({0, 1, 2, 3}),
+        makeStrings({
+            std::string(16, 'f'),
+            sharedPrefix + "2x",
+            std::nullopt,
+            std::string(20, 'k'),
+        }),
+        makeStrings({
+            std::string(16, 'u'),
+            sharedPrefix + "0x",
+            std::nullopt,
+            std::string(20, 'q'),
+        }),
+    });
+
+    AggregationTester(*this)
+        .inputs(inputs)
+        .groupBy({"c0"})
+        .aggregates({"max(c1)", "min(c2)"})
+        .assertResults(expected);
+  }
+}
+
+TEST_F(MinMaxTest, stringMemoryRetention) {
+  // Verifies that inline strings allocate no out-of-line memory, and replacing
+  // a large string with a much smaller or inline one releases the extra buffer.
+  const std::vector<std::string> longStrings{
+      "a string comfortably longer than the inlined limit 3",
+      "a string comfortably longer than the inlined limit 1",
+      "a string comfortably longer than the inlined limit 5",
+      "a string comfortably longer than the inlined limit 2",
+      "a string comfortably longer than the inlined limit 4",
+  };
+  const std::vector<std::string> inlineStrings{"c", "a", "e", "b", "d"};
+  const std::string mediumString(2'000, 'm');
+  const std::string largeString(64 << 10, 'm');
+
+  // Bound the retained size rather than just requiring it to be non-zero. The
+  // upper bound allows for allocator headers.
+  constexpr uint64_t kAllocatorSlack = 1'024;
+  const uint64_t stringBytes = longStrings[0].size();
+
+  for (const auto& name : {"min", "max"}) {
+    SCOPED_TRACE(name);
+    // All replacements are new extrema, even though they are much shorter.
+    const char replacement = std::string_view(name) == "min" ? 'a' : 'z';
+    const std::vector<std::string> mediumToInline{
+        mediumString, std::string(1, replacement)};
+    const std::vector<std::string> largeToInline{
+        largeString, std::string(1, replacement)};
+    const std::vector<std::string> largeToSmall{
+        largeString, std::string(stringBytes, replacement)};
+    for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+      SCOPED_TRACE(type->toString());
+      const auto longSize = retainedAllocatorBytes(
+          pool(), name, makeFlatVector(longStrings, type));
+      EXPECT_GE(longSize, stringBytes);
+      EXPECT_LE(longSize, stringBytes + kAllocatorSlack);
+
+      EXPECT_EQ(
+          retainedAllocatorBytes(
+              pool(), name, makeFlatVector(inlineStrings, type)),
+          0);
+
+      EXPECT_EQ(
+          retainedAllocatorBytes(
+              pool(), name, makeFlatVector(mediumToInline, type)),
+          0);
+
+      EXPECT_EQ(
+          retainedAllocatorBytes(
+              pool(), name, makeFlatVector(largeToInline, type)),
+          0);
+
+      const auto shrunkSize = retainedAllocatorBytes(
+          pool(), name, makeFlatVector(largeToSmall, type));
+      EXPECT_GE(shrunkSize, stringBytes);
+      EXPECT_LE(shrunkSize, stringBytes + kAllocatorSlack);
+    }
+  }
+}
+
+TEST_F(MinMaxTest, stringByteOrder) {
+  // Verifies unsigned byte comparison and embedded NUL bytes for both inline
+  // and out-of-line strings, across global and grouped aggregations.
+  const std::string longPrefix(20, 'p');
+  const std::string empty;
+  const std::string nul(1, '\0');
+  const std::string twoNuls(2, '\0');
+  const std::string aNul = std::string("a") + nul;
+  const std::string aNulB = std::string("a") + nul + "b";
+  const std::string longNul = longPrefix + nul;
+  const std::string longNulA = longPrefix + nul + "a";
+  const std::string lowByte(1, '\x7f');
+  const std::string longLowByte = longPrefix + '\x7f';
+
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    SCOPED_TRACE(type->toString());
+    // Use valid UTF-8 sequences with leading bytes >= 0x80 for VARCHAR so
+    // DWRF StringStatistics serialization stays valid UTF-8, and raw single
+    // high bytes for VARBINARY.
+    const std::string highByte =
+        type->isVarchar() ? std::string("\xc2\x80") : std::string(1, '\x80');
+    const std::string maxByte = type->isVarchar() ? std::string("\xef\xbf\xbf")
+                                                  : std::string(1, '\xff');
+    const std::string longHighByte = longPrefix + highByte;
+    const auto makeStrings =
+        [&](const std::vector<std::optional<std::string>>& values) {
+          return makeNullableFlatVector<std::string>(values, type);
+        };
+
+    // Grouped cases: each group isolates one comparison edge case.
+    const auto input = makeRowVector({
+        makeFlatVector<int64_t>({0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4}),
+        makeStrings({
+            // Group 0: empty vs NUL vs double NUL.
+            twoNuls,
+            empty,
+            nul,
+            // Group 1: prefix ending in NUL within inline prefix.
+            aNulB,
+            "a",
+            aNul,
+            // Group 2: embedded NUL after the 4-byte prefix.
+            longNulA,
+            longPrefix,
+            longNul,
+            // Group 3: signed vs unsigned byte order (inline).
+            lowByte,
+            maxByte,
+            highByte,
+            // Group 4: signed vs unsigned byte order (out-of-line).
+            longHighByte,
+            longLowByte,
+        }),
+    });
+
+    const auto expectedGrouped = makeRowVector({
+        makeFlatVector<int64_t>({0, 1, 2, 3, 4}),
+        makeStrings({empty, "a", longPrefix, lowByte, longLowByte}),
+        makeStrings({twoNuls, aNulB, longNulA, maxByte, longHighByte}),
+    });
+
+    AggregationTester(*this)
+        .inputs({input})
+        .groupBy({"c0"})
+        .aggregates({"min(c1)", "max(c1)"})
+        .assertResults(expectedGrouped);
+
+    // Global (single-group) aggregation across multiple batches, including
+    // all-null and monotonic batches.
+    const std::vector<RowVectorPtr> globalInputs{
+        makeRowVector({makeStrings({std::nullopt, std::nullopt})}),
+        makeRowVector({makeStrings({
+            longPrefix + "1",
+            longPrefix + "2",
+            longPrefix + "3",
+            longHighByte,
+        })}),
+        makeRowVector({makeStrings({
+            longPrefix + "2",
+            longLowByte,
+            nul,
+            empty,
+        })}),
+    };
+    const auto expectedGlobal = makeRowVector({
+        makeStrings({empty}),
+        makeStrings({longHighByte}),
+    });
+
+    AggregationTester(*this)
+        .inputs(globalInputs)
+        .aggregates({"min(c0)", "max(c0)"})
+        .assertResults(expectedGlobal);
+  }
 }
 
 TEST_F(MinMaxTest, minMaxTimestamp) {
