@@ -17,6 +17,7 @@ add_library(
   ExprKernel.cu
   Instruction.cpp
   OperandSet.cpp
+  DelayedLoad.cpp
   Vectors.cpp
   Wave.cpp
 )

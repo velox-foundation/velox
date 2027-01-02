@@ -101,11 +101,13 @@ class WaveSplitReader {
   /// whose subfields are in 'subfields'. 'sharedState' is shared with the
   /// other drivers of the scan. A preloaded split reader is made without a
   /// driver, and the driver that reads the split sets it before the first
-  /// canAdvance().
+  /// canAdvance(). 'loads' are the columns that schedule() does not read,
+  /// nullptr if it reads all. See Executable::scheduleLoad().
   virtual void setDriver(
       const DefinesMap* /*defines*/,
       const SubfieldMap* /*subfields*/,
-      std::shared_ptr<SharedScanState> /*sharedState*/) {}
+      std::shared_ptr<SharedScanState> /*sharedState*/,
+      std::shared_ptr<const DelayedLoads> /*loads*/) {}
 
   virtual void configureReaderOptions() {}
   virtual void prepareSplit(

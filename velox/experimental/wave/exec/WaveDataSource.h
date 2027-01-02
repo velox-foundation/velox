@@ -24,6 +24,7 @@
 
 namespace facebook::velox::wave {
 
+struct DelayedLoads;
 class SharedScanState;
 class WaveSplitReader;
 
@@ -36,11 +37,14 @@ class WaveDataSource : public std::enable_shared_from_this<WaveDataSource> {
 
   /// Sets the operand ids of the subfields that are projected out and the
   /// state shared with the data sources of the other drivers of the scan.
+  /// 'loads' are the columns to read after later filters, nullptr if none.
   void setOutputOperands(
       const DefinesMap& defines,
-      std::shared_ptr<SharedScanState> sharedState) {
+      std::shared_ptr<SharedScanState> sharedState,
+      std::shared_ptr<const DelayedLoads> loads) {
     defines_ = &defines;
     sharedState_ = std::move(sharedState);
+    loads_ = std::move(loads);
   }
 
   virtual void addDynamicFilter(
@@ -70,6 +74,7 @@ class WaveDataSource : public std::enable_shared_from_this<WaveDataSource> {
  protected:
   const DefinesMap* defines_{nullptr};
   std::shared_ptr<SharedScanState> sharedState_;
+  std::shared_ptr<const DelayedLoads> loads_;
 };
 
 } // namespace facebook::velox::wave
