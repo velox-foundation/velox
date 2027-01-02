@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
+#include "velox/type/Type.h"
 
 namespace facebook::velox::parquet {
 
@@ -223,6 +224,74 @@ TEST(MetadataTest, fileMetaDataAccountsFooterSigningKey) {
       estimateFileSize(metadata),
       sizeof(thrift::FileMetaData) +
           metadata.footer_signing_key_metadata()->capacity());
+}
+
+TEST(MetadataTest, buildColumnStatisticsIgnoresDeprecatedStringBounds) {
+  // Deprecated min/max fields use signed comparison and must not be read as
+  // unsigned bounds for VARCHAR or VARBINARY columns.
+  thrift::Statistics deprecatedOnly;
+  deprecatedOnly.min() = "élan";
+  deprecatedOnly.max() = "zebra";
+  deprecatedOnly.null_count() = 1;
+
+  const std::vector<TypePtr> stringTypes = {VARCHAR(), VARBINARY()};
+
+  for (const auto& type : stringTypes) {
+    SCOPED_TRACE(type->toString());
+    const auto stats = buildColumnStatisticsFromThrift(
+        deprecatedOnly,
+        *type,
+        4,
+        thrift::Type::BYTE_ARRAY,
+        std::nullopt,
+        std::nullopt);
+    ASSERT_NE(stats, nullptr);
+    EXPECT_EQ(stats->getNumberOfValues(), 3);
+    EXPECT_TRUE(stats->hasNull().value());
+    const auto* stringStats =
+        dynamic_cast<const dwio::common::StringColumnStatistics*>(stats.get());
+    ASSERT_NE(stringStats, nullptr);
+    EXPECT_FALSE(stringStats->getMinimum().has_value());
+    EXPECT_FALSE(stringStats->getMaximum().has_value());
+  }
+
+  // min_value and max_value are still read when present.
+  thrift::Statistics withMinMaxValues = deprecatedOnly;
+  withMinMaxValues.min_value() = "Zürich";
+  withMinMaxValues.max_value() = "élan";
+  for (const auto& type : stringTypes) {
+    SCOPED_TRACE(type->toString());
+    const auto stats = buildColumnStatisticsFromThrift(
+        withMinMaxValues,
+        *type,
+        4,
+        thrift::Type::BYTE_ARRAY,
+        std::nullopt,
+        std::nullopt);
+    const auto* stringStats =
+        dynamic_cast<const dwio::common::StringColumnStatistics*>(stats.get());
+    ASSERT_NE(stringStats, nullptr);
+    EXPECT_EQ(stringStats->getMinimum(), "Zürich");
+    EXPECT_EQ(stringStats->getMaximum(), "élan");
+  }
+
+  // Signed integer columns still fall back to deprecated min/max.
+  thrift::Statistics intStats;
+  const int32_t minInt = -10;
+  const int32_t maxInt = 42;
+  intStats.min() =
+      std::string(reinterpret_cast<const char*>(&minInt), sizeof(minInt));
+  intStats.max() =
+      std::string(reinterpret_cast<const char*>(&maxInt), sizeof(maxInt));
+  intStats.null_count() = 0;
+  const auto builtIntStats = buildColumnStatisticsFromThrift(
+      intStats, *INTEGER(), 4, thrift::Type::INT32, std::nullopt, std::nullopt);
+  const auto* integerStats =
+      dynamic_cast<const dwio::common::IntegerColumnStatistics*>(
+          builtIntStats.get());
+  ASSERT_NE(integerStats, nullptr);
+  EXPECT_EQ(integerStats->getMinimum(), minInt);
+  EXPECT_EQ(integerStats->getMaximum(), maxInt);
 }
 
 } // namespace facebook::velox::parquet

@@ -87,8 +87,10 @@ bool SemanticVersion::shouldIgnoreStatistics(thrift::Type type) const {
   if (this->application_ != "parquet-mr") {
     return false;
   }
-  static SemanticVersion threshold(1, 8, 2);
-  return *this < threshold;
+  // parquet-mr versions before 1.10.0 populated binary statistics with
+  // deprecated signed min/max bounds instead of unsigned min_value/max_value.
+  static const SemanticVersion kThreshold(1, 10, 0);
+  return *this < kThreshold;
 }
 
 std::string SemanticVersion::toString() const {
