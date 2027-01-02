@@ -159,13 +159,6 @@ class TrieKeyReader final : public KeyReader {
       std::span<std::string_view> strings,
       velox::BufferPtr& buffer) const;
 
-  // Does readKeys() for a chunk with string levels, whose keys vary in size.
-  void readStringKeys(
-      uint32_t startRow,
-      uint32_t numRows,
-      std::vector<std::string_view>& keys,
-      const KeyCursor::BufferAllocator& bufferAllocator) const;
-
   // Stores the levels of a source row in 'levels', and those of its string
   // levels in 'strings'. Each holds numLevels() entries.
   void levelsAt(

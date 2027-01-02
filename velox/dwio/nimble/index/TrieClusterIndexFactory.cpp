@@ -15,6 +15,8 @@
  */
 #include "velox/dwio/nimble/index/TrieClusterIndexFactory.h"
 
+#include <cstddef>
+#include <functional>
 #include <limits>
 #include <optional>
 
@@ -158,8 +160,10 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
     const auto& rows = *input->asChecked<velox::RowVector>();
     const auto levels = levelsOf(rows);
     const auto numRows = static_cast<size_t>(rows.size());
+    encodedKeys.clear();
     if (hasStringLevels_) {
-      encodeWithStringKeys(levels, numRows, encodedKeys, bufferAllocator);
+      keyCodec_->encodeKeys(
+          levels, strings_, levelTypes_, bufferAllocator, encodedKeys);
       return;
     }
     const size_t numBytes = numRows * keySize_;
@@ -168,7 +172,6 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
       NIMBLE_CHECK_NOT_NULL(output, "Trie key allocator returned null");
     }
     keyCodec_->encodeKeys(levels, levelTypes_, output);
-    encodedKeys.clear();
     encodedKeys.reserve(numRows);
     for (size_t row = 0; row < numRows; ++row) {
       encodedKeys.emplace_back(output + row * keySize_, keySize_);
@@ -219,38 +222,6 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
   // without string levels.
   using RowStrings = std::optional<std::span<const std::string_view>>;
 
-  // Writes the keys of the 'numRows' rows whose levels levelsOf() returned in
-  // 'levels' and strings_, to one allocation of 'bufferAllocator'. A string
-  // level makes the size of each key vary.
-  void encodeWithStringKeys(
-      std::span<uint64_t> levels,
-      size_t numRows,
-      std::vector<std::string_view>& encodedKeys,
-      const BufferAllocator& bufferAllocator) {
-    keySizes_.resize(numRows);
-    size_t numBytes{0};
-    for (size_t row = 0; row < numRows; ++row) {
-      keySizes_[row] = keyCodec_->keySize(
-          levelsOfRow(levels, row), stringsOfRow(row).value(), levelTypes_);
-      numBytes += keySizes_[row];
-    }
-    auto* output = static_cast<char*>(bufferAllocator(numBytes));
-    if (numBytes > 0) {
-      NIMBLE_CHECK_NOT_NULL(output, "Trie key allocator returned null");
-    }
-    encodedKeys.clear();
-    encodedKeys.reserve(numRows);
-    for (size_t row = 0; row < numRows; ++row) {
-      keyCodec_->encodeKey(
-          levelsOfRow(levels, row),
-          stringsOfRow(row).value(),
-          levelTypes_,
-          output);
-      encodedKeys.emplace_back(output, keySizes_[row]);
-      output += keySizes_[row];
-    }
-  }
-
   // Returns the key of 'levels' and 'strings', the levels of a row.
   std::string encodeKey(
       std::span<const uint64_t> levels,
@@ -279,7 +250,7 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
     const auto numLevels = columns_.size();
     const auto numValues = static_cast<size_t>(rows.size()) * numLevels;
     auto* levels = ensureLevels(numValues);
-    if (hasStringLevels_ && strings_.size() < numValues) {
+    if (hasStringLevels_) {
       strings_.resize(numValues);
     }
     for (size_t level = 0; level < numLevels; ++level) {
@@ -350,11 +321,8 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
     if (strings.has_value()) {
       // A descending string has no next string: "abb" followed by any number of
       // \xff bytes comes between "abc" and "abb". So this is no key of other
-      // values, but the key followed by a zero byte. It sorts right after the
-      // key, as no key starts with another one.
-      auto nextKey = encodeKey(levels, strings);
-      nextKey.push_back('\0');
-      return nextKey;
+      // values, but the position that the codec gives after the key.
+      return keyCodec_->nextKey(encodeKey(levels, strings));
     }
     if (!incrementIntegerLevels(levels)) {
       return std::nullopt;
@@ -401,9 +369,6 @@ class NimbleTrieIndexKeyEncoder final : public IndexKeyEncoder {
   // Holds the values of the string levels of the rows that the last call
   // encodes, laid out as levels_. They point into the vectors of the call.
   std::vector<std::string_view> strings_;
-  // Holds the size of the key of each row that the last encode() of string
-  // levels wrote.
-  std::vector<size_t> keySizes_;
 };
 
 // Calls 'function' with the unsigned integer type of an integral level of
@@ -534,7 +499,7 @@ class NimbleTrieKeyCodec final : public TrieKeyCodec {
     return bytes;
   }
 
-  void encodeKey(
+  char* encodeKey(
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
       std::span<const TrieKeyFormat::LevelType> levelTypes,
@@ -552,6 +517,7 @@ class NimbleTrieKeyCodec final : public TrieKeyCodec {
                 key)
           : writeIntegralLevel(levels[level], type, key);
     }
+    return key;
   }
 
   bool parseKey(
@@ -596,6 +562,16 @@ class NimbleTrieKeyCodec final : public TrieKeyCodec {
   }
 };
 
+// Throws unless the keys that a codec wrote from 'begin' to 'end' take the
+// 'numBytes' bytes that its keySize() returned for them.
+void checkKeyBytes(const char* begin, const char* end, size_t numBytes) {
+  // Does not subtract the positions, which is undefined for an 'end' outside of
+  // the memory of the keys.
+  NIMBLE_CHECK(
+      end == begin + numBytes,
+      "Trie key codec must write keys of the size that keySize() returns.");
+}
+
 } // namespace
 
 const std::shared_ptr<const TrieKeyCodec>& nimbleKeyCodec() {
@@ -633,7 +609,7 @@ size_t TrieKeyCodec::keySize(
   NIMBLE_NOT_IMPLEMENTED("Trie key codec does not support string levels.");
 }
 
-void TrieKeyCodec::encodeKey(
+char* TrieKeyCodec::encodeKey(
     std::span<const uint64_t> /*levels*/,
     std::span<const std::string_view> /*strings*/,
     std::span<const TrieKeyFormat::LevelType> /*levelTypes*/,
@@ -646,7 +622,61 @@ std::string TrieKeyCodec::encodeKey(
     std::span<const std::string_view> strings,
     std::span<const TrieKeyFormat::LevelType> levelTypes) const {
   std::string key(keySize(levels, strings, levelTypes), '\0');
-  encodeKey(levels, strings, levelTypes, key.data());
+  const auto* const end = encodeKey(levels, strings, levelTypes, key.data());
+  checkKeyBytes(key.data(), end, key.size());
+  return key;
+}
+
+void TrieKeyCodec::encodeKeys(
+    std::span<const uint64_t> levels,
+    std::span<const std::string_view> strings,
+    std::span<const TrieKeyFormat::LevelType> levelTypes,
+    const KeyCursor::BufferAllocator& bufferAllocator,
+    std::vector<std::string_view>& keys) const {
+  const auto numLevels = levelTypes.size();
+  NIMBLE_CHECK_GT(numLevels, 0);
+  NIMBLE_CHECK_EQ(levels.size() % numLevels, 0);
+  NIMBLE_CHECK_EQ(strings.size(), levels.size());
+  const auto numKeys = levels.size() / numLevels;
+  size_t numBytes{0};
+  for (size_t offset = 0; offset < levels.size(); offset += numLevels) {
+    numBytes += keySize(
+        levels.subspan(offset, numLevels),
+        strings.subspan(offset, numLevels),
+        levelTypes);
+  }
+  if (numBytes == 0) {
+    // Every key is empty.
+    keys.resize(keys.size() + numKeys);
+    return;
+  }
+  auto* const output = static_cast<char*>(bufferAllocator(numBytes));
+  NIMBLE_CHECK_NOT_NULL(output, "Trie key allocator returned null");
+  keys.reserve(keys.size() + numKeys);
+  auto* key = output;
+  for (size_t offset = 0; offset < levels.size(); offset += numLevels) {
+    auto* const end = encodeKey(
+        levels.subspan(offset, numLevels),
+        strings.subspan(offset, numLevels),
+        levelTypes,
+        key);
+    // Checks the position before it takes part in pointer arithmetic, which is
+    // undefined outside of the allocation.
+    constexpr std::less_equal<const char*> kIsAtOrBefore;
+    NIMBLE_CHECK(
+        kIsAtOrBefore(key, end),
+        "Trie key codec must return the position after a key.");
+    NIMBLE_CHECK(
+        kIsAtOrBefore(end, output + numBytes),
+        "Trie key codec must return the position after a key.");
+    keys.emplace_back(key, static_cast<size_t>(end - key));
+    key = end;
+  }
+  checkKeyBytes(output, key, numBytes);
+}
+
+std::string TrieKeyCodec::nextKey(std::string key) const {
+  key.push_back('\0');
   return key;
 }
 

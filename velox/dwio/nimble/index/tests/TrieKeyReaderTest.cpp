@@ -36,6 +36,8 @@
 #include <tuple>
 #include <vector>
 
+#include <folly/String.h>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
@@ -134,7 +136,7 @@ void setUint32(std::string& data, size_t offset, uint32_t value) {
 // A trie key codec whose keys are the levels big-endian at their
 // widths, with no null indicators. A shorter target is padded with zeros, and a
 // longer one lands past the keys of its leading bytes.
-class RawKeyCodec final : public TrieKeyCodec {
+class RawKeyCodec : public TrieKeyCodec {
  public:
   size_t keySize(
       std::span<const TrieKeyFormat::LevelType> levelTypes) const override {
@@ -177,6 +179,152 @@ class RawKeyCodec final : public TrieKeyCodec {
     }
     return target.size() > keyBytes;
   }
+};
+
+// A RawKeyCodec whose keys also hold the bytes of their strings as they are.
+// Each string ends at its first zero byte, which belongs to it, so no string
+// starts with another one.
+class RawStringKeyCodec : public RawKeyCodec {
+ public:
+  using RawKeyCodec::encodeKey;
+  using RawKeyCodec::keySize;
+  using RawKeyCodec::parseKey;
+
+  size_t keySize(
+      std::span<const uint64_t> /*levels*/,
+      std::span<const std::string_view> strings,
+      std::span<const TrieKeyFormat::LevelType> levelTypes) const override {
+    size_t bytes{0};
+    for (size_t level = 0; level < levelTypes.size(); ++level) {
+      bytes += TrieKeyFormat::isStringLevel(levelTypes[level])
+          ? strings[level].size()
+          : TrieKeyFormat::integerBytes(levelTypes[level]);
+    }
+    return bytes;
+  }
+
+  char* encodeKey(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
+      char* key) const override {
+    for (size_t level = 0; level < levelTypes.size(); ++level) {
+      if (TrieKeyFormat::isStringLevel(levelTypes[level])) {
+        key = std::copy(strings[level].begin(), strings[level].end(), key);
+        continue;
+      }
+      RawKeyCodec::encodeKey(
+          levels.subspan(level, 1), levelTypes.subspan(level, 1), key);
+      key += TrieKeyFormat::integerBytes(levelTypes[level]);
+    }
+    return key;
+  }
+
+  bool parseKey(
+      std::string_view target,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
+      velox::memory::MemoryPool* /*pool*/,
+      std::span<uint64_t> levels,
+      std::span<std::string_view> strings,
+      velox::BufferPtr& /*buffer*/) const override {
+    for (size_t level = 0; level < levelTypes.size(); ++level) {
+      if (TrieKeyFormat::isStringLevel(levelTypes[level])) {
+        const auto end = target.find('\0');
+        if (end == std::string_view::npos) {
+          // The target ends within a string. No key has such a string, so the
+          // levels after it do not matter.
+          strings[level] = target;
+          return false;
+        }
+        strings[level] = target.substr(0, end + 1);
+        target.remove_prefix(end + 1);
+        continue;
+      }
+      const auto width = TrieKeyFormat::integerBytes(levelTypes[level]);
+      RawKeyCodec::parseKey(
+          target.substr(0, width),
+          levelTypes.subspan(level, 1),
+          levels.subspan(level, 1));
+      if (target.size() < width) {
+        std::ranges::fill(levels.subspan(level + 1), 0);
+        std::ranges::fill(strings.subspan(level + 1), std::string_view{});
+        return false;
+      }
+      target.remove_prefix(width);
+    }
+    return !target.empty();
+  }
+};
+
+// A RawStringKeyCodec that overrides the functions with a default for keys with
+// strings: it counts the batches that it encodes, and ends the keys that
+// nextKey() returns with a '!'.
+class CustomStringKeyCodec final : public RawStringKeyCodec {
+ public:
+  using RawStringKeyCodec::encodeKeys;
+
+  void encodeKeys(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
+      const KeyCursor::BufferAllocator& bufferAllocator,
+      std::vector<std::string_view>& keys) const override {
+    ++numBatches_;
+    RawStringKeyCodec::encodeKeys(
+        levels, strings, levelTypes, bufferAllocator, keys);
+  }
+
+  std::string nextKey(std::string key) const override {
+    return key + '!';
+  }
+
+  uint32_t numBatches() const {
+    return numBatches_;
+  }
+
+ private:
+  mutable uint32_t numBatches_{0};
+};
+
+// A RawStringKeyCodec whose keySize() returns one byte more than a key takes.
+class WrongSizeStringKeyCodec final : public RawStringKeyCodec {
+ public:
+  using RawStringKeyCodec::keySize;
+
+  size_t keySize(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const TrieKeyFormat::LevelType> levelTypes) const override {
+    return RawStringKeyCodec::keySize(levels, strings, levelTypes) + 1;
+  }
+};
+
+// A RawStringKeyCodec whose encodeKey() returns a wrong position after the key:
+// call i is off by entry i of 'offsets'.
+class WrongEndStringKeyCodec final : public RawStringKeyCodec {
+ public:
+  using RawStringKeyCodec::encodeKey;
+
+  explicit WrongEndStringKeyCodec(std::vector<int32_t> offsets)
+      : offsets_{std::move(offsets)} {}
+
+  char* encodeKey(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
+      char* key) const override {
+    return RawStringKeyCodec::encodeKey(levels, strings, levelTypes, key) +
+        offsets_.at(numKeys_++);
+  }
+
+  size_t numKeys() const {
+    return numKeys_;
+  }
+
+ private:
+  const std::vector<int32_t> offsets_;
+
+  mutable size_t numKeys_{0};
 };
 
 // A row of integral and string key columns: the value of each integral column
@@ -1218,6 +1366,313 @@ TEST_F(TrieKeyReaderTest, readsStringLevels) {
       }
     }
   }
+}
+
+// A codec can keep strings as they are and find where they end in a target by
+// itself. A seek lands where the bytes of the target sort among the keys: every
+// prefix of a key, a key with a byte changed or with bytes after it, and random
+// bytes.
+TEST_F(TrieKeyReaderTest, seeksStringsThatTheCodecEnds) {
+  keyCodec_ = std::make_shared<const RawStringKeyCodec>();
+  std::mt19937 rng{17};
+  const std::vector<char> stringBytes{'\x01', 'a', 'b', '\xff'};
+  std::vector<std::string> distinctStrings;
+  for (uint32_t i = 0; i < 300; ++i) {
+    std::string string;
+    for (uint32_t size = rng() % 20; size > 0; --size) {
+      string.push_back(stringBytes[rng() % stringBytes.size()]);
+    }
+    distinctStrings.push_back(string + '\0');
+  }
+  struct TestParam {
+    std::string name;
+    velox::RowTypePtr type;
+    uint32_t numRows;
+
+    std::string debugString() const {
+      return fmt::format("{}, {} rows", name, numRows);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"string", velox::ROW("s", velox::VARCHAR()), 100},
+      {"string first",
+       velox::ROW({{"s", velox::VARCHAR()}, {"i", velox::BIGINT()}}),
+       400},
+      {"string last",
+       velox::ROW({{"i", velox::INTEGER()}, {"s", velox::VARBINARY()}}),
+       400},
+      {"string in the middle",
+       velox::ROW(
+           {{"i", velox::INTEGER()},
+            {"s", velox::VARBINARY()},
+            {"t", velox::SMALLINT()}}),
+       1'000},
+      {"two strings",
+       velox::ROW({{"s", velox::VARCHAR()}, {"t", velox::VARCHAR()}}),
+       400},
+      {"strings around an integer",
+       velox::ROW(
+           {{"s", velox::VARCHAR()},
+            {"i", velox::TINYINT()},
+            {"t", velox::VARCHAR()}}),
+       400},
+      {"one row",
+       velox::ROW({{"s", velox::VARCHAR()}, {"i", velox::BIGINT()}}),
+       1},
+  };
+  // No integer ends in a zero byte, so no prefix of a key padded with zeros is
+  // another key, which RawKeyCodec could not tell from it.
+  const std::vector<int64_t> integers{-3, 1, 7, 100};
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto& type = testData.type;
+    // Pairs of a key and its row, in the order of the keys.
+    std::vector<std::pair<std::string, MixedRow>> keyedRows;
+    for (uint32_t i = 0; i < testData.numRows; ++i) {
+      MixedRow row{
+          .ints = std::vector<int64_t>(type->size()),
+          .strings = std::vector<std::string>(type->size())};
+      std::vector<uint64_t> levels(type->size());
+      std::vector<std::string_view> strings(type->size());
+      std::vector<TrieKeyFormat::LevelType> levelTypes;
+      for (uint32_t column = 0; column < type->size(); ++column) {
+        const auto kind = type->childAt(column)->kind();
+        levelTypes.push_back(
+            TrieKeyFormat::levelTypeOf(kind, /*ascending=*/true).value());
+        if (TrieKeyFormat::isStringLevel(levelTypes.back())) {
+          row.strings[column] = distinctStrings[rng() % distinctStrings.size()];
+          strings[column] = row.strings[column];
+          continue;
+        }
+        row.ints[column] = integers[rng() % integers.size()];
+        // Flips the sign bit of the value at the width of its column.
+        const auto width = TrieKeyFormat::integerBytes(levelTypes.back());
+        levels[column] = static_cast<uint64_t>(row.ints[column]) ^
+            (uint64_t{1} << (8 * width - 1));
+      }
+      auto key = keyCodec_->encodeKey(levels, strings, levelTypes);
+      keyedRows.emplace_back(std::move(key), std::move(row));
+    }
+    std::stable_sort(
+        keyedRows.begin(),
+        keyedRows.end(),
+        [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    std::vector<std::string> expected;
+    std::vector<MixedRow> rows;
+    expected.reserve(keyedRows.size());
+    rows.reserve(keyedRows.size());
+    for (auto& [key, row] : keyedRows) {
+      expected.push_back(key);
+      rows.push_back(std::move(row));
+    }
+
+    std::vector<std::string> targets{""};
+    const auto stride = std::max<size_t>(1, expected.size() / 40);
+    for (size_t row = 0; row < expected.size(); row += stride) {
+      const auto& key = expected[row];
+      for (size_t size = 0; size < key.size(); ++size) {
+        targets.push_back(key.substr(0, size));
+        for (const char byte : {'\0', 'a', '\xff'}) {
+          auto& target = targets.emplace_back(key);
+          target[size] = byte;
+          targets.push_back(key.substr(0, size) + byte);
+        }
+      }
+      for (const auto& suffix :
+           {std::string(1, '\0'), std::string(1, '\xff'), key}) {
+        targets.push_back(key + suffix);
+      }
+    }
+    const std::vector<char> targetBytes{
+        '\0', '\x01', 'a', 'b', '\x7f', '\x80', '\xff'};
+    for (uint32_t i = 0; i < 1'000; ++i) {
+      auto& target = targets.emplace_back();
+      for (uint32_t size = rng() % 12; size > 0; --size) {
+        target.push_back(targetBytes[rng() % targetBytes.size()]);
+      }
+    }
+
+    const auto input = makeMixedRows(type, rows);
+    for (const bool cacheEncodingViews : {false, true}) {
+      SCOPED_TRACE(fmt::format("cacheEncodingViews {}", cacheEncodingViews));
+      cacheEncodingViews_ = cacheEncodingViews;
+      const auto index =
+          buildInput(input, /*sortOrders=*/{}, /*readFactors=*/{});
+      checkRowReads(*index, expected);
+      for (const auto& target : targets) {
+        SCOPED_TRACE(folly::hexlify(target));
+        checkSeeks(*index, expected, target);
+      }
+    }
+  }
+}
+
+// The size of a key, or of the keys of a batch, is the size of its allocation.
+TEST_F(TrieKeyReaderTest, rejectsCodecsWithWrongKeySizes) {
+  const std::vector<uint64_t> levels{0, 7};
+  const std::vector<std::string_view> strings{"ab", ""};
+  const std::vector<TrieKeyFormat::LevelType> levelTypes{
+      TrieKeyFormat::LevelType::kAscendingString,
+      TrieKeyFormat::LevelType::kUint8};
+  std::string buffer;
+  const KeyCursor::BufferAllocator bufferAllocator = [&](size_t size) {
+    buffer.resize(size);
+    return buffer.data();
+  };
+  std::vector<std::string_view> keys;
+  keyCodec_ = std::make_shared<const RawStringKeyCodec>();
+  EXPECT_EQ(keyCodec_->encodeKey(levels, strings, levelTypes), "ab\x07");
+  keyCodec_->encodeKeys(levels, strings, levelTypes, bufferAllocator, keys);
+  EXPECT_EQ(keys, std::vector<std::string_view>{"ab\x07"});
+
+  keyCodec_ = std::make_shared<const WrongSizeStringKeyCodec>();
+  NIMBLE_ASSERT_THROW(
+      keyCodec_->encodeKey(levels, strings, levelTypes),
+      "Trie key codec must write keys of the size that keySize() returns");
+  NIMBLE_ASSERT_THROW(
+      keyCodec_->encodeKeys(levels, strings, levelTypes, bufferAllocator, keys),
+      "Trie key codec must write keys of the size that keySize() returns");
+
+  // Two keys of 3 bytes each. The first one already ends outside of their
+  // memory, so the codec writes no second one. The offsets add up to the right
+  // size of both. The memory has room around it, so that the wrong positions
+  // are valid pointers.
+  constexpr size_t kPadding{8};
+  const KeyCursor::BufferAllocator paddedAllocator = [&](size_t size) {
+    buffer.resize(size + 2 * kPadding);
+    return buffer.data() + kPadding;
+  };
+  const std::vector<uint64_t> levelsOfTwoKeys{0, 7, 0, 8};
+  const std::vector<std::string_view> stringsOfTwoKeys{"ab", "", "cd", ""};
+  for (const auto& offsets :
+       std::vector<std::vector<int32_t>>{{-4, 4}, {4, -4}}) {
+    SCOPED_TRACE(fmt::format("offset {}", offsets.front()));
+    const auto codec = std::make_shared<const WrongEndStringKeyCodec>(offsets);
+    keyCodec_ = codec;
+    NIMBLE_ASSERT_THROW(
+        keyCodec_->encodeKeys(
+            levelsOfTwoKeys,
+            stringsOfTwoKeys,
+            levelTypes,
+            paddedAllocator,
+            keys),
+        "Trie key codec must return the position after a key");
+    EXPECT_EQ(codec->numKeys(), 1);
+  }
+}
+
+// Keys without bytes need no memory.
+TEST_F(TrieKeyReaderTest, encodesEmptyKeysWithoutAllocation) {
+  keyCodec_ = std::make_shared<const RawStringKeyCodec>();
+  const std::vector<TrieKeyFormat::LevelType> levelTypes{
+      TrieKeyFormat::LevelType::kAscendingString};
+  const KeyCursor::BufferAllocator bufferAllocator = [](size_t size) -> void* {
+    ADD_FAILURE() << "Allocated " << size << " bytes";
+    return nullptr;
+  };
+  std::vector<std::string_view> keys{"before"};
+  keyCodec_->encodeKeys(
+      std::vector<uint64_t>(2),
+      std::vector<std::string_view>(2),
+      levelTypes,
+      bufferAllocator,
+      keys);
+  EXPECT_EQ(keys, (std::vector<std::string_view>{"before", "", ""}));
+}
+
+// A cursor encodes each batch of keys with one call of encodeKeys(), and the
+// key encoder moves a bound past a key to the position that nextKey() gives.
+TEST_F(TrieKeyReaderTest, usesTheBatchesAndTheNextKeysOfItsCodec) {
+  const auto type = velox::ROW("s", velox::VARCHAR());
+  const auto makeRows = [&](const std::vector<std::string>& strings) {
+    std::vector<MixedRow> rows;
+    rows.reserve(strings.size());
+    for (const auto& string : strings) {
+      rows.push_back({.ints = {0}, .strings = {string}});
+    }
+    return makeMixedRows(type, rows);
+  };
+  const std::vector<std::string> strings{"a", "b", "c", "d", "e"};
+
+  const auto customCodec = std::make_shared<const CustomStringKeyCodec>();
+  keyCodec_ = customCodec;
+  const auto customIndex =
+      buildInput(makeRows(strings), /*sortOrders=*/{}, /*readFactors=*/{});
+  EXPECT_EQ(customCodec->numBatches(), 0);
+  EXPECT_EQ(readBatches(*customIndex, /*startRow=*/0, /*maxKeys=*/2), strings);
+  EXPECT_EQ(customCodec->numBatches(), 3);
+
+  // Pairs of a codec and what its nextKey() adds to a key. The first has the
+  // default nextKey().
+  const std::vector<std::pair<std::shared_ptr<const TrieKeyCodec>, std::string>>
+      codecs{
+          {std::make_shared<const RawStringKeyCodec>(), std::string(1, '\0')},
+          {customCodec, "!"},
+      };
+  for (const auto& [codec, suffix] : codecs) {
+    keyCodec_ = codec;
+    const auto index =
+        buildInput(makeRows(strings), /*sortOrders=*/{}, /*readFactors=*/{});
+    const TrieClusterIndexFactory factory{"test.raw_string_keys", codec};
+    const auto encoder = factory.createKeyEncoder(
+        type->names(), type, {SortOrder{.ascending = true}}, pool_.get());
+    for (const bool lowerInclusive : {true, false}) {
+      for (const bool upperInclusive : {true, false}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "suffix {}, lowerInclusive {}, upperInclusive {}",
+                folly::hexlify(suffix),
+                lowerInclusive,
+                upperInclusive));
+        velox::serializer::IndexBounds bounds;
+        bounds.indexColumns = type->names();
+        bounds.set(
+            velox::serializer::IndexBound{makeRows({"b"}), lowerInclusive},
+            velox::serializer::IndexBound{makeRows({"d"}), upperInclusive});
+        const auto keys = encoder->encodeIndexBounds(bounds);
+        ASSERT_EQ(keys.size(), 1);
+        const auto lowerKey = keys[0].lowerKey.value();
+        const auto upperKey = keys[0].upperKey.value();
+        EXPECT_EQ(lowerKey, lowerInclusive ? "b" : "b" + suffix);
+        EXPECT_EQ(upperKey, upperInclusive ? "d" + suffix : "d");
+        // The first row of the range, and the first one after it.
+        EXPECT_EQ(
+            index->seek(lowerKey, /*inclusive=*/true), lowerInclusive ? 1 : 2);
+        EXPECT_EQ(
+            index->seek(upperKey, /*inclusive=*/true), upperInclusive ? 4 : 3);
+      }
+    }
+  }
+}
+
+// A key encoder encodes each batch of rows alone, also after a larger one,
+// whose strings it still has memory for.
+TEST_F(TrieKeyReaderTest, encodesBatchesOfFewerRows) {
+  const auto type = velox::ROW("s", velox::VARCHAR());
+  const auto codec = std::make_shared<const CustomStringKeyCodec>();
+  const TrieClusterIndexFactory factory{"test.raw_string_keys", codec};
+  const auto encoder = factory.createKeyEncoder(
+      type->names(), type, {SortOrder{.ascending = true}}, pool_.get());
+  for (const auto& strings :
+       {std::vector<std::string>{"a", "b", "c"},
+        std::vector<std::string>{"d"},
+        std::vector<std::string>{"e", "f"}}) {
+    SCOPED_TRACE(strings.size());
+    std::vector<MixedRow> rows;
+    rows.reserve(strings.size());
+    for (const auto& string : strings) {
+      rows.push_back({.ints = {0}, .strings = {string}});
+    }
+    std::string buffer;
+    std::vector<std::string_view> keys;
+    encoder->encode(makeMixedRows(type, rows), keys, [&](size_t size) {
+      buffer.resize(size);
+      return buffer.data();
+    });
+    EXPECT_EQ(
+        keys, (std::vector<std::string_view>{strings.begin(), strings.end()}));
+  }
+  EXPECT_EQ(codec->numBatches(), 3);
 }
 
 // The strings of a level take the smallest of Constant, Dictionary, Fsst and

@@ -1055,6 +1055,14 @@ ClusterIndexBase::Layout ClusterIndexBase::layout(bool detail) const {
   return result;
 }
 
+std::string_view ClusterIndexBase::keyFormat(const Section& rootSection) {
+  const auto* const format = getIndexRoot(rootSection)->key_format();
+  if (format == nullptr) {
+    return {};
+  }
+  return {reinterpret_cast<const char*>(format->data()), format->size()};
+}
+
 // ---------------------------------------------------------------------------
 // ClusterIndexBase::DecodedChunk
 // ---------------------------------------------------------------------------

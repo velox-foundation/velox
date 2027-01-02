@@ -102,6 +102,12 @@ table ClusterIndex {
   /// row. Point lookups through NimbleIndexProjector require it. Roots written
   /// before it read as false.
   no_duplicate_key:bool = false;
+
+  /// The format of the keys in this file, such as where their strings end, for
+  /// an index whose files can have different formats. The factory of the index
+  /// writes and reads these bytes. Nimble only stores them. Unset when there
+  /// are none, as in the built-in indexes.
+  key_format:[ubyte];
 }
 
 root_type ClusterIndex;

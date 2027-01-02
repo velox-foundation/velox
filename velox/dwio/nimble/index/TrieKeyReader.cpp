@@ -727,13 +727,6 @@ std::span<std::string_view> stringScratch(
   return growScratch(strings, static_cast<size_t>(numRows) * numLevels);
 }
 
-// Returns room for the key sizes of 'numRows' rows, per thread like
-// levelScratch().
-std::span<size_t> keySizeScratch(uint32_t numRows) {
-  thread_local std::vector<size_t> keySizes;
-  return growScratch(keySizes, numRows);
-}
-
 // The values of one level that the rows of a batch span, from the value that
 // holds the first row to the value that holds the last row, which a batch reads
 // together.
@@ -948,52 +941,22 @@ void TrieKeyReader::readKeys(
   if (numRows == 0) {
     return;
   }
+  const auto levels = levelScratch(numRows, numLevels_);
   if (hasStringLevels_) {
-    readStringKeys(startRow, numRows, keys, bufferAllocator);
+    const auto strings = stringScratch(numRows, numLevels_);
+    levelsOf(startRow, numRows, levels, strings);
+    keyCodec_->encodeKeys(levels, strings, levelTypes_, bufferAllocator, keys);
     return;
   }
   const auto keySize = keyCodec_->keySize(levelTypes_);
   auto* const buffer = static_cast<char*>(
       bufferAllocator(static_cast<size_t>(numRows) * keySize));
   NIMBLE_CHECK_NOT_NULL(buffer);
-  const auto levels = levelScratch(numRows, numLevels_);
   levelsOf(startRow, numRows, levels, /*strings=*/{});
   keyCodec_->encodeKeys(levels, levelTypes_, buffer);
   keys.reserve(keys.size() + numRows);
   for (uint32_t row = 0; row < numRows; ++row) {
     keys.emplace_back(buffer + static_cast<size_t>(row) * keySize, keySize);
-  }
-}
-
-void TrieKeyReader::readStringKeys(
-    uint32_t startRow,
-    uint32_t numRows,
-    std::vector<std::string_view>& keys,
-    const KeyCursor::BufferAllocator& bufferAllocator) const {
-  const auto levels = levelScratch(numRows, numLevels_);
-  const auto strings = stringScratch(numRows, numLevels_);
-  levelsOf(startRow, numRows, levels, strings);
-  const auto keySizes = keySizeScratch(numRows);
-  size_t numBytes{0};
-  for (uint32_t row = 0; row < numRows; ++row) {
-    const auto offset = static_cast<size_t>(row) * numLevels_;
-    const auto rowLevels = levels.subspan(offset, numLevels_);
-    const auto rowStrings = strings.subspan(offset, numLevels_);
-    keySizes[row] = keyCodec_->keySize(rowLevels, rowStrings, levelTypes_);
-    numBytes += keySizes[row];
-  }
-  auto* buffer = static_cast<char*>(bufferAllocator(numBytes));
-  NIMBLE_CHECK_NOT_NULL(buffer);
-  keys.reserve(keys.size() + numRows);
-  for (uint32_t row = 0; row < numRows; ++row) {
-    const auto offset = static_cast<size_t>(row) * numLevels_;
-    keyCodec_->encodeKey(
-        levels.subspan(offset, numLevels_),
-        strings.subspan(offset, numLevels_),
-        levelTypes_,
-        buffer);
-    keys.emplace_back(buffer, keySizes[row]);
-    buffer += keySizes[row];
   }
 }
 

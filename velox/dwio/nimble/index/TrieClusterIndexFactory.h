@@ -25,6 +25,7 @@
 #include "velox/buffer/Buffer.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/dwio/nimble/index/ClusterIndexFactory.h"
+#include "velox/dwio/nimble/index/KeyCursor.h"
 #include "velox/dwio/nimble/index/TrieKeyFormat.h"
 
 namespace facebook::nimble::index {
@@ -109,16 +110,21 @@ class TrieKeyCodec {
   /// read at an integral level, whose value is in 'levels'.
   ///
   /// Keys with string levels go through this overload and those below with
-  /// 'strings'. A codec that does not override them throws for such keys. Keys
-  /// with string levels must sort bytewise, and none may start with another.
+  /// 'strings'. A codec that does not override them throws for such keys.
+  ///
+  /// A codec can keep the bytes of a string as they are in a key. Then no
+  /// string of a level may start with another one, which the writer does not
+  /// check: after the key of "a" and 0x62, 6162, the key of "ab" would sort by
+  /// its next level.
   virtual size_t keySize(
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
       std::span<const TrieKeyFormat::LevelType> levelTypes) const;
 
   /// Writes the key of 'levels' and 'strings', as for keySize() above, to the
-  /// keySize(levels, strings, levelTypes) bytes at 'key'.
-  virtual void encodeKey(
+  /// keySize(levels, strings, levelTypes) bytes at 'key', and returns the
+  /// position after it.
+  virtual char* encodeKey(
       std::span<const uint64_t> levels,
       std::span<const std::string_view> strings,
       std::span<const TrieKeyFormat::LevelType> levelTypes,
@@ -130,6 +136,23 @@ class TrieKeyCodec {
       std::span<const std::string_view> strings,
       std::span<const TrieKeyFormat::LevelType> levelTypes) const;
 
+  /// Appends the keys of a batch of rows with string levels to 'keys', and
+  /// writes their bytes to one allocation of 'bufferAllocator'. 'levels' and
+  /// 'strings' hold the levels of each row after those of the row before. A
+  /// codec overrides it to write a batch without calls per row.
+  virtual void encodeKeys(
+      std::span<const uint64_t> levels,
+      std::span<const std::string_view> strings,
+      std::span<const TrieKeyFormat::LevelType> levelTypes,
+      const KeyCursor::BufferAllocator& bufferAllocator,
+      std::vector<std::string_view>& keys) const;
+
+  /// Returns a key that sorts right after 'key', the key of a row with string
+  /// levels, and at or before every later key of an index. The default is 'key'
+  /// followed by a zero byte, for keys that sort bytewise and none of which
+  /// starts with another. A codec of other keys overrides it.
+  virtual std::string nextKey(std::string key) const;
+
   /// Stores in 'levels' and 'strings' the levels of 'target', the key of a
   /// seek, among keys whose levels have the types 'levelTypes', and returns
   /// what parseKey() without 'strings' returns. Stores the value of each
@@ -138,6 +161,19 @@ class TrieKeyCodec {
   /// unspecified. The strings point into 'target', or into 'buffer' when
   /// 'target' does not hold their bytes as they are. 'buffer' is allocated from
   /// 'pool' when a string needs it and it is null or too small.
+  ///
+  /// The codec finds where each string of 'target' ends. Nimble's codec looks
+  /// for its terminator. A codec that keeps strings as they are knows the
+  /// format of the strings. When the files of an index have different formats,
+  /// its factory records the format of each file as its
+  /// ClusterIndexConfig::keyFormat, and createReader() opens the file with
+  /// a codec of that format.
+  ///
+  /// When 'target' ends within an ascending string, the string is the rest of
+  /// its bytes, which no key of the index has at this level, and the levels
+  /// after it do not matter. A codec must reject a target that ends within a
+  /// descending string, as Nimble's does: it sorts right before the keys whose
+  /// strings start with the rest of its bytes, where no string sorts.
   ///
   /// A key followed by more bytes sorts right after the key, so it returns the
   /// levels of the key and true.
@@ -195,10 +231,11 @@ class TrieClusterIndexFactory : public ClusterIndexFactory {
   /// For a BIGINT key column, ascending, the values 5 and 6 are the levels
   /// 5 ^ 2^63 and 6 ^ 2^63, and an exclusive lower bound of 5 is the key of 6.
   ///
-  /// With a VARCHAR or VARBINARY key column, such a bound moves to its key
-  /// followed by a zero byte, which sorts right after the key. A string has a
-  /// next string only in ascending order, so Velox's key encoder fails to move
-  /// a bound past most strings of a descending column.
+  /// With a VARCHAR or VARBINARY key column, such a bound moves to the position
+  /// right after its key that the codec's nextKey() returns, by default the key
+  /// followed by a zero byte. A string has a next string only in ascending
+  /// order, so Velox's key encoder fails to move a bound past most strings of a
+  /// descending column.
   std::unique_ptr<IndexKeyEncoder> createKeyEncoder(
       const std::vector<std::string>& columns,
       const velox::RowTypePtr& inputType,

@@ -72,6 +72,7 @@ ClusterIndexWriterBase::ClusterIndexWriterBase(
       noDuplicateKey_{options.noDuplicateKey},
       keyStreamLayout_{options.keyStreamLayout},
       keyStreamId_{options.keyStreamId},
+      keyFormat_{std::move(options.keyFormat)},
       keyChunkBuilder_{std::move(keyChunkBuilder)} {
   NIMBLE_CHECK_NOT_NULL(pool_, "memory pool must not be null");
   NIMBLE_CHECK_NOT_NULL(keyChunkBuilder_);
@@ -289,6 +290,12 @@ std::optional<IndexDescriptor> ClusterIndexWriterBase::close(
   auto partitionRowCountsVector =
       builder.CreateVector(indexRoot_->partitionRowCounts);
 
+  const auto keyFormatVector = keyFormat_.empty()
+      ? flatbuffers::Offset<flatbuffers::Vector<uint8_t>>{}
+      : builder.CreateVector(
+            reinterpret_cast<const uint8_t*>(keyFormat_.data()),
+            keyFormat_.size());
+
   // A Stripe layout index locates the ClusterIndexGroup of each stripe group
   // in index_groups, and leaves index_partitions unset.
   const bool stripeLayout = keyStreamLayout_ == KeyStreamLayout::kStripe;
@@ -306,7 +313,8 @@ std::optional<IndexDescriptor> ClusterIndexWriterBase::close(
                            : serialization::KeyStreamLayout_Partition),
           keyStreamId_.value_or(0),
           stripeLayout ? partitionsVector : noSections,
-          noDuplicateKey_));
+          noDuplicateKey_,
+          keyFormatVector));
 
   return IndexDescriptor{
       .family = IndexFamily::Cluster,
