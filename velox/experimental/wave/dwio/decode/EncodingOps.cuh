@@ -582,16 +582,28 @@ struct EncodedFormat {
   }
 };
 /// Returns value 'row' of a node of unsigned values of up to 64 bits with an
-/// encoding of nimbleLeaf() or BlockBitPacking. Used by prepare ops, where
-/// the encoding of a child is not a template parameter.
+/// encoding of nimbleLeaf() or BlockBitPacking.
 inline __device__ uint64_t
-nimbleScalar(const EncodingContext& c, int32_t node, int32_t row) {
+nimbleLeafOrBlockBits(const EncodingContext& c, int32_t node, int32_t row) {
   const auto& n = c.nodes[node];
   if (n.encoding == NimbleEncoding::kBlockBitPacking ||
       n.encoding == NimbleEncoding::kBlockBitPackingV2) {
     return blockBitsValue<uint64_t>(c, n, row);
   }
   return nimbleLeaf(c, node, row);
+}
+
+/// Returns value 'row' of a node of unsigned values of up to 64 bits with an
+/// encoding of nimbleLeafOrBlockBits() or a Dictionary of these. Used by
+/// prepare ops, where the encoding of a child is not a template parameter.
+inline __device__ uint64_t
+nimbleScalar(const EncodingContext& c, int32_t node, int32_t row) {
+  const auto& n = c.nodes[node];
+  if (n.encoding == NimbleEncoding::kDictionary) {
+    const auto index = nimbleLeafOrBlockBits(c, n.children[1], row);
+    return nimbleLeafOrBlockBits(c, n.children[0], static_cast<int32_t>(index));
+  }
+  return nimbleLeafOrBlockBits(c, node, row);
 }
 
 /// Reads integers with nimbleScalar(). The accessor of the children of bool
