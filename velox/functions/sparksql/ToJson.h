@@ -56,6 +56,26 @@ void appendDecimal(T value, const Type& type, std::string& result) {
   result.append(buffer.data(), len);
 }
 
+// Appends a time of 'micros' microseconds after midnight. A map key is written
+// as the number of nanoseconds after midnight. Other times are written as
+// HH:mm:ss and the fraction of a second without trailing zeros, e.g.
+// "15:00:01.1234".
+inline void appendTime(int64_t micros, bool isMapKey, std::string& result) {
+  if (isMapKey) {
+    folly::toAppend<std::string, int64_t>(
+        micros * Timestamp::kNanosecondsInMicrosecond, &result);
+    return;
+  }
+  static const TimestampToStringOptions kOptions{
+      .precision = TimestampPrecision::kMicroseconds,
+      .skipTrailingZeros = true,
+      .mode = TimestampToStringOptions::Mode::kTimeOnly,
+  };
+  result.append("\"")
+      .append(Timestamp::fromMicros(micros).toString(kOptions))
+      .append("\"");
+}
+
 // Forward declarations for explicit specializations.
 template <TypeKind kind>
 void toJson(
@@ -147,10 +167,12 @@ inline void toJson<TypeKind::BIGINT>(
     const exec::GenericView& input,
     std::string& result,
     const JsonOptions& /*options*/,
-    bool /*isMapKey*/) {
+    bool isMapKey) {
   auto value = input.castTo<int64_t>();
   if (input.type()->isDecimal()) {
     appendDecimal(value, *input.type(), result);
+  } else if (input.type()->equivalent(*TIME_MICRO_UTC())) {
+    appendTime(value, isMapKey, result);
   } else {
     folly::toAppend<std::string, int64_t>(value, &result);
   }

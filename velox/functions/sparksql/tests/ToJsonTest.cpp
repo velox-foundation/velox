@@ -356,6 +356,39 @@ TEST_F(ToJsonTest, basicDate) {
   testToJson(input, expected);
 }
 
+TEST_F(ToJsonTest, basicTime) {
+  auto data = makeNullableFlatVector<int64_t>(
+      {45'296'123'456, 0, 1'000, 54'001'123'400, 86'399'999'999, std::nullopt},
+      TIME_MICRO_UTC());
+  auto input = makeNamedRowVector("t", data);
+  auto expected = makeFlatVector<std::string>(
+      {R"({"t":"12:34:56.123456"})",
+       R"({"t":"00:00:00"})",
+       R"({"t":"00:00:00.001"})",
+       R"({"t":"15:00:01.1234"})",
+       R"({"t":"23:59:59.999999"})",
+       R"({})"});
+  testToJson(input, expected);
+
+  testToJson(
+      makeArrayVector<int64_t>(
+          {{45'296'123'400, 0}, {1'000}, {86'399'999'999}}, TIME_MICRO_UTC()),
+      makeFlatVector<std::string>(
+          {R"(["12:34:56.1234","00:00:00"])",
+           R"(["00:00:00.001"])",
+           R"(["23:59:59.999999"])"}));
+
+  // Map keys are written as nanoseconds.
+  auto timeKeys = makeMapVector(
+      {0, 1, 2},
+      makeFlatVector<int64_t>({1, 0, 86'399'999'999}, TIME_MICRO_UTC()),
+      makeFlatVector<int32_t>({1, 2, 3}));
+  testToJson(
+      timeKeys,
+      makeFlatVector<std::string>(
+          {R"({"1000":1})", R"({"0":2})", R"({"86399999999000":3})"}));
+}
+
 TEST_F(ToJsonTest, nestedComplexType) {
   // ROW(VARCHAR, ARRAY(INTEGER), MAP(VARCHAR, INTEGER),
   //     ROW(VARCHAR, ARRAY(INTEGER)))
