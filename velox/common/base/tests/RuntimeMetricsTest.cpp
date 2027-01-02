@@ -158,6 +158,22 @@ TEST_F(RuntimeMetricsTest, wallTimerWithWriter) {
   EXPECT_GE(metric.sum, 1'000'000);
 }
 
+TEST_F(RuntimeMetricsTest, counterAggregationPolicy) {
+  ConcurrentRuntimeStatWriter writer;
+  const auto counter = RuntimeCounter::perOperatorBytes(10);
+  writer.addRuntimeStat("bytes", counter);
+  writer.addRuntimeStat("bytes", counter);
+
+  const auto stats = writer.runtimeStats();
+  const auto& metric = stats.at("bytes");
+  EXPECT_TRUE(metric.isPerOperator());
+  testMetric(metric, 20, 2, 10, 10);
+  VELOX_ASSERT_THROW(
+      writer.addRuntimeStat(
+          "bytes", RuntimeCounter(1, RuntimeCounter::Unit::kBytes)),
+      "(PerOperator vs. PerEvent) Aggregation policy mismatch for runtime stat");
+}
+
 class SetThreadLocalRuntimeStatTest : public testing::Test {};
 
 TEST_F(SetThreadLocalRuntimeStatTest, singleMetric) {
