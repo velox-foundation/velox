@@ -26,6 +26,30 @@ target_link_libraries(
   gflags::gflags
 )
 
+# The benchmark writes its files through the connector, in OSS builds only as
+# Parquet files.
+if(VELOX_ENABLE_PARQUET)
+  add_executable(velox_paimon_merge_benchmark PaimonMergeBenchmark.cpp)
+
+  target_link_libraries(
+    velox_paimon_merge_benchmark
+    velox_paimon_connector
+    velox_dwio_common
+    velox_dwio_parquet_reader
+    velox_dwio_parquet_writer
+    velox_exec
+    velox_expression
+    velox_memory
+    velox_test_util
+    velox_vector
+    velox_vector_test_lib
+    Folly::folly
+    Folly::follybenchmark
+    fmt::fmt
+    gflags::gflags
+  )
+endif()
+
 add_executable(velox_paimon_scan_benchmark PaimonScanBenchmark.cpp)
 
 target_link_libraries(
