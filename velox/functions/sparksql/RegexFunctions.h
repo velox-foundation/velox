@@ -81,10 +81,23 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> regexpExtractSignatures();
 /// If a string has a substring that matches the given pattern, replace
 /// the match in the string with overwrite and return the string. If
 /// optional parameter position is provided, only make replacements
-/// after that position in the string (1 indexed).
+/// starting at that position in the string (1 indexed).
 ///
 /// If position <= 0, throw error.
-/// If position > length string, return string.
+/// If position > length of string, return string. An empty string is still
+/// searched at position 1, as in Spark. If position >= 1, the pattern is
+/// compiled first, so a pattern that RE2 rejects throws for each position.
+/// Spark does the same for a pattern that Java rejects.
+/// An overwrite that refers to a named group that does not exist, such as
+/// ${missing}, throws for each row that is searched, even if the pattern does
+/// not match. Spark returns the string if the pattern does not match. Such an
+/// overwrite does not throw for a row that is not searched because of its
+/// position.
+/// Position counts characters (code points), as in Spark 4.0.5, 4.1.4, 4.2.1,
+/// 4.3.0 and later (SPARK-57932). Each ill-formed UTF-8 subsequence counts as
+/// one character, as in the Java UTF-8 decoder. Spark 3.5, 4.0.0 to 4.0.4,
+/// 4.1.0 to 4.1.3 and 4.2.0 count UTF-16 code units, so a character outside
+/// the Basic Multilingual Plane counts as two positions there.
 void registerRegexpReplace(const std::string& prefix);
 
 /// regexp_instr(string, pattern) → integer

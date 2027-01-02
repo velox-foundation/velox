@@ -14,12 +14,15 @@
  * limitations under the License.
  */
 #include <functional>
+#include <limits>
 #include <optional>
+#include <utility>
 
 #include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/base/VeloxException.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/lib/Re2Functions.h"
 #include "velox/functions/sparksql/RegexFunctions.h"
@@ -448,6 +451,355 @@ TEST_F(RegexFunctionsTest, regexpReplacePositionTooLarge) {
   EXPECT_EQ(result2, output);
 }
 
+// The arguments are columns, and an expected empty string is not null.
+TEST_F(RegexFunctionsTest, regexpReplaceEndPosition) {
+  constexpr int32_t kMaxPosition = std::numeric_limits<int32_t>::max();
+
+  // All arguments are ASCII, so the batch uses callAscii. The last character
+  // is searched, the next position returns the input, and an empty input is
+  // still searched at position 1.
+  assertEqualVectors(
+      makeFlatVector<std::string>(
+          {"abcX", "abc", "abc", "abXcX", "abc", "X", "", "abc"}),
+      testingRegexpReplaceRows(
+          {"abc", "abc", "abc", "abc", "abc", "", "", "abc"},
+          {"$", "$", "x*", "", "", "", "", "a"},
+          {"X", "X", "X", "X", "X", "X", "X", "X"},
+          std::vector<int32_t>{3, 4, 4, 3, 4, 1, 2, kMaxPosition}));
+
+  // The same cases use the UTF-8 code path. 'ΟΣ' has 2 characters in 4 bytes.
+  assertEqualVectors(
+      makeFlatVector<std::string>(
+          {"ΟΣX", "ΟΣ", "ΟΣ", "ΟXΣX", "ΟΣ", "X", "", "ΟΣ"}),
+      testingRegexpReplaceRows(
+          {"ΟΣ", "ΟΣ", "ΟΣ", "ΟΣ", "ΟΣ", "", "", "ΟΣ"},
+          {"$", "$", "x*", "", "", "", "", "Ο"},
+          {"X", "X", "X", "X", "X", "X", "X", "X"},
+          std::vector<int32_t>{2, 3, 3, 2, 3, 1, 2, kMaxPosition}));
+}
+
+// Position counts code points, as in Spark 4.0.5, 4.1.4, 4.2.1, 4.3.0 and later
+// (SPARK-57932). Spark 3.5, 4.0.0 to 4.0.4, 4.1.0 to 4.1.3 and 4.2.0 count
+// UTF-16 code units instead, so they count '😀' as 2 characters.
+TEST_F(RegexFunctionsTest, regexpReplacePositionCountsCodePoints) {
+  assertEqualVectors(
+      makeFlatVector<std::string>({
+          "😀X",
+          "😀",
+          "😀",
+          "😀Xb",
+          "😀ab",
+          "😀aX",
+          "😀ab",
+          "😀aXZ",
+          "😀Z",
+          "😀😀",
+      }),
+      testingRegexpReplaceRows(
+          {
+              "😀",
+              "😀",
+              "😀",
+              "😀ab",
+              "😀ab",
+              "😀ab",
+              "😀ab",
+              "😀aXa",
+              "😀😀",
+              "😀😀",
+          },
+          {"$", "$", "$", "a", "a", "b", "", "a", "😀", "😀"},
+          {"X", "X", "X", "X", "X", "X", "X", "Z", "Z", "Z"},
+          std::vector<int32_t>{1, 2, 3, 2, 3, 3, 4, 3, 2, 3}));
+}
+
+// Spark decodes the input as Java does: each ill-formed UTF-8 subsequence
+// becomes one replacement character and counts as one character. Spark 4.3
+// and earlier also change the ill-formed bytes of a replaced row to U+FFFD.
+// Velox keeps them, as Spark does since SPARK-62938.
+TEST_F(RegexFunctionsTest, regexpReplacePositionInvalidUtf8) {
+  // Each prefix has the given number of characters in Java.
+  const std::vector<std::pair<std::string, int32_t>> prefixes = {
+      // 'a' and a truncated 3-byte character.
+      {"a\xE4\xB8", 2},
+      // A truncated 4-byte character.
+      {"\xF0\x9F\x98", 1},
+      // An overlong 2-byte encoding.
+      {"\xC0\x80", 2},
+      // An encoded surrogate.
+      {"\xED\xA0\x80", 1},
+      // An overlong 3-byte encoding.
+      {"\xE0\x80\x80", 3},
+      // A code point above U+10FFFF.
+      {"\xF4\x90\x80\x80", 4},
+  };
+
+  // 'x' follows the prefix. '^x' matches it only if the search starts at its
+  // position, and the next position returns the input.
+  std::vector<std::string> inputs;
+  std::vector<int32_t> positions;
+  std::vector<std::string> expected;
+  for (const auto& [prefix, length] : prefixes) {
+    inputs.insert(inputs.end(), {prefix + "x", prefix + "x"});
+    positions.insert(positions.end(), {length + 1, length + 2});
+    expected.insert(expected.end(), {prefix + "y", prefix + "x"});
+  }
+  assertEqualVectors(
+      makeFlatVector<std::string>(expected),
+      testingRegexpReplaceRows(
+          inputs,
+          std::vector<std::string>(inputs.size(), "^x"),
+          std::vector<std::string>(inputs.size(), "y"),
+          positions));
+
+  // Java decodes 0xC0 and 0x80 to 2 characters, so position 2 starts at 0x80.
+  assertEqualVectors(
+      makeFlatVector<std::string>({"\xC0#\x80x"}),
+      testingRegexpReplaceRows(
+          {"\xC0\x80x"}, {"^"}, {"#"}, std::vector<int32_t>{2}));
+
+  // The input ends with a truncated character. '$' matches after it at
+  // position 2, and position 3 returns the input.
+  assertEqualVectors(
+      makeFlatVector<std::string>({"a\xE4\xB8X", "a\xE4\xB8"}),
+      testingRegexpReplaceRows(
+          {"a\xE4\xB8", "a\xE4\xB8"},
+          {"$", "$"},
+          {"X", "X"},
+          std::vector<int32_t>{2, 3}));
+
+  // The same for a truncated character after 20 'Σ', so the input has 41 to
+  // 43 bytes, and the truncated character is after the SIMD blocks of
+  // characterByteOffset.
+  std::string sigmas;
+  for (int i = 0; i < 20; ++i) {
+    sigmas += "Σ";
+  }
+  inputs.clear();
+  positions.clear();
+  expected.clear();
+  for (const auto* truncated :
+       {"\xE4", "\xF0", "\xE4\xB8", "\xF0\x9F", "\xF0\x9F\x98"}) {
+    const auto input = sigmas + truncated;
+    inputs.insert(inputs.end(), {input, input});
+    positions.insert(positions.end(), {21, 22});
+    expected.insert(expected.end(), {input + "X", input});
+  }
+  assertEqualVectors(
+      makeFlatVector<std::string>(expected),
+      testingRegexpReplaceRows(
+          inputs,
+          std::vector<std::string>(inputs.size(), "$"),
+          std::vector<std::string>(inputs.size(), "X"),
+          positions));
+}
+
+// characterByteOffset counts the characters of blocks of 16 or 32 bytes with
+// SIMD. The inputs have 80 bytes or more, and an ASCII prefix moves the
+// characters across the block edges. Every position is tested. A batch with a
+// non-ASCII input uses 'call' for all rows, also for the ASCII input.
+TEST_F(RegexFunctionsTest, regexpReplacePositionLongInput) {
+  // Each input is a list of characters.
+  std::vector<std::vector<std::string>> inputs;
+  const std::vector<std::string> multiByteCharacters{"Σ", "你", "😋"};
+  for (const auto& character : multiByteCharacters) {
+    for (size_t numAscii = 0; numAscii <= 40; ++numAscii) {
+      std::vector<std::string> input(numAscii, "a");
+      for (auto numBytes = numAscii; numBytes < 80;
+           numBytes += character.size()) {
+        input.push_back(character);
+      }
+      inputs.push_back(std::move(input));
+    }
+  }
+  const std::vector<std::string> mixedCharacters{"a", "Σ", "你", "😋"};
+  for (size_t rotation = 0; rotation < mixedCharacters.size(); ++rotation) {
+    std::vector<std::string> input;
+    for (size_t i = 0; i < 32; ++i) {
+      input.push_back(mixedCharacters[(rotation + i) % mixedCharacters.size()]);
+    }
+    inputs.push_back(std::move(input));
+  }
+  inputs.emplace_back(80, "a");
+
+  std::vector<std::string> rowInputs;
+  std::vector<std::string> patterns;
+  std::vector<int32_t> positions;
+  std::vector<std::string> expected;
+  const auto addRow = [&](const std::string& input,
+                          const std::string& pattern,
+                          int32_t position,
+                          const std::string& result) {
+    rowInputs.push_back(input);
+    patterns.push_back(pattern);
+    positions.push_back(position);
+    expected.push_back(result);
+  };
+  for (const auto& characters : inputs) {
+    std::string input;
+    bool hasFourByteCharacter{false};
+    for (const auto& character : characters) {
+      input += character;
+      hasFourByteCharacter |= character.size() == 4;
+    }
+    const auto numCharacters = static_cast<int32_t>(characters.size());
+    std::string prefix;
+    for (int32_t position = 1; position <= numCharacters + 2; ++position) {
+      // '.' replaces each character from 'position'. The empty pattern
+      // matches before each of these characters and at the end.
+      std::string dotResult{input};
+      std::string emptyResult{input};
+      if (position <= numCharacters) {
+        dotResult = prefix + std::string(numCharacters - position + 1, '#');
+        emptyResult = prefix;
+        for (auto i = position - 1; i < numCharacters; ++i) {
+          emptyResult += "#" + characters[i];
+        }
+        emptyResult += "#";
+        prefix += characters[position - 1];
+      }
+      addRow(input, ".", position, dotResult);
+      // Spark also matches the empty pattern between the two UTF-16 code
+      // units of a 4-byte character, so these inputs do not use it.
+      if (!hasFourByteCharacter) {
+        addRow(input, "", position, emptyResult);
+      }
+    }
+  }
+  assertEqualVectors(
+      makeFlatVector<std::string>(expected),
+      testingRegexpReplaceRows(
+          rowInputs,
+          patterns,
+          std::vector<std::string>(rowInputs.size(), "#"),
+          positions));
+}
+
+// Each ill-formed UTF-8 subsequence starts at each byte offset from 0 to 40,
+// so it crosses the block edges of characterByteOffset. It has the given
+// number of characters in Java, as in regexpReplacePositionInvalidUtf8.
+TEST_F(RegexFunctionsTest, regexpReplacePositionLongInvalidUtf8) {
+  const std::vector<std::pair<std::string, int32_t>> subsequences{
+      // Bytes that do not start a well-formed character.
+      {"\x80", 1},
+      {"\xC0", 1},
+      {"\xF5", 1},
+      {"\xFF", 1},
+      // Overlong encodings.
+      {"\xC0\x80", 2},
+      {"\xC1\xBF", 2},
+      {"\xE0\x80\x80", 3},
+      {"\xE0\x9F\xBF", 3},
+      {"\xF0\x80\x80\x80", 4},
+      {"\xF0\x8F\xBF\xBF", 4},
+      // An encoded surrogate.
+      {"\xED\xA0\x80", 1},
+      // Code points above U+10FFFF.
+      {"\xF4\x90\x80\x80", 4},
+      {"\xF5\x80\x80\x80", 4},
+      // Truncated characters. In the last one, 'A' follows the lead byte.
+      {"\xE4\xB8", 1},
+      {"\xF0\x9F\x98", 1},
+      {"\xE4\x41\x80", 3},
+  };
+  const std::vector<std::string> characters{"a", "Σ", "你", "😋"};
+  std::vector<std::string> inputs;
+  std::vector<std::string> patterns;
+  std::vector<int32_t> positions;
+  std::vector<std::string> expected;
+  for (const auto& character : characters) {
+    for (size_t numBytesBefore = 0; numBytesBefore <= 40; ++numBytesBefore) {
+      // 'before' has 'numBytesBefore' bytes.
+      const auto numAscii = numBytesBefore % character.size();
+      const auto numCopies = numBytesBefore / character.size();
+      std::string before(numAscii, 'a');
+      for (size_t i = 0; i < numCopies; ++i) {
+        before += character;
+      }
+      std::string after;
+      int32_t numCharactersAfter{0};
+      for (auto numBytes = numBytesBefore; numBytes < 80;
+           numBytes += character.size()) {
+        after += character;
+        ++numCharactersAfter;
+      }
+      for (const auto& [subsequence, numCharacters] : subsequences) {
+        // '^x' matches 'x' only if the search starts at its position, and the
+        // next position returns the input. '$' matches after the last
+        // character.
+        const auto input = before + subsequence + "x" + after;
+        const auto xPosition =
+            static_cast<int32_t>(numAscii + numCopies) + numCharacters + 1;
+        const auto lastPosition = xPosition + numCharactersAfter;
+        inputs.insert(inputs.end(), 4, input);
+        patterns.insert(patterns.end(), {"^x", "^x", "$", "$"});
+        positions.insert(
+            positions.end(),
+            {xPosition, xPosition + 1, lastPosition, lastPosition + 1});
+        expected.insert(
+            expected.end(),
+            {before + subsequence + "#" + after, input, input + "#", input});
+      }
+    }
+  }
+  assertEqualVectors(
+      makeFlatVector<std::string>(expected),
+      testingRegexpReplaceRows(
+          inputs,
+          patterns,
+          std::vector<std::string>(inputs.size(), "#"),
+          positions));
+}
+
+TEST_F(RegexFunctionsTest, regexpReplacePositionErrors) {
+  for (const auto& [input, length] :
+       std::vector<std::pair<std::string, int32_t>>{{"abc", 3}, {"ΟΣ", 2}}) {
+    SCOPED_TRACE(input);
+    // The position is checked before 1 is subtracted from it, so the minimum
+    // position does not cause a signed integer overflow.
+    VELOX_ASSERT_THROW(
+        testingRegexpReplaceRows(
+            {input},
+            {"a"},
+            {"X"},
+            std::vector<int32_t>{std::numeric_limits<int32_t>::min()}),
+        "regexp_replace requires a position >= 1");
+
+    // A pattern that is not constant is compiled after the position is
+    // checked.
+    VELOX_ASSERT_THROW(
+        testingRegexpReplaceRows(
+            {input}, {"["}, {"X"}, std::vector<int32_t>{0}),
+        "regexp_replace requires a position >= 1");
+
+    // The pattern is compiled before the position is compared with the
+    // length of the input, so an invalid pattern throws for each position, as
+    // in Spark. RE2 also rejects some patterns that Java accepts, such as
+    // '(?=b)'. Position 6 is after the end and after the last byte.
+    for (const auto* pattern : {"[", "(?=b)"}) {
+      VELOX_ASSERT_THROW(
+          testingRegexpReplaceRows(
+              {input}, {pattern}, {"X"}, std::vector<int32_t>{6}),
+          "invalid regular expression");
+    }
+
+    // The replacement is checked only for a row that is searched, so a
+    // position after the end returns the input, as in Spark. The first two
+    // checks use a constant pattern and replacement.
+    VELOX_ASSERT_THROW(
+        testRegexpReplace(input, ".", "${missing}", length), "unknown group");
+    EXPECT_EQ(testRegexpReplace(input, ".", "${missing}", length + 1), input);
+    VELOX_ASSERT_THROW(
+        testingRegexpReplaceRows(
+            {input}, {"."}, {"${missing}"}, std::vector<int32_t>{length}),
+        "unknown group");
+    assertEqualVectors(
+        makeFlatVector<std::string>({input}),
+        testingRegexpReplaceRows(
+            {input}, {"."}, {"${missing}"}, std::vector<int32_t>{length + 1}));
+  }
+}
+
 TEST_F(RegexFunctionsTest, regexpReplaceSpecialCharacters) {
   std::string output = "abca";
   auto result = testRegexpReplace("a.b.c.a", "\\.", "");
@@ -491,6 +843,56 @@ TEST_F(RegexFunctionsTest, regexpReplaceConstantPattern) {
       {"the sky is blue", "coding is fun"}, "is", {"was", "isn't"}, positions);
   auto output = convertOutput(outputVector, 1);
   assertEqualVectors(result, output);
+}
+
+// The pattern and the replacement are constant, so the replacement is prepared
+// once, when the function is created. If it is invalid, it throws for each row
+// that is searched, and it is not prepared again.
+TEST_F(RegexFunctionsTest, regexpReplaceConstantReplacement) {
+  assertEqualVectors(
+      makeFlatVector<std::string>({"abc", "a<b>c", "abc<b>"}),
+      evaluate(
+          "regexp_replace(c0, '(b)', '<$1>', c1)",
+          makeRowVector({
+              makeFlatVector<std::string>({"abc", "abc", "abcb"}),
+              makeFlatVector<int32_t>({4, 1, 3}),
+          })));
+
+  const auto throwsBefore = threadNumVeloxThrow();
+  const auto expr = compileExpression(
+      "try(regexp_replace(c0, '.', '${missing}', c1))",
+      ROW({{"c0", VARCHAR()}, {"c1", INTEGER()}}));
+  // The first input is ASCII and the second input is not.
+  assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"abc", std::nullopt, "abc", std::nullopt}),
+      evaluate(
+          *expr,
+          makeRowVector({
+              makeFlatVector<std::string>({"abc", "abc", "abc", "abc"}),
+              makeFlatVector<int32_t>({4, 3, 4, 1}),
+          })));
+  assertEqualVectors(
+      makeNullableFlatVector<std::string>({"ΟΣ", std::nullopt}),
+      evaluate(
+          *expr,
+          makeRowVector({
+              makeFlatVector<std::string>({"ΟΣ", "ΟΣ"}),
+              makeFlatVector<int32_t>({3, 2}),
+          })));
+  EXPECT_EQ(threadNumVeloxThrow() - throwsBefore, 1);
+
+  // If the pattern is not constant, the replacement is prepared with the
+  // pattern of each row that is searched. The first row is not searched, and
+  // its pattern has no group 'g'.
+  assertEqualVectors(
+      makeFlatVector<std::string>({"x", "xa", "xb"}),
+      evaluate(
+          "regexp_replace(c0, c1, '${g}', 2)",
+          makeRowVector({
+              makeFlatVector<std::string>({"x", "xab", "xab"}),
+              makeFlatVector<std::string>({".", "(?<g>a)(b)", "(a)(?<g>b)"}),
+          })));
 }
 
 TEST_F(RegexFunctionsTest, regexpReplaceDataframe) {
@@ -678,6 +1080,31 @@ TEST_F(RegexFunctionsTest, regexpReplaceCacheMissLimit) {
       testingRegexpReplaceRows(strings, patterns, replaces, positions, 3);
   auto output = convertOutput(expectedOutputs, 3);
   assertEqualVectors(result, output);
+}
+
+// The pattern is compiled even if the position is after the end, so each new
+// pattern that is not constant counts toward expression.max_compiled_regexes.
+TEST_F(RegexFunctionsTest, regexpReplaceCacheLimitAfterEnd) {
+  setQueryConfig(core::QueryConfig::kExprMaxCompiledRegexes, "1");
+  // Each position is also after the last byte of the input.
+  for (const auto& [input, position] :
+       std::vector<std::pair<std::string, int32_t>>{{"abc", 5}, {"ΟΣ", 6}}) {
+    SCOPED_TRACE(input);
+    VELOX_ASSERT_THROW(
+        testingRegexpReplaceRows(
+            {input, input},
+            {"a", "b"},
+            {"X", "X"},
+            std::vector<int32_t>{position, position}),
+        "Max number of regex reached");
+    assertEqualVectors(
+        makeFlatVector<std::string>({input, input}),
+        testingRegexpReplaceRows(
+            {input, input},
+            {"a", "a"},
+            {"X", "X"},
+            std::vector<int32_t>{position, position}));
+  }
 }
 
 TEST_F(RegexFunctionsTest, regexpReplacePreprocess) {
