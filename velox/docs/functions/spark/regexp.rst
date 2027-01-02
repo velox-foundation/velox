@@ -124,8 +124,8 @@ See https://github.com/google/re2/wiki/Syntax for more information.
 
 .. spark:function:: regexp_replace(string, pattern, overwrite) -> varchar
 
-    Replaces all substrings in ``string`` that match the regular expression ``pattern`` with the string ``overwrite``. If no match is found, the original string is returned as is.
-    There is a limit to the number of unique regexes to be compiled per function call, which is 20. If this limit is exceeded the function will throw an exception. Capturing groups can be referenced in ``replacement`` using ``$g`` for a numbered group or ``${name}`` for a named group. A
+    Replaces all substrings in ``string`` that match the regular expression ``pattern`` with the string ``overwrite``. If no match is found, the original string is returned as is. An ``overwrite`` that refers to a named group that does not exist, such as ``${missing}``, throws an exception even if ``pattern`` does not match. Spark returns the original ``string`` if ``pattern`` does not match. See `Spark's regexp_replace documentation <https://spark.apache.org/docs/latest/api/sql/index.html#regexp_replace>`_ for the canonical function behavior.
+    A constant ``pattern`` is compiled once. Each function instance allows a maximum of ``expression.max_compiled_regexes`` (default 100) distinct ``pattern`` values that are not constant to be compiled per thread of execution. If this limit is exceeded the function will throw an exception. Capturing groups can be referenced in ``overwrite`` using ``$g`` for a numbered group or ``${name}`` for a named group. A
     dollar sign (``$``) may be included in the replacement by escaping it with a backslash (``\$``). If a backslash(``\``) is followed by any character other than a digit or another backslash(``\``) in the replacement, the preceding
     backslash(``\``) will be ignored.
 
@@ -147,8 +147,8 @@ See https://github.com/google/re2/wiki/Syntax for more information.
 .. spark:function:: regexp_replace(string, pattern, overwrite, position) -> varchar
     :noindex:
 
-    Replaces all substrings in ``string`` that match the regular expression ``pattern`` with the string ``overwrite`` starting from the specified ``position``.  If no match is found, the original string is returned as is. If the ``position`` is less than one, the function throws an exception. If ``position`` is greater than the length of ``string``, the function returns the original ``string`` without any modifications.
-    There is a limit to the number of unique regexes to be compiled per function call, which is 20. If this limit is exceeded the function will throw an exception. Capturing groups can be referenced in ``replacement`` using ``$g`` for a numbered group or ``${name}`` for a named group. A
+    Replaces all substrings in ``string`` that match the regular expression ``pattern`` with the string ``overwrite`` starting from the specified ``position``.  If no match is found, the original string is returned as is. If the ``position`` is less than one, the function throws an exception. If ``position`` is greater than the length of ``string``, the function returns the original ``string`` without any modifications, except that an empty ``string`` is still searched at position 1. An ``overwrite`` that refers to a named group that does not exist, such as ``${missing}``, throws an exception for each row that is searched, even if ``pattern`` does not match. Spark returns the original ``string`` if ``pattern`` does not match. For a row that is not searched because of its ``position``, such an ``overwrite`` does not throw.
+    A constant ``pattern`` is compiled once. Each function instance allows a maximum of ``expression.max_compiled_regexes`` (default 100) distinct ``pattern`` values that are not constant to be compiled per thread of execution. If this limit is exceeded the function will throw an exception. The ``pattern`` is checked even if ``position`` is greater than the length of ``string``. For such a row, an invalid ``pattern`` throws an exception, as in Spark, and a new ``pattern`` that is not constant is compiled and counts toward this limit. A ``pattern`` that Java accepts but RE2 rejects, such as ``(?=b)``, also throws an exception for such a row, while Spark returns the original ``string``. Capturing groups can be referenced in ``overwrite`` using ``$g`` for a numbered group or ``${name}`` for a named group. A
     dollar sign (``$``) may be included in the replacement by escaping it with a backslash (``\$``). If a backslash(``\``) is followed by any character other than a digit or another backslash(``\``) in the replacement, the preceding
     backslash(``\``) will be ignored.
 
@@ -158,7 +158,7 @@ See https://github.com/google/re2/wiki/Syntax for more information.
     - **string**: The string to be searched.
     - **pattern**: The regular expression pattern that is searched for in the string.
     - **overwrite**: The string that replaces the substrings in ``string`` that match the ``pattern``.
-    - **position**: The position to start from in terms of number of characters. 1 means to start from the beginning of the string. 3 means to start from the 3rd character. Positions less than one, the function will throw an error. If ``position`` is greater than the length of ``string``, the function returns the original ``string`` without any modifications.
+    - **position**: The position to start from in terms of number of characters. 1 means to start from the beginning of the string. 3 means to start from the 3rd character. Positions less than one, the function will throw an error. If ``position`` is greater than the length of ``string``, the function returns the original ``string`` without any modifications. An empty ``string`` is still searched at position 1. Each code point counts as one character. Spark decodes ``string`` as Java does, so each ill-formed UTF-8 subsequence also counts as one character. This matches Spark 4.0.5, 4.1.4, 4.2.1, 4.3.0 and later. Spark 3.5, 4.0.0 to 4.0.4, 4.1.0 to 4.1.3 and 4.2.0 count UTF-16 code units instead, so they count a character outside the Basic Multilingual Plane, such as an emoji, as two positions. Velox keeps the bytes of ill-formed subsequences in the result. Spark 4.3.0 and earlier versions can replace them with U+FFFD.
 
     Examples:
 
@@ -166,6 +166,16 @@ See https://github.com/google/re2/wiki/Syntax for more information.
 
         SELECT regexp_replace('Hello, World!', 'l', 'L', 6); -- 'Hello, WorLd!'
 
-        SELECT regexp_replace('Hello, World!', 'l', 'L', 5); -- 'Hello, World!'
+        SELECT regexp_replace('Hello, World!', 'l', 'L', 5); -- 'Hello, WorLd!'
 
         SELECT regexp_replace('Hello, World!', 'l', 'L', 100); -- 'Hello, World!'
+
+        SELECT regexp_replace('abc', '', 'X', 3); -- 'abXcX'
+
+        SELECT regexp_replace('abc', '', 'X', 4); -- 'abc'
+
+        SELECT regexp_replace('', '', 'X', 1); -- 'X'
+
+        SELECT regexp_replace('😀ab', 'a', 'X', 2); -- '😀Xb'
+
+        SELECT regexp_replace('😀ab', 'a', 'X', 3); -- '😀ab' (Spark 3.5 returns '😀Xb')
