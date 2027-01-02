@@ -91,6 +91,11 @@ class PaimonRecordWriter : public dwio::common::Writer {
   // Closes the current data file, if any.
   void closeDataFile();
 
+  // Aborts the file of 'fileWriter', if any, and resets 'fileWriter'. Only logs
+  // an error of the abort, such as that of a writer that failed to close its
+  // file, so that the caller can abort the rest of the write.
+  static void abortFile(std::unique_ptr<dwio::common::Writer>& fileWriter);
+
   // Adds 'stats' to 'mergedStats'.
   static void mergeRuntimeStats(
       const folly::F14FastMap<std::string, RuntimeMetric>& stats,

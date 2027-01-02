@@ -74,18 +74,23 @@ void PaimonRecordWriter::closeDataFile() {
   dataFileWriter_.reset();
 }
 
-void PaimonRecordWriter::abort() {
-  setState(State::kAborted);
-  if (dataFileWriter_ == nullptr) {
+// static
+void PaimonRecordWriter::abortFile(
+    std::unique_ptr<dwio::common::Writer>& fileWriter) {
+  if (fileWriter == nullptr) {
     return;
   }
-  const auto writer = std::move(dataFileWriter_);
+  const auto writer = std::move(fileWriter);
   try {
     writer->abort();
   } catch (const std::exception& e) {
-    // A writer that failed to close its file may not abort it.
-    LOG(WARNING) << "Failed to abort Paimon data file: " << e.what();
+    LOG(WARNING) << "Failed to abort Paimon file: " << e.what();
   }
+}
+
+void PaimonRecordWriter::abort() {
+  setState(State::kAborted);
+  abortFile(dataFileWriter_);
 }
 
 folly::F14FastMap<std::string, RuntimeMetric> PaimonRecordWriter::runtimeStats()

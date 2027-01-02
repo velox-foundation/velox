@@ -687,10 +687,7 @@ void PaimonMergeTreeWriter::abort() {
   output_.reset();
   sortBuffer_.reset();
   sortPool_->release();
-  if (changelogFileWriter_ != nullptr) {
-    changelogFileWriter_->abort();
-    changelogFileWriter_.reset();
-  }
+  abortFile(changelogFileWriter_);
 }
 
 folly::F14FastMap<std::string, RuntimeMetric>
