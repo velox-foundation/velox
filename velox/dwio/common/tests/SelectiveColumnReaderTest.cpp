@@ -171,6 +171,7 @@ class TestColumnReader : public SelectiveColumnReader {
   }
 
   using SelectiveColumnReader::getFlatValues;
+  using SelectiveColumnReader::getUnsignedIntValues;
 
   /// Stages raw index values into the internal values buffer for direct
   /// visitor tests (e.g. DictionaryColumnVisitor::processRun reads indices
@@ -1053,6 +1054,99 @@ TEST_F(
       visitor.processBulk(
           indices.data(), static_cast<int32_t>(indices.size()), rowsVec.data()),
       "Index to dictionary is out of range: 0x10001 >= 3");
+}
+
+class GetUnsignedIntValuesTest : public GetFlatValuesTest {
+ protected:
+  // Let the reader choose the native output type for both row selections.
+  template <typename Source, typename Expected>
+  void testUnsignedIntValues(
+      const TypePtr& type,
+      const std::vector<Source>& data,
+      const std::vector<int32_t>& sparseRows) {
+    std::vector<int32_t> allRows(data.size());
+    std::iota(allRows.begin(), allRows.end(), 0);
+
+    auto check = [&](const std::vector<int32_t>& selectedRows) {
+      SCOPED_TRACE(::testing::PrintToString(selectedRows));
+      auto reader = makeReader(type);
+      reader->setupValues(data, allRows);
+      VectorPtr result;
+      reader->getUnsignedIntValues(
+          RowSet(selectedRows.data(), selectedRows.size()), type, &result);
+
+      auto* flat = result->asFlatVector<Expected>();
+      ASSERT_NE(flat, nullptr);
+      ASSERT_EQ(flat->size(), selectedRows.size());
+      for (size_t i = 0; i < selectedRows.size(); ++i) {
+        EXPECT_EQ(
+            flat->valueAt(i), static_cast<Expected>(data[selectedRows[i]]))
+            << "Mismatch at index " << i;
+      }
+    };
+    check(allRows);
+    check(sparseRows);
+  }
+};
+
+TEST_F(GetUnsignedIntValuesTest, uint8ToInt8) {
+  testUnsignedIntValues<uint8_t, int8_t>(TINYINT(), {0, 1, 42, 255}, {1, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, uint16ToInt16) {
+  testUnsignedIntValues<uint16_t, int16_t>(
+      SMALLINT(), {0, 1, 42, 65'535}, {0, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, uint32ToInt8) {
+  testUnsignedIntValues<uint32_t, int8_t>(TINYINT(), {0, 1, 42, 200}, {2, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, uint32ToInt16) {
+  testUnsignedIntValues<uint32_t, int16_t>(
+      SMALLINT(), {0, 1, 42, 60'000}, {0, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, uint32ToInt32) {
+  testUnsignedIntValues<uint32_t, int32_t>(
+      INTEGER(), {0, 1, 42, UINT32_MAX}, {1, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, uint32ToInt64) {
+  testUnsignedIntValues<uint32_t, int64_t>(
+      BIGINT(), {0, 1, 42, UINT32_MAX}, {0, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, uint64ToInt64) {
+  testUnsignedIntValues<uint64_t, int64_t>(
+      BIGINT(), {0, 1, 42, UINT64_MAX}, {1, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, uint64ToInt128) {
+  testUnsignedIntValues<uint64_t, int128_t>(
+      DECIMAL(38, 0), {0, 1, 42, UINT64_MAX}, {0, 2, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, uint128ToInt128) {
+  testUnsignedIntValues<uint128_t, int128_t>(
+      DECIMAL(38, 0), {0, 1, 42, 1'000'000}, {1, 3});
+}
+
+TEST_F(GetUnsignedIntValuesTest, allNullUint32ToInt64) {
+  auto reader = makeReader(BIGINT());
+  const std::vector<int32_t> rows{0, 1, 2};
+  reader->setupValues<uint32_t>({0, 0, 0}, rows);
+  reader->setAllNull();
+
+  VectorPtr result;
+  reader->getUnsignedIntValues(
+      RowSet(rows.data(), rows.size()), BIGINT(), &result);
+  ASSERT_NE(result->as<ConstantVector<int64_t>>(), nullptr);
+  EXPECT_EQ(result->typeKind(), TypeKind::BIGINT);
+  ASSERT_EQ(result->size(), rows.size());
+  for (vector_size_t i = 0; i < result->size(); ++i) {
+    EXPECT_TRUE(result->isNullAt(i));
+  }
 }
 
 } // namespace
