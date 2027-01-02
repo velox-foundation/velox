@@ -153,6 +153,10 @@ class PaimonTableOptions {
   /// set.
   static constexpr const char* kFileFormat = "file.format";
 
+  /// Formats of the data files of single levels of a primary-key table, such as
+  /// '0:avro,3:parquet'. kFileFormat for the other levels.
+  static constexpr const char* kFileFormatPerLevel = "file.format.per.level";
+
   /// Compression of data files. kDefaultFileCompression unless set. Applies
   /// only to Parquet files: the Nimble writer picks its own compression.
   static constexpr const char* kFileCompression = "file.compression";

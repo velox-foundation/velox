@@ -813,6 +813,7 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
         {"write-buffer-spill.max-disk-size", "2 gb"},
         {"target-file-size", "1 mb"},
         {"write-only", "true"},
+        {"file.format.per.level", "0:Parquet, 5 : parquet"},
     }));
     const auto& options = handle->writeOptions();
     const auto& primaryKeyOptions = options.primaryKeyOptions.value();
@@ -1137,6 +1138,14 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
            {{"merge-engine", "first-row"}, {"changelog-producer", "Input"}}),
        "Paimon table option 'changelog-producer' of a first-row table must be "
        "'none' or 'lookup': input"},
+      {primaryKeyTableArgs({{"file.format.per.level", "0:avro"}}),
+       "Paimon writes do not support a 'file.format.per.level' other than "
+       "'file.format' yet: 0:avro"},
+      {primaryKeyTableArgs(
+           {{"file.format", "nimble"},
+            {"file.format.per.level", "0:Nimble, 5 : Parquet"}}),
+       "Paimon writes do not support a 'file.format.per.level' other than "
+       "'file.format' yet: 0:Nimble, 5 : Parquet"},
       {primaryKeyTableArgs(
            {{"changelog-producer", "input"},
             {"changelog-file.format", "Avro"}}),
