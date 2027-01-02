@@ -666,7 +666,7 @@ Spilling
      - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
    * - spill_parallel_merge_enabled
      - bool
-     - false
+     - true
      - Enable parallel single-copy gatherCopy batches during ExternalSorter spill merge when a spill executor is configured.
    * - spiller_start_partition_bit
      - integer

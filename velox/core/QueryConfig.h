@@ -830,7 +830,7 @@ class QueryConfig {
       spillParallelMergeEnabled,
       "spill_parallel_merge_enabled",
       bool,
-      false,
+      true,
       "Enable parallel gatherCopy batches during ExternalSorter spill merge.")
 
   /// Specifies spill write buffer size in bytes. 0 disables buffering.
