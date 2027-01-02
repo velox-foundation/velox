@@ -355,6 +355,56 @@ TEST_F(ArrayInsertTest, sparkSizeLimit) {
   }
 }
 
+// The size limit follows max_elements_size_in_repeat_and_sequence, up to
+// Spark's own limit.
+TEST_F(ArrayInsertTest, configuredSizeLimit) {
+  const auto arrays = makeArrayVectorFromJson<int64_t>({"[1]"});
+
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kMaxElementsSizeInRepeatAndSequence, "10001"}});
+
+  // 1 and 9 are at the two ends, with nulls between them.
+  std::vector<std::vector<std::optional<int64_t>>> elements(1);
+  elements[0].resize(10'001);
+  elements[0].front() = 1;
+  elements[0].back() = 9;
+  testExpression(
+      "array_insert(c0, 10001, 9, false)",
+      {arrays},
+      makeNullableArrayVector(elements));
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateExpression("array_insert(c0, 10002, 9, false)", {arrays}),
+      error_code::kInvalidArgument.c_str(),
+      "(10002 vs. 10001) The size of result array must be less than or equal to 10001.");
+
+  // A limit below the default.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kMaxElementsSizeInRepeatAndSequence, "2"}});
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateExpression(
+          "array_insert(c0, 1, 9, false)",
+          {makeArrayVectorFromJson<int64_t>({"[1, 2]"})}),
+      error_code::kInvalidArgument.c_str(),
+      "(3 vs. 2) The size of result array must be less than or equal to 2.");
+
+  // Above Spark's limit but within a higher configured limit.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kMaxElementsSizeInRepeatAndSequence, "2147483647"}});
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateExpression("array_insert(c0, 2147483633, 9, false)", {arrays}),
+      spark_error_code::kCollectionSizeLimitExceededFunction,
+      "(2147483633 vs. 2147483632) The size of result array must be less than or equal to 2147483632.");
+
+  // Each result array is within the limit, but the batch has too many elements.
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateExpression(
+          "array_insert(c0, c1, 9, false)",
+          {makeArrayVectorFromJson<int64_t>({"[1]", "[1]"}),
+           makeFlatVector<int32_t>({16, 2'147'483'632})}),
+      error_code::kInvalidArgument.c_str(),
+      "array_insert result too large: 2147483648 elements exceeds maximum 2147483647");
+}
+
 TEST_F(ArrayInsertTest, zeroPos) {
   const auto arrays = makeArrayVectorFromJson<int64_t>({"[1]"});
   VELOX_ASSERT_USER_THROW_CODE(
