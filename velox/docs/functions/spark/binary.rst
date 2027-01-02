@@ -10,11 +10,13 @@ Binary Functions
 
     Computes the hash of one or more input values using seed value of 42. For
     multiple arguments, their types can be different.
+    A time is hashed as the BIGINT number of nanoseconds after midnight.
 
 .. spark:function:: hash_with_seed(seed, x, ...) -> integer
 
     Computes the hash of one or more input values using specified seed. For
     multiple arguments, their types can be different.
+    A time is hashed as the BIGINT number of nanoseconds after midnight.
 
 .. spark:function:: md5(x) -> varbinary
 
@@ -49,8 +51,10 @@ Binary Functions
 
     Computes the xxhash64 of one or more input values using seed value of 42.
     For multiple arguments, their types can be different.
+    A time is hashed as the BIGINT number of nanoseconds after midnight.
 
 .. spark:function:: xxhash64_with_seed(seed, x, ...) -> bigint
 
     Computes the xxhash64 of one or more input values using specified seed. For
     multiple arguments, their types can be different.
+    A time is hashed as the BIGINT number of nanoseconds after midnight.

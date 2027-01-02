@@ -93,6 +93,7 @@ typename HashClass::ReturnType hashOne(
 //   - Decimal
 //   - Date
 //   - Timestamp
+//   - Time
 //
 // TODO:
 //   - Row, Array: hash the elements in order
@@ -122,6 +123,7 @@ std::shared_ptr<exec::VectorFunction> makeHashWithSeed(
 //   - Decimal
 //   - Date
 //   - Timestamp
+//   - Time
 //   - UnknownType
 //   - Struct
 //   - Array
