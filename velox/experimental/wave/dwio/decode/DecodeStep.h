@@ -23,6 +23,8 @@
 
 namespace facebook::velox::wave {
 
+struct DecodeSignature;
+
 struct DecodePrograms {
   void clear() {
     programs.clear();
@@ -55,10 +57,13 @@ struct DecodeLaunchInfo {
 
 /// Launches 'programs' on 'stream' with a compiled reader kernel that has
 /// the instantiations needed by the ops in 'programs'.
+/// If 'signatures' is not nullptr, the kernel also covers its signatures and
+/// they are set to those of the kernel, see makeReaderKernelKey().
 DecodeLaunchInfo launchDecode(
     const DecodePrograms& programs,
     LaunchParams& params,
-    Stream* stream);
+    Stream* stream,
+    std::vector<DecodeSignature>* signatures = nullptr);
 
 /// Returns the dynamic shared memory needed by 'step' for a TB of 'blockSize'
 /// threads.

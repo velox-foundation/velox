@@ -14,7 +14,11 @@
  * limitations under the License.
  */
 
+#include <fmt/ranges.h>
+#include <algorithm>
 #include <bit>
+#include <cctype>
+#include "velox/experimental/wave/common/KernelFsCache.h"
 #include "velox/experimental/wave/exec/AggregateGen.h"
 #include "velox/experimental/wave/exec/Project.h"
 #include "velox/experimental/wave/exec/TableScan.h"
@@ -1432,16 +1436,17 @@ int32_t CompileState::nextWrapId() {
   return ++wrapId_;
 }
 
-int32_t CompileState::wrapLiteral(const WrapInfo& info, int32_t nthWrap) {
+int32_t CompileState::wrapLiteral(int32_t nthWrap, bool& isFirstNew) {
   // We take one Operand of each group of Operands that shares a
   // wrappedAt such that the Operand's lifetime crosses the
   // filter. The wrap that is initialized here is first in the indices
   // list. Like this the code can init this to nullptr without relying
-  // on the host inniting this.
+  // on the host inniting this. There is none if all the Operands are wrapped
+  // before this, e.g. by a filter earlier in the kernel.
   CodePosition filter(kernelSeq_, 0, stepIdx_);
   std::unordered_set<int32_t> wraps;
   std::vector<OperandIndex> ordinals;
-  int32_t initializedWrap = -1;
+  isFirstNew = false;
   for (auto& op : operands_) {
     auto& flags = currentCandidate_->flags(op.get());
     if (!flags.lastUse.empty() && !flags.definedIn.empty() &&
@@ -1456,24 +1461,19 @@ int32_t CompileState::wrapLiteral(const WrapInfo& info, int32_t nthWrap) {
         continue;
       }
       wraps.insert(wrappedAt);
-      ordinals.push_back(ordinal(*op));
       if (wrappedAt == nthWrap) {
-        initializedWrap = ordinals.back();
+        ordinals.insert(ordinals.begin(), ordinal(*op));
+        isFirstNew = true;
+      } else {
+        ordinals.push_back(ordinal(*op));
       }
     }
   }
-  generated_ << fmt::format("const OperandIndex wraps{}[] = {{", nthWrap);
-  generated_ << initializedWrap << (ordinals.size() > 1 ? "," : "");
-  for (auto i = 0; i < ordinals.size(); ++i) {
-    if (ordinals[i] == initializedWrap) {
-      continue;
-    }
-    generated_ << ordinals[i];
-    if (i < ordinals.size() - 1) {
-      generated_ << ", ";
-    }
-  }
-  generated_ << "};\n";
+  generated_ << fmt::format(
+      "const OperandIndex wraps{}[] = {{{}}};\n",
+      nthWrap,
+      ordinals.empty() ? "kEmpty"
+                       : fmt::format("{}", fmt::join(ordinals, ", ")));
   return ordinals.size();
 }
 
@@ -1530,11 +1530,13 @@ void CompileState::generateWrap(
         info.wrapIndices.size(),
         ordinal(*indices));
   } else {
-    auto numWraps = wrapLiteral(info, nthWrap);
+    bool isFirstNew = false;
+    auto numWraps = wrapLiteral(nthWrap, isFirstNew);
     out << fmt::format(
-        "wrapKernel(wraps{}, {}, {}, operands, blockBase, shared);\n",
+        "wrapKernel(wraps{}, {}, {}, {}, operands, blockBase, shared);\n",
         nthWrap,
         numWraps,
+        isFirstNew,
         ordinal(*indices));
   }
   lastPlacedWrap() = nthWrap;
@@ -1719,7 +1721,14 @@ ProgramKey CompileState::makeLevelText(
   lastPlacedWrap_ = findLastWrap(*currentCandidate_, kernelSeq);
 
   std::stringstream head;
-  auto kernelName = fmt::format("wavegen{}_{}", startNodeId_, ++kernelCounter_);
+  // Plan node ids can have characters that are not in identifiers, e.g. -.
+  std::string nodeId = startNodeId_;
+  std::replace_if(
+      nodeId.begin(),
+      nodeId.end(),
+      [](char c) { return !std::isalnum(static_cast<unsigned char>(c)); },
+      '_');
+  auto kernelName = fmt::format("wavegen{}_{}", nodeId, ++kernelCounter_);
   kernelEntryPoints_ = {fmt::format("facebook::velox::wave::{}", kernelName)};
   generated_ << "  GENERATED_PREAMBLE(0);\n";
   auto& params = currentCandidate_->levelParams[kernelSeq_];
@@ -1932,7 +1941,10 @@ void CompileState::fillExtraWrap(OperandSet& extraWrap) {
   });
   for (auto i = 0; i < candidate.operandFlags.size(); ++i) {
     auto& flags = candidate.operandFlags[i];
-    if (flags.definedIn.empty() || params.input.contains(i)) {
+    // An operand without uses, e.g. a source column that only the host
+    // reads, is not read after the wrap.
+    if (flags.definedIn.empty() || flags.lastUse.empty() ||
+        params.input.contains(i)) {
       continue;
     }
     if (flags.definedIn.kernelSeq < kernelSeq_ &&
@@ -2056,7 +2068,8 @@ void CompileState::makeLevelKernel(std::vector<KernelBox>& level) {
   std::unique_ptr<CompiledKernel> kernel;
   {
     PrintTime t("compile");
-    kernel = CompiledKernel::getKernel(spec.code, [spec]() { return spec; });
+    kernel = KernelFsCache::getPersistentKernel(
+        spec.code, [spec]() { return spec; });
     // Sync with compilation to serialize compile order.
     auto info = kernel->info(0);
     if (FLAGS_wave_print_time) {
@@ -2106,6 +2119,14 @@ bool emptyLevel(const std::vector<KernelBox>& level) {
   return level.empty() || level[0].steps.empty();
 }
 
+// Returns the load that is alone in 'level', nullptr if 'level' has generated
+// code.
+const DelayedLoad* loadOfLevel(const std::vector<KernelBox>& level) {
+  auto* step = level[0].steps[0];
+  return step->kind() == StepKind::kDelayedLoad ? &step->as<DelayedLoad>()
+                                                : nullptr;
+}
+
 // Sets 'op's output operand ids to be the outputs generated by steps from
 // 'begin' to 'end'.
 void PipelineCandidate::setOutputIds(
@@ -2153,7 +2174,8 @@ void CompileState::generatePrograms() {
               *this,
               operators_.size(),
               *scanStep.node,
-              std::move(scanStep.defines)));
+              std::move(scanStep.defines),
+              makeDelayedLoads()));
       start = 1;
     }
     instructionStatus_ = InstructionStatus();
@@ -2170,8 +2192,11 @@ void CompileState::generatePrograms() {
                 valuesStep.providerType,
                 valuesStep.providerNodeId,
                 std::move(source)));
+      } else if (const auto* node = valuesStep.node) {
+        operators_.push_back(std::make_unique<Values>(*this, *node));
       } else {
-        operators_.push_back(std::make_unique<Values>(*this, *valuesStep.node));
+        operators_.push_back(
+            std::make_unique<HostInput>(*this, hostInputType_, startNodeId_));
       }
       start = 1;
     }
@@ -2181,7 +2206,8 @@ void CompileState::generatePrograms() {
     }
     for (kernelSeq_ = start; kernelSeq_ < currentCandidate_->steps.size();
          ++kernelSeq_) {
-      if (emptyLevel(currentCandidate_->steps[kernelSeq_])) {
+      if (emptyLevel(currentCandidate_->steps[kernelSeq_]) ||
+          loadOfLevel(currentCandidate_->steps[kernelSeq_]) != nullptr) {
         continue;
       }
       makeLevel(currentCandidate_->steps[kernelSeq_]);
@@ -2192,9 +2218,22 @@ void CompileState::generatePrograms() {
       status->gridStateSize = instructionStatus_.gridState;
     }
     programs_.clear();
+    std::vector<ScheduledLoad> loads;
     for (kernelSeq_ = start; kernelSeq_ < currentCandidate_->steps.size();
          ++kernelSeq_) {
       if (emptyLevel(currentCandidate_->steps[kernelSeq_])) {
+        continue;
+      }
+      if (const auto* load =
+              loadOfLevel(currentCandidate_->steps[kernelSeq_])) {
+        loads.push_back(
+            {static_cast<int32_t>(programs_.size()),
+             load->loadIdx,
+             load->rowNumbers->id,
+             load->filterIndices->id});
+        for (auto* column : load->columns) {
+          column->isStored = true;
+        }
         continue;
       }
       makeLevelKernel(currentCandidate_->steps[kernelSeq_]);
@@ -2210,7 +2249,8 @@ void CompileState::generatePrograms() {
           std::make_unique<Project>(
               *this,
               selectedPipelines_[pipelineIdx_].outputType,
-              std::move(levels)));
+              std::move(levels),
+              std::move(loads)));
       currentCandidate_->setOutputIds(
           this,
           operators_.back().get(),

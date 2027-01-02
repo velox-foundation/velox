@@ -142,6 +142,11 @@ class StagedReadStream : public ReadStream {
   bool countBytesToDevice() const override {
     return false;
   }
+
+ protected:
+  std::unique_ptr<ReadStream> makeLoad(int32_t loadIdx) const override {
+    return std::make_unique<StagedReadStream>(*this, loadIdx);
+  }
 };
 
 } // namespace
@@ -150,7 +155,11 @@ std::unique_ptr<ReadStream> StagedStripeSplitReader::makeReadStream(
     std::shared_ptr<StripeBinding> binding,
     WaveStream& waveStream) {
   return std::make_unique<StagedReadStream>(
-      std::move(binding), waveStream, params_.ioStatistics.get(), fileInfo_);
+      std::move(binding),
+      waveStream,
+      params_.ioStatistics.get(),
+      fileInfo_,
+      loads_);
 }
 
 } // namespace facebook::velox::wave

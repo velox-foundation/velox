@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/container/F14Set.h>
+
 #include "velox/common/file/File.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/time/Timer.h"
@@ -44,6 +46,9 @@ struct SplitReaderParams {
   std::shared_ptr<connector::hive::HiveConfig> hiveConfig;
   std::shared_ptr<io::IoStatistics> ioStatistics;
   std::shared_ptr<IoStats> ioStats;
+  /// The top level columns whose nulls are padded to the default of their
+  /// type (ColumnTransform::kPadNullsToDefault).
+  folly::F14FastSet<std::string> padNullColumns;
 };
 
 /// State that the split readers of all drivers of a scan in a task share,
@@ -101,11 +106,13 @@ class WaveSplitReader {
   /// whose subfields are in 'subfields'. 'sharedState' is shared with the
   /// other drivers of the scan. A preloaded split reader is made without a
   /// driver, and the driver that reads the split sets it before the first
-  /// canAdvance().
+  /// canAdvance(). 'loads' are the columns that schedule() does not read,
+  /// nullptr if it reads all. See Executable::scheduleLoad().
   virtual void setDriver(
       const DefinesMap* /*defines*/,
       const SubfieldMap* /*subfields*/,
-      std::shared_ptr<SharedScanState> /*sharedState*/) {}
+      std::shared_ptr<SharedScanState> /*sharedState*/,
+      std::shared_ptr<const DelayedLoads> /*loads*/) {}
 
   virtual void configureReaderOptions() {}
   virtual void prepareSplit(

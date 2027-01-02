@@ -429,6 +429,14 @@ struct OperatorStateMap {
   void addIfNew(int32_t id, const std::shared_ptr<OperatorState>& state);
 };
 
+/// The columns of a scan that are read after later filters of the pipeline.
+struct DelayedLoads {
+  /// Operand of the stripe row number of each row of the scan.
+  OperandId rowNumbers{kNoOperand};
+  /// The columns of each load.
+  std::vector<OperandSet> columns;
+};
+
 /// Represents a kernel or data transfer. Many executables can be in one kernel
 /// launch on different thread blocks. Owns the output and intermediate memory
 /// for the thread block program or data transfer this represents. Has a
@@ -448,11 +456,23 @@ struct Executable {
       std::vector<Transfer>&& transfers,
       WaveStream& stream);
 
+  /// Reads load 'loadIdx' of a scan for the rows that the later filters of the
+  /// pipeline left. 'indices' is the output of the last of these filters. The
+  /// load waits for its producer.
+  virtual void scheduleLoad(int32_t /*loadIdx*/, OperandId /*indices*/) {
+    VELOX_UNREACHABLE("Only the read of a scan has delayed loads");
+  }
+
   virtual void ensureLazyArrived(folly::Range<const OperandId*> operands) {
     VELOX_UNREACHABLE(
         "A table scan executable is expected to override this "
         "or always produce all columns");
   }
+
+  /// Frees device memory that only making the outputs of the current batch
+  /// needed, e.g. the encoded data of a stripe that has no more rows. Called
+  /// when all outputs are complete.
+  virtual void releaseInputs() {}
 
   /// Returns the vector for 'id' or nullptr if does not exist.
   WaveVector* operandVector(OperandId id);
@@ -477,6 +497,11 @@ struct Executable {
   // The Program this is an invocationn of. nullptr if 'this' represents a data
   // transfer or column read.
   std::shared_ptr<Program> programShared;
+
+  // Index of the delayed load of the scan that 'this' reads, kNoLoad if 'this'
+  // is not a delayed load.
+  static constexpr int32_t kNoLoad = -1;
+  int32_t loadIdx{kNoLoad};
 
   // Device memory if not owned by 'programShared_'.
   std::vector<WaveBufferPtr> deviceData;
@@ -965,6 +990,47 @@ class WaveStream {
       int32_t operatorId,
       folly::Range<const OperandId*> operands);
 
+  /// A result vector taken from the stream by takeOutput().
+  struct TakenOutput {
+    std::shared_ptr<WaveVector> vector;
+
+    /// Owns 'vector', so that returnOutputs() can give it back to the stream.
+    std::shared_ptr<WaveVectorPtr> owner;
+
+    /// The row of 'vector' of each result row, after the selections of the
+    /// pipeline. Empty if result row i is row i of 'vector'.
+    std::vector<int32_t> rows;
+
+    int32_t numRows{0};
+  };
+
+  /// Returns the result vector of 'operand' of the last operator 'operatorId'
+  /// and detaches it from the stream, so that the next batch writes new
+  /// memory. The vector stays on the device.
+  TakenOutput takeOutput(int32_t operatorId, OperandId operand);
+
+  /// Copies the strings of the result rows of 'outputs', so that the vectors do
+  /// not depend on the memory of what they were read from.
+  void copyStrings(std::vector<TakenOutput>& outputs);
+
+  /// Gives the vectors of 'outputs', which takeOutput() returned for
+  /// 'operands', back to the executables that made them, so that the next batch
+  /// reuses their buffers. Vectors that something else still references and
+  /// vectors over the memory of others are dropped. Returns the number of
+  /// vectors given back. The stream must not have started its next batch.
+  int32_t returnOutputs(
+      folly::Range<const OperandId*> operands,
+      std::vector<TakenOutput> outputs);
+
+  /// Detaches the result vectors of 'operands' from the stream, like
+  /// takeOutput(). Velox vectors made from them by getOutput() keep their
+  /// memory and are not overwritten by the next batch.
+  void detachOutputs(folly::Range<const OperandId*> operands);
+
+  /// Calls releaseInputs() on the executables. The results of the batch must
+  /// have been taken.
+  void releaseInputs();
+
   Executable* operandExecutable(OperandId id) {
     auto it = operandToExecutable_.find(id);
     if (it == operandToExecutable_.end()) {
@@ -1153,9 +1219,13 @@ class WaveStream {
   /// replaces the vectors or when the results made from them are consumed.
   void releaseTransfer(const OperandSet& operands);
 
+  /// Takes the executable of the previous launch of 'program' out of 'this',
+  /// or that of a read if 'program' is nullptr. 'loadIdx' tells the delayed
+  /// loads of a scan from its first read. Returns nullptr if there is none.
   std::unique_ptr<Executable> recycleExecutable(
       Program* program,
-      int32_t numRows);
+      int32_t numRows,
+      int32_t loadIdx = Executable::kNoLoad);
 
   // Releases and clears streams and events. Done at destruction or
   // before reuse. All device side activity is expected to be

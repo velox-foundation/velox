@@ -15,6 +15,8 @@
  */
 
 #include "velox/experimental/wave/exec/WaveDriver.h"
+#include <folly/Synchronized.h>
+#include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 #include <iostream>
 #include "velox/common/process/TraceContext.h"
@@ -22,6 +24,8 @@
 #include "velox/exec/Task.h"
 #include "velox/experimental/wave/exec/Instruction.h"
 #include "velox/experimental/wave/exec/ToWave.h"
+#include "velox/experimental/wave/exec/Values.h"
+#include "velox/experimental/wave/exec/WaveCarry.h"
 #include "velox/experimental/wave/exec/WaveOperator.h"
 
 namespace facebook::velox::wave {
@@ -298,11 +302,11 @@ WaveDriver::WaveDriver(
     std::vector<OperandId> resultOrder,
     std::vector<std::pair<int32_t, Variant>> constantResults,
     std::shared_ptr<WaveRuntimeObjects> runtime)
-    : exec::SourceOperator(
+    : exec::Operator(
           driverCtx,
-          outputType,
+          std::move(outputType),
           operatorId,
-          planNodeId,
+          std::move(planNodeId),
           "Wave"),
       barrier_(WaveBarrier::get(driverCtx->task->taskId(), 0, operatorId)),
       arena_(std::move(arena)),
@@ -314,7 +318,7 @@ WaveDriver::WaveDriver(
       states_(runtime_->states) {
   VELOX_CHECK(!waveOperators.empty());
   deviceArena_ = std::make_shared<GpuArena>(
-      100000000, getDeviceAllocator(getDevice()), 400000000);
+      100'000'000, getDeviceAllocator(getDevice()), 400'000'000);
   pipelines_.emplace_back();
   for (auto& op : waveOperators) {
     op->setDriver(this);
@@ -323,6 +327,7 @@ WaveDriver::WaveDriver(
     }
     pipelines_.back().operators.push_back(std::move(op));
   }
+  hostInput_ = dynamic_cast<HostInput*>(pipelines_[0].operators[0].get());
   pipelines_.back().needStatus = true;
   // True unless ends with repartitioning.
   pipelines_.back().makesHostResult = true;
@@ -363,6 +368,9 @@ RowVectorPtr WaveDriver::getOutput() {
   if (finished_) {
     return nullptr;
   }
+  if (carryOut_ != nullptr) {
+    takeBackCarried();
+  }
   barrier_->enter();
   getOutputWatch_.reset();
   [[maybe_unused]] auto guard = folly::makeGuard([&]() { barrier_->leave(); });
@@ -374,6 +382,50 @@ RowVectorPtr WaveDriver::getOutput() {
     throw;
   }
   return result;
+}
+
+void WaveDriver::takeBackCarried() {
+  // The Velox operators ask for more when they are done with the last batch.
+  // Its memory is free for the next.
+  auto batches = carryOut_->takeBatches();
+  auto* stream = std::exchange(carriedFrom_, nullptr);
+  if (stream == nullptr || batches.empty()) {
+    return;
+  }
+  carryOut_->numReturnedVectors +=
+      stream->returnOutputs(carriedIds_, std::move(batches.back().columns));
+}
+
+WaveDriver::~WaveDriver() {
+  // The carried batch is views on 'arena_', and the bridge can outlive this.
+  if (carryOut_ != nullptr) {
+    carryOut_->clear();
+  }
+}
+
+void WaveDriver::setCarryOut(std::shared_ptr<WaveCarryBridge> bridge) {
+  // The carried columns can be in the memory of an earlier WaveDriver that
+  // 'this' got them from. The pair destructs 'arena_' first.
+  using Owners = std::pair<std::shared_ptr<void>, std::shared_ptr<GpuArena>>;
+  bridge->keepAlive(std::make_shared<Owners>(keepAlive_, arena_));
+  WaveCarryBridge::registerBridge(bridge);
+  carryOut_ = std::move(bridge);
+}
+
+bool WaveDriver::needsInput() const {
+  return hostInput_ != nullptr && !finished_ && hostInput_->needsInput();
+}
+
+void WaveDriver::addInput(RowVectorPtr input) {
+  VELOX_CHECK_NOT_NULL(hostInput_, "A Wave source takes no input");
+  hostInput_->addInput(std::move(input));
+}
+
+void WaveDriver::noMoreInput() {
+  exec::Operator::noMoreInput();
+  if (hostInput_ != nullptr) {
+    hostInput_->noMoreInput();
+  }
 }
 
 void WaveDriver::waitForKernelsOnSharedState() {
@@ -399,6 +451,7 @@ RowVectorPtr WaveDriver::advancePipelines() {
       auto status = advance(i);
       switch (status) {
         case Advance::kBlocked:
+        case Advance::kNeedInput:
           updateStats();
           return nullptr;
         case Advance::kResult:
@@ -616,6 +669,7 @@ void WaveDriver::resetPipeline(int32_t pipelineIdx) {
 }
 
 exec::BlockingReason WaveDriver::processArrived(Pipeline& pipeline) {
+  waitingForInput_ = false;
   for (auto streamIdx = 0; streamIdx < pipeline.arrived.size(); ++streamIdx) {
     bool continued = false;
     for (int32_t i = pipeline.operators.size() - 1; i >= 0; --i) {
@@ -644,8 +698,14 @@ exec::BlockingReason WaveDriver::processArrived(Pipeline& pipeline) {
 
     if (continued) {
       --streamIdx;
+    } else if (
+        &pipeline == pipelines_.data() && hostInput_ != nullptr &&
+        hostInput_->needsInput()) {
+      // The stream continues with the next batch from addInput().
+      waitingForInput_ = true;
+      hostInput_->releaseInput(*pipeline.arrived[streamIdx]);
     } else {
-      /// Not blocked and not continuable, so must be at end.
+      // Not blocked and not continuable, so must be at end.
       pipeline.arrived[streamIdx]->releaseStreamsAndEvents();
       TR(pipeline.arrived[streamIdx], "finished");
       moveTo(pipeline.arrived, streamIdx, pipeline.finished);
@@ -808,6 +868,11 @@ Advance WaveDriver::advance(int pipelineIdx) {
       totalWaitLoops += waitLoops;
       return Advance::kBlocked;
     }
+    if (waitingForInput_ && pipeline.running.empty()) {
+      totalWaitLoops += waitLoops;
+      waveStats_.waitTime.micros += waitUs;
+      return Advance::kNeedInput;
+    }
     if (pipeline.running.empty() && pipeline.arrived.empty()) {
       if (!pipeline.parked.empty()) {
         // All streams have stopped at the full sink. The next pipeline
@@ -883,6 +948,7 @@ Advance WaveDriver::advance(int pipelineIdx) {
     }
     // No new input while streams wait for a full sink to be consumed.
     if (pipeline.finished.empty() && pipeline.parked.empty() &&
+        !waitingForInput_ &&
         pipeline.running.size() + pipeline.arrived.size() <
             FLAGS_max_streams_per_driver) {
       // Ordinal of WaveStream across this pipeline across all parallel
@@ -938,6 +1004,36 @@ void WaveDriver::addConstantResults(WaveDeviceResult& batch) {
   }
 }
 
+namespace {
+folly::Synchronized<
+    folly::F14FastMap<std::string, WaveDriver::DeviceResultConsumer>>&
+deviceResultConsumers() {
+  static folly::Synchronized<
+      folly::F14FastMap<std::string, WaveDriver::DeviceResultConsumer>>
+      consumers;
+  return consumers;
+}
+
+WaveDriver::DeviceResultConsumer deviceResultConsumer(
+    const std::string& queryId) {
+  auto consumers = deviceResultConsumers().rlock();
+  auto it = consumers->find(queryId);
+  return it == consumers->end() ? nullptr : it->second;
+}
+} // namespace
+
+// static
+void WaveDriver::setDeviceResultConsumer(
+    const std::string& queryId,
+    DeviceResultConsumer consumer) {
+  auto consumers = deviceResultConsumers().wlock();
+  if (consumer == nullptr) {
+    consumers->erase(queryId);
+  } else {
+    (*consumers)[queryId] = std::move(consumer);
+  }
+}
+
 RowVectorPtr WaveDriver::makeResult(
     WaveStream& stream,
     const OperandSet& lastSet) {
@@ -950,28 +1046,75 @@ RowVectorPtr WaveDriver::makeResult(
   for (const auto& [index, value] : constantResults_) {
     isConstant[index] = true;
   }
+  // Carried columns stay on the device for the WaveDriver after the Velox
+  // operators. The Velox operators get null constants in their place.
+  std::vector<bool> isCarried(resultOrder_.size(), false);
+  if (carryOut_ != nullptr) {
+    for (const auto channel : carryOut_->channels()) {
+      VELOX_CHECK(!isConstant[channel], "A carried column cannot be constant");
+      isCarried[channel] = true;
+    }
+  }
   std::vector<OperandId> computed;
   for (auto i = 0; i < resultOrder_.size(); ++i) {
-    if (!isConstant[i]) {
+    if (!isConstant[i] && !isCarried[i]) {
       computed.push_back(resultOrder_[i]);
     }
   }
+  // A WaveDriver whose output goes to Velox operators before another
+  // WaveDriver does not give it to the consumer.
   if (outputSink_ != nullptr) {
     auto batch = stream.getDeviceOutput(operatorId, computed);
     addConstantResults(batch);
     outputSink_->addBatch(batch);
     return nullptr;
   }
+  if (!last.isSink() && carryOut_ == nullptr) {
+    if (auto consumer = deviceResultConsumer(
+            operatorCtx_->driverCtx()->task->queryCtx()->queryId())) {
+      VELOX_CHECK(
+          constantResults_.empty(),
+          "A device result consumer cannot take constant result columns");
+      consumer(stream.getDeviceOutput(operatorId, computed));
+      return nullptr;
+    }
+  }
   std::vector<VectorPtr> computedChildren(computed.size());
   int32_t numRows = stream.getOutput(
       operatorId, *operatorCtx_->pool(), computed, computedChildren.data());
-  if (last.isSink()) {
+  if (last.isSink() || numRows == 0) {
     return nullptr;
+  }
+  int64_t carrySequence{0};
+  if (carryOut_ != nullptr) {
+    std::vector<WaveStream::TakenOutput> carried;
+    carriedIds_.clear();
+    for (const auto channel : carryOut_->channels()) {
+      const auto id = resultOrder_[channel];
+      VELOX_CHECK(
+          std::find(computed.begin(), computed.end(), id) == computed.end(),
+          "A carried column cannot share its operand with a column that goes "
+          "to the Velox operators");
+      carried.push_back(stream.takeOutput(operatorId, id));
+      carriedIds_.push_back(id);
+    }
+    stream.copyStrings(carried);
+    carrySequence = carryOut_->push(std::move(carried));
+    carriedFrom_ = &stream;
+    // The Velox operators keep the other columns until they are done with
+    // them: the next batch writes new memory.
+    stream.detachOutputs(computed);
+    // The Velox operators run before the next batch. The data the outputs were
+    // read from is not live meanwhile.
+    stream.releaseInputs();
   }
   std::vector<VectorPtr> children(rowType->size());
   int32_t computedIdx = 0;
   for (auto i = 0; i < resultOrder_.size(); ++i) {
-    if (!isConstant[i]) {
+    if (isCarried[i]) {
+      children[i] = BaseVector::createNullConstant(
+          rowType->childAt(i), numRows, operatorCtx_->pool());
+    } else if (!isConstant[i]) {
       children[i] = std::move(computedChildren[computedIdx++]);
     }
   }
@@ -979,16 +1122,17 @@ RowVectorPtr WaveDriver::makeResult(
     children[index] = BaseVector::createConstant(
         rowType->childAt(index), value, numRows, operatorCtx_->pool());
   }
-  auto result = std::make_shared<RowVector>(
-      operatorCtx_->pool(),
-      rowType,
-      BufferPtr(nullptr),
-      numRows,
-      std::move(children));
-  if (!numRows) {
-    return nullptr;
+  if (carryOut_ != nullptr) {
+    return makeWaveCarryBatch(
+        operatorCtx_->pool(),
+        rowType,
+        numRows,
+        std::move(children),
+        carrySequence,
+        carryOut_->id());
   }
-  return result;
+  return std::make_shared<RowVector>(
+      operatorCtx_->pool(), rowType, nullptr, numRows, std::move(children));
 }
 
 LaunchControl* WaveDriver::inputControl(
@@ -1039,6 +1183,18 @@ void WaveDriver::setError() {
 
 void WaveDriver::updateStats() {
   auto lockedStats = stats_.wlock();
+  if (carryOut_ != nullptr) {
+    lockedStats->runtimeStats["wave.carryReturnedVectors"] =
+        RuntimeMetric(carryOut_->numReturnedVectors);
+  }
+  if (hostInput_ != nullptr && hostInput_->carry() != nullptr) {
+    lockedStats->runtimeStats["wave.carryBatches"] =
+        RuntimeMetric(hostInput_->carry()->numBatches);
+    lockedStats->runtimeStats["wave.carryIdentityBatches"] =
+        RuntimeMetric(hostInput_->carry()->numIdentityBatches);
+    lockedStats->runtimeStats["wave.carryMaxHeldBatches"] =
+        RuntimeMetric(hostInput_->carry()->maxHeld);
+  }
   lockedStats->addRuntimeStat(
       "wave.numWaves", RuntimeCounter(waveStats_.numWaves));
   lockedStats->addRuntimeStat(

@@ -258,9 +258,12 @@ void EncodedFormatData::setDataPointer(
 
 int32_t EncodedFormatData::lengthsAuxBytes() const {
   const int32_t numRows = stream_.numRows;
+  // Rounded so that the aux data after it, e.g. the rank bitmap of the
+  // lengths of an array with offsets, is 8 byte aligned for 64 bit atomics.
   if (hasEnds()) {
-    return lengthsEndsOffset(numRows) +
-        static_cast<int32_t>(numRows * sizeof(int32_t));
+    return static_cast<int32_t>(bits::roundUp(
+        lengthsEndsOffset(numRows) + numRows * sizeof(int32_t),
+        sizeof(int64_t)));
   }
   // Start of each row's elements, end of the last, null flag of each row.
   return static_cast<int32_t>(bits::roundUp(

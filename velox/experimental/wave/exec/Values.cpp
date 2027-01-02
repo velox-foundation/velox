@@ -16,7 +16,14 @@
 
 #include "velox/experimental/wave/exec/Values.h"
 #include "velox/experimental/wave/exec/Vectors.h"
+#include "velox/experimental/wave/exec/WaveCarry.h"
+
+#include <folly/container/F14Map.h>
+
+#include "velox/experimental/wave/common/Gather.h"
 #include "velox/experimental/wave/exec/WaveDriver.h"
+#include "velox/type/Subfield.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::wave {
 
@@ -80,6 +87,199 @@ void Values::schedule(WaveStream& stream, int32_t maxRows) {
 
 std::string Values::toString() const {
   return "Values";
+}
+
+HostInput::HostInput(
+    CompileState& state,
+    const RowTypePtr& inputType,
+    const std::string& planNodeId)
+    : WaveSourceOperator(state, inputType, planNodeId) {}
+
+std::vector<AdvanceResult> HostInput::canAdvance(WaveStream& /*stream*/) {
+  std::vector<AdvanceResult> results;
+  if (input_ != nullptr) {
+    results.emplace_back().numRows = input_->size();
+  }
+  return results;
+}
+
+void HostInput::setCarry(
+    std::shared_ptr<WaveCarryBridge> bridge,
+    std::vector<column_index_t> carriedChannels,
+    column_index_t rowNumberChannel) {
+  VELOX_CHECK_LE(carriedChannels.size(), bridge->numCarried());
+  carry_ = std::move(bridge);
+  carriedChannels_ = std::move(carriedChannels);
+  rowNumberChannel_ = rowNumberChannel;
+}
+
+void HostInput::addInput(RowVectorPtr input) {
+  VELOX_CHECK(needsInput());
+  if (input->size() == 0) {
+    return;
+  }
+  if (carry_ != nullptr) {
+    carryToDevice(*input);
+  }
+  input_ = std::move(input);
+}
+
+namespace {
+
+// The batch sequence number and the row in kWaveRowNumber.
+int64_t rowNumberBatch(int64_t rowNumber) {
+  return rowNumber >> 32;
+}
+
+int32_t rowNumberRow(int64_t rowNumber) {
+  return static_cast<int32_t>(rowNumber & 0xffffffff);
+}
+
+} // namespace
+
+namespace {
+
+// The struct field 'path', e.g. merged.c1, of a column of 'input'.
+VectorPtr structField(const RowVector& input, const std::string& path) {
+  common::Subfield subfield(path);
+  VectorPtr vector;
+  for (const auto& element : subfield.path()) {
+    VELOX_CHECK_EQ(
+        static_cast<int32_t>(element->kind()),
+        static_cast<int32_t>(common::SubfieldKind::kNestedField),
+        "Only struct fields of the input are supported: {}",
+        path);
+    const auto& name = element->as<common::Subfield::NestedField>()->name();
+    if (vector == nullptr) {
+      vector = input.childAt(name);
+      continue;
+    }
+    BaseVector::flattenVector(vector);
+    VELOX_CHECK_EQ(vector->encoding(), VectorEncoding::Simple::ROW);
+    auto* row = vector->asUnchecked<RowVector>();
+    vector = row->childAt(row->type()->asRow().getChildIdx(name));
+  }
+  return vector;
+}
+
+} // namespace
+
+void HostInput::carryToDevice(const RowVector& input) {
+  const auto numRows = input.size();
+  // The carried columns that a downstream operator reads.
+  std::vector<bool> used(outputType_->size(), false);
+  outputIds_.forEach([&](auto id) {
+    if (auto column =
+            outputType_->getChildIdxIfExists(driver_->operands()[id]->label)) {
+      used[*column] = true;
+    }
+  });
+  SelectivityVector rows(numRows);
+  DecodedVector rowNumbers(*input.childAt(rowNumberChannel_), rows);
+  if (!stream_) {
+    stream_ = std::make_unique<Stream>();
+  }
+  carriedVectors_.clear();
+  carriedVectors_.resize(outputType_->size());
+  bool allIdentity = true;
+  for (auto column = 0; column < carriedChannels_.size(); ++column) {
+    const auto channel = carriedChannels_[column];
+    if (!used[channel]) {
+      continue;
+    }
+    // One gather part per batch the rows come from.
+    std::vector<WaveVector::GatherPart> parts;
+    folly::F14FastMap<int64_t, int32_t> partOfBatch;
+    auto partFor = [&](int64_t sequence) -> WaveVector::GatherPart& {
+      auto [it, inserted] = partOfBatch.emplace(sequence, parts.size());
+      if (inserted) {
+        parts.push_back(
+            {carry_->batch(sequence).columns[column].vector,
+             std::vector<int32_t>(numRows, kGatherSkip)});
+      }
+      return parts[it->second];
+    };
+    std::vector<vector_size_t> nullRows;
+    for (vector_size_t row = 0; row < numRows; ++row) {
+      if (rowNumbers.isNullAt(row)) {
+        nullRows.push_back(row);
+        continue;
+      }
+      const auto rowNumber = rowNumbers.valueAt<int64_t>(row);
+      const auto sequence = rowNumberBatch(rowNumber);
+      const auto sourceRow = rowNumberRow(rowNumber);
+      const auto& taken = carry_->batch(sequence).columns[column];
+      VELOX_CHECK_LT(sourceRow, taken.numRows);
+      partFor(sequence).indices[row] =
+          taken.rows.empty() ? sourceRow : taken.rows[sourceRow];
+    }
+    if (parts.empty()) {
+      // All rows null: any held batch gives the type.
+      partFor(carry_->lastSequence());
+    }
+    VELOX_CHECK(!parts.empty());
+    for (auto row : nullRows) {
+      parts[0].indices[row] = kGatherZero;
+    }
+    bool identity = parts.size() == 1 && nullRows.empty() &&
+        parts[0].source->size() == numRows;
+    for (vector_size_t row = 0; identity && row < numRows; ++row) {
+      identity = parts[0].indices[row] == row;
+    }
+    carriedVectors_[channel] = identity
+        ? WaveVector::shallowCopy(parts[0].source)
+        : WaveVector::gather(parts, numRows, driver_->arena(), *stream_);
+    allIdentity = allIdentity && identity;
+  }
+  ++carry_->numBatches;
+  carry_->numIdentityBatches += allIdentity;
+}
+
+void HostInput::schedule(WaveStream& stream, int32_t maxRows) {
+  auto data = std::move(input_);
+  VELOX_CHECK_NOT_NULL(data);
+  VELOX_CHECK_LE(data->size(), maxRows);
+  // The output operands are the input columns used downstream, in operand id
+  // order. They are named after their columns.
+  std::vector<VectorPtr> sources;
+  std::vector<WaveVectorPtr> onDevice;
+  outputIds_.forEach([&](auto id) {
+    const auto& name = driver_->operands()[id]->label;
+    const auto column = outputType_->getChildIdxIfExists(name);
+    if (!column.has_value()) {
+      // A struct field of a column, e.g. a field of a lookup result.
+      sources.push_back(structField(*data, name));
+      onDevice.push_back(nullptr);
+      return;
+    }
+    sources.push_back(data->childAt(*column));
+    if (carry_ != nullptr && *column == rowNumberChannel_) {
+      // Only 'this' reads the row numbers. The operand gets device memory
+      // that no kernel reads, so they are not copied.
+      auto unread = std::make_unique<WaveVector>(BIGINT(), driver_->arena());
+      unread->resize(data->size(), false);
+      onDevice.push_back(std::move(unread));
+      return;
+    }
+    onDevice.push_back(
+        carriedVectors_.empty() ? nullptr
+                                : std::move(carriedVectors_[*column]));
+  });
+  carriedVectors_.clear();
+  folly::Range<Executable**> empty(nullptr, nullptr);
+  auto numBlocks = bits::roundUp(data->size(), kBlockSize) / kBlockSize;
+  stream.setNumRows(data->size());
+  stream.prepareProgramLaunch(
+      id_, 0, data->size(), empty, numBlocks, nullptr, nullptr);
+  inputVectorsToDevice(sources, std::move(onDevice), outputIds_, stream);
+}
+
+void HostInput::releaseInput(WaveStream& stream) {
+  stream.releaseTransfer(outputIds_);
+}
+
+std::string HostInput::toString() const {
+  return "HostInput";
 }
 
 ProvidedSource::ProvidedSource(

@@ -492,9 +492,38 @@ __device__ __forceinline__ void filterKernel(
   __syncthreads();
 }
 
+/// True if the wrap of block 'nthBlock' of 'wraps[column]' is the same memory
+/// as that of an earlier element of 'wraps'. Operands with different first
+/// wraps share the output of a filter as their wrap if the filters before it
+/// dropped no rows. Such a wrap must be composed only once.
+__device__ __forceinline__ bool isSharedWrap(
+    const OperandIndex* wraps,
+    int32_t numWraps,
+    int32_t column,
+    Operand** operands,
+    int32_t nthBlock,
+    WaveShared* shared) {
+  auto wrapAt = [&](int32_t i) {
+    const auto opIndex =
+        i < numWraps ? wraps[i] : shared->extraWraps + i - numWraps;
+    return operands[opIndex]->indices[nthBlock];
+  };
+  const auto* indices = wrapAt(column);
+  for (auto i = 0; i < column; ++i) {
+    if (wrapAt(i) == indices) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Composes the wraps of the operands in 'wraps' with the rows that passed the
+/// filter with output 'indicesIdx'. If 'isFirstNew', the first of 'wraps' has
+/// its first wrap here.
 __device__ void __forceinline__ wrapKernel(
     const OperandIndex* wraps,
     int32_t numWraps,
+    bool isFirstNew,
     OperandIndex indicesIdx,
     Operand** operands,
     int32_t blockBase,
@@ -504,7 +533,7 @@ __device__ void __forceinline__ wrapKernel(
   if (filterIndices[blockBase + shared->numRows - 1] ==
       shared->numRows + blockBase - 1) {
     // There is no cardinality change.
-    if (threadIdx.x == 0) {
+    if (isFirstNew && threadIdx.x == 0) {
       auto* op = operands[wraps[0]];
       op->indices[blockBase / kBlockSize] = nullptr;
     }
@@ -527,27 +556,37 @@ __device__ void __forceinline__ wrapKernel(
       int32_t** opIndices = &op->indices[blockBase / kBlockSize];
       // If there is no indirection or if this is column 0 whose indirection is
       // inited here, use the filter rows.
-      if (!*opIndices || column == 0) {
+      if (!*opIndices || (isFirstNew && column == 0)) {
         *opIndices = filterIndices + blockBase;
+        state->indices = nullptr;
+      } else if (isSharedWrap(
+                     wraps,
+                     numWraps,
+                     column,
+                     operands,
+                     blockBase / kBlockSize,
+                     shared)) {
         state->indices = nullptr;
       } else {
         state->indices = *opIndices;
       }
     }
     __syncthreads();
-    // Every thread sees the decision on thred 0 above.
-    if (!state->indices) {
+    // Every thread sees the decision on thread 0 above. It is read before
+    // thread 0 makes the decision for the next column.
+    auto* indices = state->indices;
+    __syncthreads();
+    if (!indices) {
       continue;
     }
     int32_t newIndex;
     if (rowActive) {
-      newIndex =
-          state->indices[filterIndices[blockBase + threadIdx.x] - blockBase];
+      newIndex = indices[filterIndices[blockBase + threadIdx.x] - blockBase];
     }
     // All threads hit this.
     __syncthreads();
     if (rowActive) {
-      state->indices[threadIdx.x] = newIndex;
+      indices[threadIdx.x] = newIndex;
     }
   }
   __syncthreads();
@@ -593,24 +632,34 @@ __device__ void __forceinline__ wrapKernel(
       if (!*opIndices || column == 0) {
         *opIndices = filterIndices + blockBase;
         state->indices = nullptr;
+      } else if (isSharedWrap(
+                     wraps,
+                     numWraps,
+                     column,
+                     operands,
+                     blockBase / kBlockSize,
+                     shared)) {
+        state->indices = nullptr;
       } else {
         state->indices = *opIndices;
       }
     }
     __syncthreads();
-    // Every thread sees the decision on thred 0 above.
-    if (!state->indices) {
+    // Every thread sees the decision on thread 0 above. It is read before
+    // thread 0 makes the decision for the next column.
+    auto* indices = state->indices;
+    __syncthreads();
+    if (!indices) {
       continue;
     }
     int32_t newIndex;
     if (rowActive) {
-      newIndex =
-          state->indices[filterIndices[blockBase + threadIdx.x] - blockBase];
+      newIndex = indices[filterIndices[blockBase + threadIdx.x] - blockBase];
     }
     // All threads hit this.
     __syncthreads();
     if (rowActive) {
-      state->indices[threadIdx.x] = newIndex;
+      indices[threadIdx.x] = newIndex;
     }
   }
   __syncthreads();
@@ -649,30 +698,38 @@ __device__ void __forceinline__ wrapKernel(
       auto opIndex = wraps[column];
       auto* op = operands[opIndex];
       int32_t** opIndices = &op->indices[nthBlock];
-      // Record previous indirection
+      // Record the previous indirection. A continue gets new rows from the
+      // same input, so it starts again from the recorded one.
       auto backup =
           reinterpret_cast<int32_t**>(operands[backups[column]]->base);
-      backup[nthBlock] = *opIndices;
+      if (shared->isContinue) {
+        *opIndices = backup[nthBlock];
+      } else {
+        backup[nthBlock] = *opIndices;
+      }
       if (!*opIndices) {
         *opIndices = filterIndices + shared->blockBase;
         state->indices = nullptr;
       } else {
         state->indices = *opIndices;
         state->newIndices =
-            reinterpret_cast<int32_t*>(operands[newIndices[column]]->base);
+            reinterpret_cast<int32_t*>(operands[newIndices[column]]->base) +
+            shared->blockBase;
+        *opIndices = state->newIndices;
       }
     }
     __syncthreads();
-    // Every thread sees the decision on thred 0 above.
-    if (!state->indices) {
+    // Every thread sees the decision on thread 0 above. It is read before
+    // thread 0 makes the decision for the next column.
+    auto* indices = state->indices;
+    auto* newIndices = state->newIndices;
+    __syncthreads();
+    if (!indices) {
       continue;
     }
-    int32_t newIndex;
     if (rowActive) {
-      newIndex = state->indices
-                     [filterIndices[shared->blockBase + threadIdx.x] -
-                      shared->blockBase];
-      state->newIndices[threadIdx.x] = newIndex;
+      newIndices[threadIdx.x] = indices
+          [filterIndices[shared->blockBase + threadIdx.x] - shared->blockBase];
     }
   }
   __syncthreads();
