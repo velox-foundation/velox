@@ -105,7 +105,11 @@ class SparkCastHooks : public exec::CastHooks {
 
   TimestampToStringOptions timestampUtcToStringOptions() const override;
 
-  bool truncate() const override {
+  bool truncateDecimalToIntegral() const override {
+    return mode_ == SparkCastMode::kLegacy;
+  }
+
+  bool throwOnTimestampUtcOverflow() const override {
     return mode_ == SparkCastMode::kLegacy;
   }
 

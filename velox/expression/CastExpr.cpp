@@ -179,7 +179,7 @@ VectorPtr CastExpr::castFromDate(
         rows.applyToSelected([&](vector_size_t row) {
           const auto date = inputFlatVector->valueAt(row);
           if (hooks_->isDateOverflowForTimestampUtc(date)) [[unlikely]] {
-            if (hooks_->truncate()) {
+            if (hooks_->throwOnTimestampUtcOverflow()) {
               VELOX_USER_FAIL(
                   makeErrorMessage(input, row, toType) +
                   " Date value is out of range for TIMESTAMP_UTC.");
@@ -259,7 +259,7 @@ VectorPtr CastExpr::castToDate(
           const auto& timestamp = inputVector->valueAt(row);
           const auto days = timestamp.getSeconds() / 86'400;
           if (hooks_->isDateOverflowForTimestampUtc(days)) [[unlikely]] {
-            if (hooks_->truncate()) {
+            if (hooks_->throwOnTimestampUtcOverflow()) {
               VELOX_USER_FAIL(
                   makeErrorMessage(input, row, DATE()) +
                   " Date value is out of range for TIMESTAMP_UTC.");
