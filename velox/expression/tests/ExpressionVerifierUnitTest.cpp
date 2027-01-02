@@ -16,6 +16,10 @@
 
 #include <gtest/gtest.h>
 #include <fstream>
+#include <optional>
+#include <set>
+#include <utility>
+#include <vector>
 
 #include "velox/expression/tests/ExpressionVerifier.h"
 
@@ -23,10 +27,12 @@
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/exec/fuzzer/DuckQueryRunner.h"
+#include "velox/exec/fuzzer/ReferenceQueryRunner.h"
 #include "velox/functions/Registerer.h"
 #include "velox/parse/ExpressionsParser.h"
 #include "velox/parse/TypeResolver.h"
 #include "velox/type/Type.h"
+#include "velox/type/Variant.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 using namespace facebook::velox::common::testutil;
@@ -58,6 +64,24 @@ struct ThrowsRuntimeErrorOnEvenInputFunction {
     if (in % 2 == 0) {
       VELOX_FAIL("expected");
     }
+  }
+};
+
+// Simulates a Presto error while planning a reference query.
+class FailingPrestoRunner final : public exec::test::DuckQueryRunner {
+ public:
+  using DuckQueryRunner::DuckQueryRunner;
+
+  RunnerType runnerType() const override {
+    return RunnerType::kPrestoQueryRunner;
+  }
+
+  std::pair<
+      std::optional<std::multiset<std::vector<Variant>>>,
+      exec::test::ReferenceQueryErrorCode>
+  execute(const core::PlanNodePtr& /*plan*/) override {
+    return {
+        std::nullopt, exec::test::ReferenceQueryErrorCode::kReferenceQueryFail};
   }
 };
 
@@ -181,6 +205,29 @@ TEST_F(ExpressionVerifierUnitTest, emptyActiveRowsWithReferenceRunner) {
   EXPECT_EQ(
       states[0],
       ExpressionVerifier::VerificationState::kVerifiedAgainstReference);
+}
+
+TEST_F(ExpressionVerifierUnitTest, emptyPrestoSelection) {
+  auto referenceRunner = std::make_shared<FailingPrestoRunner>(pool_.get());
+  ExpressionVerifier verifier{&execCtx_, {}, referenceRunner};
+
+  auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
+  auto plan = parseExpression("c0", asRowType(data->type()));
+
+  SelectivityVector rows(data->size(), false);
+  const auto states =
+      verifier.verify({plan}, {{data, rows}}, nullptr, /*canThrow=*/false)
+          .second;
+  ASSERT_EQ(states.size(), 1);
+  EXPECT_EQ(
+      states[0],
+      ExpressionVerifier::VerificationState::kReferencePathUnsupported);
+
+  rows.setValid(1, true);
+  rows.updateBounds();
+  VELOX_ASSERT_THROW(
+      verifier.verify({plan}, {{data, rows}}, nullptr, /*canThrow=*/false),
+      "Reference path throws for query:");
 }
 
 } // namespace facebook::velox::test

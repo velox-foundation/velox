@@ -417,7 +417,14 @@ ExpressionVerifier::verify(
 
     VLOG(1) << "Starting reference eval execution.";
 
-    if (referenceQueryRunner_ != nullptr) {
+    if (referenceQueryRunner_ != nullptr && !rows.hasSelections() &&
+        referenceQueryRunner_->runnerType() ==
+            ReferenceQueryRunner::RunnerType::kPrestoQueryRunner) {
+      // Presto may fold constants even when the input has no rows.
+      LOG(INFO) << "Skipping Presto reference comparison: no selected rows";
+      verificationStates.push_back(
+          VerificationState::kReferencePathUnsupported);
+    } else if (referenceQueryRunner_ != nullptr) {
       VLOG(1) << "Execute with reference DB.";
       auto inputRowVector = reduceToSelectedRows(rowVector, rows);
       auto projectionPlan =

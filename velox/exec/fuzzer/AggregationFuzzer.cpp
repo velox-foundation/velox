@@ -15,6 +15,8 @@
  */
 #include "velox/exec/fuzzer/AggregationFuzzer.h"
 
+#include <algorithm>
+
 #include <boost/random/uniform_int_distribution.hpp>
 
 #include "velox/common/base/Portability.h"
@@ -55,16 +57,8 @@ class AggregationFuzzer : public AggregationFuzzerBase {
   AggregationFuzzer(
       AggregateFunctionSignatureMap signatureMap,
       size_t seed,
-      const std::unordered_set<std::string>& functionsRequireSortedInput,
-      const std::unordered_map<std::string, std::shared_ptr<ResultVerifier>>&
-          customVerificationFunctions,
-      const std::unordered_map<std::string, std::shared_ptr<InputGenerator>>&
-          customInputGenerators,
+      const AggregationFuzzerOptions& options,
       const std::unordered_map<std::string, DataSpec>& functionDataSpec,
-      VectorFuzzer::Options::TimestampPrecision timestampPrecision,
-      const std::unordered_map<std::string, std::string>& queryConfigs,
-      const std::unordered_map<std::string, std::string>& hiveConfigs,
-      bool orderableGroupKeys,
       std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner);
 
   void go();
@@ -97,6 +91,7 @@ class AggregationFuzzer : public AggregationFuzzerBase {
       const std::vector<std::string>& masks,
       const std::vector<RowVectorPtr>& input,
       const std::vector<core::ExprPtr>& projections,
+      const RowVectorPtr& constantInputs,
       bool customVerification,
       const std::shared_ptr<ResultVerifier>& customVerifier);
 
@@ -107,6 +102,7 @@ class AggregationFuzzer : public AggregationFuzzerBase {
       const std::vector<std::string>& masks,
       const std::vector<RowVectorPtr>& input,
       const std::vector<core::ExprPtr>& projections,
+      const RowVectorPtr& constantInputs,
       bool customVerification,
       const std::shared_ptr<ResultVerifier>& customVerifier);
 
@@ -117,10 +113,15 @@ class AggregationFuzzer : public AggregationFuzzerBase {
   bool compareEquivalentPlanResults(
       const std::vector<PlanWithSplits>& plans,
       bool customVerification,
-      const std::vector<RowVectorPtr>& input,
       const std::shared_ptr<ResultVerifier>& customVerifier,
       int32_t maxDrivers = 2,
       bool testWithSpilling = true);
+
+  void verifyReferenceResult(
+      const core::PlanNodePtr& plan,
+      const velox::fuzzer::ResultOrError& actual,
+      bool customVerification,
+      const std::vector<std::shared_ptr<ResultVerifier>>& customVerifiers);
 
   // Return 'true' if query plans failed.
   bool verifyDistinctAggregation(
@@ -129,6 +130,7 @@ class AggregationFuzzer : public AggregationFuzzerBase {
       const std::vector<std::string>& masks,
       const std::vector<RowVectorPtr>& input,
       const std::vector<core::ExprPtr>& projections,
+      const RowVectorPtr& constantInputs,
       bool customVerification,
       const std::shared_ptr<ResultVerifier>& customVerifier);
 
@@ -196,7 +198,11 @@ class AggregationFuzzer : public AggregationFuzzerBase {
 
   bool mustSortInput(const CallableSignature& signature) const;
 
+  // Returns true if any aggregation is excluded from reference comparison.
+  bool isReferenceVerificationSkipped(const core::PlanNodePtr& plan) const;
+
   Stats stats_;
+  std::unordered_set<std::string> skipReferenceFunctions_;
   const std::unordered_map<std::string, DataSpec> functionDataSpec_;
   const std::unordered_set<std::string> functionsRequireSortedInput_;
 };
@@ -205,29 +211,15 @@ class AggregationFuzzer : public AggregationFuzzerBase {
 void aggregateFuzzer(
     AggregateFunctionSignatureMap signatureMap,
     size_t seed,
-    const std::unordered_set<std::string>& functionsRequireSortedInput,
-    const std::unordered_map<std::string, std::shared_ptr<ResultVerifier>>&
-        customVerificationFunctions,
-    const std::unordered_map<std::string, std::shared_ptr<InputGenerator>>&
-        customInputGenerators,
+    const AggregationFuzzerOptions& options,
     const std::unordered_map<std::string, DataSpec>& functionDataSpec,
-    VectorFuzzer::Options::TimestampPrecision timestampPrecision,
-    const std::unordered_map<std::string, std::string>& queryConfigs,
-    const std::unordered_map<std::string, std::string>& hiveConfigs,
-    bool orderableGroupKeys,
     const std::optional<std::string>& planPath,
     std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner) {
   auto aggregationFuzzer = AggregationFuzzer(
       std::move(signatureMap),
       seed,
-      functionsRequireSortedInput,
-      customVerificationFunctions,
-      customInputGenerators,
+      options,
       functionDataSpec,
-      timestampPrecision,
-      queryConfigs,
-      hiveConfigs,
-      orderableGroupKeys,
       std::move(referenceQueryRunner));
   planPath.has_value() ? aggregationFuzzer.go(planPath.value())
                        : aggregationFuzzer.go();
@@ -238,20 +230,21 @@ namespace {
 AggregationFuzzer::AggregationFuzzer(
     AggregateFunctionSignatureMap signatureMap,
     size_t seed,
-    const std::unordered_set<std::string>& functionsRequireSortedInput,
-    const std::unordered_map<std::string, std::shared_ptr<ResultVerifier>>&
-        customVerificationFunctions,
-    const std::unordered_map<std::string, std::shared_ptr<InputGenerator>>&
-        customInputGenerators,
+    const AggregationFuzzerOptions& options,
     const std::unordered_map<std::string, DataSpec>& functionDataSpec,
-    VectorFuzzer::Options::TimestampPrecision timestampPrecision,
-    const std::unordered_map<std::string, std::string>& queryConfigs,
-    const std::unordered_map<std::string, std::string>& hiveConfigs,
-    bool orderableGroupKeys,
     std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner)
-    : AggregationFuzzerBase{seed, customVerificationFunctions, customInputGenerators, timestampPrecision, queryConfigs, hiveConfigs, orderableGroupKeys, std::move(referenceQueryRunner)},
+    : AggregationFuzzerBase{
+          seed,
+          options.customVerificationFunctions,
+          options.customInputGenerators,
+          options.timestampPrecision,
+          options.queryConfigs,
+          options.hiveConfigs,
+          options.orderableGroupKeys,
+          std::move(referenceQueryRunner)},
+      skipReferenceFunctions_{options.skipReferenceFunctions},
       functionDataSpec_{functionDataSpec},
-      functionsRequireSortedInput_{functionsRequireSortedInput} {
+      functionsRequireSortedInput_{options.functionsRequireSortedInput} {
   VELOX_CHECK(!signatureMap.empty(), "No function signatures available.");
 
   if (persistAndRunOnce_ && reproPersistPath_.empty()) {
@@ -280,6 +273,15 @@ void AggregationFuzzer::go(const std::string& planPath) {
   LOG(INFO) << "Attempting to use serialized plan at: " << planPath;
   auto planString = restoreStringFromFile(planPath.c_str());
   auto parsedPlans = folly::parseJson(planString);
+  for (const auto& obj : parsedPlans) {
+    if (obj.count("skipReferenceFunctions") == 0) {
+      continue;
+    }
+    VELOX_CHECK(obj["skipReferenceFunctions"].isArray());
+    for (const auto& function : obj["skipReferenceFunctions"]) {
+      skipReferenceFunctions_.insert(function.asString());
+    }
+  }
   std::vector<PlanWithSplits> plans(parsedPlans.size());
   std::transform(
       parsedPlans.begin(),
@@ -291,20 +293,21 @@ void AggregationFuzzer::go(const std::string& planPath) {
 }
 
 // Returns true if specified aggregate function can be applied to sorted inputs,
-// i.e. function takes 1 or more arguments (count(1) doesn't qualify) and types
-// of all arguments are orderable (no maps).
+// i.e. function takes at least one non-constant argument and these arguments
+// are orderable (no maps).
 bool canSortInputs(const CallableSignature& signature) {
-  if (signature.args.empty()) {
-    return false;
-  }
-
-  for (const auto& arg : signature.args) {
-    if (!arg->isOrderable()) {
+  bool hasInputColumn = false;
+  for (auto i = 0; i < signature.args.size(); ++i) {
+    if (signature.constantArgs[i]) {
+      continue;
+    }
+    hasInputColumn = true;
+    if (!signature.args[i]->isOrderable()) {
       return false;
     }
   }
 
-  return true;
+  return hasInputColumn;
 }
 
 // Returns true if specified aggregate function can be applied to distinct
@@ -313,15 +316,18 @@ bool canSortInputs(const CallableSignature& signature) {
 bool supportsDistinctInputs(
     const CallableSignature& signature,
     bool orderableGroupKeys) {
-  if (signature.args.empty()) {
-    return false;
+  bool hasInputColumn = false;
+  for (auto i = 0; i < signature.args.size(); ++i) {
+    if (signature.constantArgs[i]) {
+      continue;
+    }
+    hasInputColumn = true;
+    if (orderableGroupKeys ? !signature.args[i]->isOrderable()
+                           : !signature.args[i]->isComparable()) {
+      return false;
+    }
   }
-
-  const auto& arg = signature.args.at(0);
-  if (orderableGroupKeys) {
-    return arg->isOrderable();
-  }
-  return arg->isComparable();
+  return hasInputColumn;
 }
 
 bool AggregationFuzzer::mustSortInput(
@@ -357,7 +363,14 @@ void AggregationFuzzer::go() {
       logVectors(convertedInput);
 
       verifyAggregation(
-          groupingKeys, {}, {}, convertedInput, projections, false, {});
+          groupingKeys,
+          {},
+          {},
+          convertedInput,
+          projections,
+          nullptr,
+          false,
+          {});
     } else {
       // Pick a random signature.
       auto signatureWithStats = pickSignature();
@@ -393,10 +406,28 @@ void AggregationFuzzer::go() {
           supportsDistinctInputs(signature, orderableGroupKeys_) &&
           vectorFuzzer_.coinToss(0.2);
 
-      std::vector<TypePtr> argTypes = signature.args;
-      std::vector<std::string> argNames = makeNames(argTypes.size());
+      const auto constantInputs = generateConstantInputs(signature);
+      std::vector<TypePtr> argTypes;
+      std::vector<std::string> argNames;
+      std::vector<std::string> sortingKeys;
+      auto callArguments = makeNames(signature.args.size());
+      for (auto i = 0; i < signature.args.size(); ++i) {
+        if (signature.constantArgs[i]) {
+          callArguments[i] =
+              fmt::format("__complex_constant({})", callArguments[i]);
+        } else {
+          argTypes.push_back(signature.args[i]);
+          argNames.push_back(callArguments[i]);
+          sortingKeys.push_back(callArguments[i]);
+        }
+      }
       auto call = makeFunctionCall(
-          signature.name, argNames, sortedInputs, distinctInputs);
+          signature.name,
+          callArguments,
+          sortedInputs,
+          distinctInputs,
+          false,
+          sortingKeys);
 
       // 20% of times use mask.
       std::vector<std::string> masks;
@@ -417,6 +448,10 @@ void AggregationFuzzer::go() {
         groupingKeys = generateKeys("g", argNames, argTypes);
       }
 
+      if (argTypes.empty()) {
+        argNames.push_back("fuzzer_row");
+        argTypes.push_back(BIGINT());
+      }
       auto input =
           generateInputData(argNames, argTypes, signature, groupingKeys);
       auto [convertedInput, projections] =
@@ -439,6 +474,7 @@ void AggregationFuzzer::go() {
             masks,
             convertedInput,
             projections,
+            constantInputs,
             customVerification,
             customVerifier);
         if (failed) {
@@ -452,6 +488,7 @@ void AggregationFuzzer::go() {
             masks,
             convertedInput,
             projections,
+            constantInputs,
             customVerification,
             customVerifier);
         if (failed) {
@@ -464,6 +501,7 @@ void AggregationFuzzer::go() {
             masks,
             convertedInput,
             projections,
+            constantInputs,
             customVerification,
             customVerifier);
         if (failed) {
@@ -496,10 +534,12 @@ void makeAlternativePlansWithValues(
     const std::vector<std::string>& masks,
     const std::vector<RowVectorPtr>& inputVectors,
     const std::vector<core::ExprPtr>& projections,
+    const RowVectorPtr& constantInputs,
     std::vector<core::PlanNodePtr>& plans) {
   // Partial -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .values(inputVectors)
           .projectExpressions(projections)
           .partialAggregation(groupingKeys, aggregates, masks)
@@ -509,6 +549,7 @@ void makeAlternativePlansWithValues(
   // Partial -> intermediate -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .values(inputVectors)
           .projectExpressions(projections)
           .partialAggregation(groupingKeys, aggregates, masks)
@@ -524,6 +565,7 @@ void makeAlternativePlansWithValues(
   }
 
   PlanBuilder builder;
+  builder.setComplexConstants(constantInputs);
   std::vector<core::PlanNodePtr> sources;
   for (const auto& sourceInput : sourceInputs) {
     sources.push_back(builder.newPlan()
@@ -552,6 +594,7 @@ void makeAlternativePlansWithTableScan(
     const std::vector<std::string>& masks,
     const RowTypePtr& inputRowType,
     const std::vector<core::ExprPtr>& projections,
+    const RowVectorPtr& constantInputs,
     std::vector<core::PlanNodePtr>& plans) {
 // There is a known issue where LocalPartition will send DictionaryVectors
 // with the same underlying base Vector to multiple threads.  This triggers
@@ -562,6 +605,7 @@ void makeAlternativePlansWithTableScan(
   // Partial -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .tableScan(inputRowType)
           .projectExpressions(projections)
           .partialAggregation(groupingKeys, aggregates, masks)
@@ -572,6 +616,7 @@ void makeAlternativePlansWithTableScan(
   // Partial -> intermediate -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .tableScan(inputRowType)
           .projectExpressions(projections)
           .partialAggregation(groupingKeys, aggregates, masks)
@@ -588,10 +633,12 @@ void makeStreamingPlansWithValues(
     const std::vector<std::string>& masks,
     const std::vector<RowVectorPtr>& inputVectors,
     const std::vector<core::ExprPtr>& projections,
+    const RowVectorPtr& constantInputs,
     std::vector<core::PlanNodePtr>& plans) {
   // Single aggregation.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .values(inputVectors)
           .projectExpressions(projections)
           .orderBy(groupingKeys, false)
@@ -606,6 +653,7 @@ void makeStreamingPlansWithValues(
   // Partial -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .values(inputVectors)
           .projectExpressions(projections)
           .orderBy(groupingKeys, false)
@@ -616,6 +664,7 @@ void makeStreamingPlansWithValues(
   // Partial -> intermediate -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .values(inputVectors)
           .projectExpressions(projections)
           .orderBy(groupingKeys, false)
@@ -632,6 +681,7 @@ void makeStreamingPlansWithValues(
   }
 
   PlanBuilder builder;
+  builder.setComplexConstants(constantInputs);
   std::vector<core::PlanNodePtr> sources;
   for (const auto& sourceInput : sourceInputs) {
     sources.push_back(
@@ -654,10 +704,12 @@ void makeStreamingPlansWithTableScan(
     const std::vector<std::string>& masks,
     const RowTypePtr& inputRowType,
     const std::vector<core::ExprPtr>& projections,
+    const RowVectorPtr& constantInputs,
     std::vector<core::PlanNodePtr>& plans) {
   // Single aggregation.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .tableScan(inputRowType)
           .projectExpressions(projections)
           .orderBy(groupingKeys, false)
@@ -672,6 +724,7 @@ void makeStreamingPlansWithTableScan(
   // Partial -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .tableScan(inputRowType)
           .projectExpressions(projections)
           .orderBy(groupingKeys, false)
@@ -682,6 +735,7 @@ void makeStreamingPlansWithTableScan(
   // Partial -> intermediate -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .tableScan(inputRowType)
           .projectExpressions(projections)
           .orderBy(groupingKeys, false)
@@ -693,6 +747,7 @@ void makeStreamingPlansWithTableScan(
   // Partial -> local merge -> final aggregation plan.
   plans.push_back(
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .tableScan(inputRowType)
           .projectExpressions(projections)
           .orderBy(groupingKeys, true)
@@ -708,9 +763,11 @@ bool AggregationFuzzer::verifyAggregation(
     const std::vector<std::string>& masks,
     const std::vector<RowVectorPtr>& input,
     const std::vector<core::ExprPtr>& projections,
+    const RowVectorPtr& constantInputs,
     bool customVerification,
     const std::shared_ptr<ResultVerifier>& customVerifier) {
   auto firstPlan = PlanBuilder()
+                       .setComplexConstants(constantInputs)
                        .values(input)
                        .projectExpressions(projections)
                        .singleAggregation(groupingKeys, aggregates, masks)
@@ -753,6 +810,7 @@ bool AggregationFuzzer::verifyAggregation(
         masks,
         inputRowType,
         projections,
+        constantInputs,
         tableScanPlans);
 
     if (FLAGS_enable_streaming_aggregations && !groupingKeys.empty()) {
@@ -763,6 +821,7 @@ bool AggregationFuzzer::verifyAggregation(
           masks,
           inputRowType,
           projections,
+          constantInputs,
           tableScanPlans);
     }
 
@@ -772,7 +831,13 @@ bool AggregationFuzzer::verifyAggregation(
   } else {
     std::vector<core::PlanNodePtr> valuesPlans;
     makeAlternativePlansWithValues(
-        groupingKeys, aggregates, masks, input, projections, valuesPlans);
+        groupingKeys,
+        aggregates,
+        masks,
+        input,
+        projections,
+        constantInputs,
+        valuesPlans);
 
     // Evaluate same plans on flat inputs.
     std::vector<RowVectorPtr> flatInput;
@@ -784,16 +849,34 @@ bool AggregationFuzzer::verifyAggregation(
     }
 
     makeAlternativePlansWithValues(
-        groupingKeys, aggregates, masks, flatInput, projections, valuesPlans);
+        groupingKeys,
+        aggregates,
+        masks,
+        flatInput,
+        projections,
+        constantInputs,
+        valuesPlans);
 
     if (FLAGS_enable_streaming_aggregations && !groupingKeys.empty()) {
       // Use OrderBy + StreamingAggregation on original input.
       makeStreamingPlansWithValues(
-          groupingKeys, aggregates, masks, input, projections, valuesPlans);
+          groupingKeys,
+          aggregates,
+          masks,
+          input,
+          projections,
+          constantInputs,
+          valuesPlans);
 
       // Use OrderBy + StreamingAggregation on flattened input.
       makeStreamingPlansWithValues(
-          groupingKeys, aggregates, masks, flatInput, projections, valuesPlans);
+          groupingKeys,
+          aggregates,
+          masks,
+          flatInput,
+          projections,
+          constantInputs,
+          valuesPlans);
     }
 
     for (const auto& plan : valuesPlans) {
@@ -802,11 +885,11 @@ bool AggregationFuzzer::verifyAggregation(
   }
 
   if (persistAndRunOnce_) {
-    persistReproInfo(plans, reproPersistPath_);
+    persistReproInfo(plans, reproPersistPath_, skipReferenceFunctions_);
   }
 
   return compareEquivalentPlanResults(
-      plans, customVerification, input, customVerifier);
+      plans, customVerification, customVerifier);
 }
 
 bool AggregationFuzzer::verifySortedAggregation(
@@ -815,9 +898,11 @@ bool AggregationFuzzer::verifySortedAggregation(
     const std::vector<std::string>& masks,
     const std::vector<RowVectorPtr>& input,
     const std::vector<core::ExprPtr>& projections,
+    const RowVectorPtr& constantInputs,
     bool customVerification,
     const std::shared_ptr<ResultVerifier>& customVerifier) {
   auto firstPlan = PlanBuilder()
+                       .setComplexConstants(constantInputs)
                        .values(input)
                        .projectExpressions(projections)
                        .singleAggregation(groupingKeys, {aggregate}, masks)
@@ -856,6 +941,7 @@ bool AggregationFuzzer::verifySortedAggregation(
   if (FLAGS_enable_streaming_aggregations && !groupingKeys.empty()) {
     plans.push_back(
         {PlanBuilder()
+             .setComplexConstants(constantInputs)
              .values(input)
              .projectExpressions(projections)
              .orderBy(groupingKeys, false)
@@ -877,6 +963,7 @@ bool AggregationFuzzer::verifySortedAggregation(
 
     plans.push_back(
         {PlanBuilder()
+             .setComplexConstants(constantInputs)
              .tableScan(inputRowType)
              .projectExpressions(projections)
              .singleAggregation(groupingKeys, {aggregate}, masks)
@@ -886,6 +973,7 @@ bool AggregationFuzzer::verifySortedAggregation(
     if (FLAGS_enable_streaming_aggregations && !groupingKeys.empty()) {
       plans.push_back(
           {PlanBuilder()
+               .setComplexConstants(constantInputs)
                .tableScan(inputRowType)
                .projectExpressions(projections)
                .orderBy(groupingKeys, false)
@@ -913,10 +1001,10 @@ bool AggregationFuzzer::verifySortedAggregation(
     // 4) the custom verifier supports compare.
     // keep the custom verifier enabled.
     return compareEquivalentPlanResults(
-        plans, customVerification, input, customVerifier, 1);
+        plans, customVerification, customVerifier, 1);
   } else {
     // If custom verification is not enabled, then compare the results directly.
-    return compareEquivalentPlanResults(plans, false, input, nullptr, 1);
+    return compareEquivalentPlanResults(plans, false, nullptr, 1);
   }
 }
 
@@ -931,63 +1019,24 @@ void AggregationFuzzer::verifyAggregation(
   const auto node = dynamic_cast<const core::AggregationNode*>(plan.get());
   VELOX_CHECK_NOT_NULL(node);
 
-  // Get groupingKeys.
-  auto groupingKeys = node->groupingKeys();
-  std::vector<std::string> groupingKeyNames;
-  groupingKeyNames.reserve(groupingKeys.size());
+  const bool hasDistinctAggregate = std::any_of(
+      node->aggregates().begin(),
+      node->aggregates().end(),
+      [](const auto& aggregate) { return aggregate.distinct; });
+  // Match the single-driver, no-spill mode used to verify distinct aggregates.
+  const int32_t maxDrivers = hasDistinctAggregate ? 1 : 2;
+  const bool testWithSpilling = !hasDistinctAggregate;
 
-  for (const auto& key : groupingKeys) {
-    groupingKeyNames.push_back(key->name());
-  }
-
-  // Get masks.
-  std::vector<std::string> maskNames;
-  maskNames.reserve(node->aggregates().size());
-
-  for (const auto& aggregate : node->aggregates()) {
-    if (aggregate.mask) {
-      maskNames.push_back(aggregate.mask->name());
-    }
-  }
-
-  // Search for the source node starting from the AggregationNode
-  core::PlanNodePtr source = plan;
-
-  while (!dynamic_cast<const core::ValuesNode*>(source.get())) {
-    // The AggregationNode and any of it's preceding nodes can only have a
-    // single source. This will fail if a node with multiple sources is found
-    // (which would require updating the logic to handle), or if no ValuesNode
-    // is found.
-    VELOX_CHECK_EQ(source->sources().size(), 1);
-    source = source->sources()[0];
-  }
-
-  // Get inputs.
-  std::vector<RowVectorPtr> input;
-
-  auto valueNode = dynamic_cast<const core::ValuesNode*>(source.get());
-  VELOX_CHECK_NOT_NULL(valueNode);
-  auto values = valueNode->values();
-  input.insert(input.end(), values.begin(), values.end());
-
-  auto resultOrError = execute(plan);
+  auto resultOrError = execute(plan, {}, false, false, maxDrivers);
   if (resultOrError.exceptionPtr) {
     ++stats_.numFailed;
   }
 
-  // Get aggregations and determine if order dependent.
-  const int32_t numAggregates = node->aggregates().size();
-
-  std::vector<std::string> aggregateStrings;
-  aggregateStrings.reserve(numAggregates);
-
   bool customVerification = false;
-  std::vector<std::shared_ptr<ResultVerifier>> customVerifiers(numAggregates);
-  for (auto aggregate : node->aggregates()) {
-    aggregateStrings.push_back(aggregate.call->toString());
-
-    const auto& name = aggregate.call->name();
-    auto it = customVerificationFunctions_.find(name);
+  std::vector<std::shared_ptr<ResultVerifier>> customVerifiers;
+  customVerifiers.reserve(node->aggregates().size());
+  for (const auto& aggregate : node->aggregates()) {
+    auto it = customVerificationFunctions_.find(aggregate.call->name());
     if (it != customVerificationFunctions_.end()) {
       customVerification = true;
       customVerifiers.push_back(it->second);
@@ -996,25 +1045,73 @@ void AggregationFuzzer::verifyAggregation(
     }
   }
 
-  std::optional<MaterializedRowMultiset> expectedResult;
-  if (!customVerification) {
-    auto referenceResult =
-        computeReferenceResults(plan, referenceQueryRunner_.get());
-    stats_.updateReferenceQueryStats(referenceResult.second);
-    expectedResult = referenceResult.first;
+  std::vector<RowVectorPtr> verifierInput;
+  std::vector<core::ExprPtr> verifierProjections;
+  std::vector<std::string> groupingKeyNames;
+  std::vector<std::shared_ptr<ResultVerifier>> initializedVerifiers;
+  SCOPE_EXIT {
+    for (const auto& verifier : initializedVerifiers) {
+      verifier->reset();
+    }
+  };
+  if (!FLAGS_enable_oom_injection && resultOrError.result != nullptr &&
+      std::any_of(
+          customVerifiers.begin(),
+          customVerifiers.end(),
+          [](const auto& verifier) { return verifier != nullptr; })) {
+    const auto& source = node->sources().front();
+    if (const auto* values =
+            dynamic_cast<const core::ValuesNode*>(source.get());
+        values != nullptr && !values->values().empty()) {
+      verifierInput = values->values();
+    } else {
+      // Reuse persisted typed projections without parsing them back into SQL.
+      verifierInput = {AssertQueryBuilder(source)
+                           .configs(queryConfigs_)
+                           .copyResults(pool_.get())};
+    }
+    for (const auto& name : source->outputType()->names()) {
+      verifierProjections.push_back(
+          std::make_shared<core::FieldAccessExpr>(name, std::nullopt));
+    }
+    for (const auto& key : node->groupingKeys()) {
+      groupingKeyNames.push_back(key->name());
+    }
+    for (size_t i = 0; i < customVerifiers.size(); ++i) {
+      const auto& verifier = customVerifiers[i];
+      if (verifier == nullptr) {
+        continue;
+      }
+      VELOX_CHECK(
+          std::find(
+              initializedVerifiers.begin(),
+              initializedVerifiers.end(),
+              verifier) == initializedVerifiers.end(),
+          "A repro plan cannot reuse a custom verifier for multiple aggregations");
+      initializedVerifiers.push_back(verifier);
+      verifier->initialize(
+          verifierInput,
+          verifierProjections,
+          groupingKeyNames,
+          node->aggregates()[i],
+          node->aggregateNames()[i]);
+    }
   }
 
-  if (expectedResult && resultOrError.result) {
-    ++stats_.numVerified;
-    VELOX_CHECK(
-        assertEqualResults(
-            expectedResult.value(), plan->outputType(), {resultOrError.result}),
-        "Velox and reference DB results don't match");
-    LOG(INFO) << "Verified results against reference DB";
-  }
+  verifyReferenceResult(
+      plan, resultOrError, customVerification, customVerifiers);
 
   // Test all plans.
-  testPlans(plans, customVerification, customVerifiers, resultOrError);
+  testPlans(
+      plans,
+      customVerification,
+      customVerifiers,
+      resultOrError,
+      maxDrivers,
+      testWithSpilling);
+  if (!initializedVerifiers.empty()) {
+    ++stats_.numCustomVerified;
+  }
 }
 
 void AggregationFuzzer::Stats::print(size_t numIterations) const {
@@ -1031,10 +1128,102 @@ void AggregationFuzzer::Stats::print(size_t numIterations) const {
   AggregationFuzzerBase::Stats::print(numIterations);
 }
 
+bool AggregationFuzzer::isReferenceVerificationSkipped(
+    const core::PlanNodePtr& plan) const {
+  if (skipReferenceFunctions_.empty()) {
+    return false;
+  }
+
+  std::string excludedFunction;
+  const auto* excluded = core::PlanNode::findFirstNode(
+      plan.get(), [&](const core::PlanNode* node) {
+        const auto* aggregation =
+            dynamic_cast<const core::AggregationNode*>(node);
+        if (aggregation == nullptr) {
+          return false;
+        }
+        for (const auto& aggregate : aggregation->aggregates()) {
+          if (skipReferenceFunctions_.count(aggregate.call->name()) > 0) {
+            excludedFunction = aggregate.call->name();
+            return true;
+          }
+        }
+        return false;
+      });
+  if (excluded != nullptr) {
+    LOG(INFO) << "Skipping reference verification by fuzzer configuration: "
+              << excludedFunction;
+    return true;
+  }
+  return false;
+}
+
+void AggregationFuzzer::verifyReferenceResult(
+    const core::PlanNodePtr& plan,
+    const velox::fuzzer::ResultOrError& actual,
+    bool customVerification,
+    const std::vector<std::shared_ptr<ResultVerifier>>& customVerifiers) {
+  if (actual.result == nullptr) {
+    return;
+  }
+  if (isReferenceVerificationSkipped(plan)) {
+    ++stats_.numReferenceVerificationExcluded;
+    return;
+  }
+  if (!customVerification) {
+    auto [expected, errorCode] =
+        computeReferenceResults(plan, referenceQueryRunner_.get());
+    stats_.updateReferenceQueryStats(errorCode);
+    if (expected) {
+      VELOX_CHECK(
+          assertEqualResults(*expected, plan->outputType(), {actual.result}),
+          "Velox and reference DB results don't match, plan: {}",
+          plan->toString(true, true));
+      ++stats_.numVerified;
+      LOG(INFO) << "Verified results against reference DB";
+    }
+    return;
+  }
+  if (!referenceQueryRunner_->supportsVeloxVectorResults() ||
+      !isSupportedType(plan->outputType())) {
+    return;
+  }
+
+  // The runner materializes the Values inputs before applying projections.
+  const auto* unsupportedInput = core::PlanNode::findFirstNode(
+      plan.get(), [this](const core::PlanNode* node) {
+        return dynamic_cast<const core::ValuesNode*>(node) != nullptr &&
+            !isSupportedType(node->outputType());
+      });
+  if (unsupportedInput != nullptr) {
+    return;
+  }
+
+  auto [referenceResult, errorCode] =
+      computeReferenceResultsAsVector(plan, referenceQueryRunner_.get());
+  stats_.updateReferenceQueryStats(errorCode);
+  if (!referenceResult || referenceResult->empty()) {
+    return;
+  }
+
+  velox::fuzzer::ResultOrError expected;
+  expected.result = fuzzer::mergeRowVectors(*referenceResult, pool_.get());
+  compare(actual, customVerification, customVerifiers, expected);
+  if (!FLAGS_enable_oom_injection &&
+      std::any_of(
+          customVerifiers.begin(),
+          customVerifiers.end(),
+          [](const auto& verifier) {
+            return verifier != nullptr && verifier->supportsCompare();
+          })) {
+    ++stats_.numVerified;
+    LOG(INFO) << "Verified results against reference DB";
+  }
+}
+
 bool AggregationFuzzer::compareEquivalentPlanResults(
     const std::vector<PlanWithSplits>& plans,
     bool customVerification,
-    const std::vector<RowVectorPtr>& input,
     const std::shared_ptr<ResultVerifier>& customVerifier,
     int32_t maxDrivers,
     bool testWithSpilling) {
@@ -1045,66 +1234,26 @@ bool AggregationFuzzer::compareEquivalentPlanResults(
       ++stats_.numFailed;
     }
 
-    // If Velox successfully executes a plan, we attempt to verify
-    // the plan against the reference DB as follows:
-    // 1) If deterministic function (i.e. customVerification is false)
-    //    then try and have the reference DB execute the plan and assert
-    //    results are equal.
-    // 2) If Non deterministic function, and if the reference query runner
-    //    supports Velox vectors then we have the reference DB execute the plan
-    //    and use ResultVerifier::compare api (if supported ) to validate the
-    //    results.
-
-    if (resultOrError.result != nullptr) {
-      if (!customVerification) {
-        auto referenceResult =
-            computeReferenceResults(firstPlan, referenceQueryRunner_.get());
-        stats_.updateReferenceQueryStats(referenceResult.second);
-        auto expectedResult = referenceResult.first;
-
-        if (expectedResult) {
-          ++stats_.numVerified;
-          VELOX_CHECK(
-              assertEqualResults(
-                  expectedResult.value(),
-                  firstPlan->outputType(),
-                  {resultOrError.result}),
-              "Velox and reference DB results don't match, plan: {}",
-              firstPlan->toString(true, true));
-          LOG(INFO) << "Verified results against reference DB";
-        }
-      } else if (referenceQueryRunner_->supportsVeloxVectorResults()) {
-        if (isSupportedType(firstPlan->outputType()) &&
-            isSupportedType(input.front()->type())) {
-          auto referenceResult = computeReferenceResultsAsVector(
-              firstPlan, referenceQueryRunner_.get());
-          stats_.updateReferenceQueryStats(referenceResult.second);
-
-          if (referenceResult.first && !referenceResult.first.value().empty()) {
-            velox::fuzzer::ResultOrError expected;
-            expected.result = fuzzer::mergeRowVectors(
-                referenceResult.first.value(), pool_.get());
-
-            compare(
-                resultOrError, customVerification, {customVerifier}, expected);
-            ++stats_.numVerified;
-          }
-        }
-      }
-    }
-
+    const std::vector<std::shared_ptr<ResultVerifier>> customVerifiers{
+        customVerifier};
+    verifyReferenceResult(
+        firstPlan, resultOrError, customVerification, customVerifiers);
     testPlans(
         plans,
         customVerification,
-        {customVerifier},
+        customVerifiers,
         resultOrError,
         maxDrivers,
         testWithSpilling);
+    if (!FLAGS_enable_oom_injection && resultOrError.result != nullptr &&
+        customVerification && customVerifier != nullptr) {
+      ++stats_.numCustomVerified;
+    }
 
     return resultOrError.exceptionPtr != nullptr;
   } catch (...) {
     if (!reproPersistPath_.empty()) {
-      persistReproInfo(plans, reproPersistPath_);
+      persistReproInfo(plans, reproPersistPath_, skipReferenceFunctions_);
     }
     throw;
   }
@@ -1116,10 +1265,12 @@ bool AggregationFuzzer::verifyDistinctAggregation(
     const std::vector<std::string>& masks,
     const std::vector<RowVectorPtr>& input,
     const std::vector<core::ExprPtr>& projections,
+    const RowVectorPtr& constantInputs,
     bool customVerification,
     const std::shared_ptr<ResultVerifier>& customVerifier) {
   const auto firstPlan =
       PlanBuilder()
+          .setComplexConstants(constantInputs)
           .values(input)
           .projectExpressions(projections)
           .singleAggregation(groupingKeys, {aggregate}, masks)
@@ -1152,6 +1303,7 @@ bool AggregationFuzzer::verifyDistinctAggregation(
   if (FLAGS_enable_streaming_aggregations && !groupingKeys.empty()) {
     plans.push_back(
         {PlanBuilder()
+             .setComplexConstants(constantInputs)
              .values(input)
              .projectExpressions(projections)
              .orderBy(groupingKeys, false)
@@ -1175,6 +1327,7 @@ bool AggregationFuzzer::verifyDistinctAggregation(
 
     plans.push_back(
         {PlanBuilder()
+             .setComplexConstants(constantInputs)
              .tableScan(inputRowType)
              .projectExpressions(projections)
              .singleAggregation(groupingKeys, {aggregate}, masks)
@@ -1184,6 +1337,7 @@ bool AggregationFuzzer::verifyDistinctAggregation(
     if (FLAGS_enable_streaming_aggregations && !groupingKeys.empty()) {
       plans.push_back(
           {PlanBuilder()
+               .setComplexConstants(constantInputs)
                .tableScan(inputRowType)
                .projectExpressions(projections)
                .orderBy(groupingKeys, false)
@@ -1199,13 +1353,13 @@ bool AggregationFuzzer::verifyDistinctAggregation(
   }
 
   if (persistAndRunOnce_) {
-    persistReproInfo(plans, reproPersistPath_);
+    persistReproInfo(plans, reproPersistPath_, skipReferenceFunctions_);
   }
 
   // Distinct aggregation must run single-threaded or data must be partitioned
   // on group-by keys among threads.
   return compareEquivalentPlanResults(
-      plans, customVerification, input, customVerifier, 1, false);
+      plans, customVerification, customVerifier, 1, false);
 }
 
 } // namespace

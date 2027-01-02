@@ -115,4 +115,16 @@ TEST_F(DuckQueryRunnerTest, fromOperandParenthesization) {
   }
 }
 
+TEST_F(DuckQueryRunnerTest, rejectsConstantAggregateInputs) {
+  auto aggregatePool = rootPool_->addAggregateChild("constantAggregate");
+  DuckQueryRunner queryRunner{aggregatePool.get()};
+  auto constants = makeRowVector({makeFlatVector<int64_t>({1})});
+  auto plan = PlanBuilder()
+                  .setComplexConstants(constants)
+                  .tableScan("tmp", ROW("c0", BIGINT()))
+                  .singleAggregation({}, {"sum(__complex_constant(c0))"})
+                  .planNode();
+  EXPECT_FALSE(queryRunner.toSql(plan).has_value());
+}
+
 } // namespace facebook::velox::exec::test

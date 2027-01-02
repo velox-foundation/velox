@@ -23,14 +23,28 @@ add_test(
 target_link_libraries(
   velox_spark_query_runner_test
   PRIVATE
+    velox_aggregation_fuzzer
+    velox_functions_prestosql
     velox_functions_spark_aggregates
     velox_spark_query_runner
     velox_functions_spark
     velox_exec_test_lib
     velox_dwio_parquet_writer
     velox_parse_utils
+    velox_presto_serializer
     velox_vector_test_lib
     GTest::gtest
     GTest::gtest_main
     Folly::folly
+)
+
+add_executable(bloom_filter_agg_input_generator_test BloomFilterInputGeneratorTest.cpp)
+add_test(NAME bloom_filter_agg_input_generator_test COMMAND bloom_filter_agg_input_generator_test)
+target_link_libraries(
+  bloom_filter_agg_input_generator_test
+  PRIVATE
+    velox_spark_bloom_filter_input_generator
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
 )

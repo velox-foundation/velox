@@ -2259,6 +2259,33 @@ TEST_F(CudfWindowTest, unsupportedLeadLagArgumentsFallback) {
   }
 }
 
+TEST_F(CudfWindowTest, nullRowsBoundFallback) {
+  auto data = makeRowVector(
+      {"ord", "v"},
+      {
+          makeFlatVector<int32_t>({1, 2, 3}),
+          makeFlatVector<int64_t>({10, 20, 30}),
+      });
+  const auto window = std::dynamic_pointer_cast<const core::WindowNode>(
+      PlanBuilder()
+          .values({data})
+          .window({"count(v) over (order by ord rows between "
+                   "1 preceding and current row) as c"})
+          .planNode());
+  ASSERT_NE(window, nullptr);
+  auto functions = window->windowFunctions();
+  functions.front().frame.startValue =
+      std::make_shared<core::ConstantTypedExpr>(
+          BaseVector::createNullConstant(BIGINT(), 1, pool()));
+  auto plan = core::WindowNode::Builder(*window)
+                  .windowFunctions(std::move(functions))
+                  .build();
+
+  std::string reason;
+  EXPECT_FALSE(cudf_velox::CudfWindow::canRunOnGPU(*plan, &reason));
+  EXPECT_EQ(reason, "NULL frame offset is not supported");
+}
+
 TEST_F(CudfWindowTest, oversizedRowsBoundsFallback) {
   auto data = makeRowVector(
       {"ord", "v"},
