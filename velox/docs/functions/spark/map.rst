@@ -11,8 +11,7 @@ Map Functions
     Returns a map created using the given key/value pairs. If there is duplicate key, by default that
     key's value comes from last value for that key in the arguments.
     If configuration `throw_exception_on_duplicate_map_keys` is set true,
-    throws exception for duplicate keys. Keys are not allowed to be null: a null key raises an
-    error with the error code ``SPARK:NULL_MAP_KEY``. ::
+    throws exception for duplicate keys. Keys are not allowed to be null. ::
 
         SELECT map(1, 2, 3, 4); -- {1 -> 2, 3 -> 4}
         SELECT map(1, 2, 3, 4, 1, 5); -- {1 -> 5, 3 -> 4} (LAST_WIN behavior)
@@ -24,6 +23,9 @@ Map Functions
     ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
     flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
     the other maps keep their keys.
+
+    :Error codes:
+        * ``SPARK:NULL_MAP_KEY``: a key is NULL.
 
 .. spark:function:: map_concat(map1(K,V), map2(K,V), ..., mapN(K,V)) -> map(K,V)
 
@@ -54,9 +56,8 @@ Map Functions
 .. spark:function:: map_from_arrays(array(K), array(V)) -> map(K,V)
 
     Creates a map by pairing up the given key and value arrays. Returns NULL if either array is
-    NULL. Throws if a top-level key is NULL, with the error code ``SPARK:NULL_MAP_KEY``, or if the
-    two arrays have different lengths. Array and row keys may contain nested NULL values. When a
-    key is repeated, the behavior depends on the
+    NULL. Throws if a top-level key is NULL or if the two arrays have different lengths. Array and
+    row keys may contain nested NULL values. When a key is repeated, the behavior depends on the
     ``throw_exception_on_duplicate_map_keys`` configuration
     property: if true, throws; otherwise the last value wins and the key keeps the position of its
     first occurrence. ::
@@ -69,11 +70,13 @@ Map Functions
     flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
     the other maps keep their keys.
 
+    :Error codes:
+        * ``SPARK:NULL_MAP_KEY``: a top-level key is NULL.
+
 .. spark:function:: map_from_entries(array(struct(K,V))) -> map(K,V)
 
     Returns a map created from the given array of entries. Throws exception if duplicate key or NULL
-    key is found. A NULL key raises an error with the error code ``SPARK:NULL_MAP_KEY``. Returns
-    NULL if NULL entry exists. ::
+    key is found. Returns NULL if NULL entry exists. ::
 
         SELECT map_from_entries(array(struct(1, 'a'), struct(2, 'null'))); -- {1 -> 'a', 2 -> 'null'}
         SELECT map_from_entries(array(struct(1, 'a'), null)); -- {null}
@@ -83,6 +86,9 @@ Map Functions
     Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
     ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
     flag is set, the map holds its keys normalized to ``0.0`` and the canonical NaN.
+
+    :Error codes:
+        * ``SPARK:NULL_MAP_KEY``: a key is NULL.
 
 .. spark:function:: map_keys(x(K,V)) -> array(K)
 
@@ -137,11 +143,10 @@ Map Functions
 .. spark:function:: transform_keys(map(K1,V), func) -> map(K2,V)
 
     Returns a map that applies ``func`` to each entry of ``map`` and transforms
-    the keys. Values are left unchanged. Throws if ``func`` returns a NULL key, with the error
-    code ``SPARK:NULL_MAP_KEY``. Array and row keys may contain nested NULL values. When
-    ``func`` returns the same key for more than one entry, the behavior depends on the
-    ``throw_exception_on_duplicate_map_keys`` configuration property: if true, throws; otherwise
-    the last value wins and the key keeps the position of its first occurrence. ::
+    the keys. Values are left unchanged. Throws if ``func`` returns a NULL key. Array and row keys
+    may contain nested NULL values. When ``func`` returns the same key for more than one entry, the
+    behavior depends on the ``throw_exception_on_duplicate_map_keys`` configuration property: if
+    true, throws; otherwise the last value wins and the key keeps the position of its first occurrence. ::
 
         SELECT transform_keys(map(1, 'a', 2, 'b'), (k, v) -> k + 10); -- {11 -> 'a', 12 -> 'b'}
         SELECT transform_keys(map(1, 'a', 2, 'b', 3, 'c'), (k, v) -> k % 2); -- {1 -> 'c', 0 -> 'b'} (LAST_WIN behavior)
@@ -151,6 +156,9 @@ Map Functions
     ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
     flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
     the other maps keep their keys.
+
+    :Error codes:
+        * ``SPARK:NULL_MAP_KEY``: ``func`` returns a NULL key.
 
 .. spark:function:: transform_values(map(K,V1), func) -> map(K,V2)
 

@@ -130,12 +130,15 @@ String Functions
     before calling this function. Returns NULL if ``n`` is NULL or the selected input is NULL.
     If ``n`` is out of range (zero, negative, or greater than the number of inputs),
     returns NULL when Spark ANSI mode is disabled and throws an exception when Spark ANSI mode
-    is enabled. The exception has the error code ``SPARK:INVALID_ARRAY_INDEX``. ::
+    is enabled. ::
 
         SELECT elt(1, 'hello', 'world'); -- 'hello'
         SELECT elt(2, 'hello', 'world'); -- 'world'
         SELECT elt(3, 'hello', 'world'); -- NULL (with ANSI mode disabled)
         SELECT elt(3, 'hello', 'world'); -- Error (with ANSI mode enabled)
+
+    :Error codes:
+        * ``SPARK:INVALID_ARRAY_INDEX``: ``n`` is out of range, with ANSI mode enabled.
 
 .. spark:function:: empty2null(input) -> varchar
 

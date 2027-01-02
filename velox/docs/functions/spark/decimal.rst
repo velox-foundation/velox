@@ -286,9 +286,8 @@ Decimal Special Forms
     The result precision and scale are decided with the precision and scale of input ``decimal`` and ``scale``.
     After rounding we may need one more digit in the integral part.
     If a negative scale causes the rounded value to exceed decimal precision
-    38, evaluation raises a user error with the error code
-    ``SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION`` regardless of ANSI
-    mode. ``try`` catches that error per row.
+    38, evaluation raises a user error regardless of ANSI mode. ``try`` catches
+    that error per row.
     A scale at or above the input scale returns the value unchanged. If the
     input scale minus the target scale is greater than 38, every non-null input
     rounds to zero. Dropping exactly 38 digits can still round away from zero
@@ -332,6 +331,9 @@ Decimal Special Forms
         SELECT round(cast (85.681 as DECIMAL(5, 3)), 1); -- decimal 85.7
         SELECT round(cast (85.681 as DECIMAL(5, 3)), 2147483647); -- decimal 85.681
         SELECT round(cast (0.1234567890123456789 as DECIMAL(19, 19)), 14); -- decimal 0.12345678901235
+
+    :Error codes:
+        * ``SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION``: ``scale`` is negative and the rounded value exceeds the result precision.
 
 .. spark:function:: make_decimal(x[, nullOnOverflow]) -> decimal
 

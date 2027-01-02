@@ -66,14 +66,13 @@ Array Functions
 .. spark:function:: array_insert(array(E), pos, E, legacyNegativeIndex) -> array(E)
 
     Places new element into index ``pos`` of the input ``array``. Returns NULL if the input ``array`` or
-    ``pos`` is NULL. Array indices are 1-based and exception is thrown when ``pos`` is 0, with the error
-    code ``SPARK:INVALID_INDEX_OF_ZERO``. The maximum negative index is -1. When ``legacyNegativeIndex``
+    ``pos`` is NULL. Array indices are 1-based and exception is thrown when ``pos`` is 0.
+    The maximum negative index is -1. When ``legacyNegativeIndex``
     is true, -1 points to the last but one position. Otherwise, -1 points to the last position. Index
     above array size appends the array or prepends the array if index is negative, with 'null' elements.
     ``legacyNegativeIndex`` must be constant.
-    Throws an error when the result array has more than 10000 elements. The error code is
-    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION`` when the size is also above Spark's limit of
-    2147483632 (INT_MAX - 15) elements. ::
+    Throws an error when the result array has more than 10000 elements. The error has a Spark
+    error code only when the size is also above Spark's limit of 2147483632 (INT_MAX - 15) elements. ::
 
         SELECT array_insert(NULL, 1, 0, false); -- NULL
         SELECT array_insert(NULL, 1, 0, true); -- NULL
@@ -87,6 +86,10 @@ Array Functions
         SELECT array_insert(array(1, 2), -1, 0, true); -- [1, 0, 2]
         SELECT array_insert(array(1, 2), -4, 0, false); -- [0, NULL, 1, 2]
         SELECT array_insert(array(1, 2), -4, 0, true); -- [0, NULL, NULL, 1, 2]
+
+    :Error codes:
+        * ``SPARK:INVALID_INDEX_OF_ZERO``: ``pos`` is 0.
+        * ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``: the result array has more than 2147483632 (INT_MAX - 15) elements.
 
 .. spark:function:: array_intersect(array(E), array(E1)) -> array(E2)
 
@@ -237,13 +240,15 @@ Array Functions
 
     Concatenates the arrays ``array1``, ``array2``, ..., ``arrayN``. All parameters have the same type.
     This function provides the same functionality as the SQL-standard concatenation operator (``||``).
-    Fails if the result array has more than 2147483632 (INT_MAX - 15) elements, with the error code
-    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``. ::
+    Fails if the result array has more than 2147483632 (INT_MAX - 15) elements. ::
 
         SELECT concat(array(1, 2, 3), array(4, 5), array(6)); -- [1, 2, 3, 4, 5, 6]
         SELECT concat(array(1, 2, 3), null); -- NULL
         SELECT concat(array(1, 2), array(1, 2), array(1, null)); -- [1, 2, 1, 2, 1, NULL]
         SELECT concat(array(array(1, 2)), array(array(1, null))); -- [[1, 2], [1, NULL]]
+
+    :Error codes:
+        * ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``: the result array has more than 2147483632 (INT_MAX - 15) elements.
 
 .. spark:function:: exists(array(T), function(T, boolean)) → boolean
 
@@ -266,12 +271,14 @@ Array Functions
 
     Transforms an array of arrays into a single array.
     Returns NULL if the input is NULL or any of the nested arrays is NULL.
-    Fails if the result array has more than 2147483632 (INT_MAX - 15) elements, with the error code
-    ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``. ::
+    Fails if the result array has more than 2147483632 (INT_MAX - 15) elements. ::
 
         SELECT flatten(array(array(1, 2), array(3, 4))); -- [1, 2, 3, 4]
         SELECT flatten(array(array(1, 2), array(3, NULL))); -- [1, 2, 3, NULL]
         SELECT flatten(array(array(1, 2), NULL, array(3, 4))); -- NULL
+
+    :Error codes:
+        * ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION``: the result array has more than 2147483632 (INT_MAX - 15) elements.
 
 .. spark:function:: forall(array(T), function(T, boolean)) → boolean
 
@@ -299,8 +306,7 @@ Array Functions
     Returns an element of the array at the specified 0-based ``index``.
     ``index`` must be of an integral type. Corresponds to Spark's
     ``array[index]``: when ``index`` is negative or points outside of the array
-    boundaries, returns NULL, or throws an error with the error code
-    ``SPARK:INVALID_ARRAY_INDEX`` if Spark ANSI mode is enabled
+    boundaries, returns NULL, or throws an error if Spark ANSI mode is enabled
     (``spark.ansi_enabled``). Spark's ``get(array, index)`` never throws and
     corresponds to :spark:func:`get`. ::
 
@@ -309,6 +315,9 @@ Array Functions
         SELECT get_array_item(array(1, 2, 3), -1); -- NULL, or error in ANSI mode
         SELECT get_array_item(array(1, 2, 3), NULL); -- NULL
         SELECT get_array_item(array(1, 2, NULL), 2); -- NULL
+
+    :Error codes:
+        * ``SPARK:INVALID_ARRAY_INDEX``: ``index`` is negative or points outside of the array boundaries, with ANSI mode enabled.
 
 .. spark:function:: in(value, array(E)) -> boolean
 
@@ -331,21 +340,22 @@ Array Functions
     inputs with day-to-second or year-to-month interval step, and timestamp
     inputs with interval step.
 
-    Throws an error with the error code ``SPARK:_LEGACY_ERROR_TEMP_3243`` if
-    ``step`` does not lead from ``start`` to ``stop``, including a ``step`` of
-    0 when ``start != stop``. Throws an error without an error code if ``step``
-    is 0 and ``start == stop``, for which Spark returns ``[start]``. Throws an
-    error with the error code ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER``
-    if the result has more than 2147483632 (INT_MAX - 15) elements, Spark's
-    limit. Throws an error without an error code if the result has more
-    elements than ``max_elements_size_in_repeat_and_sequence`` but no more than
-    Spark's limit. ::
+    Throws an error if ``step`` does not lead from ``start`` to ``stop``.
+    Throws an error without a Spark error code if ``step`` is 0 and
+    ``start == stop``, for which Spark returns ``[start]``. Throws an error if
+    the result has more elements than ``max_elements_size_in_repeat_and_sequence``
+    or than Spark's limit of 2147483632 (INT_MAX - 15) elements. The error has
+    a Spark error code only when the result is above Spark's limit. ::
 
         SELECT sequence(1, 5); -- [1, 2, 3, 4, 5]
         SELECT sequence(5, 1); -- [5, 4, 3, 2, 1]
         SELECT sequence(1, 10, 3); -- [1, 4, 7, 10]
         SELECT sequence(1, 5, 0); -- error: Illegal sequence boundaries: 1 to 5 by 0
         SELECT sequence(5, 5, 0); -- error: step must not be zero
+
+    :Error codes:
+        * ``SPARK:_LEGACY_ERROR_TEMP_3243``: ``step`` does not lead from ``start`` to ``stop``, including a ``step`` of 0 when ``start != stop``.
+        * ``SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER``: the result has more than 2147483632 (INT_MAX - 15) elements.
 
 .. spark:function:: shuffle(array(E), seed) -> array(E)
 
@@ -375,8 +385,7 @@ Array Functions
     Returns a subarray starting at 1-based index ``start`` or from end if negative, with ``length`` elements.
     Returns elements between ``start`` and the end of the array if ``start + length`` is outside of the array.
     Returns empty array if ``start`` point outside of the array or ``length`` is 0.
-    Throws an error with the error code ``SPARK:INVALID_PARAMETER_VALUE.START`` if ``start`` is 0.
-    Throws an error with the error code ``SPARK:INVALID_PARAMETER_VALUE.LENGTH`` if ``length`` is negative. ::
+    Throws an error if ``start`` is 0 or ``length`` is negative. ::
 
         SELECT slice(array(1, 2, 3, 4), 2, 2); -- [2, 3]
         SELECT slice(array(1, 2, 3, 4), -2, 2); -- [3, 4]
@@ -385,6 +394,10 @@ Array Functions
         SELECT slice(array(1, 2, 3, 4), 2, 0); -- []
         SELECT slice(array(1, 2, 3, 4), 1, -1); -- error: The value of length argument of slice() function should not be negative, but got -1
         SELECT slice(array(1, 2, 3, 4), 0, 1); -- error: SQL array indices start at 1
+
+    :Error codes:
+        * ``SPARK:INVALID_PARAMETER_VALUE.START``: ``start`` is 0.
+        * ``SPARK:INVALID_PARAMETER_VALUE.LENGTH``: ``length`` is negative.
 
 .. spark:function:: sort_array(array(E)) -> array(E)
 

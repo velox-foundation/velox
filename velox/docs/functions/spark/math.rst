@@ -17,13 +17,16 @@ inputs differ depends on the C library and the JDK version. Differences were see
     Returns the absolute value of ``x``. When ``x`` is negative minimum
     value of integral type returns the same value as ``x`` following
     the behavior when Spark ANSI mode is disabled and throws exception
-    when Spark ANSI mode is enabled. The exception has the error code
-    ``SPARK:ARITHMETIC_OVERFLOW``. ::
+    when Spark ANSI mode is enabled. ::
 
         SELECT abs(-42); -- 42
         SELECT abs(3.14); -- 3.14
         SELECT abs(-128); -- 128 (with ANSI mode disabled)
         SELECT abs(-128); -- Overflow exception (with ANSI mode enabled for TINYINT)
+
+    :Error codes:
+        * ``SPARK:ARITHMETIC_OVERFLOW``: ``x`` is the minimum value of an integral type, with ANSI mode enabled.
+
 .. spark:function:: acos(x) -> double
 
     Returns the inverse cosine (a.k.a. arc cosine) of ``x``.
@@ -101,10 +104,12 @@ inputs differ depends on the C library and the JDK version. Differences were see
     Returns ``x`` rounded up to the nearest integer.
     Supported types are: BIGINT, DOUBLE and DECIMAL.
     For DOUBLE input the result is BIGINT: NaN returns 0, and a result outside the
-    BIGINT range saturates to the BIGINT limits, or is an error with the error code
-    ``SPARK:ARITHMETIC_OVERFLOW`` when Spark ANSI mode is enabled
-    (``spark.ansi_enabled``).
+    BIGINT range saturates to the BIGINT limits, or is an error when Spark ANSI mode
+    is enabled (``spark.ansi_enabled``).
     The error matches Spark 4.3 and later; Spark 3.5 to 4.2 saturate in both modes.
+
+    :Error codes:
+        * ``SPARK:ARITHMETIC_OVERFLOW``: ``x`` is DOUBLE and the result is outside the BIGINT range, with ANSI mode enabled.
 
 .. spark:function:: ceiling(x) -> [same as x] (ANSI compliant)
 
@@ -128,8 +133,11 @@ inputs differ depends on the C library and the JDK version. Differences were see
 .. spark:function:: checked_divide(x, y) -> [same as x]
 
     Returns the results of dividing x by y. The types of x and y must be the same.
-    Division by zero results in an error with the error code ``SPARK:DIVIDE_BY_ZERO``.
+    Division by zero results in an error.
     Corresponds to Spark's operator ``/`` with ``failOnError`` as true.
+
+    :Error codes:
+        * ``SPARK:DIVIDE_BY_ZERO``: ``y`` is 0.
 
 .. spark:function:: checked_multiply(x, y) -> [same as x]
    :noindex:
@@ -170,9 +178,8 @@ inputs differ depends on the C library and the JDK version. Differences were see
     When ``scale`` is negative, rounds up to a power of 10 (e.g., scale = -2
     rounds up to the nearest hundred). When ``scale`` >= the input
     scale, returns the value unchanged. Values that overflow the result
-    precision raise a user error with the error code
-    ``SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION`` regardless of ANSI
-    mode; ``try`` catches errors per row.
+    precision raise a user error regardless of ANSI mode; ``try`` catches
+    errors per row.
 
     Shares scale handling and result typing with :spark:func:`decimal_round`.
     All constant INTEGER scales are accepted.
@@ -218,6 +225,9 @@ inputs differ depends on the C library and the JDK version. Differences were see
         -- negative scale: round up to power of 10
         SELECT decimal_ceil(DECIMAL(3,1) 99.0, -1); -- 100 (DECIMAL(3,0))
 
+    :Error codes:
+        * ``SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION``: ``scale`` is negative and the rounded value exceeds the result precision.
+
 .. spark:function:: decimal_floor(x, scale) -> decimal
 
     Rounds the decimal value ``x`` down (toward negative infinity) to the
@@ -254,6 +264,9 @@ inputs differ depends on the C library and the JDK version. Differences were see
 
         -- negative scale: round down to power of 10
         SELECT decimal_floor(DECIMAL(3,1) 99.0, -1); -- 90 (DECIMAL(3,0))
+
+    :Error codes:
+        * ``SPARK:NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION``: ``scale`` is negative and the rounded value exceeds the result precision.
 
 .. spark:function:: degrees(x) -> double
 
@@ -321,10 +334,12 @@ inputs differ depends on the C library and the JDK version. Differences were see
     Returns ``x`` rounded down to the nearest integer.
     Supported types are: BIGINT, DOUBLE and DECIMAL.
     For DOUBLE input the result is BIGINT: NaN returns 0, and a result outside the
-    BIGINT range saturates to the BIGINT limits, or is an error with the error code
-    ``SPARK:ARITHMETIC_OVERFLOW`` when Spark ANSI mode is enabled
-    (``spark.ansi_enabled``).
+    BIGINT range saturates to the BIGINT limits, or is an error when Spark ANSI mode
+    is enabled (``spark.ansi_enabled``).
     The error matches Spark 4.3 and later; Spark 3.5 to 4.2 saturate in both modes.
+
+    :Error codes:
+        * ``SPARK:ARITHMETIC_OVERFLOW``: ``x`` is DOUBLE and the result is outside the BIGINT range, with ANSI mode enabled.
 
 .. spark:function:: hex(x) -> varchar
 
@@ -445,8 +460,7 @@ inputs differ depends on the C library and the JDK version. Differences were see
 
     Null operands return null. With ``spark.ansi_enabled=false``, zero divisors
     return null; with ``spark.ansi_enabled=true``, they raise a division-by-zero
-    error with the error code ``SPARK:REMAINDER_BY_ZERO``. The error code
-    matches Spark 4.1 and later; Spark 3.5 and 4.0 raise ``DIVIDE_BY_ZERO``. ::
+    error. ::
 
         SELECT pmod(-7, 3); -- 2
         SELECT pmod(-7, -3); -- -1
@@ -454,6 +468,9 @@ inputs differ depends on the C library and the JDK version. Differences were see
         SELECT pmod(-6.0D, 3.0D); -- -0.0
         SELECT pmod(1, 0); -- NULL with ANSI mode disabled
         SELECT pmod(1, 0); -- Division by zero error with ANSI mode enabled
+
+    :Error codes:
+        * ``SPARK:REMAINDER_BY_ZERO``: ``m`` is 0, with ANSI mode enabled. Spark 3.5 and 4.0 raise ``DIVIDE_BY_ZERO`` instead.
 
 .. spark:function:: power(x, p) -> double
 
@@ -512,9 +529,10 @@ inputs differ depends on the C library and the JDK version. Differences were see
     Returns the modulus (remainder) of ``n`` divided by ``m``. Corresponds to Spark's operator ``%``.
     Supported types are: TINYINT, SMALLINT, INTEGER, BIGINT, REAL and DOUBLE.
     When ``m`` is zero, returns NULL following the behavior when Spark ANSI mode
-    is disabled, and throws an exception when Spark ANSI mode is enabled. The
-    exception has the error code ``SPARK:REMAINDER_BY_ZERO``. The error code
-    matches Spark 4.1 and later; Spark 3.5 and 4.0 raise ``DIVIDE_BY_ZERO``.
+    is disabled, and throws an exception when Spark ANSI mode is enabled.
+
+    :Error codes:
+        * ``SPARK:REMAINDER_BY_ZERO``: ``m`` is 0, with ANSI mode enabled. Spark 3.5 and 4.0 raise ``DIVIDE_BY_ZERO`` instead.
 
 .. spark:function:: rint(x) -> double
 
@@ -533,9 +551,8 @@ inputs differ depends on the C library and the JDK version. Differences were see
     Omitting ``d`` is equivalent to ``d = 0``. For integral inputs, nonnegative
     ``d`` returns ``x`` unchanged. Negative ``d`` rounds to a multiple of
     ``10^(-d)``, with halfway values rounded away from zero. Integral overflow
-    raises an error with the error code ``SPARK:ARITHMETIC_OVERFLOW`` when
-    ``spark.ansi_enabled`` is true; otherwise the result wraps to the input
-    type's two's-complement representation.
+    raises an error when ``spark.ansi_enabled`` is true; otherwise the result
+    wraps to the input type's two's-complement representation.
 
     Integral inputs accept every INTEGER scale, including a scale column.
     Column scales are a native extension: Spark 4.1 requires a foldable scale
@@ -547,6 +564,9 @@ inputs differ depends on the C library and the JDK version. Differences were see
     and Spark's generated evaluator return ``25``, but Spark's interpreted
     evaluator throws. Velox does not reproduce JVM BigDecimal/BigInteger
     scale and resource limits.
+
+    :Error codes:
+        * ``SPARK:ARITHMETIC_OVERFLOW``: ``x`` is integral and the result overflows its type, with ANSI mode enabled.
 
 .. spark:function:: sec(x) -> double
 
@@ -635,13 +655,13 @@ inputs differ depends on the C library and the JDK version. Differences were see
 
     Returns the negative of ``x``. Corresponds to Spark's operator ``-``.
     For integral inputs, negating the minimum value returns the same value when
-    Spark ANSI mode is disabled and throws an overflow exception with the error
-    code ``SPARK:ARITHMETIC_OVERFLOW`` when Spark ANSI mode is enabled. For
-    interval inputs (``interval day to second`` and ``interval year to month``),
-    overflow always throws an exception with the error code
-    ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION``. The error code
-    matches Spark 4.0 and later; Spark 3.5 raises ``INTERVAL_ARITHMETIC_OVERFLOW``
-    without a sub-condition.
+    Spark ANSI mode is disabled and throws an overflow exception when Spark ANSI
+    mode is enabled. For interval inputs (``interval day to second`` and
+    ``interval year to month``), overflow always throws an exception.
+
+    :Error codes:
+        * ``SPARK:ARITHMETIC_OVERFLOW``: ``x`` is the minimum value of an integral type, with ANSI mode enabled.
+        * ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION``: ``x`` is the minimum value of an interval type. Spark 3.5 raises ``INTERVAL_ARITHMETIC_OVERFLOW`` without a sub-condition instead.
 
 .. spark:function:: unhex(x) -> varbinary
 

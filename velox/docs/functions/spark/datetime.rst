@@ -14,8 +14,7 @@ These functions support TIMESTAMP and DATE input types.
     February has 28 days in common year but 29 days in leap year.
     For example, add_months('2015-01-30', 1) returns '2015-02-28', because 28th is the last day
     in February of 2015.
-    ``numMonths`` can be zero or negative. Throws an error with the error code
-    ``SPARK:ARITHMETIC_OVERFLOW`` when inputs lead to int overflow,
+    ``numMonths`` can be zero or negative. Throws an error when inputs lead to int overflow,
     e.g., add_months('2023-07-10', -2147483648). ::
 
         SELECT add_months('2015-01-01', 10); -- '2015-11-01'
@@ -23,6 +22,9 @@ These functions support TIMESTAMP and DATE input types.
         SELECT add_months('2015-01-30', 0); -- '2015-01-30'
         SELECT add_months('2015-01-30', -2); -- '2014-11-30'
         SELECT add_months('2015-03-31', -1); -- '2015-02-28'
+
+    :Error codes:
+        * ``SPARK:ARITHMETIC_OVERFLOW``: the result does not fit in an INTEGER number of days since the epoch.
 
 .. spark:function:: convert_timezone([sourceTz, ]targetTz, sourceTs) -> timestamp_utc
 
@@ -199,12 +201,14 @@ These functions support TIMESTAMP and DATE input types.
     An invalid ``dateFormat`` returns NULL with the legacy formatter and throws
     an error with the default formatter, regardless of ANSI mode.
     If ``string`` does not match a valid ``dateFormat``, the function throws
-    ``SPARK:CANNOT_PARSE_TIMESTAMP`` when ``spark.ansi_enabled`` is true and
-    returns NULL otherwise. ::
+    an error when ``spark.ansi_enabled`` is true and returns NULL otherwise. ::
 
         SELECT get_timestamp('1970-01-01', 'yyyy-MM-dd');  -- timestamp `1970-01-01`
         SELECT get_timestamp('1970-01-01', 'yyyy-MM');  -- NULL (ANSI OFF) / ERROR (ANSI ON)
         SELECT get_timestamp('1970-01-01', null);  -- NULL
+
+    :Error codes:
+        * ``SPARK:CANNOT_PARSE_TIMESTAMP``: ``string`` does not match a valid ``dateFormat``, with ANSI mode enabled.
 
 .. spark:function:: hour(timestamp) -> integer
 
@@ -270,13 +274,10 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns the timestamp adjusted to the GMT time zone.
     When ``spark.ansi_enabled`` is true, invalid (non-NULL) inputs throw an
-    error; otherwise the function returns NULL. The error code is
-    ``SPARK:INVALID_FRACTION_OF_SECOND`` when ``second`` is 60 with a non-zero
-    fraction, ``SPARK:INVALID_TIMEZONE`` for an unknown ``timezone``, and
-    ``SPARK:DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION`` for other invalid
-    fields. A valid date whose ``year`` is outside Velox's year range
-    [-292275055, 292278994] throws an error without a Spark error code, since
-    Spark raises an overflow error without an error condition for it. ::
+    error; otherwise the function returns NULL. With ANSI mode enabled, a valid
+    date whose ``year`` is outside Velox's year range [-292275055, 292278994]
+    throws an error without a Spark error code, since Spark raises an overflow
+    error without an error condition for it. ::
 
         SELECT make_timestamp(2014, 12, 28, 6, 30, 45.887); -- 2014-12-28 06:30:45.887
         SELECT make_timestamp(2014, 12, 28, 6, 30, 45.887, 'CET'); -- 2014-12-28 05:30:45.887
@@ -286,6 +287,11 @@ These functions support TIMESTAMP and DATE input types.
         SELECT make_timestamp(2014, 12, 28, 6, 30, 60.000001); -- NULL (ANSI OFF) / ERROR (ANSI ON)
         SELECT make_timestamp(2014, 13, 28, 6, 30, 45.887); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
+    :Error codes:
+        * ``SPARK:INVALID_FRACTION_OF_SECOND``: ``second`` is 60 with a non-zero fraction, with ANSI mode enabled.
+        * ``SPARK:INVALID_TIMEZONE``: ``timezone`` is unknown, with ANSI mode enabled.
+        * ``SPARK:DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION``: the date, ``hour`` or ``minute`` is invalid, or ``second`` is negative or at least 61, with ANSI mode enabled.
+
 .. spark:function:: make_timestamp_ntz(year, month, day, hour, minute, second) -> timestamp_utc
 
     *(ANSI compliant)*
@@ -294,8 +300,7 @@ These functions support TIMESTAMP and DATE input types.
     The result is not subject to the session timezone.
     See :spark:func:`make_timestamp` for argument semantics.
     When ``spark.ansi_enabled`` is true, invalid (non-NULL) inputs throw an
-    error with the same error codes as :spark:func:`make_timestamp`; otherwise
-    the function returns NULL. ::
+    error; otherwise the function returns NULL. ::
 
         SELECT make_timestamp_ntz(2014, 12, 28, 6, 30, 45.887); -- 2014-12-28 06:30:45.887
         SELECT make_timestamp_ntz(2019, 6, 30, 23, 59, 60); -- 2019-07-01 00:00:00
@@ -303,14 +308,17 @@ These functions support TIMESTAMP and DATE input types.
         SELECT make_timestamp_ntz(2014, 12, 28, 6, 30, 60.000001); -- NULL (ANSI OFF) / ERROR (ANSI ON)
         SELECT make_timestamp_ntz(2014, 13, 28, 6, 30, 45.887); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
+    :Error codes:
+        * ``SPARK:INVALID_FRACTION_OF_SECOND``: ``second`` is 60 with a non-zero fraction, with ANSI mode enabled.
+        * ``SPARK:DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION``: the date, ``hour`` or ``minute`` is invalid, or ``second`` is negative or at least 61, with ANSI mode enabled.
+
 .. spark:function:: make_ym_interval([years[, months]]) -> interval year to month
 
     Make year-month interval from ``years`` and ``months`` fields.
     Returns the actual year-month with month in the range of [0, 11].
     Both ``years`` and ``months`` can be zero, positive or negative.
-    Throws an error with the error code
-    ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION`` when inputs lead
-    to int overflow, e.g., make_ym_interval(178956970, 8). ::
+    Throws an error when inputs lead to int overflow, e.g.,
+    make_ym_interval(178956970, 8). ::
 
         SELECT make_ym_interval(1, 2); -- 1-2
         SELECT make_ym_interval(1, 0); -- 1-0
@@ -320,6 +328,9 @@ These functions support TIMESTAMP and DATE input types.
         SELECT make_ym_interval(1, -12); -- 0-0
         SELECT make_ym_interval(2); -- 2-0
         SELECT make_ym_interval(); -- 0-0
+
+    :Error codes:
+        * ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION``: the total number of months overflows INTEGER.
 
 .. spark:function:: minute(timestamp) -> integer
 
@@ -380,8 +391,8 @@ These functions support TIMESTAMP and DATE input types.
 .. spark:function:: next_day(startDate, dayOfWeek) -> date (ANSI compliant)
 
     Returns the first date which is later than ``startDate`` and named as ``dayOfWeek``.
-    When ``spark.ansi_enabled`` is true, an invalid ``dayOfWeek`` throws an error
-    with the error code ``SPARK:ILLEGAL_DAY_OF_WEEK``; otherwise it returns NULL.
+    When ``spark.ansi_enabled`` is true, an invalid ``dayOfWeek`` throws an error;
+    otherwise it returns NULL.
     ``dayOfWeek`` is case insensitive and must be one of the following:
     ``SU``, ``SUN``, ``SUNDAY``, ``MO``, ``MON``, ``MONDAY``, ``TU``, ``TUE``, ``TUESDAY``,
     ``WE``, ``WED``, ``WEDNESDAY``, ``TH``, ``THU``, ``THURSDAY``, ``FR``, ``FRI``, ``FRIDAY``,
@@ -392,6 +403,9 @@ These functions support TIMESTAMP and DATE input types.
         SELECT next_day('2015-07-23', "Tue"); -- '2015-07-28'
         SELECT next_day('2015-07-23', "tu"); -- '2015-07-28'
         SELECT next_day('2015-07-23', "we"); -- '2015-07-29'
+
+    :Error codes:
+        * ``SPARK:ILLEGAL_DAY_OF_WEEK``: ``dayOfWeek`` is invalid, with ANSI mode enabled.
 
 .. spark:function:: quarter(date) -> integer
 
@@ -473,11 +487,14 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns timestamp from the number of milliseconds since UTC epoch.
     Supported types are: TINYINT, SMALLINT, INTEGER and BIGINT.
-    Throws an error with the error code ``SPARK:DATETIME_OVERFLOW`` regardless
-    of ANSI mode if the number of microseconds does not fit in BIGINT. ::
+    Throws an error regardless of ANSI mode if the number of microseconds does
+    not fit in BIGINT. ::
 
         SELECT timestamp_millis(1230219000123); -- '2008-12-25 15:30:00.123'
         SELECT timestamp_millis(9223372036854776); -- SPARK:DATETIME_OVERFLOW
+
+    :Error codes:
+        * ``SPARK:DATETIME_OVERFLOW``: ``x`` does not fit in BIGINT when converted to microseconds.
 
 .. spark:function:: timestamp_seconds(x) -> timestamp
 
@@ -488,8 +505,8 @@ These functions support TIMESTAMP and DATE input types.
     (FLOAT, DOUBLE), the function scales the input to microseconds, truncates
     towards zero, and saturates the result to the minimum and maximum values allowed
     in Spark. Returns NULL when ``x`` is NaN or Infinity. For integral types,
-    throws an error with the error code ``SPARK:DATETIME_OVERFLOW`` regardless
-    of ANSI mode if the number of microseconds does not fit in BIGINT. ::
+    throws an error regardless of ANSI mode if the number of microseconds does
+    not fit in BIGINT. ::
 
         SELECT timestamp_seconds(1230219000); -- '2008-12-25 15:30:00'
         SELECT timestamp_seconds(9223372036855); -- SPARK:DATETIME_OVERFLOW
@@ -498,6 +515,9 @@ These functions support TIMESTAMP and DATE input types.
         SELECT timestamp_seconds(double('inf')); -- NULL
         SELECT timestamp_seconds(float(3.4028235E+38)); -- '+294247-01-10 04:00:54.775807'
         SELECT timestamp_seconds(float('nan')); -- NULL
+
+    :Error codes:
+        * ``SPARK:DATETIME_OVERFLOW``: ``x`` is integral and does not fit in BIGINT when converted to microseconds.
 
 .. spark:function:: to_unix_timestamp(date) -> bigint
    :noindex:
@@ -609,10 +629,13 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns the UNIX timestamp of time specified by ``string``. Assumes the
     format ``yyyy-MM-dd HH:mm:ss``. When ``spark.ansi_enabled`` is true, a
-    ``string`` that does not match the format throws an error with the error
-    code ``SPARK:CANNOT_PARSE_TIMESTAMP``; otherwise it returns NULL. ::
+    ``string`` that does not match the format throws an error; otherwise it
+    returns NULL. ::
 
         SELECT unix_timestamp('invalid'); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+
+    :Error codes:
+        * ``SPARK:CANNOT_PARSE_TIMESTAMP``: ``string`` does not match the format, with ANSI mode enabled.
 
 .. spark:function:: unix_timestamp(string, format) -> bigint (ANSI compliant)
    :noindex:
@@ -624,11 +647,13 @@ These functions support TIMESTAMP and DATE input types.
     An invalid ``format`` returns NULL when the legacy formatter is enabled;
     otherwise it throws an error, regardless of ANSI mode. When
     ``spark.ansi_enabled`` is true, a ``string`` that does not match a valid
-    ``format`` throws an error with the error code
-    ``SPARK:CANNOT_PARSE_TIMESTAMP``; otherwise it returns NULL. ::
+    ``format`` throws an error; otherwise it returns NULL. ::
 
         SELECT unix_timestamp('invalid', 'yyyy-MM-dd'); -- NULL (ANSI OFF) / ERROR (ANSI ON)
         SELECT unix_timestamp('2024-10-01', 'invalid-format'); -- ERROR (non-legacy formatter)
+
+    :Error codes:
+        * ``SPARK:CANNOT_PARSE_TIMESTAMP``: ``string`` does not match a valid ``format``, with ANSI mode enabled.
 
 .. spark:function:: unix_timestamp(timestamp) -> bigint
 

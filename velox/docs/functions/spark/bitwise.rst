@@ -41,8 +41,10 @@ Bitwise Functions
     Supported types of ``pos`` are: INTEGER.
     The positions are numbered from right to left, starting at zero.
     The value of 'pos' argument must be between 0 and number of bits in 'x' - 1.
-    Invalid 'pos' values throw an error with the code
-    ``SPARK:INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE``, regardless of ANSI mode.
+    Invalid 'pos' values throw an error, regardless of ANSI mode.
+
+    :Error codes:
+        * ``SPARK:INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE``: ``pos`` is negative or not less than the number of bits in ``x``.
 
 .. spark:function:: getbit(x, pos) -> tinyint
 

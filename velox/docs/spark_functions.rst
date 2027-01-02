@@ -11,7 +11,19 @@ configuration. Otherwise, it simply follows Spark's semantics in ANSI OFF mode.
 Some functions report errors with the error code ``SPARK:<condition>``, where
 ``<condition>`` is the error condition Spark raises for the same error, as named
 in `error-conditions.json <https://github.com/apache/spark/blob/master/common/utils/src/main/resources/error/error-conditions.json>`_.
-The description of each function lists the codes it reports.
+The main description of each such function ends with an ``Error codes`` field;
+an alias refers to it and does not repeat the field. The
+field lists each code with the condition that raises it. A code that is raised
+only when Spark ANSI mode is enabled says "with ANSI mode enabled". The other
+codes are raised regardless of ANSI mode. For example, :spark:func:`elt`
+documents its code as follows:
+
+.. code-block:: rst
+
+    :Error codes:
+        * ``SPARK:INVALID_ARRAY_INDEX``: ``n`` is out of range, with ANSI mode enabled.
+
+The text of the description covers errors that have no Spark error code.
 
 .. toctree::
     :maxdepth: 1
