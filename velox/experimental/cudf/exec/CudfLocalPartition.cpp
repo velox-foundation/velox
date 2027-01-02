@@ -56,6 +56,11 @@ int64_t retainedBytes(const CudfVector& vector) {
 
 bool CudfLocalPartition::shouldReplace(
     const std::shared_ptr<const core::LocalPartitionNode>& planNode) {
+  // This operator does not scale writers.
+  if (planNode->scaleWriter()) {
+    return false;
+  }
+
   // Only replace for Hash, Round Robin, and Round Robin Row-Wise Partitioning.
   if (auto* hashFunctionSpec =
           dynamic_cast<const exec::HashPartitionFunctionSpec*>(
