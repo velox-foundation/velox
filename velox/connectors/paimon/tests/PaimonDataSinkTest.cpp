@@ -32,6 +32,7 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <folly/ScopeGuard.h>
 #include <folly/String.h>
 #include <folly/Synchronized.h>
 #include <folly/init/Init.h>
@@ -43,6 +44,7 @@
 #include "velox/common/base/SpillConfig.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/File.h"
+#include "velox/common/file/tests/FaultyFileSystem.h"
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
@@ -58,6 +60,7 @@
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/connectors/paimon/PaimonType.h"
 #include "velox/dwio/common/BufferedInput.h"
+#include "velox/dwio/common/tests/FaultyFileSink.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -1088,10 +1091,13 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
 
   // Returns the names of the files under the table directory.
   std::vector<std::string> listFiles() const {
+    // tablePath() has the scheme of the faulty file system if the directory has
+    // fault injection.
+    const auto path = tableDirectory_->getDelegatePath() + "/table";
     std::vector<std::string> names;
-    if (std::filesystem::exists(tablePath())) {
+    if (std::filesystem::exists(path)) {
       for (const auto& entry :
-           std::filesystem::recursive_directory_iterator(tablePath())) {
+           std::filesystem::recursive_directory_iterator(path)) {
         if (entry.is_regular_file()) {
           names.emplace_back(entry.path().filename());
         }
@@ -2486,6 +2492,53 @@ TEST_F(PaimonDataSinkTest, abortWithFailedDelete) {
   ASSERT_THAT(listFiles(), testing::Contains(otherFile));
   sink->abort();
   EXPECT_THAT(listFiles(), testing::ElementsAre(otherFile));
+}
+
+// The writer of a data or changelog file that failed to close cannot abort the
+// file. abort() of the sink does not fail for it, and deletes all files.
+TEST_F(PaimonDataSinkTest, abortAfterFailedFileClose) {
+  tableDirectory_ = common::testutil::TempDirectoryPath::create(
+      /*enableFaultInjection=*/true);
+  dwio::common::registerFaultyFileSinks();
+  const auto faultyFileSystem = tests::utils::faultyFileSystem();
+  const auto handle = makeHandle({
+      .rowType = primaryKeyTableType(),
+      .primaryKeys = {"name", "id"},
+      .options =
+          {{PaimonTableOptions::kBucket, "2"},
+           {PaimonTableOptions::kChangelogProducer, "input"}},
+      .restore =
+          std::make_shared<RecordingWriteRestore>(PaimonWriteRestore::Bucket{}),
+  });
+  const std::string error{"Injected write error"};
+  for (const std::string filePrefix : {"changelog-", "data-"}) {
+    SCOPED_TRACE(filePrefix);
+    const auto sink = connector_->createDataSink(
+        handle->rowType(),
+        handle,
+        connectorQueryCtx_.get(),
+        CommitStrategy::kNoCommit);
+    sink->appendData(makeKeyRows(
+        {1, 2, 3, 4, 5, 6, 7, 8},
+        {1, 2, 3, 4, 5, 6, 7, 8},
+        std::vector<std::string>(8, "+I")));
+    {
+      faultyFileSystem->setFileInjectionHook(
+          [&](tests::utils::FaultFileOperation* op) {
+            if (op->path.find("/" + filePrefix) != std::string::npos) {
+              VELOX_FAIL(error);
+            }
+          });
+      SCOPE_EXIT {
+        faultyFileSystem->clearFileFaultInjections();
+      };
+      VELOX_ASSERT_THROW(sink->finish(), error);
+    }
+    EXPECT_THAT(
+        listFiles(), testing::Contains(testing::StartsWith(filePrefix)));
+    EXPECT_NO_THROW(sink->abort());
+    EXPECT_THAT(listFiles(), testing::IsEmpty());
+  }
 }
 
 // A write that fails to close deletes its files too, since the table writer
