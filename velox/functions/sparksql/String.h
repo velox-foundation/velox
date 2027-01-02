@@ -24,6 +24,7 @@
 #include "velox/expression/StringWriter.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/Macros.h"
+#include "velox/functions/lib/Utf8Utils.h"
 #include "velox/functions/lib/string/StringCore.h"
 #include "velox/functions/lib/string/StringImpl.h"
 
@@ -168,12 +169,13 @@ struct AsciiFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
   FOLLY_ALWAYS_INLINE void call(int32_t& result, const arg_type<Varchar>& s) {
-    if (s.empty()) {
-      result = 0;
+    if (s.empty() || static_cast<unsigned char>(s.data()[0]) < 0x80) {
+      callAscii(result, s);
       return;
     }
-    int size;
-    result = utf8proc_codepoint(s.data(), s.data() + s.size(), size);
+    // Spark decodes the first character to a Java string, which turns
+    // malformed UTF-8 into U+FFFD.
+    decodeUtf8CodePointOrReplacement(s.data(), s.size(), result);
   }
 
   FOLLY_ALWAYS_INLINE void callAscii(
