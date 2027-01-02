@@ -25,6 +25,7 @@
 #include <cstdint>
 
 namespace facebook::velox::cudf_velox {
+
 template <typename T>
 __device__ inline bool parseIntegral(T& value, cudf::string_view s) {
   constexpr auto kMax =
@@ -169,4 +170,5 @@ __device__ inline bool parseFloating(T& value, cudf::string_view input) {
       cudf::string_view{input.data() + first, last - first}));
   return true;
 }
+
 } // namespace facebook::velox::cudf_velox

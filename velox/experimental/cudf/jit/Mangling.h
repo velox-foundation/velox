@@ -22,6 +22,7 @@
 #include <string_view>
 
 namespace facebook::velox::cudf_velox::jit {
+
 // Canonical export tokens, independent of compiler mangling and typedefs.
 template <typename T>
 constexpr std::string_view typeName() = delete;
@@ -80,6 +81,7 @@ template <typename Operation>
 const char* symbol(const Operation&) {
   return Operation::cudfSymbol();
 }
+
 } // namespace facebook::velox::cudf_velox::jit
 
 // Static metadata leaves the operation's device context layout unchanged.

@@ -16,7 +16,7 @@
 #pragma once
 
 #include "velox/experimental/cudf/exec/DecimalAggregationDevice.h"
-#include "velox/experimental/cudf/jit/Symbols.h"
+#include "velox/experimental/cudf/jit/Mangling.h"
 #include "velox/experimental/cudf/jit/UdfAdapters.cuh"
 
 #include <cudf/column/column_device_view.cuh>
