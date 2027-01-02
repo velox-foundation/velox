@@ -21,6 +21,19 @@ target_link_libraries(
   Folly::follybenchmark
 )
 
+add_executable(velox_par_do_benchmark ParDoBenchmark.cpp PlanRunner.cpp)
+
+target_link_libraries(
+  velox_par_do_benchmark
+  velox_exec
+  velox_exec_test_lib
+  velox_parse_expression
+  velox_vector_test_lib
+  Folly::folly
+  gflags::gflags
+)
+velox_add_test_headers(velox_par_do_benchmark PlanRunner.h)
+
 add_executable(velox_topn_row_number_benchmark TopNRowNumberBenchmark.cpp)
 
 target_link_libraries(
