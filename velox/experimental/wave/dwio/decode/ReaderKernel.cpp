@@ -87,10 +87,20 @@ const char* stepName(DecodeStep step) {
       return "kNested";
     case DecodeStep::kExpandLengths:
       return "kExpandLengths";
+    case DecodeStep::kGatherRows:
+      return "kGatherRows";
     case DecodeStep::kStructNullFilter:
       return "kStructNullFilter";
     case DecodeStep::kStructNulls:
       return "kStructNulls";
+    case DecodeStep::kMapToStruct:
+      return "kMapToStruct";
+    case DecodeStep::kPadNulls:
+      return "kPadNulls";
+    case DecodeStep::kFilterMapKeys:
+      return "kFilterMapKeys";
+    case DecodeStep::kCompactMapKeys:
+      return "kCompactMapKeys";
     default:
       VELOX_FAIL(
           "DecodeStep has no compiled reader implementation: {}",
@@ -430,6 +440,11 @@ DecodeSignature decodeSignature(const GpuDecode& op) {
       break;
     case DecodeStep::kNested:
     case DecodeStep::kExpandLengths:
+    case DecodeStep::kGatherRows:
+    case DecodeStep::kMapToStruct:
+    case DecodeStep::kPadNulls:
+    case DecodeStep::kFilterMapKeys:
+    case DecodeStep::kCompactMapKeys:
     case DecodeStep::kSparseBool:
     case DecodeStep::kRleTotalLength:
     case DecodeStep::kMakeScatterIndices:
@@ -787,6 +802,16 @@ std::string DecodeSignature::call(int32_t blockSize) const {
           nullMode == NullMode::kSparseNonNull ? "true" : "false");
     case DecodeStep::kExpandLengths:
       return fmt::format("detail::expandLengths<{}>(&op);", blockSize);
+    case DecodeStep::kGatherRows:
+      return fmt::format("detail::gatherRows<{}>(&op);", blockSize);
+    case DecodeStep::kMapToStruct:
+      return fmt::format("detail::mapToStruct<{}>(&op);", blockSize);
+    case DecodeStep::kPadNulls:
+      return fmt::format("detail::padNulls<{}>(&op);", blockSize);
+    case DecodeStep::kFilterMapKeys:
+      return fmt::format("detail::filterMapKeys<{}>(&op);", blockSize);
+    case DecodeStep::kCompactMapKeys:
+      return fmt::format("detail::compactMapKeys<{}>(&op);", blockSize);
     case DecodeStep::kMainlyConstant:
       return fmt::format(
           "detail::decodeMainlyConstant<{}, {}>(op.data.mainlyConstant);",
@@ -828,8 +853,8 @@ std::string ReaderKernelKey::toString() const {
 }
 
 int32_t ReaderKernelKey::opcode(const DecodeSignature& signature) const {
-  auto it = std::lower_bound(signatures.begin(), signatures.end(), signature);
-  VELOX_CHECK(it != signatures.end() && *it == signature);
+  auto it = std::find(signatures.begin(), signatures.end(), signature);
+  VELOX_CHECK(it != signatures.end());
   return static_cast<int32_t>(it - signatures.begin());
 }
 
@@ -859,22 +884,114 @@ struct DecodeSignatureHasher {
   }
 };
 
+// The key of a set of signatures.
+struct KnownKey {
+  ReaderKernelKey key;
+  // The opcode of each signature, in the order of operator<.
+  std::vector<int32_t> opcodes;
+};
+
+struct KnownKeyHasher {
+  size_t operator()(
+      const std::pair<int32_t, std::vector<DecodeSignature>>& id) const {
+    size_t hash = id.first;
+    for (const auto& signature : id.second) {
+      hash =
+          folly::hash::hash_combine(hash, DecodeSignatureHasher{}(signature));
+    }
+    return hash;
+  }
+};
+
+std::shared_ptr<const KnownKey> makeKnownKey(
+    int32_t blockSize,
+    const std::vector<DecodeSignature>& signatures) {
+  // The key is ordered by the text of the signatures, which is the same in
+  // every process. Their ids of accessor lists depend on the order in which a
+  // process first sees them, so that ordering by the signatures themselves
+  // would give one set of signatures different keys, and recompiles.
+  std::vector<std::string> texts;
+  texts.reserve(signatures.size());
+  for (const auto& signature : signatures) {
+    texts.push_back(signature.toString());
+  }
+  std::vector<int32_t> order(signatures.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int32_t left, int32_t right) {
+    return texts[left] < texts[right];
+  });
+  auto known = std::make_shared<KnownKey>();
+  known->key.blockSize = blockSize;
+  known->opcodes.resize(order.size());
+  for (auto i = 0; i < order.size(); ++i) {
+    known->opcodes[order[i]] = i;
+    known->key.signatures.push_back(signatures[order[i]]);
+  }
+  auto text = std::make_shared<ReaderKernelText>();
+  text->key = known->key.toString();
+  text->spec = readerKernelSpec(known->key);
+  known->key.text = std::move(text);
+  return known;
+}
+
+// Returns the key of 'signatures', which are distinct and in the order of
+// operator<. Launches mostly repeat a few sets, so each is made once.
+std::shared_ptr<const KnownKey> knownKey(
+    int32_t blockSize,
+    std::vector<DecodeSignature> signatures) {
+  static folly::Synchronized<folly::F14FastMap<
+      std::pair<int32_t, std::vector<DecodeSignature>>,
+      std::shared_ptr<const KnownKey>,
+      KnownKeyHasher>>
+      keys;
+  std::pair<int32_t, std::vector<DecodeSignature>> id{
+      blockSize, std::move(signatures)};
+  {
+    auto locked = keys.rlock();
+    auto it = locked->find(id);
+    if (it != locked->end()) {
+      return it->second;
+    }
+  }
+  auto known = makeKnownKey(id.first, id.second);
+  return keys.wlock()
+      ->try_emplace(std::move(id), std::move(known))
+      .first->second;
+}
+
 } // namespace
 
 ReaderKernelKey makeReaderKernelKey(
     const std::vector<GpuDecode*>& ops,
-    int32_t blockSize) {
+    int32_t blockSize,
+    std::vector<DecodeSignature>* include) {
   ReaderKernelKey key;
   key.blockSize = blockSize;
   // There are thousands of ops and a few distinct signatures.
   folly::F14FastMap<DecodeSignature, int32_t, DecodeSignatureHasher> distinct;
+  if (include != nullptr) {
+    for (const auto& signature : *include) {
+      if (distinct.try_emplace(signature, static_cast<int32_t>(distinct.size()))
+              .second) {
+        key.signatures.push_back(signature);
+      }
+    }
+  }
   std::vector<int32_t> opDistinct;
   opDistinct.reserve(ops.size());
+  // The TBs of a column are next to each other and have the same signature.
+  DecodeSignature previous;
   for (const auto* op : ops) {
-    auto [it, isNew] = distinct.try_emplace(
-        decodeSignature(*op), static_cast<int32_t>(distinct.size()));
+    const auto signature = decodeSignature(*op);
+    if (!opDistinct.empty() && signature == previous) {
+      opDistinct.push_back(opDistinct.back());
+      continue;
+    }
+    previous = signature;
+    auto [it, isNew] =
+        distinct.try_emplace(signature, static_cast<int32_t>(distinct.size()));
     if (isNew) {
-      key.signatures.push_back(it->first);
+      key.signatures.push_back(signature);
     }
     opDistinct.push_back(it->second);
   }
@@ -887,16 +1004,22 @@ ReaderKernelKey makeReaderKernelKey(
   std::sort(order.begin(), order.end(), [&](int32_t left, int32_t right) {
     return key.signatures[left] < key.signatures[right];
   });
-  std::vector<int32_t> opcodes(order.size());
   std::vector<DecodeSignature> sorted;
   sorted.reserve(order.size());
-  for (auto i = 0; i < order.size(); ++i) {
-    opcodes[order[i]] = i;
-    sorted.push_back(key.signatures[order[i]]);
+  for (auto i : order) {
+    sorted.push_back(key.signatures[i]);
   }
-  key.signatures = std::move(sorted);
+  const auto known = knownKey(blockSize, std::move(sorted));
+  std::vector<int32_t> opcodes(order.size());
+  for (auto i = 0; i < order.size(); ++i) {
+    opcodes[order[i]] = known->opcodes[i];
+  }
+  key = known->key;
   for (auto i = 0; i < ops.size(); ++i) {
     ops[i]->opcode = opcodes[opDistinct[i]];
+  }
+  if (include != nullptr) {
+    *include = key.signatures;
   }
   return key;
 }
@@ -992,11 +1115,19 @@ KernelSpec readerKernelSpec(const ReaderKernelKey& key) {
 
 namespace {
 
+// Returns the texts of 'key', which is not from makeReaderKernelKey() if it
+// does not have them.
+std::shared_ptr<const ReaderKernelText> textOf(const ReaderKernelKey& key) {
+  if (key.text != nullptr) {
+    return key.text;
+  }
+  return std::make_shared<ReaderKernelText>(
+      ReaderKernelText{key.toString(), readerKernelSpec(key)});
+}
+
 std::unique_ptr<CompiledKernel> compileReaderKernel(
-    const ReaderKernelKey& key,
-    const std::string& keyString) {
-  return CompiledKernel::getKernel(
-      keyString, [key]() { return readerKernelSpec(key); });
+    const std::shared_ptr<const ReaderKernelText>& text) {
+  return CompiledKernel::getKernel(text->key, [text]() { return text->spec; });
 }
 
 // Returns the resources of entry 'entry' of 'kernel' and the blocks per SM of
@@ -1046,8 +1177,7 @@ void recordKernelInfo(
     ReaderKernelKey single;
     single.blockSize = key.blockSize;
     single.signatures = {signature};
-    const auto singleString = single.toString();
-    auto singleKernel = compileReaderKernel(single, singleString);
+    auto singleKernel = compileReaderKernel(textOf(single));
     text += fmt::format(
         "  op: {} {}\n",
         resourceText(*singleKernel, ReaderEntry::kPrograms, single),
@@ -1062,14 +1192,15 @@ void recordKernelInfo(
 } // namespace
 
 ReaderKernel getReaderKernel(const ReaderKernelKey& key) {
-  auto keyString = key.toString();
+  const auto text = textOf(key);
+  const auto& keyString = text->key;
   const bool isNew = requestedKeys().wlock()->insert(keyString).second;
   if (isNew && FLAGS_wave_print_reader_kernels) {
-    auto spec = readerKernelSpec(key);
+    const auto& spec = text->spec;
     std::ofstream out(spec.filePath, std::ios_base::out | std::ios_base::trunc);
     out << "// " << keyString << "\n" << spec.code;
   }
-  auto kernel = compileReaderKernel(key, keyString);
+  auto kernel = compileReaderKernel(text);
   if (isNew && FLAGS_wave_reader_kernel_info) {
     recordKernelInfo(key, keyString, *kernel);
   }

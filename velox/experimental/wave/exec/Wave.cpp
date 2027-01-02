@@ -487,9 +487,11 @@ void WaveStream::releaseTransfer(const OperandSet& operands) {
 
 std::unique_ptr<Executable> WaveStream::recycleExecutable(
     Program* program,
-    int32_t numRows) {
+    int32_t /*numRows*/,
+    int32_t loadIdx) {
   for (auto i = 0; i < executables_.size(); ++i) {
-    if (executables_[i]->programShared.get() == program) {
+    if (executables_[i]->programShared.get() == program &&
+        executables_[i]->loadIdx == loadIdx) {
       auto result = std::move(executables_[i]);
       result->stream = nullptr;
       executables_.erase(executables_.begin() + i);
@@ -1081,7 +1083,7 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   if (isRetry) {
     // The retry continues with the statuses and wraps the device left.
     VELOX_CHECK_NOT_NULL(stream);
-    VELOX_CHECK_LE(size, control.hostData->size());
+    VELOX_CHECK_LE(size, control.hostData->capacity());
     // Since the launch, the host has given the varlen headers more space and
     // cleared their outcome. These go to the device with the block.
     std::string headers(
@@ -1234,12 +1236,12 @@ void LaunchControl::allocate(
 void LaunchControl::copyToDevice(Stream* stream) {
   if (stream) {
     stream->hostToDeviceAsync(
-        deviceData->as<char>(), hostData->as<char>(), hostData->size());
+        deviceData->as<char>(), hostData->as<char>(), hostData->capacity());
     return;
   }
   Stream copyStream;
   copyStream.hostToDeviceAsync(
-      deviceData->as<char>(), hostData->as<char>(), hostData->size());
+      deviceData->as<char>(), hostData->as<char>(), hostData->capacity());
   copyStream.wait();
 }
 
@@ -1260,7 +1262,7 @@ void LaunchControl::refreshHost(
     int64_t bytes) {
   const auto offset =
       reinterpret_cast<const char*>(host) - hostData->as<char>();
-  if (offset < 0 || offset + bytes > hostData->size()) {
+  if (offset < 0 || offset + bytes > hostData->capacity()) {
     return;
   }
   stream.deviceToHostAsync(
@@ -1314,7 +1316,7 @@ void LaunchControl::copyToDevice(Stream& stream, int64_t begin, int64_t end) {
 
 void LaunchControl::copyToHost(Stream& stream) {
   stream.deviceToHostAsync(
-      hostData->as<char>(), deviceData->as<char>(), hostData->size());
+      hostData->as<char>(), deviceData->as<char>(), hostData->capacity());
   stream.wait();
 }
 

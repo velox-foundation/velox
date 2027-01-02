@@ -352,6 +352,26 @@ TEST_F(FilterProjectTest, filterProject) {
       vectors);
 }
 
+TEST_F(FilterProjectTest, renamedComputedColumn) {
+  // 's' is computed by the first project, passed through by the second,
+  // renamed by the third and used by the fourth.
+  std::vector<RowVectorPtr> vectors;
+  auto vector = std::dynamic_pointer_cast<RowVector>(
+      BatchMaker::createBatch(rowType_, 100, *pool_));
+  makeNotNull(vector, 1'000'000);
+  vectors.push_back(vector);
+  createDuckDbTable(vectors);
+
+  auto plan = PlanBuilder()
+                  .values(vectors)
+                  .project({"c0 + c1 as s", "c2"})
+                  .project({"s", "c2"})
+                  .project({"s as t", "c2"})
+                  .project({"t * 2 as u", "c2"})
+                  .planNode();
+  assertQuery(plan, "SELECT (c0 + c1) * 2, c2 FROM tmp");
+}
+
 TEST_F(FilterProjectTest, strings) {
   // Short (inline), long and multibyte strings, with nulls.
   std::vector<std::string> words = {
@@ -894,6 +914,51 @@ TEST_F(FilterProjectTest, pinnedOutputDeepNesting) {
   };
   testLevels(2);
   testLevels(8);
+}
+
+// Two filters in one kernel. The second composes its rows with those of the
+// first also if no column is first used between them, and a value computed
+// before the filters is read after them.
+TEST_F(FilterProjectTest, consecutiveFilters) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(1'000, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(1'000, [](auto row) { return row * 3; }),
+      makeBigintArrays(1'000),
+  });
+  assertSameAsCpu(
+      PlanBuilder()
+          .values({data})
+          .filter("c0 % 3 = 1")
+          .filter("c1 % 5 <> 2")
+          .project({"c0", "c1"})
+          .planNode());
+  assertSameAsCpu(
+      PlanBuilder()
+          .values({data})
+          .project({"c0", "c1", "cardinality(c2) as computed"})
+          .filter("c0 % 3 = 1")
+          .filter("c1 % 5 <> 2")
+          .project({"computed + c1"})
+          .planNode());
+}
+
+// The first filter drops no rows, so that 'c0' and the value computed after it
+// get the same selection from the second filter. The third filter applies to
+// it only once.
+TEST_F(FilterProjectTest, filterPassesAllRows) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(3'000, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(3'000, [](auto row) { return row * 3; }),
+  });
+  assertSameAsCpu(
+      PlanBuilder()
+          .values({data})
+          .filter("c0 >= 0")
+          .project({"c0", "c1 + 1 as computed"})
+          .filter("computed % 5 <> 2")
+          .filter("c0 % 3 = 1")
+          .project({"c0", "computed"})
+          .planNode());
 }
 
 // Functions registered with type variables, on nested types.

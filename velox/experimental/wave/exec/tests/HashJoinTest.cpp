@@ -444,3 +444,62 @@ TEST_F(HashJoinTest, leftRetriableFilter) {
           "ON t_k1 = u_k1 AND concat(t_s, 'x') <> 'a3x' AND u_data % 4 < 2")
       .run();
 }
+
+// A filter and expressions after a join read build side columns.
+TEST_F(HashJoinTest, filterAfterJoin) {
+  auto probe = makeRowVector(
+      {"t_k", "t_data"},
+      {makeFlatVector<int64_t>(3'000, [](auto row) { return row % 1'200; }),
+       makeFlatVector<int64_t>(3'000, [](auto row) { return row; })});
+  // Two rows per key.
+  auto build = makeRowVector(
+      {"u_k", "u_data"},
+      {makeFlatVector<int64_t>(2'000, [](auto row) { return row / 2; }),
+       makeFlatVector<int64_t>(
+           2'000,
+           [](auto row) { return row; },
+           [](auto row) { return row % 7 == 0; })});
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", {build});
+
+  auto test = [&](core::JoinType joinType,
+                  const std::string& filter,
+                  const std::string& output) {
+    SCOPED_TRACE(
+        fmt::format(
+            "{} filter: {} output: {}",
+            core::JoinTypeName::toName(joinType),
+            filter,
+            output));
+    auto planNodeIds = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan = PlanBuilder(planNodeIds, pool_.get())
+                    .values({probe})
+                    .filter("t_data % 3 = 1")
+                    .hashJoin(
+                        {"t_k"},
+                        {"u_k"},
+                        PlanBuilder(planNodeIds, pool_.get())
+                            .values({build})
+                            .planNode(),
+                        "",
+                        {"t_k", "t_data", "u_data"},
+                        joinType)
+                    .filter(filter)
+                    .project({"t_data", output + " AS result"})
+                    .planNode();
+    assertQuery(
+        plan,
+        fmt::format(
+            "SELECT t_data, {} FROM t {} JOIN u ON t_k = u_k "
+            "WHERE t_data % 3 = 1 AND {}",
+            output,
+            joinType == core::JoinType::kLeft ? "LEFT" : "",
+            filter));
+  };
+  for (auto joinType : {core::JoinType::kInner, core::JoinType::kLeft}) {
+    // The filter moves the build side column but does not read it.
+    test(joinType, "t_k % 5 <> 0", "u_data");
+    test(joinType, "t_k % 5 <> 0", "u_data + t_data");
+    test(joinType, "u_data % 5 <> 0", "u_data + 1");
+  }
+}
