@@ -93,12 +93,12 @@ FOLLY_ALWAYS_INLINE std::unique_ptr<Encoding> createEncoding(
     std::string_view data,
     const std::function<void*(uint32_t)>& stringBufferFactory,
     const Encoding::Options& options) {
-  NIMBLE_CHECK_FILE(
-      data.size() >= EncodingPrefix::kRowCountOffset,
-      "Truncated encoding prefix.");
+  auto payload = data;
+  const auto prefix =
+      EncodingPrefix::consume(payload, options.useVarintRowCount);
   // Maybe we should have a magic number of encodings too? Hrm.
-  const EncodingType encodingType = EncodingPrefix::encodingType(data);
-  const DataType dataType = EncodingPrefix::dataType(data);
+  const EncodingType encodingType = EncodingPrefix::encodingType(prefix);
+  const DataType dataType = EncodingPrefix::dataType(prefix);
 
   switch (encodingType) {
     case EncodingType::Trivial: {

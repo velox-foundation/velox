@@ -288,20 +288,105 @@ TEST(EncodingPrefixTest, readsCheckedLengthPrefixedBytes) {
   EXPECT_EQ(cursor, hugeLength);
 }
 
-TEST(EncodingPrefixTest, factoryRejectsTruncatedTypePrefix) {
+TEST(EncodingPrefixTest, factoryRejectsTruncatedPrefix) {
   auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
-  const std::string oneByte{static_cast<char>(nimble::EncodingType::Trivial)};
-
-  for (const std::string_view data :
-       {std::string_view{}, std::string_view{oneByte}}) {
-    try {
-      nimble::EncodingFactory{}.create(*pool, data, nullptr);
-      FAIL() << "Expected a truncated prefix to fail";
-    } catch (const nimble::NimbleUserError& error) {
-      EXPECT_EQ(nimble::error_code::CorruptedFile, error.errorCode());
-      EXPECT_EQ("Truncated encoding prefix.", error.errorMessage());
+  for (const bool useVarint : {false, true}) {
+    SCOPED_TRACE(useVarint);
+    nimble::Encoding::Options options;
+    options.useVarintRowCount = useVarint;
+    const nimble::EncodingFactory factory(options);
+    const auto prefix = serializePrefix(
+        nimble::EncodingType::Constant,
+        nimble::DataType::Uint8,
+        std::numeric_limits<uint32_t>::max(),
+        useVarint);
+    for (size_t size = 0; size < prefix.size(); ++size) {
+      SCOPED_TRACE(size);
+      const auto truncated = std::string_view(prefix).substr(0, size);
+      const auto message = useVarint && size >= 2
+          ? "Truncated uint32 varint."
+          : "Truncated encoding prefix.";
+      NIMBLE_ASSERT_FILE_THROW(
+          factory.create(*pool, truncated, nullptr), message);
+      NIMBLE_ASSERT_FILE_THROW(
+          nimble::EncodingFactory{}.create(*pool, truncated, nullptr, options),
+          message);
     }
   }
+}
+
+TEST(EncodingPrefixTest, factoryRejectsOverflowingRowCounts) {
+  auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  nimble::Encoding::Options options;
+  options.useVarintRowCount = true;
+  const nimble::EncodingFactory factory(options);
+  for (uint32_t lastByte = 16; lastByte <= 255; ++lastByte) {
+    SCOPED_TRACE(lastByte);
+    auto data = serializePrefix(
+        nimble::EncodingType::Constant,
+        nimble::DataType::Uint8,
+        std::numeric_limits<uint32_t>::max(),
+        true);
+    data.back() = static_cast<char>(lastByte);
+    data.push_back('\x2a');
+    NIMBLE_ASSERT_FILE_THROW(
+        factory.create(*pool, data, nullptr), "Invalid uint32 varint.");
+    NIMBLE_ASSERT_FILE_THROW(
+        nimble::EncodingFactory{}.create(*pool, data, nullptr, options),
+        "Invalid uint32 varint.");
+  }
+}
+
+TEST(EncodingPrefixTest, factoryAcceptsCompleteRowCounts) {
+  auto pool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  const auto assertDecodes =
+      [&](const std::string& data, uint32_t rowCount, bool useVarint) {
+        nimble::Encoding::Options options;
+        options.useVarintRowCount = useVarint;
+        const nimble::EncodingFactory factory(options);
+        for (const bool explicitOptions : {false, true}) {
+          SCOPED_TRACE(explicitOptions);
+          auto encoding = explicitOptions
+              ? nimble::EncodingFactory{}.create(*pool, data, nullptr, options)
+              : factory.create(*pool, data, nullptr);
+          EXPECT_EQ(encoding->rowCount(), rowCount);
+          EXPECT_EQ(encoding->dataOffset(), data.size() - 1);
+          if (rowCount > 0) {
+            uint8_t value = 0;
+            encoding->materialize(1, &value);
+            EXPECT_EQ(value, 42);
+          }
+        }
+      };
+
+  for (const bool useVarint : {false, true}) {
+    SCOPED_TRACE(useVarint);
+    for (const uint32_t rowCount :
+         {0u,
+          127u,
+          128u,
+          16'383u,
+          16'384u,
+          268'435'455u,
+          268'435'456u,
+          std::numeric_limits<uint32_t>::max()}) {
+      SCOPED_TRACE(rowCount);
+      const auto data = serializePrefix(
+                            nimble::EncodingType::Constant,
+                            nimble::DataType::Uint8,
+                            rowCount,
+                            useVarint) +
+          '\x2a';
+      assertDecodes(data, rowCount, useVarint);
+    }
+  }
+
+  auto nonMinimal = serializePrefix(
+      nimble::EncodingType::Constant, nimble::DataType::Uint8, 1, true);
+  nonMinimal.back() = '\x81';
+  nonMinimal.append("\x80\x80\x80\x00", 4);
+  nonMinimal.push_back('\x2a');
+  assertDecodes(nonMinimal, 1, true);
 }
 
 TEST(EncodingPrefixTest, factoryRejectsRemovedBitRangeSplit) {
