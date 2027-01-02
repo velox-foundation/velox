@@ -42,7 +42,8 @@ class StripedSplitReader : public WaveSplitReader {
   void setDriver(
       const DefinesMap* defines,
       const SubfieldMap* subfields,
-      std::shared_ptr<SharedScanState> sharedState) override;
+      std::shared_ptr<SharedScanState> sharedState,
+      std::shared_ptr<const DelayedLoads> loads) override;
 
   int32_t canAdvance(WaveStream& stream) override;
 
@@ -116,6 +117,8 @@ class StripedSplitReader : public WaveSplitReader {
       WaveStream& waveStream);
 
   SplitReaderParams params_;
+  // The columns that a batch reads after its first read. nullptr if none.
+  std::shared_ptr<const DelayedLoads> loads_;
   FileInfo fileInfo_;
   // The operands of the driver that reads the split.
   const DefinesMap* defines_;
