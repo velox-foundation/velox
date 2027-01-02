@@ -17,6 +17,7 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <tuple>
 
@@ -872,6 +873,31 @@ DEBUG_ONLY_TEST_F(MapWriterTest, resizeErrorHandling) {
   mapWriter.add_item() = std::make_tuple(300, 300);
   VELOX_CHECK_EQ(keysVector->size(), 4);
   VELOX_CHECK_EQ(valuesVector->size(), 4);
+}
+
+TEST_F(MapWriterTest, reserveLargeSize) {
+  // The pool cap rejects the large allocations below.
+  auto rootPool = memory::memoryManager()->addRootPool("", 1 << 20);
+  auto leafPool = rootPool->addLeafChild("");
+  auto result = BaseVector::create(MAP(BIGINT(), BIGINT()), 1, leafPool.get());
+  exec::VectorWriter<Map<int64_t, int64_t>> vectorWriter;
+  vectorWriter.init(*result->as<MapVector>());
+  vectorWriter.setOffset(0);
+  auto& mapWriter = vectorWriter.current();
+
+  // More than 2^30 entries reserve the maximum vector size.
+  VELOX_ASSERT_THROW(
+      mapWriter.reserve((1 << 30) + 1), "Exceeded memory pool capacity");
+
+  // A total above the maximum vector size fails instead of wrapping around.
+  mapWriter.add_item() = std::make_tuple(1, 1);
+  vectorWriter.commit(true);
+  VELOX_ASSERT_THROW(
+      mapWriter.reserve(std::numeric_limits<vector_size_t>::max()),
+      "Total number of map entries exceeds the maximum vector size");
+  VELOX_ASSERT_THROW(
+      mapWriter.resize(int64_t{std::numeric_limits<vector_size_t>::max()} + 1),
+      "Total number of map entries exceeds the maximum vector size");
 }
 
 } // namespace

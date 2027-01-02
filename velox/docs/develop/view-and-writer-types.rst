@@ -253,9 +253,9 @@ minimizes data copying by writing directly to Velox vectors.
 
 - out_type<V>& **add_item** () : add non-null item and return the writer of the added value.
 - **add_null** (): add null item.
-- **reserve** (vector_size_t size): make sure space for `size` items is allocated in the underlying vector.
+- **reserve** (int64_t size): make sure space for `size` items is allocated in the underlying vector.
 - vector_size_t **size** (): return the length of the array.
-- **resize** (vector_size_t size): change the size of the array reserving space for the new elements if needed.
+- **resize** (int64_t size): change the size of the array reserving space for the new elements if needed.
 
 - void **add_items** (const T& data): append data from any container with std::vector-like interface.
 - void **copy_from** (const T& data): assign data to match that of any container with std::vector-like interface.
@@ -275,7 +275,7 @@ When V is primitive, the following functions are available, making the writer us
 
 **MapWriter<K, V>**
 
-- **reserve** (vector_size_t size): make sure space for `size` entries is allocated in the underlying vector.
+- **reserve** (int64_t size): make sure space for `size` entries is allocated in the underlying vector.
 - std::tuple<out_type<K>&, out_type<V>&> **add_item()** : add non-null item and return the writers of key and value as tuple.
 - out_type<K>& **add_null()** : add null item and return the key writer.
 - vector_size_t **size** (): return the length of the map.
@@ -286,7 +286,7 @@ When V is primitive, the following functions are available, making the writer us
 
 When K and V are primitives, the following functions are available, making the writer usable as std::vector<std::tuple<K, V>>.
 
-- **resize** (vector_size_t size): change the size.
+- **resize** (int64_t size): change the size.
 - **emplace** (K, std::optional<V>): add element to the map.
 - std::tuple<K&, PrimitiveWriter<V>> **operator[]** (vector_size_t index): returns pair of writers for element at index. Key writer is assignable to K. while value writer is assignable to std::optional<V>.
 
