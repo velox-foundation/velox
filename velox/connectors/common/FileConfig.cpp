@@ -61,6 +61,7 @@ const std::vector<config::ConfigProperty>& FileConfig::registeredProperties() {
     VELOX_FILE_CONFIG_REGISTER(kNimbleFsstDecodeRepeatedPayloadsSession);
     VELOX_FILE_CONFIG_REGISTER(kNimblePreserveDictionaryEncodingSession);
     VELOX_FILE_CONFIG_REGISTER(kNimbleDictionaryAwareReadsSession);
+    VELOX_FILE_CONFIG_REGISTER(kNimbleScanFastPathSession);
     VELOX_FILE_CONFIG_REGISTER(kNimbleLazyColumnIoSession);
     VELOX_FILE_CONFIG_REGISTER(kFileColumnNamesReadAsLowerCaseSession);
     VELOX_FILE_CONFIG_REGISTER(kIgnoreMissingFilesSession);
