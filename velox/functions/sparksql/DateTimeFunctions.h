@@ -624,19 +624,24 @@ struct DateTruncFunction {
       return false;
     }
     const auto unit = unitOption.value();
-    // For variable time zones, historical offsets may not be whole minutes
-    // (e.g. Asia/Shanghai before 1901), and offset transitions (e.g. DST or
-    // LMT) may lie between the instant and its floored local minute. Spark
-    // truncates in session time zone with fallback to ZonedDateTime.truncatedTo
-    // when candidate offset differs. UTC and fixed-offset zones (which are
-    // whole minutes in Velox) can safely truncate UTC directly.
-    if (unit == DateTimeUnit::kMinute && isVariableTimeZone_) {
+    // For variable time zones, offset transitions (DST or LMT) may lie between
+    // the instant and its floored local minute, hour, or day, and historical
+    // offsets may not be whole minutes (e.g., Asia/Shanghai before 1901).
+    // Truncate in the session time zone and fall back to gap-corrected local
+    // conversion when the candidate's offset differs, matching Spark's
+    // ZonedDateTime.truncatedTo semantics. UTC and fixed-offset zones (always
+    // whole minutes in Velox) have invariant offsets and can use
+    // truncateTimestamp directly.
+    if (isVariableTimeZone_ &&
+        (unit == DateTimeUnit::kMinute || unit == DateTimeUnit::kHour ||
+         unit == DateTimeUnit::kDay)) {
       const int64_t localSeconds = getSeconds(timestamp, timeZone_);
       const int64_t truncatedLocal =
           truncateEpochTime({localSeconds, 0}, unit).seconds;
       const int64_t secondsDelta = localSeconds - truncatedLocal;
       result = Timestamp(timestamp.getSeconds() - secondsDelta, 0);
-      if (getSeconds(result, timeZone_) != truncatedLocal) {
+      if (secondsDelta != 0 &&
+          getSeconds(result, timeZone_) != truncatedLocal) {
         result = Timestamp(truncatedLocal, 0);
         toGMTWithGapCorrection(result, *timeZone_);
       }

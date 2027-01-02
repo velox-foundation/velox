@@ -1851,6 +1851,79 @@ TEST_F(DateTimeFunctionsTest, dateTrunc) {
       dateTrunc("minute", Timestamp(1'730'624'430, 0)));
 
   {
+    SCOPED_TRACE("DST offset transitions for hour and day");
+    // America/Los_Angeles fall-back overlap on 2024-11-03 (01:00 occurs twice):
+    // hour keeps each instant's offset; day crosses back to 00:00 PDT.
+    EXPECT_EQ(
+        Timestamp(1'730'620'800, 0),
+        dateTrunc("hour", Timestamp(1'730'622'600, 0)));
+    EXPECT_EQ(
+        Timestamp(1'730'624'400, 0),
+        dateTrunc("hour", Timestamp(1'730'626'200, 0)));
+    EXPECT_EQ(
+        Timestamp(1'730'624'400, 0),
+        dateTrunc("hour", Timestamp(1'730'624'400, 123'456'789)));
+    EXPECT_EQ(
+        Timestamp(1'730'617'200, 0),
+        dateTrunc("day", Timestamp(1'730'626'200, 0)));
+    // Spring-forward on 2024-03-10 (02:00 PST -> 03:00 PDT): 03:30 PDT
+    // truncates to 00:00 PST.
+    EXPECT_EQ(
+        Timestamp(1'710'057'600, 0),
+        dateTrunc("day", Timestamp(1'710'066'600, 0)));
+
+    // America/Sao_Paulo sprang forward at midnight on 2018-11-04
+    // (-03:00 -> -02:00). Local [00:00, 01:00) does not exist, so day
+    // truncation shifts nonexistent 00:00 forward to 01:00 -02:00.
+    setQueryTimeZone("America/Sao_Paulo");
+    EXPECT_EQ(
+        Timestamp(1'541'300'400, 0),
+        dateTrunc("day", Timestamp(1'541'340'000, 123'456'789)));
+
+    // America/Havana fell back at midnight on 2020-11-01 (-04:00 -> -05:00).
+    // Local 00:00 occurs twice; day truncation preserves the instant's offset.
+    setQueryTimeZone("America/Havana");
+    EXPECT_EQ(
+        Timestamp(1'604'203'200, 0),
+        dateTrunc("day", Timestamp(1'604'205'000, 0)));
+    EXPECT_EQ(
+        Timestamp(1'604'206'800, 0),
+        dateTrunc("day", Timestamp(1'604'212'200, 0)));
+
+    // Australia/Lord_Howe uses a 30-minute DST shift, placing both gaps and
+    // overlaps inside an hour.
+    setQueryTimeZone("Australia/Lord_Howe");
+    // 2024-10-06 spring-forward: 02:00 +10:30 -> 02:30 +11:00.
+    // 02:45 +11:00 floors to nonexistent 02:00, adjusted to 02:30 +11:00.
+    EXPECT_EQ(
+        Timestamp(1'728'142'200, 0),
+        dateTrunc("hour", Timestamp(1'728'143'100, 0)));
+    // 2024-04-07 fall-back: 02:00 +11:00 -> 01:30 +10:30.
+    // The second 01:45 (+10:30) crosses back to unique 01:00 +11:00.
+    EXPECT_EQ(
+        Timestamp(1'712'412'000, 0),
+        dateTrunc("hour", Timestamp(1'712'416'500, 0)));
+
+    // America/St_Johns sprang forward on 2010-03-14 at 00:01 -03:30 ->
+    // 01:01 -02:30. For 01:30 -02:30, floored 01:00 falls inside the 1-hour
+    // gap and shifts forward to 02:00 -02:30.
+    setQueryTimeZone("America/St_Johns");
+    EXPECT_EQ(
+        Timestamp(1'268'541'000, 0),
+        dateTrunc("hour", Timestamp(1'268'539'200, 0)));
+
+    // Fixed-offset session time zone takes the direct truncation path.
+    setQueryTimeZone("+05:30");
+    const Timestamp fixedOffsetTimestamp(1'705'291'937, 123'456'000);
+    EXPECT_EQ(
+        Timestamp(1'705'291'920, 0), dateTrunc("minute", fixedOffsetTimestamp));
+    EXPECT_EQ(
+        Timestamp(1'705'289'400, 0), dateTrunc("hour", fixedOffsetTimestamp));
+    EXPECT_EQ(
+        Timestamp(1'705'257'000, 0), dateTrunc("day", fixedOffsetTimestamp));
+  }
+
+  {
     SCOPED_TRACE(
         "Historical non-whole-minute timezone offsets and transitions");
     setQueryTimeZone("Asia/Shanghai");
@@ -1863,10 +1936,14 @@ TEST_F(DateTimeFunctionsTest, dateTrunc) {
 
     // Asia/Shanghai, Timestamp(-2'177'481'930, 0), which is local
     // 1900-12-31 23:54:30 at +08:00, 13 s after the 1901 LMT transition.
-    // Spark returns -2177482303 (local 23:54:00 at +08:05:43).
+    // Spark returns -2177482303 for minute (local 23:54:00 at +08:05:43) and
+    // -2177485543 for hour (local 23:00:00 at +08:05:43).
     EXPECT_EQ(
         Timestamp(-2'177'482'303, 0),
         dateTrunc("minute", Timestamp(-2'177'481'930, 0)));
+    EXPECT_EQ(
+        Timestamp(-2'177'485'543, 0),
+        dateTrunc("hour", Timestamp(-2'177'481'930, 0)));
 
     // Timestamp(-9'223'372'036'843, 0) in Asia/Shanghai (+08:05:43) is
     // -9'223'372'007'700 local seconds, an exact multiple of 60, so minute
