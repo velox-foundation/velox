@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/core/QueryConfig.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveRegistry.h"
 
@@ -38,6 +39,9 @@ constexpr int32_t kNullMapKeyMessage = kMapErrorBase + 2;
 constexpr int32_t kDuplicateMapKeyMessage = kMapErrorBase + 3;
 constexpr int32_t kFindFirstNullMatch = 14;
 constexpr int32_t kReduceArrayTooLarge = 15;
+constexpr int32_t kNegativeRepeatCount = 16;
+constexpr int32_t kRepeatCountTooLarge = 17;
+constexpr int32_t kMaxArrayConstructorArgs = 16;
 // Velox's default of expression.max_array_size_in_reduce.
 constexpr int32_t kMaxArraySizeInReduce = 100'000;
 
@@ -516,6 +520,68 @@ void registerAllocatingMaps() {
   }
 }
 
+int32_t maxRepeatCount() {
+  return core::QueryConfig(std::unordered_map<std::string, std::string>{})
+      .maxElementsSizeInRepeatAndSequence();
+}
+
+// repeat(x, n) and array_constructor(x1, ...) of fixed width elements. A null
+// argument is a null element. A null count makes a null array.
+void registerArrayConstructors() {
+  for (const auto& element : elementTypes()) {
+    if (!element->isFixedWidth()) {
+      continue;
+    }
+    auto repeat = allocating(8);
+    repeat.maySetStatus = true;
+    repeat.maySetShared = true;
+    repeat.nullableArguments = {0};
+    add("repeat",
+        {element, INTEGER()},
+        repeat,
+        fmt::format(
+            "$R$ repeat(VarlenContext& context, " STATUS_ARGS
+            ", $1$ x, bool isNull, $2$ n) {{\n"
+            "  $R$ result{{nullptr, 0, 0}};\n"
+            "  if (n < 0 || n > {}) {{\n"
+            "    setError(shared, laneStatus, errorSink, n < 0 ? {} : {});\n"
+            "    return result;\n"
+            "  }}\n"
+            "  arrayRepeat(ThreadGroup(), context, x, isNull, n, result);\n"
+            "  return result;\n"
+            "}}",
+            maxRepeatCount(),
+            kNegativeRepeatCount,
+            kRepeatCountTooLarge));
+    for (auto numArgs = 1; numArgs <= kMaxArrayConstructorArgs; ++numArgs) {
+      auto metadata = allocating(numArgs);
+      std::string params;
+      std::string stores;
+      for (auto i = 1; i <= numArgs; ++i) {
+        params += fmt::format(", ${}$ x{}, bool null{}", i, i, i);
+        stores += fmt::format(
+            "  storeElement(result, {}, x{}, null{});\n", i - 1, i, i);
+        metadata.nullableArguments.push_back(i - 1);
+      }
+      add("array_constructor",
+          std::vector<TypePtr>(numArgs, element),
+          metadata,
+          fmt::format(
+              "$R$ array_constructor(VarlenContext& context{}) {{\n"
+              "  $R$ result{{nullptr, 0, 0}};\n"
+              "  if (!allocateArrayGroup(ThreadGroup(), context, {}, result)) {{\n"
+              "    return result;\n"
+              "  }}\n"
+              "{}"
+              "  return result;\n"
+              "}}",
+              params,
+              numArgs,
+              stores));
+    }
+  }
+}
+
 // Functions that allocate their results.
 void registerAllocating() {
   for (auto numArgs = 2; numArgs <= kMaxConcatArgs; ++numArgs) {
@@ -602,6 +668,7 @@ void registerAllocating() {
       "  arrayReverse(ThreadGroup(), context, a, result);\n"
       "  return result;\n"
       "}");
+  registerArrayConstructors();
   registerAllocatingMaps();
   auto combinations = givesUp(
       allocating(16),
@@ -968,6 +1035,14 @@ void registerVarlenFunctions() {
       kDuplicateMapKeyMessage, "Duplicate map keys are not allowed");
   waveRegistry().registerMessage(
       kFindFirstNullMatch, "find_first found NULL as the first match");
+  waveRegistry().registerMessage(
+      kNegativeRepeatCount,
+      "Count argument of repeat function must be greater than or equal to 0");
+  waveRegistry().registerMessage(
+      kRepeatCountTooLarge,
+      fmt::format(
+          "Count argument of repeat function must be less than or equal to {}",
+          maxRepeatCount()));
   waveRegistry().registerMessage(
       kReduceArrayTooLarge,
       fmt::format(

@@ -53,6 +53,14 @@ struct NimbleStream {
   /// in 'extra' relative to the whole stream, and a chunk per root. Throws
   /// like parse() if an encoding has no GPU implementation where it is.
   static void finishDeviceTree(bool isNulls, EncodedStream& stream);
+
+  /// Parses one stream of a Nimble serializer batch into 'result': a single
+  /// encoding with varint row counts in its prefixes and no chunk header. The
+  /// result has one chunk.
+  static void parseSerialized(
+      std::string_view data,
+      memory::MemoryPool* pool,
+      EncodedStream& result);
 };
 
 } // namespace facebook::velox::wave

@@ -18,13 +18,28 @@
 
 namespace facebook::velox::wave {
 
+/// A read of delayed columns of the scan of the pipeline.
+struct ScheduledLoad {
+  /// The load runs before this level, after the last one if this is the number
+  /// of levels.
+  int32_t levelIdx;
+  /// Index in DelayedLoads::columns.
+  int32_t loadIdx;
+  /// See DelayedLoad.
+  OperandId rowNumbers;
+  OperandId filterIndices;
+};
+
 class Project : public WaveOperator {
  public:
   Project(
       CompileState& state,
       RowTypePtr outputType,
-      std::vector<std::vector<ProgramPtr>> levels)
-      : WaveOperator(state, outputType, ""), levels_(std::move(levels)) {}
+      std::vector<std::vector<ProgramPtr>> levels,
+      std::vector<ScheduledLoad> loads)
+      : WaveOperator(state, outputType, ""),
+        levels_(std::move(levels)),
+        loads_(std::move(loads)) {}
 
   bool isStreaming() const override {
     if (!levels_.empty() && levels_[0].size() == 1 &&
@@ -85,7 +100,11 @@ class Project : public WaveOperator {
     int32_t instructionIdx;
   };
 
+  // Runs the loads that come before level 'levelIdx'.
+  void scheduleLoads(WaveStream& stream, int32_t levelIdx);
+
   std::vector<std::vector<ProgramPtr>> levels_;
+  std::vector<ScheduledLoad> loads_;
   OperandSet computedSet_;
 };
 

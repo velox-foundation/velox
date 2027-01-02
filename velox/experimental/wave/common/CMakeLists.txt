@@ -19,6 +19,7 @@ add_library(
   Compile.cu
   Cuda.cu
   Exception.cpp
+  Gather.cu
   KernelCache.cpp
   KernelFsCache.cpp
   Type.cpp

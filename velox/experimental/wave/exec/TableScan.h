@@ -33,11 +33,13 @@ class TableScan : public WaveSourceOperator {
       CompileState& state,
       int32_t operatorId,
       const core::TableScanNode& tableScanNode,
-      DefinesMap defines)
+      DefinesMap defines,
+      std::shared_ptr<const DelayedLoads> loads)
       : WaveSourceOperator(
             state,
             tableScanNode.outputType(),
             tableScanNode.id()),
+        loads_(std::move(loads)),
         tableHandle_(tableScanNode.tableHandle()),
         columnHandles_(tableScanNode.assignments()),
         driverCtx_(state.driver().driverCtx()),
@@ -57,6 +59,16 @@ class TableScan : public WaveSourceOperator {
         connector::ConnectorRegistry::tryGet(tableHandle_->connectorId());
     sharedState_ =
         SharedScanState::get(driverCtx_->task->taskId(), planNodeId_);
+    for (const auto& [name, handle] : columnHandles_) {
+      const auto transform = columnTransform(*handle);
+      VELOX_CHECK(
+          transform.has_value(),
+          "Unknown post processor of a scan column in Wave: {}",
+          name);
+      if (transform == ColumnTransform::kPadNullsToDefault) {
+        padNullColumns_.insert(handle->name());
+      }
+    }
   }
 
   std::vector<AdvanceResult> canAdvance(WaveStream& stream) override;
@@ -110,6 +122,8 @@ class TableScan : public WaveSourceOperator {
   // Process-wide IO wait time.
   static std::atomic<uint64_t> ioWaitNanos_;
 
+  // Columns read after later filters. nullptr if none.
+  const std::shared_ptr<const DelayedLoads> loads_;
   const connector::ConnectorTableHandlePtr tableHandle_;
   const connector::ColumnHandleMap columnHandles_;
   exec::DriverCtx* const driverCtx_;
@@ -127,6 +141,9 @@ class TableScan : public WaveSourceOperator {
 
   // Shared with the TableScans of the other drivers of the scan.
   std::shared_ptr<SharedScanState> sharedState_;
+
+  // The columns with ColumnTransform::kPadNullsToDefault, by file column name.
+  folly::F14FastSet<std::string> padNullColumns_;
 
   int32_t maxPreloadedSplits_{0};
 

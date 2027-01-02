@@ -487,9 +487,11 @@ void WaveStream::releaseTransfer(const OperandSet& operands) {
 
 std::unique_ptr<Executable> WaveStream::recycleExecutable(
     Program* program,
-    int32_t numRows) {
+    int32_t /*numRows*/,
+    int32_t loadIdx) {
   for (auto i = 0; i < executables_.size(); ++i) {
-    if (executables_[i]->programShared.get() == program) {
+    if (executables_[i]->programShared.get() == program &&
+        executables_[i]->loadIdx == loadIdx) {
       auto result = std::move(executables_[i]);
       result->stream = nullptr;
       executables_.erase(executables_.begin() + i);
@@ -639,6 +641,12 @@ void WaveStream::ensureVector(
     vector = std::make_unique<WaveVector>(op.type, arena());
   }
   VELOX_CHECK_NOT_NULL(vector);
+  if (vector->isExternal()) {
+    // Memory 'this' does not own, e.g. an input of Velox operators taken in
+    // place. Resizing would replace it.
+    VELOX_CHECK_GE(vector->size(), numRows < 0 ? numRows_ : numRows);
+    return;
+  }
   bool nullable = isNullable(op);
   vector->resize(numRows < 0 ? numRows_ : numRows, nullable);
   if ((!op.inputs.empty() || op.childOverrides) &&
@@ -1081,7 +1089,7 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   if (isRetry) {
     // The retry continues with the statuses and wraps the device left.
     VELOX_CHECK_NOT_NULL(stream);
-    VELOX_CHECK_LE(size, control.hostData->size());
+    VELOX_CHECK_LE(size, control.hostData->capacity());
     // Since the launch, the host has given the varlen headers more space and
     // cleared their outcome. These go to the device with the block.
     std::string headers(
@@ -1234,12 +1242,12 @@ void LaunchControl::allocate(
 void LaunchControl::copyToDevice(Stream* stream) {
   if (stream) {
     stream->hostToDeviceAsync(
-        deviceData->as<char>(), hostData->as<char>(), hostData->size());
+        deviceData->as<char>(), hostData->as<char>(), hostData->capacity());
     return;
   }
   Stream copyStream;
   copyStream.hostToDeviceAsync(
-      deviceData->as<char>(), hostData->as<char>(), hostData->size());
+      deviceData->as<char>(), hostData->as<char>(), hostData->capacity());
   copyStream.wait();
 }
 
@@ -1260,7 +1268,7 @@ void LaunchControl::refreshHost(
     int64_t bytes) {
   const auto offset =
       reinterpret_cast<const char*>(host) - hostData->as<char>();
-  if (offset < 0 || offset + bytes > hostData->size()) {
+  if (offset < 0 || offset + bytes > hostData->capacity()) {
     return;
   }
   stream.deviceToHostAsync(
@@ -1314,7 +1322,7 @@ void LaunchControl::copyToDevice(Stream& stream, int64_t begin, int64_t end) {
 
 void LaunchControl::copyToHost(Stream& stream) {
   stream.deviceToHostAsync(
-      hostData->as<char>(), deviceData->as<char>(), hostData->size());
+      hostData->as<char>(), deviceData->as<char>(), hostData->capacity());
   stream.wait();
 }
 
@@ -1432,6 +1440,126 @@ WaveDeviceResult WaveStream::getDeviceOutput(
         exe->operands[exe->firstOutputOperandIdx + ordinal].indices);
   }
   return result;
+}
+
+WaveStream::TakenOutput WaveStream::takeOutput(
+    int32_t operatorId,
+    OperandId id) {
+  checkExecutables();
+  auto it = launchControl_.find(operatorId);
+  VELOX_CHECK(it != launchControl_.end());
+  auto* control = it->second[0].get();
+  const auto numBlocks = bits::roundUp(numRows_, kBlockSize) / kBlockSize;
+  auto* exe = operandExecutable(id);
+  VELOX_CHECK_NOT_NULL(exe);
+  exe->stream->wait();
+  const auto ordinal = exe->outputOperands.ordinal(id);
+  if (!exe->output[ordinal]) {
+    const OperandId ids[] = {id};
+    exe->ensureLazyArrived(folly::Range<const OperandId*>(ids, 1));
+    exe->stream->wait();
+  }
+  VELOX_CHECK_NOT_NULL(exe->output[ordinal]);
+  const auto status = copyToHost(control->params.status, numBlocks);
+  const Operand& operand = exe->operands[exe->firstOutputOperandIdx + ordinal];
+  std::vector<int32_t*> blockIndices;
+  if (operand.indices) {
+    blockIndices = copyToHost(operand.indices, numBlocks);
+  }
+  TakenOutput result;
+  bool identity = true;
+  for (auto block = 0; block < numBlocks; ++block) {
+    const auto* indices = blockIndices.empty() ? nullptr : blockIndices[block];
+    for (auto i = 0; i < status[block].numRows; ++i) {
+      const int32_t row =
+          indices != nullptr ? indices[i] : block * kBlockSize + i;
+      identity = identity && row == result.rows.size();
+      result.rows.push_back(row);
+    }
+  }
+  result.numRows = static_cast<int32_t>(result.rows.size());
+  if (identity) {
+    result.rows.clear();
+  }
+  result.owner =
+      std::make_shared<WaveVectorPtr>(std::move(exe->output[ordinal]));
+  result.vector =
+      std::shared_ptr<WaveVector>(result.owner, result.owner->get());
+  return result;
+}
+
+void WaveStream::copyStrings(std::vector<TakenOutput>& outputs) {
+  auto stream = streamFromReserve();
+  // Each vector keeps all copies: two columns can have the same elements.
+  std::vector<WaveBufferPtr> strings;
+  std::vector<WaveBufferPtr> rowBuffers;
+  for (auto& output : outputs) {
+    int32_t* rows = nullptr;
+    if (!output.rows.empty()) {
+      rowBuffers.push_back(deviceArena_.allocate<int32_t>(output.rows.size()));
+      rows = rowBuffers.back()->as<int32_t>();
+      stream->hostToDeviceAsync(
+          rows, output.rows.data(), output.rows.size() * sizeof(int32_t));
+    }
+    auto copies = output.vector->copyStrings(rows, output.numRows, *stream);
+    strings.insert(strings.end(), copies.begin(), copies.end());
+  }
+  // The transfers read 'outputs' and write 'rowBuffers'.
+  stream->wait();
+  releaseStream(std::move(stream));
+  for (auto& output : outputs) {
+    for (const auto& buffer : strings) {
+      output.vector->addStringBuffer(buffer);
+    }
+  }
+}
+
+int32_t WaveStream::returnOutputs(
+    folly::Range<const OperandId*> operands,
+    std::vector<TakenOutput> outputs) {
+  VELOX_CHECK_EQ(operands.size(), outputs.size());
+  // Only the owners and references from elsewhere are left.
+  for (auto& output : outputs) {
+    output.vector.reset();
+  }
+  int32_t numReturned = 0;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    auto owner = std::move(outputs[i].owner);
+    // An operand that is taken twice has two references to its owner. The last
+    // one gives the vector back.
+    if (owner == nullptr || owner.use_count() > 1 || *owner == nullptr ||
+        (*owner)->isExternal()) {
+      continue;
+    }
+    auto* exe = operandExecutable(operands[i]);
+    // A transfer makes new vectors for each batch.
+    if (exe == nullptr || exe->isTransfer) {
+      continue;
+    }
+    auto& output = exe->output[exe->outputOperands.ordinal(operands[i])];
+    if (output != nullptr) {
+      continue;
+    }
+    (*owner)->prepareForReuse();
+    output = std::move(*owner);
+    ++numReturned;
+  }
+  return numReturned;
+}
+
+void WaveStream::detachOutputs(folly::Range<const OperandId*> operands) {
+  for (const auto id : operands) {
+    if (auto* exe = operandExecutable(id)) {
+      exe->output[exe->outputOperands.ordinal(id)].reset();
+    }
+  }
+}
+
+void WaveStream::releaseInputs() {
+  // The delayed loads of a scan come after it and release the stripe first.
+  for (auto it = executables_.rbegin(); it != executables_.rend(); ++it) {
+    (*it)->releaseInputs();
+  }
 }
 
 void AggregateOperatorState::allocateHeader(int32_t size) {

@@ -17,6 +17,7 @@ add_library(
   ExprKernel.cu
   Instruction.cpp
   OperandSet.cpp
+  DelayedLoad.cpp
   Vectors.cpp
   Wave.cpp
 )
@@ -56,6 +57,7 @@ add_library(
   WaveGen.cpp
   WaveOperator.cpp
   Values.cpp
+  WaveCarry.cpp
   WaveDriver.cpp
   Project.cpp
   TableScan.cpp
