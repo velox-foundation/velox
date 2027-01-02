@@ -770,20 +770,71 @@ void ReadStream::launch(
       });
 }
 
-std::unique_ptr<WaveVector> ReadStream::makeNestedVector(
+void ReadStream::LevelBuffer::reserve(int64_t bytes) {
+  constexpr int64_t kMaxSharedBytes = 8 << 20;
+  VELOX_CHECK_LE(bytes, remaining);
+  if (bytes > 0 && (buffer == nullptr || offset + bytes > buffer->capacity())) {
+    buffer = arena.allocateBytes(
+        std::max(bytes, std::min(remaining, kMaxSharedBytes)));
+    offset = 0;
+  }
+  remaining -= bytes;
+}
+
+int64_t ReadStream::nestedVectorBytes(
     const ColumnReader& reader,
     int32_t numRows) {
+  // resize() rounds the rows to blocks, which also aligns the next vector.
+  int64_t bytes = WaveVector::backingSize(
+      reader.requestedType(),
+      bits::roundUp(numRows, kBlockSize),
+      formatData(reader)->hasNulls());
+  if (!reader.isRepeated()) {
+    for (auto* child : reader.children()) {
+      bytes += nestedVectorBytes(*child, numRows);
+    }
+  }
+  return bytes;
+}
+
+std::unique_ptr<WaveVector> ReadStream::makeNestedVector(
+    const ColumnReader& reader,
+    int32_t numRows,
+    LevelBuffer& backing) {
+  const bool hasNulls = formatData(reader)->hasNulls();
+  backing.reserve(
+      WaveVector::backingSize(
+          reader.requestedType(),
+          bits::roundUp(numRows, kBlockSize),
+          hasNulls));
   auto vector =
       std::make_unique<WaveVector>(reader.requestedType(), waveStream->arena());
-  vector->resize(numRows, formatData(reader)->hasNulls());
+  vector->resize(numRows, hasNulls, &backing.buffer, &backing.offset);
   if (!reader.isRepeated() && !reader.children().empty()) {
     std::vector<std::unique_ptr<WaveVector>> children;
     for (auto* child : reader.children()) {
-      children.push_back(makeNestedVector(*child, numRows));
+      children.push_back(makeNestedVector(*child, numRows, backing));
     }
     vector->setChildren(std::move(children));
   }
   return vector;
+}
+
+int32_t* ReadStream::allocateElementRows(
+    int32_t numRows,
+    LevelBuffer& backing) {
+  if (numRows == 0) {
+    return nullptr;
+  }
+  const auto bytes = numRows * static_cast<int64_t>(sizeof(int32_t));
+  backing.reserve(bytes);
+  if (backing.offset == 0) {
+    nestedBuffers_.push_back(backing.buffer);
+  }
+  auto* rows =
+      reinterpret_cast<int32_t*>(backing.buffer->as<char>() + backing.offset);
+  backing.offset += bytes;
+  return rows;
 }
 
 void ReadStream::addNestedOps(NestedOp op, std::vector<NestedOp>& arrays) {
@@ -853,6 +904,23 @@ void ReadStream::launchNested(Stream* stream) {
   newStaging();
 }
 
+int32_t ReadStream::countElements(const NestedOp& array) {
+  const int32_t numBlocks =
+      bits::divRoundUp(array.numRows, FLAGS_wave_reader_rows_per_tb);
+  int64_t numElements = 0;
+  for (auto block = 0; block < numBlocks; ++block) {
+    // Element counts come from device. Bad counts must not make huge
+    // allocations.
+    VELOX_CHECK_GE(array.totals[block], 0, "Negative array element count");
+    numElements += array.totals[block];
+    VELOX_CHECK_LE(
+        numElements,
+        FLAGS_wave_max_nested_elements,
+        "Too many array elements in a batch");
+  }
+  return static_cast<int32_t>(numElements);
+}
+
 void ReadStream::readNested(Stream* stream) {
   std::vector<NestedOp> arrays;
   for (auto& op : ops_) {
@@ -883,12 +951,27 @@ void ReadStream::readNested(Stream* stream) {
     stream->wait();
     waveStream->setState(WaveStream::State::kHost);
     programs_.clear();
+    // The arrays of the level share buffers for the element rows and for the
+    // vectors.
+    int64_t numLevelRows = 0;
+    int64_t vectorBytes = 0;
+    for (const auto& array : arrays) {
+      const auto numElements = countElements(array);
+      numLevelRows += numElements;
+      for (auto* child : array.reader->children()) {
+        vectorBytes += nestedVectorBytes(*child, numElements);
+      }
+    }
+    LevelBuffer levelRows{
+        waveStream->deviceArena(),
+        numLevelRows * static_cast<int64_t>(sizeof(int32_t))};
+    LevelBuffer vectors{waveStream->arena(), vectorBytes};
     std::vector<NestedOp> elements;
     for (auto& array : arrays) {
       const int32_t numBlocks = bits::divRoundUp(array.numRows, rowsPerBlock);
       const auto* totals = array.totals;
+      auto* rows = allocateElementRows(countElements(array), levelRows);
       int32_t numElements = 0;
-      std::vector<GpuDecode*> steps;
       for (auto block = 0; block < numBlocks; ++block) {
         auto step = std::make_unique<GpuDecode>();
         step->step = DecodeStep::kExpandLengths;
@@ -897,41 +980,28 @@ void ReadStream::readNested(Stream* stream) {
         expand.offsets = array.vector->offsets() + block * rowsPerBlock;
         expand.sizes = array.vector->sizes() + block * rowsPerBlock;
         expand.base = numElements;
+        expand.rows = rows;
         expand.numRows =
             std::min(rowsPerBlock, array.numRows - block * rowsPerBlock);
-        // Element counts come from device. Bad counts must not make huge
-        // allocations.
-        VELOX_CHECK_GE(totals[block], 0, "Negative array element count");
-        VELOX_CHECK_LE(
-            static_cast<int64_t>(numElements) + totals[block],
-            FLAGS_wave_max_nested_elements,
-            "Too many array elements in a batch");
         numElements += totals[block];
-        steps.push_back(step.get());
         programs_.programs.emplace_back();
         programs_.programs.back().push_back(std::move(step));
       }
       VLOG(1) << "Nested level " << depth << ": " << numBlocks << " TBs, "
               << numElements << " elements";
-      auto rows = waveStream->deviceArena().allocate<int32_t>(
-          std::max<int32_t>(numElements, 1));
-      for (auto* step : steps) {
-        step->data.expandLengths.rows = rows->as<int32_t>();
-      }
       std::vector<std::unique_ptr<WaveVector>> children;
       for (auto* child : array.reader->children()) {
-        children.push_back(makeNestedVector(*child, numElements));
+        children.push_back(makeNestedVector(*child, numElements, vectors));
       }
       array.vector->setChildren(std::move(children));
       for (auto i = 0; i < array.reader->children().size(); ++i) {
         NestedOp element;
         element.reader = array.reader->children()[i];
         element.numRows = numElements;
-        element.elementRows = rows->as<int32_t>();
+        element.elementRows = rows;
         element.vector = &array.vector->childAt(i);
         elements.push_back(std::move(element));
       }
-      nestedBuffers_.push_back(std::move(rows));
     }
     if (!programs_.programs.empty()) {
       launchNested(stream);

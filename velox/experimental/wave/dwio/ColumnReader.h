@@ -370,15 +370,41 @@ class ReadStream : public Executable {
   // filled the operands. Expressions that read elements need them.
   void refreshNestedOperands(Stream& stream);
 
+  // The number of elements of 'array', from the totals of its TBs.
+  static int32_t countElements(const NestedOp& array);
+
   // Adds the ops for 'op' and the columns below it to 'programs_'. Appends
   // the ops of arrays and maps to 'arrays'.
   void addNestedOps(NestedOp op, std::vector<NestedOp>& arrays);
 
+  // Memory for the columns of a level of nesting. It is allocated in few
+  // buffers of limited size, since a buffer larger than the slabs of an arena
+  // is not reused: new unified memory costs a page fault per page.
+  struct LevelBuffer {
+    // Makes 'buffer' have 'bytes' from 'offset' on.
+    void reserve(int64_t bytes);
+
+    GpuArena& arena;
+    // The bytes that the level still needs.
+    int64_t remaining;
+    WaveBufferPtr buffer{nullptr};
+    int64_t offset{0};
+  };
+
+  // The bytes that makeNestedVector() takes from a LevelBuffer.
+  int64_t nestedVectorBytes(const ColumnReader& reader, int32_t numRows);
+
   // Makes the vector for 'numRows' rows of 'reader' below an array or map,
-  // with the vectors of the fields of a struct.
+  // with the vectors of the fields of a struct. Their memory is from
+  // 'backing'.
   std::unique_ptr<WaveVector> makeNestedVector(
       const ColumnReader& reader,
-      int32_t numRows);
+      int32_t numRows,
+      LevelBuffer& backing);
+
+  // Returns device memory for 'numRows' row numbers from 'backing'. It is kept
+  // in 'nestedBuffers_'.
+  int32_t* allocateElementRows(int32_t numRows, LevelBuffer& backing);
 
   // Transfers the staging and launches 'programs_' for nested columns.
   void launchNested(Stream* stream);
