@@ -21,7 +21,9 @@
 
 #include "velox/experimental/wave/common/Cuda.h"
 #include "velox/experimental/wave/common/StringView.h"
+#include "velox/experimental/wave/vector/Compact.h"
 #include "velox/experimental/wave/vector/ToVelox.h"
+#include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/VectorTypeUtils.h"
 
@@ -264,6 +266,168 @@ void WaveVector::toOperand(
   for (auto i = 0; i < children_.size(); ++i) {
     children_[i]->toOperand(&childOps[i], children, deviceOffset);
   }
+}
+
+namespace {
+
+bool hasStrings(const Type& type) {
+  if (type.isVarchar() || type.isVarbinary()) {
+    return true;
+  }
+  for (auto i = 0; i < type.size(); ++i) {
+    if (hasStrings(*type.childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The value of element 'numRows' - 1 of 'offsets' plus that of 'sizes'. Waits
+// for 'stream'.
+template <typename T>
+int64_t
+scanTotal(const T* offsets, const T* sizes, int32_t numRows, Stream& stream) {
+  T last[2];
+  stream.deviceToHostAsync(&last[0], offsets + numRows - 1, sizeof(T));
+  stream.deviceToHostAsync(&last[1], sizes + numRows - 1, sizeof(T));
+  stream.wait();
+  return static_cast<int64_t>(last[0]) + last[1];
+}
+
+// Moves the bytes of the strings in 'rows' of 'type' to new buffers, which are
+// added to 'result', level by level.
+void copyRowStrings(
+    const Type& type,
+    const DeviceRow* rows,
+    int32_t numRows,
+    GpuArena& arena,
+    std::vector<WaveBufferPtr>& result,
+    std::vector<WaveBufferPtr>& temporary,
+    Stream& stream) {
+  if (numRows == 0 || !hasStrings(type)) {
+    return;
+  }
+  if (type.isRow()) {
+    const auto numFields = static_cast<int32_t>(type.size());
+    auto fields =
+        arena.allocate<DeviceRow>(static_cast<int64_t>(numFields) * numRows);
+    compactFields(fields->as<DeviceRow>(), numFields, rows, numRows, stream);
+    for (auto i = 0; i < numFields; ++i) {
+      copyRowStrings(
+          *type.childAt(i),
+          fields->as<DeviceRow>() + static_cast<int64_t>(i) * numRows,
+          numRows,
+          arena,
+          result,
+          temporary,
+          stream);
+    }
+    temporary.push_back(std::move(fields));
+    return;
+  }
+  if (type.isArray() || type.isMap()) {
+    auto sizes = arena.allocate<int32_t>(numRows);
+    auto offsets = arena.allocate<int32_t>(numRows);
+    compactSizes(sizes->as<int32_t>(), rows, numRows, stream);
+    compactOffsets(
+        offsets->as<int32_t>(),
+        sizes->as<int32_t>(),
+        numRows,
+        arena,
+        temporary,
+        stream);
+    const auto numElements = static_cast<int32_t>(scanTotal(
+        offsets->as<int32_t>(), sizes->as<int32_t>(), numRows, stream));
+    if (numElements == 0) {
+      return;
+    }
+    const auto numChildren = static_cast<int32_t>(type.size());
+    auto elements = arena.allocate<DeviceRow>(
+        static_cast<int64_t>(numElements) * numChildren);
+    compactElements(
+        elements->as<DeviceRow>(),
+        numChildren,
+        numElements,
+        rows,
+        offsets->as<int32_t>(),
+        sizes->as<int32_t>(),
+        numRows,
+        stream);
+    for (auto i = 0; i < numChildren; ++i) {
+      copyRowStrings(
+          *type.childAt(i),
+          elements->as<DeviceRow>() + static_cast<int64_t>(i) * numElements,
+          numElements,
+          arena,
+          result,
+          temporary,
+          stream);
+    }
+    temporary.push_back(std::move(sizes));
+    temporary.push_back(std::move(offsets));
+    temporary.push_back(std::move(elements));
+    return;
+  }
+  auto sizes = arena.allocate<int64_t>(numRows);
+  auto offsets = arena.allocate<int64_t>(numRows);
+  stringCopySizes(sizes->as<int64_t>(), rows, numRows, stream);
+  compactOffsets(
+      offsets->as<int64_t>(),
+      sizes->as<int64_t>(),
+      numRows,
+      arena,
+      temporary,
+      stream);
+  const auto numBytes =
+      scanTotal(offsets->as<int64_t>(), sizes->as<int64_t>(), numRows, stream);
+  if (numBytes == 0) {
+    return;
+  }
+  auto views = arena.allocate<StringView>(numRows);
+  compactValues(views->as<char>(), rows, numRows, sizeof(StringView), stream);
+  result.push_back(arena.allocateBytes(numBytes));
+  copyStringBytes(
+      result.back()->as<char>(),
+      offsets->as<int64_t>(),
+      sizes->as<int64_t>(),
+      views->as<char>(),
+      rows,
+      numRows,
+      stream);
+  temporary.push_back(std::move(sizes));
+  temporary.push_back(std::move(offsets));
+  temporary.push_back(std::move(views));
+}
+
+} // namespace
+
+std::vector<WaveBufferPtr>
+WaveVector::copyStrings(const int32_t* rows, int32_t numRows, Stream& stream) {
+  std::vector<WaveBufferPtr> result;
+  if (size_ == 0 || !hasStrings(*type_)) {
+    return result;
+  }
+  std::vector<WaveBufferPtr> temporary;
+  auto operand = arena_->allocate<Operand>(1);
+  toOperand(operand->as<Operand>());
+  auto deviceRows = arena_->allocate<DeviceRow>(numRows + 1);
+  selectTopRows(
+      deviceRows->as<DeviceRow>(),
+      operand->as<Operand>(),
+      encoding_ == VectorEncoding::Simple::CONSTANT,
+      rows,
+      numRows,
+      stream);
+  copyRowStrings(
+      *type_,
+      deviceRows->as<DeviceRow>(),
+      numRows + 1,
+      *arena_,
+      result,
+      temporary,
+      stream);
+  stream.wait();
+  return result;
 }
 
 void WaveVector::ensureFields(bool withOverrides) {
@@ -714,6 +878,147 @@ WaveVector::backingSize(const TypePtr& type, int32_t size, bool nullable) {
     bytes = type->cppSizeInBytes() * size;
   }
   return bits::roundUp(bytes, sizeof(void*)) + (nullable ? size : 0);
+}
+
+namespace {
+
+std::atomic<int64_t> fromVeloxCopies{0};
+
+// Returns true if 'bytes' bytes at 'address' are device memory. An allocator
+// can map a range that CUDA reports as several adjoining pieces, e.g. PyTorch's
+// expandable segments.
+bool isDeviceMemory(const void* address, int64_t bytes) {
+  const char* const needed = static_cast<const char*>(address) + bytes;
+  const char* end = deviceAllocationEnd(address);
+  while (end != nullptr && end < needed) {
+    end = deviceAllocationEnd(end);
+  }
+  return end != nullptr;
+}
+
+// Returns a WaveBuffer over 'bytes' bytes at 'address' in 'buffer' that keeps
+// 'buffer' alive.
+WaveBufferPtr wrapVeloxBuffer(const BufferPtr& buffer, const void* address) {
+  return WaveBufferView<BufferPtr>::create(
+      static_cast<uint8_t*>(const_cast<void*>(address)),
+      buffer->size() - (static_cast<const char*>(address) - buffer->as<char>()),
+      buffer);
+}
+
+// Returns a WaveBuffer over the offsets and the sizes after them of 'array',
+// 'bytes' bytes in total. Keeps the buffers of both alive, which may be
+// different buffers next to each other.
+WaveBufferPtr wrapOffsetsAndSizes(const ArrayVector& array, int64_t bytes) {
+  using Buffers = std::pair<BufferPtr, BufferPtr>;
+  return WaveBufferView<Buffers>::create(
+      reinterpret_cast<uint8_t*>(
+          const_cast<vector_size_t*>(array.rawOffsets())),
+      bytes,
+      Buffers{array.offsets(), array.sizes()});
+}
+
+// Writes the null flags of the first 'size' rows of 'vector' to 'flags'.
+void nullFlags(const BaseVector& vector, int32_t size, uint8_t* flags) {
+  for (auto row = 0; row < size; ++row) {
+    flags[row] = vector.isNullAt(row) ? kNull : kNotNull;
+  }
+}
+
+} // namespace
+
+void WaveVector::setNullFlags(const BaseVector& vector, Stream& stream) {
+  if (!vector.mayHaveNulls()) {
+    return;
+  }
+  std::vector<uint8_t> flags(size_);
+  nullFlags(vector, size_, flags.data());
+  nullsBuffer_ = arena_->allocateBytes(std::max(size_, 1));
+  nulls_ = nullsBuffer_->as<uint8_t>();
+  stream.hostToDeviceAsync(nulls_, flags.data(), size_);
+  stream.wait();
+}
+
+// static
+int64_t WaveVector::numFromVeloxCopies() {
+  return fromVeloxCopies;
+}
+
+// static
+std::unique_ptr<WaveVector> WaveVector::fromVelox(
+    const BaseVector& vector,
+    GpuArena& arena,
+    Stream& stream) {
+  const auto size = vector.size();
+  const bool mayHaveNulls = vector.mayHaveNulls();
+  auto result = std::make_unique<WaveVector>(vector.type(), arena);
+  if (vector.typeKind() == TypeKind::ARRAY) {
+    VELOX_USER_CHECK_EQ(
+        vector.encoding(),
+        VectorEncoding::Simple::ARRAY,
+        "fromVelox() takes flat arrays, not {}",
+        vector.encoding());
+    const auto& array = *vector.asUnchecked<ArrayVector>();
+    const auto* offsets = array.rawOffsets();
+    const auto* sizes = array.rawSizes();
+    const auto stride = bits::roundUp(size, kBlockSize);
+    const auto bytes = static_cast<int64_t>(2 * stride * sizeof(int32_t));
+    if (sizes == offsets + stride && isDeviceMemory(offsets, bytes)) {
+      result->size_ = size;
+      result->values_ = wrapOffsetsAndSizes(array, bytes);
+      result->setNullFlags(vector, stream);
+    } else {
+      ++fromVeloxCopies;
+      result->resize(size, mayHaveNulls);
+      std::vector<int32_t> host(2 * stride);
+      std::copy(offsets, offsets + size, host.begin());
+      std::copy(sizes, sizes + size, host.begin() + stride);
+      std::vector<uint8_t> nulls(mayHaveNulls ? size : 0);
+      if (mayHaveNulls) {
+        nullFlags(vector, size, nulls.data());
+        stream.hostToDeviceAsync(result->nulls_, nulls.data(), size);
+      }
+      stream.hostToDeviceAsync(result->values_->as<char>(), host.data(), bytes);
+      stream.wait();
+    }
+    std::vector<std::unique_ptr<WaveVector>> children;
+    children.push_back(fromVelox(*array.elements(), arena, stream));
+    result->setChildren(std::move(children));
+    return result;
+  }
+  VELOX_USER_CHECK_EQ(
+      vector.encoding(),
+      VectorEncoding::Simple::FLAT,
+      "fromVelox() takes flat vectors, not {}",
+      vector.encoding());
+  VELOX_USER_CHECK_NE(
+      vector.typeKind(),
+      TypeKind::BOOLEAN,
+      "fromVelox() does not support bit-packed BOOLEAN values");
+  VELOX_USER_CHECK(
+      vector.type()->isFixedWidth(),
+      "fromVelox() takes fixed width types, not {}",
+      vector.type()->toString());
+  const auto width = static_cast<int64_t>(vector.type()->cppSizeInBytes());
+  const auto* values = vector.valuesAsVoid();
+  const auto bytes = size * width;
+  if (size == 0 || isDeviceMemory(values, bytes)) {
+    result->size_ = size;
+    if (size > 0) {
+      result->values_ = wrapVeloxBuffer(vector.values(), values);
+    }
+    result->setNullFlags(vector, stream);
+    return result;
+  }
+  ++fromVeloxCopies;
+  result->resize(size, mayHaveNulls);
+  std::vector<uint8_t> nulls(mayHaveNulls ? size : 0);
+  if (mayHaveNulls) {
+    nullFlags(vector, size, nulls.data());
+    stream.hostToDeviceAsync(result->nulls_, nulls.data(), size);
+  }
+  stream.hostToDeviceAsync(result->values_->as<char>(), values, bytes);
+  stream.wait();
+  return result;
 }
 
 VectorPtr WaveVector::toVelox(
