@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <string>
+#include "velox/dwio/common/Options.h"
 #include "velox/dwio/common/TypeWithId.h"
 
 #include "velox/dwio/nimble/common/SchemaReader.h"
@@ -42,6 +43,19 @@ std::shared_ptr<const Type> convertToNimbleType(const velox::Type& type);
 /// DWRF reader reads file column names when ReaderOptions asks for it. Map keys
 /// are data, not names, so they keep their case.
 velox::TypePtr withLowerCaseFieldNames(const velox::TypePtr& type);
+
+/// Returns the schema of a file with the names of the table: 'veloxSchema',
+/// which convertToVeloxType() returned for 'nimbleSchema', with the columns and
+/// the fields of structs at any depth renamed as in options.fileSchema().
+/// Matches them as options.columnMappingMode() asks, and keeps the order and
+/// the types of the file. Keeps the names of the file if the columns map by
+/// name, or by position without options.fileSchema(), in lowercase with
+/// options.fileColumnNamesReadAsLowerCase(). Fails if the columns map by field
+/// ID without options.fileSchema().
+velox::RowTypePtr renameColumns(
+    const Type& nimbleSchema,
+    const velox::RowTypePtr& veloxSchema,
+    const velox::dwio::common::ReaderOptions& options);
 
 /// Returns the key kind of a Hybrid FlatMap for a MAP column whose keys are of
 /// `keyType`, one that HybridFlatMap::supportedKeyKind() accepts. Throws

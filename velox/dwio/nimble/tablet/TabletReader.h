@@ -69,6 +69,7 @@ namespace facebook::nimble {
 class SharedDictionaryReaderFactory;
 class SharedDictionaryAlphabet;
 class ExternalDictionaryResolver;
+class Type;
 
 namespace index {
 class VectorIndex;
@@ -335,6 +336,16 @@ class TabletReader {
 
   std::optional<Section> loadOptionalSection(
       const std::string& name,
+      bool keepCache = false) const;
+
+  /// Returns the schema of the file: its columns and their types, under the
+  /// names that the file has. The schema can outlive this reader, and keeps the
+  /// group keys of its Hybrid FlatMap columns in 'pool'. 'keepCache' keeps a
+  /// preloaded schema section for later calls, as in loadOptionalSection().
+  /// Fails if the file has no schema, as one that TabletWriter wrote on its
+  /// own.
+  std::shared_ptr<const Type> loadSchema(
+      MemoryPool* pool,
       bool keepCache = false) const;
 
   // Returns true if the file has a chunk stats optional section.

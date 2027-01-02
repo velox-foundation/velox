@@ -15,14 +15,18 @@
  */
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 
 #include "folly/container/F14Map.h"
 #include "velox/common/Casts.h"
+#include "velox/dwio/common/Reader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
@@ -538,6 +542,172 @@ velox::TypePtr withLowerCaseFieldNames(const velox::TypePtr& type) {
     default:
       return type;
   }
+}
+
+namespace {
+
+// Returns the field ID in the attribute 'fieldIdKey' of 'type', or std::nullopt
+// if 'type' has no such attribute or its value is not an integer.
+std::optional<int32_t> getFieldId(
+    const Type& type,
+    std::string_view fieldIdKey) {
+  for (const auto& [attributeKey, value] : type.attributes()) {
+    if (attributeKey != fieldIdKey) {
+      continue;
+    }
+    int32_t fieldId{0};
+    const auto* end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, fieldId);
+    if (result.ec == std::errc{} && result.ptr == end) {
+      return fieldId;
+    }
+  }
+  return std::nullopt;
+}
+
+// Sets the field ID in the attribute 'fieldIdKey' of each node of 'nimbleType'
+// into 'fieldIds' at the ID of the matching node of 'veloxType', the type that
+// convertToVeloxType() returns for 'nimbleType'. The nodes match as in
+// convertToVeloxType(): the values of a flat map match the values of its first
+// key, and its keys match no node.
+void collectFieldIds(
+    const Type& nimbleType,
+    const velox::dwio::common::TypeWithId& veloxType,
+    std::string_view fieldIdKey,
+    std::vector<std::optional<int32_t>>& fieldIds) {
+  fieldIds[veloxType.id()] = getFieldId(nimbleType, fieldIdKey);
+  switch (nimbleType.kind()) {
+    case Kind::Scalar:
+    case Kind::TimestampMicroNano:
+      return;
+    case Kind::Row: {
+      const auto& row = nimbleType.asRow();
+      for (uint32_t i = 0; i < row.childrenCount(); ++i) {
+        collectFieldIds(
+            *row.childAt(i), *veloxType.childAt(i), fieldIdKey, fieldIds);
+      }
+      return;
+    }
+    case Kind::Array:
+      collectFieldIds(
+          *nimbleType.asArray().elements(),
+          *veloxType.childAt(0),
+          fieldIdKey,
+          fieldIds);
+      return;
+    case Kind::ArrayWithOffsets:
+      collectFieldIds(
+          *nimbleType.asArrayWithOffsets().elements(),
+          *veloxType.childAt(0),
+          fieldIdKey,
+          fieldIds);
+      return;
+    case Kind::SlidingWindowArray:
+      collectFieldIds(
+          *nimbleType.asSlidingWindowArray().elements(),
+          *veloxType.childAt(0),
+          fieldIdKey,
+          fieldIds);
+      return;
+    case Kind::Map: {
+      const auto& map = nimbleType.asMap();
+      collectFieldIds(*map.keys(), *veloxType.childAt(0), fieldIdKey, fieldIds);
+      collectFieldIds(
+          *map.values(), *veloxType.childAt(1), fieldIdKey, fieldIds);
+      return;
+    }
+    case Kind::MapWithOffsets: {
+      const auto& map = nimbleType.asMapWithOffsets();
+      collectFieldIds(*map.keys(), *veloxType.childAt(0), fieldIdKey, fieldIds);
+      collectFieldIds(
+          *map.values(), *veloxType.childAt(1), fieldIdKey, fieldIds);
+      return;
+    }
+    case Kind::FlatMap:
+      collectFieldIds(
+          *nimbleType.asFlatMap().childAt(0),
+          *veloxType.childAt(1),
+          fieldIdKey,
+          fieldIds);
+      return;
+    case Kind::HybridFlatMap:
+      collectFieldIds(
+          nimbleType.asHybridFlatMap().valueType(),
+          *veloxType.childAt(1),
+          fieldIdKey,
+          fieldIds);
+      return;
+  }
+  NIMBLE_UNREACHABLE("Unknown type kind {}.", nimbleType.kind());
+}
+
+// Renames the fields of 'fileSchema' to the names of the fields of
+// options.fileSchema() that have the same field IDs. 'fileSchema' is the type
+// that convertToVeloxType() returns for 'nimbleSchema', maybe with its names in
+// lowercase. The nodes of 'nimbleSchema' have their field IDs in the attribute
+// options.fieldIdAttributeKey().
+//
+// A file without any field ID, such as one of a Hive table that became an
+// Iceberg table, can map only by position. Renames its fields by position, as
+// the DWRF reader does, unless options.requireFieldIds(), which fails on such a
+// file.
+velox::TypePtr renameColumnsByFieldId(
+    const Type& nimbleSchema,
+    const velox::TypePtr& fileSchema,
+    const velox::dwio::common::ReaderOptions& options) {
+  const auto fileSchemaWithId =
+      velox::dwio::common::TypeWithId::create(fileSchema);
+  std::vector<std::optional<int32_t>> fieldIds(fileSchemaWithId->maxId() + 1);
+  collectFieldIds(
+      nimbleSchema, *fileSchemaWithId, options.fieldIdAttributeKey(), fieldIds);
+  if (!options.requireFieldIds() &&
+      std::none_of(fieldIds.begin(), fieldIds.end(), [](const auto& fieldId) {
+        return fieldId.has_value();
+      })) {
+    return velox::dwio::common::Reader::updateColumnNames(
+        fileSchema, options.fileSchema());
+  }
+  return velox::dwio::common::Reader::renameColumnsByFieldId(
+      *fileSchemaWithId,
+      [&](uint32_t nodeId) { return fieldIds[nodeId]; },
+      options.fileSchema(),
+      options.fieldIds(),
+      options.requireFieldIds());
+}
+
+} // namespace
+
+velox::RowTypePtr renameColumns(
+    const Type& nimbleSchema,
+    const velox::RowTypePtr& veloxSchema,
+    const velox::dwio::common::ReaderOptions& options) {
+  auto fileSchema = veloxSchema;
+  if (options.fileColumnNamesReadAsLowerCase()) {
+    // Lowercases before renaming by position or field ID, as the DWRF reader
+    // does.
+    fileSchema = velox::asRowType(withLowerCaseFieldNames(veloxSchema));
+  }
+  // Mapping by name keeps the names of the file, because they tell which
+  // columns match.
+  if (options.columnMappingMode() ==
+      velox::dwio::common::ColumnMappingMode::kName) {
+    return fileSchema;
+  }
+  if (options.columnMappingMode() ==
+      velox::dwio::common::ColumnMappingMode::kFieldId) {
+    NIMBLE_USER_CHECK_NOT_NULL(
+        options.fileSchema(),
+        "Field-ID column mapping must have the schema of the table");
+    return velox::asRowType(
+        renameColumnsByFieldId(nimbleSchema, fileSchema, options));
+  }
+  // Callers that read a file as it is, such as tools, set no table schema.
+  if (options.fileSchema() == nullptr) {
+    return fileSchema;
+  }
+  return velox::asRowType(
+      velox::dwio::common::Reader::updateColumnNames(
+          fileSchema, options.fileSchema()));
 }
 
 ScalarKind hybridFlatMapKeyKind(const velox::Type& keyType) {

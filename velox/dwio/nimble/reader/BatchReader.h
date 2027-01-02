@@ -94,6 +94,9 @@ struct BatchReadParams : public FieldReaderParams {
   };
 };
 
+/// Reads the rows of a Nimble file in batches. Reads only the stripes that
+/// start in the byte range of BatchReadParams, for example the range of a file
+/// split.
 class BatchReader {
  public:
   static constexpr uint64_t kConservativeEstimatedRowSize = 1L << 20; // 1MB
@@ -131,8 +134,21 @@ class BatchReader {
 
   const TabletReader& tabletReader() const;
 
+  /// Returns all columns, not only the selected ones: the schema of the column
+  /// selector, or the schema of the file if there is no selector. next()
+  /// returns a row vector with the same columns. It does not read those that
+  /// are not selected, and their child vectors are nullptr. For example, if the
+  /// schema has the columns a, b and c and the selector selects only b, this
+  /// returns ROW<a, b, c>, and next() returns a row vector in which a and c are
+  /// nullptr.
+  ///
+  /// The columns match those of the file by position, and a selected column
+  /// past the last one of the file reads as nulls. A flat map that next()
+  /// returns as a struct is a MAP in this type.
   const std::shared_ptr<const velox::RowType>& type() const;
 
+  /// Returns the schema of the file, with the names and Nimble types that its
+  /// columns have there. type() can have other names, types and columns.
   const std::shared_ptr<const Type>& schema() const;
 
   const std::map<std::string, std::string>& metadata() const;

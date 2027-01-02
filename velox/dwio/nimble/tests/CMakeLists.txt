@@ -75,7 +75,6 @@ add_executable(
   BufferPolicyTest.cpp
   ChunkedStreamTest.cpp
   DecodedVectorManagerTest.cpp
-  FieldIdResolverTest.cpp
   EncodingLayoutTreeTest.cpp
   FieldReaderTest.cpp
   LayoutPlannerTest.cpp

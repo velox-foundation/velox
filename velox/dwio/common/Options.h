@@ -854,7 +854,8 @@ class ReaderOptions : public io::ReaderOptions {
   /// columns are the top-level columns and the fields of each ROW that the
   /// reader matches, but not array elements or map keys and values. A reader
   /// fails on a file that breaks this instead of matching its columns by
-  /// position or name. Off by default.
+  /// position or name. Off by default, because a table can have files without
+  /// field IDs, such as the files of a Hive table that became an Iceberg table.
   ReaderOptions& setRequireFieldIds(bool requireFieldIds) {
     requireFieldIds_ = requireFieldIds;
     return *this;

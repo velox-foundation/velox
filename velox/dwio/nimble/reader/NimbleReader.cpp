@@ -26,281 +26,60 @@
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/reader/FeatureSelection.h"
-#include "velox/dwio/nimble/reader/FieldIdResolver.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 
 namespace facebook::velox::nimble {
 
 namespace {
 
-// Returns the type of struct field 'name' of 'requestedType', or nullptr if
-// 'requestedType' is null or has no such struct field.
-const RowType* requestedStruct(
-    const RowType* requestedType,
-    const std::string& name) {
-  if (requestedType == nullptr) {
-    return nullptr;
-  }
-  const auto idx = requestedType->getChildIdxIfExists(name);
-  if (!idx.has_value() || !requestedType->childAt(*idx)->isRow()) {
-    return nullptr;
-  }
-  return &requestedType->childAt(*idx)->asRow();
-}
-
-// Rebuilds a struct vector with the fields of 'requestedType', matched by name.
-VectorPtr projectStructToType(
-    const VectorPtr& input,
-    const RowType& requestedType,
+// Returns a struct vector with 'children', null in the rows in which 'input'
+// is. A null child takes its type from 'types'.
+VectorPtr makeStruct(
+    const BaseVector& input,
+    std::vector<std::string> names,
+    std::vector<TypePtr> types,
+    std::vector<VectorPtr> children,
     memory::MemoryPool* pool) {
-  const auto loaded = BaseVector::loadedVectorShared(input);
-  const auto* inputRow = loaded->as<RowVector>();
-  if (inputRow == nullptr) {
-    return loaded;
-  }
-  const auto& inputType = loaded->type()->asRow();
-  std::vector<TypePtr> types;
-  std::vector<VectorPtr> children;
-  types.reserve(requestedType.size());
-  children.reserve(requestedType.size());
-  for (const auto& name : requestedType.names()) {
-    const auto idx = inputType.getChildIdx(name);
-    auto child = inputRow->childAt(idx);
-    const auto* childType = requestedStruct(&requestedType, name);
-    if (child != nullptr && childType != nullptr) {
-      child = projectStructToType(child, *childType, pool);
+  for (size_t i = 0; i < children.size(); ++i) {
+    if (children[i] != nullptr) {
+      types[i] = children[i]->type();
     }
-    types.push_back(child != nullptr ? child->type() : inputType.childAt(idx));
-    children.push_back(std::move(child));
-  }
-  return std::make_shared<RowVector>(
-      pool,
-      ROW(std::vector<std::string>(requestedType.names()), std::move(types)),
-      loaded->nulls(),
-      loaded->size(),
-      std::move(children));
-}
-
-// Rebuilds a struct vector to match the field order and selection described by
-// 'spec' (its projected children, in channel order, matched by field name).
-// Reorders and drops fields relative to the on-disk file struct, fills
-// constants for fields the connector marked constant, and recurses into nested
-// structs. Needed for field-id and name column mapping, where a struct's fields
-// may be reordered or dropped relative to the file; the shared
-// RowReader::projectColumns only reshapes top-level columns. A 'spec' without
-// children selects all fields, in the order of 'requestedType' if it is set.
-VectorPtr projectStructToSpec(
-    const VectorPtr& input,
-    const common::ScanSpec& spec,
-    const RowType* requestedType,
-    memory::MemoryPool* pool) {
-  if (spec.children().empty()) {
-    return requestedType == nullptr
-        ? input
-        : projectStructToType(input, *requestedType, pool);
-  }
-  auto loaded = BaseVector::loadedVectorShared(input);
-  auto* inputRow = loaded->as<RowVector>();
-  if (inputRow == nullptr) {
-    return loaded;
-  }
-  const auto& inputType = loaded->type()->asRow();
-
-  column_index_t numColumns = 0;
-  for (const auto& childSpec : spec.children()) {
-    if (childSpec->projectOut()) {
-      numColumns =
-          std::max<column_index_t>(numColumns, childSpec->channel() + 1);
-    }
-  }
-
-  std::vector<std::string> names(numColumns);
-  std::vector<TypePtr> types(numColumns);
-  std::vector<VectorPtr> children(numColumns);
-  for (const auto& childSpec : spec.children()) {
-    if (!childSpec->projectOut()) {
-      continue;
-    }
-    const auto i = childSpec->channel();
-    VectorPtr child;
-    if (childSpec->isConstant()) {
-      child = BaseVector::wrapInConstant(
-          loaded->size(), 0, childSpec->constantValue());
-    } else {
-      const auto idx = inputType.getChildIdxIfExists(childSpec->fieldName());
-      VELOX_CHECK(
-          idx.has_value(),
-          "Struct field must be in the file or constant: {}",
-          childSpec->fieldName());
-      child = inputRow->childAt(*idx);
-      if (!childSpec->isFlatMapAsStruct()) {
-        child = projectStructToSpec(
-            child,
-            *childSpec,
-            requestedStruct(requestedType, childSpec->fieldName()),
-            pool);
-      }
-    }
-    names[i] = childSpec->fieldName();
-    types[i] = child->type();
-    children[i] = std::move(child);
   }
   return std::make_shared<RowVector>(
       pool,
       ROW(std::move(names), std::move(types)),
-      loaded->nulls(),
-      loaded->size(),
+      input.nulls(),
+      input.size(),
       std::move(children));
 }
 
-// Reshapes only the struct-typed top-level columns of 'row' to their requested
-// nested shape (see projectStructToSpec), leaving every top-level column in
-// place. Top-level reordering/selection is handled afterwards by
-// RowReader::projectColumns; this pass exists solely to fix nested struct field
-// order/selection under field-id and name column mapping. Returns 'row'
-// unchanged when no nested struct needed reshaping. 'readType' is the schema
-// that 'row' was read with. It has a MAP for a flat map read as a struct, whose
-// fields are the selected map keys and stay as read.
-VectorPtr reshapeNestedStructs(
-    const VectorPtr& row,
-    const RowType& readType,
-    const common::ScanSpec& spec,
-    const RowType* requestedType,
-    memory::MemoryPool* pool) {
-  auto* inputRow = row->as<RowVector>();
-  if (inputRow == nullptr) {
-    return row;
+// Returns the spec of child 'childIdx' of values of 'type', or nullptr if
+// 'spec' is null or does not list it. A spec with isFlatMapAsStruct() lists the
+// keys of the map instead of its values, so this returns nullptr for them.
+const common::ScanSpec* findChildSpec(
+    const common::ScanSpec* spec,
+    const Type& type,
+    uint32_t childIdx) {
+  if (spec == nullptr) {
+    return nullptr;
   }
-  const auto& rowType = row->type()->asRow();
-  auto children = inputRow->children();
-  auto types = rowType.children();
-  bool changed = false;
-  for (const auto& childSpec : spec.children()) {
-    if (!childSpec->projectOut() || childSpec->isConstant() ||
-        childSpec->isFlatMapAsStruct()) {
-      continue;
-    }
-    const auto idx = rowType.getChildIdxIfExists(childSpec->fieldName());
-    if (!idx.has_value() || children[*idx] == nullptr ||
-        !readType.childAt(*idx)->isRow()) {
-      continue;
-    }
-    auto loadedChild = BaseVector::loadedVectorShared(children[*idx]);
-    auto reshaped = projectStructToSpec(
-        loadedChild,
-        *childSpec,
-        requestedStruct(requestedType, childSpec->fieldName()),
-        pool);
-    if (reshaped.get() != children[*idx].get()) {
-      children[*idx] = std::move(reshaped);
-      types[*idx] = children[*idx]->type();
-      changed = true;
-    }
+  if (type.isArray()) {
+    return spec->childByName(common::ScanSpec::kArrayElementsFieldName);
   }
-  if (!changed) {
-    return row;
+  if (type.isMap()) {
+    return spec->childByName(
+        childIdx == 0 ? common::ScanSpec::kMapKeysFieldName
+                      : common::ScanSpec::kMapValuesFieldName);
   }
-  const auto& nameRefs = rowType.names();
-  std::vector<std::string> names(nameRefs.begin(), nameRefs.end());
-  return std::make_shared<RowVector>(
-      pool,
-      ROW(std::move(names), std::move(types)),
-      row->nulls(),
-      row->size(),
-      std::move(children));
+  return spec->childByName(type.asRow().nameOf(childIdx));
 }
 
-// Returns false if a filter in 'spec' rejects a column that 'spec' sets to a
-// null constant, such as a column that the file lacks.
-// RowReader::projectColumns skips constant columns, and connectors test only
-// the filter on the column itself, not those on its struct fields.
-bool testNullColumns(const common::ScanSpec& spec) {
-  for (const auto& childSpec : spec.children()) {
-    if (childSpec->isConstant() && childSpec->constantValue()->isNullAt(0) &&
-        !childSpec->testNull()) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Returns true if a struct field below the root has an enabled filter but is
-// not projected.
-bool hasUnprojectedFieldFilter(const common::ScanSpec& spec, bool isRoot) {
-  for (const auto& childSpec : spec.children()) {
-    if (childSpec->isConstant()) {
-      continue;
-    }
-    if (childSpec->projectOut()) {
-      if (hasUnprojectedFieldFilter(*childSpec, /*isRoot=*/false)) {
-        return true;
-      }
-    } else if (!isRoot && childSpec->hasFilter()) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Applies the filters on struct fields that projectStructToSpec() drops from
-// 'input', and clears the bits of the rows that fail them in 'passed'. Leaves
-// the filters on the columns of the root to RowReader::projectColumns. Skips
-// disabled filters, which ScanSpec::applyFilter() would test, because they may
-// not fit the type that the column reads in.
-void applyUnprojectedFieldFilters(
-    const VectorPtr& input,
-    const common::ScanSpec& spec,
-    bool isRoot,
-    uint64_t* passed) {
-  const auto loaded = BaseVector::loadedVectorShared(input);
-  const auto* inputRow = loaded->as<RowVector>();
-  if (inputRow == nullptr) {
-    return;
-  }
-  const auto& inputType = loaded->type()->asRow();
-  for (const auto& childSpec : spec.children()) {
-    if (childSpec->isConstant()) {
-      continue;
-    }
-    const auto idx = inputType.getChildIdxIfExists(childSpec->fieldName());
-    if (!idx.has_value()) {
-      continue;
-    }
-    const auto& child = inputRow->childAt(*idx);
-    if (child == nullptr) {
-      continue;
-    }
-    if (childSpec->projectOut()) {
-      applyUnprojectedFieldFilters(child, *childSpec, /*isRoot=*/false, passed);
-    } else if (!isRoot && childSpec->hasFilter()) {
-      childSpec->applyFilter(*child, loaded->size(), passed);
-    }
-  }
-}
-
-// Returns a bit for each row of 'input', set if 'mutation' deletes the row or
-// if the row fails a filter in 'spec' that RowReader::projectColumns does not
-// apply. Returns an empty vector if no such filter can drop rows, so that
-// 'mutation' applies as it is.
-std::vector<uint64_t> findDeletedRows(
-    const VectorPtr& input,
-    const common::ScanSpec& spec,
-    const dwio::common::Mutation* mutation) {
-  const bool nullColumnsPass = testNullColumns(spec);
-  if (nullColumnsPass && !hasUnprojectedFieldFilter(spec, /*isRoot=*/true)) {
-    return {};
-  }
-  const auto numRows = input->size();
-  std::vector<uint64_t> passed(
-      bits::nwords(numRows), nullColumnsPass ? ~0ULL : 0);
-  applyUnprojectedFieldFilters(input, spec, /*isRoot=*/true, passed.data());
-
-  auto deletedRows = std::move(passed);
-  bits::negate(deletedRows.data(), numRows);
-  if (mutation != nullptr && mutation->deletedRows != nullptr) {
-    bits::orBits(deletedRows.data(), mutation->deletedRows, 0, numRows);
-  }
-  return deletedRows;
+// Returns whether the scan returns the values that the file has for the column
+// or struct field of 'spec'. It does not if 'spec' is null, as for a field that
+// the scan does not use, if the scan only filters on the field, or if 'spec'
+// sets it to a constant.
+bool isProjectedFromFile(const common::ScanSpec* spec) {
+  return spec != nullptr && spec->projectOut() && !spec->isConstant();
 }
 
 class NimbleRowReader : public dwio::common::RowReader {
@@ -308,12 +87,11 @@ class NimbleRowReader : public dwio::common::RowReader {
   NimbleRowReader(
       std::unique_ptr<facebook::nimble::BatchReader> reader,
       const std::shared_ptr<common::ScanSpec>& scanSpec,
-      bool projectNestedStructs,
-      RowTypePtr requestedType)
+      dwio::common::ColumnMappingMode columnMappingMode)
       : reader_(std::move(reader)),
         scanSpec_(scanSpec),
-        projectNestedStructs_(projectNestedStructs),
-        requestedType_(std::move(requestedType)) {
+        columnMappingMode_(columnMappingMode),
+        columnsWithFieldProjection_(findColumnsWithFieldProjection()) {
     reader_->loadStripeIfAny();
   }
 
@@ -358,11 +136,11 @@ class NimbleRowReader : public dwio::common::RowReader {
       // The reader of another file may have left a vector with other columns,
       // whose type the batch reader would keep. Reuse that vector only if its
       // type is equal.
-      auto& previousRawResult = rawVectorForBatchReader(*result);
-      if (previousRawResult != nullptr &&
-          (previousRawResult->type() == rawResultType_ ||
-           *previousRawResult->type() == *reader_->type())) {
-        rawResult = std::move(previousRawResult);
+      auto& prevRawResult = rawVectorForBatchReader(*result);
+      if (prevRawResult != nullptr &&
+          (prevRawResult->type() == rawResultType_ ||
+           *prevRawResult->type() == *reader_->type())) {
+        rawResult = std::move(prevRawResult);
       }
       result.reset();
     }
@@ -374,33 +152,10 @@ class NimbleRowReader : public dwio::common::RowReader {
       return 0;
     }
     rawResultType_ = rawResult->type();
-    auto scanned = rawResult->size();
-    if (projectNestedStructs_) {
-      // Tests the filters on struct fields before the reshape, which drops the
-      // fields that are not projected.
-      const auto deletedRows = findDeletedRows(rawResult, *scanSpec_, mutation);
-      dwio::common::Mutation filteredMutation;
-      if (!deletedRows.empty()) {
-        if (mutation != nullptr) {
-          filteredMutation = *mutation;
-        }
-        filteredMutation.deletedRows = deletedRows.data();
-        mutation = &filteredMutation;
-      }
-      result = projectColumns(
-          reshapeNestedStructs(
-              rawResult,
-              *reader_->type(),
-              *scanSpec_,
-              requestedType_.get(),
-              &reader_->memoryPool()),
-          *scanSpec_,
-          mutation);
-    } else {
-      result = projectColumns(rawResult, *scanSpec_, mutation);
-    }
+    const auto numScannedRows = rawResult->size();
+    result = filterAndProject(rawResult, mutation);
     rawVectorForBatchReader(*result) = std::move(rawResult);
-    return scanned;
+    return numScannedRows;
   }
 
   void updateRuntimeStats(
@@ -417,167 +172,311 @@ class NimbleRowReader : public dwio::common::RowReader {
   }
 
  private:
-  std::unique_ptr<facebook::nimble::BatchReader> reader_;
-  std::shared_ptr<common::ScanSpec> scanSpec_;
-  // When true, reshape nested struct columns to the requested field order /
-  // selection (field-id and name column mapping). Off for position column
-  // mapping, which requests the fields in file order.
-  bool projectNestedStructs_;
-  // The schema the caller requested, in name column mapping mode, or null if
-  // there is none. Orders the fields of structs that 'scanSpec_' selects as a
-  // whole.
-  RowTypePtr requestedType_;
-  // The type instance of the last vector that 'reader_' returned. Identifies
-  // the vectors of 'reader_' even if their type is not equal to
-  // reader_->type(), as for a flat map read as a struct.
-  TypePtr rawResultType_;
-
   static VectorPtr& rawVectorForBatchReader(BaseVector& vector) {
     auto* rowVector = vector.as<RowVector>();
     VELOX_CHECK_NOT_NULL(rowVector);
     return rowVector->rawVectorForBatchReader();
   }
+
+  // Returns the indices, in the rows that 'reader_' returns, of the columns
+  // that need projectFields(), because the scan returns other fields of their
+  // structs than 'reader_' does. For example, 'reader_' returns the column s as
+  // ROW<x, y>, and the scan returns it as ROW<x> or ROW<y, x>, or sets s.y to a
+  // constant. The structs can be at any depth, also inside arrays and maps.
+  std::vector<column_index_t> findColumnsWithFieldProjection() const {
+    std::vector<column_index_t> columns;
+    const auto& readType = *reader_->type();
+    for (column_index_t i = 0; i < readType.size(); ++i) {
+      const auto* spec = scanSpec_->childByName(readType.nameOf(i));
+      if (isProjectedFromFile(spec) && !readsAsIs(*readType.childAt(i), spec)) {
+        columns.push_back(i);
+      }
+    }
+    return columns;
+  }
+
+  // Returns whether the scan uses values of 'readType' as they were read:
+  // 'spec' projects all fields of each struct in the same order, and sets none
+  // of them to a constant.
+  bool readsAsIs(const Type& readType, const common::ScanSpec* spec) const {
+    if (readType.isMap() && spec != nullptr && spec->isFlatMapAsStruct() &&
+        !spec->children().empty()) {
+      // 'spec' has a child per key, which describes the value of that key.
+      const auto& keySpecs = spec->children();
+      return std::all_of(
+          keySpecs.begin(), keySpecs.end(), [&](const auto& keySpec) {
+            return readsAsIs(*readType.childAt(1), keySpec.get());
+          });
+    }
+    if (readType.isRow()) {
+      if (spec == nullptr || spec->children().empty()) {
+        // The scan spec lists no fields of this struct, or, inside an array or
+        // map, has no node for it. So the scan needs the whole struct as the
+        // table has it. By position, 'readType' is the type of the table. By
+        // name or field ID, it has the fields in the order of the file, and
+        // also those that the table lacks.
+        return columnMappingMode_ == dwio::common::ColumnMappingMode::kPosition;
+      }
+      if (spec->children().size() != readType.size()) {
+        return false;
+      }
+    }
+    for (uint32_t i = 0; i < readType.size(); ++i) {
+      const auto* childSpec = findChildSpec(spec, readType, i);
+      // The channel is the position of the field in the structs that the scan
+      // returns, which can have the fields in another order than 'readType'.
+      if (readType.isRow() &&
+          (!isProjectedFromFile(childSpec) || childSpec->channel() != i)) {
+        return false;
+      }
+      if (!readsAsIs(*readType.childAt(i), childSpec)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Returns 'input', which was read with 'readType', with the fields that
+  // 'spec' projects in each struct at any depth, in the order of the scan.
+  // 'spec' is null if the scan spec has no node for 'input'.
+  VectorPtr projectFields(
+      const VectorPtr& input,
+      const Type& readType,
+      const common::ScanSpec* spec) const {
+    // 'input' is null if the column selector of the caller leaves out the
+    // column or field. readsAsIs() is false for each column in
+    // columnsWithFieldProjection_, but true for the fields below it that need
+    // no projection, such as a BIGINT. They end the recursion.
+    if (input == nullptr || readsAsIs(readType, spec)) {
+      return input;
+    }
+    // The scan specs of connectors list the fields of every struct. Another
+    // caller may list none for a struct. By position, readsAsIs() is true for
+    // it. By name or field ID, 'input' has the fields in the order of the file,
+    // and nothing tells the order that the scan needs.
+    const bool namesFields = spec != nullptr && !spec->children().empty();
+    NIMBLE_USER_CHECK(
+        namesFields,
+        "Scan spec must name the fields of a struct: {}",
+        readType.toString());
+    auto* pool = &reader_->memoryPool();
+    if (input->isConstantEncoding()) {
+      // The field readers return a constant only if all values are null.
+      const auto nullValue = BaseVector::create(input->type(), 1, pool);
+      nullValue->setNull(0, true);
+      return BaseVector::wrapInConstant(
+          input->size(), 0, projectFields(nullValue, readType, spec));
+    }
+    if (input->encoding() == VectorEncoding::Simple::DICTIONARY) {
+      return BaseVector::wrapInDictionary(
+          input->nulls(),
+          input->wrapInfo(),
+          input->size(),
+          projectFields(input->valueVector(), readType, spec));
+    }
+    const auto projectChild = [&](const VectorPtr& child, uint32_t childIdx) {
+      return projectFields(
+          child,
+          *readType.childAt(childIdx),
+          findChildSpec(spec, readType, childIdx));
+    };
+    if (input->type()->isArray()) {
+      const auto* array = input->asChecked<ArrayVector>();
+      auto elements = projectChild(array->elements(), 0);
+      const auto type = ARRAY(elements->type());
+      return std::make_shared<ArrayVector>(
+          pool,
+          type,
+          array->nulls(),
+          array->size(),
+          array->offsets(),
+          array->sizes(),
+          std::move(elements));
+    }
+    if (input->type()->isMap()) {
+      const auto* map = input->asChecked<MapVector>();
+      auto keys = projectChild(map->mapKeys(), 0);
+      auto values = projectChild(map->mapValues(), 1);
+      const auto type = MAP(keys->type(), values->type());
+      return std::make_shared<MapVector>(
+          pool,
+          type,
+          map->nulls(),
+          map->size(),
+          map->offsets(),
+          map->sizes(),
+          std::move(keys),
+          std::move(values));
+    }
+    const auto* row = input->asChecked<RowVector>();
+    const auto& rowType = input->type()->asRow();
+    if (readType.isMap()) {
+      // A flat map read as a struct, which has a field per selected key. The
+      // scan spec describes the column as a struct, with a spec per key, or as
+      // a map, with one spec for all values.
+      auto values = row->children();
+      for (column_index_t i = 0; i < values.size(); ++i) {
+        const auto* valueSpec = spec->isFlatMapAsStruct()
+            ? spec->childByName(rowType.nameOf(i))
+            : findChildSpec(spec, readType, 1);
+        values[i] = projectFields(values[i], *readType.childAt(1), valueSpec);
+      }
+      return makeStruct(
+          *input, rowType.names(), rowType.children(), std::move(values), pool);
+    }
+    column_index_t numFields{0};
+    for (const auto& fieldSpec : spec->children()) {
+      if (fieldSpec->projectOut()) {
+        numFields = std::max(numFields, fieldSpec->channel() + 1);
+      }
+    }
+    std::vector<std::string> names(numFields);
+    std::vector<TypePtr> types(numFields);
+    std::vector<VectorPtr> children(numFields);
+    for (const auto& fieldSpec : spec->children()) {
+      if (!fieldSpec->projectOut()) {
+        continue;
+      }
+      const auto channel = fieldSpec->channel();
+      names[channel] = fieldSpec->fieldName();
+      if (fieldSpec->isConstant()) {
+        children[channel] = BaseVector::wrapInConstant(
+            input->size(), 0, fieldSpec->constantValue());
+        continue;
+      }
+      const auto fieldIdx = rowType.getChildIdxIfExists(names[channel]);
+      NIMBLE_USER_CHECK(
+          fieldIdx.has_value(),
+          "Struct field must be in the file or constant: {}",
+          names[channel]);
+      types[channel] = rowType.childAt(*fieldIdx);
+      children[channel] = projectChild(row->childAt(*fieldIdx), *fieldIdx);
+    }
+    return makeStruct(
+        *input, std::move(names), std::move(types), std::move(children), pool);
+  }
+
+  // Returns the rows of 'input', which 'reader_' returned, that pass the
+  // filters, with the columns and struct fields that the scan projects.
+  VectorPtr filterAndProject(
+      const VectorPtr& input,
+      const dwio::common::Mutation* mutation) const {
+    // Finds the rows that pass all filters, also those on nested fields, and
+    // projects nothing. Comes before projectFields(), which drops the struct
+    // fields that the scan only filters on, such as 's.y' in a scan of 's.x'
+    // where 's.y = 1'.
+    const auto passed = filterRows(input, *scanSpec_, mutation);
+    if (columnsWithFieldProjection_.empty()) {
+      return projectRows(input, *scanSpec_, passed).output;
+    }
+    // projectRows() picks whole columns and rows, and does not look into
+    // structs. So projectFields() gives them the fields of the scan first.
+    const auto& type = input->type()->asRow();
+    auto children = input->asChecked<RowVector>()->children();
+    for (const auto i : columnsWithFieldProjection_) {
+      children[i] = projectFields(
+          children[i],
+          *reader_->type()->childAt(i),
+          scanSpec_->childByName(type.nameOf(i)));
+    }
+    return projectRows(
+               makeStruct(
+                   *input,
+                   type.names(),
+                   type.children(),
+                   std::move(children),
+                   &reader_->memoryPool()),
+               *scanSpec_,
+               passed)
+        .output;
+  }
+
+  const std::unique_ptr<facebook::nimble::BatchReader> reader_;
+  const std::shared_ptr<common::ScanSpec> scanSpec_;
+  // How columns and struct fields map to those of the file.
+  const dwio::common::ColumnMappingMode columnMappingMode_;
+  // Columns that filterAndProject() passes to projectFields() in each batch,
+  // from findColumnsWithFieldProjection(). All other columns need no change.
+  // Found once, because connectors set the constants and the projection of the
+  // scan spec before they create the row reader.
+  const std::vector<column_index_t> columnsWithFieldProjection_;
+  // The type instance of the last vector that 'reader_' returned. Identifies
+  // the vectors of 'reader_' even if their type is not equal to
+  // reader_->type(), as for a flat map read as a struct.
+  TypePtr rawResultType_;
 };
 
-// Checks that the structs inside the arrays and maps of 'requestedType' list
-// their fields in file order, because NimbleRowReader does not reorder them.
-// Requested fields past the file's last field read as nulls.
-void checkCollectionFieldOrder(
-    const Type& requestedType,
-    const Type& fileType,
-    std::string_view dataFileName) {
-  if (requestedType.kind() != fileType.kind()) {
-    // The field readers check that the kinds match.
-    return;
+// Returns the type to read a file, or a column or field of it, of 'fileType'
+// with, for a scan that requests 'requestedType'. The fields of each struct are
+// in file order, because the field readers bind them by position. Fields that
+// the file lacks follow, which the field readers return nulls for.
+TypePtr makeReadType(const TypePtr& fileType, const TypePtr& requestedType) {
+  if (fileType->kind() != requestedType->kind()) {
+    // The field readers widen the values or fail.
+    return requestedType;
   }
-  const auto numChildren = std::min(requestedType.size(), fileType.size());
-  for (size_t i = 0; i < numChildren; ++i) {
-    if (requestedType.isRow()) {
-      const auto& requestedName = requestedType.asRow().nameOf(i);
-      const auto& fileName = fileType.asRow().nameOf(i);
-      if (requestedName != fileName) {
-        NIMBLE_NOT_IMPLEMENTED(
-            "Struct fields inside an array or map must be in file order for "
-            "the batch Nimble reader: requested {}, file {} in {}",
-            requestedName,
-            fileName,
-            dataFileName);
-      }
-    }
-    checkCollectionFieldOrder(
-        *requestedType.childAt(i), *fileType.childAt(i), dataFileName);
+  const auto makeChildType = [&](uint32_t childIdx) {
+    return makeReadType(
+        fileType->childAt(childIdx), requestedType->childAt(childIdx));
+  };
+  if (fileType->isArray()) {
+    return ARRAY(makeChildType(0));
   }
-}
-
-// Returns the fields of 'fileRow' in file order, because the field readers bind
-// the fields of a ROW to the file by position. Fields that 'scanSpec' reads, or
-// all fields if it is null, take the type of the field of the same name in
-// 'requestedRow'. Below the root, requested fields that the file lacks follow
-// and read as nulls. The caller fills those of the root.
-RowTypePtr resolveRowByName(
-    const RowType& requestedRow,
-    const RowType& fileRow,
-    const common::ScanSpec* scanSpec,
-    bool isRoot,
-    std::string_view dataFileName) {
-  std::vector<std::string> names;
-  std::vector<TypePtr> types;
-  names.reserve(fileRow.size() + requestedRow.size());
-  types.reserve(fileRow.size() + requestedRow.size());
-  for (size_t i = 0; i < fileRow.size(); ++i) {
-    const auto& name = fileRow.nameOf(i);
-    const auto& fileType = fileRow.childAt(i);
-    names.push_back(name);
-
-    const auto requestedIdx = requestedRow.getChildIdxIfExists(name);
-    const auto* childSpec =
-        scanSpec == nullptr ? nullptr : scanSpec->childByName(name);
-    // A constant in the root may be left over from a file that lacked the
-    // column.
-    const bool isRead = scanSpec == nullptr ||
-        (childSpec != nullptr && (isRoot || !childSpec->isConstant()));
-    if (!requestedIdx.has_value() || !isRead) {
-      types.push_back(fileType);
-      continue;
-    }
-    const auto& requestedType = requestedRow.childAt(*requestedIdx);
-    if (requestedType->isRow() && fileType->isRow()) {
-      const bool readsAllFields =
-          childSpec == nullptr || childSpec->children().empty();
-      types.push_back(resolveRowByName(
-          requestedType->asRow(),
-          fileType->asRow(),
-          readsAllFields ? nullptr : childSpec,
-          /*isRoot=*/false,
-          dataFileName));
+  if (fileType->isMap()) {
+    return MAP(makeChildType(0), makeChildType(1));
+  }
+  if (!fileType->isRow()) {
+    return requestedType;
+  }
+  const auto& fileRow = fileType->asRow();
+  const auto& requestedRow = requestedType->asRow();
+  auto names = fileRow.names();
+  auto types = fileRow.children();
+  for (column_index_t i = 0; i < requestedRow.size(); ++i) {
+    const auto& name = requestedRow.nameOf(i);
+    const auto& type = requestedRow.childAt(i);
+    if (const auto fileIdx = fileRow.getChildIdxIfExists(name)) {
+      types[*fileIdx] = makeReadType(types[*fileIdx], type);
     } else {
-      checkCollectionFieldOrder(*requestedType, *fileType, dataFileName);
-      types.push_back(requestedType);
-    }
-  }
-  if (!isRoot) {
-    for (size_t i = 0; i < requestedRow.size(); ++i) {
-      if (!fileRow.containsChild(requestedRow.nameOf(i))) {
-        names.push_back(requestedRow.nameOf(i));
-        types.push_back(requestedRow.childAt(i));
-      }
+      names.push_back(name);
+      types.push_back(type);
     }
   }
   return ROW(std::move(names), std::move(types));
 }
 
-// Appends to 'targetNodes' the node IDs in 'target' of the nodes in 'source'
-// that 'selector' reads, matching struct fields by name.
-void mapSelectedNodes(
+// Appends to 'readNodes' the node IDs in 'readType' of the columns and fields
+// that both 'selector', which has the schema 'selectorType', and 'spec' read.
+// Matches struct fields by name. 'spec' reads all fields of a struct if it is
+// null or lists none, else those that it lists and does not set to a constant.
+void collectReadNodes(
     const dwio::common::ColumnSelector& selector,
-    const dwio::common::TypeWithId& source,
-    const dwio::common::TypeWithId& target,
-    std::vector<uint64_t>& targetNodes) {
-  targetNodes.push_back(target.id());
-  if (source.type()->kind() != target.type()->kind()) {
-    return;
-  }
-  for (uint32_t i = 0; i < source.size(); ++i) {
-    const auto& sourceChild = *source.childAt(i);
-    if (!selector.shouldReadNode(sourceChild.id())) {
+    const dwio::common::TypeWithId& selectorType,
+    const dwio::common::TypeWithId& readType,
+    const common::ScanSpec* spec,
+    std::vector<uint64_t>& readNodes) {
+  readNodes.push_back(readType.id());
+  const auto& type = *readType.type();
+  const bool listsFields =
+      type.isRow() && spec != nullptr && !spec->children().empty();
+  for (uint32_t i = 0; i < readType.size(); ++i) {
+    const auto* childSpec = findChildSpec(spec, type, i);
+    if (listsFields && (childSpec == nullptr || childSpec->isConstant())) {
       continue;
     }
-    std::optional<uint32_t> targetIdx{i};
-    if (source.type()->isRow()) {
-      targetIdx = target.type()->asRow().getChildIdxIfExists(
-          source.type()->asRow().nameOf(i));
+    const auto selectorIdx = type.isRow()
+        ? selectorType.type()->asRow().getChildIdxIfExists(
+              type.asRow().nameOf(i))
+        : std::optional<uint32_t>(i);
+    if (!selectorIdx.has_value()) {
+      continue;
     }
-    if (targetIdx.has_value()) {
-      mapSelectedNodes(
-          selector, sourceChild, *target.childAt(*targetIdx), targetNodes);
+    const auto& selectorChild = *selectorType.childAt(*selectorIdx);
+    if (selector.shouldReadNode(selectorChild.id())) {
+      collectReadNodes(
+          selector, selectorChild, *readType.childAt(i), childSpec, readNodes);
     }
   }
-}
-
-// Returns a selector over 'rowType' that reads the nodes 'selector' reads.
-std::shared_ptr<dwio::common::ColumnSelector> rebindSelector(
-    const dwio::common::ColumnSelector& selector,
-    const RowTypePtr& rowType) {
-  std::vector<uint64_t> nodes;
-  mapSelectedNodes(
-      selector,
-      *selector.getSchemaWithId(),
-      *dwio::common::TypeWithId::create(rowType),
-      nodes);
-  return std::make_shared<dwio::common::ColumnSelector>(
-      rowType, nodes, /*filterByNodes=*/true);
-}
-
-// Returns the type of the file, with field names in lowercase if 'options' asks
-// for it.
-RowTypePtr readFileType(
-    const std::shared_ptr<facebook::nimble::TabletReader>& tabletReader,
-    const dwio::common::ReaderOptions& options) {
-  const facebook::nimble::BatchReader reader(
-      tabletReader, options.memoryPool());
-  return options.fileColumnNamesReadAsLowerCase()
-      ? asRowType(facebook::nimble::withLowerCaseFieldNames(reader.type()))
-      : reader.type();
 }
 
 class NimbleReader : public dwio::common::Reader {
@@ -586,73 +485,19 @@ class NimbleReader : public dwio::common::Reader {
       const dwio::common::ReaderOptions& options,
       const std::shared_ptr<ReadFile>& readFile,
       const FileIoContext& fileIoContext)
-      : options_(options), readFile_(readFile), tabletReader_([&]() {
+      : options_(options),
+        readFile_(readFile),
+        tabletReader_([&]() {
           auto tabletOptions =
               facebook::nimble::TabletReader::configureOptions(options);
           tabletOptions.fileIoContext = fileIoContext;
           return facebook::nimble::TabletReader::create(
               readFile_, &options.memoryPool(), tabletOptions);
-        }()) {
-    // Field-id column resolution: when the caller requests
-    // `kFieldId` mode, walk the file's NIMBLE Type tree in
-    // lockstep with the requested file schema + per-column field-id
-    // tree, then rewrite `options_.fileSchema()` to use the file's
-    // column names at every nested-Row level. The downstream
-    // name-based selector path then resolves each requested column to
-    // its file column even after column renames at top-level, struct
-    // fields, array element fields, and map key/value fields. See
-    // `FieldIdResolver.h` for the recursion contract.
-    //
-    // This walk only fires when the table's per-column field-id tree
-    // was set on ReaderOptions and a field-id attribute key is provided;
-    // otherwise it is a no-op and the existing position/name-based
-    // behavior is preserved. With `requireFieldIds()`, the reader fails
-    // instead of falling back.
-    if (options_.columnMappingMode() ==
-        dwio::common::ColumnMappingMode::kFieldId) {
-      facebook::nimble::BatchReader tmpReader(
-          tabletReader_, options.memoryPool());
-      if (!options_.fileSchema()) {
-        options_.setFileSchema(tmpReader.type());
-      }
-      const auto& nimbleSchemaType = tmpReader.schema();
-      const auto& fieldIdAttributeKey = options_.fieldIdAttributeKey();
-      const bool requireFieldIds = options_.requireFieldIds();
-      if (requireFieldIds) {
-        NIMBLE_USER_CHECK(
-            !options_.fieldIds().empty(),
-            "Field-ID column mapping must have field IDs: {}",
-            readFile_->getName());
-        NIMBLE_USER_CHECK(
-            !fieldIdAttributeKey.empty(),
-            "Field-ID column mapping must have a field-ID attribute key: {}",
-            readFile_->getName());
-      }
-      if (nimbleSchemaType != nullptr && !options_.fieldIds().empty() &&
-          !fieldIdAttributeKey.empty()) {
-        auto resolution = resolveSchema(
-            options_.fileSchema(),
-            options_.fieldIds(),
-            *nimbleSchemaType,
-            fieldIdAttributeKey,
-            requireFieldIds,
-            readFile_->getName());
-        if (resolution.has_value()) {
-          tableNamedSchema_ = resolution->tableNamedSchema;
-          options_.setFileSchema(resolution->fileNamedSchema);
-        }
-      }
-    } else if (
-        options_.columnMappingMode() ==
-            dwio::common::ColumnMappingMode::kName &&
-        options_.fileSchema()) {
-      requestedSchema_ = options_.fileSchema();
-      options_.setFileSchema(readFileType(tabletReader_, options));
-      tableNamedSchema_ = resolveByName(*requestedSchema_);
-    } else if (!options_.fileSchema()) {
-      options_.setFileSchema(readFileType(tabletReader_, options));
-    }
-  }
+        }()),
+        rowType_(
+            isPositionMapping() && options_.fileSchema() != nullptr
+                ? options_.fileSchema()
+                : loadFileSchema()) {}
 
   std::optional<uint64_t> numberOfRows() const override {
     return tabletReader_->tabletRowCount();
@@ -666,13 +511,7 @@ class NimbleReader : public dwio::common::Reader {
   }
 
   const RowTypePtr& rowType() const override {
-    // When field-id or name resolution ran, the exposed (table-named) schema
-    // carries the requested column names (file columns renamed by matched field
-    // id) and types, while options_.fileSchema() holds the on-disk
-    // (file-named) schema. The caller does by-name matching / null-fill against
-    // rowType(), so it must see the table-named schema.
-    return tableNamedSchema_ != nullptr ? tableNamedSchema_
-                                        : options_.fileSchema();
+    return rowType_;
   }
 
   const std::shared_ptr<const dwio::common::TypeWithId>& typeWithId()
@@ -706,66 +545,99 @@ class NimbleReader : public dwio::common::Reader {
     };
 
     const auto& scanSpec = options_.scanSpec();
+    const auto readSchema = makeReadSchema(options);
+    const auto& flatMapsAsStruct = options.mapColumnIdAsStruct();
     auto selector = options.selector();
-    if (!selector) {
+    if (selector != nullptr) {
+      facebook::nimble::populateFeatureSelector(
+          *selector, flatMapsAsStruct, params);
+    } else {
+      if (!flatMapsAsStruct.empty()) {
+        // These are node IDs of rowType(), which has no fields that the file
+        // lacks.
+        facebook::nimble::populateFeatureSelector(
+            dwio::common::ColumnSelector(rowType_), flatMapsAsStruct, params);
+      }
       selector =
-          dwio::common::ColumnSelector::fromScanSpec(*scanSpec, rowType());
+          dwio::common::ColumnSelector::fromScanSpec(*scanSpec, readSchema);
+      facebook::nimble::populateFeatureSelector(
+          *selector, /*asStructMap=*/{}, params);
     }
-    facebook::nimble::populateFeatureSelector(
-        *selector, options.mapColumnIdAsStruct(), params);
-    const bool isNameMapping =
-        options_.columnMappingMode() == dwio::common::ColumnMappingMode::kName;
-    auto requestedType = requestedSchema_;
-    // The requested type in 'options' is the schema of the caller's selector if
-    // there is one. Without a selector, the file schema that the caller set in
-    // the reader options takes precedence.
-    const bool useRowReaderType = isNameMapping &&
-        options.requestedType() != nullptr &&
-        (options.selector() != nullptr || requestedSchema_ == nullptr);
-    if (useRowReaderType) {
-      // rowType() does not reflect this type. Resolving it changes the node
-      // IDs, so the feature selection above uses the schema the caller knows.
-      requestedType = options.requestedType();
-      const auto resolvedType = resolveByName(*requestedType);
-      selector = options.selector() != nullptr
-          ? rebindSelector(*selector, resolvedType)
-          : dwio::common::ColumnSelector::fromScanSpec(*scanSpec, resolvedType);
-    }
+    std::vector<uint64_t> readNodes;
+    collectReadNodes(
+        *selector,
+        *selector->getSchemaWithId(),
+        *dwio::common::TypeWithId::create(readSchema),
+        scanSpec.get(),
+        readNodes);
     auto reader = std::make_unique<facebook::nimble::BatchReader>(
         tabletReader_,
         options_.memoryPool(),
-        std::move(selector),
+        std::make_shared<dwio::common::ColumnSelector>(
+            readSchema, readNodes, /*filterByNodes=*/true),
         std::move(params));
     return std::make_unique<NimbleRowReader>(
-        std::move(reader),
-        scanSpec,
-        /*projectNestedStructs=*/isNameMapping || tableNamedSchema_ != nullptr,
-        std::move(requestedType));
+        std::move(reader), scanSpec, options_.columnMappingMode());
   }
 
  private:
-  // Returns the columns of the file in file order, with the types that
-  // 'requestedType' has for the columns of the same names. Requires
-  // options_.fileSchema() to be the schema of the file.
-  RowTypePtr resolveByName(const RowType& requestedType) const {
-    return resolveRowByName(
-        requestedType,
-        *options_.fileSchema(),
-        options_.scanSpec().get(),
-        /*isRoot=*/true,
-        readFile_->getName());
+  bool isPositionMapping() const {
+    return options_.columnMappingMode() ==
+        dwio::common::ColumnMappingMode::kPosition;
   }
 
-  dwio::common::ReaderOptions options_;
-  std::shared_ptr<ReadFile> readFile_;
-  std::shared_ptr<facebook::nimble::TabletReader> tabletReader_;
+  // Returns the schema of the file with the names of options_.fileSchema().
+  RowTypePtr loadFileSchema() const {
+    // Keeps the preloaded schema for the row reader, which loads it again.
+    const auto nimbleSchema =
+        tabletReader_->loadSchema(&options_.memoryPool(), /*keepCache=*/true);
+    return facebook::nimble::renameColumns(
+        *nimbleSchema,
+        asRowType(facebook::nimble::convertToVeloxType(*nimbleSchema)),
+        options_);
+  }
+
+  // Returns the names and types of the columns and struct fields that a scan
+  // with 'options' requests. Takes them from the first of these that the caller
+  // set, or returns nullptr if none is, which reads the file as it is:
+  // - The schema of the column selector in 'options'.
+  // - The schema of the table in options_.fileSchema().
+  // - options.requestedType(), the columns to read and the types to read them
+  //   as. A caller without a table schema may list only the columns of the
+  //   scan, in the order of the scan. That does not tell which columns to read
+  //   by position, so mapping by position does not use it.
+  RowTypePtr getRequestedType(
+      const dwio::common::RowReaderOptions& options) const {
+    if (options.selector() != nullptr) {
+      return options.selector()->getSchema();
+    }
+    if (options_.fileSchema() != nullptr) {
+      return options_.fileSchema();
+    }
+    return isPositionMapping() ? nullptr : options.requestedType();
+  }
+
+  // Returns the type to read the columns of the file with for a scan with
+  // 'options'.
+  RowTypePtr makeReadSchema(
+      const dwio::common::RowReaderOptions& options) const {
+    const auto requestedType = getRequestedType(options);
+    if (requestedType == nullptr) {
+      return rowType_;
+    }
+    // By position, the requested columns and fields are in file order.
+    return isPositionMapping()
+        ? requestedType
+        : asRowType(makeReadType(rowType_, requestedType));
+  }
+
+  const dwio::common::ReaderOptions options_;
+  const std::shared_ptr<ReadFile> readFile_;
+  const std::shared_ptr<facebook::nimble::TabletReader> tabletReader_;
+  // The type of the file, with the names that its columns have in
+  // options_.fileSchema(). If the columns map by position, the latter itself.
+  const RowTypePtr rowType_;
   mutable std::shared_ptr<const dwio::common::TypeWithId> typeWithId_;
-  // Set when field-id or name resolution put the requested (table) schema in
-  // file order. In field-id mode, gates nested-struct projection in
-  // createRowReader().
-  RowTypePtr tableNamedSchema_;
-  // The file schema the caller set, in name column mapping mode.
-  RowTypePtr requestedSchema_;
 };
 
 } // namespace

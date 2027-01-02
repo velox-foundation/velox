@@ -662,26 +662,37 @@ void ScanSpec::applyFilter(
     return;
   }
 
-  auto& rowType = vector.type()->asRow();
-  if (vector.encoding() == VectorEncoding::Simple::ROW) {
-    auto rowVector = vector.asUnchecked<RowVector>();
-    for (int i = 0; i < rowType.size(); ++i) {
-      if (auto* child = childByName(rowType.nameOf(i))) {
-        child->applyFilter(*rowVector->childAt(i), size, result);
-      }
+  const auto& rowType = vector.type()->asRow();
+  const bool isRowEncoding = vector.encoding() == VectorEncoding::Simple::ROW;
+  DecodedVector decoded;
+  if (!isRowEncoding) {
+    decoded.decode(vector);
+  }
+  const auto* rowVector =
+      (isRowEncoding ? &vector : decoded.base())->asUnchecked<RowVector>();
+  for (column_index_t i = 0; i < rowType.size(); ++i) {
+    const auto* child = childByName(rowType.nameOf(i));
+    // Skips fields without a filter, which may not have been read, and those
+    // whose filters are disabled while the filters of 'this' are not.
+    if (child == nullptr || !child->hasFilterIgnoringDisabled() ||
+        (child->filterDisabled_ && !filterDisabled_)) {
+      continue;
     }
-  } else {
-    DecodedVector decoded{vector};
-    auto rowVector = decoded.base()->asUnchecked<RowVector>();
-
-    for (int i = 0; i < rowType.size(); ++i) {
-      if (auto* child = childByName(rowType.nameOf(i))) {
-        child->applyFilter(
-            *(decoded.wrap(
-                rowVector->childAt(i), *vector.pool(), vector.size())),
-            size,
-            result);
-      }
+    const auto& values = rowVector->childAt(i);
+    if (values == nullptr && child->isConstant()) {
+      child->applyFilter(
+          *BaseVector::wrapInConstant(size, 0, child->constantValue()),
+          size,
+          result);
+      continue;
+    }
+    VELOX_CHECK_NOT_NULL(
+        values, "Field with a filter must be read: {}", child->fieldName());
+    if (isRowEncoding) {
+      child->applyFilter(*values, size, result);
+    } else {
+      child->applyFilter(
+          *decoded.wrap(values, *vector.pool(), vector.size()), size, result);
     }
   }
 }

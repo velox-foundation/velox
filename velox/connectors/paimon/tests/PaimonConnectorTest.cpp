@@ -18,6 +18,7 @@
 #include <fmt/ranges.h>
 #include <folly/init/Init.h>
 #include <folly/lang/Bits.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
@@ -1224,7 +1225,8 @@ TEST_F(PaimonConnectorTest, appendOnlySingleFile) {
 
 // Reads of data files without field IDs fail, since Paimon Java stamps them on
 // every data file and binding the columns of a file by name could bind a
-// column to a dropped one.
+// column to a dropped one. The error names the file, next to the split and the
+// task, since a split can have many files.
 TEST_F(PaimonConnectorTest, dataFileWithoutFieldIds) {
   const auto input = makeRowVector(
       {"c0", "c1"},
@@ -1233,17 +1235,31 @@ TEST_F(PaimonConnectorTest, dataFileWithoutFieldIds) {
   const auto plan = makePaimonScanPlan(input->rowType());
   for (auto format : fileFormats()) {
     SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
-    const auto files = makeFilePaths(1);
-    writeFile(files[0]->getPath(), input, format, /*fieldIds=*/{});
-    VELOX_ASSERT_USER_THROW(
-        exec::test::AssertQueryBuilder(plan)
-            .split(makePaimonSplit(
-                {files[0]->getPath()}, PaimonTableType::kAppendOnly, format))
-            .copyResults(pool()),
-        fmt::format(
-            "File column must have a field ID in field-ID column mapping "
-            "mode: c0 in {}",
-            files[0]->getPath()));
+    const auto files = makeFilePaths(2);
+    writeFile(files[0]->getPath(), input, format);
+    writeFile(files[1]->getPath(), input, format, /*fieldIds=*/{});
+    try {
+      exec::test::AssertQueryBuilder(plan)
+          .split(makePaimonSplit(
+              {files[0]->getPath(), files[1]->getPath()},
+              PaimonTableType::kAppendOnly,
+              format))
+          .copyResults(pool());
+      FAIL() << "Expected an error for the file without field IDs";
+    } catch (const VeloxUserError& e) {
+      EXPECT_THAT(
+          e.message(),
+          testing::HasSubstr(
+              "File column must have a field ID in field-ID column mapping "
+              "mode: c0"));
+      EXPECT_THAT(
+          e.context(),
+          testing::StartsWith(
+              fmt::format(
+                  "File [{}] Split [PaimonConnectorSplit[",
+                  files[1]->getPath())));
+      EXPECT_THAT(e.context(), testing::HasSubstr("] Task "));
+    }
   }
 
   // An ORC file of a Hive table.
@@ -1530,6 +1546,7 @@ TEST_F(PaimonConnectorTest, appendOnlySchemaEvolution) {
 // file reads as null, as Paimon Java reads it, and filters see the null, so
 // merge reads and raw reads return the same rows.
 TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
+  registerBatchNimbleReader();
   // The current schema renamed 'r.y' to 'r.y2' and added 'r.z' before 'r.x',
   // renamed 'a.q' to 'a.q2' and added 'a.n', dropped 'm.u', renamed 'm.v' to
   // 'm.v2' and added 'm.w', and replaced the only fields of 's', 't.e' and
@@ -1790,60 +1807,85 @@ TEST_F(PaimonConnectorTest, nestedFieldsByFieldId) {
         format,
         /*rowKinds=*/{},
         {.fieldIds = oldSchema.fieldIds});
-    for (const auto& testData : testSettings) {
+    for (const bool selectiveNimbleReader :
+         selectiveNimbleReaderSettings(format)) {
       SCOPED_TRACE(
-          fmt::format("{}, format {}", testData.debugString(), format));
-      exec::test::AssertQueryBuilder(testData.plan)
-          .split(makePaimonSplit(
-              {files[0]->getPath()}, PaimonTableType::kAppendOnly, format))
-          .assertResults({testData.expected});
-    }
-    {
-      // The rows that one file reads as null read from the next file again.
-      SCOPED_TRACE(fmt::format("files of both schemas, format {}", format));
-      exec::test::AssertQueryBuilder(allColumnsPlan)
-          .split(makePaimonSplit(
-              {files[0]->getPath(), files[2]->getPath()},
-              PaimonTableType::kAppendOnly,
-              format))
-          .assertResults({expected, currentInput});
-    }
-    {
-      // One data source reads both splits, so the rows that the first split
-      // reads as null read from the second split again.
-      SCOPED_TRACE(fmt::format("splits of both schemas, format {}", format));
-      exec::test::AssertQueryBuilder(allColumnsPlan)
-          .maxDrivers(1)
-          .config(core::QueryConfig::kMaxSplitPreloadPerDriver, 0)
-          .splits({
-              makePaimonSplit(
-                  {files[0]->getPath()}, PaimonTableType::kAppendOnly, format),
-              makePaimonSplit(
-                  {files[2]->getPath()}, PaimonTableType::kAppendOnly, format),
-          })
-          .assertResults({expected, currentInput});
-    }
-    // Merge reads take no filters on columns other than keys, so only the
-    // read of all columns runs. Partial updates merge the values they read
-    // with the keys, and deduplication reads the values of the rows it keeps.
-    for (const std::string mergeEngine : {"deduplicate", "partial-update"}) {
-      SCOPED_TRACE(
-          fmt::format("{} merge read, format {}", mergeEngine, format));
-      const auto plan = makeScanPlan(
-          rowType,
-          makeTableHandle(
-              currentSchema,
-              PaimonTableType::kPrimaryKey,
-              /*primaryKeys=*/{"id"},
-              /*options=*/{{"merge-engine", mergeEngine}},
-              /*subfieldFilters=*/{},
-              /*schemas=*/{}));
-      exec::test::AssertQueryBuilder(plan)
-          .split(makePaimonSplit(
-              {primaryKeyFile},
-              PaimonTableType::kPrimaryKey,
-              /*rawConvertible=*/false))
-          .assertResults({expected});
+          fmt::format("selectiveNimbleReader {}", selectiveNimbleReader));
+      for (const auto& testData : testSettings) {
+        SCOPED_TRACE(
+            fmt::format("{}, format {}", testData.debugString(), format));
+        exec::test::AssertQueryBuilder(testData.plan)
+            .connectorSessionProperty(
+                kPaimonConnectorId,
+                connector::FileConfig::kSelectiveNimbleReaderEnabledSession,
+                selectiveNimbleReader ? "true" : "false")
+            .split(makePaimonSplit(
+                {files[0]->getPath()}, PaimonTableType::kAppendOnly, format))
+            .assertResults({testData.expected});
+      }
+      {
+        // The rows that one file reads as null read from the next file again.
+        SCOPED_TRACE(fmt::format("files of both schemas, format {}", format));
+        exec::test::AssertQueryBuilder(allColumnsPlan)
+            .connectorSessionProperty(
+                kPaimonConnectorId,
+                connector::FileConfig::kSelectiveNimbleReaderEnabledSession,
+                selectiveNimbleReader ? "true" : "false")
+            .split(makePaimonSplit(
+                {files[0]->getPath(), files[2]->getPath()},
+                PaimonTableType::kAppendOnly,
+                format))
+            .assertResults({expected, currentInput});
+      }
+      {
+        // One data source reads both splits, so the rows that the first split
+        // reads as null read from the second split again.
+        SCOPED_TRACE(fmt::format("splits of both schemas, format {}", format));
+        exec::test::AssertQueryBuilder(allColumnsPlan)
+            .maxDrivers(1)
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, 0)
+            .connectorSessionProperty(
+                kPaimonConnectorId,
+                connector::FileConfig::kSelectiveNimbleReaderEnabledSession,
+                selectiveNimbleReader ? "true" : "false")
+            .splits({
+                makePaimonSplit(
+                    {files[0]->getPath()},
+                    PaimonTableType::kAppendOnly,
+                    format),
+                makePaimonSplit(
+                    {files[2]->getPath()},
+                    PaimonTableType::kAppendOnly,
+                    format),
+            })
+            .assertResults({expected, currentInput});
+      }
+      // Merge reads take no filters on columns other than keys, so only the
+      // read of all columns runs. Partial updates merge the values they read
+      // with the keys, and deduplication reads the values of the rows it keeps.
+      for (const std::string mergeEngine : {"deduplicate", "partial-update"}) {
+        SCOPED_TRACE(
+            fmt::format("{} merge read, format {}", mergeEngine, format));
+        const auto plan = makeScanPlan(
+            rowType,
+            makeTableHandle(
+                currentSchema,
+                PaimonTableType::kPrimaryKey,
+                /*primaryKeys=*/{"id"},
+                /*options=*/{{"merge-engine", mergeEngine}},
+                /*subfieldFilters=*/{},
+                /*schemas=*/{}));
+        exec::test::AssertQueryBuilder(plan)
+            .connectorSessionProperty(
+                kPaimonConnectorId,
+                connector::FileConfig::kSelectiveNimbleReaderEnabledSession,
+                selectiveNimbleReader ? "true" : "false")
+            .split(makePaimonSplit(
+                {primaryKeyFile},
+                PaimonTableType::kPrimaryKey,
+                /*rawConvertible=*/false))
+            .assertResults({expected});
+      }
     }
   }
 }
@@ -5559,6 +5601,7 @@ TEST_F(PaimonConnectorTest, schemaEvolutionWidening) {
 // values, so that no row is dropped, and no file skipped by its stats, for file
 // values that fail them.
 TEST_F(PaimonConnectorTest, schemaEvolutionCasts) {
+  registerBatchNimbleReader();
   struct TestParam {
     // Column 'v' of the file, in the type of schema 0.
     VectorPtr input;
@@ -5761,15 +5804,25 @@ TEST_F(PaimonConnectorTest, schemaEvolutionCasts) {
           {oldFile,
            makeDataFile(files[1]->getPath(), format, /*schemaId=*/1),
            oldFile});
-      for (const auto& [plan, expected] : plans) {
+      for (const bool selectiveNimbleReader :
+           selectiveNimbleReaderSettings(format)) {
         SCOPED_TRACE(
-            fmt::format(
-                "{}, format {}, output {}",
-                testData.debugString(),
-                format,
-                expected->type()->toString()));
-        exec::test::AssertQueryBuilder(plan).split(split).assertResults(
-            {expected, expected, expected});
+            fmt::format("selectiveNimbleReader {}", selectiveNimbleReader));
+        for (const auto& [plan, expected] : plans) {
+          SCOPED_TRACE(
+              fmt::format(
+                  "{}, format {}, output {}",
+                  testData.debugString(),
+                  format,
+                  expected->type()->toString()));
+          exec::test::AssertQueryBuilder(plan)
+              .connectorSessionProperty(
+                  kPaimonConnectorId,
+                  connector::FileConfig::kSelectiveNimbleReaderEnabledSession,
+                  selectiveNimbleReader ? "true" : "false")
+              .split(split)
+              .assertResults({expected, expected, expected});
+        }
       }
     }
   }

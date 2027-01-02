@@ -86,10 +86,11 @@ class ScanSpec {
   }
 
   /// Enables or disables the filters of 'this' and its descendants in the
-  /// readers. While disabled, filter() and numMetadataFilters() report none
-  /// and applyFilter() still evaluates them. Call resetCachedValues() on the
-  /// root afterwards. setDeltaUpdate() drives the same state, so a column
-  /// has either a delta update or a caller of this method, never both.
+  /// readers. While disabled, filter() and numMetadataFilters() report none,
+  /// and only applyFilter() on a disabled spec still evaluates them. Call
+  /// resetCachedValues() on the root afterwards. setDeltaUpdate() drives the
+  /// same state, so a column has either a delta update or a caller of this
+  /// method, never both.
   void setFilterEnabled(bool enabled) {
     enableFilterInSubTree(enabled);
   }
@@ -192,8 +193,10 @@ class ScanSpec {
     return projectOut_ || deltaUpdate_;
   }
 
-  /// Position in the RowVector returned by the top level scan. Applies
-  /// only to children of the root struct where projectOut_ is true.
+  /// Position of the values in the RowVector that the scan returns for the
+  /// containing struct: the root for a column, or the enclosing struct for a
+  /// field at any depth. Applies only where projectOut_ is true. Map keys, map
+  /// values and array elements have none.
   column_index_t channel() const {
     return channel_;
   }
@@ -404,10 +407,14 @@ class ScanSpec {
   /// Apply filter to the first `size' rows of input `vector' and set the passed
   /// bits in `result'.  `size' is usually the size of top most RowVector, since
   /// the child could be larger in some suboptimal/corrupted cases and we do not
-  /// want to crash the process for it.
+  /// want to crash the process for it.  If a struct field was not read, i.e.
+  /// its child vector is null, its filter tests the constant of its spec, and
+  /// fails if there is none.
   ///
-  /// This method is used by non-selective reader and delta update, so it
-  /// ignores the filterDisabled_ state.
+  /// Non-selective readers, delta updates and the owners of disabled filters
+  /// use this method after the read. So it applies the filters of 'this' also
+  /// if they are disabled. It skips filters below 'this' that are disabled
+  /// while those of 'this' are not, which their owner applies.
   void applyFilter(
       const BaseVector& vector,
       vector_size_t size,

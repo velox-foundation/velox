@@ -122,7 +122,7 @@ class PaimonFileReader : public connector::FileSplitReader {
   // 'afterOpen', if set, once the file is open and the ScanSpec is adapted to
   // it, before the filters test the file. Opens no row reader and returns
   // false if the file is missing and ignored, has no rows, or its statistics
-  // rule out every row.
+  // rule out every row. The context of its errors names the file.
   bool prepareFile(
       std::shared_ptr<common::MetadataFilter> metadataFilter,
       dwio::common::RuntimeStats& runtimeStats,

@@ -66,6 +66,7 @@ add_library(
 target_link_libraries(
   nimble_velox_common
   nimble_common
+  velox_dwio_common
   velox_functions_string
   velox_type
   Folly::folly

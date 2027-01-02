@@ -517,8 +517,7 @@ TEST_F(E2EWriterTest, fieldIdMappingRequireFieldIds) {
             fieldIds,
             /*fieldIdAttributeKey=*/"",
             /*requireFieldIds=*/true),
-        "File column must have a field ID in field-ID column mapping mode: "
-        "y in <InMemoryReadFile>");
+        "File column must have a field ID in field-ID column mapping mode: y");
   }
   {
     // The file has no field ids, so by default the reader renames its columns
@@ -533,8 +532,7 @@ TEST_F(E2EWriterTest, fieldIdMappingRequireFieldIds) {
             fieldIds,
             /*fieldIdAttributeKey=*/"",
             /*requireFieldIds=*/true),
-        "File column must have a field ID in field-ID column mapping mode: "
-        "a in <InMemoryReadFile>");
+        "File column must have a field ID in field-ID column mapping mode: a");
     const auto rowType = readWithFieldIds(
         rootPool_.get(),
         leafPool_.get(),
@@ -561,7 +559,7 @@ TEST_F(E2EWriterTest, fieldIdMappingRequireFieldIds) {
             /*fieldIdAttributeKey=*/"",
             /*requireFieldIds=*/true),
         "Field-ID column mapping must have a field ID per field of each table "
-        "ROW: <InMemoryReadFile>");
+        "ROW: ROW<x2:INTEGER,y2:INTEGER>");
   }
 }
 
