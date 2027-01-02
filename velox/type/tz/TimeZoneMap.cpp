@@ -21,9 +21,11 @@
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 
+#include <optional>
 #include <stdexcept>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Status.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/external/tzdb/exception.h"
 #include "velox/external/tzdb/tzdb_list.h"
@@ -156,6 +158,40 @@ inline bool isDigit(char c) {
   return c >= '0' && c <= '9';
 }
 
+constexpr const char* kTimePointRangeError =
+    "Timepoint is outside of supported timestamp seconds since epoch range: "
+    "[{}, {}], got {}";
+constexpr const char* kYearRangeError =
+    "Timepoint is outside of supported year range: [{}, {}], got {}";
+
+struct TimeZoneError {
+  enum class Kind {
+    kTimePointRange,
+    kYearRange,
+    kNonexistentLocalTime,
+  };
+
+  Status status;
+  Kind kind;
+  int64_t minimum{0};
+  int64_t maximum{0};
+  int64_t value{0};
+};
+
+[[noreturn]] void throwTimeZoneError(const TimeZoneError& error) {
+  switch (error.kind) {
+    case TimeZoneError::Kind::kTimePointRange:
+      VELOX_USER_FAIL(
+          kTimePointRangeError, error.minimum, error.maximum, error.value);
+    case TimeZoneError::Kind::kYearRange:
+      VELOX_USER_FAIL(
+          kYearRangeError, error.minimum, error.maximum, error.value);
+    case TimeZoneError::Kind::kNonexistentLocalTime:
+      VELOX_USER_FAIL(error.status.message());
+  }
+  VELOX_UNREACHABLE();
+}
+
 inline bool startsWith(std::string_view str, const char* prefix) {
   return str.rfind(prefix, 0) == 0;
 }
@@ -263,34 +299,43 @@ std::string normalizeTimeZone(const std::string& originalZoneId) {
 }
 
 template <typename TDuration>
-void validateRangeImpl(time_point<TDuration> timePoint) {
+std::optional<TimeZoneError> tryValidateRange(time_point<TDuration> timePoint) {
   using namespace velox::date;
   static constexpr auto kMinYear = year::min();
   static constexpr auto kMaxYear = year::max();
 
+  const auto minSeconds =
+      std::chrono::seconds(std::numeric_limits<int64_t>::min() / 1000).count();
+  const auto maxSeconds =
+      std::chrono::seconds(std::numeric_limits<int64_t>::max() / 1000).count();
+  const auto timePointValue =
+      static_cast<int64_t>(timePoint.time_since_epoch().count());
   if (timePoint.time_since_epoch() <
           std::chrono::seconds(std::numeric_limits<int64_t>::min() / 1000) ||
       timePoint.time_since_epoch() >
           std::chrono::seconds(std::numeric_limits<int64_t>::max() / 1000)) {
-    VELOX_USER_FAIL(
-        "Timepoint is outside of supported timestamp seconds since epoch range: [{}, {}], got {}",
-        std::chrono::seconds(std::numeric_limits<int64_t>::min() / 1000)
-            .count(),
-        std::chrono::seconds(std::numeric_limits<int64_t>::max() / 1000)
-            .count(),
-        static_cast<int64_t>(timePoint.time_since_epoch().count()));
+    return TimeZoneError{
+        Status::UserError(
+            kTimePointRangeError, minSeconds, maxSeconds, timePointValue),
+        TimeZoneError::Kind::kTimePointRange,
+        minSeconds,
+        maxSeconds,
+        timePointValue};
   }
   auto year = year_month_day(floor<days>(timePoint)).year();
 
   if (year < kMinYear || year > kMaxYear) {
-    // This is a special case where we intentionally throw
-    // VeloxRuntimeError to avoid it being suppressed by TRY().
-    VELOX_USER_FAIL(
-        "Timepoint is outside of supported year range: [{}, {}], got {}",
-        static_cast<int64_t>(kMinYear),
-        static_cast<int64_t>(kMaxYear),
-        static_cast<int64_t>(year));
+    const auto minimum = static_cast<int64_t>(kMinYear);
+    const auto maximum = static_cast<int64_t>(kMaxYear);
+    const auto yearValue = static_cast<int64_t>(year);
+    return TimeZoneError{
+        Status::UserError(kYearRangeError, minimum, maximum, yearValue),
+        TimeZoneError::Kind::kYearRange,
+        minimum,
+        maximum,
+        yearValue};
   }
+  return std::nullopt;
 }
 
 template <typename TDuration>
@@ -324,6 +369,39 @@ TDuration toSysImpl(
   }
 
   return getZonedTime(tz, timePoint, choose).get_sys_time().time_since_epoch();
+}
+
+folly::Expected<TimeZone::seconds, TimeZoneError> tryToSys(
+    TimeZone::seconds timestamp,
+    const tzdb::time_zone* zone,
+    std::chrono::minutes offset) {
+  if (auto error =
+          tryValidateRange(date::sys_time<TimeZone::seconds>{timestamp})) {
+    return folly::makeUnexpected(std::move(*error));
+  }
+
+  if (zone == nullptr) {
+    return timestamp - offset;
+  }
+
+  const date::local_time<TimeZone::seconds> timePoint{timestamp};
+  const auto info = zone->get_info(timePoint);
+  switch (info.result) {
+    case tzdb::local_info::unique:
+    case tzdb::local_info::ambiguous:
+      // If the time is ambiguous, pick the earlier possibility to be consistent
+      // with Presto.
+      return timestamp - info.first.offset;
+    case tzdb::local_info::nonexistent: {
+      const tzdb::nonexistent_local_time error{timePoint, info};
+      return folly::makeUnexpected(
+          TimeZoneError{
+              Status::UserError(error.what()),
+              TimeZoneError::Kind::kNonexistentLocalTime});
+    }
+    default:
+      VELOX_FAIL("Unexpected local time conversion result: {}", info.result);
+  }
 }
 
 template <typename TDuration>
@@ -380,11 +458,15 @@ std::string getName(
 } // namespace
 
 void validateRange(time_point<std::chrono::seconds> timePoint) {
-  validateRangeImpl(timePoint);
+  if (auto error = tryValidateRange(timePoint)) {
+    throwTimeZoneError(*error);
+  }
 }
 
 void validateRange(time_point<std::chrono::milliseconds> timePoint) {
-  validateRangeImpl(timePoint);
+  if (auto error = tryValidateRange(timePoint)) {
+    throwTimeZoneError(*error);
+  }
 }
 
 std::string getTimeZoneName(int64_t timeZoneID) {
@@ -543,14 +625,11 @@ TimeZone::seconds TimeZone::utcOffset(TimeZone::seconds timestamp) const {
 
 TimeZone::seconds TimeZone::toSysChecked(TimeZone::seconds timestamp) const {
   try {
-    return to_sys(timestamp);
-  } catch (const tzdb::ambiguous_local_time&) {
-    // If the time is ambiguous, pick the earlier possibility to be consistent
-    // with Presto.
-    return to_sys(timestamp, TChoose::kEarliest);
-  } catch (const tzdb::nonexistent_local_time& error) {
-    // If the time does not exist, fail the conversion.
-    VELOX_USER_FAIL(error.what());
+    const auto result = tryToSys(timestamp, tz_, offset_);
+    if (!result.hasValue()) {
+      throwTimeZoneError(result.error());
+    }
+    return result.value();
   } catch (const std::invalid_argument& error) {
     // Invalid argument means we hit a conversion not supported by
     // external/date. Need to throw a RuntimeError so that try() statements do

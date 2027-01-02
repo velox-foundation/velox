@@ -240,6 +240,25 @@ TEST(TimeZoneMapTest, timePointBoundary) {
 
   std::string expected =
       "Timepoint is outside of supported timestamp seconds since epoch range:";
+  auto assertErrorTemplate = [](auto convert,
+                                std::string_view expectedTemplate) {
+    try {
+      convert();
+      FAIL() << "Expected an out-of-range time point to fail";
+    } catch (const VeloxUserError& error) {
+      EXPECT_EQ(expectedTemplate, error.messageTemplate());
+    }
+  };
+  assertErrorTemplate(
+      [&] { trySysYear(year(int64_t(year::max()) + 1)); },
+      "Timepoint is outside of supported year range: [{}, {}], got {}");
+  assertErrorTemplate(
+      [&] {
+        tz->toSysChecked(seconds(
+            sys_days{year(int64_t(year::max()) + 1) / 1 / 1}
+                .time_since_epoch()));
+      },
+      "Timepoint is outside of supported year range: [{}, {}], got {}");
   VELOX_ASSERT_THROW(
       trySysYear(year(int64_t(year::max()) + 1)),
       "Timepoint is outside of supported year range");
@@ -252,9 +271,48 @@ TEST(TimeZoneMapTest, timePointBoundary) {
 
   // This time point triggers an assertion failure in external/date. Make sure
   // we catch and throw before getting to that point.
-  VELOX_ASSERT_THROW(
-      tz->to_sys(seconds{std::numeric_limits<int64_t>::max()}),
-      "Timepoint is outside of supported timestamp seconds since epoch range:");
+  auto assertRangeError = [](auto convert) {
+    try {
+      convert();
+      FAIL() << "Expected an out-of-range time point to fail";
+    } catch (const VeloxUserError& error) {
+      EXPECT_EQ(
+          "Timepoint is outside of supported timestamp seconds since epoch range: "
+          "[-9223372036854775, 9223372036854775], got 9223372036854775807",
+          error.message());
+      EXPECT_EQ(
+          "Timepoint is outside of supported timestamp seconds since epoch range: "
+          "[{}, {}], got {}",
+          error.messageTemplate());
+      EXPECT_TRUE(error.failingExpression().empty());
+    }
+  };
+  const auto outOfRange = std::numeric_limits<int64_t>::max();
+  assertRangeError([&] { tz->to_sys(seconds{outOfRange}); });
+  assertRangeError([&] { tz->to_sys(milliseconds{outOfRange}); });
+  assertRangeError([&] { tz->toSysChecked(seconds{outOfRange}); });
+}
+
+TEST(TimeZoneMapTest, toSysCheckedNonexistentTime) {
+  using namespace date;
+
+  const auto* tz = locateZone("America/Los_Angeles");
+  ASSERT_NE(tz, nullptr);
+  const auto spring = sys_days{year{2021} / 3 / 14};
+  const auto local = seconds(spring.time_since_epoch()) + hours(2);
+  const std::string expected =
+      "2021-03-14 02:00:00 is in a gap between\n"
+      "2021-03-14 02:00:00 PST and\n"
+      "2021-03-14 03:00:00 PDT which are both equivalent to\n"
+      "2021-03-14 10:00:00 UTC";
+
+  try {
+    tz->toSysChecked(local);
+    FAIL() << "Expected a nonexistent local time to fail";
+  } catch (const VeloxUserError& error) {
+    EXPECT_EQ(expected, error.message());
+    EXPECT_EQ(expected, error.messageTemplate());
+  }
 }
 
 TEST(TimeZoneMapTest, correctNonexistentTime) {
