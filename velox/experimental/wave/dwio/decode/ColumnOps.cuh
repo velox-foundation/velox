@@ -466,6 +466,29 @@ __device__ void nestedRows(GpuDecode* op) {
   __syncthreads();
 }
 
+/// Writes the stripe row numbers of the rows of the TB. See
+/// GpuDecode::GatherRows.
+template <int32_t kBlockSize>
+__device__ void gatherRows(GpuDecode* op) {
+  const auto& gather = op->data.gatherRows;
+  for (int32_t first = 0; first < gather.numRows; first += kBlockSize) {
+    const int32_t nthLoop = first / kBlockSize;
+    const auto idx = first + threadIdx.x;
+    if (idx >= gather.numRows ||
+        (gather.useBlockStatus &&
+         threadIdx.x >= op->blockStatus[nthLoop].numRows)) {
+      continue;
+    }
+    int32_t position = gather.position + idx;
+    if (gather.indices != nullptr && gather.indices[nthLoop] != nullptr) {
+      position = gather.indices[nthLoop][threadIdx.x];
+    }
+    gather.rows[idx] = gather.source != nullptr ? gather.source[position]
+                                                : gather.firstRow + position;
+  }
+  __syncthreads();
+}
+
 /// Replaces the element starts in 'offsets' with offsets in the element
 /// vector from 'base' and writes the element column row of each element.
 /// The threads of the TB write consecutive elements, each finding its array

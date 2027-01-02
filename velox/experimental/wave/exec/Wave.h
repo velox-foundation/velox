@@ -429,6 +429,14 @@ struct OperatorStateMap {
   void addIfNew(int32_t id, const std::shared_ptr<OperatorState>& state);
 };
 
+/// The columns of a scan that are read after later filters of the pipeline.
+struct DelayedLoads {
+  /// Operand of the stripe row number of each row of the scan.
+  OperandId rowNumbers{kNoOperand};
+  /// The columns of each load.
+  std::vector<OperandSet> columns;
+};
+
 /// Represents a kernel or data transfer. Many executables can be in one kernel
 /// launch on different thread blocks. Owns the output and intermediate memory
 /// for the thread block program or data transfer this represents. Has a
@@ -447,6 +455,13 @@ struct Executable {
       std::vector<WaveVectorPtr>&& outputVectors,
       std::vector<Transfer>&& transfers,
       WaveStream& stream);
+
+  /// Reads load 'loadIdx' of a scan for the rows that the later filters of the
+  /// pipeline left. 'indices' is the output of the last of these filters. The
+  /// load waits for its producer.
+  virtual void scheduleLoad(int32_t /*loadIdx*/, OperandId /*indices*/) {
+    VELOX_UNREACHABLE("Only the read of a scan has delayed loads");
+  }
 
   virtual void ensureLazyArrived(folly::Range<const OperandId*> operands) {
     VELOX_UNREACHABLE(
@@ -477,6 +492,11 @@ struct Executable {
   // The Program this is an invocationn of. nullptr if 'this' represents a data
   // transfer or column read.
   std::shared_ptr<Program> programShared;
+
+  // Index of the delayed load of the scan that 'this' reads, kNoLoad if 'this'
+  // is not a delayed load.
+  static constexpr int32_t kNoLoad = -1;
+  int32_t loadIdx{kNoLoad};
 
   // Device memory if not owned by 'programShared_'.
   std::vector<WaveBufferPtr> deviceData;
@@ -1153,9 +1173,13 @@ class WaveStream {
   /// replaces the vectors or when the results made from them are consumed.
   void releaseTransfer(const OperandSet& operands);
 
+  /// Takes the executable of the previous launch of 'program' out of 'this',
+  /// or that of a read if 'program' is nullptr. 'loadIdx' tells the delayed
+  /// loads of a scan from its first read. Returns nullptr if there is none.
   std::unique_ptr<Executable> recycleExecutable(
       Program* program,
-      int32_t numRows);
+      int32_t numRows,
+      int32_t loadIdx = Executable::kNoLoad);
 
   // Releases and clears streams and events. Done at destruction or
   // before reuse. All device side activity is expected to be

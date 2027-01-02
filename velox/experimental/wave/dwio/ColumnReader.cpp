@@ -108,15 +108,20 @@ void StripeBinding::clear() {
     }
   }
   staging_.clear();
-  griddizeEvent_ = nullptr;
+  griddizeEvents_.clear();
   griddizeBuffers_.clear();
   stripeData_ = nullptr;
 }
 
 void StripeBinding::recordGriddize(Stream& stream) {
-  VELOX_CHECK_NULL(griddizeEvent_);
-  griddizeEvent_ = std::make_unique<Event>();
-  griddizeEvent_->record(stream);
+  griddizeEvents_.push_back(std::make_unique<Event>());
+  griddizeEvents_.back()->record(stream);
+}
+
+void StripeBinding::waitGriddize(Stream& stream) const {
+  for (const auto& event : griddizeEvents_) {
+    event->wait(stream);
+  }
 }
 
 void StripeBinding::keepGriddizeBuffers(std::vector<WaveBufferPtr> buffers) {

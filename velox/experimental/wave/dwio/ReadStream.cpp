@@ -51,12 +51,45 @@ namespace {
 
 constexpr int32_t kAuxAlignment = 16;
 
-void allOperands(const ColumnReader* reader, OperandSet& operands) {
-  if (reader->hasOperand()) {
-    operands.add(reader->operandId());
+// Returns the index of the delayed load that reads 'id', kNoLoad if the scan
+// reads it.
+int32_t loadOfOperand(const DelayedLoads* loads, OperandId id) {
+  if (loads != nullptr) {
+    for (auto i = 0; i < loads->columns.size(); ++i) {
+      if (loads->columns[i].contains(id)) {
+        return i;
+      }
+    }
   }
-  for (auto& child : reader->children()) {
-    allOperands(child, operands);
+  return Executable::kNoLoad;
+}
+
+// Adds the readers below 'reader' that load 'loadIdx' reads to 'selected' and
+// their operands to 'operands'. The readers below one with an operand are in
+// its load. The structs and maps above the columns have no operand. The first
+// read of the stripe prepares their nulls for all loads. 'parentLoad' is the
+// load of an enclosing reader with an operand.
+void selectReaders(
+    const ColumnReader& reader,
+    const DelayedLoads* loads,
+    int32_t loadIdx,
+    std::optional<int32_t> parentLoad,
+    folly::F14FastSet<const ColumnReader*>& selected,
+    OperandSet& operands) {
+  for (const auto* child : reader.children()) {
+    auto load = parentLoad;
+    if (child->hasOperand()) {
+      if (!load.has_value()) {
+        load = loadOfOperand(loads, child->operandId());
+      }
+      if (*load == loadIdx) {
+        operands.add(child->operandId());
+      }
+    }
+    if (load.value_or(Executable::kNoLoad) == loadIdx) {
+      selected.insert(child);
+    }
+    selectReaders(*child, loads, loadIdx, load, selected, operands);
   }
 }
 
@@ -170,21 +203,77 @@ ReadStream::ReadStream(
     WaveStream& _waveStream,
     io::IoStatistics* ioStatistics,
     FileInfo& fileInfo,
-    const OperandSet* firstColumns)
+    std::shared_ptr<const DelayedLoads> loads)
     : Executable(),
       ioStats_(ioStatistics),
       reader_(binding->root()),
       binding_(std::move(binding)),
+      loads_(std::move(loads)),
       fileInfo_(fileInfo) {
   VELOX_CHECK_EQ(
       0,
       FLAGS_wave_reader_rows_per_tb & 1023,
       "wave_reader_rows_per_tb must be a multiple of 1K");
   waveStream = &_waveStream;
-  allOperands(reader_, outputOperands);
-  output.resize(outputOperands.size());
-  collectReaders(reader_, allReaders_, leaves_, structFields_);
+  initReaders();
   newStaging();
+}
+
+ReadStream::ReadStream(const ReadStream& scan, int32_t loadIdx)
+    : Executable(),
+      ioStats_(scan.ioStats_),
+      reader_(scan.reader_),
+      binding_(scan.binding_),
+      loads_(scan.loads_),
+      fileInfo_(scan.fileInfo_) {
+  this->loadIdx = loadIdx;
+  waveStream = scan.waveStream;
+  initReaders();
+  newStaging();
+}
+
+void ReadStream::initReaders() {
+  collectReaders(reader_, allReaders_, leaves_, structFields_);
+  folly::F14FastSet<const ColumnReader*> selected;
+  selectReaders(
+      *reader_, loads_.get(), loadIdx, std::nullopt, selected, outputOperands);
+  auto isOther = [&](const ColumnReader* reader) {
+    return !selected.contains(reader);
+  };
+  std::erase_if(allReaders_, isOther);
+  std::erase_if(leaves_, isOther);
+  if (loads_ != nullptr && !isLoad()) {
+    outputOperands.add(loads_->rowNumbers);
+  }
+  output.resize(outputOperands.size());
+}
+
+void ReadStream::scheduleLoad(int32_t loadIdx, OperandId indices) {
+  VELOX_CHECK_NOT_NULL(loads_);
+  VELOX_CHECK(!isLoad());
+  std::unique_ptr<ReadStream> load(
+      reinterpret_cast<ReadStream*>(
+          waveStream->recycleExecutable(nullptr, 0, loadIdx).release()));
+  if (load != nullptr && load->reader_ != reader_) {
+    // The previous load on the WaveStream is for another tree.
+    load.reset();
+  }
+  if (load == nullptr) {
+    load = makeLoad(loadIdx);
+  } else if (load->binding_ != binding_) {
+    load->attachBinding(binding_, ioStats_, fileInfo_);
+  }
+  const auto rowNumbers = loads_->rowNumbers;
+  load->inputOperands = OperandSet();
+  load->inputOperands.add(rowNumbers);
+  load->inputOperands.add(indices);
+  load->scanRows_ = operandVector(rowNumbers)->values<int32_t>();
+  load->scanRowIndices_ =
+      operands[firstOutputOperandIdx + outputOperands.ordinal(rowNumbers)]
+          .indices;
+  const auto numRows = static_cast<int32_t>(rows_.size());
+  const RowSet rows(iota(numRows, load->batchRows_), numRows);
+  launch(std::move(load), row_, rows);
 }
 
 void ReadStream::attachBinding(
@@ -254,7 +343,6 @@ void ReadStream::setBlockStatusAndTemp(DecodePrograms& programs) {
   if (programs.programs.empty()) {
     return;
   }
-  auto* status = control_->deviceData->as<BlockStatus>();
   auto maxRowsPerThread = FLAGS_wave_reader_rows_per_tb / kBlockSize;
   auto tempSize = programs.programs[0][0]->tempSize();
   auto size = programs.programs.size() * tempSize;
@@ -264,7 +352,7 @@ void ReadStream::setBlockStatusAndTemp(DecodePrograms& programs) {
     for (auto& op : program) {
       op->temp = reinterpret_cast<int32_t*>(blockIdx * tempSize);
       deviceStaging_.registerPointer(id, &op->temp, false);
-      op->blockStatus = status + maxRowsPerThread * op->nthBlock;
+      op->blockStatus = status_ + maxRowsPerThread * op->nthBlock;
     }
   }
 }
@@ -408,6 +496,9 @@ bool ReadStream::makeGrid(Stream* stream) {
             return !stage.programs.empty();
           });
   if (anyStage) {
+    // The ops of a delayed load read what the first read of the stripe
+    // prepared for the structs above the columns, maybe on another stream.
+    binding_->waitGriddize(*stream);
     launchPrepareStages(*stream);
     newStaging();
     return true;
@@ -528,7 +619,8 @@ bool ReadStream::decodenonFiltersInFiltersKernel() {
 }
 
 void ReadStream::prepareRead() {
-  filtersDone_ = false;
+  // The filters before a delayed load are done.
+  filtersDone_ = isLoad();
   filtersCompacted_ = false;
   for (auto& op : filters_) {
     formatData(*op.reader)->newBatch(row_);
@@ -575,7 +667,8 @@ bool ReadStream::makePrograms(bool& needSync) {
     // the decode is already done here if the filters are dispatched and there
     // is only one filter kernel (hence makeCompact is not needed) and there are
     // no non-filter columns to decode.
-    return filtersDone_ && filters_.size() == 1 && ops_.empty();
+    return filtersDone_ && filters_.size() == 1 && ops_.empty() &&
+        loads_ == nullptr;
     // TODO(bowenwu): revisit this optimization of
     // decodenonFiltersInFiltersKernel().
   }
@@ -584,7 +677,11 @@ bool ReadStream::makePrograms(bool& needSync) {
     makeCompact(!filtersDone_);
     filtersCompacted_ = true;
   }
-  previousFilter = filters_.empty() ? nullptr : &filters_.back();
+  if (isLoad()) {
+    previousFilter = &loadRows_;
+  } else {
+    previousFilter = filters_.empty() ? nullptr : &filters_.back();
+  }
   for (auto i = 0; i < ops_.size(); ++i) {
     auto& op = ops_[i];
     if (op.isFinal) {
@@ -612,7 +709,14 @@ bool ReadStream::makePrograms(bool& needSync) {
     }
   }
   filtersDone_ = true;
-  if ((filters_.empty() || gridStatusBytes_ > 0) && allDone) {
+  if (loads_ != nullptr && !isLoad() && allDone) {
+    addGatherRows(
+        filters_.empty() ? nullptr : filters_.back().deviceResult,
+        nullptr,
+        operandVector(loads_->rowNumbers)->values<int32_t>(),
+        false);
+  }
+  if (!isLoad() && (filters_.empty() || gridStatusBytes_ > 0) && allDone) {
     auto setCount = std::make_unique<GpuDecode>();
     setCount->step = DecodeStep::kRowCountNoFilter;
     setCount->data.rowCountNoFilter.numRows = rows_.size();
@@ -627,6 +731,36 @@ bool ReadStream::makePrograms(bool& needSync) {
   ++nthWave_;
   resultStaging_.setReturnBuffer(waveStream->arena(), programs_.result);
   return allDone;
+}
+
+void ReadStream::addGatherRows(
+    const int32_t* source,
+    int32_t* const* indices,
+    int32_t* rows,
+    bool useBlockStatus) {
+  if (!isLoad() && !filters_.empty()) {
+    VELOX_CHECK_NOT_NULL(source);
+  }
+  const int32_t rowsPerBlock = FLAGS_wave_reader_rows_per_tb;
+  const auto numRows = static_cast<int32_t>(rows_.size());
+  const auto numBlocks = bits::divRoundUp(numRows, rowsPerBlock);
+  for (auto block = 0; block < numBlocks; ++block) {
+    const int32_t position = block * rowsPerBlock;
+    auto step = std::make_unique<GpuDecode>();
+    step->step = DecodeStep::kGatherRows;
+    step->nthBlock = block;
+    auto& gather = step->data.gatherRows;
+    gather.source = source;
+    gather.indices =
+        indices == nullptr ? nullptr : indices + position / kBlockSize;
+    gather.rows = rows + position;
+    gather.firstRow = row_;
+    gather.position = position;
+    gather.numRows = std::min(rowsPerBlock, numRows - position);
+    gather.useBlockStatus = useBlockStatus;
+    programs_.programs.emplace_back();
+    programs_.programs.back().push_back(std::move(step));
+  }
 }
 
 void ReadStream::syncStaging(Stream& stream) {
@@ -675,99 +809,81 @@ void ReadStream::launch(
   // The function of control here is to have a status and row count for each
   // kBlockSize top level rows of output and to have Operand structs for the
   // produced column.
-  readStream->makeControl();
-  auto waveStream = readStream->waveStream;
-  WaveStats& stats = waveStream->stats();
-  bool firstLaunch = true;
+  if (readStream->isLoad()) {
+    readStream->makeLoadControl();
+  } else {
+    readStream->makeControl();
+  }
+  auto* waveStream = readStream->waveStream;
   waveStream->installExecutables(
       folly::Range<UniqueExe*>(reinterpret_cast<UniqueExe*>(&readStream), 1),
       [&](Stream* stream, folly::Range<Executable**> exes) {
-        auto* readStream = reinterpret_cast<ReadStream*>(exes[0]);
-        readStream->control_->copyToDevice(stream);
-        // The totals of the previous launch were read after a sync in its
-        // readNested().
-        readStream->resetTotals();
-        bool needSync = false;
-        bool griddizedHere = false;
-        if (!readStream->opsMade_) {
-          readStream->makeOps();
-          readStream->opsMade_ = true;
-        }
-        if (!readStream->stripeInited_) {
-          // A ReadStream for a later batch of the same stripe makes no
-          // prepare ops. Those of the first batch may still run on another
-          // stream.
-          griddizedHere = readStream->makeGrid(stream);
-          readStream->initializeResultNulls(*stream);
-          readStream->stripeInited_ = true;
-        }
-        // The decodes read the aux data made by the prepare ops.
-        auto waitGriddize = [&]() {
-          if (!griddizedHere && firstLaunch) {
-            if (auto* event = readStream->binding_->griddizeEvent()) {
-              event->wait(*stream);
-            }
-          }
-          firstLaunch = false;
-        };
-        readStream->prepareRead();
-        for (;;) {
-          bool done = readStream->makePrograms(needSync);
-          readStream->recordBytesToDevice();
-          ++stats.numKernels;
-          stats.numPrograms += readStream->programs_.programs.size();
-          stats.numThreads += readStream->programs_.programs.size() *
-              std::min<int32_t>(readStream->rows_.size(), kBlockSize);
-          readStream->currentStaging_->transfer(*waveStream, *stream, true);
-          if (done) {
-            break;
-          }
-          readStream->setBlockStatusAndTemp(readStream->programs_);
-          readStream->deviceStaging_.makeDeviceBuffer(
-              waveStream->deviceArena());
-          WaveBufferPtr extra;
-          waitGriddize();
-          readStream->syncStaging(*stream);
-          LaunchParams params(waveStream->deviceArena());
-          {
-            maybeRecordTransferTime(*stream, *readStream->waveStream);
-            PrintTime l("decode");
-            recordDecodeLaunch(
-                *readStream->waveStream,
-                launchDecode(readStream->programs(), params, stream));
-          }
-          if (params.device) {
-            readStream->commands_.push_back(std::move(params));
-          }
-          readStream->newStaging();
-          if (needSync) {
-            waveStream->setState(WaveStream::State::kWait);
-            stream->wait();
-            readStream->waveStream->setState(WaveStream::State::kHost);
-          } else {
-            readStream->waveStream->setState(WaveStream::State::kParallel);
-          }
-        }
-
-        readStream->setBlockStatusAndTemp(readStream->programs_);
-        readStream->deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
-        LaunchParams params(readStream->waveStream->deviceArena());
-        waitGriddize();
-        readStream->syncStaging(*stream);
-        {
-          maybeRecordTransferTime(*stream, *readStream->waveStream);
-          PrintTime l("decode-f");
-          recordDecodeLaunch(
-              *readStream->waveStream,
-              launchDecode(readStream->programs(), params, stream));
-        }
-        if (params.device) {
-          readStream->commands_.push_back(std::move(params));
-        }
-        readStream->readNested(stream);
-        readStream->waveStream->setState(WaveStream::State::kParallel);
-        readStream->waveStream->markLaunch(*stream, *readStream);
+        reinterpret_cast<ReadStream*>(exes[0])->launchBatch(stream);
       });
+}
+
+void ReadStream::launchBatch(Stream* stream) {
+  WaveStats& stats = waveStream->stats();
+  control_->copyToDevice(stream);
+  // The totals of the previous launch were read after a sync in its
+  // readNested().
+  resetTotals();
+  bool needSync = false;
+  if (!opsMade_) {
+    makeOps();
+    opsMade_ = true;
+  }
+  if (!stripeInited_) {
+    // A ReadStream for a later batch of the same stripe makes no prepare ops.
+    // Those of the first batch may still run on another stream.
+    makeGrid(stream);
+    initializeResultNulls(*stream);
+    stripeInited_ = true;
+  }
+  // The decodes read the aux data made by the prepare ops.
+  binding_->waitGriddize(*stream);
+  prepareRead();
+  if (isLoad()) {
+    programs_.clear();
+    addGatherRows(scanRows_, scanRowIndices_, loadRows_.deviceResult, true);
+    launchNested(stream);
+  }
+  for (;;) {
+    bool done = makePrograms(needSync);
+    recordBytesToDevice();
+    ++stats.numKernels;
+    const auto numPrograms = static_cast<int64_t>(programs_.programs.size());
+    stats.numPrograms += numPrograms;
+    stats.numThreads +=
+        numPrograms * std::min(static_cast<int32_t>(rows_.size()), kBlockSize);
+    currentStaging_->transfer(*waveStream, *stream, true);
+    setBlockStatusAndTemp(programs_);
+    deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
+    LaunchParams params(waveStream->deviceArena());
+    syncStaging(*stream);
+    {
+      maybeRecordTransferTime(*stream, *waveStream);
+      PrintTime l(done ? "decode-f" : "decode");
+      recordDecodeLaunch(*waveStream, launchDecode(programs_, params, stream));
+    }
+    if (params.device) {
+      commands_.push_back(std::move(params));
+    }
+    if (done) {
+      break;
+    }
+    newStaging();
+    if (needSync) {
+      waveStream->setState(WaveStream::State::kWait);
+      stream->wait();
+      waveStream->setState(WaveStream::State::kHost);
+    } else {
+      waveStream->setState(WaveStream::State::kParallel);
+    }
+  }
+  readNested(stream);
+  waveStream->setState(WaveStream::State::kParallel);
+  waveStream->markLaunch(*stream, *this);
 }
 
 void ReadStream::LevelBuffer::reserve(int64_t bytes) {
@@ -1106,7 +1222,42 @@ void ReadStream::makeControl() {
       control->deviceOffset(),
       info);
   control_ = control.get();
+  status_ = control->params.status;
   waveStream->setLaunchControl(0, 0, std::move(control));
+}
+
+void ReadStream::makeLoadControl() {
+  const auto numRows = static_cast<int32_t>(rows_.size());
+  numBlocks_ = bits::divRoundUp(numRows, kBlockSize);
+  for (auto* reader : leaves_) {
+    if (reader->hasOperand()) {
+      waveStream->operandNullable()[reader->operandId()] =
+          formatData(*reader)->hasNulls() && !reader->hasNonNullFilter();
+    }
+  }
+  for (auto* reader : allReaders_) {
+    if (isWholeStruct(*reader)) {
+      waveStream->operandNullable()[reader->operandId()] =
+          formatData(*reader)->hasNulls();
+    }
+  }
+  WaveStream::ExeLaunchInfo info;
+  waveStream->exeLaunchInfo(*this, numBlocks_, info);
+  loadControl_ = std::make_unique<LaunchControl>(0, numRows);
+  loadControl_->allocate(info.totalBytes, waveStream->deviceArenaShared());
+  operandBlock = loadControl_->block;
+  waveStream->fillOperands(
+      *this,
+      loadControl_->hostData->as<char>(),
+      loadControl_->deviceOffset(),
+      info);
+  control_ = loadControl_.get();
+  const auto& scanControls = waveStream->launchControls(0);
+  VELOX_CHECK(!scanControls.empty());
+  status_ = scanControls[0]->params.status;
+  loadRowsBuffer_ = waveStream->deviceArena().allocate<int32_t>(
+      bits::roundUp(numRows, kBlockSize));
+  loadRows_.deviceResult = loadRowsBuffer_->as<int32_t>();
 }
 
 } // namespace facebook::velox::wave

@@ -479,6 +479,9 @@ enum class DecodeStep {
   /// vector and writes the element row of each element. See
   /// GpuDecode::ExpandLengths.
   kExpandLengths,
+  /// Writes the stripe row numbers of the rows of a scan, or of the rows that
+  /// later filters left of them. See GpuDecode::GatherRows.
+  kGatherRows,
   /// Tests IS NULL or IS NOT NULL of a struct on the nulls of the struct and
   /// of the structs that enclose it, which are the levels of the column.
   /// Writes the passing rows and no values. Format independent.
@@ -817,9 +820,30 @@ struct alignas(16) GpuDecode {
     int32_t numRows;
   };
 
+  /// Writes the stripe row of each row of the TB to 'rows'. The row is the
+  /// element of 'source' at the position of the row, or at the position in
+  /// 'indices'.
+  struct GatherRows {
+    /// Stripe rows of the batch. nullptr if the batch is the consecutive rows
+    /// from 'firstRow'.
+    const int32_t* source;
+    /// Wrap of the first kBlockSize rows of the TB, one pointer for each
+    /// kBlockSize rows. nullptr, here or as a pointer, means no wrap.
+    int32_t* const* indices;
+    /// Result for the first row of the TB.
+    int32_t* rows;
+    int32_t firstRow;
+    /// Position of the first row of the TB in the batch.
+    int32_t position;
+    int32_t numRows;
+    /// True if only the rows below the row counts in 'blockStatus' are set.
+    bool useBlockStatus;
+  };
+
   union {
     Encoded encoded;
     ExpandLengths expandLengths;
+    GatherRows gatherRows;
     Trivial trivial;
     MainlyConstant mainlyConstant;
     DictionaryOnBitpack dictionaryOnBitpack;
