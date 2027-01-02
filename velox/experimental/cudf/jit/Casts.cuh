@@ -26,6 +26,16 @@
 
 namespace facebook::velox::cudf_velox {
 
+// Casts a string to the integral type T, whose maximum is kMax, with the rules
+// of the Presto cast (util::trimWhiteSpace() and folly::tryTo()): after ASCII
+// whitespace and control characters, bytes 1 to 32, are dropped from both
+// ends, an optional sign and digits whose magnitude is at most kMax, or kMax +
+// 1 when negative. A non-ASCII byte anywhere rejects the string, as on the
+// CPU, where PrestoCastPolicy::throwOnUnicode fails the cast before
+// util::trimWhiteSpace() would drop Unicode whitespace; that is a stopgap
+// (https://github.com/facebookincubator/velox/issues/10803) and this function
+// must trim Unicode whitespace once the CPU does. Writes the value and returns
+// whether the string is one.
 template <typename T>
 __device__ inline bool parseIntegral(T& value, cudf::string_view s) {
   constexpr auto kMax =
@@ -65,10 +75,16 @@ __device__ inline bool parseIntegral(T& value, cudf::string_view s) {
   return ok;
 }
 
+// Decides whether a string is a REAL or DOUBLE literal to the Presto cast
+// (PrestoCastHooks::doCastToFloatingPoint()): after ASCII whitespace is
+// dropped from both ends, an optional sign, then digits with an optional
+// fraction or a fraction alone, then an optional exponent with digits; or NaN
+// or Infinity in exactly that case.
 __device__ inline bool isFloatingPoint(cudf::string_view s) {
   unsigned char const* d = reinterpret_cast<unsigned char const*>(s.data());
   int n = s.size_bytes();
   int i = 0;
+  // ASCII whitespace only (stringImpl::isAsciiWhiteSpace()).
   auto isSpace = [](unsigned char c) {
     return (c >= 9 && c <= 13) || (c >= 28 && c <= 32);
   };
@@ -118,6 +134,9 @@ __device__ inline bool isFloatingPoint(cudf::string_view s) {
   return i == n;
 }
 
+// Casts a string to BOOLEAN with the rules of the Presto cast
+// (util::castToBoolean()): t, f, 1, 0, true and false in any case, with
+// nothing trimmed. Writes the value and returns whether the string is one.
 __device__ inline bool parseBoolean(bool& value, cudf::string_view s) {
   unsigned char const* d = reinterpret_cast<unsigned char const*>(s.data());
   int const n = s.size_bytes();
@@ -151,6 +170,10 @@ __device__ inline bool parseBoolean(bool& value, cudf::string_view s) {
 }
 
 // Fuse validation, ASCII trimming, and the same parser used by to_floats.
+// It scales the digits by a power of ten in double arithmetic, which is exact
+// for a significand of at most 15 digits scaled by at most 10^22 when exp10()
+// returns that power exactly, and can differ from the CPU's correctly rounded
+// parse in the last bit beyond that; a REAL is rounded through a double.
 template <typename T>
 __device__ inline bool parseFloating(T& value, cudf::string_view input) {
   if (!isFloatingPoint(input)) {

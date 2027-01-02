@@ -26,6 +26,10 @@
 
 namespace facebook::velox::cudf_velox {
 
+// Returns the proleptic Gregorian year of a timestamp, found the way
+// cuda::std::chrono::year_month_day finds it (Howard Hinnant's
+// civil_from_days) but in 64-bit arithmetic, since cuda::std::chrono::year
+// holds 16 bits.
 template <typename Timestamp>
 __device__ inline int32_t extractYear(Timestamp timestamp) {
   using Days = cuda::std::chrono::duration<int64_t, cuda::std::ratio<86400>>;
@@ -41,6 +45,10 @@ __device__ inline int32_t extractYear(Timestamp timestamp) {
   return static_cast<int32_t>(yoe + era * 400 + (month <= 2 ? 1 : 0));
 }
 
+// Repeats fromUnixtime() in velox/functions/prestosql/DateTimeImpl.h and
+// scales its millisecond result to the unit.
+// TODO: Reuse fromUnixtime() and toUnixtime() from a compiled kernel once
+// DateTimeImpl.h builds under nvcc (#17266), and drop these copies.
 __device__ inline Status
 fromUnixtime(int64_t& out, double unixtime, int64_t ticksPerSecond) {
   constexpr int64_t kMaxMillis = 9'223'372'036'854'775'807LL;
@@ -67,6 +75,7 @@ fromUnixtime(int64_t& out, double unixtime, int64_t ticksPerSecond) {
     out = millis / 1'000 - (millis % 1'000 < 0 ? 1 : 0);
     return Status::kSuccess;
   }
+  // The kernel's only error is a millisecond outside the range of the unit.
   const int64_t ticksPerMilli = ticksPerSecond / 1'000;
   if (millis > kMaxMillis / ticksPerMilli ||
       millis < kMinMillis / ticksPerMilli) {
@@ -76,6 +85,9 @@ fromUnixtime(int64_t& out, double unixtime, int64_t ticksPerSecond) {
   return Status::kSuccess;
 }
 
+// Repeats toUnixtime() in velox/functions/prestosql/DateTimeImpl.h: the floor
+// of the seconds plus the non-negative nanoseconds, added as doubles in that
+// order so the result agrees with the CPU to the last bit.
 __device__ inline double toUnixtime(int64_t ticks, int64_t ticksPerSecond) {
   int64_t seconds = ticks / ticksPerSecond;
   int64_t subSecondTicks = ticks % ticksPerSecond;
