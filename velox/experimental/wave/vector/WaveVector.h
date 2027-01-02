@@ -15,6 +15,7 @@
  */
 
 #pragma once
+#include <folly/Range.h>
 #include "velox/experimental/wave/common/Buffer.h"
 #include "velox/experimental/wave/common/GpuArena.h"
 #include "velox/experimental/wave/vector/Operand.h"
@@ -151,6 +152,12 @@ class WaveVector {
   // Frees all allocated buffers. resize() can be used to populate the buffers
   // with a selected size.
   void clear();
+
+  /// Frees what belongs to the values of the last batch: the children, the
+  /// string bytes and everything that is kept alive for them. Keeps the buffers
+  /// that the next resize() and prepareVarlen() can use, except those that
+  /// something else references.
+  void prepareForReuse();
 
   /// Starts computation for a kLazy state vector.
   void load();
@@ -354,6 +361,67 @@ class WaveVector {
   /// Vectors whose values fromVelox() copied in the process. For tests.
   static int64_t numFromVeloxCopies();
 
+  /// True if fromVelox() takes 'vector' without a copy: a flat vector of a
+  /// fixed width type other than BOOLEAN, or an ARRAY, MAP or ROW of such
+  /// vectors, whose buffers are device memory. fromVelox() takes structs and
+  /// maps only in this case.
+  static bool isZeroCopy(const BaseVector& vector);
+
+  /// True if gatherFromVelox() can take rows of 'base': isZeroCopy(), or a
+  /// flat VARCHAR or VARBINARY whose string views are device memory.
+  static bool canGather(const BaseVector& base);
+
+  /// Returns a vector of indices.size() rows on the device: row i is row
+  /// indices[i] of 'base', null if indices[i] is negative. A shallow gather:
+  /// fixed width values and string views are copied, for an ARRAY only the
+  /// offsets and sizes; the elements and the string bytes stay in 'base',
+  /// which the result keeps alive. The values do not leave the device; the
+  /// indices and the null flags are computed on the host and copied to the
+  /// device. Waits for 'stream'.
+  /// True if the buffers of 'this' are not its own, e.g. Velox buffers that
+  /// fromVelox() wraps or the buffers of a shallowCopy(). Such a vector is not
+  /// resized.
+  bool isExternal() const {
+    return external_;
+  }
+
+  /// Number of gatherFromVelox() and gather() calls in the process. For
+  /// tests.
+  static int64_t numGathers();
+
+  /// Returns a vector with the rows of 'source' that shares its buffers and
+  /// keeps it alive. No device work.
+  static std::unique_ptr<WaveVector> shallowCopy(
+      const std::shared_ptr<WaveVector>& source);
+
+  /// Rows of 'source' for gather(): indices[i] is the row of 'source' for
+  /// row i of the result, kGatherZero for a null row, kGatherSkip for a row
+  /// from another part.
+  struct GatherPart {
+    std::shared_ptr<WaveVector> source;
+    std::vector<int32_t> indices;
+  };
+
+  /// Returns a vector of 'numRows' rows gathered on the device from the
+  /// parts, which have the same type. A shallow gather: values, null flags,
+  /// string views, the offsets and sizes of arrays and maps, and the fields of
+  /// structs are gathered; elements of arrays and maps and string bytes stay
+  /// in the sources, which the result keeps alive. Arrays and maps from
+  /// several parts, or with per row element overrides, get per row child
+  /// pointers to the sources' elements. Only the indices go from host to
+  /// device. Waits for 'stream'.
+  static std::unique_ptr<WaveVector> gather(
+      const std::vector<GatherPart>& parts,
+      int32_t numRows,
+      GpuArena& arena,
+      Stream& stream);
+
+  static std::unique_ptr<WaveVector> gatherFromVelox(
+      const VectorPtr& base,
+      folly::Range<const int32_t*> indices,
+      GpuArena& arena,
+      Stream& stream);
+
   /// Sets 'operand' to point to the buffers of 'this'. The Operands of the
   /// children are written to memory of the vector.
   void toOperand(Operand* operand) const;
@@ -520,21 +588,47 @@ class WaveVector {
   int32_t varlenRows_{0};
 
   bool notNull_{false};
+
+  // See isExternal().
+  bool external_{false};
+
+  // Vectors whose buffers 'this' references, e.g. the sources of a gather.
+  std::vector<std::shared_ptr<const WaveVector>> keepAlive_;
+
+  // A vector with the rows of 'other' that shares its buffers.
+  static std::unique_ptr<WaveVector> shallowCopyOf(const WaveVector& other);
+
+  // Fills the rows of 'this', resized to 'numRows', from 'sources' with the
+  // device indices 'indices', one array per source.
+  void gatherFrom(
+      const std::vector<const WaveVector*>& sources,
+      const std::vector<const int32_t*>& indices,
+      const std::vector<bool>& hasZeroRows,
+      int32_t numRows,
+      Stream& stream);
 };
 
 using WaveVectorPtr = std::unique_ptr<WaveVector>;
 
 struct WaveReleaser {
-  WaveReleaser(WaveBufferPtr buffer) : buffer(std::move(buffer)) {}
+  WaveReleaser(WaveBufferPtr buffer)
+      : arena(
+            buffer && buffer->arena() ? buffer->arena()->weak_from_this().lock()
+                                      : nullptr),
+        buffer(std::move(buffer)) {}
 
   void addRef() const {}
 
   void release() const {
     buffer.reset();
+    arena.reset();
   }
 
   // BufferView inlines the releaser as const, hence this must have const
-  // methods but must mutate the controlled object.
+  // methods but must mutate the controlled objects. 'arena' keeps the memory
+  // of 'buffer' after the Wave driver that made it is gone, e.g. for a
+  // result vector of a finished query. It is released after 'buffer'.
+  mutable std::shared_ptr<GpuArena> arena;
   mutable WaveBufferPtr buffer;
 };
 

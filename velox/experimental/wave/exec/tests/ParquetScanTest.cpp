@@ -36,6 +36,7 @@
 #include "velox/experimental/wave/dwio/parquet/ParquetDeviceRowGroup.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetSplitReader.h"
 #include "velox/experimental/wave/exec/ToWave.h"
+#include "velox/experimental/wave/exec/WaveCarry.h"
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
 #include "velox/experimental/wave/exec/tests/utils/DeviceAllocationCounter.h"
 #include "velox/experimental/wave/exec/tests/utils/FileFormat.h"
@@ -44,6 +45,7 @@
 DECLARE_bool(wave_parquet_device_pages);
 DECLARE_double(wave_parquet_compact_fraction);
 DECLARE_int32(wave_max_reader_batch_rows);
+DECLARE_int32(wave_random_fill);
 DECLARE_int32(wave_reader_rows_per_tb);
 
 using namespace facebook::velox;
@@ -491,6 +493,64 @@ TEST_F(ParquetScanTest, deltaAndByteStreamSplit) {
         split,
         "SELECT * FROM tmp WHERE i > 100 AND d < 20000.0 AND str >= 's2' "
         "AND t < 50");
+  }
+}
+
+// Strings of carried columns, also in arrays and maps, stay valid after the row
+// group they were read from is freed. Freed memory is overwritten.
+TEST_F(ParquetScanTest, carriedStrings) {
+  gflags::FlagSaver saver;
+  FLAGS_wave_random_fill = 1;
+  constexpr int32_t kSize = 2'500;
+  auto text = [](int64_t i) {
+    // Every fourth is inline.
+    return i % 4 == 0 ? fmt::format("s{}", i)
+                      : fmt::format("string number {} of the column", i);
+  };
+  for (auto i = 0; i < 6; ++i) {
+    const int64_t first = i * kSize;
+    auto sizeAt = [&](auto row) { return (first + row) % 4; };
+    auto strings = [&](auto element) { return text(first * 2 + element); };
+    vectors_.push_back(makeRowVector(
+        {"rn", "few", "uniq", "a", "m"},
+        {
+            makeFlatVector<int64_t>(
+                kSize, [&](auto row) { return first + row; }),
+            makeFlatVector<std::string>(
+                kSize, [&](auto row) { return text((first + row) % 19); }),
+            makeFlatVector<std::string>(
+                kSize,
+                [&](auto row) { return text(first + row); },
+                [&](auto row) { return (first + row) % 7 == 0; }),
+            makeArrayVector<std::string>(kSize, sizeAt, strings),
+            makeMapVector<int64_t, std::string>(
+                kSize, sizeAt, [](auto j) { return j; }, strings),
+        }));
+  }
+  createDuckDbTable(vectors_);
+  // bit_count() is not a Wave function, so the filter runs in Velox.
+  const auto plan = PlanBuilder(pool_.get())
+                        .tableScan(asRowType(vectors_[0]->type()))
+                        .filter("bit_count(rn, 64) > 2")
+                        .project({"few", "uniq", "a", "m", "rn + 1 AS r"})
+                        .planNode();
+  const auto carried =
+      wave::insertWaveCarry(plan, [&](const core::PlanNode& node) {
+        return wave::isWaveRunnable(node, *pool_);
+      });
+  ASSERT_NE(carried, plan);
+  for (const auto& config :
+       {WriteConfig{},
+        WriteConfig{.dictionary = false},
+        WriteConfig{
+            .dictionary = false,
+            .compression = common::CompressionKind_ZSTD,
+            .dataPageV2 = true}}) {
+    SCOPED_TRACE(config.toString());
+    assertQuery(
+        carried,
+        writeFile(vectors_, config, 1),
+        "SELECT few, uniq, a, m, rn + 1 FROM tmp WHERE bit_count(rn) > 2");
   }
 }
 

@@ -321,6 +321,24 @@ void ReadStream::attachBinding(
   newStaging();
 }
 
+void ReadStream::releaseInputs() {
+  if (!isLoad() && binding_.use_count() > 1) {
+    return;
+  }
+  commands_.clear();
+  nestedBuffers_.clear();
+  filteredKeys_.clear();
+  gridStatus_ = nullptr;
+  currentStaging_ = nullptr;
+  if (isLoad()) {
+    // The scan keeps the binding and gives it to the next load.
+    binding_ = nullptr;
+    return;
+  }
+  // Keeps the binding: it owns the reader tree.
+  binding_->clear();
+}
+
 namespace {
 // Returns the filter on the keys of 'reader' if it reads a map and the
 // filter removes entries, else nullptr.
@@ -642,6 +660,22 @@ void ReadStream::makeOps() {
   }
 }
 
+void ReadStream::rebindOps() {
+  auto rebind = [&](ColumnOp& op) {
+    if (op.reader->hasOperand()) {
+      op.waveVector =
+          operandVector(op.reader->operandId(), op.reader->requestedType());
+    }
+    setStructField(*op.reader, op);
+  };
+  for (auto& op : filters_) {
+    rebind(op);
+  }
+  for (auto& op : ops_) {
+    rebind(op);
+  }
+}
+
 void ReadStream::setStructField(const ColumnReader& reader, ColumnOp& op) {
   auto it = structFields_.find(&reader);
   if (it == structFields_.end()) {
@@ -878,6 +912,9 @@ void ReadStream::launch(
     readStream->makeLoadControl();
   } else {
     readStream->makeControl();
+  }
+  if (readStream->opsMade_) {
+    readStream->rebindOps();
   }
   auto* waveStream = readStream->waveStream;
   waveStream->installExecutables(

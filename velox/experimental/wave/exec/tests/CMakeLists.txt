@@ -21,6 +21,7 @@ add_executable(
   HashJoinTest.cpp
   BarrierTest.cpp
   CoalescedReadTest.cpp
+  WaveCarryTest.cpp
   WaveStreamTest.cpp
   WaveVectorTest.cpp
   Main.cpp

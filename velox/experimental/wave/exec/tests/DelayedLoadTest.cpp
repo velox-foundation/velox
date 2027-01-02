@@ -20,6 +20,7 @@
 #include <gmock/gmock.h>
 #include <filesystem>
 #include "velox/connectors/hive/HiveConnectorSplit.h"
+#include "velox/dwio/parquet/RegisterParquetReader.h"
 #include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
@@ -426,6 +427,43 @@ TEST_F(DelayedLoadTest, joinIsBarrier) {
       run(rowType(), {}, "", tail),
       ElementsAre(
           testing::Contains("id"), UnorderedElementsAre("k", "a", "str")));
+}
+
+TEST_F(DelayedLoadTest, beforeHostOperator) {
+  // Wave has no regexp_like, so the second filter runs on the host. The loaded
+  // columns stay on the device until the Wave operators after it, while the
+  // scan goes on to the next stripes.
+  EXPECT_THAT(
+      run(rowType(),
+          {},
+          "id % 3 = 1",
+          [](PlanBuilder& builder) -> PlanBuilder& {
+            return builder.filter("regexp_like(str, '1')")
+                .project({"id + k as x", "str", "a", "m", "aa"});
+          }),
+      ElementsAre(
+          testing::Contains("id"),
+          testing::IsSupersetOf({"str", "a", "m", "aa"})));
+}
+
+TEST_F(DelayedLoadTest, remainingFilterOnHost) {
+  // Wave cannot compute the filter, so the scan runs on the CPU.
+  const std::string filter = "regexp_like(str, '1')";
+  auto tail = [](PlanBuilder& builder) -> PlanBuilder& {
+    return builder.project({"id + k as x", "a"});
+  };
+  auto expected = runOnCpu({filter}, tail);
+  PlanBuilder builder(planNodeIds_, pool_.get());
+  auto plan =
+      tail(builder.tableScan(rowType(), {}, filter, rowType())).planNode();
+  parquet::registerParquetReaderFactory();
+  SCOPE_EXIT {
+    parquet::unregisterParquetReaderFactory();
+  };
+  bool isOnWave = false;
+  wave::setLoadObserver([&](const Loads& /*loads*/) { isOnWave = true; });
+  AssertQueryBuilder(plan).splits(splits()).assertResults(expected);
+  EXPECT_FALSE(isOnWave);
 }
 
 TEST_F(DelayedLoadTest, retryBeforeLoad) {

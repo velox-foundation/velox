@@ -19,6 +19,7 @@
 #include "velox/experimental/wave/exec/Project.h"
 #include "velox/experimental/wave/exec/TableScan.h"
 #include "velox/experimental/wave/exec/Values.h"
+#include "velox/experimental/wave/exec/WaveCarry.h"
 #include "velox/experimental/wave/exec/WaveDriver.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/FieldReference.h"
@@ -49,6 +50,11 @@ CompileState::CompileState(
       operatorStates_(runtime_->states) {
   setDevice(getDevice());
   pool_ = driver_.driverCtx()->task->pool();
+}
+
+void CompileState::setHostInput(int32_t firstOperator, RowTypePtr inputType) {
+  firstOperator_ = firstOperator;
+  hostInputType_ = std::move(inputType);
 }
 
 common::Subfield* CompileState::toSubfield(const Expr& expr) {
@@ -186,12 +192,12 @@ bool CompileState::reserveMemory() {
 bool CompileState::compile() {
   auto operators = driver_.operators();
 
-  int32_t first = 0;
-  int32_t operatorIndex = 0;
+  const int32_t first = firstOperator_;
+  int32_t operatorIndex = firstOperator_;
   RowTypePtr outputType;
-  // Make sure operator states are initialized.  We will need to inspect some of
-  // them during the transformation.
-  driver_.initializeOperators();
+  // makeSegments() initializes the operators it inspects. The others are
+  // initialized when the driver runs: initializing them here would allocate
+  // from the Task's pools before the drivers run, which the Task rejects.
   RowTypePtr inputType;
   std::vector<OperandId> resultOrder;
   outputType = makeOperators(operatorIndex, resultOrder);
@@ -237,6 +243,7 @@ bool CompileState::compile() {
       std::move(constantResults),
       runtime_);
   auto waveOp = waveOpUnique.get();
+  waveDriver_ = waveOp;
   waveOp->setOutputSink(std::move(outputSink));
   waveOp->initialize();
   std::vector<std::unique_ptr<exec::Operator>> added;
@@ -261,11 +268,103 @@ bool CompileState::compile() {
   return true;
 }
 
+namespace {
+
+column_index_t channelOf(const RowType& type, const std::string& name) {
+  auto index = type.getChildIdxIfExists(name);
+  VELOX_CHECK(index.has_value(), "Carried column must be in {}", name);
+  return *index;
+}
+
+// The output type of the node 'id' of the pipeline of 'factory', nullptr if it
+// has no such node.
+RowTypePtr planNodeType(
+    const exec::DriverFactory& factory,
+    const core::PlanNodeId& id) {
+  for (const auto& node : factory.planNodes) {
+    if (node->id() == id) {
+      return node->outputType();
+    }
+  }
+  return nullptr;
+}
+
+// Converts the operators after the Velox operators that follow 'first' to a
+// WaveDriver whose source takes their output, if they are a host run with a
+// carry from insertWaveCarry(). Returns the WaveDriver, nullptr if none.
+WaveDriver* resumeAfterHostRun(
+    const exec::DriverFactory& factory,
+    exec::Driver& driver,
+    WaveDriver& first) {
+  auto operators = driver.operators();
+  const auto it = std::find(operators.begin(), operators.end(), &first);
+  const auto hostStart = (it - operators.begin()) + 1;
+  if (hostStart >= operators.size()) {
+    return nullptr;
+  }
+  const auto& hostStartId = operators[hostStart]->planNodeId();
+  auto info = waveCarryInfo(hostStartId);
+  if (!info.has_value()) {
+    // Without its carry, the plan would return nulls for the carried columns.
+    const auto type = planNodeType(factory, hostStartId);
+    VELOX_CHECK(
+        type == nullptr || !type->containsChild(kWaveRowNumber),
+        "The Wave carry of the plan node is not registered: {}",
+        hostStartId);
+    return nullptr;
+  }
+  for (auto i = hostStart + 1; i < operators.size(); ++i) {
+    if (operators[i]->planNodeId() != info->resumeNodeId) {
+      continue;
+    }
+    // The input is the output of the Project that makes the placeholders.
+    const auto inputType =
+        planNodeType(factory, operators[i - 1]->planNodeId());
+    VELOX_CHECK_NOT_NULL(inputType);
+    CompileState resumed(factory, driver);
+    resumed.setHostInput(i, inputType);
+    VELOX_CHECK(
+        resumed.compile(),
+        "Cannot resume Wave after the host run: unsupported operator {}",
+        info->resumeNodeId);
+    std::vector<column_index_t> outputChannels;
+    std::vector<column_index_t> inputChannels;
+    for (const auto& name : info->carried) {
+      outputChannels.push_back(channelOf(*first.outputType(), name));
+      inputChannels.push_back(channelOf(*inputType, name));
+    }
+    for (const auto& name : info->deviceOnly) {
+      outputChannels.push_back(channelOf(*first.outputType(), name));
+    }
+    auto bridge = std::make_shared<WaveCarryBridge>(std::move(outputChannels));
+    first.setCarryOut(bridge);
+    resumed.waveDriver()->keepAlive(bridge);
+    resumed.waveDriver()->hostInput()->setCarry(
+        std::move(bridge),
+        std::move(inputChannels),
+        channelOf(*inputType, kWaveRowNumber));
+    return resumed.waveDriver();
+  }
+  VELOX_FAIL(
+      "Cannot resume Wave after the host run: missing operator {}",
+      info->resumeNodeId);
+}
+
+} // namespace
+
 bool waveDriverAdapter(
     const exec::DriverFactory& factory,
     exec::Driver& driver) {
   auto state = std::make_shared<CompileState>(factory, driver);
-  return state->compile();
+  if (!state->compile()) {
+    return false;
+  }
+  // Each WaveDriver can be followed by another host run.
+  auto* waveDriver = state->waveDriver();
+  while (waveDriver != nullptr) {
+    waveDriver = resumeAfterHostRun(factory, driver, *waveDriver);
+  }
+  return true;
 }
 
 bool AggregateRegistry::registerGenerator(
@@ -294,6 +393,7 @@ void registerWave() {
   exec::DriverAdapter waveAdapter{"Wave", {}, waveDriverAdapter};
   exec::DriverFactory::registerAdapter(waveAdapter);
   registerWaveFunctions();
+  registerWaveBatchRow();
 }
 
 std::string planToString(const core::PlanNode* plan) {
