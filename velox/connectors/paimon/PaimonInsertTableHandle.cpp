@@ -84,6 +84,32 @@ dwio::common::FileFormat dataFileFormat(const std::string& format) {
   VELOX_NYI("Paimon writes support only Parquet and Nimble files: {}", format);
 }
 
+// Fails if the 'file.format.per.level' option gives the files of a level
+// another format than 'format', the 'file.format' option in lower case: writes
+// give the files of all levels that format.
+void checkFileFormatPerLevel(
+    const Options& options,
+    const std::string& format) {
+  const auto* formatPerLevel =
+      findOption(options, PaimonTableOptions::kFileFormatPerLevel);
+  if (formatPerLevel == nullptr || formatPerLevel->empty()) {
+    return;
+  }
+  for (const auto levelFormat :
+       PaimonTableOptions::split(*formatPerLevel, ',')) {
+    // The format follows the level and a colon.
+    const auto levelFormatName =
+        PaimonTableOptions::trim(levelFormat.substr(levelFormat.find(':') + 1));
+    if (lowerAscii(levelFormatName) != format) {
+      VELOX_NYI(
+          "Paimon writes do not support a '{}' other than '{}' yet: {}",
+          PaimonTableOptions::kFileFormatPerLevel,
+          PaimonTableOptions::kFileFormat,
+          *formatPerLevel);
+    }
+  }
+}
+
 // Returns the compression of Parquet files for 'codec', the value of the
 // option 'key'. Paimon Java's Parquet writer takes parquet-mr's codec names in
 // any capitalization. parquet-mr's LZ4 frames blocks as Hadoop does, and its
@@ -982,6 +1008,9 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   const auto format = lowerAscii(stringOption(
       options, PaimonTableOptions::kFileFormat, kDefaultFileFormat));
   writeOptions.fileFormat = dataFileFormat(format);
+  if (primaryKeyTable) {
+    checkFileFormatPerLevel(options, format);
+  }
   const auto compression = stringOption(
       options, PaimonTableOptions::kFileCompression, kDefaultFileCompression);
   if (writeOptions.fileFormat == dwio::common::FileFormat::PARQUET) {
