@@ -19,6 +19,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 
@@ -81,9 +82,9 @@ dwio::common::FileFormat dataFileFormat(const std::string& format) {
   VELOX_NYI("Paimon writes support only Parquet and Nimble files: {}", format);
 }
 
-// Fails if the 'file.format.per.level' option gives the files of a level
-// another format than 'format', the 'file.format' option in lower case: writes
-// give the files of all levels that format.
+// Fails if the 'file.format.per.level' option is malformed, or gives the files
+// of a level another format than 'format', the 'file.format' option in lower
+// case: writes give the files of all levels that format.
 void checkFileFormatPerLevel(
     const Options& options,
     const std::string& format) {
@@ -95,8 +96,15 @@ void checkFileFormatPerLevel(
   for (const auto levelFormat :
        PaimonTableOptions::split(*formatPerLevel, ',')) {
     // The format follows the level and a colon.
+    const auto colon = levelFormat.find(':');
+    VELOX_USER_CHECK_NE(
+        colon,
+        std::string_view::npos,
+        "Paimon table option '{}' must list formats as 'level:format': {}",
+        PaimonTableOptions::kFileFormatPerLevel,
+        *formatPerLevel);
     const auto levelFormatName =
-        PaimonTableOptions::trim(levelFormat.substr(levelFormat.find(':') + 1));
+        PaimonTableOptions::trim(levelFormat.substr(colon + 1));
     if (lowerAscii(levelFormatName) != format) {
       VELOX_NYI(
           "Paimon writes do not support a '{}' other than '{}' yet: {}",

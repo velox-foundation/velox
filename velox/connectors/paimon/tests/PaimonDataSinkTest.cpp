@@ -48,6 +48,7 @@
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
@@ -63,6 +64,7 @@
 #include "velox/dwio/common/tests/FaultyFileSink.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/exec/MemoryReclaimer.h"
+#include "velox/exec/Spiller.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -1072,6 +1074,46 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     // A query calls finish() again after the sink yields between its writers.
     EXPECT_TRUE(sink->finish());
     return decode(handle, sink->close());
+  }
+
+  // Returns a handle to write a primary-key table of four buckets with
+  // 'options', whose rows makeSharedBufferBatch() makes.
+  std::shared_ptr<const PaimonInsertTableHandle> makeSharedBufferHandle(
+      std::unordered_map<std::string, std::string> options) const {
+    options.insert({
+        {PaimonTableOptions::kBucket, "4"},
+        {PaimonTableOptions::kBucketKey, "id"},
+        {PaimonTableOptions::kBucketFunctionType, "mod"},
+    });
+    return makeHandle({
+        .rowType = primaryKeyTableType(),
+        .primaryKeys = {"name", "id"},
+        .options = std::move(options),
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+  }
+
+  // Returns 'numRows' rows of bucket 'bucket' of the table of
+  // makeSharedBufferHandle(), with tags of 300 bytes. Batches of a bucket have
+  // the same keys from the first row on.
+  RowVectorPtr makeSharedBufferBatch(int32_t bucket, vector_size_t numRows) {
+    return makeRowVector(
+        primaryKeyTableType()->names(),
+        {
+            makeFlatVector<int64_t>(
+                numRows,
+                [&](auto row) {
+                  return static_cast<int64_t>(4) * row + bucket;
+                }),
+            makeConstant<std::string>("a", numRows),
+            makeNullConstant(TypeKind::BIGINT, numRows),
+            makeConstant<int32_t>(0, numRows),
+            makeNullConstant(TypeKind::DOUBLE, numRows),
+            makeFlatVector<std::string>(
+                numRows, [](auto row) { return fmt::format("{:0>300}", row); }),
+            makeConstant<std::string>("+I", numRows),
+        });
   }
 
   // Returns the names of the files under the table directory.
@@ -3307,6 +3349,138 @@ TEST_F(PaimonDataSinkTest, creationTimes) {
     EXPECT_LE(
         files[1].creationTimeMs, LocalTime::now<std::chrono::milliseconds>());
   }
+}
+
+// The writers of the buckets of a write share the 'write-buffer-size' bytes,
+// as the writers of Paimon Java's MemoryPoolFactory do. Once the rows of the
+// writers take them all, the writer with the most buffered rows, but for the
+// writer that buffers, spills them or writes them to data files. A bucket whose
+// writer wrote its rows before the last batch of the bucket has a second file.
+TEST_F(PaimonDataSinkTest, primaryKeySharedWriteBuffer) {
+  struct TestParam {
+    std::string name;
+    std::string writeBufferSize;
+    // Bucket and number of rows of each batch. The rows of a batch of 100 rows
+    // take about 0.1 MB of a buffer, those of 1'000 rows 2.4 MB and those of
+    // 4'000 rows 4.5 MB.
+    std::vector<std::pair<int32_t, vector_size_t>> batches;
+    // Number of data files of each bucket.
+    std::map<int32_t, size_t> expectedNumFiles;
+    std::unordered_map<std::string, std::string> options{
+        {PaimonTableOptions::kWriteBufferSpillable, "false"}};
+    bool expectSpill{false};
+
+    std::string debugString() const {
+      return fmt::format(
+          "{}, writeBufferSize {}, options {}",
+          name,
+          writeBufferSize,
+          fmt::join(options, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {"all rows fit",
+       "8 mb",
+       {{0, 1'000}, {1, 1'000}, {0, 1'000}},
+       {{0, 1}, {1, 1}}},
+      {"other writer",
+       "4 mb",
+       {{0, 1'000}, {1, 1'000}, {0, 1'000}},
+       {{0, 2}, {1, 1}}},
+      {"largest other writer",
+       "8 mb",
+       {{0, 1'000}, {1, 4'000}, {2, 1'000}, {0, 100}, {1, 100}},
+       {{0, 1}, {1, 2}, {2, 1}}},
+      {"first of equal writers",
+       "7 mb",
+       {{0, 1'000}, {1, 1'000}, {2, 1'000}, {0, 100}, {1, 100}},
+       {{0, 2}, {1, 1}, {2, 1}}},
+      {"no other writer", "4 mb", {{0, 4'000}, {0, 100}}, {{0, 2}}},
+      {"other writer and the writer that buffers",
+       "4 mb",
+       {{0, 100}, {1, 4'000}, {0, 100}, {1, 100}},
+       {{0, 2}, {1, 2}}},
+      {"spills",
+       "4 mb",
+       {{0, 1'000}, {1, 1'000}, {0, 1'000}, {1, 1'000}, {0, 100}},
+       {{0, 1}, {1, 1}},
+       /*options=*/{},
+       /*expectSpill=*/true},
+      // Each writer spills once, and bucket 0 then writes its rows.
+      {"spills up to the limit of the spill files",
+       "4 mb",
+       {{0, 1'000}, {1, 1'000}, {0, 1'000}, {1, 1'000}, {0, 100}},
+       {{0, 2}, {1, 1}},
+       {{PaimonTableOptions::kWriteBufferSpillMaxDiskSize, "1 b"}},
+       /*expectSpill=*/true},
+  };
+  enableSpill();
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    auto options = testData.options;
+    options.emplace(
+        PaimonTableOptions::kWriteBufferSize, testData.writeBufferSize);
+    const auto handle = makeSharedBufferHandle(options);
+    auto sink = connector_->createDataSink(
+        handle->rowType(),
+        handle,
+        connectorQueryCtx_.get(),
+        CommitStrategy::kNoCommit);
+    for (const auto& [bucket, numRows] : testData.batches) {
+      sink->appendData(makeSharedBufferBatch(bucket, numRows));
+    }
+    ASSERT_TRUE(sink->finish());
+    const auto written = decode(handle, sink->close());
+    EXPECT_EQ(sink->stats().spillStats.spilledRows > 0, testData.expectSpill);
+    std::map<int32_t, size_t> numFiles;
+    for (const auto& message : written.messages) {
+      numFiles[message.bucket] = message.dataIncrement.newFiles.size();
+    }
+    EXPECT_EQ(numFiles, testData.expectedNumFiles);
+  }
+}
+
+// Memory reclaim can spill the rows of a writer while another writer frees its
+// memory. Writers after the one without rows still free theirs before the
+// writer that buffers does.
+DEBUG_ONLY_TEST_F(PaimonDataSinkTest, primaryKeySharedWriteBufferReclaim) {
+  enableSpill();
+  const auto handle =
+      makeSharedBufferHandle({{PaimonTableOptions::kWriteBufferSize, "12 mb"}});
+  auto sink = connector_->createDataSink(
+      handle->rowType(),
+      handle,
+      connectorQueryCtx_.get(),
+      CommitStrategy::kNoCommit);
+  // The rows take about 4.5, 4.5 and 2.4 MB of the buffers.
+  sink->appendData(makeSharedBufferBatch(/*bucket=*/0, /*numRows=*/4'000));
+  sink->appendData(makeSharedBufferBatch(/*bucket=*/1, /*numRows=*/4'000));
+  sink->appendData(makeSharedBufferBatch(/*bucket=*/2, /*numRows=*/1'000));
+
+  // The writer of bucket 0 spills first. Reclaims from the writer of bucket 1
+  // meanwhile, which has the most rows of the others.
+  bool reclaimed{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::SpillerBase",
+      std::function<void(exec::SpillerBase*)>([&](exec::SpillerBase*) {
+        if (reclaimed) {
+          return;
+        }
+        reclaimed = true;
+        const memory::ScopedMemoryArbitrationContext arbitrationContext(
+            root_.get());
+        memory::MemoryReclaimer::Stats reclaimStats;
+        EXPECT_GT(root_->reclaim(1, 0, reclaimStats), 0);
+      }));
+  // The rows take about 10.5 MB, so they fit only without those of bucket 2.
+  sink->appendData(makeSharedBufferBatch(/*bucket=*/3, /*numRows=*/24'000));
+  EXPECT_TRUE(reclaimed);
+  ASSERT_TRUE(sink->finish());
+  const auto written = decode(handle, sink->close());
+  EXPECT_EQ(written.messages.size(), 4);
+  // The rows of bucket 3 stayed in memory.
+  EXPECT_EQ(sink->stats().spillStats.spilledRows, 9'000);
 }
 
 TEST_F(PaimonDataSinkTest, primaryKeyInputChangelog) {
