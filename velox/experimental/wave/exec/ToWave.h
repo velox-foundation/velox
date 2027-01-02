@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <gflags/gflags.h>
+
 #include "velox/exec/Operator.h"
 #include "velox/experimental/wave/exec/WaveDriver.h"
 #include "velox/experimental/wave/exec/WaveOperator.h"
@@ -23,6 +25,9 @@
 #include "velox/experimental/wave/exec/WaveTransport.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/SwitchExpr.h"
+
+DECLARE_int32(wave_assumed_array_size);
+DECLARE_int32(wave_assumed_string_bytes);
 
 namespace facebook::velox::wave {
 
@@ -58,6 +63,7 @@ enum class StepKind : int8_t {
   kSwitch,
   kValues,
   kTableScan,
+  kDelayedLoad,
   kFilter,
   kAggregateProbe,
   kAggregateUpdate,
@@ -217,7 +223,45 @@ struct TableScanStep : public KernelStep {
 
   const core::TableScanNode* node;
   std::vector<AbstractOperand*> results;
+  // The operands by path. The first element is the name of the column in the
+  // plan until CompileState::setTableColumnNames(), then the name of the table
+  // column, which is what the readers look up.
   DefinesMap defines;
+  // Table column names by the names in the plan.
+  folly::F14FastMap<std::string, std::string> columnNames;
+};
+
+/// Reads columns of the scan of the pipeline for the rows that the filters up
+/// to this point left. Alone in its level. There is no generated code: the
+/// Project runs the reader between the kernels before and after the level.
+struct DelayedLoad : public KernelStep {
+  StepKind kind() const override {
+    return StepKind::kDelayedLoad;
+  }
+
+  void visitReferences(
+      std::function<void(AbstractOperand*)> visitor) const override {
+    visitor(rowNumbers);
+    visitor(filterIndices);
+  }
+
+  void visitResults(
+      std::function<void(AbstractOperand*)> visitor) const override {
+    for (auto* column : columns) {
+      visitor(column);
+    }
+  }
+
+  std::string toString() const override;
+
+  /// Index in DelayedLoads::columns.
+  int32_t loadIdx{0};
+  /// Stripe row numbers of the rows of the scan. Wrapped by the filters.
+  AbstractOperand* rowNumbers{nullptr};
+  /// Output of the last filter before the load, whose kernel the load waits
+  /// for.
+  AbstractOperand* filterIndices{nullptr};
+  std::vector<AbstractOperand*> columns;
 };
 
 struct NullCheck : public KernelStep {
@@ -1233,8 +1277,9 @@ class CompileState {
   int32_t nextWrapId();
 
   // Generates an array of operands to wrap. Returns the number of distinct
-  // wraps. 'id' is a sequence number from nextWrapId().
-  int32_t wrapLiteral(const WrapInfo& info, int32_t id);
+  // wraps. 'nthWrap' is a sequence number from nextWrapId().
+  // 'isFirstNew' is set to true if the first is wrapped by 'nthWrap' only.
+  int32_t wrapLiteral(int32_t nthWrap, bool& isFirstNew);
 
   void
   generateWrap(WrapInfo& wrap, int32_t nthWrap, const AbstractOperand* indices);
@@ -1612,6 +1657,9 @@ class CompileState {
       const std::vector<IdentityProjection>* resultProjections,
       const RowTypePtr& outputType);
 
+  // Adds the segments that compute 'expr' and filter on it.
+  void addFilterSegments(const exec::Expr& expr, const RowTypePtr& outputType);
+
   void tryFilter(const exec::Expr& expr, const RowTypePtr& outputType);
 
   // Sets the filter of 'expand' from 'filter'. Build side columns of the
@@ -1623,6 +1671,9 @@ class CompileState {
   void placeDecoupledJoinFilter(
       PipelineCandidate& candidate,
       JoinExpand& expand);
+
+  // Places 'expand', which writes the build side columns to memory.
+  void placeJoinExpand(PipelineCandidate& candidate, JoinExpand& expand);
 
   void tryFilterProject(
       exec::Operator* op,
@@ -1715,6 +1766,32 @@ class CompileState {
       PipelineCandidate& candidate,
       float inputBatch,
       int32_t segmentIdx);
+
+  // Adds the remaining filter of the table handle of 'node' to the segments
+  // as a filter after the scan. 'op' is the TableScan. Returns false if the
+  // scan cannot run on Wave because it samples rows.
+  bool planRemainingFilter(
+      exec::Operator* op,
+      const core::TableScanNode& node,
+      TableScanStep& scan);
+
+  // Changes the column names in the defines of 'scan' to those of the table.
+  // Call after all segments are planned.
+  void setTableColumnNames(TableScanStep& scan);
+
+  // Finds the columns of the scan in the first segment whose first use is
+  // after a filter and decides where to load them. Fills 'delayedLoads_'.
+  void planDelayedLoads();
+
+  // Places the delayed loads to do before the expressions of segment
+  // 'segmentIdx', or after its filter if 'afterFilter'.
+  void placeDelayedLoads(
+      PipelineCandidate& candidate,
+      int32_t segmentIdx,
+      bool afterFilter);
+
+  // Returns the loads for the readers of the scan, nullptr if none.
+  std::shared_ptr<const DelayedLoads> makeDelayedLoads() const;
 
   void planPipelines();
 
@@ -1886,6 +1963,23 @@ class CompileState {
   std::vector<Segment> segments_;
   Scope topScope_;
 
+  // A load of scan columns and its place in 'segments_'.
+  struct PlacedLoad {
+    DelayedLoad* step;
+    int32_t segmentIdx;
+    bool afterFilter;
+  };
+  std::vector<PlacedLoad> delayedLoads_;
+
+  // The columns of 'delayedLoads_'.
+  folly::F14FastSet<const AbstractOperand*> delayedColumns_;
+
+  // Columns and subfields that the scan filters on.
+  common::SubfieldFilters scanFilters_;
+
+  // Expressions of the remaining filter. The operands refer to them.
+  std::unique_ptr<exec::ExprSet> remainingFilter_;
+
   std::vector<OperandId>* resultOrder_{nullptr};
 
   // Owns the steps of pipeline candidates.
@@ -1976,7 +2070,23 @@ void registerVarlenFunctions();
 
 /// Number of levels of parallel kernel boxes planned in the process. For
 /// tests.
+// Starts a new level of kernels in 'candidate'.
+void newKernel(PipelineCandidate& candidate);
+
+// Records that the current position of 'candidate' reads 'op', and the wrap
+// between the definition of 'op' and here.
+void recordReference(PipelineCandidate& candidate, AbstractOperand* op);
+
+// True if a projected expression is computed where a sink uses it.
+bool shouldDelay(const AbstractOperand* op, const OperandFlags& flags);
+
 int64_t numParallelKernelLevels();
+
+/// Called with the columns of each load of each pipeline that starts with a
+/// scan, in order. The first entry is what the scan reads. For testing.
+using LoadObserver =
+    std::function<void(const std::vector<std::vector<std::string>>&)>;
+void setLoadObserver(LoadObserver observer);
 
 const std::string cudaTypeName(const Type& type);
 
