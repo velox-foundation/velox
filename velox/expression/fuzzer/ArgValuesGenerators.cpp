@@ -16,6 +16,7 @@
 
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "velox/common/fuzzer/ConstrainedGenerators.h"
@@ -780,6 +781,95 @@ std::vector<core::TypedExprPtr> LevenshteinArgValuesGenerator::generate(
     inputExpressions.emplace_back(column(2));
   }
   return inputExpressions;
+}
+
+namespace {
+constexpr size_t kPatternPoolSize = 4;
+const std::vector<variant>& regexPatterns() {
+  static const std::vector<variant> patterns{
+      "[a-z]+", "[0-9]+", "abc", "a", "^abc", "c$", "(ab)+", "a|b"};
+  return patterns;
+}
+} // namespace
+
+RegexArgValuesGenerator::RegexArgValuesGenerator(uint64_t maxCompiledRegexes) {
+  VELOX_CHECK_GE(
+      maxCompiledRegexes,
+      kPatternPoolSize,
+      "Regex cache must fit the pattern pool");
+}
+
+void RegexArgValuesGenerator::constrainLambdaArguments(
+    std::vector<core::TypedExprPtr>& inputs,
+    FuzzerGenerator& rng,
+    double /*nullRatio*/) const {
+  const auto& patterns = regexPatterns();
+  inputs.at(1) = std::make_shared<core::ConstantTypedExpr>(
+      VARCHAR(), patterns[rand<size_t>(rng, 0, patterns.size() - 1)]);
+}
+
+std::vector<core::TypedExprPtr> RegexArgValuesGenerator::generate(
+    const CallableSignature& signature,
+    const VectorFuzzer::Options& options,
+    FuzzerGenerator& rng,
+    ExpressionFuzzerState& state) {
+  VELOX_CHECK_GE(signature.args.size(), 2);
+  VELOX_CHECK_LE(signature.args.size(), 4);
+
+  std::vector<core::TypedExprPtr> inputs;
+  const auto addColumn = [&](const std::vector<variant>& values) {
+    const auto& type = signature.args[inputs.size()];
+    state.inputRowNames_.push_back(
+        fmt::format("c{}", state.inputRowTypes_.size()));
+    state.inputRowTypes_.push_back(type);
+    state.customInputGenerators_.push_back(
+        std::make_shared<SetConstrainedGenerator>(
+            rand<uint32_t>(rng), type, values, options.nullRatio));
+    inputs.push_back(
+        std::make_shared<core::FieldAccessTypedExpr>(
+            type, state.inputRowNames_.back()));
+  };
+
+  if (coinToss(rng, 0.5)) {
+    inputs.push_back(nullptr);
+  } else {
+    addColumn({"!abc123", "!!!", "éabc", "abc abc", "123", ""});
+  }
+  auto patterns = regexPatterns();
+  const bool literal = coinToss(rng, 0.5);
+  const auto count = literal ? 1 : kPatternPoolSize;
+  // Sample without replacement using the fuzzer RNG so replay is independent
+  // of the standard library's shuffle implementation.
+  for (size_t i = 0; i < count; ++i) {
+    std::swap(patterns[i], patterns[rand<size_t>(rng, i, patterns.size() - 1)]);
+  }
+  if (literal) {
+    inputs.push_back(
+        std::make_shared<core::ConstantTypedExpr>(
+            signature.args[1], patterns.front()));
+  } else {
+    // Both batches sample from the same bounded pool.
+    patterns.resize(count);
+    if (coinToss(rng, 0.1)) {
+      // An unmatched bracket deliberately triggers a row error under TRY.
+      patterns.back() = variant("[");
+    }
+    addColumn(patterns);
+  }
+  if (signature.args.size() >= 3) {
+    if (coinToss(rng, 0.5)) {
+      inputs.push_back(nullptr);
+    } else {
+      addColumn({"X", ""});
+    }
+  }
+  if (signature.args.size() == 4) {
+    // Spark positions start at one. Include zero to exercise errors under TRY.
+    addColumn(
+        coinToss(rng, 0.1) ? std::vector<variant>{0, 1, 2, 4, 10}
+                           : std::vector<variant>{1, 2, 4, 10});
+  }
+  return inputs;
 }
 
 } // namespace facebook::velox::fuzzer

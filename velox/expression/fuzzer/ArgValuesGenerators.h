@@ -266,4 +266,24 @@ class LevenshteinArgValuesGenerator : public ArgValuesGenerator {
       ExpressionFuzzerState& state) override;
 };
 
+/// Generates arguments for Spark regexp_instr and regexp_replace. The
+/// pattern is a literal or a field backed by a fixed set for the lifetime
+/// of the generated expression, including all batches evaluated together.
+class RegexArgValuesGenerator : public ArgValuesGenerator {
+ public:
+  /// The cache must accommodate all four patterns in a dynamic pool.
+  explicit RegexArgValuesGenerator(uint64_t maxCompiledRegexes);
+
+  std::vector<core::TypedExprPtr> generate(
+      const CallableSignature& signature,
+      const VectorFuzzer::Options& options,
+      FuzzerGenerator& rng,
+      ExpressionFuzzerState& state) override;
+
+  void constrainLambdaArguments(
+      std::vector<core::TypedExprPtr>& inputs,
+      FuzzerGenerator& rng,
+      double nullRatio) const override;
+};
+
 } // namespace facebook::velox::fuzzer
