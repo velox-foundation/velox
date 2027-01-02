@@ -495,8 +495,8 @@ class NimbleReader : public dwio::common::Reader {
               readFile_, &options.memoryPool(), tabletOptions);
         }()),
         rowType_(
-            isPositionMapping() && options_.fileSchema() != nullptr
-                ? options_.fileSchema()
+            isPositionMapping() && options_.tableSchema() != nullptr
+                ? options_.tableSchema()
                 : loadFileSchema()) {}
 
   std::optional<uint64_t> numberOfRows() const override {
@@ -586,7 +586,7 @@ class NimbleReader : public dwio::common::Reader {
         dwio::common::ColumnMappingMode::kPosition;
   }
 
-  // Returns the schema of the file with the names of options_.fileSchema().
+  // Returns the schema of the file with the names of options_.tableSchema().
   RowTypePtr loadFileSchema() const {
     // Keeps the preloaded schema for the row reader, which loads it again.
     const auto nimbleSchema =
@@ -601,7 +601,7 @@ class NimbleReader : public dwio::common::Reader {
   // with 'options' requests. Takes them from the first of these that the caller
   // set, or returns nullptr if none is, which reads the file as it is:
   // - The schema of the column selector in 'options'.
-  // - The schema of the table in options_.fileSchema().
+  // - The schema of the table in options_.tableSchema().
   // - options.requestedType(), the columns to read and the types to read them
   //   as. A caller without a table schema may list only the columns of the
   //   scan, in the order of the scan. That does not tell which columns to read
@@ -611,8 +611,8 @@ class NimbleReader : public dwio::common::Reader {
     if (options.selector() != nullptr) {
       return options.selector()->getSchema();
     }
-    if (options_.fileSchema() != nullptr) {
-      return options_.fileSchema();
+    if (options_.tableSchema() != nullptr) {
+      return options_.tableSchema();
     }
     return isPositionMapping() ? nullptr : options.requestedType();
   }
@@ -635,7 +635,7 @@ class NimbleReader : public dwio::common::Reader {
   const std::shared_ptr<ReadFile> readFile_;
   const std::shared_ptr<facebook::nimble::TabletReader> tabletReader_;
   // The type of the file, with the names that its columns have in
-  // options_.fileSchema(). If the columns map by position, the latter itself.
+  // options_.tableSchema(). If the columns map by position, the latter itself.
   const RowTypePtr rowType_;
   mutable std::shared_ptr<const dwio::common::TypeWithId> typeWithId_;
 };

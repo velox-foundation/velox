@@ -88,7 +88,7 @@ class PaimonSchemaEvolution {
 
   /// Returns 'columns' with the type of the file for each field that the file
   /// stores in a type that readers do not convert to the table type, for the
-  /// readers to use as their file schema. For example, table column
+  /// readers to use as their table schema. For example, table column
   /// 'c ROW(x INTEGER, y DOUBLE)', which the file stores as
   /// 'ROW(x BIGINT, y REAL)', becomes 'c ROW(x BIGINT, y DOUBLE)': readers
   /// widen REAL to DOUBLE but do not narrow BIGINT to INTEGER, so 'x' reads as
@@ -99,7 +99,7 @@ class PaimonSchemaEvolution {
   /// _SEQUENCE_NUMBER and _VALUE_KIND columns. Those two, which are not table
   /// columns, and the columns that the file lacks keep their types. Fields
   /// that no scan reads take the types of the file too, as readers of some
-  /// formats check every field of the file schema against the file.
+  /// formats check every field of the table schema against the file.
   RowTypePtr readerSchema(const RowType& columns) const;
 
  private:

@@ -9508,7 +9508,7 @@ TEST_P(BatchReaderTest, fieldIdMapping) {
   velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
   options.setColumnMappingMode(
       velox::dwio::common::ColumnMappingMode::kFieldId);
-  options.setFileSchema(
+  options.setTableSchema(
       velox::ROW({
           {"id2", velox::BIGINT()},
           {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
@@ -9578,7 +9578,7 @@ TEST_P(BatchReaderTest, unnamedStructFields) {
       scanSpec->addField(column, 0);
       velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
       options.setColumnMappingMode(mode);
-      options.setFileSchema(velox::asRowType(input->type()));
+      options.setTableSchema(velox::asRowType(input->type()));
       options.setFieldIds(
           {{1, {{2, {}}, {3, {}}}}, {4, {{5, {{6, {}}, {7, {}}}}}}});
       options.setFieldIdAttributeKey("iceberg.id");
@@ -9621,7 +9621,7 @@ TEST_P(BatchReaderTest, requireFieldIds) {
   velox::dwio::common::ReaderOptions options(leafPool_.get(), nullptr);
   options.setColumnMappingMode(
       velox::dwio::common::ColumnMappingMode::kFieldId);
-  options.setFileSchema(
+  options.setTableSchema(
       velox::ROW({
           {"a2", velox::BIGINT()},
           {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
@@ -9664,7 +9664,7 @@ std::unique_ptr<velox::dwio::common::Reader> createNameMappingReader(
     const std::shared_ptr<velox::common::ScanSpec>& scanSpec,
     velox::memory::MemoryPool& pool) {
   velox::dwio::common::ReaderOptions options(&pool, scanSpec);
-  options.setFileSchema(requestedType);
+  options.setTableSchema(requestedType);
   options.setColumnMappingMode(velox::dwio::common::ColumnMappingMode::kName);
   return velox::nimble::detail::createBatchReader(options, file, {});
 }
@@ -9749,7 +9749,7 @@ TEST_P(BatchReaderTest, nameMapping) {
     velox::test::assertEqualVectors(expected, result);
   }
   {
-    // Without a file schema, the requested type of the row reader applies.
+    // Without a table schema, the requested type of the row reader applies.
     auto reader = createNameMappingReader(
         file, /*requestedType=*/nullptr, scanSpec, *leafPool_);
     EXPECT_EQ(
@@ -9840,7 +9840,7 @@ TEST_P(BatchReaderTest, unusedFields) {
       }
       velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
       options.setColumnMappingMode(mode);
-      options.setFileSchema(requestedType);
+      options.setTableSchema(requestedType);
       options.setFieldIds({{1, {{2, {}}, {3, {}}}}});
       options.setFieldIdAttributeKey("iceberg.id");
       auto reader = velox::nimble::detail::createBatchReader(options, file, {});
@@ -9885,7 +9885,7 @@ TEST_P(BatchReaderTest, incompatibleTypes) {
           leafPool_.get(),
           velox::common::ScanSpec::allFieldsRoot(*requestedType));
       options.setColumnMappingMode(mode);
-      options.setFileSchema(requestedType);
+      options.setTableSchema(requestedType);
       options.setFieldIds({{1, {{2, {{3, {}}}}}}});
       options.setFieldIdAttributeKey("iceberg.id");
       auto reader = velox::nimble::detail::createBatchReader(options, file, {});
@@ -9978,7 +9978,7 @@ TEST_P(BatchReaderTest, missingFields) {
         velox::common::ScanSpec::allFieldsRoot(*requestedType);
     velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
     options.setColumnMappingMode(mode);
-    options.setFileSchema(requestedType);
+    options.setTableSchema(requestedType);
     options.setFieldIds({
         {1, {{2, {{3, {}}, {100, {}}}}}},
         {4, {{5, {{6, {}}, {101, {}}}}}},
@@ -10055,7 +10055,7 @@ TEST_P(BatchReaderTest, unselectedFields) {
       }
       velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
       options.setColumnMappingMode(mode);
-      options.setFileSchema(type);
+      options.setTableSchema(type);
       options.setFieldIds({{1, {}}, {2, {{3, {}}, {4, {}}}}});
       options.setFieldIdAttributeKey("iceberg.id");
       velox::dwio::common::RowReaderOptions rowOptions;
@@ -10122,7 +10122,7 @@ TEST_P(BatchReaderTest, unselectedStructs) {
     SCOPED_TRACE(velox::dwio::common::ColumnMappingModeName::toName(mode));
     velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
     options.setColumnMappingMode(mode);
-    options.setFileSchema(type);
+    options.setTableSchema(type);
     options.setFieldIds({{1, {}}, {2, {{3, {}}, {4, {{5, {}}, {6, {}}}}}}});
     options.setFieldIdAttributeKey("iceberg.id");
     const auto reader =
@@ -10200,7 +10200,7 @@ TEST_P(BatchReaderTest, nameMappingResultReuse) {
 
 // With fileColumnNamesReadAsLowerCase, the lowercase names the planner sends
 // bind to columns and struct fields written in mixed case, with or without a
-// file schema in the reader options.
+// table schema in the reader options.
 TEST_P(BatchReaderTest, nameMappingLowerCase) {
   facebook::velox::test::VectorMaker vectorMaker(leafPool_.get());
   const auto ids = vectorMaker.flatVector<int64_t>({1});
@@ -10220,9 +10220,9 @@ TEST_P(BatchReaderTest, nameMappingLowerCase) {
       leafPool_.get(), velox::common::ScanSpec::allFieldsRoot(*requestedType));
   options.setColumnMappingMode(velox::dwio::common::ColumnMappingMode::kName);
   options.setFileColumnNamesReadAsLowerCase(true);
-  for (const auto& fileSchema : {requestedType, velox::RowTypePtr{}}) {
-    SCOPED_TRACE(fileSchema == nullptr ? "no file schema" : "file schema");
-    options.setFileSchema(fileSchema);
+  for (const auto& tableSchema : {requestedType, velox::RowTypePtr{}}) {
+    SCOPED_TRACE(tableSchema == nullptr ? "no table schema" : "table schema");
+    options.setTableSchema(tableSchema);
     auto reader = velox::nimble::detail::createBatchReader(options, file, {});
     EXPECT_EQ(
         reader->rowType()->toString(),
@@ -10235,7 +10235,7 @@ TEST_P(BatchReaderTest, nameMappingLowerCase) {
 }
 
 // In name mode, the schema of the caller's column selector binds to the file by
-// name, with or without a file schema in the reader options, and keeps its
+// name, with or without a table schema in the reader options, and keeps its
 // selection of struct fields and flat map keys. It may select a column that the
 // file lacks.
 TEST_P(BatchReaderTest, nameMappingSelector) {
@@ -10272,10 +10272,10 @@ TEST_P(BatchReaderTest, nameMappingSelector) {
       std::make_shared<velox::dwio::common::ColumnSelector>(
           requestedType,
           std::vector<std::string>{"map#[3]", "s.x", "id", "added"}));
-  for (const auto& fileSchema : {requestedType, velox::RowTypePtr{}}) {
-    SCOPED_TRACE(fileSchema == nullptr ? "no file schema" : "file schema");
+  for (const auto& tableSchema : {requestedType, velox::RowTypePtr{}}) {
+    SCOPED_TRACE(tableSchema == nullptr ? "no table schema" : "table schema");
     auto reader =
-        createNameMappingReader(file, fileSchema, scanSpec, *leafPool_);
+        createNameMappingReader(file, tableSchema, scanSpec, *leafPool_);
     auto rowReader = reader->createRowReader(rowOptions);
     velox::VectorPtr result;
     ASSERT_EQ(rowReader->next(10, result), 1);
@@ -10330,11 +10330,11 @@ TEST_P(BatchReaderTest, nameMappingFlatMapAsStruct) {
            {ids,
             velox::BaseVector::createNullConstant(
                 velox::BIGINT(), 1, leafPool_.get())})});
-  for (const auto& fileSchema : {requestedType, velox::RowTypePtr()}) {
-    SCOPED_TRACE(fmt::format("hasFileSchema {}", fileSchema != nullptr));
+  for (const auto& tableSchema : {requestedType, velox::RowTypePtr()}) {
+    SCOPED_TRACE(fmt::format("hasTableSchema {}", tableSchema != nullptr));
     auto reader = createNameMappingReader(
         file,
-        fileSchema,
+        tableSchema,
         velox::common::ScanSpec::allFieldsRoot(*requestedType),
         *leafPool_);
     velox::dwio::common::RowReaderOptions rowOptions;
@@ -10395,7 +10395,7 @@ TEST_P(BatchReaderTest, flatMapAsStructMissingFields) {
               scanSpec == structSpec ? "struct" : "map"));
       velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
       options.setColumnMappingMode(mode);
-      options.setFileSchema(requestedType);
+      options.setTableSchema(requestedType);
       auto reader = velox::nimble::detail::createBatchReader(options, file, {});
       velox::dwio::common::RowReaderOptions rowOptions;
       // The file has no key 4.
@@ -10466,7 +10466,7 @@ TEST_P(BatchReaderTest, flatMapAsStructFieldsPerKey) {
     SCOPED_TRACE(velox::dwio::common::ColumnMappingModeName::toName(mode));
     velox::dwio::common::ReaderOptions options(leafPool_.get(), scanSpec);
     options.setColumnMappingMode(mode);
-    options.setFileSchema(velox::asRowType(input->type()));
+    options.setTableSchema(velox::asRowType(input->type()));
     options.setFieldIds({{1, {{2, {}}, {3, {{4, {}}, {5, {}}}}}}});
     options.setFieldIdAttributeKey("iceberg.id");
     const auto reader =
@@ -10552,8 +10552,8 @@ TEST_P(BatchReaderTest, nameMappingCollections) {
       velox::test::assertEqualVectors(expected, result);
     }
 
-    // Without a file schema, the requested type of the row reader applies.
-    SCOPED_TRACE(fmt::format("{}, no file schema", column));
+    // Without a table schema, the requested type of the row reader applies.
+    SCOPED_TRACE(fmt::format("{}, no table schema", column));
     auto reader = createNameMappingReader(
         file, /*requestedType=*/nullptr, makeScanSpec(column), *leafPool_);
     velox::dwio::common::RowReaderOptions rowOptions;

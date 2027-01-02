@@ -535,12 +535,12 @@ void PaimonFileReader::prepareFileColumns(
   clearNullRowFields();
   const PaimonSchemaEvolution evolution(table, dataFile);
   evolution.checkColumns(*scanSpec_);
-  // Readers of some formats check the types of a file against the file
+  // Readers of some formats check the types of a file against the table
   // schema, so the files of other schemas take the types they read in.
-  baseReaderOpts_.setFileSchema(fileColumns_);
+  baseReaderOpts_.setTableSchema(fileColumns_);
   std::vector<PaimonSchemaEvolution::CastColumn> castColumns;
   if (evolution.columnsChanged()) {
-    baseReaderOpts_.setFileSchema(evolution.readerSchema(*fileColumns_));
+    baseReaderOpts_.setTableSchema(evolution.readerSchema(*fileColumns_));
     castColumns = evolution.castColumns(*scanSpec_);
   }
   // A primary-key file has no rowkind column. The reader reads its TINYINT

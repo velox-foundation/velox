@@ -98,7 +98,7 @@ class TextReaderTest : public testing::Test,
     dwio::common::ReaderOptions readerOptions(pool(), std::move(scanSpec));
     readerOptions.setDataIoStats(dataIoStats_);
     readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setFileSchema(type);
+    readerOptions.setTableSchema(type);
     readerOptions.setSerDeOptions(serDeOptions);
     auto input = std::make_unique<dwio::common::BufferedInput>(
         readFile, FileIoContext{.pool = pool()});
@@ -2049,7 +2049,7 @@ class TextSplitRowRangeTest : public TextReaderTest {
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::TEXT);
     dwio::common::ReaderOptions readerOptions(pool(), makeScanSpec(*type_));
-    readerOptions.setFileSchema(type_);
+    readerOptions.setTableSchema(type_);
     auto input = std::make_unique<dwio::common::BufferedInput>(
         std::make_shared<LocalReadFile>(path), FileIoContext{.pool = pool()});
     return factory->createReader(std::move(input), readerOptions);

@@ -233,7 +233,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
            BIGINT()});
 
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
-  readerOptions.setFileSchema(outputType);
+  readerOptions.setTableSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
   readerOptions.setFieldIds({
       FieldId{20, {}},
@@ -282,7 +282,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
            MAP(VARCHAR(), projectedAttributeReadType)});
   auto projectedReaderOptions =
       makeDefaultReaderOptions(makeScanSpec(projectedOutputType));
-  projectedReaderOptions.setFileSchema(projectedOutputType);
+  projectedReaderOptions.setTableSchema(projectedOutputType);
   projectedReaderOptions.setColumnMappingMode(
       ColumnMappingMode::kParquetFieldId);
   projectedReaderOptions.setFieldIds({
@@ -339,7 +339,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdInsertedColumnNotNullFilled) {
   const auto outputType =
       ROW({"z", "a", "b"}, {INTEGER(), INTEGER(), VARCHAR()});
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
-  readerOptions.setFileSchema(outputType);
+  readerOptions.setTableSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
   readerOptions.setFieldIds({FieldId{3, {}}, FieldId{1, {}}, FieldId{2, {}}});
 
@@ -396,7 +396,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdRequired) {
       {8, {{9, {}}, {10, {}}}},
   };
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(tableType));
-  readerOptions.setFileSchema(tableType);
+  readerOptions.setTableSchema(tableType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
   readerOptions.setFieldIds(fieldIds);
   readerOptions.setRequireFieldIds(true);
@@ -445,7 +445,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdRequired) {
     auto* sink = write(data);
     const auto projectedType = ROW("a2", INTEGER());
     auto options = readerOptions;
-    options.setFileSchema(projectedType);
+    options.setTableSchema(projectedType);
     options.setFieldIds({{1, {}}});
     VELOX_ASSERT_USER_THROW(
         readerBuilder(*sink, projectedType).options(options).build(),
@@ -475,7 +475,7 @@ TEST_F(ParquetReaderTest, nestedNameColumnMapping) {
   const auto outputNestedType = ROW({"present", "missing"}, INTEGER());
   const auto outputType = ROW("nested", outputNestedType);
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
-  readerOptions.setFileSchema(outputType);
+  readerOptions.setTableSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kName);
 
   auto readerBundle =
@@ -525,14 +525,14 @@ TEST_F(ParquetReaderTest, nestedFieldMissingInMiddle) {
     ColumnMappingMode mappingMode;
     // Names the file subfields take by position, or null to keep the file
     // names.
-    RowTypePtr fileSchema;
+    RowTypePtr tableSchema;
     RowVectorPtr expected;
 
     std::string debugString() const {
       return fmt::format(
-          "mappingMode {}, fileSchema {}",
+          "mappingMode {}, tableSchema {}",
           mappingMode,
-          fileSchema == nullptr ? "null" : fileSchema->toString());
+          tableSchema == nullptr ? "null" : tableSchema->toString());
     }
   };
   const std::vector<TestParam> testSettings = {
@@ -546,7 +546,7 @@ TEST_F(ParquetReaderTest, nestedFieldMissingInMiddle) {
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
-    readerOptions.setFileSchema(testData.fileSchema);
+    readerOptions.setTableSchema(testData.tableSchema);
     readerOptions.setColumnMappingMode(testData.mappingMode);
     auto readerBundle =
         readerBuilder(*sink, outputType).options(readerOptions).build();
@@ -779,7 +779,7 @@ TEST_F(ParquetReaderTest, parseUnannotatedList) {
     const auto itemType = ROW("id", BIGINT());
     const auto outputType = ROW("items", ARRAY(itemType));
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
-    readerOptions.setFileSchema(outputType);
+    readerOptions.setTableSchema(outputType);
     readerOptions.setColumnMappingMode(ColumnMappingMode::kName);
     readerOptions.setFileColumnNamesReadAsLowerCase(true);
     auto readerBundle = ParquetReaderBuilder(
@@ -974,7 +974,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithPositionMapping) {
     const auto outputType =
         ROW({"renamed_id", "renamed_items"}, {INTEGER(), ARRAY(itemType)});
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
-    readerOptions.setFileSchema(outputType);
+    readerOptions.setTableSchema(outputType);
     readerOptions.setColumnMappingMode(ColumnMappingMode::kPosition);
     auto readerBundle =
         readerBuilder("array_of_row_hive_reserved_keywords.parquet", outputType)
@@ -1003,7 +1003,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithPositionMapping) {
         ROW({{"renamed_id", BIGINT()}, {"renamed_name", VARCHAR()}});
     const auto outputType = ROW("renamed_items", ARRAY(itemType));
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
-    readerOptions.setFileSchema(outputType);
+    readerOptions.setTableSchema(outputType);
     readerOptions.setColumnMappingMode(ColumnMappingMode::kPosition);
     auto readerBundle = ParquetReaderBuilder(
                             leafPool_.get(),
@@ -1043,7 +1043,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
                          const RowTypePtr& outputType,
                          std::vector<FieldId> fieldIds) {
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
-    readerOptions.setFileSchema(outputType);
+    readerOptions.setTableSchema(outputType);
     readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
     readerOptions.setFieldIds(std::move(fieldIds));
     return ParquetReaderBuilder(
@@ -1177,7 +1177,7 @@ TEST_F(ParquetReaderTest, parseReadAsLowerCase) {
   // 2 rows.
   auto readerOptions = makeDefaultReaderOptions(nullptr);
   auto outputRowType = ROW({"a", "b"}, {BIGINT(), BIGINT()});
-  readerOptions.setFileSchema(outputRowType);
+  readerOptions.setTableSchema(outputRowType);
   readerOptions.setFileColumnNamesReadAsLowerCase(true);
   auto reader = createReader("upper.parquet", readerOptions);
   EXPECT_EQ(reader->numberOfRows(), 2ULL);
@@ -2606,7 +2606,7 @@ TEST_F(ParquetReaderTest, readDictFLBAStringBinary) {
   {
     const auto rowType = ROW("value", VARCHAR());
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(rowType));
-    readerOptions.setFileSchema(rowType);
+    readerOptions.setTableSchema(rowType);
     auto readerBundle =
         readerBuilder(filename, rowType).options(readerOptions).build();
     EXPECT_EQ(
@@ -2679,7 +2679,7 @@ TEST_F(ParquetReaderTest, readDeltaByteArrayFLBAStringBinary) {
   {
     const auto rowType = ROW("value", VARCHAR());
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(rowType));
-    readerOptions.setFileSchema(rowType);
+    readerOptions.setTableSchema(rowType);
     auto reader = createReaderFromBytes(file, readerOptions);
     EXPECT_EQ(*reader->typeWithId()->childAt(0)->type(), *VARCHAR());
 
@@ -2730,7 +2730,7 @@ TEST_F(ParquetReaderTest, readBinaryAsStringFromNation) {
           {BIGINT(), VARCHAR(), BIGINT(), VARCHAR()});
 
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputRowType));
-  readerOptions.setFileSchema(outputRowType);
+  readerOptions.setTableSchema(outputRowType);
   auto reader = createReader(filename, readerOptions);
   EXPECT_EQ(reader->numberOfRows(), 25ULL);
   auto rowType = reader->typeWithId();
@@ -2761,7 +2761,7 @@ TEST_F(ParquetReaderTest, readComplexType) {
            MAP(VARBINARY(), BIGINT())});
 
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputRowType));
-  readerOptions.setFileSchema(outputRowType);
+  readerOptions.setTableSchema(outputRowType);
   auto reader = createReader(filename, readerOptions);
   EXPECT_EQ(reader->numberOfRows(), 1);
   auto rowType = reader->rowType();
@@ -2800,7 +2800,7 @@ TEST_F(ParquetReaderTest, readFixedLenBinaryAsStringFromUuid) {
   auto outputRowType = ROW("uuid_field", VARCHAR());
 
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputRowType));
-  readerOptions.setFileSchema(outputRowType);
+  readerOptions.setTableSchema(outputRowType);
   auto reader = createReader(filename, readerOptions);
   EXPECT_EQ(reader->numberOfRows(), 3ULL);
   auto rowType = reader->typeWithId();
@@ -3130,7 +3130,7 @@ TEST_F(ParquetReaderTest, fileColumnVarcharToMetadataColumnMismatchTest) {
 
     // Sets the metadata schema requested, for example from Hive, and not the
     // schema from the file.
-    readerOptions.setFileSchema(outputRowType);
+    readerOptions.setTableSchema(outputRowType);
     VELOX_ASSERT_THROW(
         createReader("nation.parquet", readerOptions),
         fmt::format(
@@ -3178,7 +3178,7 @@ TEST_F(ParquetReaderTest, readerWithSchema) {
 
   // Create the reader.
   auto readerOptions = makeDefaultReaderOptions(nullptr);
-  readerOptions.setFileSchema(schema);
+  readerOptions.setTableSchema(schema);
   std::string dataBuf(sinkPtr->data(), sinkPtr->size());
   auto file = std::make_shared<InMemoryReadFile>(std::move(dataBuf));
   auto buffer = std::make_unique<dwio::common::BufferedInput>(
@@ -3463,7 +3463,7 @@ TEST_F(ParquetReaderTest, readNullTypeAsRequestedType) {
     SCOPED_TRACE(type->toString());
     const auto requestedType = makeType(type);
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(requestedType));
-    readerOptions.setFileSchema(requestedType);
+    readerOptions.setTableSchema(requestedType);
     auto reader = createReaderInMemory(*sink, readerOptions);
     // The file schema keeps UNKNOWN. The column reader returns nulls of the
     // requested type.
@@ -3760,7 +3760,7 @@ TEST_F(ParquetReaderTest, timeMicrosTypeMismatch) {
   const auto sink = write(data);
 
   auto readerOptions = makeDefaultReaderOptions(nullptr);
-  readerOptions.setFileSchema(ROW("time_col", BIGINT()));
+  readerOptions.setTableSchema(ROW("time_col", BIGINT()));
   VELOX_ASSERT_THROW(
       createReaderInMemory(*sink, readerOptions),
       "Converted type TIME MICRO UTC is not allowed for requested type BIGINT "

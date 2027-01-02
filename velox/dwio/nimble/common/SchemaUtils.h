@@ -46,12 +46,12 @@ velox::TypePtr withLowerCaseFieldNames(const velox::TypePtr& type);
 
 /// Returns the schema of a file with the names of the table: 'veloxSchema',
 /// which convertToVeloxType() returned for 'nimbleSchema', with the columns and
-/// the fields of structs at any depth renamed as in options.fileSchema().
+/// the fields of structs at any depth renamed as in options.tableSchema().
 /// Matches them as options.columnMappingMode() asks, and keeps the order and
 /// the types of the file. Keeps the names of the file if the columns map by
-/// name, or by position without options.fileSchema(), in lowercase with
+/// name, or by position without options.tableSchema(), in lowercase with
 /// options.fileColumnNamesReadAsLowerCase(). Fails if the columns map by field
-/// ID without options.fileSchema().
+/// ID without options.tableSchema().
 velox::RowTypePtr renameColumns(
     const Type& nimbleSchema,
     const velox::RowTypePtr& veloxSchema,

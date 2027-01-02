@@ -679,7 +679,7 @@ TEST_P(ReaderBaseTest, fieldIdColumnNames) {
   auto readerOpts = makeReaderOptions();
   readerOpts.setColumnMappingMode(
       velox::dwio::common::ColumnMappingMode::kFieldId);
-  readerOpts.setFileSchema(tableType);
+  readerOpts.setTableSchema(tableType);
   readerOpts.setFieldIds(fieldIds);
   readerOpts.setFieldIdAttributeKey("paimon.id");
   const auto reader = createReaderBase(file, readerOpts);
@@ -695,7 +695,7 @@ TEST_P(ReaderBaseTest, fieldIdColumnNames) {
   auto positionOpts = makeReaderOptions();
   positionOpts.setColumnMappingMode(
       velox::dwio::common::ColumnMappingMode::kPosition);
-  positionOpts.setFileSchema(tableType);
+  positionOpts.setTableSchema(tableType);
   EXPECT_EQ(
       createReaderBase(file, readerOpts)->fileSchema()->toString(),
       createReaderBase(file, positionOpts)->fileSchema()->toString());
@@ -755,7 +755,7 @@ TEST_P(ReaderBaseTest, requireFieldIds) {
   auto readerOpts = makeReaderOptions();
   readerOpts.setColumnMappingMode(
       velox::dwio::common::ColumnMappingMode::kFieldId);
-  readerOpts.setFileSchema(tableType);
+  readerOpts.setTableSchema(tableType);
   readerOpts.setFieldIds(fieldIds);
   readerOpts.setFieldIdAttributeKey("paimon.id");
   readerOpts.setRequireFieldIds(true);
@@ -766,7 +766,7 @@ TEST_P(ReaderBaseTest, requireFieldIds) {
   {
     // The table drops s.
     auto options = readerOpts;
-    options.setFileSchema(
+    options.setTableSchema(
         velox::ROW({
             {"a2", velox::BIGINT()},
             {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},

@@ -4105,7 +4105,7 @@ TEST_P(SelectiveNimbleReaderTest, schemaEvolutionByFieldId) {
     scanSpec->addAllChildFields(*testData.tableType);
     dwio::common::ReaderOptions options(pool(), scanSpec);
     options.setColumnMappingMode(dwio::common::ColumnMappingMode::kFieldId);
-    options.setFileSchema(testData.tableType);
+    options.setTableSchema(testData.tableType);
     options.setFieldIds(testData.fieldIds);
     options.setFieldIdAttributeKey("iceberg.id");
     auto reader =

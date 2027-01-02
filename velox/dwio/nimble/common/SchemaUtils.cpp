@@ -642,7 +642,7 @@ void collectFieldIds(
 }
 
 // Renames the fields of 'fileSchema' to the names of the fields of
-// options.fileSchema() that have the same field IDs. 'fileSchema' is the type
+// options.tableSchema() that have the same field IDs. 'fileSchema' is the type
 // that convertToVeloxType() returns for 'nimbleSchema', maybe with its names in
 // lowercase. The nodes of 'nimbleSchema' have their field IDs in the attribute
 // options.fieldIdAttributeKey().
@@ -665,12 +665,12 @@ velox::TypePtr renameColumnsByFieldId(
         return fieldId.has_value();
       })) {
     return velox::dwio::common::Reader::updateColumnNames(
-        fileSchema, options.fileSchema());
+        fileSchema, options.tableSchema());
   }
   return velox::dwio::common::Reader::renameColumnsByFieldId(
       *fileSchemaWithId,
       [&](uint32_t nodeId) { return fieldIds[nodeId]; },
-      options.fileSchema(),
+      options.tableSchema(),
       options.fieldIds(),
       options.requireFieldIds());
 }
@@ -696,18 +696,18 @@ velox::RowTypePtr renameColumns(
   if (options.columnMappingMode() ==
       velox::dwio::common::ColumnMappingMode::kFieldId) {
     NIMBLE_USER_CHECK_NOT_NULL(
-        options.fileSchema(),
+        options.tableSchema(),
         "Field-ID column mapping must have the schema of the table");
     return velox::asRowType(
         renameColumnsByFieldId(nimbleSchema, fileSchema, options));
   }
   // Callers that read a file as it is, such as tools, set no table schema.
-  if (options.fileSchema() == nullptr) {
+  if (options.tableSchema() == nullptr) {
     return fileSchema;
   }
   return velox::asRowType(
       velox::dwio::common::Reader::updateColumnNames(
-          fileSchema, options.fileSchema()));
+          fileSchema, options.tableSchema()));
 }
 
 ScalarKind hybridFlatMapKeyKind(const velox::Type& keyType) {
