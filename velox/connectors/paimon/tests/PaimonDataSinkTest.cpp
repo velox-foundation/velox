@@ -1086,6 +1086,20 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     return decode(handle, sink->close());
   }
 
+  // Returns the names of the files under the table directory.
+  std::vector<std::string> listFiles() const {
+    std::vector<std::string> names;
+    if (std::filesystem::exists(tablePath())) {
+      for (const auto& entry :
+           std::filesystem::recursive_directory_iterator(tablePath())) {
+        if (entry.is_regular_file()) {
+          names.emplace_back(entry.path().filename());
+        }
+      }
+    }
+    return names;
+  }
+
   // Decodes the commit messages 'fragments', and finds the files that they
   // list in the table directory: the data and changelog files, the files that
   // compactions removed and added, and their extra files. The directory must
@@ -2371,6 +2385,142 @@ TEST_F(PaimonDataSinkTest, emptyInput) {
     EXPECT_THAT(written.messages, testing::IsEmpty());
     EXPECT_THAT(written.paths, testing::IsEmpty());
   }
+}
+
+// An aborted write deletes all files that it created, whether they are open or
+// closed, and keeps the files that the table had before.
+TEST_F(PaimonDataSinkTest, abort) {
+  const auto existingFiles = writeAppendFiles({});
+  std::vector<std::string> existingNames;
+  existingNames.reserve(existingFiles.size());
+  for (const auto& file : existingFiles) {
+    existingNames.emplace_back(file.fileName);
+  }
+  struct TestParam {
+    std::string name;
+    std::shared_ptr<const PaimonInsertTableHandle> handle;
+    std::vector<RowVectorPtr> batches;
+    // Smallest number of files that the write creates.
+    size_t minFiles;
+  };
+  const std::vector<TestParam> testSettings{
+      // A data file that the writer has not closed yet.
+      {"open file",
+       makeHandle({.rowType = appendTableType()}),
+       {makeAppendRows({10, 11})},
+       1},
+      // A data file and the file of its file indexes for each batch.
+      {"closed files",
+       makeHandle({
+           .rowType = appendTableType(),
+           .options =
+               {{PaimonTableOptions::kTargetFileSize, "1 b"},
+                {PaimonTableOptions::kFileIndexInManifestThreshold, "1 b"},
+                {"file-index.bloom-filter.columns", "name"}},
+       }),
+       {makeAppendRows({10, 11}), makeAppendRows({12, 13})},
+       4},
+      // Data and changelog files of the batches, and files of compactions.
+      {"compactions",
+       makeHandle({
+           .rowType = primaryKeyTableType(),
+           .primaryKeys = {"name", "id"},
+           .options =
+               {{PaimonTableOptions::kBucket, "1"},
+                {PaimonTableOptions::kChangelogProducer, "input"},
+                {PaimonTableOptions::kCompactionMaxSizeAmplificationPercent,
+                 "0"},
+                {PaimonTableOptions::kNumSortedRunCompactionTrigger, "2"},
+                {PaimonTableOptions::kWriteBufferSize, "1 b"}},
+           .restore = std::make_shared<RecordingWriteRestore>(
+               PaimonWriteRestore::Bucket{}),
+       }),
+       {makeKeyRows({1, 2}, {10, 20}, {"+I", "+I"}),
+        makeKeyRows({1, 3}, {11, 30}, {"+I", "+I"}),
+        makeKeyRows({2, 3}, {21, 31}, {"+I", "+I"})},
+       7},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.name);
+    const auto sink = connector_->createDataSink(
+        testData.handle->rowType(),
+        testData.handle,
+        connectorQueryCtx_.get(),
+        CommitStrategy::kNoCommit);
+    for (const auto& batch : testData.batches) {
+      sink->appendData(batch);
+    }
+    EXPECT_GE(listFiles().size(), existingFiles.size() + testData.minFiles);
+    sink->abort();
+    EXPECT_THAT(listFiles(), testing::UnorderedElementsAreArray(existingNames));
+  }
+}
+
+// A file that fails to delete does not keep the sink from deleting the others.
+TEST_F(PaimonDataSinkTest, abortWithFailedDelete) {
+  const auto handle = makeHandle({
+      .rowType = appendTableType(),
+      .options = {{PaimonTableOptions::kTargetFileSize, "1 b"}},
+  });
+  const auto sink = connector_->createDataSink(
+      handle->rowType(),
+      handle,
+      connectorQueryCtx_.get(),
+      CommitStrategy::kNoCommit);
+  sink->appendData(makeAppendRows({10, 11}));
+  sink->appendData(makeAppendRows({12, 13}));
+  ASSERT_EQ(listFiles().size(), 2);
+
+  // A directory in place of the first file fails to delete, as it has a file.
+  const std::string otherFile{"other"};
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(tablePath())) {
+    if (entry.path().filename().string().ends_with("-0.parquet")) {
+      const auto path = entry.path();
+      std::filesystem::remove(path);
+      std::filesystem::create_directory(path);
+      std::ofstream(path / otherFile) << otherFile;
+      break;
+    }
+  }
+  ASSERT_THAT(listFiles(), testing::Contains(otherFile));
+  sink->abort();
+  EXPECT_THAT(listFiles(), testing::ElementsAre(otherFile));
+}
+
+// A write that fails to close deletes its files too, since the table writer
+// does not abort it then. This one fails to read a file that its compaction
+// rewrites.
+TEST_F(PaimonDataSinkTest, failedClose) {
+  auto existingFiles = writeAppendFiles({});
+  std::vector<std::string> existingNames;
+  existingNames.reserve(existingFiles.size());
+  for (const auto& file : existingFiles) {
+    existingNames.emplace_back(file.fileName);
+  }
+  existingFiles[1].fileName = "missing.parquet";
+  const auto handle = makeHandle({
+      .rowType = appendTableType(),
+      .options =
+          {{PaimonTableOptions::kBucket, "1"},
+           {PaimonTableOptions::kBucketKey, "id"},
+           {PaimonTableOptions::kCompactionMinFileNum, "3"}},
+      .restore =
+          std::make_shared<RecordingWriteRestore>(PaimonWriteRestore::Bucket{
+              .totalBuckets = 1,
+              .maxSequenceNumber = existingFiles.back().maxSequenceNumber,
+              .dataFiles = existingFiles,
+          }),
+  });
+  const auto sink = connector_->createDataSink(
+      handle->rowType(),
+      handle,
+      connectorQueryCtx_.get(),
+      CommitStrategy::kNoCommit);
+  sink->appendData(makeAppendRows({10, 11}));
+  EXPECT_TRUE(sink->finish());
+  VELOX_ASSERT_THROW(sink->close(), "missing.parquet");
+  EXPECT_THAT(listFiles(), testing::UnorderedElementsAreArray(existingNames));
 }
 
 #ifdef VELOX_ENABLE_NIMBLE
