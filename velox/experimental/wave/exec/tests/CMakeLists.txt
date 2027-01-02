@@ -22,6 +22,7 @@ add_executable(
   BarrierTest.cpp
   CoalescedReadTest.cpp
   WaveStreamTest.cpp
+  WaveVectorTest.cpp
   Main.cpp
 )
 
@@ -48,6 +49,8 @@ target_link_libraries(
   velox_type
   velox_vector
   velox_vector_fuzzer
+  velox_vector_test_lib
+  velox_wave_vector
   GTest::gtest
   GTest::gtest_main
   GTest::gmock
@@ -163,7 +166,7 @@ if(${VELOX_ENABLE_NIMBLE})
     add_test(velox_wave_training_data_generator_test velox_wave_training_data_generator_test)
   endif()
 
-  add_executable(velox_wave_nimble_test NimbleScanTest.cpp Main.cpp)
+  add_executable(velox_wave_nimble_test NimbleBlobDecoderTest.cpp NimbleScanTest.cpp Main.cpp)
 
   # Nimble's directory-scoped definition does not reach this OSS test target.
   target_compile_definitions(velox_wave_nimble_test PRIVATE DISABLE_META_INTERNAL_COMPRESSOR=1)
@@ -180,8 +183,13 @@ if(${VELOX_ENABLE_NIMBLE})
     velox_file
     velox_hive_connector
     velox_test_util
+    velox_vector_test_lib
+    nimble_velox_schema_reader
+    nimble_serializer
+    nimble_stream_data_parser
     nimble_writer
     GTest::gtest
+    GTest::gmock
     Folly::folly
     gflags::gflags
     glog::glog

@@ -92,6 +92,13 @@ std::string accessorList(int32_t id);
 /// type, encoding and filter that has no device implementation.
 DecodeSignature decodeSignature(const GpuDecode& op);
 
+/// The texts of a ReaderKernelKey. They take a string per signature to make.
+struct ReaderKernelText {
+  /// ReaderKernelKey::toString().
+  std::string key;
+  KernelSpec spec;
+};
+
 /// The normalized description of a compiled reader kernel: the sorted,
 /// distinct signatures of the ops of a launch and the TB size. The opcode of a
 /// GpuDecode is the position of its signature in 'signatures'. Ops of
@@ -99,6 +106,8 @@ DecodeSignature decodeSignature(const GpuDecode& op);
 struct ReaderKernelKey {
   int32_t blockSize{0};
   std::vector<DecodeSignature> signatures;
+  /// Set by makeReaderKernelKey().
+  std::shared_ptr<const ReaderKernelText> text;
 
   std::string toString() const;
 
@@ -111,9 +120,14 @@ struct ReaderKernelKey {
 };
 
 /// Makes the key for a launch of 'ops' and sets the opcode of each op.
+/// If 'include' is not nullptr, the key also has its signatures, e.g. all
+/// signatures a caller has launched so far, so that launches of different
+/// mixes of ops share one kernel. 'include' is then set to the signatures of
+/// the key.
 ReaderKernelKey makeReaderKernelKey(
     const std::vector<GpuDecode*>& ops,
-    int32_t blockSize);
+    int32_t blockSize,
+    std::vector<DecodeSignature>* include = nullptr);
 
 /// Entry points of a compiled reader kernel.
 enum class ReaderEntry : int32_t {
