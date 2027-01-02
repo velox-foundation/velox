@@ -359,6 +359,56 @@ TEST_F(EncodingRebindTest, sparseBool) {
       /*realNestedSelection=*/true);
 }
 
+TEST_F(EncodingRebindTest, sparseBoolHeader) {
+  for (const bool useVarint : {false, true}) {
+    SCOPED_TRACE(useVarint);
+    Encoding::Options options;
+    options.useVarintRowCount = useVarint;
+    auto makePrefix = [&](EncodingType type, DataType dataType) {
+      std::string data(EncodingPrefix::serializedSize(1, useVarint), '\0');
+      auto* position = data.data();
+      EncodingPrefix::serialize(type, dataType, 1, useVarint, position);
+      return data;
+    };
+    const auto prefix = makePrefix(EncodingType::SparseBool, DataType::Bool);
+    NIMBLE_ASSERT_FILE_THROW(
+        SparseBoolEncoding(*pool_, prefix, nullptr, options),
+        "Truncated sparse bool encoding");
+    NIMBLE_ASSERT_FILE_THROW(
+        EncodingFactory(options).create(*pool_, prefix, nullptr),
+        "Truncated sparse bool encoding");
+
+    for (const bool sparseValue : {false, true}) {
+      SCOPED_TRACE(sparseValue);
+      auto data = prefix + static_cast<char>(sparseValue);
+      NIMBLE_ASSERT_FILE_THROW(
+          SparseBoolEncoding(*pool_, data, nullptr, options),
+          "Truncated encoding prefix.");
+      NIMBLE_ASSERT_FILE_THROW(
+          EncodingFactory().create(*pool_, data, nullptr, options),
+          "Truncated encoding prefix.");
+
+      // The child contains only the row-count sentinel, so no row is sparse.
+      data += makePrefix(EncodingType::Constant, DataType::Uint32);
+      const auto valueOffset = data.size();
+      data.resize(valueOffset + sizeof(uint32_t));
+      auto* position = data.data() + valueOffset;
+      encoding::writeUint32(1, position);
+      SparseBoolEncoding direct(*pool_, data, nullptr, options);
+      auto fromFactory =
+          EncodingFactory().create(*pool_, data, nullptr, options);
+      const std::vector<uint8_t> expected{static_cast<uint8_t>(!sparseValue)};
+      EXPECT_EQ(materialize<bool>(direct), expected);
+      EXPECT_EQ(materialize<bool>(*fromFactory), expected);
+      ASSERT_TRUE(fromFactory->rebind(data, nullptr));
+      EXPECT_EQ(materialize<bool>(*fromFactory), expected);
+      NIMBLE_ASSERT_FILE_THROW(
+          fromFactory->rebind(prefix, nullptr),
+          "Truncated sparse bool encoding");
+    }
+  }
+}
+
 TEST_F(EncodingRebindTest, rle) {
   std::vector<int64_t> longRuns;
   longRuns.reserve(1'000);

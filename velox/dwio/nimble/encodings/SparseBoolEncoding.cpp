@@ -92,15 +92,9 @@ SparseBoolEncoding::SparseBoolEncoding(
     std::function<void*(uint32_t)> stringBufferFactory,
     const Encoding::Options& options)
     : TypedEncoding<bool, bool>{pool, data, options},
-      sparseValue_{static_cast<bool>(data[this->dataOffset()])},
       indicesUncompressed_{&pool},
-      indices_{EncodingFactory().create(
-          pool,
-          {data.data() + this->dataOffset() + kPrefixSize,
-           data.size() - this->dataOffset() - kPrefixSize},
-          stringBufferFactory,
-          options)} {
-  reset();
+      indices_{nullptr} {
+  rebindImpl(data, stringBufferFactory);
 }
 
 bool SparseBoolEncoding::rebindImpl(
