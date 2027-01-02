@@ -2511,6 +2511,13 @@ TEST_F(CastExprTest, varcharToDecimal) {
       {" -3E+2"},
       "Cannot cast VARCHAR ' -3E+2' to DECIMAL(12, 2). Value is not a number. Extracted digits are empty.");
 
+  // Non-ASCII digits.
+  testThrow<std::string>(
+      VARCHAR(),
+      DECIMAL(12, 2),
+      {"\uFF11\uFF12"},
+      "Cannot cast VARCHAR '\uFF11\uFF12' to DECIMAL(12, 2). Value is not a number. Extracted digits are empty.");
+
   testThrow<std::string>(
       VARCHAR(),
       DECIMAL(12, 2),

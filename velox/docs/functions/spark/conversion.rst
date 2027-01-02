@@ -548,6 +548,8 @@ From varchar
 
 Casting varchar to a decimal of given precision and scale is allowed.
 The behavior is similar with Presto except Spark allows leading and trailing white-spaces in input varchars.
+Like java.math.BigDecimal, Spark also accepts non-ASCII decimal digits in the Basic Multilingual Plane, e.g.
+full-width digits. The sign, the decimal point and the exponent mark must be ASCII.
 
 When ANSI mode is enabled, casting from an invalid input value or a value that
 overflows the target precision and scale throws an error. Otherwise, such casts
@@ -563,6 +565,7 @@ Valid examples
   SELECT cast(' -3E+2' as decimal(12, 2)); -- -300.00
   SELECT cast('-3E+2 ' as decimal(12, 2)); -- -300.00
   SELECT cast('  -3E+2  ' as decimal(12, 2)); -- -300.00
+  SELECT cast('１２３４' as decimal(12, 2)); -- 1234.00
 
 Invalid examples
 
@@ -573,6 +576,7 @@ Invalid examples
   SELECT cast('1. 23' as decimal(38, 0)); -- NULL (ANSI OFF) / ERROR (ANSI ON) // Interior whitespace is invalid
   SELECT cast('1.23e67' as decimal(38, 0)); -- NULL (ANSI OFF) / ERROR (ANSI ON) // Value too large
   SELECT cast('111111111111111111.23' as decimal(38, 38)); -- NULL (ANSI OFF) / ERROR (ANSI ON) // Value too large
+  SELECT cast('１．５' as decimal(12, 2)); -- NULL (ANSI OFF) / ERROR (ANSI ON) // Value is not a number
 
 From integral types
 ^^^^^^^^^^^^^^^^^^^

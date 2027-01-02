@@ -25,6 +25,7 @@
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
+#include "velox/functions/sparksql/specialforms/UnicodeDecimalDigits.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -235,6 +236,15 @@ StringView SparkCastHooks::removeWhiteSpaces(const StringView& view) const {
   stringImpl::trimUnicodeWhiteSpace<true, true, StringView, StringView>(
       output, view);
   return output;
+}
+
+std::optional<StringView> SparkCastHooks::toAsciiDecimalDigits(
+    const StringView& data,
+    std::string& buffer) const {
+  if (!normalizeUnicodeDecimalDigits(data, buffer)) {
+    return std::nullopt;
+  }
+  return StringView(buffer);
 }
 
 void SparkCastHooks::castDateTimestampToGMT(

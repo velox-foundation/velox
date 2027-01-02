@@ -96,6 +96,13 @@ class SparkCastHooks : public exec::CastHooks {
   /// whitespaces before cast.
   StringView removeWhiteSpaces(const StringView& view) const override;
 
+  /// Spark parses decimals with java.math.BigDecimal, which accepts the
+  /// decimal digits of any script, e.g. full-width '１２３', but only in the
+  /// Basic Multilingual Plane, because it reads one UTF-16 char at a time.
+  std::optional<StringView> toAsciiDecimalDigits(
+      const StringView& data,
+      std::string& buffer) const override;
+
   // Supports Spark boolean to timestamp cast.
   Expected<Timestamp> castBooleanToTimestamp(bool seconds) const override;
 

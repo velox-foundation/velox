@@ -409,10 +409,13 @@ void CastExpr::applyVarcharToDecimalCastKernel(
   auto rawBuffer = result->asUnchecked<FlatVector<T>>()->mutableRawValues();
   const auto toPrecisionScale = getDecimalPrecisionScale(*toType);
 
+  std::string buffer;
   rows.applyToSelected([&](auto row) {
     T decimalValue;
+    const auto data = hooks_->removeWhiteSpaces(sourceVector->valueAt(row));
+    const auto asciiData = hooks_->toAsciiDecimalDigits(data, buffer);
     const auto status = DecimalUtil::castFromString<T>(
-        hooks_->removeWhiteSpaces(sourceVector->valueAt(row)),
+        asciiData.value_or(data),
         toPrecisionScale.first,
         toPrecisionScale.second,
         decimalValue);

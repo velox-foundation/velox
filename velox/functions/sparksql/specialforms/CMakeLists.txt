@@ -22,6 +22,7 @@ velox_add_library(
   MakeDecimal.cpp
   SparkCastExpr.cpp
   SparkCastHooks.cpp
+  UnicodeDecimalDigits.cpp
   HEADERS
   AtLeastNNonNulls.h
   DecimalRound.h
@@ -31,6 +32,7 @@ velox_add_library(
   MakeDecimal.h
   SparkCastExpr.h
   SparkCastHooks.h
+  UnicodeDecimalDigits.h
 )
 
 velox_link_libraries(

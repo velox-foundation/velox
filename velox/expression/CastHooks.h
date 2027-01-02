@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <optional>
+#include <string>
 #include <type_traits>
 
 #include <folly/Expected.h>
@@ -112,6 +114,16 @@ class CastHooks {
 
   /// Trims all leading and trailing UTF8 whitespaces.
   virtual StringView removeWhiteSpaces(const StringView& view) const = 0;
+
+  /// Returns 'data' with each non-ASCII digit that the cast from string to
+  /// decimal accepts replaced by its ASCII digit, written to 'buffer', or
+  /// std::nullopt to parse 'data' as is. 'data' has been processed by
+  /// removeWhiteSpaces. The default accepts ASCII digits only.
+  virtual std::optional<StringView> toAsciiDecimalDigits(
+      const StringView& /*data*/,
+      std::string& /*buffer*/) const {
+    return std::nullopt;
+  }
 
   /// Returns the options to cast from timestamp to string.
   virtual const TimestampToStringOptions& timestampToStringOptions() const = 0;
