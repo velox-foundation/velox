@@ -15,7 +15,9 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <limits>
+#include <utility>
 #include <vector>
 #include "velox/functions/Macros.h"
 #include "velox/functions/Registerer.h"
@@ -77,6 +79,39 @@ struct CosineSimilarityFunctionMap {
   }
 };
 
+// The caller has validated that the arrays have the same nonzero length.
+inline std::pair<const float*, const float*> convertDoubleArraysToFloat(
+    const exec::ArrayView<false, double>& left,
+    const exec::ArrayView<false, double>& right,
+    std::vector<float>& scratch) {
+  const size_t size = left.size();
+  if (scratch.size() < 2 * size) {
+    scratch.resize(2 * size);
+  }
+
+  const auto copy = [](const exec::ArrayView<false, double>& array,
+                       float* out) {
+    const size_t count = array.size();
+    if (array.isFlatElements()) {
+      if (const auto* flat = dynamic_cast<const FlatVector<double>*>(
+              array.elementsVectorBase())) {
+        std::copy_n(flat->rawValues() + array.offset(), count, out);
+        return;
+      }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      out[i] = static_cast<float>(array[i]);
+    }
+  };
+
+  auto* x = scratch.data();
+  auto* y = x + size;
+  copy(left, x);
+  copy(right, y);
+  return {x, y};
+}
+
 template <typename T>
 struct CosineSimilarityFunctionArray {
   VELOX_DEFINE_FUNCTION_TYPES(T);
@@ -89,29 +124,27 @@ struct CosineSimilarityFunctionArray {
         leftArray.size() == rightArray.size(),
         "Both arrays need to have identical size");
 
-    size_t d = leftArray.size();
-    std::vector<float> x(static_cast<std::vector<float>::size_type>(d * 2), 0);
-    for (size_t i = 0; i < leftArray.size(); i++) {
-      if (i < x.size()) { // Check buffer bounds
-        x[i] = static_cast<float>(leftArray[i]);
-      }
-    }
-    for (size_t i = 0; i < rightArray.size(); i++) {
-      if (i + d < x.size()) { // Check buffer bounds
-        x[i + d] = static_cast<float>(rightArray[i]);
-      }
+    const size_t d = leftArray.size();
+    if (d == 0) {
+      result = std::numeric_limits<double>::quiet_NaN();
+      return;
     }
 
+    const auto [x, y] =
+        convertDoubleArraysToFloat(leftArray, rightArray, scratch_);
     float norms[2] = {0};
-    faiss::fvec_norms_L2(norms, /*x=*/x.data(), /*d=*/d, /*nx=*/2);
+    faiss::fvec_norms_L2(norms, x, d, /*nx=*/2);
     if (norms[0] == 0 || norms[1] == 0) {
       result = std::numeric_limits<double>::quiet_NaN();
       return;
     }
-    float product = faiss::fvec_inner_product(x.data(), /*y=*/x.data() + d, d);
+    float product = faiss::fvec_inner_product(x, y, d);
 
     result = static_cast<double>(product / (norms[0] * norms[1]));
   }
+
+ private:
+  std::vector<float> scratch_;
 };
 
 template <typename T>
@@ -201,29 +234,20 @@ struct L2SquaredFunctionDoubleArray {
     VELOX_USER_CHECK(
         leftArray.size() == rightArray.size(),
         "Both arrays need to have identical size");
-    size_t d = leftArray.size();
+    const size_t d = leftArray.size();
     if (d == 0) {
       result = std::numeric_limits<double>::quiet_NaN();
       return;
     }
 
-    std::vector<float> x(static_cast<std::vector<float>::size_type>(d), 0);
-    std::vector<float> y(static_cast<std::vector<float>::size_type>(d), 0);
-
-    for (size_t i = 0; i < leftArray.size(); i++) {
-      if (i < x.size()) {
-        x[i] = static_cast<float>(leftArray[i]);
-      }
-    }
-    for (size_t i = 0; i < rightArray.size(); i++) {
-      if (i < x.size()) {
-        y[i] = static_cast<float>(rightArray[i]);
-      }
-    }
-
-    float l2_sqr = faiss::fvec_L2sqr(x.data(), y.data(), d);
+    const auto [x, y] =
+        convertDoubleArraysToFloat(leftArray, rightArray, scratch_);
+    float l2_sqr = faiss::fvec_L2sqr(x, y, d);
     result = static_cast<double>(l2_sqr);
   }
+
+ private:
+  std::vector<float> scratch_;
 };
 
 template <typename T>
@@ -262,27 +286,19 @@ struct DotProductArray {
     VELOX_USER_CHECK(
         leftArray.size() == rightArray.size(),
         "Both array arguments must have identical sizes");
-    size_t d = leftArray.size();
+    const size_t d = leftArray.size();
     if (d == 0) {
       result = std::numeric_limits<float>::quiet_NaN();
       return;
     }
 
-    std::vector<float> x(static_cast<std::vector<float>::size_type>(d * 2), 0);
-    for (size_t i = 0; i < leftArray.size(); i++) {
-      if (i < x.size()) { // Check buffer bounds
-        x[i] = static_cast<float>(leftArray[i]);
-      }
-    }
-    for (size_t i = 0; i < rightArray.size(); i++) {
-      if (i + d < x.size()) { // Check buffer bounds
-        x[i + d] = static_cast<float>(rightArray[i]);
-      }
-    }
-
-    result = static_cast<double>(
-        faiss::fvec_inner_product(x.data(), /*y=*/x.data() + d, d));
+    const auto [x, y] =
+        convertDoubleArraysToFloat(leftArray, rightArray, scratch_);
+    result = static_cast<double>(faiss::fvec_inner_product(x, y, d));
   }
+
+ private:
+  std::vector<float> scratch_;
 };
 
 #else // VELOX_ENABLE_FAISS

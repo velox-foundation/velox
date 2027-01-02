@@ -140,6 +140,27 @@ TEST_F(DistanceFunctionsTest, dotProductArray) {
 
 #ifdef VELOX_ENABLE_FAISS
 
+TEST_F(
+    DistanceFunctionsTest,
+    doubleArraysWithVaryingWidthsAndDictionaryElements) {
+  auto left = makeArrayVector<double>({{1, 2, 2, 0}, {2}, {}, {3, 4, 0, 0, 0}});
+  auto elements = wrapInDictionary(
+      makeIndices({1, 2, 2, 0, 2, 3, 4, 0, 0, 0}),
+      makeFlatVector<double>({0, 2, 4, 6, 8}));
+  auto right = makeArrayVector({0, 4, 5, 5}, elements);
+  auto input = makeRowVector({left, right});
+
+  test::assertEqualVectors(
+      makeFlatVector<double>({1, 1, kNan, 1}),
+      evaluate("cosine_similarity(c0,c1)", input));
+  test::assertEqualVectors(
+      makeFlatVector<double>({18, 8, kNan, 50}),
+      evaluate("dot_product(c0,c1)", input));
+  test::assertEqualVectors(
+      makeFlatVector<double>({9, 4, kNan, 25}),
+      evaluate("l2_squared(c0,c1)", input));
+}
+
 TEST_F(DistanceFunctionsTest, cosineSimilarityFloatArray) {
   const auto cosineSimilarity = [&](const std::vector<float>& left,
                                     const std::vector<float>& right) {
