@@ -321,7 +321,7 @@ RowTypePtr readWithFieldIds(
   dwio::common::ReaderOptions readerOpts(
       leafPool, std::make_shared<ScanSpec>("root"));
   readerOpts.setColumnMappingMode(dwio::common::ColumnMappingMode::kFieldId);
-  readerOpts.setFileSchema(tableSchema);
+  readerOpts.setTableSchema(tableSchema);
   readerOpts.setFieldIds(fieldIds);
   readerOpts.setFieldIdAttributeKey(fieldIdAttributeKey);
   readerOpts.setRequireFieldIds(requireFieldIds);

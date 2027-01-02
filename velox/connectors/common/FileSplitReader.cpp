@@ -301,7 +301,7 @@ void FileSplitReader::createReader(
 
 RowTypePtr FileSplitReader::getAdaptedRowType() const {
   auto& fileType = baseReader_->rowType();
-  auto columnTypes = adaptColumns(fileType, baseReaderOpts_.fileSchema());
+  auto columnTypes = adaptColumns(fileType, baseReaderOpts_.tableSchema());
   auto columnNames = fileType->names();
   return ROW(std::move(columnNames), std::move(columnTypes));
 }
@@ -659,7 +659,7 @@ void FileSplitReader::configureReaderOptions(
     const std::shared_ptr<const FileConfig>& fileConfig,
     const ConnectorQueryCtx* connectorQueryCtx,
     const std::shared_ptr<const FileConnectorSplit>& fileSplit,
-    const RowTypePtr& fileSchema,
+    const RowTypePtr& tableSchema,
     const std::unordered_map<std::string, std::string>& tableParameters,
     const std::unordered_map<std::string, std::string>& serdeParameters,
     dwio::common::ReaderOptions& readerOptions) {
@@ -677,7 +677,7 @@ void FileSplitReader::configureReaderOptions(
       sessionColumnMappingMode(*fileConfig, sessionProperties));
   validateColumnMappingMode(columnMappingMode, fileSplit->fileFormat);
   readerOptions.setColumnMappingMode(columnMappingMode);
-  readerOptions.setFileSchema(fileSchema);
+  readerOptions.setTableSchema(tableSchema);
   readerOptions.setFilePreloadThreshold(fileConfig->filePreloadThreshold());
   readerOptions.setPrefetchRowGroups(fileConfig->prefetchRowGroups());
   readerOptions.setCacheable(fileSplit->cacheable);

@@ -71,7 +71,7 @@ class TextWriterTest : public testing::Test,
     dwio::common::ReaderOptions readerOptions(pool(), makeScanSpec(*schema));
     readerOptions.setDataIoStats(dataIoStats_);
     readerOptions.setMetadataIoStats(metadataIoStats_);
-    readerOptions.setFileSchema(schema);
+    readerOptions.setTableSchema(schema);
     readerOptions.setSerDeOptions(serDeOptions);
     auto input = std::make_unique<dwio::common::BufferedInput>(
         readFile, FileIoContext{.pool = pool()});

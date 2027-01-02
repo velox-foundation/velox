@@ -336,7 +336,7 @@ void IcebergSplitReader::prepareSplit(
     const folly::F14FastMap<std::string, std::string>& fileReadOps) {
   clearSplitConstants();
 
-  // The file schema extension and createReader() below read
+  // The table schema extension and createReader() below read
   // 'readerOutputType_'.
   projectFilterOnlyFilledColumns();
 
@@ -373,19 +373,19 @@ void IcebergSplitReader::prepareSplit(
   // each format-specific reader handles its own column mapping.
   if (icebergSplit_->fileFormat == dwio::common::FileFormat::NIMBLE &&
       columnHandles_ != nullptr) {
-    auto fileSchema = baseReaderOpts_.fileSchema();
-    if (fileSchema != nullptr && !fileSchema->names().empty()) {
+    auto tableSchema = baseReaderOpts_.tableSchema();
+    if (tableSchema != nullptr && !tableSchema->names().empty()) {
       // Build the requested field-id trees, one FieldId per requested
-      // file-schema column, in file-schema order. Each entry is the
+      // table-schema column, in table-schema order. Each entry is the
       // IcebergColumnHandle's field-id tree (per-input-column).
       // Column handles are keyed by output alias; index them by physical name
       // to mirror buildFieldIds() and support renamed columns.
       const auto handleByName = buildIcebergHandleByName(columnHandles_.get());
       std::vector<dwio::common::FieldId> fieldIds;
-      fieldIds.reserve(fileSchema->size());
+      fieldIds.reserve(tableSchema->size());
       bool allResolved = true;
-      for (size_t i = 0; i < fileSchema->size(); ++i) {
-        const auto& name = fileSchema->nameOf(static_cast<uint32_t>(i));
+      for (size_t i = 0; i < tableSchema->size(); ++i) {
+        const auto& name = tableSchema->nameOf(static_cast<uint32_t>(i));
         const auto it = handleByName.find(name);
         if (it == handleByName.end()) {
           allResolved = false;
@@ -409,33 +409,33 @@ void IcebergSplitReader::prepareSplit(
     }
   }
 
-  // Temporarily extend the file schema with projected row-lineage columns
+  // Temporarily extend the table schema with projected row-lineage columns
   // (_row_id, _last_updated_sequence_number) so the reader allocates output
   // slots for them. Scoped to createReader() so getAdaptedRowType() sees the
   // original schema.
   {
-    auto originalFileSchema = baseReaderOpts_.fileSchema();
+    auto originalTableSchema = baseReaderOpts_.tableSchema();
     auto restorer = folly::makeGuard([&] {
-      if (originalFileSchema) {
-        baseReaderOpts_.setFileSchema(originalFileSchema);
+      if (originalTableSchema) {
+        baseReaderOpts_.setTableSchema(originalTableSchema);
       }
     });
-    if (originalFileSchema) {
-      auto names = originalFileSchema->names();
-      auto types = originalFileSchema->children();
+    if (originalTableSchema) {
+      auto names = originalTableSchema->names();
+      auto types = originalTableSchema->children();
       bool modified = false;
       for (const auto* colName :
            {IcebergMetadataColumn::kRowIdColumnName,
             IcebergMetadataColumn::kLastUpdatedSequenceNumberColumnName}) {
         if (readerOutputType_->containsChild(colName) &&
-            !originalFileSchema->containsChild(colName)) {
+            !originalTableSchema->containsChild(colName)) {
           names.emplace_back(colName);
           types.emplace_back(BIGINT());
           modified = true;
         }
       }
       if (modified) {
-        baseReaderOpts_.setFileSchema(ROW(std::move(names), std::move(types)));
+        baseReaderOpts_.setTableSchema(ROW(std::move(names), std::move(types)));
       }
     }
     createReader(effectiveFileReadOps);

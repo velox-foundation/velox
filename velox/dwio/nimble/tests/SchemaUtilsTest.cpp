@@ -973,7 +973,7 @@ TEST(SchemaUtilsTest, renameColumns) {
 
   options.setColumnMappingMode(
       velox::dwio::common::ColumnMappingMode::kPosition);
-  options.setFileSchema(
+  options.setTableSchema(
       velox::ROW({
           {"a2", velox::BIGINT()},
           {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},

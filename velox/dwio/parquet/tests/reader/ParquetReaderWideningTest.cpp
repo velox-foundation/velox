@@ -36,7 +36,7 @@ class ParquetReaderWideningTest : public ParquetTestBase {
       std::shared_ptr<common::ScanSpec> scanSpec = nullptr) const {
     auto opts = makeDefaultReaderOptions(
         scanSpec ? std::move(scanSpec) : makeScanSpec(readSchema));
-    opts.setFileSchema(readSchema);
+    opts.setTableSchema(readSchema);
     auto parquetOptions = std::make_shared<ParquetReaderOptions>();
     parquetOptions->setAllowInt32Narrowing(allowInt32Narrowing);
     opts.setFormatSpecificOptions(std::move(parquetOptions));
@@ -1458,13 +1458,13 @@ TEST_F(ParquetReaderWideningTest, allowInt32Narrowing) {
   readerOptions.setFormatSpecificOptions(parquetOptions);
 
   // INT32->TINYINT narrowing rejected by default.
-  readerOptions.setFileSchema(ROW("c1", TINYINT()));
+  readerOptions.setTableSchema(ROW("c1", TINYINT()));
   VELOX_ASSERT_THROW(
       createReaderInMemory(*sink, readerOptions),
       "is not allowed for requested type");
 
   // INT32->SMALLINT narrowing rejected by default.
-  readerOptions.setFileSchema(ROW("c1", SMALLINT()));
+  readerOptions.setTableSchema(ROW("c1", SMALLINT()));
   VELOX_ASSERT_THROW(
       createReaderInMemory(*sink, readerOptions),
       "is not allowed for requested type");
@@ -1476,7 +1476,7 @@ TEST_F(ParquetReaderWideningTest, allowInt32Narrowing) {
     auto tinyData =
         makeNamedRowVector("c1", makeFlatVector<int8_t>({-128, -1, 0, 1, 127}));
     auto* tinySink = write(tinyData);
-    readerOptions.setFileSchema(readSchema);
+    readerOptions.setTableSchema(readSchema);
     auto readerBundle =
         readerBuilder(*tinySink, readSchema).options(readerOptions).build();
     assertReadWithReaderAndExpected(
@@ -1490,7 +1490,7 @@ TEST_F(ParquetReaderWideningTest, allowInt32Narrowing) {
     auto smallData = makeNamedRowVector(
         "c1", makeFlatVector<int16_t>({-32768, -1, 0, 1, 32767}));
     auto* smallSink = write(smallData);
-    readerOptions.setFileSchema(readSchema);
+    readerOptions.setTableSchema(readSchema);
     auto readerBundle =
         readerBuilder(*smallSink, readSchema).options(readerOptions).build();
     assertReadWithReaderAndExpected(
@@ -1503,7 +1503,7 @@ TEST_F(ParquetReaderWideningTest, allowInt32Narrowing) {
   // INT32->TINYINT: values are truncated via static_cast<int8_t>.
   {
     auto readSchema = ROW("c1", TINYINT());
-    readerOptions.setFileSchema(readSchema);
+    readerOptions.setTableSchema(readSchema);
     auto readerBundle =
         readerBuilder(*sink, readSchema).options(readerOptions).build();
 
@@ -1530,7 +1530,7 @@ TEST_F(ParquetReaderWideningTest, allowInt32Narrowing) {
   // INT32->SMALLINT: values are truncated via static_cast<int16_t>.
   {
     auto readSchema = ROW("c1", SMALLINT());
-    readerOptions.setFileSchema(readSchema);
+    readerOptions.setTableSchema(readSchema);
     auto readerBundle =
         readerBuilder(*sink, readSchema).options(readerOptions).build();
 

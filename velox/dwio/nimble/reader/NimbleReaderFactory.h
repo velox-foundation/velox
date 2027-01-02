@@ -37,7 +37,7 @@ namespace detail {
 /// not read.
 ///
 /// The requested names and types are the schema of the column selector in the
-/// row reader options, else the file schema in 'options', which
+/// row reader options, else the table schema in 'options', which
 /// ColumnMappingMode::kFieldId requires, else, in ColumnMappingMode::kName, the
 /// requested type in the row reader options. Without any of them, the structs
 /// read as in the file, and the read of a struct field that the file lacks

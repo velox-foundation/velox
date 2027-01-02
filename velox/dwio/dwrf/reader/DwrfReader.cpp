@@ -984,14 +984,14 @@ DwrfReader::DwrfReader(
   // then we use indices. In that case we need to ensure the names completely
   // match, because we are still mapping columns by names further down the
   // code. So we rename column names in the file schema to match table schema.
-  // We test the options to have 'fileSchema' (actually table schema) as most
-  // of the unit tests fail to provide it.
+  // We test the options to have a table schema as most of the unit tests fail
+  // to provide it.
   //
   // Even in name-based mapping, a file must be mapped by position when its
   // physical schema is made entirely of Hive placeholder names (_col0, _col1,
   // ...) written by old Hive with no real field names, so name-based matching
   // would find nothing.
-  if (readerBase_->readerOptions().fileSchema() != nullptr) {
+  if (readerBase_->readerOptions().tableSchema() != nullptr) {
     if (mappingMode == dwio::common::ColumnMappingMode::kFieldId) {
       updateColumnNamesFromFieldIds();
     } else if (
@@ -1003,7 +1003,7 @@ DwrfReader::DwrfReader(
 }
 
 void DwrfReader::updateColumnNamesFromTableSchema() {
-  const auto& tableSchema = readerBase_->readerOptions().fileSchema();
+  const auto& tableSchema = readerBase_->readerOptions().tableSchema();
   const auto& fileSchema = readerBase_->schema();
   readerBase_->setSchema(
       std::dynamic_pointer_cast<const RowType>(
@@ -1047,7 +1047,7 @@ std::optional<int32_t> fieldIdOf(
 
 void DwrfReader::updateColumnNamesFromFieldIds() {
   const auto& options = readerBase_->readerOptions();
-  const auto& tableSchema = options.fileSchema();
+  const auto& tableSchema = options.tableSchema();
   const auto& fieldIds = options.fieldIds();
   const auto& footer = readerBase_->footer();
   // Field ids are carried as attributes on the footer types, in either the

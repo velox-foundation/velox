@@ -111,7 +111,7 @@ enum class ColumnMappingMode {
   /// type.
   ///
   /// The caller must provide ReaderOptions::fieldIds() ordered to match
-  /// ReaderOptions::fileSchema() at every row-typed level. Each field-id
+  /// ReaderOptions::tableSchema() at every row-typed level. Each field-id
   /// entry describes the table field ID for the corresponding requested column,
   /// and nested children describe field IDs below structs, arrays, and maps.
   ///
@@ -141,7 +141,7 @@ enum class ColumnMappingMode {
   /// field_id metadata), this mode reads the attributes that DWRF, ORC and
   /// Nimble writers stamp onto each schema node. The caller provides
   /// ReaderOptions::fieldIds() describing the requested (table) schema's field
-  /// ids, aligned to fileSchema() at every row-typed level. The reader renames
+  /// ids, aligned to tableSchema() at every row-typed level. The reader renames
   /// the file's columns to the requested names that share their field id, so a
   /// downstream name-based read resolves renames, reorders, deletions, and
   /// drop/re-add-with-same-name correctly. Physical nodes without the attribute
@@ -785,13 +785,22 @@ class ReaderOptions : public io::ReaderOptions {
     return *this;
   }
 
-  /// Sets the current table schema of the file (a Type tree).  This could be
-  /// different from the actual schema in file if schema evolution happened.
-  /// For "dwrf" format, a default schema is derived from the file. For "rc"
-  /// format, there is no default schema.
-  ReaderOptions& setFileSchema(const RowTypePtr& schema) {
-    fileSchema_ = schema;
+  /// Sets the schema of the table (a Type tree), whose names and types the scan
+  /// expects. The schema in the file can differ if schema evolution happened.
+  /// If this is not set, readers of formats that store a schema in the file,
+  /// such as DWRF, use that one. Formats such as RC and text store none, so
+  /// their readers require this. Callers that map columns by field ID must set
+  /// this too, and the field IDs of its columns with setFieldIds().
+  ReaderOptions& setTableSchema(const RowTypePtr& schema) {
+    tableSchema_ = schema;
     return *this;
+  }
+
+  /// Same as setTableSchema(). Retained for callers not yet migrated to the new
+  /// name; to be removed in a follow-up.
+  [[deprecated("Use setTableSchema() instead.")]]
+  ReaderOptions& setFileSchema(const RowTypePtr& schema) {
+    return setTableSchema(schema);
   }
 
   /// Sets the location of the tail as defined by the logical length of the
@@ -834,7 +843,7 @@ class ReaderOptions : public io::ReaderOptions {
 
   /// Sets the requested (table) schema field ids for
   /// ColumnMappingMode::kFieldId, one FieldId tree per top-level column,
-  /// aligned to fileSchema().
+  /// aligned to tableSchema().
   ReaderOptions& setFieldIds(std::vector<FieldId> fieldIds) {
     fieldIds_ = std::move(fieldIds);
     return *this;
@@ -850,7 +859,7 @@ class ReaderOptions : public io::ReaderOptions {
 
   /// Sets whether, in ColumnMappingMode::kFieldId and kParquetFieldId, every
   /// file column that the reader matches by field ID must have one, and each
-  /// ROW of fileSchema() must have a field ID per field in fieldIds(). The
+  /// ROW of tableSchema() must have a field ID per field in fieldIds(). The
   /// columns are the top-level columns and the fields of each ROW that the
   /// reader matches, but not array elements or map keys and values. A reader
   /// fails on a file that breaks this instead of matching its columns by
@@ -895,9 +904,9 @@ class ReaderOptions : public io::ReaderOptions {
     formatSpecificOptions_ = std::move(options);
   }
 
-  /// Gets the file schema.
-  const std::shared_ptr<const velox::RowType>& fileSchema() const {
-    return fileSchema_;
+  /// Gets the schema of the table, or null if it is not set.
+  const std::shared_ptr<const velox::RowType>& tableSchema() const {
+    return tableSchema_;
   }
 
   /// Gets the requested schema field ids for ColumnMappingMode::kFieldId.
@@ -1163,7 +1172,7 @@ class ReaderOptions : public io::ReaderOptions {
  private:
   uint64_t tailLocation_{std::numeric_limits<uint64_t>::max()};
   FileFormat fileFormat_{FileFormat::UNKNOWN};
-  RowTypePtr fileSchema_;
+  RowTypePtr tableSchema_;
   std::vector<FieldId> fieldIds_;
   std::string fieldIdAttributeKey_;
   bool requireFieldIds_{false};

@@ -181,7 +181,7 @@ class EqualityDeleteFileReaderTestP
 //                                     kParquetFieldId mapping.
 //
 // {PARQUET, false} does not work end-to-end: without field IDs,
-// buildFieldIds() returns empty, IcebergSplitReader does not set a fileSchema
+// buildFieldIds() returns empty, IcebergSplitReader does not set a tableSchema
 // on baseReaderOpts_, and the Parquet reader has no requested-type to match
 // positions against — physical columns cannot be bound to the scan-spec names,
 // yielding all-null output.  All production Iceberg Parquet files carry field

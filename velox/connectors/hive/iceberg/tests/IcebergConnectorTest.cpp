@@ -105,7 +105,7 @@ TEST_F(IcebergConnectorTest, splitMappingOverridesSession) {
       fileConfig,
       connectorQueryCtx_.get(),
       split,
-      /*fileSchema=*/nullptr,
+      /*tableSchema=*/nullptr,
       /*tableParameters=*/{},
       /*serdeParameters=*/{},
       readerOptions);

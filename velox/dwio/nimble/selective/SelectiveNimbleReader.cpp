@@ -62,7 +62,7 @@ Encoding::Options encodingOptions(
 // Converts index column names from nimble schema (internal file names) to
 // file schema (user-facing names). The nimble schema and file schema have
 // the same structure but potentially different column names due to the
-// options.fileSchema() mapping applied during file schema construction.
+// options.tableSchema() mapping applied during file schema construction.
 //
 // @param nimbleIndexColumns Index column names from ClusterIndex (nimble
 // schema)

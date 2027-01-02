@@ -528,7 +528,7 @@ TEST_F(TestReader, testReadFlatMapEmptyMap) {
   scanSpec->childByName("ds")->setConstantValue(
       BaseVector::createNullConstant(VARCHAR(), 1, pool()));
   auto readerOpts = makeReaderOptions(scanSpec);
-  readerOpts.setFileSchema(emptyFileType);
+  readerOpts.setTableSchema(emptyFileType);
   auto reader = openReader(emptyFile, readerOpts);
   auto rowReader = reader->createDwrfRowReader();
   auto batch = BaseVector::create(emptyFileType, 0, pool());
@@ -1226,7 +1226,7 @@ std::pair<std::unique_ptr<DwrfReader>, RowVectorPtr> readWithColumnMapping(
   auto scanSpec = std::make_shared<ScanSpec>("root");
   dwio::common::ReaderOptions readerOpts(&pool, scanSpec);
   readerOpts.setColumnMappingMode(columnMappingMode);
-  readerOpts.setFileSchema(tableSchema);
+  readerOpts.setTableSchema(tableSchema);
   auto reader = openMemoryReader(writeDwrfFile({fileData}, &pool), readerOpts);
 
   // Read all columns using the reader's (possibly renamed) schema.
@@ -3490,7 +3490,7 @@ TEST_F(TestReader, missingSubfieldsNoResultReusing) {
 }
 
 // A subfield missing in the middle of a file struct reads as null, and the
-// subfields after it bind by name. In position mode, a file schema first
+// subfields after it bind by name. In position mode, a table schema first
 // renames the file subfields by position. In field-ID mode, the field IDs
 // rename them.
 TEST_F(TestReader, missingSubfieldInMiddle) {
@@ -3549,14 +3549,14 @@ TEST_F(TestReader, missingSubfieldInMiddle) {
     ColumnMappingMode mappingMode;
     // Names the file subfields take by position, or null to keep the file
     // names.
-    RowTypePtr fileSchema;
+    RowTypePtr tableSchema;
     RowVectorPtr expected;
 
     std::string debugString() const {
       return fmt::format(
-          "mappingMode {}, fileSchema {}",
+          "mappingMode {}, tableSchema {}",
           mappingMode,
-          fileSchema == nullptr ? "null" : fileSchema->toString());
+          tableSchema == nullptr ? "null" : tableSchema->toString());
     }
   };
   const std::vector<TestParam> testSettings = {
@@ -3575,7 +3575,7 @@ TEST_F(TestReader, missingSubfieldInMiddle) {
     dwio::common::ReaderOptions readerOpts(pool(), spec);
     readerOpts.setFileFormat(FileFormat::DWRF);
     readerOpts.setColumnMappingMode(testData.mappingMode);
-    readerOpts.setFileSchema(testData.fileSchema);
+    readerOpts.setTableSchema(testData.tableSchema);
     readerOpts.setFieldIds(fieldIds);
     auto reader = DwrfReader::create(
         std::make_unique<BufferedInput>(

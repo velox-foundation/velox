@@ -1510,8 +1510,8 @@ TextReader::TextReader(
     const ReaderOptions& options,
     std::unique_ptr<BufferedInput> input)
     : options_{options} {
-  auto schema = options_.fileSchema();
-  VELOX_USER_CHECK_NOT_NULL(schema, "File schema for TEXT must be set.");
+  auto schema = options_.tableSchema();
+  VELOX_USER_CHECK_NOT_NULL(schema, "Table schema for TEXT must be set.");
 
   if (!schema) {
     // Create dummy for testing.

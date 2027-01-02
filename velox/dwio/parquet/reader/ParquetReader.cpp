@@ -561,10 +561,10 @@ void ReaderBase::initializeSchema() {
   if (options_.requireFieldIds() &&
       options_.columnMappingMode() ==
           dwio::common::ColumnMappingMode::kParquetFieldId &&
-      options_.fileSchema() != nullptr) {
+      options_.tableSchema() != nullptr) {
     VELOX_USER_CHECK_EQ(
         fieldIds.size(),
-        options_.fileSchema()->size(),
+        options_.tableSchema()->size(),
         "Field-ID column mapping must have a field ID per field of each "
         "table ROW: {}",
         input_->getName());
@@ -580,7 +580,7 @@ void ReaderBase::initializeSchema() {
       0,
       schemaIdx,
       columnIdx,
-      options_.fileSchema(),
+      options_.tableSchema(),
       nullptr,
       fieldIds.empty() ? nullptr : &rootFieldIds,
       columnNames);
@@ -646,7 +646,7 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
       (mappingMode == dwio::common::ColumnMappingMode::kPosition ||
        (mappingMode == dwio::common::ColumnMappingMode::kParquetFieldId &&
         requestedFieldIds != nullptr && requestedType != nullptr)) &&
-      options_.fileSchema();
+      options_.tableSchema();
   if (parentProvidesChildNames) {
     if (isParquetReservedKeyword(name, parentSchemaIdx, curSchemaIdx)) {
       columnNames.push_back(name);

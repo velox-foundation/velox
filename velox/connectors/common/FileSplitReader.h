@@ -127,7 +127,8 @@ class FileSplitReader {
   /// format and schema matching. Takes them from the connector config, the
   /// session and the split.
   ///
-  /// @param fileSchema Columns of the table as stored in the file.
+  /// @param tableSchema Columns of the table. See
+  /// ReaderOptions::setTableSchema().
   /// @param tableParameters Table properties. Only the null string of text
   /// files is read from them.
   /// @param serdeParameters Serde properties of the split. Parsed into the text
@@ -138,7 +139,7 @@ class FileSplitReader {
       const std::shared_ptr<const FileConfig>& fileConfig,
       const ConnectorQueryCtx* connectorQueryCtx,
       const std::shared_ptr<const FileConnectorSplit>& fileSplit,
-      const RowTypePtr& fileSchema,
+      const RowTypePtr& tableSchema,
       const std::unordered_map<std::string, std::string>& tableParameters,
       const std::unordered_map<std::string, std::string>& serdeParameters,
       dwio::common::ReaderOptions& readerOptions);

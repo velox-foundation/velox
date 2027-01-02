@@ -182,7 +182,7 @@ class FileSplitReaderTest : public testing::Test,
         makeFileConfig(config),
         context.ctx.get(),
         split,
-        /*fileSchema=*/nullptr,
+        /*tableSchema=*/nullptr,
         tableParameters,
         serdeParameters,
         options);
@@ -251,8 +251,8 @@ TEST_F(FileSplitReaderTest, readerOptionsFromSession) {
   EXPECT_TRUE(options.nimbleDirectBufferedInputEnabled());
 }
 
-TEST_F(FileSplitReaderTest, fileSchemaAndTimezone) {
-  const auto fileSchema = ROW({"a", "b"}, BIGINT());
+TEST_F(FileSplitReaderTest, tableSchemaAndTimezone) {
+  const auto tableSchema = ROW({"a", "b"}, BIGINT());
   auto context = makeQueryContext(
       /*session=*/{},
       "America/Los_Angeles",
@@ -262,12 +262,12 @@ TEST_F(FileSplitReaderTest, fileSchemaAndTimezone) {
       makeFileConfig(),
       context.ctx.get(),
       makeSplit(FileFormat::DWRF),
-      fileSchema,
+      tableSchema,
       /*tableParameters=*/{},
       /*serdeParameters=*/{},
       options);
 
-  EXPECT_EQ(options.fileSchema(), fileSchema);
+  EXPECT_EQ(options.tableSchema(), tableSchema);
   ASSERT_NE(options.sessionTimezone(), nullptr);
   EXPECT_EQ(options.sessionTimezone()->name(), "America/Los_Angeles");
   EXPECT_TRUE(options.adjustTimestampToTimezone());
@@ -285,7 +285,7 @@ TEST_F(FileSplitReaderTest, selectiveNimbleReader) {
         makeFileConfig(),
         context.ctx.get(),
         makeSplit(FileFormat::NIMBLE),
-        /*fileSchema=*/nullptr,
+        /*tableSchema=*/nullptr,
         /*tableParameters=*/{},
         /*serdeParameters=*/{},
         options);
@@ -347,7 +347,7 @@ TEST_F(FileSplitReaderTest, fileFormat) {
           makeFileConfig(),
           context.ctx.get(),
           makeSplit(FileFormat::DWRF),
-          /*fileSchema=*/nullptr,
+          /*tableSchema=*/nullptr,
           /*tableParameters=*/{},
           /*serdeParameters=*/{},
           options),
@@ -525,7 +525,7 @@ TEST_F(FileSplitReaderTest, textSerDeOptions) {
         makeFileConfig(),
         context.ctx.get(),
         makeSplit(FileFormat::TEXT),
-        /*fileSchema=*/nullptr,
+        /*tableSchema=*/nullptr,
         /*tableParameters=*/{},
         serdeParameters,
         options);
