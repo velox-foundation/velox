@@ -28,12 +28,48 @@
 namespace facebook::velox::connector::paimon {
 namespace {
 
+class MockFileSystem : public filesystems::FileSystem {
+ public:
+  MockFileSystem() : FileSystem(/*config=*/nullptr) {}
+
+  MOCK_METHOD(std::string, name, (), (const, override));
+  MOCK_METHOD(
+      std::unique_ptr<ReadFile>,
+      openFileForRead,
+      (std::string_view, const filesystems::FileOptions&),
+      (override));
+  MOCK_METHOD(
+      std::unique_ptr<WriteFile>,
+      openFileForWrite,
+      (std::string_view, const filesystems::FileOptions&),
+      (override));
+  MOCK_METHOD(void, remove, (std::string_view), (override));
+  MOCK_METHOD(
+      void,
+      rename,
+      (std::string_view, std::string_view, bool),
+      (override));
+  MOCK_METHOD(bool, exists, (std::string_view), (override));
+  MOCK_METHOD(std::vector<std::string>, list, (std::string_view), (override));
+  MOCK_METHOD(
+      void,
+      mkdir,
+      (std::string_view, const filesystems::DirectoryOptions&),
+      (override));
+  MOCK_METHOD(void, rmdir, (std::string_view), (override));
+};
+
 TEST(PaimonDataFileTest, path) {
   PaimonCommitMessage::DataFile file;
   file.fileName = "data-1-0.parquet";
   EXPECT_EQ(
       dataFilePath("/table/bucket-0", file),
       "/table/bucket-0/data-1-0.parquet");
+
+  file.externalPath = "s3://other/bucket-0/data-1-0.parquet";
+  EXPECT_EQ(
+      dataFilePath("/table/bucket-0", file),
+      "s3://other/bucket-0/data-1-0.parquet");
 }
 
 TEST(PaimonDataFileTest, toPaimonDataFile) {
@@ -75,6 +111,12 @@ TEST(PaimonDataFileTest, toPaimonDataFile) {
   VELOX_ASSERT_USER_THROW(
       toPaimonDataFile(file, "/bucket-0/file"),
       "Unknown Paimon data file format: data-1-0.unknown");
+
+  // The format is the extension of the name, not the whole name.
+  file.fileName = "parquet";
+  VELOX_ASSERT_USER_THROW(
+      toPaimonDataFile(file, "/bucket-0/file"),
+      "Unknown Paimon data file format: parquet");
 }
 
 TEST(PaimonDataFileTest, deleteDataFile) {
@@ -105,6 +147,17 @@ TEST(PaimonDataFileTest, deleteDataFile) {
   addFile(file.extraFiles[0]);
   deleteDataFile(path, file, *fileSystem);
   EXPECT_FALSE(exists(file.extraFiles[0]));
+}
+
+// The extra files of a path without a directory are in no directory either.
+TEST(PaimonDataFileTest, deleteDataFileWithoutDirectory) {
+  PaimonCommitMessage::DataFile file;
+  file.fileName = "data-1-0.parquet";
+  file.extraFiles = {"data-1-0.parquet.index"};
+  testing::StrictMock<MockFileSystem> fileSystem;
+  EXPECT_CALL(fileSystem, remove("data-1-0.parquet"));
+  EXPECT_CALL(fileSystem, remove("data-1-0.parquet.index"));
+  deleteDataFile(file.fileName, file, fileSystem);
 }
 
 } // namespace

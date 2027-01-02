@@ -33,6 +33,9 @@ std::string bucketFilePath(
 std::string dataFilePath(
     std::string_view bucketDirectory,
     const PaimonCommitMessage::DataFile& file) {
+  if (file.externalPath.has_value()) {
+    return *file.externalPath;
+  }
   return bucketFilePath(bucketDirectory, file.fileName);
 }
 
@@ -42,8 +45,10 @@ PaimonDataFile toPaimonDataFile(
   const auto& name = file.fileName;
   PaimonDataFile dataFile;
   dataFile.path = std::move(path);
-  dataFile.fileFormat =
-      dwio::common::toFileFormat(name.substr(name.rfind('.') + 1));
+  // A name without an extension names no format, even if the name is one.
+  if (const auto dot = name.rfind('.'); dot != std::string::npos) {
+    dataFile.fileFormat = dwio::common::toFileFormat(name.substr(dot + 1));
+  }
   VELOX_USER_CHECK_NE(
       dataFile.fileFormat,
       dwio::common::FileFormat::UNKNOWN,
@@ -67,10 +72,17 @@ void deleteDataFile(
     const std::string& path,
     const PaimonCommitMessage::DataFile& file,
     filesystems::FileSystem& fileSystem) {
-  const auto directory = std::string_view(path).substr(0, path.rfind('/'));
-  std::vector<std::string> paths{path};
+  // The directory of 'path' with the slash after it, or empty if 'path' has no
+  // slash.
+  const auto slash = path.rfind('/');
+  const auto directory = slash == std::string::npos
+      ? std::string_view{}
+      : std::string_view(path).substr(0, slash + 1);
+  std::vector<std::string> paths;
+  paths.reserve(1 + file.extraFiles.size());
+  paths.push_back(path);
   for (const auto& extraFile : file.extraFiles) {
-    paths.emplace_back(bucketFilePath(directory, extraFile));
+    paths.push_back(fmt::format("{}{}", directory, extraFile));
   }
   for (const auto& filePath : paths) {
     try {
