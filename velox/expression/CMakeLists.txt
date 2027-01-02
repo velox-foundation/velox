@@ -110,6 +110,7 @@ velox_add_library(
   KindToSimpleType.h
   LambdaExpr.h
   NullIfExpr.h
+  OrdinaryEquality.h
   PeeledEncoding.h
   PrestoCastHooks.h
   RegisterSpecialForm.h
