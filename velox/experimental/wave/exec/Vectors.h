@@ -27,6 +27,22 @@ void vectorsToDevice(
     const OperandSet& ids,
     WaveStream& stream);
 
+/// Like vectorsToDevice(), but uses the vectors of 'onDevice' that are not
+/// nullptr as they are, takes device-resident vectors without a copy
+/// (WaveVector::isZeroCopy()), gathers on the device the dictionaries over
+/// device-resident flat vectors (WaveVector::gatherFromVelox()), and flattens
+/// the others and copies them to the device. The operands are nullable if
+/// their device vectors have null flags.
+void inputVectorsToDevice(
+    const std::vector<VectorPtr>& source,
+    std::vector<WaveVectorPtr> onDevice,
+    const OperandSet& ids,
+    WaveStream& stream);
+
+/// Number of columns that inputVectorsToDevice() copied from host memory.
+/// For tests.
+int64_t numHostInputColumns();
+
 WaveVectorPtr allocateWaveVector(const BaseVector* source, GpuArena& arena);
 
 void ensureWaveVector(

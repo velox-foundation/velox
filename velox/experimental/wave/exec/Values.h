@@ -45,6 +45,85 @@ class Values : public WaveSourceOperator {
   size_t roundsLeft_ = 1;
 };
 
+class WaveCarryBridge;
+
+/// Source of a Wave pipeline that resumes after Velox operators. Takes the
+/// batches of the preceding Velox operator from WaveDriver::addInput().
+/// Device-resident columns, e.g. Wave results that passed through the Velox
+/// operators, are taken without a copy, the others are copied to the device.
+/// With a carry, replaces the placeholder columns of the carried columns with
+/// the carried columns of the WaveDriver before the Velox operators, for the
+/// rows given by the row number column.
+class HostInput : public WaveSourceOperator {
+ public:
+  HostInput(
+      CompileState& state,
+      const RowTypePtr& inputType,
+      const std::string& planNodeId);
+
+  std::vector<AdvanceResult> canAdvance(WaveStream& stream) override;
+
+  bool isStreaming() const override {
+    return true;
+  }
+
+  void schedule(WaveStream& stream, int32_t maxRows = 0) override;
+
+  bool isFinished() const override {
+    return noMoreInput_ && input_ == nullptr;
+  }
+
+  std::string toString() const override;
+
+  /// True if a batch can be added.
+  bool needsInput() const {
+    return !noMoreInput_ && input_ == nullptr;
+  }
+
+  void addInput(RowVectorPtr input);
+
+  /// Frees the columns of the last batch of 'stream', whose results have been
+  /// consumed, so that they are not live while the Velox operators make the
+  /// next batch.
+  void releaseInput(WaveStream& stream);
+
+  void noMoreInput() {
+    noMoreInput_ = true;
+  }
+
+  /// Makes the columns 'carriedChannels' of the input come from 'bridge' for
+  /// the rows given by the input column 'rowNumberChannel'. They are the first
+  /// columns of 'bridge'. The others are only read by device arguments.
+  void setCarry(
+      std::shared_ptr<WaveCarryBridge> bridge,
+      std::vector<column_index_t> carriedChannels,
+      column_index_t rowNumberChannel);
+
+  /// The bridge set by setCarry(), nullptr if none.
+  const WaveCarryBridge* carry() const {
+    return carry_.get();
+  }
+
+ private:
+  // Makes the carried columns of 'input' that are used downstream on the
+  // device from the batches of 'carry_', for the rows in the row number
+  // column.
+  void carryToDevice(const RowVector& input);
+
+  RowVectorPtr input_;
+  bool noMoreInput_{false};
+  std::shared_ptr<WaveCarryBridge> carry_;
+  std::vector<column_index_t> carriedChannels_;
+  column_index_t rowNumberChannel_{0};
+
+  // The carried columns of 'input_' on the device, by column. nullptr for the
+  // other columns.
+  std::vector<WaveVectorPtr> carriedVectors_;
+
+  // For the gathers of carried columns.
+  std::unique_ptr<Stream> stream_;
+};
+
 /// Source of a Wave pipeline that takes its batches from a WaveBatchSource,
 /// e.g. the pages of an exchange, already in device memory. Blocks the
 /// stream while the source has no batch.

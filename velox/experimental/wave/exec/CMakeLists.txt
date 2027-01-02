@@ -57,6 +57,7 @@ add_library(
   WaveGen.cpp
   WaveOperator.cpp
   Values.cpp
+  WaveCarry.cpp
   WaveDriver.cpp
   Project.cpp
   TableScan.cpp

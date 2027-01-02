@@ -259,6 +259,9 @@ bool CompileState::planRemainingFilter(
       std::vector<core::TypedExprPtr>{filter->rewriteInputNames(fields)},
       execCtx);
   auto& expr = *remainingFilter_->exprs()[0];
+  if (!isWaveSupported(expr)) {
+    return false;
+  }
   for (const auto* field : expr.distinctFields()) {
     auto* subfield = toSubfield(field->field());
     if (scan.defines.contains(Value(subfield))) {

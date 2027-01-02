@@ -2190,8 +2190,11 @@ void CompileState::generatePrograms() {
                 valuesStep.providerType,
                 valuesStep.providerNodeId,
                 std::move(source)));
+      } else if (const auto* node = valuesStep.node) {
+        operators_.push_back(std::make_unique<Values>(*this, *node));
       } else {
-        operators_.push_back(std::make_unique<Values>(*this, *valuesStep.node));
+        operators_.push_back(
+            std::make_unique<HostInput>(*this, hostInputType_, startNodeId_));
       }
       start = 1;
     }

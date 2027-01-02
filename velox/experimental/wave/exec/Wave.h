@@ -469,6 +469,11 @@ struct Executable {
         "or always produce all columns");
   }
 
+  /// Frees device memory that only making the outputs of the current batch
+  /// needed, e.g. the encoded data of a stripe that has no more rows. Called
+  /// when all outputs are complete.
+  virtual void releaseInputs() {}
+
   /// Returns the vector for 'id' or nullptr if does not exist.
   WaveVector* operandVector(OperandId id);
 
@@ -984,6 +989,47 @@ class WaveStream {
   WaveDeviceResult getDeviceOutput(
       int32_t operatorId,
       folly::Range<const OperandId*> operands);
+
+  /// A result vector taken from the stream by takeOutput().
+  struct TakenOutput {
+    std::shared_ptr<WaveVector> vector;
+
+    /// Owns 'vector', so that returnOutputs() can give it back to the stream.
+    std::shared_ptr<WaveVectorPtr> owner;
+
+    /// The row of 'vector' of each result row, after the selections of the
+    /// pipeline. Empty if result row i is row i of 'vector'.
+    std::vector<int32_t> rows;
+
+    int32_t numRows{0};
+  };
+
+  /// Returns the result vector of 'operand' of the last operator 'operatorId'
+  /// and detaches it from the stream, so that the next batch writes new
+  /// memory. The vector stays on the device.
+  TakenOutput takeOutput(int32_t operatorId, OperandId operand);
+
+  /// Copies the strings of the result rows of 'outputs', so that the vectors do
+  /// not depend on the memory of what they were read from.
+  void copyStrings(std::vector<TakenOutput>& outputs);
+
+  /// Gives the vectors of 'outputs', which takeOutput() returned for
+  /// 'operands', back to the executables that made them, so that the next batch
+  /// reuses their buffers. Vectors that something else still references and
+  /// vectors over the memory of others are dropped. Returns the number of
+  /// vectors given back. The stream must not have started its next batch.
+  int32_t returnOutputs(
+      folly::Range<const OperandId*> operands,
+      std::vector<TakenOutput> outputs);
+
+  /// Detaches the result vectors of 'operands' from the stream, like
+  /// takeOutput(). Velox vectors made from them by getOutput() keep their
+  /// memory and are not overwritten by the next batch.
+  void detachOutputs(folly::Range<const OperandId*> operands);
+
+  /// Calls releaseInputs() on the executables. The results of the batch must
+  /// have been taken.
+  void releaseInputs();
 
   Executable* operandExecutable(OperandId id) {
     auto it = operandToExecutable_.find(id);

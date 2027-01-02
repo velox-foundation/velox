@@ -142,7 +142,7 @@ struct ArenaStatus {
 /// fragmentation happens. With a caching allocator (GpuAllocator::isCaching())
 /// there are no slabs: each buffer is an allocation of its own and is freed to
 /// the allocator, so that others can use the memory at once.
-class GpuArena {
+class GpuArena : public std::enable_shared_from_this<GpuArena> {
  public:
   GpuArena(
       uint64_t singleArenaCapacity,

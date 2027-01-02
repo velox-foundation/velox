@@ -312,6 +312,10 @@ class ReadStream : public Executable {
       velox::io::IoStatistics* ioStatistics,
       FileInfo& fileInfo);
 
+  /// Frees the stripe if this read its last rows, i.e. nothing else has its
+  /// binding. The next batch comes after attachBinding().
+  void releaseInputs() override;
+
   /// The FormatData of 'reader' for the stripe of 'this'.
   FormatData* formatData(const ColumnReader& reader) const {
     return binding_->formatData(reader);
@@ -402,6 +406,11 @@ class ReadStream : public Executable {
 
   /// Makes column dependencies.
   void makeOps();
+
+  // Points the ops made by makeOps() at the current vectors of their
+  // operands. The vectors of a batch are new when the WaveDriver detached
+  // the previous batch's, e.g. to carry them past Velox operators.
+  void rebindOps();
 
   // Sets the vector of 'op' to the field vector that 'reader' fills if
   // 'reader' is in a whole struct column.

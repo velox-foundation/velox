@@ -2621,3 +2621,42 @@ TEST_F(FilterProjectTest, conditionals) {
           .copyResults(pool()),
       "division by zero");
 }
+
+// repeat() and array_constructor() run on Wave. A null argument is a null
+// element, a null count a null array.
+TEST_F(FilterProjectTest, repeatAndArrayConstructor) {
+  constexpr int32_t kSize = 2'000;
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(
+          kSize, [](auto row) { return row; }, nullEvery(7)),
+      makeFlatVector<int32_t>(
+          kSize, [](auto row) { return row % 10; }, nullEvery(11)),
+      makeFlatVector<double>(kSize, [](auto row) { return row / 4.0; }),
+      makeFlatVector<bool>(kSize, [](auto row) { return row % 3 == 0; }),
+  });
+  auto project = [&](const std::string& projection) {
+    return PlanBuilder().values({data}).project({projection}).planNode();
+  };
+  for (const auto* projection :
+       {"repeat(c0, c1)",
+        "repeat(c2, cast(3 as integer))",
+        "repeat(c3, c1)",
+        "array_constructor(c0)",
+        "array_constructor(c0, c0 * 2, c0 + 1)",
+        "array_constructor(c2, c2 + 1.5)",
+        "array_constructor(c3, c3)"}) {
+    SCOPED_TRACE(projection);
+    auto plan = project(projection);
+    auto task = AssertQueryBuilder(plan).assertResults(runOnCpu(plan));
+    EXPECT_THAT(
+        operatorTypes(*task), testing::Not(testing::Contains("FilterProject")));
+  }
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(project("repeat(c0, c1 - cast(5 as integer))"))
+          .copyResults(pool()),
+      "Count argument of repeat function must be greater than or equal to 0");
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(project("repeat(c0, c1 + cast(10000 as integer))"))
+          .copyResults(pool()),
+      "Count argument of repeat function must be less than or equal to 10000");
+}

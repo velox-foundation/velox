@@ -89,6 +89,16 @@ class Buffer {
 
   std::string toString() const;
 
+  /// The arena of the memory, nullptr for a view.
+  GpuArena* arena() const {
+    return arena_;
+  }
+
+  /// Number of WaveBufferPtrs that reference 'this'.
+  int32_t referenceCount() const {
+    return referenceCount_;
+  }
+
  protected:
   static constexpr int64_t kMagic = 0xe0be0be0be0be0b;
 

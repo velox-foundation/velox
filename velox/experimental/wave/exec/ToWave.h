@@ -1190,6 +1190,21 @@ class CompileState {
   // Wave equivalents. Returns true if the Driver was changed.
   bool compile();
 
+  /// Makes compile() start at the Operator 'firstOperator' of the Driver,
+  /// after Velox operators, with a source that takes their output of type
+  /// 'inputType'.
+  void setHostInput(int32_t firstOperator, RowTypePtr inputType);
+
+  /// The WaveDriver made by compile().
+  WaveDriver* waveDriver() const {
+    return waveDriver_;
+  }
+
+  /// The type of the host input, nullptr if compile() starts at a source.
+  const RowTypePtr& hostInputType() const {
+    return hostInputType_;
+  }
+
   common::Subfield* toSubfield(const exec::Expr& expr);
 
   common::Subfield* toSubfield(const std::string& name);
@@ -1675,7 +1690,9 @@ class CompileState {
   // Places 'expand', which writes the build side columns to memory.
   void placeJoinExpand(PipelineCandidate& candidate, JoinExpand& expand);
 
-  void tryFilterProject(
+  // Plans 'op'. Returns false and changes nothing if an expression of 'op'
+  // has no Wave implementation, see isWaveSupported().
+  bool tryFilterProject(
       exec::Operator* op,
       RowTypePtr& outputType,
       int32_t& nodeIndex);
@@ -1758,7 +1775,15 @@ class CompileState {
   // Partitions the Driver's Operators into segments, one per cardinality
   // change. 'operatorIndex' is the index of the first considered operator and
   // is set to one after the last converted operator.
+  // True unless 'op' is a FilterProject whose plan nodes from 'nodeIndex'
+  // Wave cannot run. Decides from the plan without initializing 'op'.
+  bool mayRunOnWave(const exec::Operator& op, int32_t nodeIndex);
+
   bool makeSegments(int32_t& operatorIndex);
+
+  // The index in the plan nodes of the driver factory of the first node of
+  // 'op'. A FilterProject with a filter starts at its Filter node.
+  int32_t planNodeIndex(exec::Operator* op) const;
 
   void recordCandidate(PipelineCandidate& candidate, int32_t lastSegmentIdx);
 
@@ -1769,7 +1794,8 @@ class CompileState {
 
   // Adds the remaining filter of the table handle of 'node' to the segments
   // as a filter after the scan. 'op' is the TableScan. Returns false if the
-  // scan cannot run on Wave because it samples rows.
+  // scan cannot run on Wave because it samples rows or Wave cannot compute the
+  // filter.
   bool planRemainingFilter(
       exec::Operator* op,
       const core::TableScanNode& node,
@@ -1964,6 +1990,13 @@ class CompileState {
   // PlanNodeId of the first operator. Used in making unique kernel name.
   std::string startNodeId_;
 
+  // The first Operator to convert and, if it is not a source, the type of the
+  // output of the Velox operator before it.
+  int32_t firstOperator_{0};
+  RowTypePtr hostInputType_;
+
+  WaveDriver* waveDriver_{nullptr};
+
   Branches branches_;
   std::vector<Segment> segments_;
   Scope topScope_;
@@ -2057,6 +2090,12 @@ class CompileState {
 };
 
 void registerWaveFunctions();
+
+/// True if Wave can compute 'expr': every call has a Wave registration, the
+/// special forms are conditionals, coalesce or TRY and the constants are of
+/// primitive types. A FilterProject with an unsupported expression ends the
+/// Wave part of a pipeline; Velox runs it and what follows on the host.
+bool isWaveSupported(const exec::Expr& expr);
 
 /// True if input 'inputIdx' of a call with the lambda arguments 'lambdas' is
 /// an argument that the function takes with its null flag, see
