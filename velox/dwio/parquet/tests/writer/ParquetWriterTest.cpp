@@ -995,6 +995,57 @@ TEST_F(ParquetWriterTest, preEpochInt96Timestamp) {
   }
 }
 
+// INT96 and UNKNOWN columns have no defined sort order. Their column chunk
+// statistics still carry the null count, which readers such as Spark use to
+// answer COUNT(column).
+TEST_F(ParquetWriterTest, unknownSortOrder) {
+  ParquetWriterOptions writerOptions;
+  writerOptions.writeInt96AsTimestamp = true;
+
+  // A page with values and no min or max drops the column index.
+  {
+    const auto data = makeRowVector({makeNullableFlatVector<Timestamp>({
+        Timestamp(1, 0),
+        std::nullopt,
+        Timestamp(-1, 0),
+        std::nullopt,
+        std::nullopt,
+    })});
+    auto* sinkPtr = write(data, writerOptions);
+    auto reader = createReaderInMemory(*sinkPtr);
+    auto columnChunk = reader->fileMetaData().rowGroup(0).columnChunk(0);
+    EXPECT_EQ(columnChunk.getColumnMetadataStatsNullCount(), 3);
+    EXPECT_FALSE(columnChunk.hasColumnIndex());
+
+    const auto stats =
+        columnChunk.getColumnStatistics(TIMESTAMP(), data->size());
+    EXPECT_EQ(stats->getNumberOfValues(), 2);
+    EXPECT_TRUE(stats->hasNull().value());
+  }
+
+  // All-null pages produce a column index.
+  {
+    const auto data = makeRowVector({makeNullableFlatVector<Timestamp>({
+        std::nullopt,
+        std::nullopt,
+    })});
+    auto* sinkPtr = write(data, writerOptions);
+    auto reader = createReaderInMemory(*sinkPtr);
+    auto columnChunk = reader->fileMetaData().rowGroup(0).columnChunk(0);
+    EXPECT_EQ(columnChunk.getColumnMetadataStatsNullCount(), 2);
+    EXPECT_TRUE(columnChunk.hasColumnIndex());
+  }
+
+  {
+    const auto data = makeRowVector({makeNullConstant(TypeKind::UNKNOWN, 3)});
+    auto* sinkPtr = write(data, writerOptions);
+    auto reader = createReaderInMemory(*sinkPtr);
+    auto columnChunk = reader->fileMetaData().rowGroup(0).columnChunk(0);
+    EXPECT_EQ(columnChunk.getColumnMetadataStatsNullCount(), 3);
+    EXPECT_TRUE(columnChunk.hasColumnIndex());
+  }
+}
+
 TEST_F(ParquetWriterTest, writerMagic) {
   const auto data = makeRowVector(
       {makeFlatVector<int32_t>(20'000, [](auto row) { return row; })});
