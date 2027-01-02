@@ -110,6 +110,22 @@ class RepeatedColumnReader : public StructColumnReader {
   }
 
  protected:
+  /// Makes a reader with 'operand', e.g. none for a map that is read only as
+  /// the source of other columns.
+  RepeatedColumnReader(
+      const TypePtr& requestedType,
+      std::shared_ptr<const dwio::common::TypeWithId> fileType,
+      AbstractOperand* operand,
+      FormatParams& params,
+      velox::common::ScanSpec& scanSpec)
+      : StructColumnReader(
+            requestedType,
+            fileType,
+            operand,
+            params,
+            scanSpec,
+            false) {}
+
   /// Adds the element reader of an array or the key and value readers of a
   /// map with makeChild(). Call from the constructor of the most derived
   /// class.
