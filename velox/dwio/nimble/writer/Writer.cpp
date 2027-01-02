@@ -911,6 +911,31 @@ std::unique_ptr<EncodingSelectionPolicy<T>> createReplayedOrDefaultPolicy(
               .release()));
 }
 
+// Creates the encoding selection policy for one chunk of 'streamData'. The
+// stream's context, if any, owns the selection. 'encodingLayout', if set, is
+// replayed.
+template <typename T>
+std::unique_ptr<EncodingSelectionPolicy<T>> makeEncodingPolicy(
+    std::optional<EncodingLayout> encodingLayout,
+    detail::WriterContext& context,
+    Buffer& buffer,
+    velox::BufferPool* encodingScratchBufferPool,
+    EncodingBufferPool* encodingBufferPool,
+    const StreamData& streamData) {
+  auto* writerStreamContext =
+      streamData.descriptor().context<WriterStreamContext>();
+  if (writerStreamContext != nullptr) {
+    return writerStreamContext->createEncodingPolicy<T>(
+        std::move(encodingLayout),
+        context,
+        buffer,
+        encodingScratchBufferPool,
+        encodingBufferPool);
+  }
+  return createReplayedOrDefaultPolicy<T>(
+      std::move(encodingLayout), context.options());
+}
+
 // A stripe-scoped shared dictionary is evaluated once, over every value of the
 // stripe, so its value stream is not chunked before the stripe flushes. Memory
 // pressure that chunking cannot relieve flushes the whole stripe instead.
@@ -1284,17 +1309,13 @@ std::string_view encode(
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::encode", const_cast<bool*>(&hasEncodingLayout));
 
-  auto* writerStreamContext =
-      streamData.descriptor().context<WriterStreamContext>();
-  auto policy = writerStreamContext != nullptr
-      ? writerStreamContext->createEncodingPolicy<T>(
-            std::move(encodingLayout),
-            context,
-            buffer,
-            encodingScratchBufferPool,
-            encodingBufferPool)
-      : createReplayedOrDefaultPolicy<T>(
-            std::move(encodingLayout), context.options());
+  auto policy = makeEncodingPolicy<T>(
+      std::move(encodingLayout),
+      context,
+      buffer,
+      encodingScratchBufferPool,
+      encodingBufferPool,
+      streamData);
 
   auto encodingOptions = makeEncodingOptions(
       context.options(), encodingScratchBufferPool, encodingBufferPool);
