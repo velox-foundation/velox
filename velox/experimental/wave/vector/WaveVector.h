@@ -172,6 +172,17 @@ class WaveVector {
   /// children of 'this' made the same way. Writing one writes the other.
   std::unique_ptr<WaveVector> alias() const;
 
+  /// Copies the bytes of the non-inline strings of 'numRows' rows, also those
+  /// in arrays, maps and structs, to new buffers and points the strings there.
+  /// Then the memory they were in, e.g. the stripe they were read from, can be
+  /// freed. 'rows' has the row numbers in device memory, nullptr for rows 0, 1,
+  /// ... Row 0 is copied too, because lanes without a row may read it. The
+  /// strings of other rows are not valid after the old memory is freed.
+  /// Returns the buffers. The caller gives them to addStringBuffer() of 'this'
+  /// and of other vectors that can have the same elements. Waits for 'stream'.
+  std::vector<WaveBufferPtr>
+  copyStrings(const int32_t* rows, int32_t numRows, Stream& stream);
+
   /// Sets the elements of an array, the keys and values of a map or the
   /// fields of a struct.
   void setChildren(std::vector<std::unique_ptr<WaveVector>> children) {
@@ -331,6 +342,18 @@ class WaveVector {
       const BlockStatus* status = nullptr,
       const Operand* operand = nullptr) const;
 
+  /// Returns a WaveVector over the data of 'vector', a flat vector of a fixed
+  /// width type other than BOOLEAN or an array of such values. Vectors whose
+  /// buffers the device can read, e.g. made by toVelox(), are wrapped without a
+  /// copy if they have the layout of WaveVector, and the result keeps their
+  /// buffers alive. Others are copied to buffers from 'arena' on 'stream', and
+  /// the call waits for the copy.
+  static std::unique_ptr<WaveVector>
+  fromVelox(const BaseVector& vector, GpuArena& arena, Stream& stream);
+
+  /// Vectors whose values fromVelox() copied in the process. For tests.
+  static int64_t numFromVeloxCopies();
+
   /// Sets 'operand' to point to the buffers of 'this'. The Operands of the
   /// children are written to memory of the vector.
   void toOperand(Operand* operand) const;
@@ -350,6 +373,10 @@ class WaveVector {
 
  private:
   static VectorEncoding::Simple encodingOf(TypeKind kind);
+
+  // Sets the null flags from the nulls of 'vector', which has the size of
+  // 'this', in a buffer of their own. Nothing if 'vector' has no nulls.
+  void setNullFlags(const BaseVector& vector, Stream& stream);
 
   // Type of the content.
   TypePtr type_;
@@ -372,8 +399,13 @@ class WaveVector {
   // starting at 'null_'
   WaveBufferPtr values_;
 
-  // Nulls, points to the tail of 'values'. nullptr if no nulls.
+  // Nulls, points to the tail of 'values' or into 'nullsBuffer_'. nullptr if
+  // no nulls.
   uint8_t* nulls_{nullptr};
+
+  // Null flags of a vector made by fromVelox() over Velox buffers, whose
+  // nulls are a bitmap.
+  WaveBufferPtr nullsBuffer_;
 
   // If dictionary or if wrapped in a selection, vector of indices into
   // 'values'.

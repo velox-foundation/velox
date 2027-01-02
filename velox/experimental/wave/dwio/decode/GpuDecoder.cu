@@ -57,14 +57,17 @@ int32_t decodeSharedMemorySize(DecodeStep step, int32_t blockSize) {
 namespace {
 
 // Sets the opcode of each op and returns the kernel for the ops.
-ReaderKernel compiledKernel(const DecodePrograms& programs, int32_t& shared) {
+ReaderKernel compiledKernel(
+    const DecodePrograms& programs,
+    int32_t& shared,
+    std::vector<DecodeSignature>* signatures) {
   std::vector<GpuDecode*> ops;
   for (auto& program : programs.programs) {
     for (auto& op : program) {
       ops.push_back(op.get());
     }
   }
-  auto key = makeReaderKernelKey(ops, kBlockSize);
+  auto key = makeReaderKernelKey(ops, kBlockSize, signatures);
   shared = key.sharedMemorySize();
   return getReaderKernel(key);
 }
@@ -84,7 +87,8 @@ int64_t timedLaunch(Launch launch) {
 DecodeLaunchInfo launchDecode(
     const DecodePrograms& programs,
     LaunchParams& launchParams,
-    Stream* stream) {
+    Stream* stream,
+    std::vector<DecodeSignature>* signatures) {
   int32_t numBlocks = programs.programs.size();
   DecodeLaunchInfo info;
   // E.g. the fields of a struct of which no row passed a filter. CUDA rejects
@@ -101,7 +105,7 @@ DecodeLaunchInfo launchDecode(
     numOps += program.size();
   }
   int32_t shared = 0;
-  auto readerKernel = compiledKernel(programs, shared);
+  auto readerKernel = compiledKernel(programs, shared, signatures);
   auto& kernel = readerKernel.kernel;
   info.numBlocks = numBlocks;
   info.isNewKernel = readerKernel.isNew;
