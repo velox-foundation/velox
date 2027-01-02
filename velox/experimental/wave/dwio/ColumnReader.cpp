@@ -31,8 +31,18 @@ void ColumnReader::makeOp(
   // A column that is only filtered on has no operand and produces no values.
   if (hasOperand()) {
     op.waveVector = readStream->operandVector(operandId_, requestedType_);
+  } else if (mapStructFields() != nullptr) {
+    op.waveVector = readStream->mapVector(*this);
   }
 };
+
+void ColumnReader::checkPadNulls() const {
+  if (padNulls_ && !WaveVector::canPadNulls(*requestedType_)) {
+    VELOX_NYI(
+        "Null padding is not supported in the Wave reader: {}",
+        requestedType_->toString());
+  }
+}
 
 bool ColumnReader::hasNonNullFilter() const {
   return scanSpec_->filter() && !scanSpec_->filter()->testNull();

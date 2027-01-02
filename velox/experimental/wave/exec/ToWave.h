@@ -1775,6 +1775,11 @@ class CompileState {
       const core::TableScanNode& node,
       TableScanStep& scan);
 
+  // True if a struct column of 'scan' with null padding is read as a whole and
+  // not only for its fields. The readers pad only the fields. Call before
+  // setTableColumnNames(), after all uses of the columns are known.
+  bool padsWholeStruct(const TableScanStep& scan);
+
   // Changes the column names in the defines of 'scan' to those of the table.
   // Call after all segments are planned.
   void setTableColumnNames(TableScanStep& scan);
