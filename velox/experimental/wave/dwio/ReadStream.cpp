@@ -64,11 +64,30 @@ int32_t loadOfOperand(const DelayedLoads* loads, OperandId id) {
   return Executable::kNoLoad;
 }
 
+// True if load 'loadIdx' reads a field of the map read as a struct 'map'. The
+// scan reads a map without a requested field.
+bool readsMapStruct(
+    const ColumnReader& map,
+    const DelayedLoads* loads,
+    int32_t loadIdx) {
+  bool hasField = false;
+  for (const auto& field : *map.mapStructFields()) {
+    if (field.reader->hasOperand()) {
+      hasField = true;
+      if (loadOfOperand(loads, field.reader->operandId()) == loadIdx) {
+        return true;
+      }
+    }
+  }
+  return !hasField && loadIdx == Executable::kNoLoad;
+}
+
 // Adds the readers below 'reader' that load 'loadIdx' reads to 'selected' and
 // their operands to 'operands'. The readers below one with an operand are in
 // its load. The structs and maps above the columns have no operand. The first
-// read of the stripe prepares their nulls for all loads. 'parentLoad' is the
-// load of an enclosing reader with an operand.
+// read of the stripe prepares their nulls for all loads. A map read as a struct
+// is read by each load that has some of its fields. 'parentLoad' is the load of
+// an enclosing reader with an operand.
 void selectReaders(
     const ColumnReader& reader,
     const DelayedLoads* loads,
@@ -85,6 +104,12 @@ void selectReaders(
       if (*load == loadIdx) {
         operands.add(child->operandId());
       }
+    } else if (
+        child->mapStructFields() != nullptr &&
+        readsMapStruct(*child, loads, loadIdx)) {
+      load = loadIdx;
+    } else if (child->mapStructFields() != nullptr) {
+      continue;
     }
     if (load.value_or(Executable::kNoLoad) == loadIdx) {
       selected.insert(child);
@@ -146,7 +171,11 @@ void collectReaders(
             "Filters on arrays and maps are not supported in the Wave reader: {}",
             child->scanSpec().fieldName());
       }
-      if (!isNested && (child->hasOperand() || childField.has_value())) {
+      // A map that is read as a struct has no operand. Its vector is the
+      // source of the fields.
+      if (!isNested &&
+          (child->hasOperand() || childField.has_value() ||
+           child->mapStructFields() != nullptr)) {
         addLeaf();
       }
       collectReaders(child, all, leaves, structFields, true);
@@ -286,10 +315,27 @@ void ReadStream::attachBinding(
   fileInfo_ = fileInfo;
   commands_.clear();
   nestedBuffers_.clear();
+  filteredKeys_.clear();
   gridStatus_ = nullptr;
   stripeInited_ = false;
   newStaging();
 }
+
+namespace {
+// Returns the filter on the keys of 'reader' if it reads a map and the
+// filter removes entries, else nullptr.
+const common::Filter* FOLLY_NULLABLE mapKeyFilter(const ColumnReader& reader) {
+  if (reader.requestedType()->kind() != TypeKind::MAP ||
+      reader.children().size() != 2) {
+    return nullptr;
+  }
+  const auto* filter = reader.children()[0]->scanSpec().filter();
+  if (filter == nullptr || filter->kind() == common::FilterKind::kIsNotNull) {
+    return nullptr;
+  }
+  return filter;
+}
+} // namespace
 
 char* ReadStream::allocateAux(int32_t bytes) {
   auto* result = auxFill_;
@@ -634,6 +680,25 @@ void ReadStream::prepareRead() {
   }
 }
 
+void ReadStream::sizeMapVectors() {
+  for (auto& op : ops_) {
+    if (op.reader->mapStructFields() != nullptr) {
+      op.waveVector->resize(
+          static_cast<int32_t>(rows_.size()),
+          formatData(*op.reader)->hasNulls());
+    }
+  }
+}
+
+WaveVector* ReadStream::mapVector(const ColumnReader& reader) {
+  auto& vector = mapVectors_[&reader];
+  if (!vector) {
+    vector = std::make_unique<WaveVector>(
+        reader.requestedType(), waveStream->arena());
+  }
+  return vector.get();
+}
+
 bool ReadStream::makePrograms(bool& needSync) {
   bool allDone = true;
   needSync = false;
@@ -833,6 +898,7 @@ void ReadStream::launchBatch(Stream* stream) {
     makeOps();
     opsMade_ = true;
   }
+  sizeMapVectors();
   if (!stripeInited_) {
     // A ReadStream for a later batch of the same stripe makes no prepare ops.
     // Those of the first batch may still run on another stream.
@@ -882,6 +948,7 @@ void ReadStream::launchBatch(Stream* stream) {
     }
   }
   readNested(stream);
+  padNulls(stream);
   waveStream->setState(WaveStream::State::kParallel);
   waveStream->markLaunch(*stream, *this);
 }
@@ -1068,12 +1135,19 @@ void ReadStream::readNested(Stream* stream) {
     waveStream->setState(WaveStream::State::kHost);
     programs_.clear();
     // The arrays of the level share buffers for the element rows and for the
-    // vectors.
+    // vectors. The keys of maps with a key filter are temporary and have their
+    // own buffers.
     int64_t numLevelRows = 0;
     int64_t vectorBytes = 0;
+    int64_t allKeysBytes = 0;
     for (const auto& array : arrays) {
       const auto numElements = countElements(array);
       numLevelRows += numElements;
+      if (mapKeyFilter(*array.reader) != nullptr) {
+        allKeysBytes +=
+            nestedVectorBytes(*array.reader->children()[0], numElements);
+        continue;
+      }
       for (auto* child : array.reader->children()) {
         vectorBytes += nestedVectorBytes(*child, numElements);
       }
@@ -1082,7 +1156,9 @@ void ReadStream::readNested(Stream* stream) {
         waveStream->deviceArena(),
         numLevelRows * static_cast<int64_t>(sizeof(int32_t))};
     LevelBuffer vectors{waveStream->arena(), vectorBytes};
+    LevelBuffer allKeys{waveStream->arena(), allKeysBytes};
     std::vector<NestedOp> elements;
+    std::vector<FilteredMap> filteredMaps;
     for (auto& array : arrays) {
       const int32_t numBlocks = bits::divRoundUp(array.numRows, rowsPerBlock);
       const auto* totals = array.totals;
@@ -1105,6 +1181,25 @@ void ReadStream::readNested(Stream* stream) {
       }
       VLOG(1) << "Nested level " << depth << ": " << numBlocks << " TBs, "
               << numElements << " elements";
+      if (mapKeyFilter(*array.reader) != nullptr) {
+        // Reads the keys of all entries. The values are read for the passing
+        // entries after filterMapKeys().
+        FilteredMap filtered;
+        filtered.reader = array.reader;
+        filtered.map = array.vector;
+        filtered.numRows = array.numRows;
+        filtered.rows = rows;
+        filtered.allKeys = makeNestedVector(
+            *array.reader->children()[0], numElements, allKeys);
+        NestedOp keys;
+        keys.reader = array.reader->children()[0];
+        keys.numRows = numElements;
+        keys.elementRows = rows;
+        keys.vector = filtered.allKeys.get();
+        elements.push_back(std::move(keys));
+        filteredMaps.push_back(std::move(filtered));
+        continue;
+      }
       std::vector<std::unique_ptr<WaveVector>> children;
       for (auto* child : array.reader->children()) {
         children.push_back(makeNestedVector(*child, numElements, vectors));
@@ -1131,8 +1226,13 @@ void ReadStream::readNested(Stream* stream) {
     if (!programs_.programs.empty()) {
       launchNested(stream);
     }
+    if (!filteredMaps.empty()) {
+      programs_.clear();
+      filterMapKeys(filteredMaps, arrays, stream);
+    }
   }
   programs_.clear();
+  fillMapStructs(stream);
   refreshNestedOperands(*stream);
   // A level without elements stages its buffers without a launch. Later
   // batches of the stripe use the device copies of these buffers.
@@ -1142,16 +1242,346 @@ void ReadStream::readNested(Stream* stream) {
   }
 }
 
+void ReadStream::padNulls(Stream* stream) {
+  const int32_t numRows = static_cast<int32_t>(rows_.size());
+  const int32_t rowsPerBlock = FLAGS_wave_reader_rows_per_tb;
+  if (numRows == 0) {
+    return;
+  }
+  programs_.clear();
+  auto add = [&](const ColumnOp& op) {
+    if (!op.reader->padNulls()) {
+      return;
+    }
+    auto* vector =
+        operandVector(op.reader->operandId(), op.reader->requestedType());
+    if (!vector->mayHaveNulls()) {
+      return;
+    }
+    const auto kind = vector->type()->kind();
+    const bool isRepeated = kind == TypeKind::ARRAY || kind == TypeKind::MAP;
+    const int32_t width =
+        isRepeated ? 0 : static_cast<int32_t>(vector->type()->cppSizeInBytes());
+    for (int32_t begin = 0; begin < numRows; begin += rowsPerBlock) {
+      auto step = std::make_unique<GpuDecode>();
+      step->step = DecodeStep::kPadNulls;
+      step->nthBlock = begin / rowsPerBlock;
+      auto& pad = step->data.padNulls;
+      pad.numRows = std::min(rowsPerBlock, numRows - begin);
+      pad.nulls = vector->nulls() + begin;
+      pad.valueWidth = width;
+      if (isRepeated) {
+        pad.offsets = vector->offsets() + begin;
+        pad.sizes = vector->sizes() + begin;
+      } else {
+        pad.values =
+            vector->values<char>() + static_cast<int64_t>(begin) * width;
+      }
+      programs_.programs.emplace_back();
+      programs_.programs.back().push_back(std::move(step));
+    }
+  };
+  for (const auto& op : filters_) {
+    if (op.reader->hasOperand()) {
+      add(op);
+    }
+  }
+  for (const auto& op : ops_) {
+    if (op.reader->hasOperand()) {
+      add(op);
+    }
+  }
+  if (!programs_.programs.empty()) {
+    newStaging();
+    launchNested(stream);
+  }
+  programs_.clear();
+}
+
+void ReadStream::filterMapKeys(
+    std::vector<FilteredMap>& maps,
+    std::vector<NestedOp>& arrays,
+    Stream* stream) {
+  const int32_t rowsPerBlock = FLAGS_wave_reader_rows_per_tb;
+  // Counts the passing entries of each row and TB.
+  int64_t numMapRows = 0;
+  for (const auto& filtered : maps) {
+    numMapRows += filtered.numRows;
+  }
+  LevelBuffer keptSizes{
+      waveStream->deviceArena(),
+      numMapRows * static_cast<int64_t>(sizeof(int32_t))};
+  for (auto& filtered : maps) {
+    const int32_t numBlocks = bits::divRoundUp(filtered.numRows, rowsPerBlock);
+    filtered.totals = allocateTotals(numBlocks);
+    filtered.keptSizes = allocateElementRows(filtered.numRows, keptSizes);
+    GpuDecode filter;
+    setMapKeyFilter(*filtered.reader, filter, *stream);
+    filtered.filterKind = filter.filterKind;
+    filtered.filter = filter.filter;
+    for (auto block = 0; block < numBlocks; ++block) {
+      const int32_t begin = block * rowsPerBlock;
+      auto step = std::make_unique<GpuDecode>();
+      step->step = DecodeStep::kFilterMapKeys;
+      step->nthBlock = block;
+      step->filterKind = filtered.filterKind;
+      step->filter = filtered.filter;
+      auto& keys = step->data.filterMapKeys;
+      keys.offsets = filtered.map->offsets() + begin;
+      keys.sizes = filtered.map->sizes() + begin;
+      keys.keys = filtered.allKeys->values<char>();
+      keys.rows = filtered.rows;
+      keys.keptSizes = filtered.keptSizes + begin;
+      keys.total = filtered.totals + block;
+      keys.keyWidth =
+          static_cast<int32_t>(filtered.allKeys->type()->cppSizeInBytes());
+      keys.numRows = std::min(rowsPerBlock, filtered.numRows - begin);
+      programs_.programs.emplace_back();
+      programs_.programs.back().push_back(std::move(step));
+    }
+  }
+  if (!programs_.programs.empty()) {
+    launchNested(stream);
+    waveStream->setState(WaveStream::State::kWait);
+    stream->wait();
+    waveStream->setState(WaveStream::State::kHost);
+  }
+  programs_.clear();
+  // Writes the passing keys and the element rows of their values. The maps
+  // share the buffers for these.
+  std::vector<int32_t> numKeptInMap;
+  int64_t numKeptRows = 0;
+  int64_t vectorBytes = 0;
+  for (const auto& filtered : maps) {
+    const int32_t numBlocks = bits::divRoundUp(filtered.numRows, rowsPerBlock);
+    int32_t numKept = 0;
+    for (auto block = 0; block < numBlocks; ++block) {
+      VELOX_CHECK_GE(filtered.totals[block], 0);
+      numKept += filtered.totals[block];
+    }
+    VELOX_CHECK_LE(numKept, filtered.allKeys->size());
+    numKeptInMap.push_back(numKept);
+    numKeptRows += numKept;
+    for (auto* child : filtered.reader->children()) {
+      vectorBytes += nestedVectorBytes(*child, numKept);
+    }
+  }
+  LevelBuffer keptRows{
+      waveStream->deviceArena(),
+      numKeptRows * static_cast<int64_t>(sizeof(int32_t))};
+  LevelBuffer vectorSpace{waveStream->arena(), vectorBytes};
+  std::vector<NestedOp> values;
+  for (size_t i = 0; i < maps.size(); ++i) {
+    auto& filtered = maps[i];
+    const int32_t numKept = numKeptInMap[i];
+    const auto& children = filtered.reader->children();
+    std::vector<std::unique_ptr<WaveVector>> vectors;
+    for (auto* child : children) {
+      vectors.push_back(makeNestedVector(*child, numKept, vectorSpace));
+    }
+    auto* newRows = allocateElementRows(numKept, keptRows);
+    const int32_t numBlocks = bits::divRoundUp(filtered.numRows, rowsPerBlock);
+    int32_t base = 0;
+    for (auto block = 0; block < numBlocks; ++block) {
+      const int32_t begin = block * rowsPerBlock;
+      auto step = std::make_unique<GpuDecode>();
+      step->step = DecodeStep::kCompactMapKeys;
+      step->nthBlock = block;
+      step->filterKind = filtered.filterKind;
+      step->filter = filtered.filter;
+      auto& keys = step->data.filterMapKeys;
+      keys.offsets = filtered.map->offsets() + begin;
+      keys.sizes = filtered.map->sizes() + begin;
+      keys.keys = filtered.allKeys->values<char>();
+      keys.rows = filtered.rows;
+      keys.keptSizes = filtered.keptSizes + begin;
+      keys.keyWidth =
+          static_cast<int32_t>(filtered.allKeys->type()->cppSizeInBytes());
+      keys.newKeys = vectors[0]->values<char>();
+      keys.newRows = newRows;
+      keys.base = base;
+      keys.numRows = std::min(rowsPerBlock, filtered.numRows - begin);
+      base += filtered.totals[block];
+      programs_.programs.emplace_back();
+      programs_.programs.back().push_back(std::move(step));
+    }
+    VLOG(1) << "Map key filter keeps " << numKept << " of "
+            << filtered.allKeys->size() << " entries";
+    filtered.map->setChildren(std::move(vectors));
+    NestedOp value;
+    value.reader = children[1];
+    value.numRows = numKept;
+    value.elementRows = newRows;
+    value.vector = &filtered.map->childAt(1);
+    values.push_back(std::move(value));
+    filteredKeys_.push_back(std::move(filtered.allKeys));
+  }
+  if (!programs_.programs.empty()) {
+    launchNested(stream);
+  }
+  programs_.clear();
+  for (auto& value : values) {
+    addNestedOps(std::move(value), arrays);
+  }
+  flushFills(*stream);
+  if (!programs_.programs.empty()) {
+    launchNested(stream);
+  }
+}
+
+void ReadStream::setMapKeyFilter(
+    const ColumnReader& map,
+    GpuDecode& step,
+    Stream& stream) {
+  const auto* filter = mapKeyFilter(map);
+  VELOX_CHECK_NOT_NULL(filter);
+  const auto& keyType = map.children()[0]->requestedType();
+  VELOX_CHECK(
+      keyType->kind() == TypeKind::TINYINT ||
+          keyType->kind() == TypeKind::SMALLINT ||
+          keyType->kind() == TypeKind::INTEGER ||
+          keyType->kind() == TypeKind::BIGINT,
+      "Filters on map keys are not supported in the Wave reader: {}",
+      keyType->toString());
+  step.nullsAllowed = false;
+  switch (filter->kind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case common::FilterKind::kBigintRange:
+    case common::FilterKind::kNegatedBigintRange: {
+      const bool negated =
+          filter->kind() == common::FilterKind::kNegatedBigintRange;
+      step.filterKind = negated ? WaveFilterKind::kNegatedBigintRange
+                                : WaveFilterKind::kBigintRange;
+      step.filter._.int64Range[0] = negated
+          ? static_cast<const common::NegatedBigintRange*>(filter)->lower()
+          : static_cast<const common::BigintRange*>(filter)->lower();
+      step.filter._.int64Range[1] = negated
+          ? static_cast<const common::NegatedBigintRange*>(filter)->upper()
+          : static_cast<const common::BigintRange*>(filter)->upper();
+      break;
+    }
+    default: {
+      const auto layout = bigintSetLayout(*filter);
+      VELOX_CHECK(
+          layout.has_value(),
+          "Filter on map keys not supported in the Wave reader: {}",
+          filter->toString());
+      const auto words = bigintSetWords(*filter, *layout);
+      auto host = getSmallTransferArena().allocate<int64_t>(
+          std::max<size_t>(words.size(), 1));
+      std::memcpy(
+          host->as<int64_t>(), words.data(), words.size() * sizeof(int64_t));
+      auto device = waveStream->deviceArena().allocate<int64_t>(
+          std::max<size_t>(words.size(), 1));
+      stream.hostToDeviceAsync(
+          device->as<int64_t>(),
+          host->as<int64_t>(),
+          words.size() * sizeof(int64_t));
+      step.filterKind = layout->kind;
+      if (layout->kind == WaveFilterKind::kBigintBitmap ||
+          layout->kind == WaveFilterKind::kNegatedBigintBitmap) {
+        step.filter._.bitmap.min = layout->min;
+        step.filter._.bitmap.range = layout->range;
+        step.filter._.bitmap.bits =
+            reinterpret_cast<const uint64_t*>(device->as<int64_t>());
+      } else {
+        step.filter._.hashSet.size = static_cast<int32_t>(words.size());
+        step.filter._.hashSet.table = device->as<int64_t>();
+      }
+      nestedBuffers_.push_back(std::move(host));
+      nestedBuffers_.push_back(std::move(device));
+      break;
+    }
+  }
+}
+
+void ReadStream::fillMapStructs(Stream* stream) {
+  const int32_t numRows = static_cast<int32_t>(rows_.size());
+  const int32_t rowsPerBlock = FLAGS_wave_reader_rows_per_tb;
+  programs_.clear();
+  for (auto& op : ops_) {
+    const auto* fields = op.reader->mapStructFields();
+    if (fields == nullptr || numRows == 0) {
+      continue;
+    }
+    auto* map = op.waveVector;
+    auto& keys = map->childAt(0);
+    auto& values = map->childAt(1);
+    const bool hasElements = keys.size() > 0;
+    const auto valueKind = values.type()->kind();
+    const bool isRepeated =
+        valueKind == TypeKind::ARRAY || valueKind == TypeKind::MAP;
+    const int32_t valueWidth =
+        isRepeated ? 0 : static_cast<int32_t>(values.type()->cppSizeInBytes());
+    for (const auto& field : *fields) {
+      if (!field.reader->hasOperand() ||
+          !outputOperands.contains(field.reader->operandId())) {
+        continue;
+      }
+      auto* result = operandVector(
+          field.reader->operandId(), field.reader->requestedType());
+      if (!result->mayHaveNulls()) {
+        result->resize(result->size(), true);
+      }
+      mapStructOutputs_.insert(
+          outputOperands.ordinal(field.reader->operandId()));
+      if (isRepeated) {
+        std::vector<std::unique_ptr<WaveVector>> children;
+        children.reserve(values.numChildren());
+        for (auto i = 0; i < values.numChildren(); ++i) {
+          children.push_back(values.childAt(i).alias());
+        }
+        result->setChildren(std::move(children));
+      }
+      for (int32_t begin = 0; begin < numRows; begin += rowsPerBlock) {
+        auto step = std::make_unique<GpuDecode>();
+        step->step = DecodeStep::kMapToStruct;
+        step->nthBlock = begin / rowsPerBlock;
+        auto& mapToStruct = step->data.mapToStruct;
+        mapToStruct.numRows = std::min(rowsPerBlock, numRows - begin);
+        mapToStruct.mapOffsets = map->offsets() + begin;
+        mapToStruct.mapSizes = map->sizes() + begin;
+        mapToStruct.mapNulls =
+            map->mayHaveNulls() ? map->nulls() + begin : nullptr;
+        mapToStruct.keys = hasElements ? keys.values<char>() : nullptr;
+        mapToStruct.keyWidth =
+            static_cast<int32_t>(keys.type()->cppSizeInBytes());
+        mapToStruct.key = field.key;
+        mapToStruct.valueWidth = valueWidth;
+        mapToStruct.valueNulls =
+            hasElements && values.mayHaveNulls() ? values.nulls() : nullptr;
+        mapToStruct.resultNulls = result->nulls() + begin;
+        if (isRepeated) {
+          mapToStruct.valueOffsets = hasElements ? values.offsets() : nullptr;
+          mapToStruct.valueSizes = hasElements ? values.sizes() : nullptr;
+          mapToStruct.resultOffsets = result->offsets() + begin;
+          mapToStruct.resultSizes = result->sizes() + begin;
+        } else {
+          mapToStruct.values = hasElements ? values.values<char>() : nullptr;
+          mapToStruct.result = result->values<char>() + begin * valueWidth;
+        }
+        programs_.programs.emplace_back();
+        programs_.programs.back().push_back(std::move(step));
+      }
+    }
+  }
+  if (!programs_.programs.empty()) {
+    launchNested(stream);
+  }
+  programs_.clear();
+}
+
 void ReadStream::refreshNestedOperands(Stream& stream) {
   if (deviceOperands == nullptr) {
     return;
   }
   for (auto i = 0; i < output.size(); ++i) {
     auto* vector = output[i].get();
-    if (vector == nullptr ||
-        (vector->type()->kind() != TypeKind::ARRAY &&
-         vector->type()->kind() != TypeKind::MAP &&
-         vector->type()->kind() != TypeKind::ROW)) {
+    if (vector == nullptr) {
+      continue;
+    }
+    const auto kind = vector->type()->kind();
+    if (kind != TypeKind::ARRAY && kind != TypeKind::MAP &&
+        kind != TypeKind::ROW && !mapStructOutputs_.contains(i)) {
       continue;
     }
     auto& host = operands[firstOutputOperandIdx + i];

@@ -180,6 +180,24 @@ std::unique_ptr<WaveVector> WaveVector::createFromValue(
   return result;
 }
 
+// static
+bool WaveVector::canPadNulls(const Type& type) {
+  return type.isArray() || type.isMap() ||
+      (type.isPrimitiveType() && type.isFixedWidth());
+}
+
+std::unique_ptr<WaveVector> WaveVector::alias() const {
+  auto result = std::make_unique<WaveVector>(type_, *arena_, notNull_);
+  result->size_ = size_;
+  result->values_ = values_;
+  result->nulls_ = nulls_;
+  result->stringBuffers_ = stringBuffers_;
+  for (const auto& child : children_) {
+    result->children_.push_back(child->alias());
+  }
+  return result;
+}
+
 void WaveVector::toOperand(Operand* operand) const {
   toOperand(operand, nullptr, 0);
 }
