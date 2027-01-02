@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/experimental/wave/common/ResultStaging.h"
 
 DECLARE_int32(wave_random_fill);
 
@@ -267,7 +268,6 @@ TEST_F(GpuArenaTest, cachingAllocator) {
     GpuAllocator* const base_;
   };
 
-  constexpr size_t kSlab = 1 << 20;
   auto* const original = getDeviceAllocator(getDevice());
   CachingAllocator allocator(original);
   setDeviceAllocator(&allocator);
@@ -275,26 +275,77 @@ TEST_F(GpuArenaTest, cachingAllocator) {
   setDeviceAllocator(nullptr);
   EXPECT_EQ(getDeviceAllocator(getDevice()), original);
   {
-    // Without a caching allocator, 10 slabs would stay.
-    GpuArena arena(kSlab, &allocator, 10 * kSlab);
+    // Each buffer is an allocation of its own, the arena keeps nothing.
+    GpuArena arena(1 << 20, &allocator, 10 << 20);
+    EXPECT_EQ(allocator.allocated, 0);
     std::vector<WaveBufferPtr> buffers;
-    buffers.reserve(5);
-    for (auto i = 0; i < 4; ++i) {
-      buffers.push_back(arena.allocateBytes(kSlab));
+    size_t live = 0;
+    for (const size_t bytes : {0, 100, 40'000, 1 << 20, 3 << 20}) {
+      buffers.push_back(arena.allocateBytes(bytes));
+      ASSERT_NE(buffers.back()->as<char>(), nullptr);
+      EXPECT_EQ(buffers.back()->capacity(), bytes);
+      live += std::max<size_t>(bytes, 16);
+      EXPECT_LE(live, allocator.allocated);
+      EXPECT_LE(allocator.allocated, live + 8 * buffers.size());
+      EXPECT_EQ(arena.retainedSize(), allocator.allocated);
     }
-    buffers.push_back(arena.allocateBytes(3 * kSlab));
-    EXPECT_EQ(allocator.allocated, 7 * kSlab);
-    // The current slab, the large one, goes too since another has buffers.
+    EXPECT_TRUE(arena.slabs().empty());
+    EXPECT_EQ(arena.numAllocations(), 5);
+    EXPECT_EQ(arena.checkBuffers().numBuffers, 5);
+    const auto max = arena.retainedSize();
+    // A buffer that uses less than its capacity is freed whole.
+    buffers.back()->setSize(10);
     buffers.pop_back();
-    EXPECT_EQ(allocator.allocated, 4 * kSlab);
+    EXPECT_LE(allocator.allocated, live - (3 << 20) + 8 * buffers.size());
+    EXPECT_EQ(arena.retainedSize(), allocator.allocated);
+    EXPECT_EQ(arena.maxCapacity(), max);
     buffers.clear();
-    EXPECT_EQ(allocator.allocated, kSlab);
-    EXPECT_EQ(arena.retainedSize(), kSlab);
-    auto buffer = arena.allocateBytes(100);
-    EXPECT_NE(buffer, nullptr);
-    EXPECT_EQ(allocator.allocated, kSlab);
+    EXPECT_EQ(arena.retainedSize(), 0);
+    EXPECT_EQ(allocator.allocated, 0);
   }
   EXPECT_EQ(allocator.allocated, 0);
+}
+
+// The host buffer of launch parameters is larger than asked for. Only the bytes
+// asked for go to the device buffer, which may have no room for more.
+TEST_F(GpuArenaTest, launchParamsTransfer) {
+  class ExactAllocator : public GpuAllocator {
+   public:
+    void* allocate(size_t bytes) override {
+      return getDeviceAllocator(getDevice())->allocate(bytes);
+    }
+
+    void free(void* ptr, size_t bytes) override {
+      getDeviceAllocator(getDevice())->free(ptr, bytes);
+    }
+
+    bool isDevice() const override {
+      return true;
+    }
+
+    bool isCaching() const override {
+      return true;
+    }
+  };
+
+  constexpr int32_t kBytes = 1'640;
+  constexpr int32_t kAfter = 1'000;
+  ExactAllocator allocator;
+  GpuArena arena(1 << 20, &allocator);
+  LaunchParams params(arena);
+  auto [host, device] = params.setup(kBytes);
+  memset(host, 1, params.host->size());
+  // The device buffer is replaced by one with memory of another use after it.
+  auto memory = arena.allocate<char>(kBytes + kAfter);
+  Stream stream;
+  stream.memset(memory->as<char>(), 2, kBytes + kAfter);
+  params.device = WaveBufferView<WaveBufferPtr>::create(
+      memory->as<uint8_t>(), kBytes, memory);
+  params.transfer(stream);
+  std::string result(kBytes + kAfter, 0);
+  stream.deviceToHostAsync(result.data(), memory->as<char>(), kBytes + kAfter);
+  stream.wait();
+  EXPECT_TRUE(result == std::string(kBytes, 1) + std::string(kAfter, 2));
 }
 
 TEST_F(GpuArenaTest, views) {

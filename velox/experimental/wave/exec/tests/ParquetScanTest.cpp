@@ -37,6 +37,7 @@
 #include "velox/experimental/wave/dwio/parquet/ParquetSplitReader.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
+#include "velox/experimental/wave/exec/tests/utils/DeviceAllocationCounter.h"
 #include "velox/experimental/wave/exec/tests/utils/FileFormat.h"
 #include "velox/experimental/wave/exec/tests/utils/ReadRecorder.h"
 
@@ -1554,6 +1555,53 @@ TEST_F(ParquetScanTest, typeDiffersFromFile) {
           .split(wave::test::copySplit(split))
           .copyResults(pool_.get()),
       "Reading a column as a type other than its type in the file is not supported in the Wave reader: i BIGINT, file type INTEGER");
+}
+
+// The element rows and the elements of all arrays of one level of nesting are
+// allocated together, so a scan of more columns does not take more device
+// allocations. Some columns have no elements.
+TEST_F(ParquetScanTest, nestedAllocations) {
+  auto countAllocations = [&](int32_t numColumns) {
+    // The elements of 30 pairs of columns take more than one buffer.
+    constexpr int32_t kNumRows = 5'000;
+    std::vector<std::string> names;
+    std::vector<VectorPtr> columns;
+    for (auto i = 0; i < numColumns; ++i) {
+      auto structs = makeRowVector(
+          {"x", "s"},
+          {makeFlatVector<int64_t>(
+               kNumRows * 3,
+               [&](auto j) { return j * i; },
+               [&](auto j) { return j % 7 == i % 7; }),
+           makeFlatVector<std::string>(kNumRows * 3, [&](auto j) {
+             return fmt::format("string {} {}", i, j % 50);
+           })});
+      std::vector<vector_size_t> offsets(kNumRows);
+      for (auto j = 0; j < kNumRows; ++j) {
+        offsets[j] = i % 5 == 1 ? 0 : 3 * j;
+      }
+      names.push_back(fmt::format("structs{}", i));
+      columns.push_back(makeArrayVector(offsets, structs));
+      names.push_back(fmt::format("bools{}", i));
+      columns.push_back(
+          makeArrayVector<bool>(
+              kNumRows,
+              [&](auto j) { return (j + i) % 4; },
+              [&](auto j) { return j % 3 == 0; },
+              [&](auto j) { return j % 11 == i % 11; }));
+    }
+    const auto data = makeRowVector(names, columns);
+    const auto split = writeFile({data}, {}, 1);
+    const wave::test::DeviceAllocationCounter counter;
+    AssertQueryBuilder(
+        PlanBuilder(pool_.get()).tableScan(asRowType(data->type())).planNode())
+        .split(split)
+        .assertResults(data);
+    return counter.numAllocations();
+  };
+  const auto few = countAllocations(2);
+  EXPECT_LT(0, few);
+  EXPECT_LE(countAllocations(30), few + 10);
 }
 
 } // namespace

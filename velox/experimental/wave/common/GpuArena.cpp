@@ -278,10 +278,11 @@ GpuArena::GpuArena(
     GpuAllocator* allocator,
     uint64_t standbyCapacity)
     : singleArenaCapacity_(singleArenaCapacity),
-      // Memory freed to a caching allocator is fast to get again, and others
-      // can use it meanwhile.
-      standbyCapacity_(allocator->isCaching() ? 0 : standbyCapacity),
+      standbyCapacity_(standbyCapacity),
       allocator_(allocator) {
+  if (allocator_->isCaching()) {
+    return;
+  }
   auto arena = std::make_shared<GpuSlab>(
       allocator_->allocate(singleArenaCapacity),
       singleArenaCapacity,
@@ -319,7 +320,33 @@ WaveBufferPtr GpuArena::getBuffer(void* ptr, size_t capacity, size_t size) {
   return result;
 }
 
+namespace {
+
+// The size of the allocation for a buffer of 'bytes' from a caching allocator.
+uint64_t singleBufferBytes(uint64_t bytes) {
+  if (FLAGS_wave_buffer_end_guard) {
+    bytes += sizeof(int64_t);
+  }
+  return bits::roundUp(std::max<uint64_t>(bytes, 16), sizeof(int64_t));
+}
+
+} // namespace
+
+WaveBufferPtr GpuArena::allocateSingle(uint64_t bytes) {
+  const auto allocationBytes = singleBufferBytes(bytes);
+  auto* ptr = allocator_->allocate(allocationBytes);
+  std::lock_guard<std::mutex> l(mutex_);
+  totalAllocated_ += allocationBytes;
+  ++numAllocations_;
+  capacity_ += allocationBytes;
+  maxCapacity_ = std::max(maxCapacity_, capacity_);
+  return getBuffer(ptr, bytes, allocationBytes);
+}
+
 WaveBufferPtr GpuArena::allocateBytes(uint64_t bytes) {
+  if (allocator_->isCaching()) {
+    return allocateSingle(bytes);
+  }
   auto roundedBytes = GpuSlab::roundBytes(bytes);
   std::lock_guard<std::mutex> l(mutex_);
   totalAllocated_ += roundedBytes;
@@ -370,6 +397,14 @@ void GpuArena::free(Buffer* buffer) {
         FLAGS_wave_random_fill + 0xdd,
         allocator_->isDevice());
   }
+  if (allocator_->isCaching()) {
+    const auto allocationBytes = singleBufferBytes(buffer->capacity_);
+    allocator_->free(buffer->ptr_, allocationBytes);
+    std::lock_guard<std::mutex> l(mutex_);
+    capacity_ -= allocationBytes;
+    recycleBuffer(buffer);
+    return;
+  }
   std::lock_guard<std::mutex> l(mutex_);
   VELOX_CHECK(!arenas_.empty());
 
@@ -384,18 +419,15 @@ void GpuArena::free(Buffer* buffer) {
         iter->first + iter->second->byteSize(), addressU64 + buffer->size_);
   }
   iter->second->free(buffer->ptr_, buffer->size_);
-  if (iter->second->empty() && iter->second == currentArena_ &&
-      allocator_->isCaching() && arenas_.size() > 1) {
-    // Keeps a slab that is in use as the current one instead.
-    const auto other =
-        iter == arenas_.begin() ? std::next(iter) : arenas_.begin();
-    currentArena_ = other->second;
-  }
   if (iter->second->empty() && iter->second != currentArena_ &&
       capacity_ - iter->second->byteSize() >= standbyCapacity_) {
     capacity_ -= iter->second->byteSize();
     arenas_.erase(iter);
   }
+  recycleBuffer(buffer);
+}
+
+void GpuArena::recycleBuffer(Buffer* buffer) {
   buffer->ptr_ = firstFreeBuffer_;
   buffer->size_ = 0;
   buffer->capacity_ = 0;

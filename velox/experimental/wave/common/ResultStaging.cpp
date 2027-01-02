@@ -104,9 +104,9 @@ void LaunchParams::transfer(Stream& stream) {
   if (device) {
     if (arena.isDevice()) {
       stream.hostToDeviceAsync(
-          device->as<char>(), host->as<char>(), host->size());
+          device->as<char>(), host->as<char>(), host->capacity());
     } else {
-      stream.prefetch(getDevice(), device->as<char>(), device->size());
+      stream.prefetch(getDevice(), device->as<char>(), device->capacity());
     }
   }
 }
