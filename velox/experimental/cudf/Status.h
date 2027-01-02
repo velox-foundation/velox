@@ -15,6 +15,15 @@
  */
 #pragma once
 
+#include <cstdint>
+
 namespace facebook::velox::cudf_velox {
-enum class Status { kSuccess, kDivisionByZero, kOverflow, kInvalidState };
+
+enum class Status : int8_t {
+  kSuccess = 0,
+  kDivisionByZero = 1,
+  kOverflow = 2,
+  kInvalidState = 3
+};
+
 } // namespace facebook::velox::cudf_velox

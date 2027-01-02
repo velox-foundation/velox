@@ -24,7 +24,7 @@
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/NullMask.h"
 #include "velox/experimental/cudf/jit/Fragments.h"
-#include "velox/experimental/cudf/jit/Symbols.h"
+#include "velox/experimental/cudf/jit/Mangling.h"
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/Memory.h"

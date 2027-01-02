@@ -16,7 +16,7 @@
 #pragma once
 
 #include "velox/experimental/cudf/expression/DecimalExpressionKernelsGpu.h"
-#include "velox/experimental/cudf/jit/Symbols.h"
+#include "velox/experimental/cudf/jit/Mangling.h"
 #include "velox/experimental/cudf/jit/UdfAdapters.cuh"
 
 #include <cudf/detail/operators/checked_arithmetic.cuh>
