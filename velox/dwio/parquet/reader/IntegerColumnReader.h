@@ -17,6 +17,7 @@
 #pragma once
 
 #include "velox/dwio/common/SelectiveIntegerColumnReader.h"
+#include "velox/dwio/common/StoredValueFilter.h"
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
 #include "velox/dwio/parquet/reader/ParquetData.h"
 #include "velox/dwio/parquet/reader/ParquetTypeWithId.h"
@@ -36,7 +37,32 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
             requestedType,
             params,
             scanSpec,
-            std::move(fileType)) {}
+            std::move(fileType)),
+        needsStoredValueFilter_(
+            !isUnsigned() &&
+            dwio::common::storedValueTranslation(
+                *fileType_->type(),
+                *requestedType_) ==
+                dwio::common::StoredValueTranslation::kNeeded) {}
+
+  void filterRowGroups(
+      uint64_t rowGroupSize,
+      const dwio::common::StatsContext& context,
+      dwio::common::FormatData::FilterRowGroupsResult& result) const override {
+    // The statistics are on the stored values. Unsigned integers are read as
+    // the stored values, see getUnsignedIntValues().
+    formatData_->as<ParquetData>().filterRowGroups(
+        *scanSpec_,
+        rowGroupSize,
+        context,
+        result,
+        isUnsigned() ? nullptr : requestedType_.get());
+  }
+
+  void resetFilterCaches() override {
+    SelectiveIntegerColumnReader::resetFilterCaches();
+    storedValueFilter_.reset();
+  }
 
   bool hasBulkPath() const override {
     if (formatData_->as<ParquetData>().isDeltaBinaryPacked()) {
@@ -72,10 +98,7 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
 
   void getValues(const RowSet& rows, VectorPtr* result) override {
     auto& fileType = static_cast<const ParquetTypeWithId&>(*fileType_);
-    const auto& logicalType = fileType.logicalType_;
-    if (logicalType &&
-        logicalType->getType() == thrift::LogicalType::Type::INTEGER &&
-        !*logicalType->INTEGER()->isSigned()) {
+    if (isUnsigned()) {
       getUnsignedIntValues(rows, requestedType_, result);
     } else {
       getIntValues(rows, requestedType_, result);
@@ -95,7 +118,13 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
         offset,
         rows,
         nullptr);
-    readCommon<IntegerColumnReader, true>(rows);
+    const auto* filter = scanSpec_->filter();
+    if (filter != nullptr && needsStoredValueFilter_) {
+      // The decoder applies the filter to the stored values, before
+      // getValues() rescales them to the requested type.
+      filter = storedValueFilter(*filter);
+    }
+    readCommon<IntegerColumnReader, true>(rows, filter);
     readOffset_ += rows.back() + 1;
   }
 
@@ -105,6 +134,33 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
   }
 
  private:
+  bool isUnsigned() const {
+    const auto& logicalType =
+        static_cast<const ParquetTypeWithId&>(*fileType_).logicalType_;
+    return logicalType &&
+        logicalType->getType() == thrift::LogicalType::Type::INTEGER &&
+        !*logicalType->INTEGER()->isSigned();
+  }
+
+  // Returns the translation of 'filter', the filter of the scan spec, to the
+  // stored values. Translates once until resetFilterCaches(), which is called
+  // when the filter of the scan spec changes.
+  const common::Filter* storedValueFilter(const common::Filter& filter) {
+    if (storedValueFilter_ == nullptr) {
+      storedValueFilter_ = dwio::common::toStoredValueFilter(
+          filter, *fileType_->type(), *requestedType_);
+      if (storedValueFilter_ == nullptr) {
+        VELOX_UNSUPPORTED(
+            "Filter {} on Parquet column '{}' of type {} read as {} is not supported",
+            filter.toString(),
+            static_cast<const ParquetTypeWithId&>(*fileType_).name_,
+            fileType_->type()->toString(),
+            requestedType_->toString());
+      }
+    }
+    return storedValueFilter_.get();
+  }
+
   // Rescales integer or decimal values to match the requested decimal type.
   // For INT->Decimal, fileScale is 0; for Decimal->Decimal, fileScale comes
   // from the file's decimal type.
@@ -164,6 +220,11 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
       }
     }
   }
+  // True if the requested type reads the stored values as wider numbers, see
+  // dwio::common::storedValueTranslation(). False for unsigned integers:
+  // getUnsignedIntValues() does not rescale them.
+  const bool needsStoredValueFilter_;
+  std::unique_ptr<common::Filter> storedValueFilter_;
 };
 
 } // namespace facebook::velox::parquet

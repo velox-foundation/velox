@@ -2533,6 +2533,50 @@ TEST_F(ParquetTableScanTest, structSkipNulls) {
       .assertResults("SELECT id, s FROM tmp WHERE id >= 200 AND s IS NULL");
 }
 
+// A remaining filter that is an OR of comparisons on different columns becomes
+// metadata filters, which the row group statistics test. A filter on an INT32
+// column read as DECIMAL(12, 2) has its constants in the table scale and is
+// compared with statistics on the stored values.
+TEST_F(ParquetTableScanTest, decimalScaleWideningMetadataFilter) {
+  const std::vector<std::string> names = {"id", "c"};
+  const auto data = makeRowVector(
+      names,
+      {makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeFlatVector<int32_t>({-100, 0, 50, 100})});
+  dwio::common::WriterOptions writerOptions;
+  writerOptions.flushPolicyFactory = []() {
+    return std::make_unique<DefaultFlushPolicy>(
+        /*rowsInRowGroup=*/2, DefaultFlushPolicy::kDefaultBytesInRowGroup);
+  };
+  const auto filePath = TempFilePath::create();
+  writeToParquetFile(filePath->getPath(), {data}, std::move(writerOptions), {});
+
+  const auto tableType = ROW(names, {BIGINT(), DECIMAL(12, 2)});
+  core::PlanNodeId scanId;
+  const auto plan = PlanBuilder(pool())
+                        .tableScan(
+                            tableType,
+                            /*subfieldFilters=*/{},
+                            "c >= cast(50.00 as decimal(12, 2)) or id = 0",
+                            tableType)
+                        .capturePlanNodeId(scanId)
+                        .planNode();
+  const auto task =
+      AssertQueryBuilder(plan)
+          .split(makeSplit(filePath->getPath()))
+          .assertResults(makeRowVector(
+              names,
+              {makeFlatVector<int64_t>({3, 4}),
+               makeFlatVector<int64_t>({5'000, 10'000}, DECIMAL(12, 2))}));
+  // The row group with c in [-1.00, 0.00] is skipped by its statistics.
+  EXPECT_EQ(
+      toPlanStats(task->taskStats())
+          .at(scanId)
+          .customStats.at("skippedStrides")
+          .sum,
+      1);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   folly::Init init{&argc, &argv, false};

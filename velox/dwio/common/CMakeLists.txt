@@ -62,6 +62,7 @@ velox_add_library(
   SelectiveStructColumnReader.cpp
   Statistics.cpp
   StatisticsBuilder.cpp
+  StoredValueFilter.cpp
   Throttler.cpp
   TypeUtils.cpp
   TypeWithId.cpp
@@ -128,6 +129,7 @@ velox_add_library(
   SelectiveStructColumnReader.h
   Statistics.h
   StatisticsBuilder.h
+  StoredValueFilter.h
   StreamIdentifier.h
   StreamUtil.h
   Throttler.h
