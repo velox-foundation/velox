@@ -87,6 +87,14 @@ target_link_libraries(
   velox_vector_test_lib
 )
 
+add_executable(velox_sparksql_benchmarks_round RoundBenchmark.cpp)
+target_link_libraries(
+  velox_sparksql_benchmarks_round
+  velox_functions_spark
+  velox_benchmark_builder
+  velox_vector_test_lib
+)
+
 add_executable(velox_sparksql_benchmarks_encode EncodeBenchmark.cpp)
 target_link_libraries(
   velox_sparksql_benchmarks_encode

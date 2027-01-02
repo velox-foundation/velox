@@ -179,6 +179,73 @@ TEST_F(CudfSparkExpressionSelectionTest, isNullDialectRegistration) {
   }
 }
 
+TEST_F(CudfSparkExpressionSelectionTest, roundDialectRegistration) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalPrefix = config.functionNamePrefix;
+  SCOPE_EXIT {
+    config.functionNamePrefix = originalPrefix;
+  };
+  for (const std::string prefix : {"", "test_"}) {
+    config.functionNamePrefix = prefix;
+    auto checkSignatures = [&](bool prestoRegistered) {
+      for (const auto& type : std::vector<TypePtr>{
+               REAL(),
+               DOUBLE(),
+               TINYINT(),
+               SMALLINT(),
+               INTEGER(),
+               BIGINT(),
+               DECIMAL(18, 2),
+               DECIMAL(38, 2)}) {
+        for (const bool withScale : {false, true}) {
+          SCOPED_TRACE(
+              fmt::format(
+                  "prefix {}, type {}, with scale {}, Presto {}",
+                  prefix,
+                  type->toString(),
+                  withScale,
+                  prestoRegistered));
+          std::vector<core::TypedExprPtr> inputs{
+              std::make_shared<core::FieldAccessTypedExpr>(type, "value")};
+          if (withScale) {
+            inputs.push_back(
+                std::make_shared<core::ConstantTypedExpr>(
+                    INTEGER(), Variant{int32_t{-1}}));
+          }
+          auto expression = std::make_shared<core::CallTypedExpr>(
+              type, std::move(inputs), prefix + "round");
+          const bool expected =
+              !type->isReal() && (!type->isDouble() || prestoRegistered);
+          EXPECT_EQ(
+              FunctionExpression::canEvaluate(
+                  expression, queryCtx_->queryConfig()),
+              expected);
+          EXPECT_EQ(
+              canExprRunOnGpu(expression, queryCtx_.get(), pool_.get()),
+              expected);
+          if (!expected) {
+            EXPECT_EQ(
+                createCudfFunction(
+                    prefix + "round",
+                    expression,
+                    pool_.get(),
+                    queryCtx_->queryConfig()),
+                nullptr);
+          }
+        }
+      }
+    };
+
+    unregisterFunctions();
+    registerBuiltinFunctions(prefix);
+    checkSignatures(false);
+    registerSparkFunctions(prefix);
+    checkSignatures(false);
+    registerPrestoFunctions(prefix);
+    checkSignatures(true);
+  }
+}
+
 // Spark trims spaces only, and its split takes a regular expression, so the
 // builtin and Spark registrations must not include the cuDF Presto versions.
 TEST_F(CudfSparkExpressionSelectionTest, sparkTrimAndSplitStayOnCpu) {
