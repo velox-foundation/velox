@@ -487,9 +487,11 @@ void WaveStream::releaseTransfer(const OperandSet& operands) {
 
 std::unique_ptr<Executable> WaveStream::recycleExecutable(
     Program* program,
-    int32_t numRows) {
+    int32_t /*numRows*/,
+    int32_t loadIdx) {
   for (auto i = 0; i < executables_.size(); ++i) {
-    if (executables_[i]->programShared.get() == program) {
+    if (executables_[i]->programShared.get() == program &&
+        executables_[i]->loadIdx == loadIdx) {
       auto result = std::move(executables_[i]);
       result->stream = nullptr;
       executables_.erase(executables_.begin() + i);

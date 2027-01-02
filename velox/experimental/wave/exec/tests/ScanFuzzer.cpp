@@ -16,6 +16,8 @@
 
 #include "velox/experimental/wave/exec/tests/ScanFuzzer.h"
 
+#include <folly/ScopeGuard.h>
+
 namespace facebook::velox::wave::test {
 
 std::string_view distributionName(Distribution distribution) {
@@ -91,11 +93,12 @@ void ScanFuzzer::runFuzz() {
             << std::endl;
   std::cout << fmt::format(
                    "{} fuzzer GPU: {} scans launched {} kernels, {} scans "
-                   "launched none",
+                   "launched none, {} scans loaded columns after a filter",
                    formatName(),
                    numScans_,
                    numKernelLaunches_,
-                   numScansWithoutLaunches_)
+                   numScansWithoutLaunches_,
+                   numScansWithLoads_)
             << std::endl;
   EXPECT_GT(numKernelLaunches_, 0) << "The scans did not run on the GPU";
   printFormatStats();
@@ -577,7 +580,43 @@ FileSpec ScanFuzzer::randomFile() {
   file.useCache = coin(0.5);
   file.maxCoalesceDistance = pick<int32_t>({0, 100, 5'000, 512 << 10});
   file.loadQuantum = pick<int32_t>({1'000, 50'000, 8 << 20});
+  addLaterFilters(file);
   return file;
+}
+
+void ScanFuzzer::addLaterFilters(FileSpec& file) {
+  std::vector<std::string> columns;
+  std::vector<std::string> projected;
+  for (const auto& column : file.columns) {
+    if (column.type->kind() != TypeKind::BIGINT || column.type->isDecimal()) {
+      continue;
+    }
+    columns.push_back(column.name);
+    if (std::find(
+            file.projection.begin(), file.projection.end(), column.name) !=
+        file.projection.end()) {
+      projected.push_back(column.name);
+    }
+  }
+  file.minLoadCost = pick<int32_t>({1, 8, 1'000});
+  auto add = [&](const std::string& column) {
+    const auto divisor = randomInt(2, 5);
+    file.laterFilters.push_back(
+        fmt::format(
+            "{} % {} {} {}",
+            column,
+            divisor,
+            coin(0.5) ? "=" : "<>",
+            randomInt(0, divisor - 1)));
+    file.filters.push_back(file.laterFilters.back());
+  };
+  if (columns.empty() || coin(0.3)) {
+    return;
+  }
+  add(pick(columns));
+  while (!projected.empty() && file.laterFilters.size() < 3 && coin(0.5)) {
+    add(pick(projected));
+  }
 }
 
 bool ScanFuzzer::hasStructNullFilter(
@@ -643,7 +682,9 @@ std::string ScanFuzzer::literal(const ColumnSpec& column, int32_t row) {
   if (column.type->isReal()) {
     return fmt::format("CAST({} AS REAL)", column.doubles[row]);
   }
-  return fmt::format("{}", column.doubles[row]);
+  // DuckDB reads a plain literal as a decimal, which can round to another
+  // double.
+  return fmt::format("CAST('{}' AS DOUBLE)", column.doubles[row]);
 }
 
 common::FilterPtr ScanFuzzer::makeRange(
@@ -1162,6 +1203,12 @@ std::string ScanFuzzer::describe(const FileSpec& file) const {
       fmt::join(file.projection, ", "),
       file.filters.empty() ? "" : " WHERE ",
       fmt::join(file.filters, " AND "));
+  if (!file.laterFilters.empty()) {
+    out += fmt::format(
+        "  after the scan: {}, minimum load cost {}\n",
+        fmt::join(file.laterFilters, ", "),
+        file.minLoadCost);
+  }
   if (!file.wholeStructs.empty()) {
     out += fmt::format(
         "  whole structs: {}\n", fmt::join(file.wholeStructs, ", "));
@@ -1274,6 +1321,7 @@ std::string ScanFuzzer::runIteration(int64_t seed) {
   }
   FLAGS_wave_max_reader_batch_rows = file.batchRows;
   FLAGS_wave_reader_rows_per_tb = file.rowsPerTb;
+  FLAGS_wave_min_load_cost = file.minLoadCost;
 
   std::vector<TypePtr> scanTypes;
   std::vector<Projection> projections;
@@ -1304,12 +1352,17 @@ std::string ScanFuzzer::runIteration(int64_t seed) {
   for (const auto& [name, filter] : file.scanFilters) {
     pushdown.subfieldFiltersMap[common::Subfield(name)] = filter;
   }
+  if (!file.laterFilters.empty()) {
+    pushdown.remainingFilter = file.laterFilters[0];
+  }
   core::PlanNodePtr plan;
   try {
-    plan = PlanBuilder(pool_.get())
-               .tableScanWithPushDown(scanOutputType, pushdown, dataType)
-               .project(exprs)
-               .planNode();
+    PlanBuilder builder(pool_.get());
+    builder.tableScanWithPushDown(scanOutputType, pushdown, dataType);
+    for (auto i = 1; i < file.laterFilters.size(); ++i) {
+      builder.filter(file.laterFilters[i]);
+    }
+    plan = builder.project(exprs).planNode();
   } catch (const std::exception& e) {
     ++numPlanErrors_;
     return failure(seed, "plan error", e, description);
@@ -1320,6 +1373,11 @@ std::string ScanFuzzer::runIteration(int64_t seed) {
       file.filters.empty() ? "" : " WHERE ",
       fmt::join(file.filters, " AND "));
   RowVectorPtr actual;
+  bool hasLoads = false;
+  wave::setLoadObserver(
+      [&](const auto& loads) { hasLoads = loads.size() > 1; });
+  auto clearObserver =
+      folly::makeGuard([]() { wave::setLoadObserver(nullptr); });
   const auto numLaunchesBefore = wave::CompiledModule::numLaunches();
   try {
     AssertQueryBuilder builder(plan);
@@ -1348,6 +1406,7 @@ std::string ScanFuzzer::runIteration(int64_t seed) {
   ++numScans_;
   numKernelLaunches_ += numLaunches;
   numScansWithoutLaunches_ += numLaunches == 0;
+  numScansWithLoads_ += hasLoads;
   MaterializedRowMultiset expected;
   try {
     expected = duckDbQueryRunner_.execute(sql, outputType);

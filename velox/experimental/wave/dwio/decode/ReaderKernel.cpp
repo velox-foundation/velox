@@ -87,6 +87,8 @@ const char* stepName(DecodeStep step) {
       return "kNested";
     case DecodeStep::kExpandLengths:
       return "kExpandLengths";
+    case DecodeStep::kGatherRows:
+      return "kGatherRows";
     case DecodeStep::kStructNullFilter:
       return "kStructNullFilter";
     case DecodeStep::kStructNulls:
@@ -430,6 +432,7 @@ DecodeSignature decodeSignature(const GpuDecode& op) {
       break;
     case DecodeStep::kNested:
     case DecodeStep::kExpandLengths:
+    case DecodeStep::kGatherRows:
     case DecodeStep::kSparseBool:
     case DecodeStep::kRleTotalLength:
     case DecodeStep::kMakeScatterIndices:
@@ -787,6 +790,8 @@ std::string DecodeSignature::call(int32_t blockSize) const {
           nullMode == NullMode::kSparseNonNull ? "true" : "false");
     case DecodeStep::kExpandLengths:
       return fmt::format("detail::expandLengths<{}>(&op);", blockSize);
+    case DecodeStep::kGatherRows:
+      return fmt::format("detail::gatherRows<{}>(&op);", blockSize);
     case DecodeStep::kMainlyConstant:
       return fmt::format(
           "detail::decodeMainlyConstant<{}, {}>(op.data.mainlyConstant);",

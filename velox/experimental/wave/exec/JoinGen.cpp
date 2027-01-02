@@ -112,16 +112,17 @@ void makeInitJoinRow(
         i,
         state.operandValue(op));
   }
-  for (auto i = 0; i < numNullFlags; i += 32) {
-    out << fmt::format("   row->nulls{} = 0;\n", i / 32);
-  }
   OpVector allColumns;
   if (nullableKeys) {
     allColumns = keys;
   }
   allColumns.insert(allColumns.end(), dependent.begin(), dependent.end());
-  out << fmt::format(
-      "  row->nulls0 = {};\n", initRowNullFlags(state, 0, keys.size(), keys));
+  for (auto i = 0; i < numNullFlags; i += 32) {
+    out << fmt::format(
+        "  row->nulls{} = {};\n",
+        i / 32,
+        initRowNullFlags(state, i, std::min(i + 32, numNullFlags), allColumns));
+  }
   out << "}\n";
 }
 
@@ -471,21 +472,19 @@ void makeCopyRow(CompileState& state, const JoinExpand& expand) {
     auto* op = expand.dependent[i];
     const auto [field, nullFlag] = buildRowField(
         expand.tableChannels[i], expand.numKeys, expand.nullableKeys);
-    if (nullFlag != -1) {
-      out << fmt::format(
-          "   setNull(operands, {}, blockBase, (row->nulls{} & {}) == 0);\n",
-          state.ordinal(*op),
-          nullFlag / 32,
-          (1 << (nullFlag & 31)));
-    } else if (isLeft) {
-      out << fmt::format(
-          "   setNull(operands, {}, blockBase, false);\n", state.ordinal(*op));
-    }
+    // This sets the row to not null.
     out << fmt::format(
         "  flatOperand<{}>(operands, {}, blockBase) = row->{};\n",
         cudaTypeName(*op->type),
         state.ordinal(*op),
         field);
+    if (nullFlag != -1) {
+      out << fmt::format(
+          "   setNull(operands, {}, blockBase, (row->nulls{} & {}) == 0);\n",
+          state.ordinal(*op),
+          nullFlag / 32,
+          (1U << (nullFlag & 31)));
+    }
   }
   out << "}";
 }
@@ -549,14 +548,14 @@ void JoinExpand::generateMain(CompileState& state, int32_t syncLabel) {
   out << "  laneStatus = threadIdx.x < shared->numRows ? ErrorCode::kOk : ErrorCode::kInactive;\n";
   state.generateWrap(wrapInfo_, nthWrap, indices);
   out << "  laneStatus = threadIdx.x < shared->numRows ? ErrorCode::kOk : ErrorCode::kInactive;\n"
-      << "  if (laneStatus != ErrorCode::kOk) {goto skip" << syncLabel
+      << "  if (laneStatus != ErrorCode::kOk) {goto joinSkip" << syncLabel
       << "; }\n";
 
   auto tpl = fmt::format("HashRow{}, {}", id, state.ordinal(*hits));
   out << "  joinRow<" << tpl << ">(laneStatus, shared, ";
   makeCopyRow(state, *this);
   out << ");\n";
-  out << "  skip" << syncLabel << ": ;\n";
+  out << "  joinSkip" << syncLabel << ": ;\n";
 }
 
 std::string JoinExpand::preContinueCode(CompileState& state) {

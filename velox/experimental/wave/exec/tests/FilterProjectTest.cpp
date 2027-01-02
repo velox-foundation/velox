@@ -896,6 +896,51 @@ TEST_F(FilterProjectTest, pinnedOutputDeepNesting) {
   testLevels(8);
 }
 
+// Two filters in one kernel. The second composes its rows with those of the
+// first also if no column is first used between them, and a value computed
+// before the filters is read after them.
+TEST_F(FilterProjectTest, consecutiveFilters) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(1'000, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(1'000, [](auto row) { return row * 3; }),
+      makeBigintArrays(1'000),
+  });
+  assertSameAsCpu(
+      PlanBuilder()
+          .values({data})
+          .filter("c0 % 3 = 1")
+          .filter("c1 % 5 <> 2")
+          .project({"c0", "c1"})
+          .planNode());
+  assertSameAsCpu(
+      PlanBuilder()
+          .values({data})
+          .project({"c0", "c1", "cardinality(c2) as computed"})
+          .filter("c0 % 3 = 1")
+          .filter("c1 % 5 <> 2")
+          .project({"computed + c1"})
+          .planNode());
+}
+
+// The first filter drops no rows, so that 'c0' and the value computed after it
+// get the same selection from the second filter. The third filter applies to
+// it only once.
+TEST_F(FilterProjectTest, filterPassesAllRows) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(3'000, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(3'000, [](auto row) { return row * 3; }),
+  });
+  assertSameAsCpu(
+      PlanBuilder()
+          .values({data})
+          .filter("c0 >= 0")
+          .project({"c0", "c1 + 1 as computed"})
+          .filter("computed % 5 <> 2")
+          .filter("c0 % 3 = 1")
+          .project({"c0", "computed"})
+          .planNode());
+}
+
 // Functions registered with type variables, on nested types.
 TEST_F(FilterProjectTest, typeVariableRegistrations) {
   const int32_t size = 1'000;
