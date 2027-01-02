@@ -12,6 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Fragment inventory for the cuDF integration, compiled and embedded by jit/.
+set(
+  velox_cudf_lto_fragments
+  casts
+  jit/Casts.cu
+  temporal
+  jit/Temporal.cu
+  rounding
+  jit/Rounding.cu
+)
+add_subdirectory(jit)
 add_subdirectory(connectors)
 add_subdirectory(exec)
 add_subdirectory(expression)

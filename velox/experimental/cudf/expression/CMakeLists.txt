@@ -49,6 +49,7 @@ target_link_libraries(
   PUBLIC cudf::cudf
   PRIVATE
     arrow
+    velox_cudf_lto
     velox_common_base
     velox_cudf_expression_registry
     velox_cudf_vector
