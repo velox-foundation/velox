@@ -16,12 +16,15 @@
 #include "velox/dwio/nimble/encodings/PrefixEncoding.h"
 #include <fmt/core.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include "folly/Conv.h"
 #include "velox/buffer/Buffer.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
+#include "velox/dwio/nimble/encodings/common/PrefixEncodingLayout.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 
@@ -113,6 +116,151 @@ TEST_F(PrefixEncodingTest, materialize) {
       EXPECT_EQ(decoded[i], testCase.values[i]) << "Mismatch at index " << i;
     }
   }
+}
+
+TEST_F(PrefixEncodingTest, corruptMetadata) {
+  for (const bool useVarint : {false, true}) {
+    SCOPED_TRACE(useVarint);
+    Encoding::Options options;
+    options.useVarintRowCount = useVarint;
+    std::string data(EncodingPrefix::serializedSize(1, useVarint), '\0');
+    auto* position = data.data();
+    EncodingPrefix::serialize(
+        EncodingType::Prefix, DataType::String, 1, useVarint, position);
+    const auto create = [&] {
+      return EncodingFactory().create(
+          *pool_, data, createStringBufferFactory(), options);
+    };
+    const auto append = [&](uint32_t value) {
+      const auto offset = data.size();
+      data.resize(offset + sizeof(uint32_t));
+      auto* output = data.data() + offset;
+      encoding::writeUint32(value, output);
+    };
+    const auto prefixSize = data.size();
+    for (size_t bytes = 0; bytes < sizeof(uint32_t); ++bytes) {
+      data.resize(prefixSize + bytes);
+      NIMBLE_ASSERT_FILE_THROW(create(), "Truncated prefix restart interval");
+    }
+    data.resize(prefixSize);
+    append(0);
+    NIMBLE_ASSERT_FILE_THROW(
+        create(), "Prefix restart interval must be positive");
+    data.resize(prefixSize);
+    append(1);
+    for (size_t bytes = 0; bytes < sizeof(uint32_t); ++bytes) {
+      data.resize(prefixSize + sizeof(uint32_t) + bytes);
+      NIMBLE_ASSERT_FILE_THROW(create(), "Truncated prefix restart offsets");
+    }
+  }
+}
+
+TEST_F(PrefixEncodingTest, corruptEntries) {
+  for (const bool useVarint : {false, true}) {
+    for (const bool skip : {false, true}) {
+      SCOPED_TRACE(fmt::format("varint={}, skip={}", useVarint, skip));
+      Encoding::Options options;
+      options.useVarintRowCount = useVarint;
+      std::string data(EncodingPrefix::serializedSize(1, useVarint), '\0');
+      auto* position = data.data();
+      EncodingPrefix::serialize(
+          EncodingType::Prefix, DataType::String, 1, useVarint, position);
+      const auto append = [&](uint32_t value) {
+        const auto offset = data.size();
+        data.resize(offset + sizeof(uint32_t));
+        auto* output = data.data() + offset;
+        encoding::writeUint32(value, output);
+      };
+      append(16);
+      append(0);
+      const auto dataStart = data.size();
+      const auto decode = [&] {
+        auto encoding = EncodingFactory().create(
+            *pool_, data, createStringBufferFactory(), options);
+        std::string_view value;
+        if (skip) {
+          encoding->skip(1);
+        } else {
+          encoding->materialize(1, &value);
+        }
+      };
+      for (size_t bytes = 0; bytes < 2 * sizeof(uint32_t); ++bytes) {
+        data.resize(dataStart + bytes, '\0');
+        NIMBLE_ASSERT_FILE_THROW(decode(), "Truncated prefix entry header");
+      }
+      data.resize(dataStart);
+      append(0);
+      append(1);
+      NIMBLE_ASSERT_FILE_THROW(
+          decode(), "Prefix suffix runs past the encoded data");
+      data.resize(dataStart);
+      append(1);
+      append(0);
+      NIMBLE_ASSERT_FILE_THROW(decode(), "Invalid shared prefix length");
+    }
+  }
+  std::string entry(2 * sizeof(uint32_t) + 1, '\0');
+  auto* output = entry.data();
+  encoding::writeUint32(std::numeric_limits<uint32_t>::max(), output);
+  encoding::writeUint32(1, output);
+  const char* position = entry.data();
+  NIMBLE_ASSERT_FILE_THROW(
+      detail::PrefixEncodingLayout::readEntry(
+          position,
+          entry.data() + entry.size(),
+          std::numeric_limits<uint32_t>::max()),
+      "Prefix entry length exceeds uint32 range");
+  EXPECT_EQ(position, entry.data());
+}
+
+TEST_F(PrefixEncodingTest, restartOffsets) {
+  Buffer buffer{*pool_};
+  const std::vector<std::string_view> values(17, "a");
+  const auto encoded = EncodingFactory::encode<std::string_view>(
+      createSelectionPolicy(), values, buffer);
+  std::string data{encoded};
+  const auto restartOffset =
+      EncodingPrefix::kFixedPrefixSize + 2 * sizeof(uint32_t);
+  const auto setOffset = [&](uint32_t value) {
+    auto* output = data.data() + restartOffset;
+    encoding::writeUint32(value, output);
+  };
+  for (const auto offset :
+       {uint32_t(data.size()), std::numeric_limits<uint32_t>::max()}) {
+    setOffset(offset);
+    auto encoding =
+        EncodingFactory().create(*pool_, data, createStringBufferFactory());
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->skip(16), "Prefix restart offset runs past the encoded data");
+  }
+  setOffset(
+      data.size() - EncodingPrefix::kFixedPrefixSize - 3 * sizeof(uint32_t));
+  auto encoding =
+      EncodingFactory().create(*pool_, data, createStringBufferFactory());
+  encoding->skip(16);
+  std::string_view value;
+  NIMBLE_ASSERT_FILE_THROW(
+      encoding->materialize(1, &value), "Truncated prefix entry header");
+}
+
+TEST_F(PrefixEncodingTest, largeRestartInterval) {
+  std::string data(
+      EncodingPrefix::kFixedPrefixSize + 6 * sizeof(uint32_t), '\0');
+  auto* position = data.data();
+  EncodingPrefix::serialize(
+      EncodingType::Prefix, DataType::String, 2, false, position);
+  encoding::writeUint32(std::numeric_limits<uint32_t>::max(), position);
+  encoding::writeUint32(0, position);
+  encoding::writeUint32(0, position);
+  encoding::writeUint32(0, position);
+  encoding::writeUint32(0, position);
+  encoding::writeUint32(0, position);
+  auto encoding =
+      EncodingFactory().create(*pool_, data, createStringBufferFactory());
+  std::string_view values[2];
+  encoding->materialize(2, values);
+  EXPECT_TRUE(values[0].empty());
+  EXPECT_TRUE(values[1].empty());
 }
 
 TEST_F(PrefixEncodingTest, resetReusesMultipleStringBufferPages) {

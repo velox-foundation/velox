@@ -15,8 +15,8 @@
  */
 #include "velox/dwio/nimble/encodings/PrefixEncoding.h"
 
-#include "velox/common/base/BitUtil.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/common/PrefixEncodingLayout.h"
 
 namespace facebook::nimble {
 
@@ -26,43 +26,21 @@ PrefixEncoding::PrefixEncoding(
     std::function<void*(uint32_t)> stringBufferFactory,
     const Encoding::Options& options)
     : TypedEncoding<std::string_view, std::string_view>{pool, data, options},
-      restartInterval_{readRestartInterval(data, dataOffset())},
-      numRestarts_{computeNumRestarts(rowCount_, restartInterval_)},
-      restartOffsets_{restartOffsets(data, dataOffset())},
-      dataStart_{dataStart(data, dataOffset(), numRestarts_)},
+      restartInterval_{detail::PrefixEncodingLayout::readRestartInterval(
+          data,
+          dataOffset())},
+      numRestarts_{detail::PrefixEncodingLayout::numRestarts(
+          rowCount_,
+          restartInterval_)},
+      restartOffsets_{data.data() + dataOffset() + sizeof(uint32_t)},
+      dataStart_{detail::PrefixEncodingLayout::dataStart(
+          data,
+          dataOffset(),
+          numRestarts_)},
+      dataEnd_{data.data() + data.size()},
       decodedValue_{pool_},
       stringPages_{pool_, std::move(stringBufferFactory), kStringPageSize} {
   reset();
-}
-
-// static
-uint32_t PrefixEncoding::readRestartInterval(
-    std::string_view data,
-    uint32_t startOffset) {
-  const auto* pos = data.data() + startOffset;
-  return encoding::readUint32(pos);
-}
-
-// static
-uint32_t PrefixEncoding::computeNumRestarts(
-    uint32_t rowCount,
-    uint32_t restartInterval) {
-  return velox::bits::divRoundUp(rowCount, restartInterval);
-}
-
-// static
-const char* PrefixEncoding::restartOffsets(
-    std::string_view data,
-    uint32_t startOffset) {
-  return data.data() + startOffset + 4;
-}
-
-// static
-const char* PrefixEncoding::dataStart(
-    std::string_view data,
-    uint32_t startOffset,
-    uint32_t numRestarts) {
-  return data.data() + startOffset + 4 + (numRestarts * sizeof(uint32_t));
 }
 
 void PrefixEncoding::reset() {
@@ -74,7 +52,7 @@ void PrefixEncoding::reset() {
 }
 
 void PrefixEncoding::skip(uint32_t rowCount) {
-  NIMBLE_CHECK_LE(currentRow_ + rowCount, rowCount_, "Invalid skip row count");
+  NIMBLE_CHECK_LE(rowCount, rowCount_ - currentRow_, "Invalid skip row count");
 
   if (rowCount == 0) {
     return;
@@ -101,17 +79,14 @@ void PrefixEncoding::skip(uint32_t rowCount) {
 }
 
 std::string_view PrefixEncoding::decodeEntry() {
-  // Decode shared prefix length
-  const uint32_t sharedPrefixLen = encoding::readUint32(currentPos_);
-  // Decode suffix length
-  const uint32_t suffixLen = encoding::readUint32(currentPos_);
+  const auto entry = detail::PrefixEncodingLayout::readEntry(
+      currentPos_, dataEnd_, previousValue_.size());
+  const auto sharedPrefixLen = entry.sharedPrefixLength;
+  const auto fullLen = sharedPrefixLen + entry.suffix.size();
 
   // If decodeEntry() decoded the previous value, the shared prefix is already
   // at the beginning of decodedValue_, and we just need to resize and append
   // the suffix. If decodeToStringBuffer() did, the prefix is in a string page.
-  const uint32_t fullLen = sharedPrefixLen + suffixLen;
-  NIMBLE_CHECK_LE(
-      sharedPrefixLen, previousValue_.size(), "Invalid shared prefix length");
   const bool prefixInPlace = previousValue_.data() == decodedValue_.data();
   decodedValue_.resize(fullLen);
   if (!prefixInPlace && sharedPrefixLen > 0) {
@@ -119,9 +94,11 @@ std::string_view PrefixEncoding::decodeEntry() {
   }
 
   // Copy suffix
-  if (suffixLen > 0) {
-    std::memcpy(decodedValue_.data() + sharedPrefixLen, currentPos_, suffixLen);
-    currentPos_ += suffixLen;
+  if (!entry.suffix.empty()) {
+    std::memcpy(
+        decodedValue_.data() + sharedPrefixLen,
+        entry.suffix.data(),
+        entry.suffix.size());
   }
   ++currentRow_;
   previousValue_ = std::string_view(decodedValue_.data(), fullLen);
@@ -129,32 +106,30 @@ std::string_view PrefixEncoding::decodeEntry() {
 }
 
 std::string_view PrefixEncoding::decodeToStringBuffer() {
-  const uint32_t sharedPrefixLen = encoding::readUint32(currentPos_);
-  const uint32_t suffixLen = encoding::readUint32(currentPos_);
-  NIMBLE_CHECK_LE(
-      sharedPrefixLen, previousValue_.size(), "Invalid shared prefix length");
+  const auto entry = detail::PrefixEncodingLayout::readEntry(
+      currentPos_, dataEnd_, previousValue_.size());
+  const auto sharedPrefixLen = entry.sharedPrefixLength;
 
   // Decode straight into the page, so that the copy never loads bytes that it
   // has just stored: loading them waits for the stores to complete.
   const std::string_view previous = previousValue_;
-  const char* const suffix = currentPos_;
-  const size_t fullLen = size_t{sharedPrefixLen} + suffixLen;
+  const size_t fullLen = sharedPrefixLen + entry.suffix.size();
   previousValue_ = stringPages_.write(fullLen, [&](char* output) {
     if (sharedPrefixLen > 0) {
       std::memcpy(output, previous.data(), sharedPrefixLen);
     }
-    if (suffixLen > 0) {
-      std::memcpy(output + sharedPrefixLen, suffix, suffixLen);
+    if (!entry.suffix.empty()) {
+      std::memcpy(
+          output + sharedPrefixLen, entry.suffix.data(), entry.suffix.size());
     }
     return fullLen;
   });
-  currentPos_ += suffixLen;
   ++currentRow_;
   return previousValue_;
 }
 
 void PrefixEncoding::materialize(uint32_t rowCount, void* buffer) {
-  NIMBLE_CHECK_LE(currentRow_ + rowCount, rowCount_, "Invalid row count");
+  NIMBLE_CHECK_LE(rowCount, rowCount_ - currentRow_, "Invalid row count");
 
   auto* output = static_cast<std::string_view*>(buffer);
   for (uint32_t i = 0; i < rowCount; ++i) {
@@ -164,8 +139,8 @@ void PrefixEncoding::materialize(uint32_t rowCount, void* buffer) {
 
 uint32_t PrefixEncoding::restartOffset(uint32_t restartIndex) const {
   NIMBLE_CHECK_LT(restartIndex, numRestarts_, "Restart index out of bounds");
-  const char* offsetPos = restartOffsets_ + (restartIndex * sizeof(uint32_t));
-  return encoding::readUint32(offsetPos);
+  return detail::PrefixEncodingLayout::restartOffset(
+      restartOffsets_, restartIndex, dataStart_, dataEnd_);
 }
 
 void PrefixEncoding::seekToRestartPoint(uint32_t restartIndex) {
@@ -203,7 +178,8 @@ std::string_view PrefixEncoding::encode(
 
   // Get restart interval from config, or use default
   const uint32_t restartInterval = PrefixEncoding::restartInterval(selection);
-  const auto numRestarts = computeNumRestarts(values.size(), restartInterval);
+  const auto numRestarts =
+      detail::PrefixEncodingLayout::numRestarts(values.size(), restartInterval);
   Vector<uint32_t> restartOffsets{&buffer.getMemoryPool()};
   restartOffsets.reserve(numRestarts);
   Vector<char> encodedData{&buffer.getMemoryPool()};

@@ -29,6 +29,7 @@
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "velox/dwio/nimble/encodings/common/PrefixEncodingLayout.h"
 
 namespace facebook::nimble::index {
 
@@ -338,23 +339,14 @@ std::string_view PrefixKeyEncoding::decodeEntryAt(
     const char* end,
     uint32_t& row,
     KeyScratch& scratch) {
-  const uint32_t sharedPrefixLen = encoding::readUint32(position);
-  const uint32_t suffixLen = encoding::readUint32(position);
-  NIMBLE_CHECK_FILE_LE(
-      sharedPrefixLen,
-      scratch.size(),
-      "Prefix-compressed key shares more bytes than its predecessor holds");
-  // Bounding the suffix against the remaining bytes keeps a corrupt length
-  // from reading past the encoded data, and keeps the sum below from wrapping.
-  NIMBLE_CHECK_FILE_LE(
-      suffixLen,
-      static_cast<uint64_t>(end - position),
-      "Prefix-compressed key suffix runs past the encoded data");
-  const uint32_t fullLen = sharedPrefixLen + suffixLen;
+  const auto entry =
+      detail::PrefixEncodingLayout::readEntry(position, end, scratch.size());
+  const auto sharedPrefixLen = entry.sharedPrefixLength;
+  const uint32_t fullLen = sharedPrefixLen + entry.suffix.size();
   char* data = scratch.resize(fullLen, sharedPrefixLen);
-  if (suffixLen > 0) {
-    std::memcpy(data + sharedPrefixLen, position, suffixLen);
-    position += suffixLen;
+  if (!entry.suffix.empty()) {
+    std::memcpy(
+        data + sharedPrefixLen, entry.suffix.data(), entry.suffix.size());
   }
   ++row;
   return std::string_view{data, fullLen};
@@ -366,20 +358,24 @@ PrefixKeyEncoding::PrefixKeyEncoding(
     uint32_t dataOffset,
     const KeyComparator* comparator)
     : rowCount_{rowCount},
-      restartInterval_{[&] {
-        const auto* pos = encodedData.data() + dataOffset;
-        return encoding::readUint32(pos);
-      }()},
-      numRestarts_{velox::bits::divRoundUp(rowCount_, restartInterval_)},
+      restartInterval_{detail::PrefixEncodingLayout::readRestartInterval(
+          encodedData,
+          dataOffset)},
+      numRestarts_{detail::PrefixEncodingLayout::numRestarts(
+          rowCount_,
+          restartInterval_)},
       restartOffsets_{encodedData.data() + dataOffset + sizeof(uint32_t)},
-      dataStart_{restartOffsets_ + numRestarts_ * sizeof(uint32_t)},
+      dataStart_{detail::PrefixEncodingLayout::dataStart(
+          encodedData,
+          dataOffset,
+          numRestarts_)},
       dataEnd_{encodedData.data() + encodedData.size()},
       comparator_{comparator} {}
 
 uint32_t PrefixKeyEncoding::restartOffset(uint32_t restartIndex) const {
   NIMBLE_CHECK_LT(restartIndex, numRestarts_, "Restart index out of bounds");
-  const char* offsetPos = restartOffsets_ + (restartIndex * sizeof(uint32_t));
-  return encoding::readUint32(offsetPos);
+  return detail::PrefixEncodingLayout::restartOffset(
+      restartOffsets_, restartIndex, dataStart_, dataEnd_);
 }
 
 std::optional<uint32_t> PrefixKeyEncoding::seek(
@@ -434,6 +430,9 @@ std::optional<uint32_t> PrefixKeyEncoding::seekWithOrder(
     std::string_view targetValue,
     bool inclusive,
     KeyOrder keyOrder) const {
+  if (rowCount_ == 0) {
+    return std::nullopt;
+  }
   auto& scratch = scanScratch();
   const auto restart = seekRestart(targetValue, keyOrder, scratch);
   const char* pos = restartPosition(restart);
@@ -463,6 +462,9 @@ template <typename KeyOrder>
 RowRange PrefixKeyEncoding::seekWithOrder(
     std::string_view targetValue,
     KeyOrder keyOrder) const {
+  if (rowCount_ == 0) {
+    return RowRange{};
+  }
   auto& scratch = scanScratch();
   const auto restart = seekRestart(targetValue, keyOrder, scratch);
   const char* pos = restartPosition(restart);

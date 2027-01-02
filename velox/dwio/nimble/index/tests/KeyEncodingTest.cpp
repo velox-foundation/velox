@@ -26,7 +26,9 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/NimbleException.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/index/KeyEncoding.h"
 
@@ -178,6 +180,83 @@ class KeyEncodingTest : public ::testing::TestWithParam<EncodingType> {
   std::string encodedData_;
   std::vector<velox::BufferPtr> stringBuffers_;
 };
+
+TEST_P(KeyEncodingTest, corruptPrefixData) {
+  if (GetParam() != EncodingType::Prefix) {
+    GTEST_SKIP();
+  }
+  const auto [storage, values] = generateSortedKeys(17);
+  createKeyEncoding(values);
+  const auto original = encodedData_;
+  constexpr auto dataOffset = EncodingPrefix::kFixedPrefixSize;
+  const auto create = [&] {
+    return std::make_unique<PrefixKeyEncoding>(
+        encodedData_, values.size(), dataOffset, nullptr);
+  };
+  const auto setUint32 = [&](size_t offset, uint32_t value) {
+    auto* position = encodedData_.data() + offset;
+    encoding::writeUint32(value, position);
+  };
+  for (size_t bytes = 0; bytes < sizeof(uint32_t); ++bytes) {
+    encodedData_.resize(dataOffset + bytes);
+    NIMBLE_ASSERT_FILE_THROW(create(), "Truncated prefix restart interval");
+  }
+  encodedData_ = original;
+  setUint32(dataOffset, 0);
+  NIMBLE_ASSERT_FILE_THROW(
+      create(), "Prefix restart interval must be positive");
+  encodedData_ = original;
+  encodedData_.resize(dataOffset + 2 * sizeof(uint32_t));
+  NIMBLE_ASSERT_FILE_THROW(create(), "Truncated prefix restart offsets");
+
+  for (const auto offset :
+       {uint32_t(original.size()), std::numeric_limits<uint32_t>::max()}) {
+    encodedData_ = original;
+    setUint32(dataOffset + sizeof(uint32_t), offset);
+    auto encoding = create();
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->get(0), "Prefix restart offset runs past the encoded data");
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(0, 1),
+        "Prefix restart offset runs past the encoded data");
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->cursor(0),
+        "Prefix restart offset runs past the encoded data");
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->seek("key_000", true),
+        "Prefix restart offset runs past the encoded data");
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->seek("key_000"),
+        "Prefix restart offset runs past the encoded data");
+  }
+
+  constexpr auto entriesOffset = dataOffset + 3 * sizeof(uint32_t);
+  for (size_t bytes = 0; bytes < 2 * sizeof(uint32_t); ++bytes) {
+    encodedData_ = original.substr(0, entriesOffset + bytes);
+    auto encoding = create();
+    NIMBLE_ASSERT_FILE_THROW(encoding->get(0), "Truncated prefix entry header");
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(0, 1), "Truncated prefix entry header");
+    auto cursor = encoding->cursor(0);
+    NIMBLE_ASSERT_FILE_THROW(cursor->next(), "Truncated prefix entry header");
+  }
+  encodedData_ = original.substr(0, entriesOffset + 2 * sizeof(uint32_t));
+  setUint32(entriesOffset + sizeof(uint32_t), 1);
+  auto encoding = create();
+  NIMBLE_ASSERT_FILE_THROW(
+      encoding->get(0), "Prefix suffix runs past the encoded data");
+  setUint32(entriesOffset, 1);
+  setUint32(entriesOffset + sizeof(uint32_t), 0);
+  encoding = create();
+  NIMBLE_ASSERT_FILE_THROW(encoding->get(0), "Invalid shared prefix length");
+
+  encodedData_ = original.substr(0, dataOffset + sizeof(uint32_t));
+  PrefixKeyEncoding empty(encodedData_, 0, dataOffset, nullptr);
+  EXPECT_FALSE(empty.seek("key", true).has_value());
+  EXPECT_FALSE(empty.seek("key", false).has_value());
+  EXPECT_TRUE(empty.seek("key").empty());
+  EXPECT_TRUE(empty.materialize(0, 0).empty());
+}
 
 // ---------------------------------------------------------------------------
 // seek() tests

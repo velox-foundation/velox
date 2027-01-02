@@ -114,22 +114,6 @@ class PrefixEncoding final
   std::string debugString(int offset) const final;
 
  private:
-  // Static helper methods for initializing const members.
-  // startOffset is where encoding-specific data begins (after the base prefix).
-  static uint32_t readRestartInterval(
-      std::string_view data,
-      uint32_t startOffset);
-  static const char* restartOffsets(
-      std::string_view data,
-      uint32_t startOffset);
-  static const char*
-  dataStart(std::string_view data, uint32_t startOffset, uint32_t numRestarts);
-
-  // Computes numRestarts from rowCount and restartInterval
-  static uint32_t computeNumRestarts(
-      uint32_t rowCount,
-      uint32_t restartInterval);
-
   // While encoding, extracts the restart interval from the encoding selection
   // config. Returns the configured value or kDefaultRestartInterval if not set.
   //
@@ -170,6 +154,7 @@ class PrefixEncoding final
   const char* const restartOffsets_;
   // Offset to start of data section
   const char* const dataStart_;
+  const char* const dataEnd_;
 
   // Current read position in the data
   const char* currentPos_{nullptr};

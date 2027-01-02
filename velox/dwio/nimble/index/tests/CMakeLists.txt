@@ -45,6 +45,7 @@ add_executable(
   IndexLookupTest.cpp
   ClusterIndexTest.cpp
   KeyChunkDecoderTest.cpp
+  KeyEncodingTest.cpp
   KeyComparatorTest.cpp
   ClusterIndexTestBase.cpp
   VectorIndexTest.cpp

@@ -65,6 +65,8 @@ add_library(
   common/EncodingFactory.cpp
   common/EncodingLayout.cpp
   common/EncodingPrefix.cpp
+  common/PrefixEncodingLayout.cpp
+  common/PrefixEncodingLayout.h
   common/EncodingUtils.cpp
   common/EncodingTypeDispatch.h
   selection/EncodingSelectionPolicy.cpp
