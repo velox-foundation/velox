@@ -643,7 +643,8 @@ cudf::io::source_info makeSourceInfo(const CudfHiveConnectorSplit& split) {
 
 bool CudfSplitReader::ignoreMissingFiles() const {
   const HiveConfig hiveConfig(cudfHiveConfig_->config());
-  return hiveConfig.ignoreMissingFiles(connectorQueryCtx_->sessionProperties());
+  return split_->ignoreMissingFiles.value_or(
+      hiveConfig.ignoreMissingFiles(connectorQueryCtx_->sessionProperties()));
 }
 
 void CudfSplitReader::markSplitEmpty() {

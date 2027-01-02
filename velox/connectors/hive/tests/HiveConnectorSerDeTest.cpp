@@ -120,6 +120,7 @@ class HiveConnectorSerDeTest : public exec::test::HiveConnectorTestBase {
       ASSERT_FALSE(clone->properties.has_value());
     }
     ASSERT_EQ(split.columnMappingMode, clone->columnMappingMode);
+    ASSERT_EQ(split.ignoreMissingFiles, clone->ignoreMissingFiles);
   }
 };
 
@@ -346,7 +347,8 @@ TEST_F(HiveConnectorSerDeTest, hiveConnectorSplit) {
       properties,
       rowIdProperties,
       std::nullopt,
-      dwio::common::ColumnMappingMode::kName);
+      dwio::common::ColumnMappingMode::kName,
+      false);
   ASSERT_EQ(split1.cacheable, cacheable);
   testSerde(split1);
 

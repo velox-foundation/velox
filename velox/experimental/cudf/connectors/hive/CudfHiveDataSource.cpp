@@ -781,6 +781,10 @@ void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
     if (hiveSplit->properties.has_value()) {
       cudfHiveSplitBuilder.fileProperties(hiveSplit->properties.value());
     }
+    if (hiveSplit->ignoreMissingFiles.has_value()) {
+      cudfHiveSplitBuilder.ignoreMissingFiles(
+          hiveSplit->ignoreMissingFiles.value());
+    }
     split_ = cudfHiveSplitBuilder.build();
   }
 

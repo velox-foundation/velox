@@ -57,6 +57,10 @@ struct CudfHiveConnectorSplit
   /// fileSize() reads either place.
   std::optional<FileProperties> properties;
 
+  /// Optional split-level override for ignoring missing files. When not set,
+  /// the connector session property decides.
+  const std::optional<bool> ignoreMissingFiles;
+
   CudfHiveConnectorSplit(
       const std::string& connectorId,
       const std::string& _filePath,
@@ -67,7 +71,8 @@ struct CudfHiveConnectorSplit
       const std::unordered_map<std::string, std::string>& _infoColumns = {},
       const std::unordered_map<std::string, std::optional<std::string>>&
           _partitionKeys = {},
-      std::optional<FileProperties> _properties = std::nullopt);
+      std::optional<FileProperties> _properties = std::nullopt,
+      std::optional<bool> _ignoreMissingFiles = std::nullopt);
 
   std::string toString() const override;
   std::string getFileName() const;
@@ -142,6 +147,11 @@ class CudfHiveConnectorSplitBuilder {
     return *this;
   }
 
+  CudfHiveConnectorSplitBuilder& ignoreMissingFiles(bool ignoreMissingFiles) {
+    ignoreMissingFiles_ = ignoreMissingFiles;
+    return *this;
+  }
+
   std::shared_ptr<CudfHiveConnectorSplit> build() const {
     return std::make_shared<CudfHiveConnectorSplit>(
         connectorId_,
@@ -152,7 +162,8 @@ class CudfHiveConnectorSplitBuilder {
         splitWeight_,
         infoColumns_,
         partitionKeys_,
-        fileProperties_);
+        fileProperties_,
+        ignoreMissingFiles_);
   }
 
  private:
@@ -167,6 +178,7 @@ class CudfHiveConnectorSplitBuilder {
   std::unordered_map<std::string, std::optional<std::string>> partitionKeys_ =
       {};
   std::optional<FileProperties> fileProperties_;
+  std::optional<bool> ignoreMissingFiles_;
 };
 
 } // namespace facebook::velox::cudf_velox::connector::hive

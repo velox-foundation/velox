@@ -89,7 +89,8 @@ CudfHiveConnectorSplit::CudfHiveConnectorSplit(
     const std::unordered_map<std::string, std::string>& _infoColumns,
     const std::unordered_map<std::string, std::optional<std::string>>&
         _partitionKeys,
-    std::optional<FileProperties> _properties)
+    std::optional<FileProperties> _properties,
+    std::optional<bool> _ignoreMissingFiles)
     : facebook::velox::connector::ConnectorSplit(connectorId, _splitWeight),
       filePath(stripFilePrefix(_filePath)),
       fileFormat(_fileFormat),
@@ -98,7 +99,8 @@ CudfHiveConnectorSplit::CudfHiveConnectorSplit(
       cudfSourceInfo(std::make_unique<cudf::io::source_info>(filePath)),
       infoColumns(_infoColumns),
       partitionKeys(_partitionKeys),
-      properties(std::move(_properties)) {}
+      properties(std::move(_properties)),
+      ignoreMissingFiles(_ignoreMissingFiles) {}
 
 // static
 std::shared_ptr<CudfHiveConnectorSplit> CudfHiveConnectorSplit::create(
@@ -132,6 +134,13 @@ std::shared_ptr<CudfHiveConnectorSplit> CudfHiveConnectorSplit::create(
     properties = FileProperties::create(propertiesObj);
   }
 
+  std::optional<bool> ignoreMissingFiles;
+  const auto& ignoreMissingFilesObj =
+      obj.getDefault("ignoreMissingFiles", nullptr);
+  if (ignoreMissingFilesObj != nullptr) {
+    ignoreMissingFiles = ignoreMissingFilesObj.asBool();
+  }
+
   return std::make_shared<CudfHiveConnectorSplit>(
       connectorId,
       filePath,
@@ -141,7 +150,8 @@ std::shared_ptr<CudfHiveConnectorSplit> CudfHiveConnectorSplit::create(
       splitWeight,
       infoColumns,
       partitionKeys,
-      std::move(properties));
+      std::move(properties),
+      ignoreMissingFiles);
 }
 
 folly::dynamic CudfHiveConnectorSplit::serialize() const {
@@ -168,6 +178,10 @@ folly::dynamic CudfHiveConnectorSplit::serialize() const {
 
   if (properties.has_value()) {
     obj["properties"] = properties->serialize();
+  }
+
+  if (ignoreMissingFiles.has_value()) {
+    obj["ignoreMissingFiles"] = *ignoreMissingFiles;
   }
 
   return obj;

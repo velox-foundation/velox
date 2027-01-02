@@ -76,7 +76,8 @@ struct HiveConnectorSplit : public connector::FileConnectorSplit {
       const std::optional<HiveBucketConversion>& _bucketConversion =
           std::nullopt,
       std::optional<dwio::common::ColumnMappingMode> _columnMappingMode =
-          std::nullopt)
+          std::nullopt,
+      std::optional<bool> _ignoreMissingFiles = std::nullopt)
       : connector::FileConnectorSplit(
             connectorId,
             _filePath,
@@ -87,7 +88,8 @@ struct HiveConnectorSplit : public connector::FileConnectorSplit {
             cacheable,
             std::move(_properties),
             _partitionKeys,
-            _columnMappingMode),
+            _columnMappingMode,
+            _ignoreMissingFiles),
         infoColumns(_infoColumns),
         serdeParameters(_serdeParameters),
         tableBucketNumber(_tableBucketNumber),
@@ -205,6 +207,11 @@ class HiveConnectorSplitBuilder {
     return *this;
   }
 
+  HiveConnectorSplitBuilder& ignoreMissingFiles(bool ignoreMissingFiles) {
+    ignoreMissingFiles_ = ignoreMissingFiles;
+    return *this;
+  }
+
   HiveConnectorSplitBuilder& batchSizeHint(int32_t hint) {
     batchSizeHint_ = hint;
     return *this;
@@ -239,7 +246,8 @@ class HiveConnectorSplitBuilder {
         fileProperties_,
         rowIdProperties_,
         bucketConversion_,
-        columnMappingMode_);
+        columnMappingMode_,
+        ignoreMissingFiles_);
     split->batchSizeHint = batchSizeHint_;
     split->physicalFilePath = physicalFilePath_;
     split->splitRowRange = splitRowRange_;
@@ -266,6 +274,7 @@ class HiveConnectorSplitBuilder {
   std::optional<FileProperties> fileProperties_;
   std::optional<RowIdProperties> rowIdProperties_ = std::nullopt;
   std::optional<dwio::common::ColumnMappingMode> columnMappingMode_;
+  std::optional<bool> ignoreMissingFiles_;
   int32_t batchSizeHint_{0};
 };
 

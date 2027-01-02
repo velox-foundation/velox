@@ -2281,19 +2281,30 @@ TEST_F(TableScanTest, splitOffsetAndLength) {
 }
 
 TEST_F(TableScanTest, fileNotFound) {
-  auto assertMissingFile = [&](bool ignoreMissingFiles) {
-    auto split = makeHiveConnectorSplit("/path/to/nowhere.orc");
+  auto assertMissingFile = [&](bool ignoreMissingFiles,
+                               std::optional<bool> splitIgnoreMissingFiles) {
+    exec::test::HiveConnectorSplitBuilder builder("/path/to/nowhere.orc");
+    if (splitIgnoreMissingFiles.has_value()) {
+      builder.ignoreMissingFiles(*splitIgnoreMissingFiles);
+    }
     AssertQueryBuilder(tableScanNode())
         .connectorSessionProperty(
             kHiveConnectorId,
             connector::hive::HiveConfig::kIgnoreMissingFilesSession,
             std::to_string(ignoreMissingFiles))
-        .split(split)
+        .split(builder.build())
         .assertEmptyResults();
   };
-  assertMissingFile(true);
+  assertMissingFile(true, std::nullopt);
   VELOX_ASSERT_RUNTIME_THROW_CODE(
-      assertMissingFile(false),
+      assertMissingFile(false, std::nullopt),
+      error_code::kFileNotFound,
+      "No such file or directory");
+
+  // The split setting takes precedence over the session property.
+  assertMissingFile(false, true);
+  VELOX_ASSERT_RUNTIME_THROW_CODE(
+      assertMissingFile(true, false),
       error_code::kFileNotFound,
       "No such file or directory");
 }

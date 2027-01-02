@@ -263,8 +263,8 @@ void FileSplitReader::createReader(
     fileSize_ = fileHandleCachePtr->file->size();
   } catch (const VeloxRuntimeError& e) {
     if (e.errorCode() == error_code::kFileNotFound &&
-        fileConfig_->ignoreMissingFiles(
-            connectorQueryCtx_->sessionProperties())) {
+        fileSplit_->ignoreMissingFiles.value_or(fileConfig_->ignoreMissingFiles(
+            connectorQueryCtx_->sessionProperties()))) {
       emptySplit_ = true;
       return;
     }

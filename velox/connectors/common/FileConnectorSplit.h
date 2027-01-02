@@ -59,6 +59,10 @@ struct FileConnectorSplit : public ConnectorSplit {
   /// set, the connector session property decides the mode.
   const std::optional<dwio::common::ColumnMappingMode> columnMappingMode;
 
+  /// Optional split-level override for ignoring missing files. When not set,
+  /// the connector session property decides.
+  const std::optional<bool> ignoreMissingFiles;
+
   FileConnectorSplit(
       const std::string& connectorId,
       const std::string& _filePath,
@@ -71,7 +75,8 @@ struct FileConnectorSplit : public ConnectorSplit {
       const std::unordered_map<std::string, std::optional<std::string>>&
           _partitionKeys = {},
       std::optional<dwio::common::ColumnMappingMode> _columnMappingMode =
-          std::nullopt)
+          std::nullopt,
+      std::optional<bool> _ignoreMissingFiles = std::nullopt)
       : ConnectorSplit(connectorId, splitWeight, cacheable),
         filePath(_filePath),
         fileFormat(_fileFormat),
@@ -79,7 +84,8 @@ struct FileConnectorSplit : public ConnectorSplit {
         length(_length),
         properties(std::move(_properties)),
         partitionKeys(_partitionKeys),
-        columnMappingMode(_columnMappingMode) {}
+        columnMappingMode(_columnMappingMode),
+        ignoreMissingFiles(_ignoreMissingFiles) {}
 
   ~FileConnectorSplit() override = default;
 

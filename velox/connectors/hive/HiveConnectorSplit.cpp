@@ -111,6 +111,9 @@ folly::dynamic HiveConnectorSplit::serialize() const {
     obj["columnMappingMode"] =
         dwio::common::ColumnMappingModeName::toName(*columnMappingMode);
   }
+  if (ignoreMissingFiles.has_value()) {
+    obj["ignoreMissingFiles"] = *ignoreMissingFiles;
+  }
   if (!physicalFilePath.empty()) {
     obj["physicalFilePath"] = physicalFilePath;
   }
@@ -212,6 +215,11 @@ std::shared_ptr<HiveConnectorSplit> HiveConnectorSplit::create(
     columnMappingMode = *parsedColumnMappingMode;
   }
 
+  std::optional<bool> ignoreMissingFiles = std::nullopt;
+  if (auto it = obj.find("ignoreMissingFiles"); it != obj.items().end()) {
+    ignoreMissingFiles = it->second.asBool();
+  }
+
   auto split = std::make_shared<HiveConnectorSplit>(
       connectorId,
       filePath,
@@ -229,7 +237,8 @@ std::shared_ptr<HiveConnectorSplit> HiveConnectorSplit::create(
       properties,
       rowIdProperties,
       bucketConversion,
-      columnMappingMode);
+      columnMappingMode,
+      ignoreMissingFiles);
   if (auto it = obj.find("physicalFilePath"); it != obj.items().end()) {
     split->physicalFilePath = it->second.asString();
   }
