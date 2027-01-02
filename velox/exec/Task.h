@@ -680,28 +680,22 @@ class Task : public std::enable_shared_from_this<Task> {
   /// 'pipelineId' in this task.
   std::vector<Operator*> findPeerOperators(int pipelineId, Operator* caller);
 
-  /// Synchronizes arrival of an Operator across Drivers of 'this'.
-  /// 'planNodeId' identifies the Operator within all Operators/pipelines of
-  /// 'this'. Each participating Operator instance calls this once per barrier
-  /// round. All but the last get a false return value and 'future' is set to a
-  /// future the caller should block on. At this point the caller should go off
-  /// thread as in any blocking situation. The last to call gets a true return
-  /// value and 'peers' is set to all Drivers except 'caller'. 'promises'
-  /// corresponds pairwise to 'peers'. Realizing the promise will continue the
-  /// peer. This effects a synchronization barrier between Drivers of a pipeline
-  /// inside one worker. This is used for example for multithreaded hash join
-  /// build to ensure all build threads are completed before allowing the probe
-  /// pipeline to proceed.
-  /// Throws a cancelled error if 'this' is in an error state.
+  /// Synchronizes Drivers in the same pipeline at 'planNodeId'. Each
+  /// participating Driver calls this once per barrier round.
   ///
-  /// NOTE: if 'future' is null, then the caller doesn't intend to wait for the
-  /// other peers to arrive. The function won't set its promise and record it in
-  /// peers. This is used in scenario that the caller only needs to know whether
-  /// it is the last one to reach the barrier.
+  /// While the task is running, the last caller returns true and receives
+  /// the waiting 'peers' and their 'promises' in the same order. Other
+  /// callers return false and wait on 'future' if supplied. A caller with
+  /// a null 'future' counts toward the barrier but is omitted from 'peers'.
   ///
-  /// NOTE: The last peer (the one that got 'true' returned and a bunch of
-  /// promises) is responsible for promises' fulfillment even in case of an
-  /// exception!
+  /// Successful completion wakes waiting peers. A late caller with a null
+  /// 'future' returns false without joining the barrier. Otherwise, the last
+  /// caller can still return true and collect peers without matching promises.
+  /// If the barrier is incomplete or a late peer has already left the task,
+  /// the caller returns false with a ready future.
+  ///
+  /// The last caller must fulfill every promise, even if it throws.
+  /// Throws if the task has an error.
   bool allPeersArrived(
       const core::PlanNodeId& planNodeId,
       Driver* caller,
