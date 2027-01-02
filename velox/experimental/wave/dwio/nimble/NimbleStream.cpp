@@ -1070,4 +1070,39 @@ void NimbleStream::finishDeviceTree(bool isNulls, EncodedStream& stream) {
   stream.numRows = numRows;
 }
 
+// static
+void NimbleStream::parseSerialized(
+    std::string_view data,
+    memory::MemoryPool* pool,
+    EncodedStream& result) {
+  result.chunks.clear();
+  result.nodes.clear();
+  result.accessors.clear();
+  result.nodeAccessors.clear();
+  result.prepareNodes.clear();
+  result.decompressed.clear();
+  result.hasNulls = false;
+  result.streamSize = static_cast<int64_t>(data.size());
+  TreeParser parser(
+      data,
+      pool,
+      result,
+      /*varintRowCount=*/true,
+      /*deferDecompression=*/false);
+  auto [root, accessor] = parser.parse(0, static_cast<int64_t>(data.size()));
+  VELOX_CHECK_LT(root, result.nodes.size());
+  const auto columnType = static_cast<DataType>(result.nodes[root].dataType);
+  if (columnType == DataType::Int8 || columnType == DataType::Int16 ||
+      columnType == DataType::Int32 || columnType == DataType::Int64 ||
+      columnType == DataType::Float || columnType == DataType::Double) {
+    setValueType(result.nodes, root, columnType);
+  }
+  result.hasNulls = result.nodes[root].encoding ==
+      static_cast<uint8_t>(EncodingType::Nullable);
+  result.accessors.push_back(std::move(accessor));
+  result.chunks.push_back(
+      ChunkDesc{.firstRow = 0, .root = root, .shape = 0, .padding = 0});
+  result.numRows = result.nodes[root].numRows;
+}
+
 } // namespace facebook::velox::wave

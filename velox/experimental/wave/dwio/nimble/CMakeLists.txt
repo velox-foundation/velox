@@ -14,6 +14,8 @@
 
 add_library(
   velox_wave_nimble
+  NimbleBlobDecoder.cpp
+  NimbleBlobDecoderKernels.cu
   NimbleDeviceStripe.cpp
   NimbleExtract.cu
   NimbleFormatReader.cpp
@@ -31,12 +33,14 @@ target_link_libraries(
   velox_wave_exec
   velox_wave_stream
   velox_wave_common
+  velox_wave_vector
   velox_hive_connector
   nimble_common
   nimble_compression
   nimble_encodings
   nimble_velox_schema_reader
   nimble_velox_selective
+  nimble_stream_data_parser
   Folly::folly
   fmt::fmt
   gflags::gflags
