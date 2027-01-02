@@ -30,6 +30,7 @@
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/memory/MallocAllocator.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/tablet/BlockCache.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
@@ -37,6 +38,7 @@
 #include "velox/dwio/nimble/tablet/TabletWriter.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
 #include "velox/dwio/nimble/tablet/tests/TestTablets.h"
+#include "velox/dwio/nimble/writer/Writer.h"
 
 using namespace facebook;
 using nimble::kPostscriptSize;
@@ -135,6 +137,47 @@ TEST_F(TabletReaderTest, stripeGroupIndex) {
       EXPECT_EQ(tablet->stripeGroupIndex(stripe), 0);
     }
   }
+}
+
+TEST_F(TabletReaderTest, loadSchema) {
+  auto writerPool = rootPool_->addAggregateChild("writer");
+  std::string file;
+  nimble::Writer writer(
+      velox::ROW({{"a", velox::BIGINT()}, {"b", velox::VARCHAR()}}),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *writerPool,
+      {});
+  writer.close();
+
+  // The schema outlives the reader, and loads again once its preloaded section
+  // is used up.
+  std::shared_ptr<const nimble::Type> schema;
+  {
+    const auto reader = createTabletReader(file);
+    for (const bool keepCache : {true, false, false}) {
+      schema = reader->loadSchema(pool_.get(), keepCache);
+    }
+  }
+  const auto& row = schema->asRow();
+  ASSERT_EQ(row.childrenCount(), 2);
+  EXPECT_EQ(row.nameAt(0), "a");
+  EXPECT_EQ(
+      row.childAt(0)->asScalar().scalarDescriptor().scalarKind(),
+      nimble::ScalarKind::Int64);
+  EXPECT_EQ(row.nameAt(1), "b");
+  EXPECT_EQ(
+      row.childAt(1)->asScalar().scalarDescriptor().scalarKind(),
+      nimble::ScalarKind::String);
+
+  // TabletWriter writes no schema.
+  const auto reader = createTabletReader(writeOneStreamStripes(
+      *pool_,
+      /*numStripes=*/1,
+      /*metadataFlushThreshold=*/1,
+      kNoMetadataCompression));
+  NIMBLE_ASSERT_FILE_THROW(
+      reader->loadSchema(pool_.get()),
+      "File must have a schema: <InMemoryReadFile>");
 }
 
 TEST_F(TabletReaderTest, verifyMetadataRejectsBadMetadata) {

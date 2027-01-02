@@ -15,6 +15,7 @@
  */
 
 #include "velox/dwio/common/ScanSpec.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/Reader.h"
 #include "velox/dwio/common/SelectiveStructColumnReader.h"
 #include "velox/dwio/common/Statistics.h"
@@ -59,6 +60,64 @@ TEST_F(ScanSpecTest, applyFilter) {
   ASSERT_THROW(
       scanSpec.applyFilter(*rowVector, rowVector->size(), &result),
       VeloxRuntimeError);
+}
+
+TEST_F(ScanSpecTest, applyFilterUnreadField) {
+  constexpr vector_size_t kSize = 64;
+  const auto rowType = ROW({
+      {"c0", BIGINT()},
+      {"c1", ROW("c0", BIGINT())},
+      {"c2", MAP(BIGINT(), BIGINT())},
+  });
+  // Readers leave the vectors of the fields that they do not read null.
+  const VectorPtr unread = std::make_shared<RowVector>(
+      pool(),
+      rowType,
+      /*nulls=*/nullptr,
+      kSize,
+      std::vector<VectorPtr>(rowType->size()));
+  const std::shared_ptr<Filter> filter = createBigintValues({1, 2}, false);
+  for (const auto& vector :
+       {unread, wrapInDictionary(makeIndicesInReverse(kSize), unread)}) {
+    SCOPED_TRACE(VectorEncoding::mapSimpleToName(vector->encoding()));
+    const auto scanSpec = ScanSpec::allFieldsRoot(*rowType);
+    uint64_t result = -1ull;
+    // A filter on map keys drops entries, not rows.
+    scanSpec->childByName("c2")
+        ->childByName(ScanSpec::kMapKeysFieldName)
+        ->setFilter(filter);
+    scanSpec->applyFilter(*vector, kSize, &result);
+    EXPECT_EQ(result, -1ull);
+
+    auto* structSpec = scanSpec->childByName("c1");
+    structSpec->childByName("c0")->setFilter(filter);
+    VELOX_ASSERT_THROW(
+        scanSpec->applyFilter(*vector, kSize, &result),
+        "Field with a filter must be read: c1");
+
+    // The filter tests the constant that the scan sets instead.
+    structSpec->setConstantValue(
+        BaseVector::createNullConstant(rowType->childAt(1), 1, pool()));
+    scanSpec->applyFilter(*vector, kSize, &result);
+    EXPECT_EQ(result, 0);
+  }
+}
+
+// The fields of a null struct are null, also if the vector is a constant.
+TEST_F(ScanSpecTest, applyFilterNullStruct) {
+  constexpr vector_size_t kSize = 64;
+  const auto rowType = ROW("c0", ROW("c0", BIGINT()));
+  const auto nullStruct =
+      BaseVector::createNullConstant(rowType, kSize, pool());
+  const auto scanSpec = ScanSpec::allFieldsRoot(*rowType);
+  for (const bool nullAllowed : {false, true}) {
+    SCOPED_TRACE(fmt::format("nullAllowed {}", nullAllowed));
+    scanSpec->childByName("c0")->childByName("c0")->setFilter(
+        std::make_shared<BigintRange>(1, 1, nullAllowed));
+    uint64_t result = -1ull;
+    scanSpec->applyFilter(*nullStruct, kSize, &result);
+    EXPECT_EQ(result, nullAllowed ? -1ull : 0);
+  }
 }
 
 TEST_F(ScanSpecTest, setFilterResetsHasFilter) {

@@ -16,26 +16,49 @@
 
 #include "velox/dwio/common/Reader.h"
 
+#include <algorithm>
+
 #include <fmt/format.h>
 
 namespace facebook::velox::dwio::common {
 
 using namespace velox::common;
 
-RowReader::ProjectColumnsResult RowReader::projectColumnsWithSelection(
+namespace {
+
+// Applies the filters of the column 'childSpec' and of its struct fields to
+// 'input', and clears the bits of the rows that fail them in 'passed'. Skips
+// disabled filters, whose owner applies them after the read.
+void applyFilters(
+    const RowVector& input,
+    const ScanSpec& childSpec,
+    std::vector<uint64_t>& passed) {
+  if (childSpec.isConstant()) {
+    // All rows have the same value, so they all pass or all fail. Tests only
+    // null: connectors test the filters on a non-null constant, such as a
+    // partition value, before the read.
+    if (childSpec.constantValue()->isNullAt(0) && !childSpec.testNull()) {
+      std::fill(passed.begin(), passed.end(), 0);
+    }
+    return;
+  }
+  if (!childSpec.hasFilter()) {
+    return;
+  }
+  const auto& name = childSpec.fieldName();
+  const auto childIndex = input.type()->asRow().getChildIdx(name);
+  const auto& child = input.childAt(childIndex);
+  VELOX_CHECK_NOT_NULL(child, "Field with a filter must be read: {}", name);
+  childSpec.applyFilter(*child, input.size(), passed.data());
+}
+
+} // namespace
+
+std::vector<uint64_t> RowReader::filterRows(
     const VectorPtr& input,
     const ScanSpec& spec,
     const Mutation* mutation) {
-  auto* inputRow = input->as<RowVector>();
-  VELOX_CHECK_NOT_NULL(inputRow);
-  auto& inputRowType = input->type()->asRow();
-  column_index_t numColumns = 0;
-  for (auto& childSpec : spec.children()) {
-    numColumns = std::max(numColumns, childSpec->channel() + 1);
-  }
-  std::vector<std::string> names(numColumns);
-  std::vector<TypePtr> types(numColumns);
-  std::vector<VectorPtr> children(numColumns);
+  const auto& inputRow = *input->asChecked<RowVector>();
   std::vector<uint64_t> passed(bits::nwords(input->size()), -1);
   if (mutation) {
     if (mutation->deletedRows) {
@@ -50,29 +73,41 @@ RowReader::ProjectColumnsResult RowReader::projectColumnsWithSelection(
       });
     }
   }
-  for (auto& childSpec : spec.children()) {
+  for (const auto& childSpec : spec.children()) {
     VELOX_CHECK_NULL(childSpec->deltaUpdate());
-    VectorPtr child;
-    TypePtr childType;
-    if (childSpec->isConstant()) {
-      child = BaseVector::wrapInConstant(
-          input->size(), 0, childSpec->constantValue());
-      childType = child->type();
-    } else {
-      auto childIdx = inputRowType.getChildIdx(childSpec->fieldName());
-      childType = inputRowType.childAt(childIdx);
-      child = inputRow->childAt(childIdx);
-      if (child) {
-        childSpec->applyFilter(*child, inputRow->size(), passed.data());
-      }
-    }
+    applyFilters(inputRow, *childSpec, passed);
+  }
+  return passed;
+}
+
+RowReader::ProjectColumnsResult RowReader::projectRows(
+    const VectorPtr& input,
+    const ScanSpec& spec,
+    const std::vector<uint64_t>& passed) {
+  const auto* inputRow = input->asChecked<RowVector>();
+  const auto& inputRowType = input->type()->asRow();
+  column_index_t numColumns = 0;
+  for (auto& childSpec : spec.children()) {
+    numColumns = std::max(numColumns, childSpec->channel() + 1);
+  }
+  std::vector<std::string> names(numColumns);
+  std::vector<TypePtr> types(numColumns);
+  std::vector<VectorPtr> children(numColumns);
+  for (auto& childSpec : spec.children()) {
     if (!childSpec->projectOut()) {
       continue;
     }
-    auto i = childSpec->channel();
+    const auto i = childSpec->channel();
     names[i] = childSpec->fieldName();
-    types[i] = childType;
-    children[i] = std::move(child);
+    if (childSpec->isConstant()) {
+      children[i] = BaseVector::wrapInConstant(
+          input->size(), 0, childSpec->constantValue());
+      types[i] = children[i]->type();
+    } else {
+      const auto childIdx = inputRowType.getChildIdx(childSpec->fieldName());
+      children[i] = inputRow->childAt(childIdx);
+      types[i] = inputRowType.childAt(childIdx);
+    }
   }
   auto rowType = ROW(std::move(names), std::move(types));
   auto size = bits::countBits(passed.data(), 0, input->size());
@@ -159,6 +194,13 @@ RowReader::ProjectColumnsResult RowReader::projectColumnsWithSelection(
   auto output = std::make_shared<RowVector>(
       input->pool(), rowType, outputNulls, size, std::move(children));
   return {std::move(output), std::move(selectedRows)};
+}
+
+RowReader::ProjectColumnsResult RowReader::projectColumnsWithSelection(
+    const VectorPtr& input,
+    const ScanSpec& spec,
+    const Mutation* mutation) {
+  return projectRows(input, spec, filterRows(input, spec, mutation));
 }
 
 VectorPtr RowReader::projectColumns(
@@ -369,8 +411,7 @@ TypePtr Reader::renameColumnsByFieldId(
         getFileFieldId,
     const TypePtr& tableType,
     const std::vector<FieldId>& tableFieldIds,
-    bool requireFieldIds,
-    std::string_view fileName) {
+    bool requireFieldIds) {
   const auto& type = fileType.type();
   // The branches below read 'tableType' as the kind of 'type'. A node of
   // another kind, such as an INTEGER column the table widened to BIGINT, keeps
@@ -388,7 +429,7 @@ TypePtr Reader::renameColumnsByFieldId(
           tableRow.size(),
           "Field-ID column mapping must have a field ID per field of each "
           "table ROW: {}",
-          fileName);
+          tableRow.toString());
     }
     const auto numTableFields =
         std::min<size_t>(tableRow.size(), tableFieldIds.size());
@@ -414,9 +455,8 @@ TypePtr Reader::renameColumnsByFieldId(
       } else if (requireFieldIds) {
         VELOX_USER_FAIL(
             "File column must have a field ID in field-ID column mapping "
-            "mode: {} in {}",
-            type->asRow().nameOf(i),
-            fileName);
+            "mode: {}",
+            type->asRow().nameOf(i));
       }
       if (!tableField.has_value()) {
         names.push_back(fmt::format("{}{}", kUnmatchedFieldPrefix, field.id()));
@@ -429,8 +469,7 @@ TypePtr Reader::renameColumnsByFieldId(
           getFileFieldId,
           tableRow.childAt(*tableField),
           tableFieldIds[*tableField].children,
-          requireFieldIds,
-          fileName));
+          requireFieldIds));
     }
     return ROW(std::move(names), std::move(types));
   }
@@ -444,8 +483,7 @@ TypePtr Reader::renameColumnsByFieldId(
         getFileFieldId,
         tableType->asArray().elementType(),
         tableFieldIds[0].children,
-        requireFieldIds,
-        fileName));
+        requireFieldIds));
   }
 
   if (type->isMap()) {
@@ -457,15 +495,13 @@ TypePtr Reader::renameColumnsByFieldId(
         getFileFieldId,
         tableType->asMap().keyType(),
         tableFieldIds[0].children,
-        requireFieldIds,
-        fileName);
+        requireFieldIds);
     auto valueType = renameColumnsByFieldId(
         *fileType.childAt(1),
         getFileFieldId,
         tableType->asMap().valueType(),
         tableFieldIds[1].children,
-        requireFieldIds,
-        fileName);
+        requireFieldIds);
     return MAP(std::move(keyType), std::move(valueType));
   }
 

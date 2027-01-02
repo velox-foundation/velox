@@ -189,6 +189,27 @@ class RowReader {
   };
 
   /**
+   * Returns a bit for each row of 'input', set if 'mutation' keeps the row and
+   * it passes the filters of 'spec', on columns and on struct fields at any
+   * depth. Leaves out filters disabled with ScanSpec::setFilterEnabled() and
+   * those on non-null constants, which the caller tests. Fails if a column or
+   * struct field with a filter was not read.
+   */
+  static std::vector<uint64_t> filterRows(
+      const VectorPtr& input,
+      const velox::common::ScanSpec& spec,
+      const Mutation* mutation);
+
+  /**
+   * Returns the top level columns of 'input' that 'spec' projects, with the
+   * rows whose bits are set in 'passed', as filterRows() returns them.
+   */
+  static ProjectColumnsResult projectRows(
+      const VectorPtr& input,
+      const velox::common::ScanSpec& spec,
+      const std::vector<uint64_t>& passed);
+
+  /**
    * Like projectColumns, but also returns the input-row selection used to
    * build the output. Callers that need to keep an external per-input-row
    * structure (for example, an index reader's inputHits buffer) aligned
@@ -202,7 +223,8 @@ class RowReader {
 
   /**
    * Helper function used by non-selective reader to project top level columns
-   * according to the scan spec and mutations.
+   * according to the scan spec and mutations. Calls filterRows() and
+   * projectRows().
    */
   static VectorPtr projectColumns(
       const VectorPtr& input,
@@ -434,6 +456,12 @@ class Reader {
     VELOX_UNSUPPORTED("Reader::createIndexReader() is not supported");
   }
 
+  /// Returns 'fileType' with the fields of each ROW renamed to the names of the
+  /// fields at the same positions in 'tableType', at any depth. Keeps the order
+  /// and the types of the file. Keeps the names of the fields that the file has
+  /// beyond those of the table, and the names inside a type that has another
+  /// kind in the table. For example, returns ROW<x:INTEGER,y:BIGINT> for the
+  /// file ROW<a:INTEGER,b:BIGINT> and the table ROW<x:BIGINT,y:BIGINT>.
   static TypePtr updateColumnNames(
       const TypePtr& fileType,
       const TypePtr& tableType);
@@ -450,15 +478,13 @@ class Reader {
   /// the field IDs of the fields of 'tableType'. With 'requireFieldIds', fails
   /// if a field of a ROW that the walk reaches has no field ID, or if a ROW of
   /// 'tableType' that it reaches does not have a field ID per field.
-  /// 'fileName' names the file in the errors.
   static TypePtr renameColumnsByFieldId(
       const TypeWithId& fileType,
       const std::function<std::optional<int32_t>(uint32_t nodeId)>&
           getFileFieldId,
       const TypePtr& tableType,
       const std::vector<FieldId>& tableFieldIds,
-      bool requireFieldIds,
-      std::string_view fileName);
+      bool requireFieldIds);
 };
 
 } // namespace facebook::velox::dwio::common

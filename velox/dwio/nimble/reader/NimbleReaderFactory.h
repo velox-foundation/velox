@@ -25,18 +25,23 @@ namespace detail {
 /// Creates the batch (non-selective) NIMBLE reader. Defined in
 /// NimbleReader.cpp.
 ///
-/// In ColumnMappingMode::kName, matches columns by name, and also the fields of
-/// struct columns and of the structs nested in them. Struct fields that the
-/// file lacks read as nulls. Fields of a struct inside an array or map must be
-/// in file order: the file may have more fields after the requested ones, and
-/// requested fields past the file's last field read as nulls. Any other
-/// difference in field names fails the read.
+/// Matches the columns, and the fields of structs at any depth, as
+/// ReaderOptions::columnMappingMode() asks, in the same way as the selective
+/// reader. Columns and struct fields that the file lacks read as nulls. A
+/// field that the scan reads in a type that its file type does not convert to
+/// fails the read.
+///
+/// The scan spec must name the fields of each struct that the scan reads,
+/// except in ColumnMappingMode::kPosition, where a struct without named fields
+/// reads as a whole. Struct fields that it leaves out or sets to a constant are
+/// not read.
 ///
 /// The requested names and types are the schema of the column selector in the
-/// row reader options, else the file schema in 'options', else the requested
-/// type in the row reader options. With none of them, struct fields that the
-/// file lacks fail the read, and structs inside arrays and maps read as in the
-/// file.
+/// row reader options, else the file schema in 'options', which
+/// ColumnMappingMode::kFieldId requires, else, in ColumnMappingMode::kName, the
+/// requested type in the row reader options. Without any of them, the structs
+/// read as in the file, and the read of a struct field that the file lacks
+/// fails.
 std::unique_ptr<dwio::common::Reader> createBatchReader(
     const dwio::common::ReaderOptions& options,
     const std::shared_ptr<ReadFile>& readFile,

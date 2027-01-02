@@ -29,7 +29,6 @@
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/MetadataSerialization.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
-#include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/SchemaTypes.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
@@ -40,14 +39,6 @@
 namespace facebook::nimble {
 
 namespace {
-
-std::shared_ptr<const Type> loadSchema(
-    const TabletReader& tabletReader,
-    velox::memory::MemoryPool& pool) {
-  auto section = tabletReader.loadOptionalSection(std::string(kSchemaSection));
-  NIMBLE_CHECK(section.has_value(), "Schema not found.");
-  return SchemaDeserializer::deserialize(section->content().data(), &pool);
-}
 
 std::map<std::string, std::string> loadMetadata(
     const TabletReader& tabletReader) {
@@ -259,7 +250,7 @@ BatchReader::BatchReader(
     : pool_{pool},
       tabletReader_{std::move(tabletReader)},
       parameters_{std::move(params)},
-      schema_{loadSchema(*tabletReader_, pool)},
+      schema_{tabletReader_->loadSchema(&pool)},
       type_{
           selector ? selector->getSchema()
                    : std::dynamic_pointer_cast<const velox::RowType>(

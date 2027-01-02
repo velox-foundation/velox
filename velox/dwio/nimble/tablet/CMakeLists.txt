@@ -253,18 +253,15 @@ target_link_libraries(
     nimble_cluster_index_fb
     nimble_chunk_stats_fb
     nimble_hash_index_fb
+    nimble_velox_schema_reader
+  PRIVATE nimble_velox_schema_serialization
 )
 
 add_library(nimble_tablet_reader_cache TabletReaderCache.cpp TabletReaderCache.h)
 target_link_libraries(
   nimble_tablet_reader_cache
   PUBLIC nimble_tablet_reader nimble_velox_schema_reader velox_caching velox_memory velox_type
-  PRIVATE
-    nimble_common
-    nimble_velox_common
-    nimble_velox_schema_serialization
-    glog::glog
-    Folly::folly
+  PRIVATE nimble_common nimble_velox_common glog::glog Folly::folly
 )
 
 add_library(

@@ -100,6 +100,62 @@ TEST_F(ReaderTest, projectColumnsNullField) {
        makeRowVector({makeFlatVector<int64_t>({2, 4, 6})})});
   expected->childAt(0) = nullptr;
   test::assertEqualVectors(expected, actual);
+
+  spec.childByName("c0")->setFilter(
+      common::createBigintValues({2, 4, 6}, false));
+  spec.resetCachedValues(/*doReorder=*/false);
+  VELOX_ASSERT_THROW(
+      RowReader::projectColumns(input, spec, nullptr),
+      "Field with a filter must be read: c0");
+}
+
+TEST_F(ReaderTest, projectColumnsNullConstant) {
+  const auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  common::ScanSpec spec("<root>");
+  spec.addField("c0", 0);
+  // A struct that the file lacks.
+  auto* missing = spec.addField("c1", 1);
+  missing->setConstantValue(
+      BaseVector::createNullConstant(ROW("c0", BIGINT()), 1, pool()));
+  auto* field = missing->addField("c0", 0);
+  const auto expected = makeRowVector(
+      {input->childAt(0),
+       BaseVector::createNullConstant(ROW("c0", BIGINT()), 3, pool())});
+
+  field->setFilter(std::make_shared<common::IsNull>());
+  test::assertEqualVectors(
+      expected, RowReader::projectColumns(input, spec, nullptr));
+
+  field->setFilter(common::createBigintValues({2, 4, 6}, false));
+  EXPECT_EQ(RowReader::projectColumns(input, spec, nullptr)->size(), 0);
+
+  // The owner of a disabled filter tests it after the read.
+  missing->setFilterEnabled(false);
+  test::assertEqualVectors(
+      expected, RowReader::projectColumns(input, spec, nullptr));
+}
+
+// Skips a disabled filter on a struct field next to an enabled one, as the
+// selective readers do.
+TEST_F(ReaderTest, projectColumnsDisabledStructFieldFilter) {
+  const auto input = makeRowVector({makeRowVector({
+      makeFlatVector<int64_t>({1, 2, 3}),
+      makeFlatVector<int64_t>({4, 5, 6}),
+  })});
+  common::ScanSpec spec("<root>");
+  spec.addAllChildFields(*input->type());
+  auto* structSpec = spec.childByName("c0");
+  structSpec->childByName("c0")->setFilter(
+      common::createBigintValues({2, 3}, false));
+  auto* field = structSpec->childByName("c1");
+  field->setFilter(common::createBigintValues({4, 5}, false));
+  for (const bool enabled : {true, false}) {
+    SCOPED_TRACE(fmt::format("enabled {}", enabled));
+    field->setFilterEnabled(enabled);
+    spec.resetCachedValues(/*doReorder=*/false);
+    const auto actual = RowReader::projectColumns(input, spec, nullptr);
+    test::assertEqualVectors(input->slice(1, enabled ? 1 : 2), actual);
+  }
 }
 
 TEST_F(ReaderTest, projectColumnsFilterArray) {
@@ -580,8 +636,7 @@ TEST_F(ReaderTest, renameColumnsByFieldId) {
           [&](uint32_t nodeId) { return fileFieldIds[nodeId]; },
           tableType,
           tableFieldIds,
-          /*requireFieldIds=*/false,
-          "test.file")
+          /*requireFieldIds=*/false)
           ->toString(),
       expected->toString());
 }
@@ -610,8 +665,7 @@ TEST_F(ReaderTest, renameColumnsByFieldIdRequireFieldIds) {
         [&](uint32_t nodeId) { return fileFieldIds[nodeId]; },
         tableType,
         fieldIds,
-        /*requireFieldIds=*/true,
-        "test.file");
+        /*requireFieldIds=*/true);
   };
 
   EXPECT_EQ(renameColumns(tableFieldIds)->toString(), tableType->toString());
@@ -619,13 +673,12 @@ TEST_F(ReaderTest, renameColumnsByFieldIdRequireFieldIds) {
   VELOX_ASSERT_USER_THROW(
       renameColumns({{101, {}}, {102, {{103, {}}}}, {105, {{106, {}}}}}),
       "Field-ID column mapping must have a field ID per field of each table "
-      "ROW: test.file");
+      "ROW: ROW<x2:BIGINT,y2:BIGINT>");
   // s.y has no field ID.
   fileFieldIds[4] = std::nullopt;
   VELOX_ASSERT_USER_THROW(
       renameColumns(tableFieldIds),
-      "File column must have a field ID in field-ID column mapping mode: y in "
-      "test.file");
+      "File column must have a field ID in field-ID column mapping mode: y");
 }
 
 } // namespace

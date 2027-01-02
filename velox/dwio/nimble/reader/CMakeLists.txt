@@ -15,11 +15,9 @@
 add_library(
   nimble_velox_reader_factory
   FeatureSelection.cpp
-  FieldIdResolver.cpp
   NimbleReader.cpp
   NimbleReaderFactory.cpp
   FeatureSelection.h
-  FieldIdResolver.h
   NimbleReaderFactory.h
 )
 target_link_libraries(

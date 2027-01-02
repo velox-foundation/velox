@@ -22,6 +22,7 @@
 #include <limits>
 
 #include "velox/common/base/BitUtil.h"
+#include "velox/common/base/VeloxException.h"
 #include "velox/connectors/common/FileConfig.h"
 #include "velox/connectors/common/FileDataSource.h"
 #include "velox/connectors/paimon/PaimonColumnsCaster.h"
@@ -579,6 +580,17 @@ bool PaimonFileReader::prepareFile(
     dwio::common::RuntimeStats& runtimeStats,
     const folly::F14FastMap<std::string, std::string>& fileReadOps,
     const std::function<void()>& afterOpen) {
+  // Names the file in the errors, since a split can have many files. The
+  // enclosing context names the split and the task.
+  ExceptionContextSetter exceptionContext(
+      {[](VeloxException::Type exceptionType, void* reader) {
+         return fmt::format(
+             "File [{}] {}",
+             static_cast<PaimonFileReader*>(reader)->fileSplit_->filePath,
+             getExceptionContext().parent->message(exceptionType));
+       },
+       this});
+
   clearNullRowFields();
   createReader(fileReadOps);
   if (emptySplit_) {

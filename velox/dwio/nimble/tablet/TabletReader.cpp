@@ -18,6 +18,7 @@
 #include "velox/dwio/common/SeekableInputStream.h"
 #include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/index/ClusterIndexFactory.h"
 #include "velox/dwio/nimble/index/IndexSerialization.h"
@@ -1469,6 +1470,16 @@ std::optional<Section> TabletReader::loadOptionalSection(
         toPinnedBuffer(velox::AlignedBuffer::allocate<char>(0, pool_))}};
   }
   return Section{std::move(*readMetadata(it->second))};
+}
+
+std::shared_ptr<const Type> TabletReader::loadSchema(
+    MemoryPool* pool,
+    bool keepCache) const {
+  const auto section =
+      loadOptionalSection(std::string(kSchemaSection), keepCache);
+  NIMBLE_CHECK_FILE(
+      section.has_value(), "File must have a schema: {}", file_->getName());
+  return SchemaDeserializer::deserialize(section->content(), pool);
 }
 
 bool TabletReader::hasChunkStatsSection() const {

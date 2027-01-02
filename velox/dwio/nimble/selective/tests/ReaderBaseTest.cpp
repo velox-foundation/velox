@@ -761,8 +761,7 @@ TEST_P(ReaderBaseTest, requireFieldIds) {
   readerOpts.setRequireFieldIds(true);
   VELOX_ASSERT_USER_THROW(
       createReaderBase(file, readerOpts),
-      "File column must have a field ID in field-ID column mapping mode: "
-      "y in <InMemoryReadFile>");
+      "File column must have a field ID in field-ID column mapping mode: y");
 
   {
     // The table drops s.
@@ -792,8 +791,7 @@ TEST_P(ReaderBaseTest, requireFieldIds) {
     options.setFieldIdAttributeKey("");
     VELOX_ASSERT_USER_THROW(
         createReaderBase(file, options),
-        "File column must have a field ID in field-ID column mapping mode: "
-        "a in <InMemoryReadFile>");
+        "File column must have a field ID in field-ID column mapping mode: a");
     options.setRequireFieldIds(false);
     EXPECT_EQ(
         createReaderBase(file, options)->fileSchema()->toString(),
@@ -808,7 +806,7 @@ TEST_P(ReaderBaseTest, requireFieldIds) {
     VELOX_ASSERT_USER_THROW(
         createReaderBase(file, options),
         "Field-ID column mapping must have a field ID per field of each table "
-        "ROW: <InMemoryReadFile>");
+        "ROW: ROW<x2:BIGINT,y2:BIGINT>");
   }
 }
 

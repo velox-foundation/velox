@@ -24,10 +24,12 @@
 #include <algorithm>
 #include <initializer_list>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/common/Options.h"
 #include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
@@ -919,6 +921,79 @@ TEST(SchemaUtilsTest, withLowerCaseFieldNames) {
                velox::ROW("keyfield", velox::BIGINT()),
                velox::ARRAY(velox::ROW("valuefield", velox::BIGINT())))},
       }));
+}
+
+// Renames the columns and the fields of structs to those of the table, and
+// keeps the order and the types of the file.
+TEST(SchemaUtilsTest, renameColumns) {
+  static constexpr const char* kFieldIdKey{"paimon.id"};
+  const auto withFieldId = [](auto type, int32_t fieldId) {
+    type->setAttributes({{kFieldIdKey, std::to_string(fieldId)}});
+    return type;
+  };
+  SchemaBuilder builder;
+  auto structType = test::row(
+      builder,
+      {{"X",
+        withFieldId(builder.createScalarTypeBuilder(ScalarKind::Int64), 3)},
+       {"y",
+        withFieldId(builder.createScalarTypeBuilder(ScalarKind::Int64), 4)}});
+  const auto fileType = test::row(
+      builder,
+      {{"A",
+        withFieldId(builder.createScalarTypeBuilder(ScalarKind::Int32), 1)},
+       {"s", withFieldId(std::move(structType), 2)}});
+  const auto nimbleSchema = SchemaReader::getSchema(builder.schemaNodes());
+  const auto veloxSchema = velox::asRowType(convertToVeloxType(*nimbleSchema));
+  const auto makeType = [](const std::string& column,
+                           const std::string& structColumn,
+                           const std::string& first,
+                           const std::string& second) {
+    return velox::ROW({
+        {column, velox::INTEGER()},
+        {structColumn, velox::ROW({first, second}, velox::BIGINT())},
+    });
+  };
+
+  velox::dwio::common::ReaderOptions options(
+      &schemaPool(), /*scanSpec=*/nullptr);
+  options.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kPosition);
+  const auto rename = [&]() {
+    return renameColumns(*nimbleSchema, veloxSchema, options);
+  };
+  // Without the schema of the table.
+  VELOX_EXPECT_EQ_TYPES(rename(), makeType("A", "s", "X", "y"));
+  options.setFileColumnNamesReadAsLowerCase(true);
+  VELOX_EXPECT_EQ_TYPES(rename(), makeType("a", "s", "x", "y"));
+  options.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  NIMBLE_ASSERT_USER_THROW(
+      rename(), "Field-ID column mapping must have the schema of the table");
+
+  options.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kPosition);
+  options.setFileSchema(
+      velox::ROW({
+          {"a2", velox::BIGINT()},
+          {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+      }));
+  VELOX_EXPECT_EQ_TYPES(rename(), makeType("a2", "s2", "x2", "y2"));
+
+  // The field IDs of x2 and y2 are in the other order than in the file.
+  options.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  options.setFieldIds({{1, {}}, {2, {{4, {}}, {3, {}}}}});
+  options.setFieldIdAttributeKey(kFieldIdKey);
+  options.setRequireFieldIds(true);
+  VELOX_EXPECT_EQ_TYPES(rename(), makeType("a2", "s2", "y2", "x2"));
+  options.setFieldIdAttributeKey("iceberg.id");
+  VELOX_ASSERT_USER_THROW(
+      rename(),
+      "File column must have a field ID in field-ID column mapping mode: a");
+
+  options.setColumnMappingMode(velox::dwio::common::ColumnMappingMode::kName);
+  VELOX_EXPECT_EQ_TYPES(rename(), makeType("a", "s", "x", "y"));
 }
 
 TEST(SchemaUtilsTest, hybridFlatMapKeyKind) {

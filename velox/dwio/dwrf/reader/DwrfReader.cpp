@@ -1082,8 +1082,7 @@ void DwrfReader::updateColumnNamesFromFieldIds() {
       [&](uint32_t nodeId) { return fieldIdOf(attributesByNode, nodeId, key); },
       tableSchema,
       fieldIds,
-      options.requireFieldIds(),
-      readerBase_->bufferedInput().getName());
+      options.requireFieldIds());
   readerBase_->setSchema(std::dynamic_pointer_cast<const RowType>(renamed));
 }
 
