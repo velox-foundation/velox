@@ -403,6 +403,8 @@ class WaveDriver : public exec::Operator {
 
   std::shared_ptr<GpuArena> arena_;
   std::shared_ptr<GpuArena> deviceArena_;
+  // Output batches reported by --wave_arena_report.
+  int64_t numArenaReports_{0};
 
   // States of 'this' that are not shared with other WaveDrivers, e.g. a
   // partial group by. Destructed after the streams in 'pipelines_'.

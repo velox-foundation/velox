@@ -15,6 +15,13 @@
  */
 
 #include "velox/experimental/wave/common/GpuArena.h"
+
+#if VELOX_WAVE_ALLOC_SITES
+#include <execinfo.h>
+#include <folly/Demangle.h>
+#include <folly/debugging/symbolizer/Symbolizer.h>
+#endif
+#include <map>
 #include <sstream>
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
@@ -317,6 +324,15 @@ WaveBufferPtr GpuArena::getBuffer(void* ptr, size_t capacity, size_t size) {
         allocator_->isDevice());
   }
   result->setMagic();
+#if VELOX_WAVE_ALLOC_SITES
+  // Skips this function and allocateBytes().
+  constexpr int32_t kSkip = 2;
+  std::array<void*, Buffer::kSiteFrames + kSkip> frames{};
+  const auto numFrames = backtrace(frames.data(), frames.size());
+  for (int32_t i = kSkip; i < numFrames; ++i) {
+    result->allocSite[i - kSkip] = frames[i];
+  }
+#endif
   return result;
 }
 
@@ -432,6 +448,79 @@ void GpuArena::recycleBuffer(Buffer* buffer) {
   buffer->size_ = 0;
   buffer->capacity_ = 0;
   firstFreeBuffer_ = buffer;
+}
+
+std::string GpuArena::usage() {
+  std::lock_guard<std::mutex> l(mutex_);
+  uint64_t free = 0;
+  uint64_t largestFree = 0;
+  for (const auto& [address, slab] : arenas_) {
+    free += slab->freeBytes();
+    if (!slab->freeLookup().empty()) {
+      largestFree = std::max(largestFree, slab->freeLookup().rbegin()->first);
+    }
+  }
+  return fmt::format(
+      "slabs {} retained {} MB live {} MB largest free {} MB allocations {}",
+      arenas_.size(),
+      capacity_ >> 20,
+      (capacity_ - free) >> 20,
+      largestFree >> 20,
+      numAllocations_);
+}
+
+std::string GpuArena::liveSites(int32_t top) {
+#if VELOX_WAVE_ALLOC_SITES
+  struct Site {
+    int64_t bytes{0};
+    int64_t buffers{0};
+  };
+  std::map<std::array<void*, Buffer::kSiteFrames>, Site> sites;
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    for (auto& buffers : allBuffers_) {
+      for (auto& buffer : buffers->buffers) {
+        if (buffer.referenceCount_ > 0) {
+          auto& site = sites[buffer.allocSite];
+          site.bytes += buffer.capacity_;
+          ++site.buffers;
+        }
+      }
+    }
+  }
+  std::vector<std::pair<std::array<void*, Buffer::kSiteFrames>, Site>> ranked(
+      sites.begin(), sites.end());
+  std::sort(ranked.begin(), ranked.end(), [](const auto& lhs, const auto& rhs) {
+    return lhs.second.bytes > rhs.second.bytes;
+  });
+  folly::symbolizer::Symbolizer symbolizer;
+  std::string result;
+  for (int32_t i = 0; i < std::min<int32_t>(top, ranked.size()); ++i) {
+    const auto& [frames, site] = ranked[i];
+    result +=
+        fmt::format("  {} MB in {} buffers:\n", site.bytes >> 20, site.buffers);
+    std::array<uintptr_t, Buffer::kSiteFrames> addresses{};
+    int32_t numFrames = 0;
+    while (numFrames < Buffer::kSiteFrames && frames[numFrames] != nullptr) {
+      addresses[numFrames] = reinterpret_cast<uintptr_t>(frames[numFrames]);
+      ++numFrames;
+    }
+    std::array<folly::symbolizer::SymbolizedFrame, Buffer::kSiteFrames>
+        symbolized;
+    symbolizer.symbolize(addresses.data(), symbolized.data(), numFrames);
+    for (int32_t frame = 0; frame < numFrames; ++frame) {
+      const char* name = symbolized[frame].name;
+      result += fmt::format(
+          "    {}\n",
+          name == nullptr ? "?"
+                          : folly::demangle(name).toStdString().substr(0, 160));
+    }
+  }
+  return result;
+#else
+  (void)top;
+  return "";
+#endif
 }
 
 ArenaStatus GpuArena::checkBuffers() {

@@ -16,9 +16,17 @@
 
 #pragma once
 #include <boost/intrusive_ptr.hpp>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string>
+
+/// 1 makes every Buffer of a GpuArena record the return addresses of its
+/// allocation, so that GpuArena::liveSites() can tell which code holds the
+/// live memory. Costs a backtrace per allocation; off by default.
+#ifndef VELOX_WAVE_ALLOC_SITES
+#define VELOX_WAVE_ALLOC_SITES 0
+#endif
 
 namespace facebook::velox::wave {
 
@@ -98,6 +106,14 @@ class Buffer {
   int32_t referenceCount() const {
     return referenceCount_;
   }
+
+#if VELOX_WAVE_ALLOC_SITES
+  static constexpr int32_t kSiteFrames = 8;
+
+  /// Return addresses of the allocation of the memory, innermost first,
+  /// nullptr past the last.
+  std::array<void*, kSiteFrames> allocSite{};
+#endif
 
  protected:
   static constexpr int64_t kMagic = 0xe0be0be0be0be0b;

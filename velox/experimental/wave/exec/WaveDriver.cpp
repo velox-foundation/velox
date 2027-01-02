@@ -28,6 +28,12 @@
 #include "velox/experimental/wave/exec/WaveCarry.h"
 #include "velox/experimental/wave/exec/WaveOperator.h"
 
+DEFINE_bool(
+    wave_arena_report,
+    false,
+    "Prints the retained, live and largest free bytes of the driver's arenas "
+    "after each output batch");
+
 namespace facebook::velox::wave {
 
 std::mutex WaveBarrier::barriersMutex_;
@@ -380,6 +386,22 @@ RowVectorPtr WaveDriver::getOutput() {
   } catch (const std::exception&) {
     setError();
     throw;
+  }
+  if (FLAGS_wave_arena_report && result != nullptr) {
+    std::cout << fmt::format(
+        "ARENA arena {}: {}\nARENA device {}: {}\n",
+        static_cast<const void*>(this),
+        arena_->usage(),
+        static_cast<const void*>(this),
+        deviceArena_->usage());
+    if (++numArenaReports_ % 25 == 0) {
+      std::cout << fmt::format(
+          "SITES arena {}:\n{}SITES device {}:\n{}",
+          static_cast<const void*>(this),
+          arena_->liveSites(6),
+          static_cast<const void*>(this),
+          deviceArena_->liveSites(4));
+    }
   }
   return result;
 }

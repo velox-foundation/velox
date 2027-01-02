@@ -200,6 +200,15 @@ class GpuArena : public std::enable_shared_from_this<GpuArena> {
 
   std::string toString() const;
 
+  /// Slabs, retained and live bytes (retained - free) and the largest free
+  /// block, for a memory report.
+  std::string usage();
+
+  /// With VELOX_WAVE_ALLOC_SITES, the 'top' allocation sites with the most
+  /// live bytes, their buffers and bytes, each site as its symbolized
+  /// frames. Empty otherwise.
+  std::string liveSites(int32_t top);
+
  private:
   // A preallocated array of Buffer handles for memory of 'this'.
   struct Buffers {
