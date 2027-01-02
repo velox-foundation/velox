@@ -16,6 +16,8 @@
 
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/DecimalAggregationDevice.h"
+#include "velox/experimental/cudf/jit/DecimalState.cuh"
+#include "velox/experimental/cudf/jit/Fragments.h"
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
@@ -23,12 +25,11 @@
 #include <cudf/strings/string_view.cuh>
 #include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/evaluation_error.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_scalar.hpp>
-#include <rmm/exec_policy.hpp>
 
-#include <cub/device/device_for.cuh>
 #include <cub/device/device_reduce.cuh>
 #include <cuda/iterator>
 #include <cuda/memory_resource>
@@ -36,24 +37,13 @@
 #include <cuda/std/tuple>
 #include <cuda/std/type_traits>
 #include <cuda_runtime.h>
-#include <thrust/transform.h>
 
 #include <concepts>
 #include <cstdint>
+#include <type_traits>
 
 namespace facebook::velox::cudf_velox {
 namespace {
-
-// Mirrors the CPU LongDecimalWithOverflowState layout so serialized SUM state
-// is interchangeable between CPU and GPU aggregation.
-// TODO: Track int128 overflow as the CPU does (DecimalUtil::addWithOverflow);
-// the `overflow` field is reserved for that and is always 0 until then.
-struct DecimalSumState {
-  int64_t count; // count of non-null input rows aggregated
-  int64_t overflow; // net int128 carries (CPU parity); always 0 on GPU for now
-  uint64_t lower; // lower 64 bits of the decimal sum
-  int64_t upper; // upper 64 bits of the decimal sum (signed)
-};
 
 // Widens and rescales raw DECIMAL64 values into sum/count pairs, reduces them,
 // then splits the result into output columns. A null input contributes zero to
@@ -94,161 +84,20 @@ struct SplitDecimalSumCount {
   }
 };
 
-static_assert(sizeof(DecimalSumState) == detail::kDecimalSumStateSize);
-
-__device__ __forceinline__ void
-splitToWords(int64_t value, int64_t& upper, uint64_t& lower) {
-  lower = static_cast<uint64_t>(value);
-  upper = value < 0 ? -1 : 0;
-}
-
-__device__ __forceinline__ void
-splitToWords(__int128_t value, int64_t& upper, uint64_t& lower) {
-  lower = static_cast<uint64_t>(value);
-  upper = static_cast<int64_t>(value >> 64);
-}
-
-template <typename OffsetT>
-struct FillOffsetsFunctor {
-  cuda::std::span<OffsetT> offsets;
-
-  __device__ void operator()(cudf::size_type idx) const {
-    int64_t offset = static_cast<int64_t>(idx) * detail::kDecimalSumStateSize;
-    offsets[idx] = static_cast<OffsetT>(offset);
-  }
-};
-
-template <typename SumT, typename OffsetT>
-struct PackStateFunctor {
-  cuda::std::span<const SumT> sums;
-  cuda::std::span<const int64_t> counts;
-  cuda::std::span<const OffsetT> offsets;
-  uint8_t* chars;
-
-  __device__ void operator()(cudf::size_type idx) const {
-    int64_t offset = static_cast<int64_t>(offsets[idx]);
-    auto* state = reinterpret_cast<DecimalSumState*>(chars + offset);
-    int64_t upper;
-    uint64_t lower;
-    splitToWords(sums[idx], upper, lower);
-    state->count = counts[idx];
-    state->overflow = 0;
-    state->lower = lower;
-    state->upper = upper;
-  }
-};
-
-struct UnpackStateFunctor {
-  cudf::column_device_view state;
-  cuda::std::span<__int128_t> sums;
-  cuda::std::span<int64_t> counts;
-  int32_t* invalidStateFlag;
-
-  __device__ void operator()(cudf::size_type idx) const {
-    if (state.is_null(idx)) {
-      return;
-    }
-    auto const serialized = state.element<cudf::string_view>(idx);
-    auto const isAligned = reinterpret_cast<std::uintptr_t>(serialized.data()) %
-            alignof(DecimalSumState) ==
-        0;
-    if (serialized.size_bytes() !=
-            static_cast<cudf::size_type>(detail::kDecimalSumStateSize) ||
-        !isAligned) {
-      atomicOr(invalidStateFlag, 1);
-      return;
-    }
-    auto const* packed =
-        reinterpret_cast<const DecimalSumState*>(serialized.data());
-    counts[idx] = packed->count;
-    sums[idx] = (static_cast<__int128_t>(packed->upper) << 64) | packed->lower;
-  }
-};
-
-// Half-up sum/count divide for AVG.
-template <typename SumT>
-struct AvgRoundFunctor {
-  cuda::std::span<const SumT> sums;
-  cuda::std::span<const int64_t> counts;
-  cuda::std::span<SumT> out;
-
-  __device__ void operator()(cudf::size_type idx) const {
-    auto count = counts[idx];
-    if (count == 0) {
-      out[idx] = SumT{0};
-      return;
-    }
-    auto sum = sums[idx];
-    using U = cuda::std::make_unsigned_t<SumT>;
-    U absSum = sum < 0 ? -static_cast<U>(sum) : static_cast<U>(sum);
-    U half = static_cast<U>(count / 2);
-    U rounded = (absSum + half) / static_cast<U>(count);
-    // Use `U{0} - rounded` below to avoid signed overflow
-    out[idx] = static_cast<SumT>(sum < 0 ? U{0} - rounded : rounded);
-  }
-};
-
 template <typename BuildOp>
 void launchDeviceFor(
     cudf::size_type size,
     BuildOp buildOp,
     cuda::stream_ref stream) {
-  if (size == 0) {
+  if (size == 0)
     return;
-  }
   auto op = buildOp();
-  cub::DeviceFor::ForEachN(
-      cuda::counting_iterator<cudf::size_type>{0}, size, op, stream.get());
-  CUDF_CUDA_TRY(cudaGetLastError());
-}
-
-struct StateValidPredicate {
-  cudf::column_device_view sum;
-  cudf::column_device_view count;
-
-  __device__ bool operator()(cudf::size_type idx) const {
-    if (sum.is_null(idx) || count.is_null(idx)) {
-      return false;
-    }
-    return count.element<int64_t>(idx) != 0;
-  }
-};
-
-std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type>
-buildStateValidityMaskImpl(
-    const cudf::column_view& sumCol,
-    const cudf::column_view& countCol,
-    cuda::stream_ref stream,
-    cuda::mr::device_resource_ref mr) {
-  auto numRows = sumCol.size();
-  if (numRows == 0) {
-    return {
-        cudf::create_null_mask(
-            0, cudf::mask_state::UNALLOCATED, stream, withTempMr(mr)),
-        0};
-  }
-  auto sumDeviceView =
-      cudf::column_device_view::create(sumCol, stream, tempMrs());
-  auto countDeviceView =
-      cudf::column_device_view::create(countCol, stream, tempMrs());
-  StateValidPredicate pred{*sumDeviceView, *countDeviceView};
-  // Build a BOOL8 column of per-row validity, then convert via the public API.
-  auto bools = cudf::make_fixed_width_column(
-      cudf::data_type{cudf::type_id::BOOL8},
-      numRows,
-      cudf::mask_state::UNALLOCATED,
+  jit::runRows(
+      jit::getUdf<"decimal_state">(jit::symbol(op)),
+      op,
+      size,
       stream,
-      withTempMr(mr));
-  auto iter = cuda::counting_iterator{0};
-  thrust::transform(
-      rmm::exec_policy(stream),
-      iter,
-      iter + numRows,
-      bools->mutable_view().begin<bool>(),
-      pred);
-  auto [mask, nullCount] =
-      cudf::bools_to_mask(bools->view(), stream, withTempMr(mr));
-  return {std::move(*mask), nullCount};
+      tempMrs());
 }
 
 } // namespace
@@ -346,6 +195,8 @@ struct fillOffsetsForDecimalSumStateKernel {
 struct averageRoundDecimalSumKernel {
   cudf::column_view sumCol;
   const int64_t* counts;
+  StateValidPredicate valid;
+  std::unique_ptr<cudf::table>* result;
   cudf::mutable_column_view outView;
   cudf::size_type numRows;
   cuda::stream_ref stream;
@@ -354,15 +205,17 @@ struct averageRoundDecimalSumKernel {
     requires DecimalSumStorageType<SumT>
   void operator()() const {
     auto const n = static_cast<size_t>(numRows);
-    launchDeviceFor(
+    auto operation = AvgRoundFunctor<SumT>{
+        cuda::std::span<const SumT>{sumCol.data<SumT>(), n},
+        cuda::std::span<const int64_t>{counts, n},
+        cuda::std::span<SumT>{outView.data<SumT>(), n}};
+    *result = jit::runRows(
+        jit::getUdf<"decimal_state">(jit::symbol(operation)),
+        ValidatedStateRow<decltype(operation)>{operation, valid},
         numRows,
-        [&] {
-          return AvgRoundFunctor<SumT>{
-              cuda::std::span<const SumT>{sumCol.data<SumT>(), n},
-              cuda::std::span<const int64_t>{counts, n},
-              cuda::std::span<SumT>{outView.data<SumT>(), n}};
-        },
-        stream);
+        stream,
+        tempMrs(),
+        cudf::type_id::BOOL8);
   }
 
   template <typename SumT>
@@ -375,6 +228,8 @@ struct averageRoundDecimalSumKernel {
 struct packDecimalSumStateKernel {
   cudf::column_view sumCol;
   const int64_t* counts;
+  StateValidPredicate valid;
+  std::unique_ptr<cudf::table>* result;
   cudf::column_view offsetsView;
   uint8_t* chars;
   cudf::size_type numRows;
@@ -385,16 +240,18 @@ struct packDecimalSumStateKernel {
   void operator()() const {
     auto const n = static_cast<size_t>(numRows);
     auto const sums = sumCol.data<SumT>();
-    launchDeviceFor(
+    auto operation = PackStateFunctor<SumT, OffsetT>{
+        cuda::std::span<const SumT>{sums, n},
+        cuda::std::span<const int64_t>{counts, n},
+        cuda::std::span<const OffsetT>{offsetsView.data<OffsetT>(), n},
+        chars};
+    *result = jit::runRows(
+        jit::getUdf<"decimal_state">(jit::symbol(operation)),
+        ValidatedStateRow<decltype(operation)>{operation, valid},
         numRows,
-        [&] {
-          return PackStateFunctor<SumT, OffsetT>{
-              cuda::std::span<const SumT>{sums, n},
-              cuda::std::span<const int64_t>{counts, n},
-              cuda::std::span<const OffsetT>{offsetsView.data<OffsetT>(), n},
-              chars};
-        },
-        stream);
+        stream,
+        tempMrs(),
+        cudf::type_id::BOOL8);
   }
 
   template <typename SumT, typename OffsetT>
@@ -423,57 +280,85 @@ bool unpackDecimalSumState(
   auto const n = static_cast<size_t>(numRows);
   auto stateDeviceView =
       cudf::column_device_view::create(stateCol, stream, tempMrs());
-  int32_t initialInvalidState{0};
-  rmm::device_scalar<int32_t> invalidState{
-      initialInvalidState, stream, get_temp_mr()};
-  launchDeviceFor(
-      numRows,
-      [&] {
-        return UnpackStateFunctor{
+  try {
+    jit::runRows(
+        jit::getUdf<"decimal_state">("velox_unpack_state"),
+        UnpackStateFunctor{
             .state = *stateDeviceView,
             .sums = cuda::std::span<__int128_t>{sumView.data<__int128_t>(), n},
-            .counts = cuda::std::span<int64_t>{countView.data<int64_t>(), n},
-            .invalidStateFlag = invalidState.data()};
-      },
-      stream);
-  return invalidState.value(stream) == 0;
+            .counts = cuda::std::span<int64_t>{countView.data<int64_t>(), n}},
+        numRows,
+        stream,
+        tempMrs());
+  } catch (cudf::evaluation_error const& error) {
+    jit::fromCudfException(error, {Status::kInvalidState});
+    return false;
+  }
+  return true;
 }
 
-void averageRoundDecimalSum(
+std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type>
+averageRoundDecimalSum(
     cudf::type_id sumType,
     cudf::column_view sumCol,
-    const int64_t* counts,
+    cudf::column_view countCol,
     cudf::mutable_column_view outView,
     cudf::size_type numRows,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    cuda::mr::device_resource_ref mr) {
+  auto sumDevice = cudf::column_device_view::create(sumCol, stream, tempMrs());
+  auto countDevice =
+      cudf::column_device_view::create(countCol, stream, tempMrs());
+  StateValidPredicate valid{*sumDevice, *countDevice};
+  std::unique_ptr<cudf::table> result;
+
   cudf::type_dispatcher<cudf::dispatch_storage_type>(
       cudf::data_type{sumType},
-      averageRoundDecimalSumKernel{sumCol, counts, outView, numRows, stream});
+      averageRoundDecimalSumKernel{
+          sumCol,
+          countCol.data<int64_t>(),
+          valid,
+          &result,
+          outView,
+          numRows,
+          stream});
+  auto [mask, nullCount] =
+      cudf::bools_to_mask(result->view().column(0), stream, withTempMr(mr));
+  return {std::move(*mask), nullCount};
 }
 
-void packDecimalSumState(
+std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type>
+packDecimalSumState(
     cudf::type_id sumType,
     cudf::type_id offsetType,
     cudf::column_view sumCol,
-    const int64_t* counts,
+    cudf::column_view countCol,
     cudf::column_view offsetsView,
     uint8_t* chars,
     cudf::size_type numRows,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    cuda::mr::device_resource_ref mr) {
+  auto sumDevice = cudf::column_device_view::create(sumCol, stream, tempMrs());
+  auto countDevice =
+      cudf::column_device_view::create(countCol, stream, tempMrs());
+  StateValidPredicate valid{*sumDevice, *countDevice};
+  std::unique_ptr<cudf::table> result;
+
   cudf::double_type_dispatcher<cudf::dispatch_storage_type>(
       cudf::data_type{sumType},
       cudf::data_type{offsetType},
       packDecimalSumStateKernel{
-          sumCol, counts, offsetsView, chars, numRows, stream});
-}
-
-std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type>
-buildStateValidityMask(
-    const cudf::column_view& sumCol,
-    const cudf::column_view& countCol,
-    cuda::stream_ref stream,
-    cuda::mr::device_resource_ref mr) {
-  return buildStateValidityMaskImpl(sumCol, countCol, stream, mr);
+          sumCol,
+          countCol.data<int64_t>(),
+          valid,
+          &result,
+          offsetsView,
+          chars,
+          numRows,
+          stream});
+  auto [mask, nullCount] =
+      cudf::bools_to_mask(result->view().column(0), stream, withTempMr(mr));
+  return {std::move(*mask), nullCount};
 }
 
 } // namespace detail

@@ -240,18 +240,17 @@ std::unique_ptr<cudf::column> serializeDecimalSumState(
           sumType == cudf::type_id::DECIMAL128,
       "Unsupported decimal sum column type (type is {})",
       cudf::type_to_name(sumCol.type()));
-  detail::packDecimalSumState(
+  auto [nullMask, nullCount] = detail::packDecimalSumState(
       sumType,
       offsetsType,
       sumCol,
-      countCol.data<int64_t>(),
+      countCol,
       offsetsView,
       charsPtr,
       rowCount,
-      stream);
+      stream,
+      mr);
 
-  auto [nullMask, nullCount] =
-      detail::buildStateValidityMask(sumCol, countCol, stream, mr);
   return cudf::make_strings_column(
       static_cast<cudf::size_type>(numRows),
       std::move(offsetsCol),
@@ -289,20 +288,14 @@ std::unique_ptr<cudf::column> computeDecimalAverage(
       stream,
       withTempMr(mr));
 
-  if (numRows > 0) {
-    auto const rowCount = static_cast<int32_t>(numRows);
-    const auto sumType = sumCol.type().id();
-    detail::averageRoundDecimalSum(
-        sumType,
-        sumCol,
-        countCol.data<int64_t>(),
-        out->mutable_view(),
-        rowCount,
-        stream);
-  }
-
-  auto [nullMask, nullCount] =
-      detail::buildStateValidityMask(sumCol, countCol, stream, mr);
+  auto [nullMask, nullCount] = detail::averageRoundDecimalSum(
+      sumCol.type().id(),
+      sumCol,
+      countCol,
+      out->mutable_view(),
+      numRows,
+      stream,
+      mr);
   if (nullCount > 0) {
     out->set_null_mask(std::move(nullMask), nullCount);
   }

@@ -59,6 +59,7 @@ target_link_libraries(
   velox_cudf_exec
   PUBLIC cudf::cudf nvtx3::nvtx3-cpp
   PRIVATE
+    velox_cudf_lto
     arrow
     velox_arrow_bridge
     velox_common_base
