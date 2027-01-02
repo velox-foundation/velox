@@ -62,9 +62,8 @@ DecimalSumStateColumns deserializeDecimalSumState(
  * Encodes partial decimal SUM state (DECIMAL64 or DECIMAL128 sums plus INT64
  * counts) into a single STRING column (later converted to Velox VARBINARY):
  * per-row fixed-width payloads and string offsets (INT32 or INT64 depending on
- * total char size and cuDF large-strings settings). The output null mask
- * matches buildStateValidityMask: a row is invalid if the sum or count is null,
- * or the count is zero.
+ * total char size and cuDF large-strings settings). A row is null if its sum
+ * or count is null, or its count is zero.
  *
  * @param sumCol per-row partial sums (DECIMAL64 or DECIMAL128).
  * @param countCol per-row INT64 partial row counts.
@@ -81,9 +80,8 @@ std::unique_ptr<cudf::column> serializeDecimalSumState(
 /**
  * Finalizes AVG from intermediate SUM state: divides each sum by its count on
  * device with decimal-specific rounding (see averageRoundDecimalSum),
- * producing a column of the same decimal type as the sum. Rows are null where
- * buildStateValidityMask marks them invalid (null sum/count or zero count),
- * matching serializeDecimalSumState.
+ * producing a column of the same decimal type as the sum. A row is null if
+ * its sum or count is null, or its count is zero.
  *
  * @param sumCol per-row partial sums (DECIMAL64 or DECIMAL128).
  * @param countCol per-row INT64 partial row counts.

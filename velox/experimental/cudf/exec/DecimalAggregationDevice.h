@@ -72,21 +72,23 @@ void fillOffsetsForDecimalSumState(
  * @param offsetType INT32 or INT64; selects offset storage width. sumType and
  *        offsetType are dispatched via cudf::double_type_dispatcher.
  * @param sumCol per-row sums.
- * @param counts per-row int64 counts.
+ * @param countCol per-row INT64 counts and validity.
  * @param offsetsView per-row byte offsets into chars.
  * @param chars output payload buffer.
  * @param numRows number of rows.
  * @param stream CUDA stream for the launch.
  */
-void packDecimalSumState(
+std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type>
+packDecimalSumState(
     cudf::type_id sumType,
     cudf::type_id offsetType,
     cudf::column_view sumCol,
-    const int64_t* counts,
+    cudf::column_view countCol,
     cudf::column_view offsetsView,
     uint8_t* chars,
     cudf::size_type numRows,
-    cuda::stream_ref stream);
+    cuda::stream_ref stream,
+    cuda::mr::device_resource_ref mr);
 
 /**
  * Decodes each non-null row of a serialized decimal SUM state STRING column.
@@ -107,38 +109,23 @@ bool unpackDecimalSumState(
 
 /**
  * Per-row half-up integer divide of sum by count; count == 0 writes zero
- * (validity is applied separately).
+ * (validity is returned by the same transform).
  *
  * @param sumType DECIMAL64 or DECIMAL128; selects sum storage width via
  *        cudf::type_dispatcher<cudf::dispatch_storage_type>.
  * @param sumCol per-row sums.
- * @param counts per-row counts.
+ * @param countCol per-row counts and validity.
  * @param outView output per-row averages.
  * @param numRows number of rows.
  * @param stream CUDA stream for the launch.
  */
-void averageRoundDecimalSum(
+std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type>
+averageRoundDecimalSum(
     cudf::type_id sumType,
     cudf::column_view sumCol,
-    const int64_t* counts,
+    cudf::column_view countCol,
     cudf::mutable_column_view outView,
     cudf::size_type numRows,
-    cuda::stream_ref stream);
-
-/**
- * Builds a null mask for rows where sum and count are both valid and count is
- * non-zero, for serializing state or finalizing averages.
- *
- * @param sumCol decoded sum column.
- * @param countCol decoded count column.
- * @param stream CUDA stream for the launch.
- * @param mr memory resource for the returned mask.
- * @return {null mask buffer, null count}.
- */
-std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type>
-buildStateValidityMask(
-    const cudf::column_view& sumCol,
-    const cudf::column_view& countCol,
     cuda::stream_ref stream,
     cuda::mr::device_resource_ref mr);
 

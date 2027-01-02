@@ -21,6 +21,8 @@ set(
   jit/Temporal.cu
   rounding
   jit/Rounding.cu
+  decimal_state
+  jit/DecimalState.cu
 )
 add_subdirectory(jit)
 add_subdirectory(connectors)
