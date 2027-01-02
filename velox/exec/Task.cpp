@@ -1195,27 +1195,55 @@ RowVectorPtr Task::next(ContinueFuture* future) {
       }
     }
 
-    if (runnableDrivers == 0) {
-      if (blockedDrivers > 0) {
-        if (future == nullptr) {
-          VELOX_FAIL(
-              "Cannot make progress as all remaining drivers are blocked and user are not expected to wait.");
-        } else if (!hasBarrier || underBarrier()) {
-          // NOTE: we returns null without a future if this next() call finishes
-          // a barrier processing. We expect that the caller either resume the
-          // processing by sending new splits with a new barrier request or
-          // finish the task processing by sending no more split signal.
-          std::vector<ContinueFuture> notReadyFutures;
-          for (auto& continueFuture : futures) {
-            if (!continueFuture.isReady()) {
-              notReadyFutures.emplace_back(std::move(continueFuture));
-            }
-          }
-          *future = folly::collectAny(std::move(notReadyFutures)).unit();
-        }
-      }
+    if (runnableDrivers > 0) {
+      continue;
+    }
+    // A completed barrier returns control to the caller for more splits,
+    // without a wait future.
+    if (blockedDrivers == 0 ||
+        (future != nullptr && hasBarrier && !underBarrier())) {
       return nullptr;
     }
+
+    TestValue::adjust(
+        "facebook::velox::exec::Task::next::collectBlocked", this);
+    // A driver that woke since the last pass may be the only one that can
+    // unblock the others. Retry before moving any futures.
+    bool retry{false};
+    for (auto i = 0; i < numDrivers; ++i) {
+      if (futures[i].isReady() && getDriver(i) != nullptr) {
+        retry = true;
+        break;
+      }
+    }
+
+    std::vector<ContinueFuture> blockedFutures;
+    if (!retry && future != nullptr) {
+      blockedFutures.reserve(blockedDrivers);
+      for (auto i = 0; i < numDrivers; ++i) {
+        if (getDriver(i) != nullptr) {
+          // Include drivers that woke after the readiness check so collectAny
+          // signals the caller even if no other driver can make progress.
+          TestValue::adjust(
+              "facebook::velox::exec::Task::next::moveBlocked", this);
+          blockedFutures.emplace_back(std::move(futures[i]));
+        }
+      }
+    }
+    if (auto failure = error()) {
+      std::rethrow_exception(failure);
+    }
+    if (retry) {
+      continue;
+    }
+    if (future == nullptr) {
+      VELOX_FAIL(
+          "Cannot make progress as all remaining drivers are blocked and user are not expected to wait.");
+    }
+    if (!blockedFutures.empty()) {
+      *future = folly::collectAny(std::move(blockedFutures)).unit();
+    }
+    return nullptr;
   }
 }
 
