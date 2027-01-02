@@ -26,9 +26,9 @@
 #include <boost/preprocessor/variadic/to_seq.hpp>
 
 #include <initializer_list>
-#include <optional>
 
 namespace facebook::velox::cudf_velox::jit {
+
 VELOX_GPU_COMPATIBLE constexpr cudf::errc toCudfError(Status status) {
   return status == Status::kSuccess
       ? cudf::errc::SUCCESS
@@ -36,29 +36,21 @@ VELOX_GPU_COMPATIBLE constexpr cudf::errc toCudfError(Status status) {
             static_cast<int>(cudf::errc::USER_RESERVED_BEGIN) +
             static_cast<int>(status) - 1);
 }
-static_assert(
-    toCudfError(Status::kInvalidState) < cudf::errc::USER_RESERVED_END);
 
-// Leave native cuDF errors and other consumers' reserved codes to their owners.
-constexpr std::optional<Status> fromCudfError(cudf::errc error) {
-  if (error == cudf::errc::SUCCESS) {
-    return Status::kSuccess;
-  }
-  if (error >= toCudfError(Status::kDivisionByZero) &&
-      error <= toCudfError(Status::kInvalidState)) {
-    return static_cast<Status>(
-        static_cast<int>(error) -
-        static_cast<int>(cudf::errc::USER_RESERVED_BEGIN) + 1);
-  }
-  return std::nullopt;
+constexpr Status fromCudfError(cudf::errc error) {
+  return error == cudf::errc::SUCCESS
+      ? Status::kSuccess
+      : static_cast<Status>(
+            static_cast<int>(error) -
+            static_cast<int>(cudf::errc::USER_RESERVED_BEGIN) + 1);
 }
+
 // Call from a catch handler; errors outside the supplied set are rethrown.
 inline Status fromCudfException(
     const cudf::evaluation_error& error,
     std::initializer_list<Status> handled) {
-  const auto status = fromCudfError(error.error_code());
   for (auto expected : handled) {
-    if (status == expected) {
+    if (error.error_code() == toCudfError(expected)) {
       return expected;
     }
   }

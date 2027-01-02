@@ -27,12 +27,13 @@
 #include <vector>
 
 namespace facebook::velox::cudf_velox::jit {
+
 // The descriptor and rtcx-owned bytes outlive cuDF's borrowed fragment span.
 template <velox_cudf_fragments::tag_t Fragment>
 cudf::transform_udf getUdf(std::string_view symbol) {
-  static const cudf::lto_fragment ir{
+  static const cudf::lto_fragment fatbin{
       cudf::lto_binary_type::FATBIN, velox_cudf_fragments::get<Fragment>()};
-  return {.symbol = symbol, .fragments = {&ir, 1}};
+  return {.symbol = symbol, .fragments = {&fatbin, 1}};
 }
 
 // Caller-owned buffers must outlive execution; the context is freed afterward
@@ -56,4 +57,5 @@ std::unique_ptr<cudf::table> runRows(
   }
   return cudf::transform(udf, inputs, outputs, {}, rows, stream, mr);
 }
+
 } // namespace facebook::velox::cudf_velox::jit

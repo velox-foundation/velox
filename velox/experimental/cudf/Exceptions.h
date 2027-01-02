@@ -23,6 +23,7 @@
 #include <string_view>
 
 namespace facebook::velox::cudf_velox {
+
 struct ErrorMessage {
   Status status;
   std::string_view message;
@@ -42,9 +43,12 @@ inline void throwMappedError(
 [[noreturn]] inline void translateCudfException(
     const cudf::evaluation_error& error,
     std::initializer_list<ErrorMessage> messages) {
-  if (const auto status = jit::fromCudfError(error.error_code())) {
-    throwMappedError(*status, messages);
+  for (const auto& message : messages) {
+    if (error.error_code() == jit::toCudfError(message.status)) {
+      VELOX_USER_FAIL("{}", message.message);
+    }
   }
   throw;
 }
+
 } // namespace facebook::velox::cudf_velox

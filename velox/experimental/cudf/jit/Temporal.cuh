@@ -25,6 +25,7 @@
 #include <cstdint>
 
 namespace facebook::velox::cudf_velox {
+
 template <typename Timestamp>
 __device__ inline int32_t extractYear(Timestamp timestamp) {
   using Days = cuda::std::chrono::duration<int64_t, cuda::std::ratio<86400>>;
@@ -87,4 +88,5 @@ __device__ inline double toUnixtime(int64_t ticks, int64_t ticksPerSecond) {
   result += static_cast<double>(nanos) / 1'000'000'000.0;
   return result;
 }
+
 } // namespace facebook::velox::cudf_velox
