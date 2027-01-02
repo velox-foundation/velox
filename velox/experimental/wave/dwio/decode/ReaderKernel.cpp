@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/wave/dwio/decode/ReaderKernel.h"
+#include "velox/experimental/wave/common/KernelFsCache.h"
 
 #include <fmt/format.h>
 #include <folly/Synchronized.h>
@@ -1127,7 +1128,10 @@ std::shared_ptr<const ReaderKernelText> textOf(const ReaderKernelKey& key) {
 
 std::unique_ptr<CompiledKernel> compileReaderKernel(
     const std::shared_ptr<const ReaderKernelText>& text) {
-  return CompiledKernel::getKernel(text->key, [text]() { return text->spec; });
+  // The persistent cache is keyed by the code, which 'text->key' only names.
+  return KernelFsCache::getPersistentKernel(
+      FLAGS_wave_kernel_cache_dir.empty() ? text->key : text->spec.code,
+      [text]() { return text->spec; });
 }
 
 // Returns the resources of entry 'entry' of 'kernel' and the blocks per SM of
