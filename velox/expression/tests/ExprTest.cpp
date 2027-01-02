@@ -34,6 +34,7 @@
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/FieldReference.h"
+#include "velox/expression/OrdinaryEquality.h"
 #include "velox/expression/SwitchExpr.h"
 #include "velox/functions/Udf.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -1813,6 +1814,25 @@ TEST_P(ParameterizedExprTest, caseExprBasic) {
   result = evaluate("case c2 when 100 then 1 when 200 then 2 end", vector);
   expected = makeAllNullFlatVector<int64_t>(size);
   assertEqualVectors(expected, result);
+}
+
+TEST_F(ExprTest, ordinaryEqualityIsTrue) {
+  using Mode = CompareFlags::NullHandlingMode;
+  const auto a = makeArrayVectorFromJson<int32_t>(
+      {"[1, null]", "null", "[null, 4]", "[1]", "null", "[1]"});
+  const auto b = makeArrayVectorFromJson<int32_t>(
+      {"[1, null]", "null", "[null, 5]", "[1]", "[1]", "null"});
+
+  for (vector_size_t row = 0; row < a->size(); ++row) {
+    SCOPED_TRACE(row);
+    EXPECT_EQ(
+        exec::detail::ordinaryEqualityIsTrue(
+            *a, *b, row, Mode::kNullAsIndeterminate),
+        row == 3);
+    EXPECT_EQ(
+        exec::detail::ordinaryEqualityIsTrue(*a, *b, row, Mode::kNullAsValue),
+        row == 0 || row == 3);
+  }
 }
 
 TEST_P(ParameterizedExprTest, caseExprNestedNulls) {
