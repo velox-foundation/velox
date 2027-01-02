@@ -1600,6 +1600,100 @@ PlanNodePtr UnnestNode::create(const folly::dynamic& obj, void* context) {
       std::move(source));
 }
 
+namespace {
+
+RowTypePtr parDoOutputType(
+    const std::vector<FieldAccessTypedExprPtr>& replicateVariables,
+    const RowTypePtr& functionOutputType) {
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  for (const auto& variable : replicateVariables) {
+    names.push_back(variable->name());
+    types.push_back(variable->type());
+  }
+  for (auto i = 0; i < functionOutputType->size(); ++i) {
+    names.push_back(functionOutputType->nameOf(i));
+    types.push_back(functionOutputType->childAt(i));
+  }
+  return ROW(std::move(names), std::move(types));
+}
+
+} // namespace
+
+ParDoNode::ParDoNode(
+    const PlanNodeId& id,
+    std::string functionName,
+    std::vector<TypedExprPtr> inputs,
+    std::vector<FieldAccessTypedExprPtr> replicateVariables,
+    RowTypePtr functionOutputType,
+    PlanNodePtr source)
+    : PlanNode(id),
+      functionName_{std::move(functionName)},
+      inputs_{std::move(inputs)},
+      replicateVariables_{std::move(replicateVariables)},
+      functionOutputType_{std::move(functionOutputType)},
+      sources_{std::move(source)},
+      outputType_{parDoOutputType(replicateVariables_, functionOutputType_)} {
+  VELOX_USER_CHECK(!functionName_.empty(), "ParDo function name must be set");
+  VELOX_USER_CHECK_NOT_NULL(sources_[0], "ParDo source must be set");
+  for (const auto& input : inputs_) {
+    const bool isColumn = input->isFieldAccessKind() &&
+        input->asUnchecked<FieldAccessTypedExpr>()->isInputColumn();
+    VELOX_USER_CHECK(
+        isColumn || input->isConstantKind(),
+        "ParDo inputs must be source columns or constants: {}",
+        input->toString());
+  }
+  for (const auto& variable : replicateVariables_) {
+    VELOX_USER_CHECK(
+        variable->isInputColumn(),
+        "ParDo replicated columns must be source columns: {}",
+        variable->toString());
+  }
+  folly::F14FastSet<std::string> names;
+  for (const auto& name : outputType_->names()) {
+    VELOX_USER_CHECK(
+        names.insert(name).second,
+        "ParDo output names must be unique: {}",
+        name);
+  }
+}
+
+void ParDoNode::addDetails(std::stringstream& stream) const {
+  stream << functionName_ << "(";
+  for (size_t i = 0; i < inputs_.size(); ++i) {
+    stream << (i == 0 ? "" : ", ") << inputs_[i]->toString();
+  }
+  stream << ")";
+}
+
+folly::dynamic ParDoNode::serialize() const {
+  auto obj = PlanNode::serialize();
+  obj["functionName"] = functionName_;
+  obj["inputs"] = ISerializable::serialize(inputs_);
+  obj["replicateVariables"] = ISerializable::serialize(replicateVariables_);
+  obj["functionOutputType"] = functionOutputType_->serialize();
+  return obj;
+}
+
+void ParDoNode::accept(
+    const PlanNodeVisitor& visitor,
+    PlanNodeVisitorContext& context) const {
+  visitor.visit(*this, context);
+}
+
+// static
+PlanNodePtr ParDoNode::create(const folly::dynamic& obj, void* context) {
+  return std::make_shared<ParDoNode>(
+      deserializePlanNodeId(obj),
+      obj["functionName"].asString(),
+      ISerializable::deserialize<std::vector<ITypedExpr>>(
+          obj["inputs"], context),
+      deserializeFields(obj["replicateVariables"], context),
+      deserializeRowType(obj["functionOutputType"]),
+      deserializeSingleSource(obj, context));
+}
+
 AbstractJoinNode::AbstractJoinNode(
     const PlanNodeId& id,
     JoinType joinType,
@@ -4574,6 +4668,7 @@ void PlanNode::registerSerDe() {
   registry.Register("TopNNode", TopNNode::create);
   registry.Register("TopNRowNumberNode", TopNRowNumberNode::create);
   registry.Register("UnnestNode", UnnestNode::create);
+  registry.Register("ParDoNode", ParDoNode::create);
   registry.Register("ValuesNode", ValuesNode::create);
   registry.Register("WindowNode", WindowNode::create);
   registry.Register("MarkDistinctNode", MarkDistinctNode::create);

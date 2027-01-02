@@ -120,6 +120,8 @@ velox_add_library(
   TaskTraceWriter.cpp
   TopN.cpp
   TopNRowNumber.cpp
+  ParDo.cpp
+  ParDoRewrite.cpp
   Unnest.cpp
   Values.cpp
   VectorHasher.cpp
@@ -219,6 +221,9 @@ velox_add_library(
   OutputBufferManager.h
   DefaultOutputBufferManager.h
   OutputTransportRegistry.h
+  ParDo.h
+  ParDoRewrite.h
+  ParDoSimpleFunction.h
   ParallelProject.h
   PartitionFunction.h
   PartitionedOutput.h
@@ -342,6 +347,9 @@ if(${VELOX_ENABLE_BENCHMARKS})
 endif()
 
 add_subdirectory(sort)
+if(${VELOX_ENABLE_PARSE} AND ${VELOX_ENABLE_DUCKDB})
+  add_subdirectory(pipeline)
+endif()
 if(VELOX_ENABLE_PYTHON_CALL)
   add_subdirectory(python)
 endif()

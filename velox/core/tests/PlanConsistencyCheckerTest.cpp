@@ -386,6 +386,36 @@ TEST_F(PlanConsistencyCheckerTest, hashJoin) {
 }
 
 // The checker checks the plans a fixed point runs.
+TEST_F(PlanConsistencyCheckerTest, parDo) {
+  auto projectNode = std::make_shared<ProjectNode>(
+      nextId(),
+      std::vector<std::string>{"a", "b"},
+      std::vector<TypedExprPtr>{Lit(true), Lit(1)},
+      std::make_shared<ValuesNode>(nextId(), std::vector<RowVectorPtr>{}));
+  auto parDo = [&](FieldAccessTypedExprPtr input,
+                   FieldAccessTypedExprPtr replicated) {
+    return std::make_shared<ParDoNode>(
+        nextId(),
+        "f",
+        std::vector<TypedExprPtr>{std::move(input)},
+        std::vector<FieldAccessTypedExprPtr>{std::move(replicated)},
+        ROW("x", BIGINT()),
+        projectNode);
+  };
+
+  ASSERT_NO_THROW(
+      PlanConsistencyChecker::check(
+          parDo(Col(INTEGER(), "b"), Col(BOOLEAN(), "a"))));
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(
+          parDo(Col(INTEGER(), "x"), Col(BOOLEAN(), "a"))),
+      "Field not found: x");
+  VELOX_ASSERT_THROW(
+      PlanConsistencyChecker::check(
+          parDo(Col(INTEGER(), "b"), Col(INTEGER(), "a"))),
+      "Wrong type of input column: a, INTEGER vs. BOOLEAN");
+}
+
 TEST_F(PlanConsistencyCheckerTest, fixedPoint) {
   const auto schema = ROW("x", BIGINT());
   auto body = std::make_shared<FilterNode>(
