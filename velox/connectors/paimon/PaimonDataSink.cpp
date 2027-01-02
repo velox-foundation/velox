@@ -44,7 +44,6 @@
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/connectors/paimon/PaimonDataFile.h"
 #include "velox/connectors/paimon/PaimonFileIndexWriter.h"
-#include "velox/connectors/paimon/PaimonMergeTreeWriter.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/FileSink.h"
@@ -1110,7 +1109,13 @@ PaimonDataSink::PaimonDataSink(
           PaimonSpecialFields::preorderFieldIds(
               *fileType_,
               dataFileFieldIds(*insertTableHandle_))),
-      parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)) {
+      parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)),
+      writeBufferPool_(
+          insertTableHandle_->writeOptions().primaryKeyOptions.has_value()
+              ? std::make_shared<PaimonMergeTreeWriter::BufferPool>(
+                    insertTableHandle_->writeOptions()
+                        .primaryKeyOptions->writeBufferSize)
+              : nullptr) {
   VELOX_USER_CHECK(
       !isCommitRequired(),
       "Paimon writes do not support the commit strategy: {}",
@@ -1436,6 +1441,7 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
       /*getChangelogFileBytesFn=*/
       [this, writerIndex]() { return changelogFileBytes(writerIndex); },
       info.spillStats.get(),
+      writeBufferPool_,
       std::move(compactionOptions));
 }
 

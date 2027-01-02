@@ -1142,6 +1142,14 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
        "Paimon writes do not support a 'file.format.per.level' other than "
        "'file.format' yet: 0:avro"},
       {primaryKeyTableArgs(
+           {{PaimonTableOptions::kFileFormatPerLevel, "parquet"}}),
+       "Paimon table option 'file.format.per.level' must list formats as "
+       "'level:format': parquet"},
+      {primaryKeyTableArgs(
+           {{PaimonTableOptions::kFileFormatPerLevel, "0:parquet,parquet"}}),
+       "Paimon table option 'file.format.per.level' must list formats as "
+       "'level:format': 0:parquet,parquet"},
+      {primaryKeyTableArgs(
            {{"file.format", "nimble"},
             {"file.format.per.level", "0:Nimble, 5 : Parquet"}}),
        "Paimon writes do not support a 'file.format.per.level' other than "

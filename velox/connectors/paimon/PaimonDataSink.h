@@ -341,6 +341,10 @@ class PaimonDataSink : public hive::FileDataSink {
   // or nullopt to store them as INT96.
   const std::optional<TimestampPrecision> parquetTimestampUnit_;
 
+  // The 'write-buffer-size' bytes that the writers of the buckets of a
+  // primary-key table share. Null for an append-only table.
+  const std::shared_ptr<PaimonMergeTreeWriter::BufferPool> writeBufferPool_;
+
   // Writers in the order of 'writers_'. ensureWriter() adds a writer here
   // before the base class creates its file writer.
   std::vector<BucketWriter> bucketWriters_;
