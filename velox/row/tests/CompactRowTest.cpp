@@ -82,6 +82,13 @@ class CompactRowTest : public ::testing::Test, public VectorTestBase {
         CompactRow::deserialize(serialized, asRowType(data->type()), pool()));
   }
 
+  std::string serializeRow(const RowVectorPtr& data, vector_size_t index) {
+    CompactRow row(data);
+    std::string buffer(row.rowSize(index), '\0');
+    VELOX_CHECK_EQ(row.serialize(index, buffer.data()), buffer.size());
+    return buffer;
+  }
+
   BufferPtr makeInMap(const std::vector<bool>& present) {
     auto inMap = AlignedBuffer::allocate<bool>(present.size(), pool(), false);
     auto* rawInMap = inMap->asMutable<uint64_t>();
@@ -616,6 +623,38 @@ TEST_F(CompactRowTest, arrayOfString) {
   });
 
   testRoundTrip(data);
+}
+
+TEST_F(CompactRowTest, nullArrayValuesHaveCanonicalBytes) {
+  // Rows 1 and 2 both hold [7, null, 9]; only the value under the null element
+  // differs.
+  auto arrays = makeArrayVector<int64_t>({{1, 2, 3}, {7, 759, 9}, {7, 0, 9}});
+  arrays->elements()->setNull(4, true);
+  arrays->elements()->setNull(7, true);
+  {
+    SCOPED_TRACE("arrays");
+    auto data = makeRowVector({
+        arrays,
+        makeRowVector({arrays}),
+        makeArrayVector({0, 1, 2}, arrays),
+        makeMapVector({0, 1, 2}, makeFlatVector<int32_t>({1, 1, 1}), arrays),
+    });
+    EXPECT_EQ(serializeRow(data, 1), serializeRow(data, 2));
+    testRoundTrip(data);
+  }
+  {
+    SCOPED_TRACE("flat map with array values");
+    auto data = makeRowVector({std::make_shared<FlatMapVector>(
+        pool(),
+        MAP(INTEGER(), ARRAY(BIGINT())),
+        nullptr,
+        3,
+        makeFlatVector<int32_t>({1}),
+        std::vector<VectorPtr>{arrays},
+        std::vector<BufferPtr>{nullptr})});
+    EXPECT_EQ(serializeRow(data, 1), serializeRow(data, 2));
+    testFlatMapRoundTrip(data);
+  }
 }
 
 TEST_F(CompactRowTest, map) {
