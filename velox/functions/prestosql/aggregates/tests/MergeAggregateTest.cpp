@@ -105,8 +105,10 @@ class MergeAggregateTest : public AggregationTestBase {
 
   template <typename T>
   facebook::velox::functions::qdigest::QuantileDigest<T, std::allocator<T>>
-  createQDigest(const char* inputData) {
-    if (inputData == nullptr || *inputData == '\0') {
+  createQDigest(const std::string& inputData) {
+    // Keeps the original emptiness test: an empty buffer, or one whose first
+    // byte is NUL.
+    if (inputData.empty() || inputData[0] == '\0') {
       // Use uninitialized max error, if empty input data
       return facebook::velox::functions::qdigest::
           QuantileDigest<T, std::allocator<T>>(
@@ -114,7 +116,8 @@ class MergeAggregateTest : public AggregationTestBase {
               facebook::velox::functions::qdigest::kUninitializedMaxError);
     }
     return facebook::velox::functions::qdigest::
-        QuantileDigest<T, std::allocator<T>>(std::allocator<T>(), inputData);
+        QuantileDigest<T, std::allocator<T>>(
+            std::allocator<T>(), inputData.data(), inputData.size());
   }
 
   // Function to check QDigest equality
@@ -131,8 +134,8 @@ class MergeAggregateTest : public AggregationTestBase {
     auto actualBinary = folly::base64Decode(actualBase64);
     auto expectedBinary = folly::base64Decode(expectedBase64);
     // Create QDigest objects
-    auto actual = createQDigest<T>(actualBinary.data());
-    auto expected = createQDigest<T>(expectedBinary.data());
+    auto actual = createQDigest<T>(actualBinary);
+    auto expected = createQDigest<T>(expectedBinary);
     // Use same quantiles as in QuantileDigestTestBase
     const double quantiles[] = {
         0.0001, 0.0200, 0.0300, 0.04000, 0.0500, 0.1000, 0.2000,

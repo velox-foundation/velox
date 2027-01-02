@@ -86,6 +86,61 @@ TEST_F(QDigestFunctionsTest, valueAtQuantileDouble) {
   ASSERT_NEAR(valueAtQuantile(digest, 1.0).value(), 1100.0, kMaxError);
 }
 
+TEST_F(QDigestFunctionsTest, valueAtQuantileCorruptDigest) {
+  // CAST(varbinary AS qdigest(...)) accepts any bytes, so a reader has to
+  // reject a tree the serialization does not actually hold. Here every node is
+  // childless, so each one is a separate subtree root.
+  std::string serialized;
+  const auto append = [&](const auto& value) {
+    serialized.append(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  constexpr int32_t kNodeCount{1'000};
+  append(static_cast<int8_t>(0)); // version
+  append(0.01); // maxError
+  append(0.0); // alpha
+  append(static_cast<int64_t>(0)); // landmark
+  append(-(1LL << 62)); // min
+  append(1LL << 62); // max
+  append(kNodeCount);
+  for (int32_t i = 0; i < kNodeCount; ++i) {
+    append(static_cast<int8_t>(0)); // childless node
+    append(1.0); // count
+    append(static_cast<int64_t>(i)); // value
+  }
+
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<int64_t>(
+          "value_at_quantile(c0, c1)",
+          QDIGEST_BIGINT,
+          std::optional(serialized),
+          std::optional(0.5)),
+      "Tree is corrupted. More roots than the tree can hold");
+}
+
+TEST_F(QDigestFunctionsTest, valueAtQuantileNotAQDigest) {
+  // A tdigest column cast to qdigest lands the tdigest's second field where
+  // qdigest reads alpha, so the reader has to name what is wrong.
+  std::string serialized;
+  const auto append = [&](const auto& value) {
+    serialized.append(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  append(static_cast<int8_t>(0)); // version
+  append(0.01); // maxError
+  append(1.0); // alpha, zero in every serialized qdigest
+  append(static_cast<int64_t>(0)); // landmark
+  append(static_cast<int64_t>(0)); // min
+  append(static_cast<int64_t>(1)); // max
+  append(static_cast<int32_t>(0)); // node count
+
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<int64_t>(
+          "value_at_quantile(c0, c1)",
+          QDIGEST_BIGINT,
+          std::optional(serialized),
+          std::optional(0.5)),
+      "Not a serialized qdigest: the decaying-quantiles alpha must be 0");
+}
+
 TEST_F(QDigestFunctionsTest, valueAtQuantileBigint) {
   const auto valueAtQuantile = [&](const std::optional<std::string>& input,
                                    const std::optional<double>& quantile) {
