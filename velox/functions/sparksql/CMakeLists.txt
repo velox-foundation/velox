@@ -55,6 +55,7 @@ velox_add_library(
   GetJsonObject.cpp
   Hash.cpp
   In.cpp
+  JsonTuple.cpp
   LastWin.cpp
   LeastGreatest.cpp
   Map.cpp
@@ -109,6 +110,7 @@ velox_add_library(
   InitcapFunction.h
   JavaFloatingPoint.h
   JsonObjectKeys.h
+  JsonTuple.h
   LambdaIndexUtil.h
   LastWin.h
   LeastGreatest.h

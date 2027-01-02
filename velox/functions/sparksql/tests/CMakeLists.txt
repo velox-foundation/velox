@@ -62,6 +62,7 @@ add_executable(
   JavaFloatingPointTest.cpp
   JsonArrayLengthTest.cpp
   JsonObjectKeysTest.cpp
+  JsonTupleTest.cpp
   LastWinTest.cpp
   LeastGreatestTest.cpp
   LuhnCheckTest.cpp

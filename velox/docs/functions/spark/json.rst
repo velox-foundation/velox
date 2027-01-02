@@ -126,6 +126,24 @@ JSON Functions
         SELECT json_object_keys('"hello"'); -- NULL
         SELECT json_object_keys("invalid json"); -- NULL
 
+.. spark:function:: json_tuple(jsonString, name1, name2, ...) -> row(varchar, varchar, ...)
+
+    Returns a row with one field per ``name``, holding the value of the
+    top-level field of the ``jsonString`` object with exactly that name. Each
+    ``name`` is matched literally, not as a JSON path. A string value is
+    returned without quotes and other values as compact JSON, as
+    :spark:func:`get_json_object` returns them for ``'$'``. If the object
+    repeats a name, the last non-null value is used. A field is NULL if its
+    name is NULL or the object has no non-null value for it. All fields are
+    NULL if ``jsonString`` is NULL, malformed or not an object. The row itself
+    is never NULL. The output type is determined by the expression. ::
+
+        SELECT json_tuple('{"a":1,"b":"x"}', 'a', 'b'); -- {1, x}
+        SELECT json_tuple('{"":"empty"," a":"space","*":"star"}', '', ' a', '*'); -- {empty, space, star}
+        SELECT json_tuple('{"a":{"b":[1, 2]}}', 'a'); -- {{"b":[1,2]}}
+        SELECT json_tuple('{"a":1}', 'b', NULL); -- {NULL, NULL}
+        SELECT json_tuple('[1]', 'a'); -- {NULL}
+
 .. spark:function:: to_json(jsonObject) -> jsonString
 
     Converts a JSON object (ROW, ARRAY, or MAP) into a JSON string.
