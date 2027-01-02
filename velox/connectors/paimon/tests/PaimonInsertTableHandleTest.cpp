@@ -90,7 +90,6 @@ struct HandleArgs {
   std::vector<std::string> primaryKeys{};
   std::unordered_map<std::string, std::string> options{};
   bool overwrite{false};
-  std::optional<std::string> rowKindColumn{};
   std::shared_ptr<const PaimonWriteRestore> restore{
       std::make_shared<TestWriteRestore>(4, 9)};
   std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas{};
@@ -107,7 +106,6 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
       std::move(args.primaryKeys),
       std::move(args.options),
       args.overwrite,
-      std::move(args.rowKindColumn),
       std::move(args.restore),
       std::move(args.schemas));
 }
@@ -133,7 +131,6 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_THAT(handle->primaryKeys(), testing::IsEmpty());
   EXPECT_THAT(handle->options(), testing::IsEmpty());
   EXPECT_FALSE(handle->overwrite());
-  EXPECT_EQ(handle->rowKindColumn(), std::nullopt);
   EXPECT_EQ(handle->restore(), args.restore);
   EXPECT_TRUE(handle->supportsMultiThreading());
 
@@ -790,7 +787,6 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_EQ(
         primaryKeyOptions.mergeOptions.mergeEngine,
         PaimonMergeEngine::kDeduplicate);
-    EXPECT_EQ(primaryKeyOptions.rowKindField, std::nullopt);
     EXPECT_FALSE(primaryKeyOptions.ignoreUpdateBefore);
     EXPECT_EQ(
         primaryKeyOptions.changelogProducer, PaimonChangelogProducer::kNone);
@@ -810,7 +806,6 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     // whatever 'write-only' says.
     const auto handle = makeHandle(primaryKeyTableArgs({
         {"merge-engine", "First-Row"},
-        {"rowkind.field", "kind"},
         {"ignore-update-before", "true"},
         {"data-file.thin-mode", "true"},
         {"write-buffer-size", "64 mb"},
@@ -824,7 +819,6 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
     EXPECT_EQ(
         primaryKeyOptions.mergeOptions.mergeEngine,
         PaimonMergeEngine::kFirstRow);
-    EXPECT_EQ(primaryKeyOptions.rowKindField, "kind");
     EXPECT_TRUE(primaryKeyOptions.ignoreUpdateBefore);
     EXPECT_TRUE(primaryKeyOptions.thinMode);
     EXPECT_EQ(primaryKeyOptions.writeBufferSize, 64 << 20);
@@ -1159,10 +1153,8 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
             {"changelog-file.stats-mode", "full"}}),
        "(full vs. truncate(16)) Paimon writes do not support a "
        "'changelog-file.stats-mode' other than 'metadata.stats-mode' yet"},
-      {primaryKeyTableArgs({{"rowkind.field", "x"}}),
-       "Paimon table option 'rowkind.field' must name a column: x"},
-      {primaryKeyTableArgs({{"rowkind.field", "price"}}),
-       "Paimon table option 'rowkind.field' must name a VARCHAR column: price"},
+      {primaryKeyTableArgs({{"rowkind.field", "kind"}}),
+       "Paimon writes do not support the 'rowkind.field' table option yet"},
       {primaryKeyTableArgs({{"data-evolution.enabled", "true"}}),
        "Paimon table option 'data-evolution.enabled' must not be true for a "
        "primary-key table"},
@@ -1182,36 +1174,6 @@ TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
       {primaryKeyTableArgs(
            {{"merge-engine", "first-row"}, {"sequence.field", "price"}}),
        "Paimon first-row merge engine does not support sequence.field"},
-  };
-  for (const auto& testData : testSettings) {
-    SCOPED_TRACE(testData.debugString());
-    VELOX_ASSERT_THROW(makeHandle(testData.args), testData.error);
-  }
-}
-
-TEST_F(PaimonInsertTableHandleTest, invalidRowKindColumn) {
-  struct TestParam {
-    HandleArgs args;
-    std::string error;
-
-    std::string debugString() const {
-      return error;
-    }
-  };
-  // Returns the arguments of primaryKeyTableArgs() with the row kind column
-  // 'name'.
-  const auto withRowKindColumn = [](const std::string& name) {
-    auto args = primaryKeyTableArgs({});
-    args.rowKindColumn = name;
-    return args;
-  };
-  const std::vector<TestParam> testSettings = {
-      {withRowKindColumn(""), "Paimon row kind column name must not be empty"},
-      {withRowKindColumn("kind"),
-       "Paimon row kind column must not be a column of the table: kind"},
-      {{.rowKindColumn = "_row_kind"},
-       "Paimon writes to append-only tables do not support a row kind column "
-       "yet"},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
@@ -1261,8 +1223,7 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
        "Paimon table option must be a Parquet compression codec: "
        "parquet.compression"},
       {{{"rowkind.field", "kind"}},
-       "Paimon writes to append-only tables do not support the "
-       "'rowkind.field' table option yet"},
+       "Paimon writes do not support the 'rowkind.field' table option yet"},
       {{{"data-file.external-paths", "s3://bucket/path"},
         {"data-file.external-paths.strategy", "Round-Robin"}},
        "Paimon writes do not support external data file paths yet"},
@@ -1372,7 +1333,7 @@ TEST_F(PaimonInsertTableHandleTest, serde) {
         "PaimonInsertTableHandle[tablePath file:/warehouse/db.db/t, schemaId "
         "3, rowType ROW<id:BIGINT,dt:VARCHAR,ts:TIMESTAMP,tags:ARRAY<VARCHAR>>, "
         "partitionKeys [dt], fileFormat parquet, numBuckets 4, overwrite "
-        "false, rowKindColumn none, restore TestWriteRestore[4, 9]]");
+        "false, restore TestWriteRestore[4, 9]]");
     const auto copy = ISerializable::deserialize<PaimonInsertTableHandle>(
         handle->serialize());
     EXPECT_EQ(copy->serialize(), handle->serialize());
@@ -1395,18 +1356,6 @@ TEST_F(PaimonInsertTableHandleTest, serde) {
     EXPECT_EQ(copy->restore(), nullptr);
     EXPECT_EQ(
         copy->writeOptions().fileFormat, dwio::common::FileFormat::NIMBLE);
-  }
-  {
-    auto args = primaryKeyTableArgs({});
-    args.rowKindColumn = "_row_kind";
-    const auto handle = makeHandle(args);
-    EXPECT_EQ(handle->rowKindColumn(), "_row_kind");
-    EXPECT_THAT(
-        handle->toString(), testing::HasSubstr("rowKindColumn _row_kind"));
-    const auto copy = ISerializable::deserialize<PaimonInsertTableHandle>(
-        handle->serialize());
-    EXPECT_EQ(copy->serialize(), handle->serialize());
-    EXPECT_EQ(copy->rowKindColumn(), "_row_kind");
   }
 }
 

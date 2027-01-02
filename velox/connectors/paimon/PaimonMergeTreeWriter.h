@@ -78,12 +78,10 @@ namespace facebook::velox::connector::paimon {
 /// Paimon Java's MergeTreeWriter reports them: a removed file at the level the
 /// write found it, and an added file at its last level.
 ///
-/// The 'rowkind.field' table option names the column of the row kinds of the
-/// rows. Without the option, the row kind column of the write gives them as
-/// PaimonRowKind values, as the rows of Paimon Java's writers carry their
-/// kinds, and without either all rows are inserts. The 'ignore-delete' option
-/// drops DELETE and UPDATE_BEFORE rows, and 'ignore-update-before' drops
-/// UPDATE_BEFORE rows, which then take no sequence number.
+/// Writes do not support the 'rowkind.field' table option, which names the
+/// column of the row kinds of the rows, so all rows are inserts. The
+/// 'ignore-delete' option, which drops DELETE and UPDATE_BEFORE rows, and
+/// 'ignore-update-before', which drops UPDATE_BEFORE rows, then drop none.
 ///
 /// The writer of the postpone bucket writes the rows to data files as they
 /// come, without buffering, sorting or merging them, as Paimon Java's
@@ -155,11 +153,8 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
 
   ~PaimonMergeTreeWriter() override;
 
-  /// Buffers 'data', which has the columns of the table, and then the row kind
-  /// column if the write has one. Fails as Paimon Java does for a null in a
-  /// primary key column, and for a value of the 'rowkind.field' column that
-  /// is null or not a row kind. Fails as well for a value of the row kind
-  /// column that is null or not a PaimonRowKind value.
+  /// Buffers 'data', which has the columns of the table. Fails as Paimon Java
+  /// does for a null in a primary key column.
   void write(const VectorPtr& data) override;
 
   /// Writes the buffered rows, including those spilled, to new data files, as
@@ -294,16 +289,6 @@ class PaimonMergeTreeWriter : public PaimonRecordWriter {
   const std::vector<column_index_t> primaryKeyChannels_;
   // Channels of 'primaryKeyOptions_.keys'.
   const std::vector<column_index_t> keyChannels_;
-  // Channel of the table column that the 'rowkind.field' table option names,
-  // which holds row kinds as short strings such as "+I", if the table has the
-  // option. The user defines the column, and data files store it.
-  const std::optional<column_index_t> tableRowKindChannel_;
-  // Channel of the column that the engine adds to the input after the columns
-  // of the table, which holds row kinds as PaimonRowKind values, if
-  // PaimonInsertTableHandle::rowKindColumn() is set. The writer only reads the
-  // column, and data files do not store it. Unused if 'tableRowKindChannel_' is
-  // set.
-  const std::optional<column_index_t> engineRowKindChannel_;
   // Channels that the buffer sorts by: 'keyChannels_', the sequence fields
   // that are neither key nor partition columns, and _SEQUENCE_NUMBER.
   const std::vector<column_index_t> sortChannels_;

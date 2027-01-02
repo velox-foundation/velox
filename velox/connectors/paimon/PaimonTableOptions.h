@@ -104,7 +104,7 @@ class PaimonTableOptions {
       "partial-update.remove-record-on-sequence-group";
 
   /// VARCHAR column whose values give the row kinds of the rows that writes
-  /// take.
+  /// take. Writes do not support it yet and fail if it is set. Reads ignore it.
   static constexpr const char* kRowKindField = "rowkind.field";
 
   /// Whether writes skip UPDATE_BEFORE rows.

@@ -19,7 +19,6 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -56,7 +55,6 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(
       std::move(primaryKeys),
       std::move(options),
       /*overwrite=*/true,
-      /*rowKindColumn=*/std::nullopt,
       /*restore=*/nullptr,
       std::unordered_map<int64_t, PaimonTableHandle::Schema>{});
 }
