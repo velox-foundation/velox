@@ -16,6 +16,8 @@
 
 #include "velox/experimental/wave/common/KernelFsCache.h"
 
+#include <gflags/gflags.h>
+
 #include <fmt/format.h>
 #include <glog/logging.h>
 #include <unistd.h>
@@ -26,6 +28,12 @@
 #include <string_view>
 
 namespace fs = std::filesystem;
+
+DEFINE_string(
+    wave_kernel_cache_dir,
+    "",
+    "Directory where Wave keeps compiled kernels across processes; empty for "
+    "no persistent cache");
 
 namespace facebook::velox::wave {
 
@@ -196,6 +204,16 @@ void KernelFsCache::init() {
     hashToEntries_[hash].push_back({stem});
     ++numEntries_;
   }
+}
+
+std::unique_ptr<CompiledKernel> KernelFsCache::getPersistentKernel(
+    const std::string& key,
+    KernelGenFunc genFunc) {
+  if (FLAGS_wave_kernel_cache_dir.empty()) {
+    return CompiledKernel::getKernel(key, std::move(genFunc));
+  }
+  static auto* cache = new KernelFsCache(FLAGS_wave_kernel_cache_dir);
+  return cache->getKernel(key, std::move(genFunc));
 }
 
 std::unique_ptr<CompiledKernel> KernelFsCache::getKernel(

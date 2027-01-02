@@ -16,12 +16,16 @@
 
 #pragma once
 
+#include <gflags/gflags.h>
 #include <atomic>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
 #include "velox/experimental/wave/common/Cuda.h"
+
+DECLARE_string(wave_kernel_cache_dir);
 
 namespace facebook::velox::wave {
 
@@ -43,6 +47,14 @@ namespace facebook::velox::wave {
 /// the text of its .cu, and the file name is not otherwise interpreted.
 class KernelFsCache {
  public:
+  /// Returns the kernel of 'key' from the directory of
+  /// --wave_kernel_cache_dir, compiling and storing it if it is not there, or
+  /// from CompiledKernel::getKernel() if the flag is empty. 'key' must
+  /// determine the code, e.g. be the source text.
+  static std::unique_ptr<CompiledKernel> getPersistentKernel(
+      const std::string& key,
+      KernelGenFunc genFunc);
+
   explicit KernelFsCache(const std::string& cacheDir);
 
   /// Returns a compiled kernel for the given key. If a matching source is

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include "velox/experimental/wave/common/KernelFsCache.h"
 #include "velox/experimental/wave/exec/AggregateGen.h"
 #include "velox/experimental/wave/exec/Project.h"
 #include "velox/experimental/wave/exec/TableScan.h"
@@ -2067,7 +2068,8 @@ void CompileState::makeLevelKernel(std::vector<KernelBox>& level) {
   std::unique_ptr<CompiledKernel> kernel;
   {
     PrintTime t("compile");
-    kernel = CompiledKernel::getKernel(spec.code, [spec]() { return spec; });
+    kernel = KernelFsCache::getPersistentKernel(
+        spec.code, [spec]() { return spec; });
     // Sync with compilation to serialize compile order.
     auto info = kernel->info(0);
     if (FLAGS_wave_print_time) {
