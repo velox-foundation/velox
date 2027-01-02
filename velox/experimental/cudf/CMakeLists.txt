@@ -21,6 +21,8 @@ set(
   jit/Temporal.cu
   rounding
   jit/Rounding.cu
+  iceberg
+  jit/Iceberg.cu
 )
 add_subdirectory(jit)
 add_subdirectory(connectors)
