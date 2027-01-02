@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/Exceptions.h"
 #include "velox/experimental/cudf/expression/DecimalExpressionKernels.h"
 #include "velox/experimental/cudf/expression/DecimalExpressionKernelsGpu.h"
 
@@ -59,14 +60,12 @@ const char* decimalDivisionByZeroMessage(cudf::binary_operator op) {
   }
 }
 
-void checkDecimalBinaryOpStatus(
-    DecimalBinaryOpStatus status,
-    cudf::binary_operator op) {
-  if (status == DecimalBinaryOpStatus::kDivisionByZero) {
-    VELOX_USER_FAIL("{}", decimalDivisionByZeroMessage(op));
-  }
-  if (status == DecimalBinaryOpStatus::kOverflow) {
-    VELOX_USER_FAIL("{}", decimalOverflowMessage(op));
+void checkStatus(Status status, cudf::binary_operator op) {
+  if (status != Status::kSuccess) {
+    throwMappedError(
+        status,
+        {{Status::kDivisionByZero, decimalDivisionByZeroMessage(op)},
+         {Status::kOverflow, decimalOverflowMessage(op)}});
   }
 }
 
@@ -110,7 +109,7 @@ std::unique_ptr<cudf::column> decimalBinaryOperation(
     cuda::mr::device_resource_ref mr) {
   auto [result, status] = decimalBinaryOperationWithOverflow(
       lhs, rhs, op, outputType, outputPrecision, stream, mr);
-  checkDecimalBinaryOpStatus(status, op);
+  checkStatus(status, op);
   return std::move(result);
 }
 
@@ -180,7 +179,7 @@ std::unique_ptr<cudf::column> decimalDivide(
       withTempMr(mr));
 
   const __int128_t rescaleFactor = DecimalUtil::kPowersOfTen[aRescale];
-  checkDecimalBinaryOpStatus(
+  checkStatus(
       detail::decimalDivideColumnColumn(
           inType,
           outType,
@@ -231,7 +230,7 @@ std::unique_ptr<cudf::column> decimalDivide(
   const auto outType = outputType.id();
   checkDecimalDivideTypes(inType, outType);
 
-  checkDecimalBinaryOpStatus(
+  checkStatus(
       detail::decimalDivideColumnScalar(
           inType,
           outType,
@@ -283,7 +282,7 @@ std::unique_ptr<cudf::column> decimalDivide(
   checkDecimalDivideTypes(inType, outType);
 
   const __int128_t rescaleFactor = DecimalUtil::kPowersOfTen[aRescale];
-  checkDecimalBinaryOpStatus(
+  checkStatus(
       detail::decimalDivideScalarColumn(
           inType,
           outType,
