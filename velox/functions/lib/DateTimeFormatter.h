@@ -27,15 +27,13 @@ namespace facebook::velox::functions {
 enum class DateTimeFormatterType {
   JODA,
   MYSQL,
-  // Corresponding to java.text.SimpleDateFormat in lenient mode. It is used by
-  // the 'date_format', 'from_unixtime', 'unix_timestamp' and
-  // 'to_unix_timestamp' Spark functions.
-  // TODO: this is currently no different from STRICT_SIMPLE.
+  // Matches java.text.SimpleDateFormat with lenient parsing enabled.
   LENIENT_SIMPLE,
-  // Corresponding to java.text.SimpleDateFormat in strict(lenient=false) mode.
-  // It is used by Spark 'cast date to string'.
+  // Matches java.text.SimpleDateFormat with lenient parsing disabled.
   STRICT_SIMPLE,
-  UNKNOWN
+  // Uses Joda patterns with Spark's sign convention for extended years.
+  SPARK,
+  UNKNOWN,
 };
 
 enum class DateTimeFormatSpecifier : uint8_t {
@@ -228,6 +226,11 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildMysqlDateTimeFormatter(
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
     const std::string_view& format);
+
+/// Builds a Spark formatter that prefixes positive years with '+' when they
+/// exceed the width of a year field at least four digits wide.
+Expected<std::shared_ptr<DateTimeFormatter>> buildSparkDateTimeFormatter(
+    std::string_view format);
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildSimpleDateTimeFormatter(
     const std::string_view& format,

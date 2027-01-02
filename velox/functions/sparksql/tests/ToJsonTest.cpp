@@ -343,6 +343,41 @@ TEST_F(ToJsonTest, basicTimestampUtc) {
            R"({})"}));
 }
 
+TEST_F(ToJsonTest, extendedYear) {
+  const auto timestamp = parseTimestamp("12345-07-15 18:00:00");
+  const auto input = makeRowVector(
+      {"d", "ts", "ntz"},
+      {
+          makeNullableFlatVector<int32_t>(
+              {parseDate("12345-07-15"), std::nullopt, std::nullopt}, DATE()),
+          makeNullableFlatVector<Timestamp>(
+              {std::nullopt, timestamp, std::nullopt}),
+          makeNullableFlatVector<Timestamp>(
+              {std::nullopt, std::nullopt, timestamp}, TIMESTAMP_UTC()),
+      });
+  testToJson(
+      input,
+      "+08:00",
+      makeFlatVector<std::string>({
+          R"({"d":"+12345-07-15"})",
+          R"({"ts":"+12345-07-16T02:00:00.000+08:00"})",
+          R"({"ntz":"+12345-07-15T18:00:00.000"})",
+      }));
+
+  // Spark always uses the non-legacy formatter for TIMESTAMP_NTZ.
+  setQueryConfig(
+      SparkQueryConfig::qualify(SparkQueryConfig::kLegacyDateFormatter),
+      "true");
+  testToJson(
+      input,
+      "UTC",
+      makeFlatVector<std::string>({
+          R"({"d":"12345-07-15"})",
+          R"({"ts":"12345-07-15T18:00:00.000Z"})",
+          R"({"ntz":"+12345-07-15T18:00:00.000"})",
+      }));
+}
+
 TEST_F(ToJsonTest, basicDate) {
   auto data = makeNullableFlatVector<int32_t>(
       {0, 18321, -25567, 2932896, std::nullopt}, DateType::get());
