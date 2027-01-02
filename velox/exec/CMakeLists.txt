@@ -120,6 +120,8 @@ velox_add_library(
   TaskTraceWriter.cpp
   TopN.cpp
   TopNRowNumber.cpp
+  ParDo.cpp
+  ParDoRewrite.cpp
   Unnest.cpp
   Values.cpp
   VectorHasher.cpp
@@ -219,6 +221,9 @@ velox_add_library(
   OutputBufferManager.h
   DefaultOutputBufferManager.h
   OutputTransportRegistry.h
+  ParDo.h
+  ParDoRewrite.h
+  ParDoSimpleFunction.h
   ParallelProject.h
   PartitionFunction.h
   PartitionedOutput.h
