@@ -653,6 +653,12 @@ TEST_F(ComparisonsTest, gtLtRow) {
   expectedResults = {false, true, false, true};
   testCompareRow<int64_t, int64_t>({1, 2}, {1, 2}, expectedResults);
 
+  // A decisive first field makes later nulls irrelevant for ordering.
+  testCompareRow<int64_t, int64_t>(
+      {1, std::nullopt},
+      {2, std::nullopt},
+      std::vector<std::optional<bool>>{false, false, true, true});
+
   // Row<int64_t, int64_t> with nulls
   // User Exception thrown when nulls encountered before result is determined.
   auto expectedException = "Ordering nulls is not supported";

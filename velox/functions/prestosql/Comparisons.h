@@ -24,7 +24,25 @@
 
 namespace facebook::velox::functions {
 
-#define VELOX_GEN_BINARY_EXPR(Name, Expr, ExprForFloats)       \
+namespace detail {
+
+template <typename T>
+concept ComparableView =
+    requires(const T& lhs, const T& rhs, CompareFlags flags) {
+      lhs.compare(rhs, flags);
+    };
+
+template <ComparableView T>
+int32_t compareForOrdering(const T& lhs, const T& rhs) {
+  constexpr CompareFlags kFlags{
+      .nullHandlingMode = CompareFlags::NullHandlingMode::kNullAsIndeterminate};
+  // Ordering throws if a null is encountered before the result is known.
+  return lhs.compare(rhs, kFlags).value();
+}
+
+} // namespace detail
+
+#define VELOX_GEN_BINARY_EXPR(Name, Op, ExprForFloats)         \
   template <typename T>                                        \
   struct Name {                                                \
     VELOX_DEFINE_FUNCTION_TYPES(T);                            \
@@ -33,27 +51,29 @@ namespace facebook::velox::functions {
     call(bool& result, const TInput& lhs, const TInput& rhs) { \
       if constexpr (std::is_floating_point_v<TInput>) {        \
         result = (ExprForFloats);                              \
-        return;                                                \
+      } else if constexpr (detail::ComparableView<TInput>) {   \
+        result = detail::compareForOrdering(lhs, rhs) Op 0;    \
+      } else {                                                 \
+        result = lhs Op rhs;                                   \
       }                                                        \
-      result = (Expr);                                         \
     }                                                          \
   };
 
 VELOX_GEN_BINARY_EXPR(
     LtFunction,
-    lhs < rhs,
+    <,
     util::floating_point::NaNAwareLessThan<TInput>{}(lhs, rhs));
 VELOX_GEN_BINARY_EXPR(
     GtFunction,
-    lhs > rhs,
+    >,
     util::floating_point::NaNAwareGreaterThan<TInput>{}(lhs, rhs));
 VELOX_GEN_BINARY_EXPR(
     LteFunction,
-    lhs <= rhs,
+    <=,
     util::floating_point::NaNAwareLessThanEqual<TInput>{}(lhs, rhs));
 VELOX_GEN_BINARY_EXPR(
     GteFunction,
-    lhs >= rhs,
+    >=,
     util::floating_point::NaNAwareGreaterThanEqual<TInput>{}(lhs, rhs));
 
 #undef VELOX_GEN_BINARY_EXPR
@@ -98,10 +118,8 @@ struct EqFunction {
   }
 
   // For arbitrary nested complex types. Can return null.
-  bool call(
-      bool& out,
-      const arg_type<Generic<T1>>& lhs,
-      const arg_type<Generic<T1>>& rhs) {
+  template <detail::ComparableView TInput>
+  bool call(bool& out, const TInput& lhs, const TInput& rhs) {
     static constexpr CompareFlags kFlags = CompareFlags::equality(
         CompareFlags::NullHandlingMode::kNullAsIndeterminate);
 
@@ -130,10 +148,8 @@ struct NeqFunction {
   }
 
   // For arbitrary nested complex types. Can return null.
-  bool call(
-      bool& out,
-      const arg_type<Generic<T1>>& lhs,
-      const arg_type<Generic<T1>>& rhs) {
+  template <detail::ComparableView TInput>
+  bool call(bool& out, const TInput& lhs, const TInput& rhs) {
     if (EqFunction<T>().call(out, lhs, rhs)) {
       out = !out;
       return true;
@@ -148,13 +164,10 @@ struct BetweenFunction {
   template <typename T>
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void
   call(bool& result, const T& value, const T& low, const T& high) {
-    if constexpr (std::is_floating_point_v<T>) {
-      result =
-          util::floating_point::NaNAwareGreaterThanEqual<T>{}(value, low) &&
-          util::floating_point::NaNAwareLessThanEqual<T>{}(value, high);
-      return;
+    GteFunction<TExec>().call(result, value, low);
+    if (result) {
+      LteFunction<TExec>().call(result, value, high);
     }
-    result = value >= low && value <= high;
   }
 };
 

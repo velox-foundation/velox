@@ -220,7 +220,7 @@ void applyFlatMap(
 // existing simple-function adapter.
 //
 // Complex keys that contain a null compare differently between the two paths:
-// the simple functions use kNullAsIndeterminate and throw, while
+// the simple function rejects indeterminate search keys before hashing, while
 // FlatMapVector::getKeyChannel() compares nulls as values and matches. Flat map
 // results follow the latter, which is the comparison a flat map already applies
 // when deduplicating its distinct keys.

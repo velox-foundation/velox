@@ -150,63 +150,8 @@ class RowViewTest : public functions::test::FunctionBaseTest {
   }
 
   void compareTest() {
-    auto rowVector1 = makeRowVector(
-        {makeNullableFlatVector<int32_t>({std::nullopt}),
-         makeNullableFlatVector<float>({1.0})});
-    auto rowVector2 = makeRowVector(
-        {makeNullableFlatVector<int32_t>({std::nullopt}),
-         makeNullableFlatVector<float>({2.0})});
-    {
-      DecodedVector decoded1;
-      DecodedVector decoded2;
-
-      exec::VectorReader<Row<int32_t, float>> reader1(
-          decode(decoded1, *rowVector1));
-      exec::VectorReader<Row<int32_t, float>> reader2(
-          decode(decoded2, *rowVector2));
-
-      ASSERT_TRUE(reader1.isSet(0));
-      ASSERT_TRUE(reader2.isSet(0));
-      auto l = read(reader1, 0);
-      auto r = read(reader2, 0);
-      // Default flag for all operators other than `==` is
-      // kNullAsIndeterminate
-      VELOX_ASSERT_THROW(r < l, "Ordering nulls is not supported");
-      VELOX_ASSERT_THROW(r <= l, "Ordering nulls is not supported");
-      VELOX_ASSERT_THROW(r > l, "Ordering nulls is not supported");
-      VELOX_ASSERT_THROW(r >= l, "Ordering nulls is not supported");
-
-      // Default flag for `==` is kNullAsValue
-      ASSERT_FALSE(r == l);
-
-      // Test we can pass in a flag to change the behavior for compare
-      ASSERT_LT(
-          l.compare(
-              r,
-              CompareFlags::equality(
-                  CompareFlags::NullHandlingMode::kNullAsValue)),
-          0);
-    }
-
-    // Test indeterminate ROW<integer, float> = [null, 2.0] against
-    // [null, 2.0] is indeterminate
-    {
-      auto rowVector = vectorMaker_.rowVector(
-          {BaseVector::createNullConstant(
-               ROW({{"a", INTEGER()}}), 1, pool_.get()),
-           makeNullableFlatVector<float>({1.0})});
-
-      DecodedVector decoded1;
-      exec::VectorReader<Row<int32_t, float>> reader1(
-          decode(decoded1, *rowVector1));
-      ASSERT_TRUE(reader1.isSet(0));
-      auto l = read(reader1, 0);
-      auto flags = CompareFlags::equality(
-          CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-      ASSERT_EQ(l.compare(l, flags), kIndeterminate);
-    }
-
-    // Test a layer of indirection with by wrapping the vector in a dictionary
+    using NullHandlingMode = CompareFlags::NullHandlingMode;
+    // Test a layer of indirection by wrapping the vector in a dictionary.
     {
       vector_size_t size = 2;
       auto field1Vector =
@@ -231,7 +176,8 @@ class RowViewTest : public functions::test::FunctionBaseTest {
       // ensuring correct index accessing.
       auto l = read(reader, 0);
       auto r = read(reader, 0);
-      ASSERT_TRUE(l == r);
+      const auto flags = CompareFlags::equality(NullHandlingMode::kNullAsValue);
+      ASSERT_EQ(l.compare(r, flags), 0);
     }
 
     {
@@ -270,7 +216,9 @@ class RowViewTest : public functions::test::FunctionBaseTest {
       ASSERT_TRUE(reader2.isSet(0));
       auto l = read(reader1, 0);
       auto r = read(reader2, 0);
-      ASSERT_TRUE(l > r);
+      const CompareFlags flags{
+          .nullHandlingMode = NullHandlingMode::kNullAsIndeterminate};
+      ASSERT_GT(l.compare(r, flags).value(), 0);
     }
   }
 
@@ -386,12 +334,103 @@ TEST_F(NullFreeRowViewTest, materialize) {
       1, "hi", {1, 2, 3}};
   ASSERT_EQ(reader.readNullFree(0).materialize(), expected);
 }
+
+TEST_F(NullableRowViewTest, compare) {
+  auto rows = makeRowVector(
+      {makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt, 1}),
+       makeFlatVector<int32_t>({1, 2, 1})});
+  DecodedVector decoded;
+  exec::VectorReader<Row<int32_t, int32_t>> reader(decode(decoded, *rows));
+
+  using NullHandlingMode = CompareFlags::NullHandlingMode;
+  const auto flags =
+      CompareFlags::equality(NullHandlingMode::kNullAsIndeterminate);
+  // The second field makes (NULL, 1) and (NULL, 2) unequal.
+  EXPECT_NE(reader[0].compare(reader[1], flags).value(), 0);
+  EXPECT_NE(reader[1].compare(reader[0], flags).value(), 0);
+  EXPECT_EQ(reader[0].compare(reader[0], flags), kIndeterminate);
+  EXPECT_EQ(reader[0].compare(reader[2], flags), kIndeterminate);
+
+  const auto nullAsValue =
+      CompareFlags::equality(NullHandlingMode::kNullAsValue);
+  EXPECT_EQ(reader[0].compare(reader[0], nullAsValue), 0);
+  EXPECT_NE(reader[0].compare(reader[1], nullAsValue).value(), 0);
+
+  const CompareFlags ordering{
+      .nullHandlingMode = NullHandlingMode::kNullAsIndeterminate};
+  VELOX_ASSERT_THROW(
+      reader[0].compare(reader[1], ordering),
+      "Ordering nulls is not supported");
+}
+
 TEST_F(NullFreeRowViewTest, compare) {
   compareTest();
 }
 
 TEST_F(NullFreeRowViewTest, e2eCompare) {
   e2eComparisonTest();
+}
+
+TEST_F(NullableRowViewTest, e2eCompare) {
+  using TestRow = Row<int32_t, float>;
+  registerFunction<EqFunction, bool, TestRow, TestRow>({"nullable_row_eq"});
+  registerFunction<NeqFunction, bool, TestRow, TestRow>({"nullable_row_neq"});
+  registerFunction<LtFunction, bool, TestRow, TestRow>({"nullable_row_lt"});
+
+  const auto lhs = makeRowVector(
+      {makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt, 1, 1}),
+       makeNullableFlatVector<float>({1, 1, std::nullopt, 1})});
+  const auto rhs = makeRowVector(
+      {makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt, 2, 1}),
+       makeNullableFlatVector<float>({1, 2, std::nullopt, 1})});
+  const auto input = makeRowVector({lhs, rhs});
+
+  // Equality can be decided by the second field even when the first is null.
+  assertEqualVectors(
+      makeNullableFlatVector<bool>({std::nullopt, false, false, true}),
+      evaluate("nullable_row_eq(c0, c1)", input));
+  assertEqualVectors(
+      makeNullableFlatVector<bool>({std::nullopt, true, true, false}),
+      evaluate("nullable_row_neq(c0, c1)", input));
+
+  VELOX_ASSERT_USER_THROW(
+      evaluate("nullable_row_lt(c0, c1)", input),
+      "Ordering nulls is not supported");
+  assertEqualVectors(
+      makeNullableFlatVector<bool>({std::nullopt, std::nullopt, true, false}),
+      evaluate("try(nullable_row_lt(c0, c1))", input));
+}
+
+TEST_F(NullableRowViewTest, compareDictionaryNulls) {
+  // The dictionary masks a 7 in rows 0 and 2. Row 3 exposes the same 7.
+  auto child = BaseVector::wrapInDictionary(
+      makeNulls(4, [](auto i) { return i == 0 || i == 2; }),
+      makeIndices(std::vector<vector_size_t>{0, 1, 0, 0}),
+      4,
+      makeFlatVector<int32_t>({7, 8}));
+  auto rows = makeRowVector(
+      {makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt, 1, 1}),
+       child});
+  DecodedVector decoded;
+  exec::VectorReader<Row<int32_t, int32_t>> reader(decode(decoded, *rows));
+
+  using NullHandlingMode = CompareFlags::NullHandlingMode;
+  const auto flags =
+      CompareFlags::equality(NullHandlingMode::kNullAsIndeterminate);
+  // (NULL, NULL) vs. (NULL, 8) has no definitive mismatch.
+  EXPECT_EQ(reader[0].compare(reader[1], flags), kIndeterminate);
+  EXPECT_EQ(reader[1].compare(reader[0], flags), kIndeterminate);
+
+  // (1, NULL) and (1, 7) differ even though both point to the same base row.
+  const auto nullAsValue =
+      CompareFlags::equality(NullHandlingMode::kNullAsValue);
+  EXPECT_NE(reader[2].compare(reader[3], nullAsValue).value(), 0);
+
+  const CompareFlags ordering{
+      .nullHandlingMode = NullHandlingMode::kNullAsIndeterminate};
+  VELOX_ASSERT_THROW(
+      reader[2].compare(reader[3], ordering),
+      "Ordering nulls is not supported");
 }
 
 TEST_F(NullableRowViewTest, materialize) {

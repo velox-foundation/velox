@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <folly/container/F14Set.h>
 #include <type_traits>
 
 #include "velox/expression/ComplexViewTypes.h"
@@ -1098,7 +1099,15 @@ struct ArrayUnionFunction {
 
   template <typename Out, typename In>
   void call(Out& out, const In& inputArray1, const In& inputArray2) {
-    util::floating_point::HashSetNaNAware<typename In::element_t> elementSet;
+    using Element = typename In::element_t;
+    std::conditional_t<
+        std::is_same_v<Element, exec::GenericView>,
+        folly::F14FastSet<
+            Element,
+            std::hash<Element>,
+            exec::GenericViewEqualsNullAsValue>,
+        util::floating_point::HashSetNaNAware<Element>>
+        elementSet;
     elementSet.reserve(inputArray1.size() + inputArray2.size());
     bool nullAdded = false;
     auto addItems = [&](auto& inputArray) {

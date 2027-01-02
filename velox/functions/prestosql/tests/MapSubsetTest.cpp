@@ -86,6 +86,18 @@ class MapSubsetTest : public test::FunctionBaseTest {
   }
 };
 
+TEST_F(MapSubsetTest, singleIndeterminateKey) {
+  // No duplicate or matching key is needed to detect a nested null.
+  auto map = makeMapVector(
+      {0},
+      makeArrayVectorFromJson<int32_t>({"[7, 8]"}),
+      makeFlatVector<int32_t>({5}));
+  auto keys = makeNestedArrayVectorFromJson<int32_t>({"[[1, null]]"});
+  auto input = makeRowVector({map, keys});
+  VELOX_ASSERT_USER_THROW(
+      evaluate("map_subset(c0, c1)", input), "map key cannot be indeterminate");
+}
+
 TEST_F(MapSubsetTest, bigintKey) {
   auto data = makeRowVector({
       makeMapVectorFromJson<int64_t, int32_t>({
@@ -228,8 +240,7 @@ TEST_F(MapSubsetTest, compareNullElementsThrowsException) {
   });
 
   VELOX_ASSERT_THROW(
-      evaluate("map_subset(c0, c1)", data),
-      "Comparison on null elements is not supported");
+      evaluate("map_subset(c0, c1)", data), "map key cannot be indeterminate");
 }
 
 TEST_F(MapSubsetTest, complexKeyNullsDifferByEncoding) {
@@ -251,7 +262,7 @@ TEST_F(MapSubsetTest, complexKeyNullsDifferByEncoding) {
       evaluate(
           "map_subset(c0, c1)",
           makeRowVector({flatMap->toMapVector(), searchKeys})),
-      "Comparison on null elements is not supported");
+      "map key cannot be indeterminate");
 
   assertEqualVectors(
       evaluate("map_subset(c0, c1)", makeRowVector({flatMap, searchKeys})),

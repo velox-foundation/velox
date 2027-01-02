@@ -50,7 +50,8 @@ Map Functions
 
     Returns a map with new key-value pairs appended to the input map. The new keys are provided in the first array parameter and corresponding values in the second array parameter.
     Keys and values arrays must have the same length. New keys must not already exist in the input map. Duplicate keys in the new keys array are not allowed.
-    Null keys are ignored. Null values are preserved in the output map. For REAL and DOUBLE, NaNs (Not-a-Number) are considered equal. ::
+    Null keys are ignored. Keys containing nested nulls raise an error.
+    Null values are preserved in the output map. For REAL and DOUBLE, NaNs (Not-a-Number) are considered equal. ::
 
         SELECT map_append(MAP(ARRAY[1, 2], ARRAY[10, 20]), ARRAY[3, 4], ARRAY[30, 40]); -- {1 -> 10, 2 -> 20, 3 -> 30, 4 -> 40}
         SELECT map_append(MAP(ARRAY['a', 'b'], ARRAY[1, 2]), ARRAY['c'], ARRAY[3]); -- {'a' -> 1, 'b' -> 2, 'c' -> 3}
@@ -62,7 +63,8 @@ Map Functions
 
     Returns a map with values updated for the specified keys. If a key exists in the input map, its value is updated in place (preserving original order). If a key doesn't exist, it is added to the end of the map.
     Keys and values arrays must have the same length. Duplicate keys in the keys array are not allowed.
-    Null keys are ignored. Null values are preserved in the output map. For REAL and DOUBLE, NaNs (Not-a-Number) are considered equal. ::
+    Null keys are ignored. Keys containing nested nulls raise an error.
+    Null values are preserved in the output map. For REAL and DOUBLE, NaNs (Not-a-Number) are considered equal. ::
 
         SELECT map_update(MAP(ARRAY[1, 2, 3], ARRAY[10, 20, 30]), ARRAY[2, 4], ARRAY[200, 400]); -- {1 -> 10, 2 -> 200, 3 -> 30, 4 -> 400}
         SELECT map_update(MAP(ARRAY['a', 'b'], ARRAY[1, 2]), ARRAY['a', 'c'], ARRAY[100, 300]); -- {'a' -> 100, 'b' -> 2, 'c' -> 300}
@@ -93,6 +95,10 @@ Map Functions
     Returns a map created from the given array of entries. Keys are not allowed to be null or to contain nulls. ::
 
         SELECT map_from_entries(ARRAY[(1, 'x'), (2, 'y')]); -- {1 -> 'x', 2 -> 'y'}
+
+.. function:: map_key_exists(map(K,V), K) -> boolean
+
+    Shortcut for ``contains(map_keys(m), k)``.
 
 .. function:: map_normalize(map(varchar,double)) -> map(varchar,double)
 
@@ -163,7 +169,9 @@ Map Functions
 
 .. function:: map_subset(map(K,V), array(k)) -> map(K,V)
 
-    Constructs a map from those entries of ``map`` for which the key is in the array given
+    Constructs a map from entries whose keys are in the given array.
+    Null search keys are ignored. Search keys containing nested nulls raise an
+    error for ordinary maps. Flat maps compare nested nulls as values.
     For keys containing REAL and DOUBLE, NANs (Not-a-Number) are considered equal. ::
 
         SELECT map_subset(MAP(ARRAY[1,2], ARRAY['a','b']), ARRAY[10]); -- {}
@@ -210,7 +218,8 @@ Map Functions
 .. function:: map_keys_overlap(map(K,V), array(K)) -> boolean
 
     Returns true if any key in the map matches any element in the given array, false otherwise.
-    Returns false if either the map or array is empty. Null keys in the array are ignored. ::
+    Returns false if either the map or array is empty. The function ignores
+    null search keys and search keys containing nested nulls. ::
 
         SELECT map_keys_overlap(MAP(ARRAY[1, 2, 3], ARRAY[10, 20, 30]), ARRAY[1, 5]); -- true
         SELECT map_keys_overlap(MAP(ARRAY[1, 2, 3], ARRAY[10, 20, 30]), ARRAY[4, 5]); -- false
@@ -295,7 +304,8 @@ Map Functions
 
 .. function:: multimap_from_entries(array(row(K,V))) -> map(K,array(V))
 
-    Returns a multimap created from the given array of entries. Each key can be associated with multiple values. ::
+    Groups values by key in input order. Entries and keys must be non-null,
+    and keys must not contain nested nulls. Values may be null. ::
 
         SELECT multimap_from_entries(ARRAY[(1, 'x'), (2, 'y'), (1, 'z')]); -- {1 -> ['x', 'z'], 2 -> ['y']}
 

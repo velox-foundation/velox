@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include "velox/common/base/Status.h"
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/functions/Udf.h"
 
@@ -24,11 +25,25 @@ template <typename TExec>
 struct MapKeyExists {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
 
-  void call(
+  Status call(
       bool& out,
       const arg_type<Map<Generic<T1>, Generic<T2>>>& inputMap,
       const arg_type<Generic<T1>>& key) {
-    out = (inputMap.find(key) != inputMap.end());
+    static constexpr auto kFlags = CompareFlags::equality(
+        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+    // Match contains(map_keys(inputMap), key).
+    for (const auto& entry : inputMap) {
+      const auto result = entry.first.compare(key, kFlags);
+      VELOX_USER_RETURN(
+          !result.has_value(),
+          "contains does not support arrays with elements that contain null");
+      if (result.value() == 0) {
+        out = true;
+        return Status::OK();
+      }
+    }
+    out = false;
+    return Status::OK();
   }
 };
 

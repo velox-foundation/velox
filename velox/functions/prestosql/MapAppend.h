@@ -170,21 +170,6 @@ struct MapAppendVarcharFunction {
   }
 };
 
-struct MapAppendFunctionEqualComparator {
-  bool operator()(const exec::GenericView& lhs, const exec::GenericView& rhs)
-      const {
-    static constexpr auto kEqualValueAtFlags = CompareFlags::equality(
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-
-    auto result = lhs.compare(rhs, kEqualValueAtFlags);
-
-    VELOX_USER_CHECK(
-        result.has_value(), "Comparison on null elements is not supported");
-
-    return result.value() == 0;
-  }
-};
-
 /// Generic implementation for complex types.
 template <typename TExec>
 struct MapAppendFunction {
@@ -205,10 +190,12 @@ struct MapAppendFunction {
     folly::F14FastSet<
         exec::GenericView,
         std::hash<exec::GenericView>,
-        MapAppendFunctionEqualComparator>
+        exec::GenericViewEqualsNullAsValue>
         existingKeys;
 
     for (const auto& entry : inputMap) {
+      VELOX_USER_CHECK(
+          !entry.first.containsNull(), "map key cannot be indeterminate");
       existingKeys.emplace(entry.first);
     }
 
@@ -217,7 +204,7 @@ struct MapAppendFunction {
     folly::F14FastSet<
         exec::GenericView,
         std::hash<exec::GenericView>,
-        MapAppendFunctionEqualComparator>
+        exec::GenericViewEqualsNullAsValue>
         newKeys;
 
     auto keysIt = keys.begin();
@@ -226,6 +213,8 @@ struct MapAppendFunction {
     for (; keysIt != keys.end(); ++keysIt, ++valuesIt) {
       if (keysIt->has_value()) {
         const auto& key = keysIt->value();
+        VELOX_USER_CHECK(
+            !key.containsNull(), "map key cannot be indeterminate");
 
         // Check if key already exists in the input map
         VELOX_USER_CHECK(

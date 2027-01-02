@@ -23,6 +23,31 @@ namespace {
 
 class MultimapFromEntriesTest : public test::FunctionBaseTest {};
 
+TEST_F(MultimapFromEntriesTest, indeterminateKey) {
+  const auto keys = makeArrayVectorFromJson<int64_t>({"[1,null]"});
+  const auto entries = makeRowVector({keys, makeFlatVector<int64_t>({1})});
+  const auto input = makeRowVector({makeArrayVector({0}, entries)});
+  VELOX_ASSERT_USER_THROW(
+      evaluate("multimap_from_entries(c0)", input),
+      "map key cannot be indeterminate: {1, null}");
+}
+
+TEST_F(MultimapFromEntriesTest, complexKeys) {
+  const auto keys = makeArrayVectorFromJson<int64_t>(
+      {"[1]", "[2,null]", "[2,null]", "[3]", "[3]"});
+  const auto values =
+      makeNullableFlatVector<int64_t>({1, 2, 3, 4, std::nullopt});
+  const auto input =
+      makeRowVector({makeArrayVector({0, 3}, makeRowVector({keys, values}))});
+  const auto result = evaluate("try(multimap_from_entries(c0))", input);
+  auto expected = makeMapVector(
+      {0, 0},
+      makeArrayVectorFromJson<int64_t>({"[3]"}),
+      makeArrayVectorFromJson<int64_t>({"[4,null]"}));
+  expected->setNull(0, true);
+  assertEqualVectors(expected, result);
+}
+
 TEST_F(MultimapFromEntriesTest, basic) {
   auto row = [](std::vector<variant>&& inputs) {
     return variant::row(std::move(inputs));

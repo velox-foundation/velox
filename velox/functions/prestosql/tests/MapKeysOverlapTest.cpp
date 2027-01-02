@@ -53,6 +53,18 @@ class MapKeysOverlapTest : public test::FunctionBaseTest {
   }
 };
 
+TEST_F(MapKeysOverlapTest, nestedNulls) {
+  auto map = makeMapVector(
+      {0, 1},
+      makeArrayVectorFromJson<int32_t>({"[1, null]", "[7, 8]"}),
+      makeFlatVector<int32_t>({5, 6}));
+  auto keys = makeNestedArrayVectorFromJson<int32_t>(
+      {"[[1, null], [1, null]]", "[[1, null], [7, 8]]"});
+  assertEqualVectors(
+      makeFlatVector<bool>({false, true}),
+      evaluate("map_keys_overlap(c0, c1)", makeRowVector({map, keys})));
+}
+
 TEST_F(MapKeysOverlapTest, basicIntegerKeys) {
   auto inputMap = makeMapVector<int32_t, int32_t>({
       {{1, 10}, {2, 20}, {3, 30}},

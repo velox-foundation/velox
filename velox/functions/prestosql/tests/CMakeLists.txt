@@ -90,9 +90,11 @@ add_executable(
   MapFilterTest.cpp
   MapFromEntriesTest.cpp
   MapIntersectTest.cpp
+  MapKeyExistsTest.cpp
   MapKeysOverlapTest.cpp
   MapNormalizeTest.cpp
   MapValuesInRangeTest.cpp
+  MapSubsetTest.cpp
   MapSubsetKeyInRangeTest.cpp
   RemapKeysTest.cpp
   MapTopNTest.cpp

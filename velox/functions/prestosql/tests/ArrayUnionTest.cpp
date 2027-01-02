@@ -163,6 +163,16 @@ TEST_F(ArrayUnionTest, complexTypes) {
       "array_union(c0, c1)", {arrayOfArrays1, arrayOfArrays2}, expected);
 }
 
+TEST_F(ArrayUnionTest, nestedNulls) {
+  const auto lhs = makeNestedArrayVectorFromJson<int64_t>({"[[null, 1]]"});
+  const auto rhs =
+      makeNestedArrayVectorFromJson<int64_t>({"[[null, 2], [null, 1]]"});
+  const auto expected =
+      makeNestedArrayVectorFromJson<int64_t>({"[[null, 1], [null, 2]]"});
+
+  testExpression("array_union(c0, c1)", {lhs, rhs}, expected);
+}
+
 /// Union two floating point arrays including extreme values like infinity and
 /// NaN.
 TEST_F(ArrayUnionTest, floatingPointType) {

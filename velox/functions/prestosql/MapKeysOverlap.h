@@ -84,23 +84,6 @@ struct MapKeysOverlapVarcharFunction {
   }
 };
 
-struct MapKeysOverlapFunctionEqualComparator {
-  bool operator()(const exec::GenericView& lhs, const exec::GenericView& rhs)
-      const {
-    static constexpr auto kEqualValueAtFlags = CompareFlags::equality(
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-
-    auto result = lhs.compare(rhs, kEqualValueAtFlags);
-
-    // If comparison returns indeterminate (null), treat as not equal
-    if (!result.has_value()) {
-      return false;
-    }
-
-    return result.value() == 0;
-  }
-};
-
 template <typename TExec>
 struct MapKeysOverlapFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
@@ -115,9 +98,9 @@ struct MapKeysOverlapFunction {
     }
 
     searchKeys_.clear();
-    for (const auto& key : keys) {
-      if (key.has_value()) {
-        searchKeys_.emplace(key.value());
+    for (const auto& key : keys.skipNulls()) {
+      if (!key.containsNull()) {
+        searchKeys_.emplace(key);
       }
     }
 
@@ -140,7 +123,7 @@ struct MapKeysOverlapFunction {
   folly::F14FastSet<
       exec::GenericView,
       std::hash<exec::GenericView>,
-      MapKeysOverlapFunctionEqualComparator>
+      exec::GenericViewEqualsNullAsValue>
       searchKeys_;
 };
 

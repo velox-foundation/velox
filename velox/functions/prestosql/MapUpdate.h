@@ -174,21 +174,6 @@ struct MapUpdateVarcharFunction {
   }
 };
 
-struct MapUpdateFunctionEqualComparator {
-  bool operator()(const exec::GenericView& lhs, const exec::GenericView& rhs)
-      const {
-    static constexpr auto kEqualValueAtFlags = CompareFlags::equality(
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-
-    auto result = lhs.compare(rhs, kEqualValueAtFlags);
-
-    VELOX_USER_CHECK(
-        result.has_value(), "Comparison on null elements is not supported");
-
-    return result.value() == 0;
-  }
-};
-
 /// Generic implementation for complex types.
 template <typename TExec>
 struct MapUpdateFunction {
@@ -209,12 +194,15 @@ struct MapUpdateFunction {
         exec::GenericView,
         size_t,
         std::hash<exec::GenericView>,
-        MapUpdateFunctionEqualComparator>
+        exec::GenericViewEqualsNullAsValue>
         updateKeyIndex;
     for (size_t i = 0; i < keys.size(); ++i) {
       if (keys[i].has_value()) {
+        const auto& key = keys[i].value();
         VELOX_USER_CHECK(
-            updateKeyIndex.emplace(keys[i].value(), i).second,
+            !key.containsNull(), "map key cannot be indeterminate");
+        VELOX_USER_CHECK(
+            updateKeyIndex.emplace(key, i).second,
             "Duplicate key in keys array");
       }
     }
@@ -223,11 +211,13 @@ struct MapUpdateFunction {
     folly::F14FastSet<
         exec::GenericView,
         std::hash<exec::GenericView>,
-        MapUpdateFunctionEqualComparator>
+        exec::GenericViewEqualsNullAsValue>
         usedUpdateKeys;
 
     // Process entries from input map, updating values where needed.
     for (const auto& entry : inputMap) {
+      VELOX_USER_CHECK(
+          !entry.first.containsNull(), "map key cannot be indeterminate");
       auto it = updateKeyIndex.find(entry.first);
       if (it != updateKeyIndex.end()) {
         // Key is being updated - use new value.

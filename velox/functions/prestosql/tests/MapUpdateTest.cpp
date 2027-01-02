@@ -46,6 +46,19 @@ class MapUpdateTest : public test::FunctionBaseTest {
   }
 };
 
+TEST_F(MapUpdateTest, singleIndeterminateKey) {
+  // No duplicate or matching key is needed to detect a nested null.
+  auto map = makeMapVector(
+      {0},
+      makeArrayVectorFromJson<int32_t>({"[7, 8]"}),
+      makeFlatVector<int32_t>({5}));
+  auto keys = makeNestedArrayVectorFromJson<int32_t>({"[[1, null]]"});
+  auto input = makeRowVector({map, keys, makeArrayVector<int32_t>({{9}})});
+  VELOX_ASSERT_USER_THROW(
+      evaluate("map_update(c0, c1, c2)", input),
+      "map key cannot be indeterminate");
+}
+
 TEST_F(MapUpdateTest, basicUpdate) {
   auto data = makeRowVector({
       makeMapVectorFromJson<int64_t, int32_t>({
