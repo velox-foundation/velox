@@ -121,7 +121,7 @@ std::string initRowNullFlags(
     inits << fmt::format(
         "({} ? 0 : {}U) {}",
         state.isNull(keys[i]),
-        1U << i,
+        1U << (i & 31),
         (i < end - 1 ? " | " : ""));
   }
   return inits.str();

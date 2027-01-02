@@ -139,8 +139,10 @@ struct ArenaStatus {
 
 /// A class that manages a set of GpuSlabs. It is able to adapt itself by
 /// growing the number of its managed GpuSlab's when extreme memory
-/// fragmentation happens.
-class GpuArena {
+/// fragmentation happens. With a caching allocator (GpuAllocator::isCaching())
+/// there are no slabs: each buffer is an allocation of its own and is freed to
+/// the allocator, so that others can use the memory at once.
+class GpuArena : public std::enable_shared_from_this<GpuArena> {
  public:
   GpuArena(
       uint64_t singleArenaCapacity,
@@ -185,7 +187,7 @@ class GpuArena {
 
   void setSizes(uint64_t arenaSize, uint64_t standbyCapacity) {
     singleArenaCapacity_ = arenaSize;
-    standbyCapacity_ = allocator_->isCaching() ? 0 : standbyCapacity;
+    standbyCapacity_ = standbyCapacity;
   }
 
   bool isDevice() const {
@@ -197,6 +199,15 @@ class GpuArena {
   ArenaStatus checkBuffers();
 
   std::string toString() const;
+
+  /// Slabs, retained and live bytes (retained - free) and the largest free
+  /// block, for a memory report.
+  std::string usage();
+
+  /// With VELOX_WAVE_ALLOC_SITES, the 'top' allocation sites with the most
+  /// live bytes, their buffers and bytes, each site as its symbolized
+  /// frames. Empty otherwise.
+  std::string liveSites(int32_t top);
 
  private:
   // A preallocated array of Buffer handles for memory of 'this'.
@@ -210,6 +221,12 @@ class GpuArena {
   // excluding magic numbers and padding.
   WaveBufferPtr getBuffer(void* ptr, size_t capacity, size_t size);
 
+  // Allocates a buffer from a caching allocator.
+  WaveBufferPtr allocateSingle(uint64_t bytes);
+
+  // Adds the freed 'buffer' to the free list of Buffers.
+  void recycleBuffer(Buffer* buffer);
+
   // Serializes all activity in 'this'.
   std::mutex mutex_;
 
@@ -220,7 +237,7 @@ class GpuArena {
   // Head of Buffer free list.
   Buffer* firstFreeBuffer_{nullptr};
 
-  // Total capacity in all arenas.
+  // Total capacity in all arenas, or of all buffers without slabs.
   uint64_t capacity_{0};
 
   // Capacity in bytes for a single GpuSlab managed by this.

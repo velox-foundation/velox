@@ -15,13 +15,57 @@
  */
 
 #include "velox/experimental/wave/exec/TableScan.h"
+
+#include <algorithm>
+
+#include <folly/Synchronized.h>
+
 #include "velox/common/time/Timer.h"
+#include "velox/connectors/common/FileColumnHandle.h"
 #include "velox/exec/Task.h"
 #include "velox/experimental/wave/exec/WaveDriver.h"
 #include "velox/experimental/wave/exec/WaveSplitReader.h"
+#include "velox/experimental/wave/vector/WaveVector.h"
 #include "velox/expression/Expr.h"
 
 namespace facebook::velox::wave {
+
+namespace {
+folly::Synchronized<ColumnTransformResolver>& columnTransformResolver() {
+  static folly::Synchronized<ColumnTransformResolver> resolver;
+  return resolver;
+}
+} // namespace
+
+void registerColumnTransformResolver(ColumnTransformResolver resolver) {
+  *columnTransformResolver().wlock() = std::move(resolver);
+}
+
+std::optional<ColumnTransform> columnTransform(
+    const connector::ColumnHandle& handle) {
+  auto* file = dynamic_cast<const connector::FileColumnHandle*>(&handle);
+  if (file == nullptr || !file->postProcessor()) {
+    return ColumnTransform::kNone;
+  }
+  auto resolver = columnTransformResolver().rlock();
+  if (!*resolver) {
+    return std::nullopt;
+  }
+  return (*resolver)(handle);
+}
+
+bool isTransformSupported(ColumnTransform transform, const Type& type) {
+  if (transform == ColumnTransform::kNone) {
+    return true;
+  }
+  if (!type.isRow()) {
+    return WaveVector::canPadNulls(type);
+  }
+  const auto& fields = type.asRow().children();
+  return std::all_of(fields.begin(), fields.end(), [](const auto& field) {
+    return WaveVector::canPadNulls(*field);
+  });
+}
 
 std::atomic<uint64_t> TableScan::ioWaitNanos_;
 
@@ -163,7 +207,10 @@ BlockingReason TableScan::nextSplit(ContinueFuture* future) {
         outputType_, tableHandle_, columnHandles_, connectorQueryCtx_.get());
     waveDataSource_ = dataSource_->toWaveDataSource();
     VELOX_CHECK_NOT_NULL(waveDataSource_);
-    waveDataSource_->setOutputOperands(defines_, sharedState_);
+    waveDataSource_->setOutputOperands(defines_, sharedState_, loads_);
+    if (!padNullColumns_.empty()) {
+      waveDataSource_->setPadNullColumns(padNullColumns_);
+    }
   }
   if (connectorSplit->dataSource) {
     ++numPreloadedSplits_;
@@ -198,6 +245,7 @@ void TableScan::preload(std::shared_ptr<connector::ConnectorSplit> split) {
       [type = outputType_,
        table = tableHandle_,
        columns = columnHandles_,
+       padNullColumns = padNullColumns_,
        connector = connector_,
        ctx = driver_->operatorCtx()->createConnectorQueryCtx(
            split->connectorId, planNodeId_, connectorPool_),
@@ -222,6 +270,9 @@ void TableScan::preload(std::shared_ptr<connector::ConnectorSplit> split) {
         // it, and this may run after the preloading driver is gone. The driver
         // that reads the split gives the split reader its operands in
         // setFromDataSource().
+        if (!padNullColumns.empty()) {
+          ptr->toWaveDataSource()->setPadNullColumns(padNullColumns);
+        }
         ptr->toWaveDataSource()->addSplit(split);
         return ptr;
       });

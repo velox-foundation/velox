@@ -349,7 +349,10 @@ void Driver::initializeOperators() {
   }
   operatorsInitialized_ = true;
   for (auto& op : operators_) {
-    op->initialize();
+    // A driver adapter may have initialized the operators it inspected.
+    if (!op->isInitialized()) {
+      op->initialize();
+    }
   }
 }
 

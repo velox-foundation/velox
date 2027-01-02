@@ -26,7 +26,11 @@
 DECLARE_int32(max_streams_per_driver);
 
 namespace facebook::velox::wave {
-enum class Advance { kBlocked, kResult, kFinished };
+// kNeedInput: the source takes batches from addInput() and has none.
+enum class Advance { kBlocked, kResult, kFinished, kNeedInput };
+
+class HostInput;
+class WaveCarryBridge;
 
 struct Pipeline {
   // Wave operators replacing 'cpuOperators_' on GPU path.
@@ -182,7 +186,9 @@ struct WaveRuntimeObjects {
 };
 
 /// Operator that replaces a sequence of Velox Operators offloaded to Wave.
-class WaveDriver : public exec::SourceOperator {
+/// The first Wave operator is a source: a scan or Values, or a HostInput that
+/// takes the batches of the Velox operator before the WaveDriver.
+class WaveDriver : public exec::Operator {
  public:
   WaveDriver(
       exec::DriverCtx* driverCtx,
@@ -195,7 +201,54 @@ class WaveDriver : public exec::SourceOperator {
       std::vector<std::pair<int32_t, Variant>> constantResults,
       std::shared_ptr<WaveRuntimeObjects> runtime);
 
+  ~WaveDriver() override;
+
+  WaveDriver(const WaveDriver&) = delete;
+  WaveDriver& operator=(const WaveDriver&) = delete;
+  WaveDriver(WaveDriver&&) = delete;
+  WaveDriver& operator=(WaveDriver&&) = delete;
+
   RowVectorPtr getOutput() override;
+
+  bool needsInput() const override;
+
+  void addInput(RowVectorPtr input) override;
+
+  void noMoreInput() override;
+
+  /// The source if it takes the batches of the Velox operator before, else
+  /// nullptr.
+  HostInput* hostInput() const {
+    return hostInput_;
+  }
+
+  /// Makes each output batch go to 'bridge' too, for the WaveDriver that
+  /// resumes after the Velox operators that take the batch.
+  void setCarryOut(std::shared_ptr<WaveCarryBridge> bridge);
+
+  /// Keeps 'owner' alive until 'this' and its results are destructed.
+  void keepAlive(std::shared_ptr<void> owner) {
+    keepAlive_ = std::move(owner);
+  }
+
+  const RowTypePtr& outputType() const {
+    return outputType_;
+  }
+
+  /// Takes the device side results of a query's WaveDrivers in place of
+  /// Velox vectors. Called on the driver threads. The result is valid until
+  /// the call returns: the next batch reuses its buffers.
+  using DeviceResultConsumer = std::function<void(const WaveDeviceResult&)>;
+
+  /// Sets the consumer of the results of the query with 'queryId', or
+  /// removes it if 'consumer' is nullptr. While it is set, the query's
+  /// WaveDrivers that make host results give each result to 'consumer'
+  /// instead of converting it to Velox, and produce no output. A WaveDriver
+  /// whose output goes to Velox operators before another WaveDriver (see
+  /// setCarryOut()) keeps producing output.
+  static void setDeviceResultConsumer(
+      const std::string& queryId,
+      DeviceResultConsumer consumer);
 
   exec::BlockingReason isBlocked(ContinueFuture* future) override;
 
@@ -343,8 +396,15 @@ class WaveDriver : public exec::SourceOperator {
   // resources shared between WaveDrivers go away.
   std::shared_ptr<WaveBarrier> barrier_;
 
+  // Memory of another WaveDriver that 'this' references, e.g. the columns
+  // carried around Velox operators. Destructed after everything else that
+  // could reference it.
+  std::shared_ptr<void> keepAlive_;
+
   std::shared_ptr<GpuArena> arena_;
   std::shared_ptr<GpuArena> deviceArena_;
+  // Output batches reported by --wave_arena_report.
+  int64_t numArenaReports_{0};
 
   // States of 'this' that are not shared with other WaveDrivers, e.g. a
   // partial group by. Destructed after the streams in 'pipelines_'.
@@ -398,6 +458,25 @@ class WaveDriver : public exec::SourceOperator {
   RowVectorPtr result_;
 
   bool hasError_{false};
+
+  HostInput* hostInput_{nullptr};
+
+  // Set by processArrived() if a stream of the first pipeline waits for a
+  // batch from addInput().
+  bool waitingForInput_{false};
+
+  // Gives the columns of the last carried batch back to the stream that made
+  // them, so that its next batch reuses their memory.
+  void takeBackCarried();
+
+  std::shared_ptr<WaveCarryBridge> carryOut_;
+
+  // The stream of the last batch in 'carryOut_', which waits in 'pipelines_'
+  // until 'this' continues. nullptr if no batch is out.
+  WaveStream* carriedFrom_{nullptr};
+
+  // The operands of the columns of 'carryOut_'.
+  std::vector<OperandId> carriedIds_;
 
   // Number of times a pipeline ended in a full or finished resettable sink
   // whose contents went to the next pipeline.

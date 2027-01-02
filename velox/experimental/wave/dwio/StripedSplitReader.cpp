@@ -26,11 +26,13 @@ namespace facebook::velox::wave {
 void StripedSplitReader::setDriver(
     const DefinesMap* defines,
     const SubfieldMap* subfields,
-    std::shared_ptr<SharedScanState> sharedState) {
+    std::shared_ptr<SharedScanState> sharedState,
+    std::shared_ptr<const DelayedLoads> loads) {
   VELOX_CHECK_EQ(stripeIdx_, -1, "The driver of a split is set before reading");
   defines_ = defines;
   subfields_ = subfields;
   sharedState_ = std::move(sharedState);
+  loads_ = std::move(loads);
   if (hasDriver()) {
     driverSet();
   }
@@ -129,13 +131,24 @@ void StripedSplitReader::schedule(WaveStream& waveStream, int32_t maxRows) {
   }
   ReadStream::launch(std::move(exe), nextRow_, rowSet);
   nextRow_ += numRows;
+  if (nextRow_ >= stripeRows_) {
+    // The ReadStreams of the stripe own it from here and free it when their
+    // batches are complete.
+    completedRows_ += stripeRows_;
+    nextRow_ = 0;
+    binding_ = nullptr;
+  }
 }
 
 std::unique_ptr<ReadStream> StripedSplitReader::makeReadStream(
     std::shared_ptr<StripeBinding> binding,
     WaveStream& waveStream) {
   return std::make_unique<ReadStream>(
-      std::move(binding), waveStream, params_.ioStatistics.get(), fileInfo_);
+      std::move(binding),
+      waveStream,
+      params_.ioStatistics.get(),
+      fileInfo_,
+      loads_);
 }
 
 std::unordered_map<std::string, RuntimeCounter>

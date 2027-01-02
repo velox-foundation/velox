@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_wave_vector ToVelox.cpp ToVelox.cu WaveVector.cpp)
+add_library(velox_wave_vector Compact.cu ToVelox.cpp ToVelox.cu WaveVector.cpp)
 
 target_compile_options(velox_wave_vector PRIVATE ${VELOX_CUDA_DEBUG_FLAGS})
 

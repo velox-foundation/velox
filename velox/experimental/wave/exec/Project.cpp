@@ -175,6 +175,16 @@ bool anyContinuable(LaunchControl& control) {
 }
 } // namespace
 
+void Project::scheduleLoads(WaveStream& stream, int32_t levelIdx) {
+  for (const auto& load : loads_) {
+    if (load.levelIdx == levelIdx) {
+      auto* scan = stream.operandExecutable(load.rowNumbers);
+      VELOX_CHECK_NOT_NULL(scan);
+      scan->scheduleLoad(load.loadIdx, load.filterIndices);
+    }
+  }
+}
+
 void Project::schedule(WaveStream& stream, int32_t maxRows) {
   int32_t firstLevel = 0;
   auto& controls = stream.launchControls(id_);
@@ -191,6 +201,12 @@ void Project::schedule(WaveStream& stream, int32_t maxRows) {
     }
   }
   for (auto levelIdx = firstLevel; levelIdx < levels_.size(); ++levelIdx) {
+    // If a kernel before the load ran out of space, the load reads the rows
+    // before the filters that have not run. The retry of the kernel reads the
+    // right rows.
+    if (levelIdx > firstLevel) {
+      scheduleLoads(stream, levelIdx);
+    }
     auto& level = levels_[levelIdx];
     std::vector<std::unique_ptr<Executable>> exes(level.size());
     for (auto i = 0; i < level.size(); ++i) {
@@ -248,6 +264,7 @@ void Project::schedule(WaveStream& stream, int32_t maxRows) {
         });
     isContinue = false;
   }
+  scheduleLoads(stream, static_cast<int32_t>(levels_.size()));
 }
 
 void Project::pipelineFinished(WaveStream& stream) {
