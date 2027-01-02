@@ -17,6 +17,7 @@ add_subdirectory(noisy_aggregation)
 velox_add_library(
   velox_functions_aggregates
   AverageAggregateBase.cpp
+  BaseRows.cpp
   CentralMomentsAggregatesBase.cpp
   Compare.cpp
   CovarianceAggregatesBase.cpp
@@ -28,6 +29,7 @@ velox_add_library(
   HEADERS
   ApproxPercentileAggregateBase.h
   AverageAggregateBase.h
+  BaseRows.h
   BitwiseAggregateBase.h
   CentralMomentsAggregatesBase.h
   Compare.h

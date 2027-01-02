@@ -20,6 +20,7 @@
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/ContainerRowSerde.h"
 #include "velox/functions/lib/CheckNestedNulls.h"
+#include "velox/functions/lib/aggregates/BaseRows.h"
 #include "velox/functions/lib/aggregates/SingleValueAccumulator.h"
 #include "velox/vector/FlatVector.h"
 
@@ -357,8 +358,11 @@ class MinMaxByAggregateBase : public exec::Aggregate {
     auto baseRowVector =
         dynamic_cast<const RowVector*>(decodedIntermediateResult_.base());
 
-    decodedValue_.decode(*baseRowVector->childAt(0), rows);
-    decodedComparison_.decode(*baseRowVector->childAt(1), rows);
+    SelectivityVector baseRowsHolder;
+    const auto* baseRows =
+        getBaseRows(decodedIntermediateResult_, rows, baseRowsHolder);
+    decodedValue_.decode(*baseRowVector->childAt(0), *baseRows);
+    decodedComparison_.decode(*baseRowVector->childAt(1), *baseRows);
 
     if (decodedIntermediateResult_.isConstantMapping() &&
         decodedIntermediateResult_.isNullAt(0)) {
@@ -464,8 +468,11 @@ class MinMaxByAggregateBase : public exec::Aggregate {
     auto baseRowVector =
         dynamic_cast<const RowVector*>(decodedIntermediateResult_.base());
 
-    decodedValue_.decode(*baseRowVector->childAt(0), rows);
-    decodedComparison_.decode(*baseRowVector->childAt(1), rows);
+    SelectivityVector baseRowsHolder;
+    const auto* baseRows =
+        getBaseRows(decodedIntermediateResult_, rows, baseRowsHolder);
+    decodedValue_.decode(*baseRowVector->childAt(0), *baseRows);
+    decodedComparison_.decode(*baseRowVector->childAt(1), *baseRows);
 
     if (decodedIntermediateResult_.isConstantMapping()) {
       if (decodedIntermediateResult_.isNullAt(0)) {
