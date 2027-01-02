@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include "velox/experimental/cudf/Status.h"
+
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
@@ -30,21 +32,9 @@
 
 namespace facebook::velox::cudf_velox {
 
-// Outcome of a checked decimal binary op. Division-by-zero (divide or modulo
-// with a zero divisor) is kept distinct from arithmetic overflow so the host
-// can raise the matching Velox/Presto CPU error (e.g. "Division by zero" /
-// "Modulus by zero" vs "Decimal overflow in ...").
-enum class DecimalBinaryOpStatus : int32_t {
-  kOk = 0,
-  kOverflow = 1,
-  kDivisionByZero = 2,
-};
-
-// CUDA implementations that return {result, status}. The status is tracked with
-// a single device-side flag (OR'd via a per-thread register, then one
-// atomicOr per thread), matching the fail-fast semantics of Presto / Velox
-// CPU decimal arithmetic; no per-row (O(n)) status column is allocated.
-std::pair<std::unique_ptr<cudf::column>, DecimalBinaryOpStatus>
+// LTO transforms return failures through cudf::errc. cuDF selects a failing
+// row; the host maps the selected error to the existing Velox message.
+std::pair<std::unique_ptr<cudf::column>, Status>
 decimalBinaryOperationWithOverflow(
     const cudf::column_view& lhs,
     const cudf::column_view& rhs,
@@ -54,7 +44,7 @@ decimalBinaryOperationWithOverflow(
     cuda::stream_ref stream,
     cuda::mr::device_resource_ref mr);
 
-std::pair<std::unique_ptr<cudf::column>, DecimalBinaryOpStatus>
+std::pair<std::unique_ptr<cudf::column>, Status>
 decimalBinaryOperationWithOverflow(
     const cudf::column_view& lhs,
     const cudf::scalar& rhs,
@@ -64,7 +54,7 @@ decimalBinaryOperationWithOverflow(
     cuda::stream_ref stream,
     cuda::mr::device_resource_ref mr);
 
-std::pair<std::unique_ptr<cudf::column>, DecimalBinaryOpStatus>
+std::pair<std::unique_ptr<cudf::column>, Status>
 decimalBinaryOperationWithOverflow(
     const cudf::scalar& lhs,
     const cudf::column_view& rhs,
@@ -91,12 +81,13 @@ __int128_t getDecimalScalarValue(
     cuda::stream_ref stream);
 
 /**
- * @brief Dispatches a per-row device loop for fixed-point decimal division.
+ * @brief Dispatches a cuDF LTO transform for fixed-point decimal division.
  *
  * Computes (lhs * rescaleFactor) / rhs with half-away-from-zero rounding on the
  * remainder, writing into out. The host must install the null stencil on out
  * (bitmask_and of the operands) before launch; the kernel skips null rows. A
- * zero divisor sets the division-by-zero status bit.
+ * zero divisor returns cuDF's division-by-zero error. If several rows fail,
+ * cuDF selects the reported error.
  *
  * @param inType DECIMAL64 or DECIMAL128 input storage width selector.
  * @param outType DECIMAL64 or DECIMAL128 output storage width selector.
@@ -106,9 +97,9 @@ __int128_t getDecimalScalarValue(
  * @param rescaleFactor Fixed-point scale factor, typically
  * DecimalUtil::kPowersOfTen[aRescale] from the caller.
  * @param stream CUDA stream for kernel execution.
- * @return DecimalBinaryOpStatus: kOk, kOverflow, or kDivisionByZero.
+ * @return Status: kSuccess, kOverflow, or kDivisionByZero.
  */
-DecimalBinaryOpStatus decimalDivideColumnColumn(
+Status decimalDivideColumnColumn(
     cudf::type_id inType,
     cudf::type_id outType,
     const cudf::column_view& lhs,
@@ -131,9 +122,9 @@ DecimalBinaryOpStatus decimalDivideColumnColumn(
  * @param rescaleFactor Fixed-point scale factor, typically
  * DecimalUtil::kPowersOfTen[aRescale] from the caller.
  * @param stream CUDA stream for kernel execution.
- * @return DecimalBinaryOpStatus: kOk, kOverflow, or kDivisionByZero.
+ * @return Status: kSuccess, kOverflow, or kDivisionByZero.
  */
-DecimalBinaryOpStatus decimalDivideColumnScalar(
+Status decimalDivideColumnScalar(
     cudf::type_id inType,
     cudf::type_id outType,
     const cudf::column_view& lhs,
@@ -156,9 +147,9 @@ DecimalBinaryOpStatus decimalDivideColumnScalar(
  * @param rescaleFactor Fixed-point scale factor, typically
  * DecimalUtil::kPowersOfTen[aRescale] from the caller.
  * @param stream CUDA stream for kernel execution.
- * @return DecimalBinaryOpStatus: kOk, kOverflow, or kDivisionByZero.
+ * @return Status: kSuccess, kOverflow, or kDivisionByZero.
  */
-DecimalBinaryOpStatus decimalDivideScalarColumn(
+Status decimalDivideScalarColumn(
     cudf::type_id inType,
     cudf::type_id outType,
     __int128_t lhsValue,
