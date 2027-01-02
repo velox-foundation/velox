@@ -164,7 +164,7 @@ inline void registerArrayRemoveFunctions(const std::string& prefix) {
   registerArrayRemoveFunctions<Timestamp>(prefix);
   registerArrayRemoveFunctions<Date>(prefix);
   registerArrayRemoveFunctions<Varbinary>(prefix);
-  registerArrayRemoveFunctions<Generic<T1>>(prefix);
+  registerArrayRemoveFunctions<Comparable<T1>>(prefix);
   registerFunction<
       ArrayRemoveFunctionString,
       Array<Varchar>,
@@ -213,7 +213,7 @@ inline void registerArrayUnionFunctions(const std::string& prefix) {
   registerArrayUnionFunction<Date>(prefix);
   registerArrayUnionFunction<Varbinary>(prefix);
   registerArrayUnionFunction<Varchar>(prefix);
-  registerArrayUnionFunction<Generic<T1>>(prefix);
+  registerArrayUnionFunction<Comparable<T1>>(prefix);
 }
 
 template <typename T>
