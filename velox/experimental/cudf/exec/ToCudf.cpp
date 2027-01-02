@@ -380,18 +380,20 @@ bool CompileState::compile(bool allowCpuFallback) {
 
 namespace {
 
-// Fails the query if a connector would hand one of the TableScans of 'state'
-// a GPU data source. The driver adapter leaves a query that turned cuDF off on
-// CPU operators, which cannot consume the vectors such a data source produces.
+// Fails the query if a connector would hand one of 'driver's TableScans a GPU
+// data source. The driver adapter leaves a query with cuDF disabled on CPU
+// operators, which cannot consume the vectors such a data source produces.
 // A connector reads 'cudf.enabled' from its catalog's session properties, not
-// from the query config, so this happens when the engine did not copy the
-// query's value there.
+// from the query config, so this happens when a catalog resolves to enabled
+// and the query to disabled.
 //
 // Asks the connector's whole decision, not 'cudf.enabled' alone: a scan the
 // connector turns down for an unsupported type or filter reads on the CPU
 // already, and the query runs.
-void checkTableScansReadOnCpu(const CompileState& state) {
-  for (const auto* op : state.driver_.operators()) {
+void checkTableScansReadOnCpu(
+    const CompileState& state,
+    const exec::Driver& driver) {
+  for (const auto* op : driver.operators()) {
     if (!op->is<exec::TableScan>()) {
       continue;
     }
@@ -419,7 +421,7 @@ struct CudfDriverAdapter {
     // apply to a query that turned cuDF off.
     if (!queryConfig.get<bool>(
             CudfConfig::kCudfEnabled, CudfConfig::getInstance().enabled)) {
-      checkTableScansReadOnCpu(state);
+      checkTableScansReadOnCpu(state, driver);
       return false;
     }
     const auto allowCpuFallback = queryConfig.get<bool>(
