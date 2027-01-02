@@ -30,7 +30,7 @@ inline core::TypedExprPtr parseAndInferTypedExpr(
     const std::string& sql,
     const RowTypePtr& rowType,
     core::ExecCtx* execCtx,
-    const parse::ParseOptions& options = {}) {
+    const duckdb::ParseOptions& options = {}) {
   auto untyped = parse::DuckSqlExpressionsParser(options).parseExpr(sql);
   return core::Expressions::inferTypes(untyped, rowType, execCtx->pool());
 }
@@ -40,7 +40,7 @@ inline core::TypedExprPtr optimizeTypedExpr(
     const RowTypePtr& rowType,
     core::QueryCtx* queryCtx,
     core::ExecCtx* execCtx,
-    const parse::ParseOptions& options = {}) {
+    const duckdb::ParseOptions& options = {}) {
   return expression::optimize(
       parseAndInferTypedExpr(sql, rowType, execCtx, options),
       queryCtx,

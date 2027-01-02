@@ -126,7 +126,7 @@ class OperatorTestBase : public virtual testing::Test,
   core::TypedExprPtr parseExpr(
       const std::string& sql,
       const RowTypePtr& rowType,
-      const parse::ParseOptions& options = {});
+      const duckdb::ParseOptions& options = {});
 
  public:
   static void deleteTaskAndCheckSpillDirectory(TaskPtr& task);

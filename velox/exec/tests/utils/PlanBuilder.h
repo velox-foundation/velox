@@ -1966,7 +1966,7 @@ class PlanBuilder {
   }
 
   /// Set parsing options
-  PlanBuilder& setParseOptions(const parse::ParseOptions& options) {
+  PlanBuilder& setParseOptions(const duckdb::ParseOptions& options) {
     options_ = options;
     return *this;
   }
@@ -2117,7 +2117,7 @@ class PlanBuilder {
 
  protected:
   core::PlanNodePtr planNode_;
-  parse::ParseOptions options_;
+  duckdb::ParseOptions options_;
   ShuffleOptions shuffleOptions_;
   // The Python environment URI and version pythonCall() uses.
   std::string pythonEnvironmentUri_;

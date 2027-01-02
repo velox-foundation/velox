@@ -192,7 +192,7 @@ class WindowTestBase : public exec::test::OperatorTestBase {
   /// ParseOptions for the DuckDB Parser. nth_value in Spark expects to parse
   /// integer as int vs bigint in Presto. The default is to parse integer
   /// as bigint (Presto behavior).
-  parse::ParseOptions options_;
+  duckdb::ParseOptions options_;
 
  private:
   enum class BoundType {

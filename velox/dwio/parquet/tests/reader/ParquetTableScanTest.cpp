@@ -109,7 +109,7 @@ class ParquetTableScanTest : public ParquetTableScanTestBase {
       const std::string& sql,
       const connector::ColumnHandleMap& assignments = {}) {
     auto rowType = getRowType(std::move(outputColumnNames));
-    parse::ParseOptions options;
+    facebook::velox::duckdb::ParseOptions options;
     options.parseDecimalAsDouble = false;
 
     auto plan =
@@ -2508,7 +2508,7 @@ TEST_F(ParquetTableScanTest, structSkipNulls) {
   writeToParquetFile(filePath->getPath(), {data}, options);
   loadData(dataType, data);
 
-  parse::ParseOptions parseOptions;
+  facebook::velox::duckdb::ParseOptions parseOptions;
   parseOptions.parseDecimalAsDouble = false;
   auto plan = PlanBuilder(pool_.get())
                   .setParseOptions(parseOptions)

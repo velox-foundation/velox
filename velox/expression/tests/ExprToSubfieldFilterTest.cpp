@@ -54,7 +54,7 @@ class ExprToSubfieldFilterTest : public testing::Test {
       const std::string& expr,
       const RowTypePtr& type,
       bool parseInListAsArray = true) {
-    parse::ParseOptions options;
+    duckdb::ParseOptions options;
     options.parseInListAsArray = parseInListAsArray;
     return core::Expressions::inferTypes(
         parse::DuckSqlExpressionsParser(options).parseExpr(expr),

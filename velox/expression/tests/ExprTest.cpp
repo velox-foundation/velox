@@ -450,7 +450,7 @@ class ExprTest : public testing::Test, public VectorTestBase {
   std::shared_ptr<core::QueryCtx> queryCtx_{velox::core::QueryCtx::create()};
   std::unique_ptr<core::ExecCtx> execCtx_{
       std::make_unique<core::ExecCtx>(pool_.get(), queryCtx_.get())};
-  parse::ParseOptions options_;
+  duckdb::ParseOptions options_;
 };
 
 struct ExprTestParams {

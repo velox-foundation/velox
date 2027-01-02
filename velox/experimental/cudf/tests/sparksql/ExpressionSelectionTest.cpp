@@ -284,7 +284,7 @@ TEST_F(CudfSparkExpressionSelectionTest, signatureAllowsColumnArgsEndswith) {
 TEST_F(CudfSparkExpressionSelectionTest, signatureArityAndConstantsSubstring) {
   // Spark substring registers integer positions and lengths, where the
   // Presto-compatible substr covered in the common test takes bigint.
-  parse::ParseOptions sparkLiteralOptions;
+  facebook::velox::duckdb::ParseOptions sparkLiteralOptions;
   sparkLiteralOptions.parseIntegerAsBigint = false;
   auto okSparkLiteralArgs = optimizeTypedExpr(
       "substring(name, 1, 5)",

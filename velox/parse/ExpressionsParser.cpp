@@ -16,22 +16,9 @@
 #include "velox/parse/ExpressionsParser.h"
 
 namespace facebook::velox::parse {
-namespace {
-
-facebook::velox::duckdb::ParseOptions toDuckOptions(
-    const ParseOptions& options) {
-  facebook::velox::duckdb::ParseOptions duckOptions;
-  duckOptions.parseDecimalAsDouble = options.parseDecimalAsDouble;
-  duckOptions.parseIntegerAsBigint = options.parseIntegerAsBigint;
-  duckOptions.parseInListAsArray = options.parseInListAsArray;
-  duckOptions.correctWindowFrameDefault = options.correctWindowFrameDefault;
-  duckOptions.functionPrefix = options.functionPrefix;
-  return duckOptions;
-}
-} // namespace
-
-DuckSqlExpressionsParser::DuckSqlExpressionsParser(const ParseOptions& options)
-    : options_{toDuckOptions(options)} {}
+DuckSqlExpressionsParser::DuckSqlExpressionsParser(
+    const facebook::velox::duckdb::ParseOptions& options)
+    : options_{options} {}
 
 core::ExprPtr DuckSqlExpressionsParser::parseExpr(const std::string& expr) {
   return facebook::velox::duckdb::parseExpr(expr, options_);

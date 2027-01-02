@@ -2882,7 +2882,7 @@ TEST_F(TableScanTest, statsBasedSkippingConstants) {
 
   // Keep integer literals as INTEGER so an IN over an INTEGER column (c1) stays
   // a subfield filter rather than getting a column cast that blocks skipping.
-  parse::ParseOptions parseOptions;
+  duckdb::ParseOptions parseOptions;
   parseOptions.parseIntegerAsBigint = false;
   auto runScan = [&](const std::string& filter) {
     const auto plan = PlanBuilder(pool())

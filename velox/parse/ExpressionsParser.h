@@ -20,31 +20,6 @@
 
 namespace facebook::velox::parse {
 
-/// Hold parsing options.
-struct ParseOptions {
-  // Retain legacy behavior by default.
-  bool parseDecimalAsDouble = true;
-
-  // TODO: Replace or add a new flag with behavior that matches Presto and Spark
-  // where small integer literals are INTEGER and large ones are BIGINT, instead
-  // of this all-or-nothing flag.
-  bool parseIntegerAsBigint = true;
-
-  // Controls whether to parse the values in an IN list as separate arguments or
-  // as a single array argument.
-  bool parseInListAsArray = true;
-
-  // DuckDB defaults the window frame end bound to CURRENT ROW even when ORDER
-  // BY is absent. The SQL standard requires UNBOUNDED FOLLOWING in that case.
-  // When true, corrects this default.
-  bool correctWindowFrameDefault = false;
-
-  /// SQL functions could be registered with different prefixes by the user.
-  /// This parameter is the registered prefix of presto or spark functions,
-  /// which helps generate the correct Velox expression.
-  std::string functionPrefix;
-};
-
 /// Parses SQL expressions using DuckDB SQL dialect:
 /// https://duckdb.org/docs/stable/sql/dialect/overview
 /// The tag of each expression is the 0-based byte offset that DuckDB records
@@ -52,7 +27,8 @@ struct ParseOptions {
 /// gets no tag. See core::IExpr::tag().
 class DuckSqlExpressionsParser : public SqlExpressionsParser {
  public:
-  DuckSqlExpressionsParser(const ParseOptions& options = {});
+  DuckSqlExpressionsParser(
+      const facebook::velox::duckdb::ParseOptions& options = {});
 
   core::ExprPtr parseExpr(const std::string& expr) override;
 

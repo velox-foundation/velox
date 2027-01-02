@@ -878,7 +878,7 @@ TEST_F(PlanNodeToStringTest, tableScanAssignments) {
 }
 
 TEST_F(PlanNodeToStringTest, decimalConstant) {
-  parse::ParseOptions options;
+  duckdb::ParseOptions options;
   options.parseDecimalAsDouble = false;
 
   auto plan = PlanBuilder()

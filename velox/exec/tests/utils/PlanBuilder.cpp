@@ -46,7 +46,7 @@ namespace {
 core::TypedExprPtr parseExpr(
     const std::string& text,
     const RowTypePtr& rowType,
-    const parse::ParseOptions& options,
+    const duckdb::ParseOptions& options,
     memory::MemoryPool* pool) {
   auto untyped = parse::DuckSqlExpressionsParser(options).parseExpr(text);
   return core::Expressions::inferTypes(untyped, rowType, pool);
@@ -2541,7 +2541,7 @@ core::IndexLookupConditionPtr PlanBuilder::parseIndexJoinCondition(
     const RowTypePtr& rowType,
     memory::MemoryPool* pool) {
   const auto joinConditionExpr =
-      parseExpr(joinCondition, rowType, parse::ParseOptions{}, pool);
+      parseExpr(joinCondition, rowType, duckdb::ParseOptions{}, pool);
   const auto typedCallExpr =
       std::dynamic_pointer_cast<const core::CallTypedExpr>(joinConditionExpr);
   VELOX_CHECK_NOT_NULL(typedCallExpr);

@@ -2104,7 +2104,7 @@ TEST_F(CudfFilterProjectTest, emptyInList) {
 
 TEST_F(CudfFilterProjectTest, round) {
   auto data = makeRowVector({makeFlatVector<int64_t>({4123, 456789098})});
-  parse::ParseOptions options;
+  facebook::velox::duckdb::ParseOptions options;
   options.parseIntegerAsBigint = false;
   auto plan = PlanBuilder()
                   .setParseOptions(options)
@@ -2129,7 +2129,7 @@ TEST_F(CudfFilterProjectTest, round) {
 }
 
 TEST_F(CudfFilterProjectTest, roundDecimal) {
-  parse::ParseOptions options;
+  facebook::velox::duckdb::ParseOptions options;
   options.parseIntegerAsBigint = false;
 
   // Note that the underlying cudf::round_decimal function returns
@@ -3196,7 +3196,7 @@ TEST_F(CudfFilterProjectTest, castToIntegerInAst) {
        makeNullableFlatVector<int64_t>({5, std::nullopt, -5, 5, 7}),
        makeNullableFlatVector<int16_t>({1, 2, std::nullopt, -3, 4}),
        makeNullableFlatVector<int32_t>({1, 4, 2, std::nullopt, 0})});
-  parse::ParseOptions options;
+  facebook::velox::duckdb::ParseOptions options;
   options.parseIntegerAsBigint = false;
   assertPlanMatchesVelox(
       PlanBuilder()
@@ -4437,7 +4437,7 @@ TEST_F(CudfFilterProjectTest, andAndAndWithDecimalDivideBelowExpr) {
 }
 
 TEST_F(CudfSimpleFilterProjectTest, roundDouble) {
-  parse::ParseOptions options;
+  facebook::velox::duckdb::ParseOptions options;
   options.parseIntegerAsBigint = false;
 
   // round(double) with no scale (defaults to 0)

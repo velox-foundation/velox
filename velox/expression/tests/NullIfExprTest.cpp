@@ -44,7 +44,7 @@ class NullIfExprTest : public testing::Test, public VectorTestBase {
   core::TypedExprPtr parseExpr(
       const std::string& sql,
       const RowTypePtr& rowType) {
-    parse::ParseOptions options;
+    duckdb::ParseOptions options;
     auto iExpr = parse::DuckSqlExpressionsParser(options).parseExpr(sql);
     return core::Expressions::inferTypes(iExpr, rowType, pool());
   }

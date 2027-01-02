@@ -413,7 +413,7 @@ class FunctionBaseTest : public testing::Test,
   std::shared_ptr<core::QueryCtx> queryCtx_{
       core::QueryCtx::create(executor_.get())};
   core::ExecCtx execCtx_{pool_.get(), queryCtx_.get()};
-  parse::ParseOptions options_;
+  duckdb::ParseOptions options_;
 
   void testContextMessageOnThrow(
       const std::string& expression,

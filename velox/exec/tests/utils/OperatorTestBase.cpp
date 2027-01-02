@@ -252,7 +252,7 @@ TaskPtr OperatorTestBase::assertQuery(
 core::TypedExprPtr OperatorTestBase::parseExpr(
     const std::string& sql,
     const RowTypePtr& rowType,
-    const parse::ParseOptions& options) {
+    const duckdb::ParseOptions& options) {
   auto untyped = parse::DuckSqlExpressionsParser(options).parseExpr(sql);
   return core::Expressions::inferTypes(untyped, rowType, pool_.get());
 }

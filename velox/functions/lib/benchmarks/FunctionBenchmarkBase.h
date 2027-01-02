@@ -112,6 +112,6 @@ class FunctionBenchmarkBase {
       memory::memoryManager()->addLeafPool()};
   core::ExecCtx execCtx_{pool_.get(), queryCtx_.get()};
   facebook::velox::test::VectorMaker vectorMaker_{execCtx_.pool()};
-  parse::ParseOptions options_;
+  duckdb::ParseOptions options_;
 };
 } // namespace facebook::velox::functions::test

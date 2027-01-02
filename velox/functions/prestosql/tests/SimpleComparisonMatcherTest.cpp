@@ -40,7 +40,7 @@ class SimpleComparisonMatcherTest : public testing::Test,
   core::TypedExprPtr parseExpression(
       const std::string& text,
       const RowTypePtr& rowType) {
-    parse::ParseOptions options;
+    duckdb::ParseOptions options;
     options.functionPrefix = prefix_;
     options.parseIntegerAsBigint = false;
     auto untyped = parse::DuckSqlExpressionsParser(options).parseExpr(text);

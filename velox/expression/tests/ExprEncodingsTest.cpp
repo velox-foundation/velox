@@ -528,7 +528,7 @@ class ExprEncodingsTest
   TestData testData_;
   RowTypePtr testDataType_;
   std::vector<std::vector<EncodingOptions>> testEncodings_;
-  parse::ParseOptions options_;
+  duckdb::ParseOptions options_;
 };
 
 #define IS_BIGINT1 testData_.bigint1.reference[row].has_value()

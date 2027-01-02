@@ -135,7 +135,7 @@ class ExprOptimizerTest : public functions::test::FunctionBaseTest {
   std::shared_ptr<core::QueryCtx> queryCtx_{core::QueryCtx::create()};
   std::unique_ptr<core::ExecCtx> execCtx_{
       std::make_unique<core::ExecCtx>(pool_.get(), queryCtx_.get())};
-  parse::ParseOptions options_;
+  duckdb::ParseOptions options_;
 };
 
 TEST_F(ExprOptimizerTest, constantFolding) {
