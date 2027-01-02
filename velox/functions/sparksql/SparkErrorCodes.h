@@ -40,6 +40,14 @@ inline constexpr std::string_view kArithmeticOverflow =
     "SPARK:ARITHMETIC_OVERFLOW";
 inline constexpr std::string_view kCannotParseTimestamp =
     "SPARK:CANNOT_PARSE_TIMESTAMP";
+/// Spark raises CAST_INVALID_INPUT when an ANSI cast cannot parse a string,
+/// e.g. from QueryExecutionErrors.invalidInputInCastToNumberError.
+inline constexpr std::string_view kCastInvalidInput =
+    "SPARK:CAST_INVALID_INPUT";
+/// Spark raises CAST_OVERFLOW when an ANSI cast to an integral type or
+/// TIMESTAMP overflows, e.g. from
+/// QueryExecutionErrors.castingCauseOverflowError.
+inline constexpr std::string_view kCastOverflow = "SPARK:CAST_OVERFLOW";
 /// FUNCTION is a sub-condition of COLLECTION_SIZE_LIMIT_EXCEEDED. Spark raises
 /// it from QueryExecutionErrors.arrayFunctionWithElementsExceedLimitError when
 /// a function, e.g. concat, flatten or array_insert, would create an array

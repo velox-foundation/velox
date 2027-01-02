@@ -497,7 +497,10 @@ class DecimalUtil : public DecimalArithmetic {
   /// Firstly, it parses the varchar to DecimalComponents which contains the
   /// message that can represent a decimal value. Secondly, processes the
   /// exponent to get the scale. Thirdly, compute the rescaled value. Returns
-  /// status for the outcome of computing.
+  /// status for the outcome of computing. The error for a value that does
+  /// not fit has the error code ARITHMETIC_ERROR, or no message and no error
+  /// code if threadSkipErrorDetails() is set. The error for a string that is
+  /// not a number has no error code.
   template <typename T>
   static Status castFromString(
       const StringView s,
@@ -518,7 +521,7 @@ class DecimalUtil : public DecimalArithmetic {
         toScale,
         decimalValue);
     if (!status.ok()) {
-      return Status::UserError("Value too large.");
+      return valueTooLargeError();
     }
     return status;
   }
@@ -526,6 +529,9 @@ class DecimalUtil : public DecimalArithmetic {
   static constexpr __uint128_t kOverflowMultiplier = ((__uint128_t)1 << 127);
 
  private:
+  // Returns the error for a parsed value that does not fit in the decimal type.
+  static Status valueTooLargeError();
+
   // Parses the string view to decimal components, which contains the
   // unscaled value, precision, and scale. The parsed precision and scale are
   // returned through the reference parameters. The unscaled value is returned

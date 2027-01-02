@@ -244,16 +244,16 @@ parseDecimalComponents(const char* s, size_t size, DecimalComponents& out) {
 }
 
 // Parse huge int from decimal components. The fractional part is scaled up by
-// required power of 10, and added with the whole part. Returns error status
-// if overflows.
-Status parseHugeInt(const DecimalComponents& decimalComponents, int128_t& out) {
+// required power of 10, and added with the whole part. Returns false if
+// overflows.
+bool parseHugeInt(const DecimalComponents& decimalComponents, int128_t& out) {
   // Parse the whole digits.
   if (decimalComponents.wholeDigits.size() > 0) {
     const auto tryValue = folly::tryTo<int128_t>(std::string_view(
         decimalComponents.wholeDigits.data(),
         decimalComponents.wholeDigits.size()));
     if (tryValue.hasError()) {
-      return Status::UserError("Value too large.");
+      return false;
     }
     out = tryValue.value();
   }
@@ -268,18 +268,27 @@ Status parseHugeInt(const DecimalComponents& decimalComponents, int128_t& out) {
         (length > LongDecimalType::kMaxPrecision ||
          __builtin_mul_overflow(
              out, DecimalUtil::kPowersOfTen[length], &out))) {
-      return Status::UserError("Value too large.");
+      return false;
     }
     const auto tryValue = folly::tryTo<int128_t>(
         std::string_view(decimalComponents.fractionalDigits.data(), length));
     if (tryValue.hasError() ||
         __builtin_add_overflow(out, tryValue.value(), &out)) {
-      return Status::UserError("Value too large.");
+      return false;
     }
   }
-  return Status::OK();
+  return true;
 }
 } // namespace
+
+// static
+Status DecimalUtil::valueTooLargeError() {
+  if (threadSkipErrorDetails()) {
+    return Status::UserError();
+  }
+  return Status::UserError("Value too large.")
+      .withErrorCode(error_code::kArithmeticError);
+}
 
 Status DecimalUtil::parseStringToDecimalComponents(
     const StringView& s,
@@ -347,12 +356,14 @@ Status DecimalUtil::parseStringToDecimalComponents(
     }
   }
 
-  VELOX_RETURN_NOT_OK(parseHugeInt(decimalComponents, out));
+  if (!parseHugeInt(decimalComponents, out)) {
+    return valueTooLargeError();
+  }
 
   if (roundUp) {
     bool overflow = __builtin_add_overflow(out, 1, &out);
     if (UNLIKELY(overflow)) {
-      return Status::UserError("Value too large.");
+      return valueTooLargeError();
     }
   }
   out *= decimalComponents.sign;
@@ -365,12 +376,12 @@ Status DecimalUtil::parseStringToDecimalComponents(
       // Computed in int64 since toScale minus the scale can overflow int32.
       const int64_t scaleUp = static_cast<int64_t>(toScale) - parsedScale;
       if (scaleUp > LongDecimalType::kMaxPrecision) {
-        return Status::UserError("Value too large.");
+        return valueTooLargeError();
       }
 
       bool overflow = __builtin_mul_overflow(out, kPowersOfTen[scaleUp], &out);
       if (UNLIKELY(overflow)) {
-        return Status::UserError("Value too large.");
+        return valueTooLargeError();
       }
       parsedPrecision += scaleUp;
     }

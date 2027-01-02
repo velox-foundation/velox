@@ -67,11 +67,37 @@ inline std::string makeErrorMessage(
       details);
 }
 
+// Returns a user error with 'message'. Attaches 'errorCode' from
+// CastHooks::castErrorCode() when it is not empty, otherwise uses
+// INVALID_ARGUMENT.
+inline std::exception_ptr makeCastException(
+    std::string_view message,
+    std::string_view errorCode) {
+  return std::make_exception_ptr(VeloxUserError(
+      __FILE__,
+      __LINE__,
+      __FUNCTION__,
+      "",
+      message,
+      error_source::kErrorSourceUser,
+      errorCode.empty() ? std::string_view(error_code::kInvalidArgument)
+                        : errorCode,
+      false));
+}
+
+// Returns a user error for a failed cast of 'input' at 'row'. Attaches
+// 'errorCode' from CastHooks::castErrorCode() when it is not empty, otherwise
+// uses INVALID_ARGUMENT.
 inline std::exception_ptr makeBadCastException(
     const TypePtr& resultType,
     const BaseVector& input,
     vector_size_t row,
-    const std::string& errorDetails) {
+    const std::string& errorDetails,
+    std::string_view errorCode) {
+  if (!errorCode.empty()) {
+    return makeCastException(
+        makeErrorMessage(input, row, resultType, errorDetails), errorCode);
+  }
   return std::make_exception_ptr(VeloxUserError(
       std::current_exception(),
       makeErrorMessage(input, row, resultType, errorDetails),
@@ -160,10 +186,17 @@ void CastExpr::applyCastKernel(
     const SimpleVector<typename TypeTraits<FromKind>::NativeType>* input,
     FlatVector<typename TypeTraits<ToKind>::NativeType>* result) {
   bool wrapException = true;
-  auto setError = [&](const std::string& details) INLINE_LAMBDA {
-    setCastError(row, context, result, wrapException, [&] {
-      return makeErrorMessage(*input, row, result->type(), details);
-    });
+  // 'error' is the status the failed conversion returned, or OK if it did not
+  // return a status.
+  auto setError = [&](const std::string& details,
+                      const Status& error) INLINE_LAMBDA {
+    setCastError(
+        row,
+        context,
+        result,
+        wrapException,
+        [&] { return makeErrorMessage(*input, row, result->type(), details); },
+        hooks_->castErrorCode(input->type(), result->type(), error));
   };
 
   // If castResult has an error, set the error in context. Otherwise, set the
@@ -171,15 +204,11 @@ void CastExpr::applyCastKernel(
   // when ToKind is primitive and is not VARCHAR or VARBINARY.
   auto setResultOrStatus = [&](const auto& castResult,
                                vector_size_t row) INLINE_LAMBDA {
-    setResultOrError(
-        row,
-        castResult,
-        [&](const std::string& details) INLINE_LAMBDA {
-          return makeErrorMessage(*input, row, result->type(), details);
-        },
-        context,
-        result,
-        wrapException);
+    if (castResult.hasError()) {
+      setError(castResult.error().message(), castResult.error());
+    } else {
+      result->set(row, castResult.value());
+    }
   };
 
   try {
@@ -219,7 +248,7 @@ void CastExpr::applyCastKernel(
       const auto castResult =
           hooks_->castDoubleToTimestamp(static_cast<double>(inputRowValue));
       if (castResult.hasError()) {
-        setError(castResult.error().message());
+        setError(castResult.error().message(), castResult.error());
       } else {
         if (castResult.value().has_value()) {
           result->set(row, castResult.value().value());
@@ -237,7 +266,7 @@ void CastExpr::applyCastKernel(
           TypeTraits<ToKind>::isFixedWidth) {
         inputRowValue = hooks_->removeWhiteSpaces(inputRowValue);
         if (inputRowValue.size() == 0) {
-          setError("Empty string");
+          setError("Empty string", Status::OK());
           return;
         }
       }
@@ -277,7 +306,7 @@ void CastExpr::applyCastKernel(
     const auto castResult =
         util::Converter<ToKind, void, TPolicy>::tryCast(inputRowValue);
     if (castResult.hasError()) {
-      setError(castResult.error().message());
+      setError(castResult.error().message(), castResult.error());
       return;
     }
 
@@ -296,9 +325,9 @@ void CastExpr::applyCastKernel(
     if (!ue.isUserError() || !wrapException) {
       throw;
     }
-    setError(ue.message());
+    setError(ue.message(), Status::OK());
   } catch (const std::exception& e) {
-    setError(e.what());
+    setError(e.what(), Status::OK());
   }
 }
 
@@ -331,11 +360,14 @@ void CastExpr::applyDecimalCastKernel(
         } else {
           if (setNullInResultAtError()) {
             castResult->setNull(row, true);
+          } else if (!context.captureErrorDetails()) {
+            context.setStatus(row, Status::UserError());
           } else {
             context.setVeloxExceptionError(
                 row,
-                std::make_exception_ptr(VeloxUserError(
-                    std::current_exception(), status.message(), false)));
+                makeCastException(
+                    status.message(),
+                    hooks_->castErrorCode(fromType, toType, status)));
           }
         }
       });
@@ -390,9 +422,17 @@ void CastExpr::applyFloatingPointToDecimalCastKernel(
     } else {
       if (setNullInResultAtError()) {
         result->setNull(row, true);
+      } else if (!context.captureErrorDetails()) {
+        context.setStatus(row, Status::UserError());
       } else {
         context.setVeloxExceptionError(
-            row, makeBadCastException(toType, input, row, status.message()));
+            row,
+            makeBadCastException(
+                toType,
+                input,
+                row,
+                status.message(),
+                hooks_->castErrorCode(input.type(), toType, status)));
       }
     }
   });
@@ -421,9 +461,17 @@ void CastExpr::applyVarcharToDecimalCastKernel(
     } else {
       if (setNullInResultAtError()) {
         result->setNull(row, true);
+      } else if (!context.captureErrorDetails()) {
+        context.setStatus(row, Status::UserError());
       } else {
         context.setVeloxExceptionError(
-            row, makeBadCastException(toType, input, row, status.message()));
+            row,
+            makeBadCastException(
+                toType,
+                input,
+                row,
+                status.message(),
+                hooks_->castErrorCode(input.type(), toType, status)));
       }
     }
   });
@@ -479,7 +527,7 @@ VectorPtr CastExpr::applyDecimalToFloatCast(
         resultBuffer[row] =
             util::Converter<ToKind>::tryCast(StringView(buffer.data(), size))
                 .thenOrThrow(std::identity{}, [&](const Status& status) {
-                  VELOX_USER_FAIL("{}", status.message());
+                  throwCastError(fromType, toType, status.message(), status);
                 });
       }
     });
@@ -495,14 +543,14 @@ VectorPtr CastExpr::applyDecimalToFloatCast(
         const double output =
             util::Converter<TypeKind::DOUBLE>::tryCast(unscaledValue)
                 .thenOrThrow(std::identity{}, [&](const Status& status) {
-                  VELOX_USER_FAIL("{}", status.message());
+                  throwCastError(fromType, toType, status.message(), status);
                 });
         resultBuffer[row] = static_cast<To>(output / scaleFactor);
       } else {
         const auto output =
             util::Converter<ToKind>::tryCast(unscaledValue)
                 .thenOrThrow(std::identity{}, [&](const Status& status) {
-                  VELOX_USER_FAIL("{}", status.message());
+                  throwCastError(fromType, toType, status.message(), status);
                 });
         resultBuffer[row] = output / scaleFactor;
       }
@@ -548,11 +596,17 @@ VectorPtr CastExpr::applyDecimalToIntegralCast(
           integralPart < std::numeric_limits<To>::min()) {
         if (setNullInResultAtError()) {
           result->setNull(row, true);
+        } else if (!context.captureErrorDetails()) {
+          context.setStatus(row, Status::UserError());
         } else {
           context.setVeloxExceptionError(
               row,
               makeBadCastException(
-                  result->type(), input, row, "Out of bounds."));
+                  result->type(),
+                  input,
+                  row,
+                  "Out of bounds.",
+                  hooks_->castErrorCode(fromType, toType, Status::OK())));
         }
         return;
       }

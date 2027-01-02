@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <string_view>
 #include <type_traits>
 
 #include <folly/Expected.h>
@@ -24,6 +25,7 @@
 #include "velox/expression/StringWriter.h"
 #include "velox/type/CppToType.h"
 #include "velox/type/Timestamp.h"
+#include "velox/type/Type.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::tz {
@@ -156,6 +158,20 @@ class CastHooks {
   /// "1E-20" when isScientific() is true, and "0.00000000000000000001" when
   /// false.
   virtual bool isScientific() const = 0;
+
+  /// Returns the error code to attach to a failed cast from 'fromType' to
+  /// 'toType', e.g. an engine-specific error condition. 'error' is the status
+  /// the failed conversion returned, or OK if it did not return a status. An
+  /// empty code keeps the default code, INVALID_ARGUMENT. The returned code
+  /// can refer to 'error'. CastExpr calls this when a conversion fails and
+  /// attaches the code only when error details are captured. Exceptions from
+  /// other helpers, e.g. a time zone conversion, keep the default code.
+  virtual std::string_view castErrorCode(
+      const TypePtr& /*fromType*/,
+      const TypePtr& /*toType*/,
+      const Status& /*error*/) const {
+    return {};
+  }
 
   /// Converts a local timestamp to GMT using the given timezone.
   /// The default implementation calls timestamp.toGMT() which throws on

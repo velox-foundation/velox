@@ -16,6 +16,25 @@ Conversion Functions
       with the target ``type``, the result is type-dependent and documented in
       the corresponding section below.
 
+    When ANSI mode is enabled, cast errors have Spark error codes.
+    ``spark_ansi_cast`` reports these codes regardless of the session ANSI
+    setting:
+
+    * ``SPARK:CAST_INVALID_INPUT`` when a string cannot be cast to an integral,
+      floating-point, boolean, date, time or timestamp type, including integral
+      strings out of the range of the target type, and when a string to decimal
+      cast fails because the string is not a number. ``SPARK:CAST_INVALID_INPUT``
+      is also used for NaN and infinite floating-point values cast to timestamp.
+
+    * ``SPARK:CAST_OVERFLOW`` when a floating-point, decimal or timestamp value,
+      or an integral value of a wider type, overflows an integral type, and
+      when a floating-point value overflows timestamp. A floating-point NaN
+      cast to an integral type also reports ``SPARK:CAST_OVERFLOW``.
+
+    Other cast errors keep their error codes, e.g. ``INVALID_ARGUMENT`` for a
+    decimal overflow. ``try_cast`` and casts with ANSI mode disabled do not
+    report these codes. Their results are documented in the sections below.
+
 .. spark:function:: try_cast(value AS type) -> type
 
     Returns the ``value`` cast to ``type`` if possible, or NULL if not possible.

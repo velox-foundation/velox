@@ -161,6 +161,27 @@ void testCastFromString(
   EXPECT_EQ(status, Status::UserError(expectedError));
 }
 
+// Checks that 'input' is a number that does not fit in the decimal type.
+template <typename T>
+void testCastFromStringTooLarge(
+    const std::string& input,
+    int toPrecision,
+    int toScale) {
+  SCOPED_TRACE(input);
+  T decimalValue;
+  EXPECT_EQ(
+      DecimalUtil::castFromString<T>(
+          StringView(input), toPrecision, toScale, decimalValue),
+      Status::UserError("Value too large.")
+          .withErrorCode(error_code::kArithmeticError));
+
+  ScopedThreadSkipErrorDetails skipErrorDetails(true);
+  EXPECT_EQ(
+      DecimalUtil::castFromString<T>(
+          StringView(input), toPrecision, toScale, decimalValue),
+      Status::UserError());
+}
+
 std::string zeros(uint32_t numZeros) {
   return std::string(numZeros, '0');
 }
@@ -824,29 +845,28 @@ TEST(DecimalTest, castFromString) {
 }
 
 TEST(DecimalTest, castFromStringError) {
-  testCastFromString<int128_t>(
-      std::string(280, '9'), 38, 0, "Value too large.");
+  testCastFromStringTooLarge<int128_t>(std::string(280, '9'), 38, 0);
 
   // Overflows when parsing fractional digits.
   const std::string fractionOverflow = std::string(36, '9') + '.' + "23456";
-  testCastFromString<int128_t>(fractionOverflow, 38, 10, "Value too large.");
+  testCastFromStringTooLarge<int128_t>(fractionOverflow, 38, 10);
 
   // Scaling the whole digits fits in int128, but adding the fractional digits
   // overflows.
-  testCastFromString<int128_t>(
-      "1." + std::string(38, '9'), 38, 38, "Value too large.");
+  testCastFromStringTooLarge<int128_t>("1." + std::string(38, '9'), 38, 38);
 
   const std::string fractionRoundUp = "0." + std::string(38, '9') + "6";
-  testCastFromString<int128_t>(fractionRoundUp, 38, 38, "Value too large.");
+  testCastFromStringTooLarge<int128_t>(fractionRoundUp, 38, 38);
+
+  // Rounding up overflows int128.
+  testCastFromStringTooLarge<int128_t>(
+      std::to_string(std::numeric_limits<int128_t>::max()) + ".5", 38, 0);
 
   // A positive exponent keeps more than 38 fractional digits after nonzero
   // whole digits.
-  testCastFromString<int128_t>(
-      "1." + zeros(39) + "e40", 38, 38, "Value too large.");
-  testCastFromString<int128_t>(
-      "1." + zeros(40) + "1e1", 38, 38, "Value too large.");
-  testCastFromString<int128_t>(
-      "1." + zeros(40) + "1e5", 38, 37, "Value too large.");
+  testCastFromStringTooLarge<int128_t>("1." + zeros(39) + "e40", 38, 38);
+  testCastFromStringTooLarge<int128_t>("1." + zeros(40) + "1e1", 38, 38);
+  testCastFromStringTooLarge<int128_t>("1." + zeros(40) + "1e5", 38, 37);
 
   testCastFromString<int128_t>(
       "0.0444a", 38, 0, "Value is not a number. Chars are invalid.");
@@ -855,15 +875,15 @@ TEST(DecimalTest, castFromStringError) {
       "", 38, 0, "Value is not a number. Input is empty.");
 
   // Exponent > LongDecimalType::kMaxPrecision.
-  testCastFromString<int128_t>("1.23e67", 38, 0, "Value too large.");
+  testCastFromStringTooLarge<int128_t>("1.23e67", 38, 0);
 
   // Forcing the scale to be zero overflows.
-  testCastFromString<int128_t>("20908.23e35", 38, 0, "Value too large.");
-  testCastFromString<int64_t>("1e1", 5, 5, "Value too large.");
-  testCastFromString<int128_t>("1e1", 38, 37, "Value too large.");
-  testCastFromString<int64_t>("1e2147483646", 10, 2, "Value too large.");
-  testCastFromString<int64_t>("1e2147483647", 10, 2, "Value too large.");
-  testCastFromString<int128_t>("-1e2147483647", 38, 0, "Value too large.");
+  testCastFromStringTooLarge<int128_t>("20908.23e35", 38, 0);
+  testCastFromStringTooLarge<int64_t>("1e1", 5, 5);
+  testCastFromStringTooLarge<int128_t>("1e1", 38, 37);
+  testCastFromStringTooLarge<int64_t>("1e2147483646", 10, 2);
+  testCastFromStringTooLarge<int64_t>("1e2147483647", 10, 2);
+  testCastFromStringTooLarge<int128_t>("-1e2147483647", 38, 0);
 
   // The exponent or the scale, i.e. the number of fractional digits minus the
   // exponent, does not fit in int32.
@@ -885,11 +905,9 @@ TEST(DecimalTest, castFromStringError) {
   }
 
   // Rescale overflows.
-  testCastFromString<int128_t>(
-      "111111111111111111.23", 38, 38, "Value too large.");
+  testCastFromStringTooLarge<int128_t>("111111111111111111.23", 38, 38);
   // An input with more than 255 digits.
-  testCastFromString<int64_t>(
-      "99999." + std::string(252, '9'), 5, 5, "Value too large.");
+  testCastFromStringTooLarge<int64_t>("99999." + std::string(252, '9'), 5, 5);
 
   testCastFromString<int128_t>(
       "23e-5d",
