@@ -17,6 +17,8 @@
 
 #include <algorithm>
 
+#include <glog/logging.h>
+
 #include "velox/common/base/Exceptions.h"
 
 namespace facebook::velox::connector::paimon {
@@ -74,9 +76,15 @@ void PaimonRecordWriter::closeDataFile() {
 
 void PaimonRecordWriter::abort() {
   setState(State::kAborted);
-  if (dataFileWriter_ != nullptr) {
-    dataFileWriter_->abort();
-    dataFileWriter_.reset();
+  if (dataFileWriter_ == nullptr) {
+    return;
+  }
+  const auto writer = std::move(dataFileWriter_);
+  try {
+    writer->abort();
+  } catch (const std::exception& e) {
+    // A writer that failed to close its file may not abort it.
+    LOG(WARNING) << "Failed to abort Paimon data file: " << e.what();
   }
 }
 
