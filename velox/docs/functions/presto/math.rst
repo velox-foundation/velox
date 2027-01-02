@@ -194,7 +194,11 @@ Mathematical Functions
 
 .. function:: power(x, p) -> double
 
-    Returns ``x`` raised to the power of ``p``.
+    Returns ``x`` raised to the power of ``p``. Returns NaN if ``p`` is NaN, or
+    if ``x`` is 1 or -1 and ``p`` is infinite. ::
+
+        SELECT power(1, infinity()); -- NaN
+        SELECT power(-1, -infinity()); -- NaN
 
 .. function:: radians(x) -> double
 

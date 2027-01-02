@@ -327,8 +327,14 @@ struct PowerFunction {
   template <typename TInput>
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void
   call(double& result, const TInput& a, const TInput& b) {
-    result =
-        std::isnan(b) ? std::numeric_limits<double>::quiet_NaN() : pow(a, b);
+    // Follow Java's Math.pow, which returns NaN when the exponent is NaN, or
+    // when the exponent is infinite and the base is 1 or -1. C pow() returns 1
+    // for pow(1, NaN) and for a base of 1 or -1 with an infinite exponent.
+    if (std::isnan(b) || (std::isinf(b) && (a == 1 || a == -1))) {
+      result = std::numeric_limits<double>::quiet_NaN();
+    } else {
+      result = pow(a, b);
+    }
   }
 };
 
