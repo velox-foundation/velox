@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 
+#include <type_traits>
+
 #include "velox/functions/lib/aggregates/MinMaxByAggregatesBase.h"
+#include "velox/type/FloatingPointUtil.h"
 
 using namespace facebook::velox::functions::aggregate;
 
@@ -36,9 +39,18 @@ struct SparkComparator {
       if (isFirstValue) {
         return true;
       }
+      // Like Spark, NaN is greater than any other value and NaN equals NaN.
       if constexpr (sparkGreaterThan) {
+        if constexpr (std::is_floating_point_v<T>) {
+          return util::floating_point::NaNAwareGreaterThanEqual<T>{}(
+              newComparisons.valueAt<T>(index), *accumulator);
+        }
         return newComparisons.valueAt<T>(index) >= *accumulator;
       } else {
+        if constexpr (std::is_floating_point_v<T>) {
+          return util::floating_point::NaNAwareLessThanEqual<T>{}(
+              newComparisons.valueAt<T>(index), *accumulator);
+        }
         return newComparisons.valueAt<T>(index) <= *accumulator;
       }
     } else {
