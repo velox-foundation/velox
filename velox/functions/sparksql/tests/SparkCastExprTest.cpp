@@ -2256,6 +2256,139 @@ TEST_F(SparkCastExprTest, stringToTime) {
   }
 }
 
+TEST_F(SparkCastExprTest, timeToString) {
+  testAllModes(
+      makeNullableFlatVector<int64_t>(
+          {0,
+           1,
+           1'000,
+           38'100,
+           38'001,
+           3'723'100'000,
+           43'200'000'000,
+           86'399'999'999,
+           std::nullopt},
+          TIME_MICRO_UTC()),
+      makeNullableFlatVector<std::string>(
+          {"00:00:00",
+           "00:00:00.000001",
+           "00:00:00.001",
+           "00:00:00.0381",
+           "00:00:00.038001",
+           "01:02:03.1",
+           "12:00:00",
+           "23:59:59.999999",
+           std::nullopt}));
+
+  // The cast of the map values keeps the TIME keys.
+  testAllModes(
+      makeMapVector<int64_t, int64_t>(
+          {{{0, 1'000}, {1, 43'200'000'000}}},
+          MAP(TIME_MICRO_UTC(), TIME_MICRO_UTC())),
+      makeMapVector<int64_t, std::string>(
+          {{{0, "00:00:00.001"}, {1, "12:00:00"}}},
+          MAP(TIME_MICRO_UTC(), VARCHAR())));
+}
+
+TEST_F(SparkCastExprTest, timeToIntegral) {
+  // Casts return the whole seconds after midnight.
+  {
+    // 00:00:00, 00:00:00.999999 and 00:02:07.5.
+    const auto input =
+        makeFlatVector<int64_t>({0, 999'999, 127'500'000}, TIME_MICRO_UTC());
+    testAllModes(input, makeFlatVector<int8_t>({0, 0, 127}));
+    testAllModes(input, makeFlatVector<int16_t>({0, 0, 127}));
+    testAllModes(input, makeFlatVector<int32_t>({0, 0, 127}));
+    testAllModes(input, makeFlatVector<int64_t>({0, 0, 127}));
+  }
+  {
+    // 09:06:07.999999 and 23:59:59.999999.
+    const auto input = makeFlatVector<int64_t>(
+        {32'767'999'999, 86'399'999'999}, TIME_MICRO_UTC());
+    testAllModes(input, makeFlatVector<int32_t>({32'767, 86'399}));
+    testAllModes(input, makeFlatVector<int64_t>({32'767, 86'399}));
+    testAllModes(
+        makeFlatVector<int64_t>({32'767'999'999}, TIME_MICRO_UTC()),
+        makeFlatVector<int16_t>({32'767}));
+  }
+
+  // Seconds outside the range of the result type.
+  const auto tinyintResult =
+      makeNullableFlatVector<int8_t>({127, std::nullopt});
+  testAllModes(
+      makeFlatVector<int64_t>({127'999'999, 128'000'000}, TIME_MICRO_UTC()),
+      {.legacy = tinyintResult,
+       .ansi =
+           "Cannot cast TIME MICRO UTC '00:02:08' to TINYINT. Out of bounds.",
+       .tryCast = tinyintResult});
+  testInvalid(
+      makeFlatVector<int64_t>({32'768'000'000}, TIME_MICRO_UTC()),
+      SMALLINT(),
+      "Cannot cast TIME MICRO UTC '09:06:08' to SMALLINT. Out of bounds.");
+}
+
+TEST_F(SparkCastExprTest, timeToDecimal) {
+  // Casts return the seconds after midnight, rounded half up to the scale of
+  // the result type. The input is 00:00:01.499999, 00:00:01.5,
+  // 12:34:56.123456 and 23:59:59.999999.
+  const auto input = makeFlatVector<int64_t>(
+      {1'499'999, 1'500'000, 45'296'123'456, 86'399'999'999}, TIME_MICRO_UTC());
+  testAllModes(
+      input, makeFlatVector<int64_t>({1, 2, 45'296, 86'400}, DECIMAL(10, 0)));
+  testAllModes(
+      input,
+      makeFlatVector<int64_t>(
+          {1'500, 1'500, 45'296'123, 86'400'000}, DECIMAL(12, 3)));
+  testAllModes(
+      input,
+      makeFlatVector<int64_t>(
+          {1'499'999, 1'500'000, 45'296'123'456, 86'399'999'999},
+          DECIMAL(11, 6)));
+  testAllModes(
+      input, makeFlatVector<int128_t>({1, 2, 45'296, 86'400}, DECIMAL(38, 0)));
+  testAllModes(
+      makeFlatVector<int64_t>({1'500'000}, TIME_MICRO_UTC()),
+      makeFlatVector<int128_t>(
+          {HugeInt::parse("15" + zeros(36))}, DECIMAL(38, 37)));
+
+  // 0.0005 seconds rounds up to 0.001.
+  testAllModes(
+      makeFlatVector<int64_t>({500, 1'500}, TIME_MICRO_UTC()),
+      makeFlatVector<int64_t>({1, 2}, DECIMAL(12, 3)));
+
+  // Seconds that do not fit in the integer digits of the result type.
+  const auto result =
+      makeNullableFlatVector<int64_t>({99'999, std::nullopt}, DECIMAL(5, 2));
+  testAllModes(
+      makeFlatVector<int64_t>({999'994'999, 999'995'000}, TIME_MICRO_UTC()),
+      {.legacy = result,
+       .ansi =
+           "Cannot cast TIME MICRO UTC '00:16:39.995' to DECIMAL(5, 2). Result overflows.",
+       .tryCast = result});
+  for (const auto& decimalType : {DECIMAL(4, 0), DECIMAL(38, 37)}) {
+    testInvalid(
+        makeFlatVector<int64_t>({45'296'123'456}, TIME_MICRO_UTC()),
+        decimalType,
+        fmt::format(
+            "Cannot cast TIME MICRO UTC '12:34:56.123456' to {}. Result overflows.",
+            decimalType->toString()));
+  }
+}
+
+TEST_F(SparkCastExprTest, timeToTimestamp) {
+  // TODO: Support casts from TIME to TIMESTAMP, which add the current date.
+  testUnsupported(
+      makeFlatVector<int64_t>({0}, TIME_MICRO_UTC()),
+      TIMESTAMP(),
+      "Cast from TIME MICRO UTC to TIMESTAMP is not supported");
+}
+
+TEST_F(SparkCastExprTest, timeToTime) {
+  const auto input = makeNullableFlatVector<int64_t>(
+      {0, 45'296'123'456, std::nullopt}, TIME_MICRO_UTC());
+  testAllModes(input, input);
+}
+
 TEST_F(SparkCastExprTest, timestampToIntegral) {
   testAllModes(
       makeFlatVector<Timestamp>({

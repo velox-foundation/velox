@@ -3529,6 +3529,14 @@ TEST_F(CastExprTest, timeToBigintCast) {
       {0, 3'661'000, 43'200'000, 86'399'999, std::nullopt});
 }
 
+TEST_F(CastExprTest, timeMicroUtcToVarchar) {
+  testThrow<int64_t>(
+      TIME_MICRO_UTC(),
+      VARCHAR(),
+      {0},
+      "Cast from TIME MICRO UTC to VARCHAR is not supported");
+}
+
 TEST_F(CastExprTest, varcharToTimeCast) {
   // Set session time zone to UTC before running the tests
   setTimezone("UTC");

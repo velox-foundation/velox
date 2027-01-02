@@ -25,6 +25,14 @@ SparkSpecialFormSignatureGenerator::getSignaturesForCast() const {
   // Spark string-to-time casts use TIME_MICRO_UTC.
   signatures.push_back(makeCastSignature("varchar", "TIME MICRO UTC"));
 
+  // Casts from TIME to varchar, integral and decimal types.
+  for (auto toType : {"varchar", "tinyint", "smallint", "integer", "bigint"}) {
+    signatures.push_back(makeCastSignature("TIME MICRO UTC", toType));
+  }
+  for (const auto& toType : kDecimalTypes_) {
+    signatures.push_back(makeCastSignature("TIME MICRO UTC", toType));
+  }
+
   // Cast integer types as varbinary is supported in Spark.
   for (auto fromType : {"tinyint", "smallint", "integer", "bigint"}) {
     signatures.push_back(makeCastSignature(fromType, "varbinary"));

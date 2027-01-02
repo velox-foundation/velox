@@ -142,6 +142,13 @@ class CastHooks {
   /// Spark supports them; Presto does not.
   virtual bool supportsTimestampUtc() const = 0;
 
+  /// Returns true if casts from TIME MICRO UTC to VARCHAR, integral and
+  /// decimal types are supported. These casts read the value as microseconds
+  /// after midnight.
+  virtual bool supportsTimeMicroUtc() const {
+    return false;
+  }
+
   /// True if 'days' is out of range for TIMESTAMP_UTC. Default never
   /// overflows.
   virtual bool isDateOverflowForTimestampUtc(int64_t days) const {

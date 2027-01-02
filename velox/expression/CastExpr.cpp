@@ -135,6 +135,34 @@ VectorPtr reinterpret(const BaseVector& input, const TypePtr& toType) {
       std::vector<BufferPtr>());
 }
 
+// Returns the whole seconds of a TIME value, which holds the microseconds
+// after midnight, or an error if they do not fit in T.
+template <typename T>
+Expected<T> timeToIntegral(int64_t micros) {
+  const int64_t seconds{micros / Timestamp::kMicrosecondsInSecond};
+  if (seconds != static_cast<T>(seconds)) {
+    return folly::makeUnexpected(Status::UserError("Out of bounds."));
+  }
+  return static_cast<T>(seconds);
+}
+
+// Returns the seconds of a TIME value, which holds the microseconds after
+// midnight, as a decimal with 'precision' and 'scale' rounded half up, or an
+// error if the result overflows.
+template <typename T>
+Expected<T> timeToDecimal(int64_t micros, uint8_t precision, uint8_t scale) {
+  // The microseconds are the seconds as a DECIMAL(11, 6) value.
+  constexpr int kTimePrecision{11};
+  constexpr int kTimeScale{6};
+  T result{0};
+  const auto status = DecimalUtil::rescaleWithRoundUp<int64_t, T>(
+      micros, kTimePrecision, kTimeScale, precision, scale, result);
+  if (!status.ok()) {
+    return folly::makeUnexpected(Status::UserError("Result overflows."));
+  }
+  return result;
+}
+
 } // namespace
 
 VectorPtr CastExpr::castFromDate(
@@ -491,6 +519,106 @@ VectorPtr CastExpr::castFromTime(
       VELOX_UNSUPPORTED(
           "Cast from TIME to {} is not supported", toType->toString());
   }
+}
+
+VectorPtr CastExpr::castFromTimeMicroUtc(
+    const SelectivityVector& rows,
+    const BaseVector& input,
+    exec::EvalCtx& context,
+    const TypePtr& toType) {
+  // A cast to the same type keeps the values in every dialect.
+  if (toType->equivalent(*TIME_MICRO_UTC())) {
+    if (input.isConstantEncoding()) {
+      return relabelConstant<int64_t>(rows, input, context, toType);
+    }
+    return reinterpret<int64_t>(input, toType);
+  }
+  VELOX_USER_CHECK(
+      hooks_->supportsTimeMicroUtc(),
+      "Cast from {} to {} is not supported",
+      TIME_MICRO_UTC()->toString(),
+      toType->toString());
+
+  const auto* times = input.as<SimpleVector<int64_t>>();
+  VectorPtr castResult;
+  if (toType->isVarchar()) {
+    static const TimestampToStringOptions kOptions{
+        .precision = TimestampPrecision::kMicroseconds,
+        .skipTrailingZeros = true,
+        .mode = TimestampToStringOptions::Mode::kTimeOnly,
+    };
+    context.ensureWritable(rows, toType, castResult);
+    castResult->clearNulls(rows);
+    auto* flatResult = castResult->asFlatVector<StringView>();
+    Buffer* buffer = flatResult->getBufferWithSpace(
+        rows.countSelected() * getMaxStringLength(kOptions),
+        /*exactSize=*/true);
+    char* rawBuffer = buffer->asMutable<char>() + buffer->size();
+    applyToSelectedNoThrowLocal(
+        context, rows, castResult, [&](vector_size_t row) {
+          const auto output = Timestamp::tsToStringView(
+              Timestamp::fromMicros(times->valueAt(row)), kOptions, rawBuffer);
+          flatResult->setNoCopy(row, output);
+          rawBuffer += output.size();
+        });
+    buffer->setSize(rawBuffer - buffer->asMutable<char>());
+    return castResult;
+  }
+
+  // Applies 'castValue', which returns an Expected<T> for the microseconds of
+  // a TIME value, to each row.
+  auto applyCast = [&](auto castValue) {
+    using T = typename decltype(castValue(int64_t{}))::value_type;
+    context.ensureWritable(rows, toType, castResult);
+    castResult->clearNulls(rows);
+    auto* flatResult = castResult->asFlatVector<T>();
+    applyToSelectedNoThrowLocal(
+        context, rows, castResult, [&](vector_size_t row) {
+          bool wrapException{true};
+          setResultOrError(
+              row,
+              castValue(times->valueAt(row)),
+              [&](const std::string& details) {
+                return makeErrorMessage(input, row, toType, details);
+              },
+              context,
+              flatResult,
+              wrapException);
+        });
+    return castResult;
+  };
+
+  if (toType->isDecimal()) {
+    const auto precisionScale = getDecimalPrecisionScale(*toType);
+    if (toType->isShortDecimal()) {
+      return applyCast([&](int64_t micros) {
+        return timeToDecimal<int64_t>(
+            micros, precisionScale.first, precisionScale.second);
+      });
+    }
+    return applyCast([&](int64_t micros) {
+      return timeToDecimal<int128_t>(
+          micros, precisionScale.first, precisionScale.second);
+    });
+  }
+  if (toType->isIntegral()) {
+    switch (toType->kind()) {
+      case TypeKind::TINYINT:
+        return applyCast(timeToIntegral<int8_t>);
+      case TypeKind::SMALLINT:
+        return applyCast(timeToIntegral<int16_t>);
+      case TypeKind::INTEGER:
+        return applyCast(timeToIntegral<int32_t>);
+      case TypeKind::BIGINT:
+        return applyCast(timeToIntegral<int64_t>);
+      default:
+        VELOX_UNREACHABLE();
+    }
+  }
+  VELOX_UNSUPPORTED(
+      "Cast from {} to {} is not supported",
+      TIME_MICRO_UTC()->toString(),
+      toType->toString());
 }
 
 VectorPtr CastExpr::castToTime(
@@ -1262,6 +1390,8 @@ void CastExpr::applyPeeled(
         "Cast from {} to {} is not supported",
         fromType->toString(),
         toType->toString());
+  } else if (fromType->equivalent(*TIME_MICRO_UTC())) {
+    result = castFromTimeMicroUtc(rows, input, context, toType);
   } else if (fromType->isTime()) {
     VELOX_DCHECK(fromType->equivalent(*TIME()));
     result = castFromTime(rows, input, context, toType);

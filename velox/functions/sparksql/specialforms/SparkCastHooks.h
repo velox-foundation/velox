@@ -122,6 +122,10 @@ class SparkCastHooks : public exec::CastHooks {
     return true;
   }
 
+  bool supportsTimeMicroUtc() const override {
+    return true;
+  }
+
   void castDateTimestampToGMT(
       Timestamp& timestamp,
       const tz::TimeZone& timeZone) const override;
