@@ -492,16 +492,20 @@ folly::Range<const BaseVector::CopyRange*> toChildRanges(
   return clipped;
 }
 
-// Returns true if the row child is a column the reader did not project. Such a
-// child is null and has no values to copy, so it must be null on both sides.
-bool isUnprojectedChild(
-    const VectorPtr& sourceChild,
-    const VectorPtr& targetChild) {
-  VELOX_CHECK_EQ(
-      sourceChild == nullptr,
-      targetChild == nullptr,
-      "Source and target must project the same row children");
-  return sourceChild == nullptr;
+// Returns the child of 'row' at 'index'. A null child is a column the reader
+// did not project. For such a child, returns a null constant of 'size' rows,
+// so that a copy between a projected and an unprojected child gives nulls to
+// the rows of the unprojected side.
+VectorPtr projectedChild(
+    const EncodedVectorCopyOptions& options,
+    const RowVector& row,
+    column_index_t index,
+    vector_size_t size) {
+  if (const auto& child = row.childAt(index)) {
+    return child;
+  }
+  return BaseVector::createNullConstant(
+      row.type()->childAt(index), size, options.pool);
 }
 
 VectorPtr newRow(
@@ -826,15 +830,20 @@ void copyIntoRow(
     }
     for (column_index_t i = 0; i < targetRow->childrenSize(); ++i) {
       auto& targetChild = targetRow->childAt(i);
-      const auto& sourceChild = source.childAt(i);
-      if (isUnprojectedChild(sourceChild, targetChild)) {
+      if (!targetChild && !source.childAt(i)) {
+        // Neither side projects the column, so the copy does not either.
         continue;
+      }
+      if (!targetChild && oldSize > 0) {
+        targetChild = projectedChild(options, *targetRow, i, oldSize);
       }
       bool targetChildMutable = targetChild.use_count() == 1;
       if (targetChildMutable && targetChild->size() > oldSize) {
         // Shrink the size to allow unreferenced nested rows to be released.
         resizeKeepingShortChildren(*targetChild, oldSize);
       }
+      const auto sourceChild =
+          projectedChild(options, source, i, source.size());
       copyImpl(
           options,
           sourceChild,
@@ -867,10 +876,14 @@ void copyIntoRow(
     }
     auto children = targetRow->children();
     for (column_index_t i = 0; i < children.size(); ++i) {
-      const auto& sourceChild = source.childAt(i);
-      if (isUnprojectedChild(sourceChild, children[i])) {
+      if (!children[i] && !source.childAt(i)) {
         continue;
       }
+      if (!children[i] && target->size() > 0) {
+        children[i] = projectedChild(options, *targetRow, i, target->size());
+      }
+      const auto sourceChild =
+          projectedChild(options, source, i, source.size());
       copyImpl(
           options,
           sourceChild,

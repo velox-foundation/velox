@@ -249,6 +249,21 @@ struct VectorWriter<Map<K, V>> : public VectorWriterBase {
   VectorWriter<V> valWriter_;
 };
 
+namespace detail {
+// A null child is a field that was not projected. Creates each null child with
+// nulls, so that a writer can write to it.
+inline void createNullChildren(RowVector& vector) {
+  for (column_index_t i = 0; i < vector.childrenSize(); ++i) {
+    auto& child = vector.childAt(i);
+    if (!child) {
+      child = BaseVector::create(
+          vector.type()->asRow().childAt(i), vector.size(), vector.pool());
+      child->addNulls(SelectivityVector(vector.size()));
+    }
+  }
+}
+} // namespace detail
+
 template <typename... T>
 struct VectorWriter<Row<T...>> : public VectorWriterBase {
   using children_types = std::tuple<FieldType<T>...>;
@@ -259,6 +274,7 @@ struct VectorWriter<Row<T...>> : public VectorWriterBase {
 
   void init(vector_t& vector) {
     rowVector_ = &vector;
+    detail::createNullChildren(vector);
     // Ensure that children vectors are at least of same size as top row vector.
     initVectorWriters<0>();
     resizeVectorWriters<0>(rowVector_->size());
@@ -714,6 +730,7 @@ struct VectorWriter<DynamicRow, void> : public VectorWriterBase {
 
   void init(vector_t& vector) {
     rowVector_ = &vector;
+    detail::createNullChildren(vector);
     writer_.initialize(rowVector_);
   }
 

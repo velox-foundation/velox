@@ -182,6 +182,24 @@ TEST_F(MayHaveNullsRecursiveTest, rowNullFree) {
   ASSERT_FALSE(rowVector->mayHaveNullsRecursive());
 }
 
+TEST_F(MayHaveNullsRecursiveTest, rowUnprojectedChild) {
+  // A null child is a field that was not projected.
+  auto makeRow = [&](const VectorPtr& b) {
+    return std::make_shared<RowVector>(
+        pool_.get(),
+        ROW({"a", "b"}, INTEGER()),
+        nullptr,
+        10,
+        std::vector<VectorPtr>{nullptr, b});
+  };
+
+  ASSERT_FALSE(makeRow(vectorMaker_.flatVectorNullable(generateIntInput()))
+                   ->mayHaveNullsRecursive());
+  ASSERT_TRUE(
+      makeRow(vectorMaker_.flatVectorNullable(generateIntInputWithNulls()))
+          ->mayHaveNullsRecursive());
+}
+
 TEST_F(MayHaveNullsRecursiveTest, constantNull) {
   auto constantVector = vectorMaker_.constantVector<int32_t>({std::nullopt});
 
