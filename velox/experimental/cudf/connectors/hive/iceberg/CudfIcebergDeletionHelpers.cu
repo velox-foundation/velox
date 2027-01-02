@@ -15,6 +15,8 @@
  */
 
 #include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergDeletionHelpers.h"
+#include "velox/experimental/cudf/jit/Fragments.h"
+#include "velox/experimental/cudf/jit/Iceberg.cuh"
 
 #include <cudf/null_mask.hpp>
 #include <cudf/stream_compaction.hpp>
@@ -31,48 +33,8 @@
 #include <thrust/count.h>
 #include <thrust/scatter.h>
 #include <thrust/sequence.h>
-#include <thrust/transform.h>
 
 namespace facebook::velox::cudf_velox::connector::hive::iceberg {
-
-namespace {
-
-// Applies bitmap membership to each row's absolute index. A row is deleted if
-// it was already deleted or if the bitmap bit is set.
-struct IsDeletedRow {
-  const cudf::bitmask_type* bitmask;
-  const size_t* rowIndex;
-  std::size_t startRow;
-  std::size_t numRows;
-
-  __device__ bool operator()(cudf::size_type index, bool wasDeleted)
-      const noexcept {
-    const auto row = rowIndex[index];
-    if (row < startRow) {
-      return wasDeleted;
-    }
-    const auto bitmapIndex = row - startRow;
-    return wasDeleted or
-        (bitmapIndex < numRows and
-         cudf::bit_is_set(bitmask, static_cast<cudf::size_type>(bitmapIndex)));
-  }
-};
-
-// Scatters DV matches whose original row index fits in a 32-bit bitmap to the
-// deletion mask.
-struct Scatter32BitDVMatches {
-  const uint64_t* rowIndex;
-  const bool* dvMatches;
-
-  __device__ bool operator()(cudf::size_type index, bool wasDeleted)
-      const noexcept {
-    return wasDeleted or
-        (dvMatches[index] and
-         rowIndex[index] <= cuda::std::numeric_limits<uint32_t>::max());
-  }
-};
-
-} // namespace
 
 void applyBitmapToMask(
     cudf::device_span<const cudf::bitmask_type> bitmap,
@@ -82,14 +44,14 @@ void applyBitmapToMask(
     cudf::mutable_column_view const& deleteMask,
     cuda::stream_ref stream,
     cuda::mr::device_resource_ref temp_mr) {
-  auto iter = cuda::counting_iterator{0};
-  thrust::transform(
-      rmm::exec_policy_nosync(stream, temp_mr),
-      iter,
-      iter + deleteMask.size(),
-      deleteMask.begin<bool>(),
-      deleteMask.begin<bool>(),
-      IsDeletedRow{bitmap.data(), rowIndex.begin<size_t>(), startRow, numRows});
+  jit::runRows(
+      jit::getUdf<"iceberg">("velox_apply_bitmap"),
+      DeleteContext<IsDeletedRow>{
+          {bitmap.data(), rowIndex.begin<size_t>(), startRow, numRows},
+          deleteMask.begin<bool>()},
+      deleteMask.size(),
+      stream,
+      cudf::memory_resources{temp_mr, temp_mr});
 }
 
 cudf::size_type countDeletedRows(
@@ -124,15 +86,14 @@ void scatter32BitDVMatchesToMask(
     cudf::mutable_column_view const& deleteMask,
     cuda::stream_ref stream,
     cuda::mr::device_resource_ref temp_mr) {
-  auto indices = cuda::counting_iterator<cudf::size_type>{0};
-  thrust::transform(
-      rmm::exec_policy_nosync(stream, temp_mr),
-      indices,
-      indices + rowIndex.size(),
-      deleteMask.begin<bool>(),
-      deleteMask.begin<bool>(),
-      Scatter32BitDVMatches{
-          rowIndex.begin<uint64_t>(), dvMatches.begin<bool>()});
+  jit::runRows(
+      jit::getUdf<"iceberg">("velox_scatter_dv_matches"),
+      DeleteContext<Scatter32BitDVMatches>{
+          {rowIndex.begin<uint64_t>(), dvMatches.begin<bool>()},
+          deleteMask.begin<bool>()},
+      rowIndex.size(),
+      stream,
+      cudf::memory_resources{temp_mr, temp_mr});
 }
 
 template <typename ValueType>

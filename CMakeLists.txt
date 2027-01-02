@@ -642,7 +642,7 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
     endforeach()
     set(VELOX_ENABLE_ARROW ON)
     velox_set_source(cudf)
-    velox_resolve_dependency(cudf)
+    velox_resolve_dependency(cudf 27.02 CONFIG)
     if(VELOX_ENABLE_FAISS_GPU)
       # System installs rarely match cuDF's rmm or provide GPU faiss.
       if(NOT DEFINED cuvs_SOURCE)
