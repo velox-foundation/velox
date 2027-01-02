@@ -35,7 +35,6 @@ class WaveHiveDataSource : public WaveDataSource {
       const std::shared_ptr<connector::hive::HiveConfig>& hiveConfig,
       const std::shared_ptr<io::IoStatistics>& ioStatistics,
       const std::shared_ptr<IoStats>& ioStats,
-      const exec::ExprSet* remainingFilter,
       std::shared_ptr<common::MetadataFilter> metadataFilter);
 
   void addDynamicFilter(
@@ -68,7 +67,6 @@ class WaveHiveDataSource : public WaveDataSource {
   SplitReaderParams params_;
   std::shared_ptr<connector::ConnectorSplit> split_;
   std::shared_ptr<WaveSplitReader> splitReader_;
-  std::shared_ptr<exec::Expr> remainingFilter_;
   dwio::common::RuntimeStats runtimeStats_;
   std::shared_ptr<common::MetadataFilter> metadataFilter_;
   int64_t completedRows_{0};

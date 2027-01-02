@@ -58,6 +58,11 @@ target_link_libraries(
   CUDA::cudart
 )
 
+if(VELOX_ENABLE_PARQUET)
+  target_sources(velox_wave_exec_test PRIVATE DelayedLoadTest.cpp)
+  target_link_libraries(velox_wave_exec_test velox_wave_parquet)
+endif()
+
 add_test(velox_wave_exec_test velox_wave_exec_test)
 set_tests_properties(velox_wave_exec_test PROPERTIES LABELS cuda_driver)
 

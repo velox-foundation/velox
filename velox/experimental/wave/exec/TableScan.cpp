@@ -163,7 +163,7 @@ BlockingReason TableScan::nextSplit(ContinueFuture* future) {
         outputType_, tableHandle_, columnHandles_, connectorQueryCtx_.get());
     waveDataSource_ = dataSource_->toWaveDataSource();
     VELOX_CHECK_NOT_NULL(waveDataSource_);
-    waveDataSource_->setOutputOperands(defines_, sharedState_);
+    waveDataSource_->setOutputOperands(defines_, sharedState_, loads_);
   }
   if (connectorSplit->dataSource) {
     ++numPreloadedSplits_;
