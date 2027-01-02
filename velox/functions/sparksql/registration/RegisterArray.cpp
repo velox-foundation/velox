@@ -31,6 +31,7 @@
 #include "velox/functions/sparksql/ArrayPrepend.h"
 #include "velox/functions/sparksql/ArraySort.h"
 #include "velox/functions/sparksql/ArraysOverlap.h"
+#include "velox/functions/sparksql/Exists.h"
 #include "velox/functions/sparksql/SimpleComparisonMatcher.h"
 #include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
@@ -72,7 +73,13 @@ void registerSparkArrayFunctions(const std::string& prefix) {
       udf_array_intersect, prefix + "array_intersect");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_position, prefix + "array_position");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_zip, prefix + "arrays_zip");
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_any_match, prefix + "exists");
+  // The optional constant third argument is Spark's followThreeValuedLogic
+  // flag. See makeExists.
+  exec::registerStatefulVectorFunction(
+      prefix + "exists",
+      sparksql::existsSignatures(),
+      sparksql::makeExists,
+      exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build());
   VELOX_REGISTER_VECTOR_FUNCTION(udf_all_match, prefix + "forall");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_zip_with, prefix + "zip_with");
 }

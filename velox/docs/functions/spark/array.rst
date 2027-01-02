@@ -254,6 +254,19 @@ Array Functions
         Returns NULL if the predicate function returns NULL for one or more elements and false for all other elements.
         Throws an exception if the predicate fails for one or more elements and returns false or NULL for the rest.
 
+.. spark:function:: exists(array(T), function(T, boolean), followThreeValuedLogic) → boolean
+   :noindex:
+
+    Same as ``exists(array(T), function(T, boolean))`` when ``followThreeValuedLogic`` is true.
+    When it is false, Spark's legacy two-valued logic is used: if the predicate function returns
+    NULL for one or more elements and false for all other elements, returns false instead of NULL.
+    ``followThreeValuedLogic`` must be a constant boolean and corresponds to the Spark config
+    ``spark.sql.legacy.followThreeValuedLogicInArrayExists``. Throws an error if it is NULL. ::
+
+        SELECT exists(array(1, null, 3), x -> x % 2 == 0, true); -- NULL
+        SELECT exists(array(1, null, 3), x -> x % 2 == 0, false); -- false
+        SELECT exists(array(1, null, 4), x -> x % 2 == 0, false); -- true
+
 .. spark:function:: filter(array(E), func) -> array(E)
 
     Filters the input array using the given predicate. ::
