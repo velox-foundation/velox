@@ -104,6 +104,8 @@ class ClusterIndexWriterBase : public IndexWriter {
     KeyStreamLayout keyStreamLayout{KeyStreamLayout::kPartition};
     /// Stripe layout only.
     std::optional<uint32_t> keyStreamId{};
+    /// ClusterIndexConfig::keyFormat, which the index root stores.
+    std::string keyFormat{};
   };
 
   // Returns the key stream of a cluster index created with 'keyStreamLayout'
@@ -231,6 +233,8 @@ class ClusterIndexWriterBase : public IndexWriter {
   // Id of the stream of each stripe that holds its key chunk in the Stripe
   // layout. Unset in the Partition layout.
   const std::optional<uint32_t> keyStreamId_;
+  // The format of the keys that the index root stores, or empty.
+  const std::string keyFormat_;
 
   // Buffers keys between chunk encodes. Released on close().
   std::unique_ptr<KeyChunkBuilder> keyChunkBuilder_;

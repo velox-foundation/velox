@@ -2056,6 +2056,48 @@ TEST_F(ClusterIndexWriterTest, normalizeTrieKeyValue) {
   }
 }
 
+// The root of an index keeps the key format of its config byte for byte,
+// for the factory that opens the file, and no field without any.
+TEST_F(ClusterIndexWriterTest, rootKeepsTheKeyFormat) {
+  const auto type = velox::ROW("key", velox::BIGINT());
+  for (const auto indexName : {kClusterIndexName, kTrieClusterIndexName}) {
+    for (const auto& keyFormat : {std::string{}, std::string{"a\0b", 3}}) {
+      SCOPED_TRACE(fmt::format("{}, {} bytes", indexName, keyFormat.size()));
+      const auto config = ClusterIndexConfigBuilder{indexName}
+                              .withKeyColumns({"key"})
+                              .withEnforceKeyOrder(true)
+                              .withKeyFormat(keyFormat)
+                              .build();
+      const auto writer = createWriter(config, type, pool_.get());
+      writer->write(makeRowVector({"key"}, {makeFlatVector<int64_t>({1, 2})}));
+      const auto writeData = [](const auto& /*segments*/) {
+        return std::pair<uint64_t, uint32_t>{};
+      };
+      // The last metadata that the writer creates is the root.
+      std::string root;
+      const auto createMetadata = [&root](std::string_view metadata) {
+        root = metadata;
+        return MetadataSection{
+            0,
+            static_cast<uint32_t>(metadata.size()),
+            CompressionType::Uncompressed};
+      };
+      writer->finishStripeGroup(writeData, createMetadata);
+      ASSERT_TRUE(writer->close(writeData, createMetadata).has_value());
+      EXPECT_EQ(
+          flatbuffers::GetRoot<serialization::ClusterIndex>(root.data())
+                  ->key_format() == nullptr,
+          keyFormat.empty());
+      const Section rootSection{MetadataBuffer(toPinnedBuffer(
+          MetadataBuffer::decompress(
+              toBufferPtr(root, pool_.get()),
+              CompressionType::Uncompressed,
+              pool_.get())))};
+      EXPECT_EQ(ClusterIndexBase::keyFormat(rootSection), keyFormat);
+    }
+  }
+}
+
 // A trie index takes and returns the keys of its codec, in the order
 // of the codec's comparator, across the chunks that those keys bound. It opens
 // only with that comparator.

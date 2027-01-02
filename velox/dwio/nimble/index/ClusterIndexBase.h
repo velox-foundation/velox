@@ -184,6 +184,12 @@ class ClusterIndexBase : public IndexLookup {
     return sortOrders_;
   }
 
+  /// Returns the ClusterIndexConfig::keyFormat of the index whose root is
+  /// 'rootSection', or an empty string when it has none. Points into
+  /// 'rootSection'. The factory of a custom index reads it in createReader(),
+  /// before it creates the index.
+  static std::string_view keyFormat(const Section& rootSection);
+
   /// Returns whether the writer rejected duplicate keys, so each key is on at
   /// most one row.
   bool noDuplicateKey() const {

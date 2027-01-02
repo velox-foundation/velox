@@ -46,7 +46,8 @@ struct ClusterIndexConfig : IndexConfig {
       uint64_t maxRowsPerKeyChunk,
       CompressionType keyChunkCompressionType,
       std::vector<std::pair<EncodingType, float>> trieKeyEncodingReadFactors =
-          {})
+          {},
+      std::string keyFormat = {})
       : IndexConfig{IndexFamily::Cluster, std::move(indexName)},
         columns{std::move(columns)},
         sortOrders{std::move(sortOrders)},
@@ -55,7 +56,8 @@ struct ClusterIndexConfig : IndexConfig {
         encodingLayout{std::move(encodingLayout)},
         maxRowsPerKeyChunk{maxRowsPerKeyChunk},
         keyChunkCompressionType{keyChunkCompressionType},
-        trieKeyEncodingReadFactors{std::move(trieKeyEncodingReadFactors)} {}
+        trieKeyEncodingReadFactors{std::move(trieKeyEncodingReadFactors)},
+        keyFormat{std::move(keyFormat)} {}
 
   /// Columns encoded into index keys for data pruning.
   std::vector<std::string> columns;
@@ -89,6 +91,12 @@ struct ClusterIndexConfig : IndexConfig {
   /// chunks. Every encoding must be one the selection supports. Flat indexes
   /// ignore it.
   std::vector<std::pair<EncodingType, float>> trieKeyEncodingReadFactors;
+  /// The format of the keys in the file, such as where their strings end, for
+  /// an index whose files can have different formats. The index stores these
+  /// bytes, and its factory gets them back from ClusterIndexBase::keyFormat()
+  /// when it opens the file. Nimble does not read them. The built-in indexes
+  /// need none.
+  std::string keyFormat;
 };
 
 /// Builds configuration for a registered cluster-index implementation. The
@@ -156,6 +164,11 @@ class ClusterIndexConfigBuilder {
     return *this;
   }
 
+  ClusterIndexConfigBuilder& withKeyFormat(std::string keyFormat) {
+    keyFormat_ = std::move(keyFormat);
+    return *this;
+  }
+
   /// Builds an immutable configuration consumed by the index factory.
   virtual std::shared_ptr<const IndexConfig> build() const {
     return std::make_shared<const ClusterIndexConfig>(
@@ -167,7 +180,8 @@ class ClusterIndexConfigBuilder {
         encodingLayout_,
         maxRowsPerKeyChunk_,
         keyChunkCompressionType_,
-        trieKeyEncodingReadFactors_);
+        trieKeyEncodingReadFactors_,
+        keyFormat_);
   }
 
  private:
@@ -184,6 +198,7 @@ class ClusterIndexConfigBuilder {
   uint64_t maxRowsPerKeyChunk_{10'000};
   CompressionType keyChunkCompressionType_{CompressionType::Uncompressed};
   std::vector<std::pair<EncodingType, float>> trieKeyEncodingReadFactors_;
+  std::string keyFormat_;
 };
 
 } // namespace facebook::nimble::index
