@@ -21,8 +21,10 @@ add_library(
   CudfConversion.cpp
   CudfDistinct.cpp
   CudfEnforceSingleRow.cpp
+  CudfExpand.cpp
   CudfFilterProject.cpp
   CudfGroupId.cpp
+  CudfGroupIdHelper.cpp
   CudfGroupby.cpp
   CudfHashJoin.cpp
   CudfJoin.cpp
