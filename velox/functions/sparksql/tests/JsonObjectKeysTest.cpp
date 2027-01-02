@@ -52,6 +52,43 @@ TEST_F(JsonObjectKeysTest, basic) {
   assertEqualVectors(jsonObjectKeys(R"([*.{cs,vb}])"), expected);
 }
 
+TEST_F(JsonObjectKeysTest, malformedObject) {
+  // Spark returns NULL for a root object with a malformed key, value or
+  // structure.
+  auto expected = makeNullableArrayVector<std::string>({std::nullopt});
+  assertEqualVectors(jsonObjectKeys(R"({"bad\q": 1})"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": [tru]})"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": [1 2]})"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1,})"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a" 1})"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1, "b": })"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 01})"), expected);
+}
+
+TEST_F(JsonObjectKeysTest, trailingContent) {
+  // Spark stops reading at the end of the root object and ignores the text
+  // after it.
+  auto expected = makeArrayVectorFromJson<std::string>({"[]"});
+  assertEqualVectors(jsonObjectKeys(R"({}OS)"), expected);
+
+  expected = makeArrayVectorFromJson<std::string>({"[\"a\"]"});
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1}xyz)"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1} {"b": 2})"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1}})"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1}[1)"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": {"b": 1}} trailing)"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1} "unterminated)"), expected);
+
+  // An object that is not closed or is malformed gives NULL.
+  expected = makeNullableArrayVector<std::string>({std::nullopt});
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1)"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1,)"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": 1, "b")"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": {"b": 1})"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"a": [tru]}xyz)"), expected);
+  assertEqualVectors(jsonObjectKeys(R"({"bad\q": 1}xyz)"), expected);
+}
+
 TEST_F(JsonObjectKeysTest, longRowBeforeShorterRows) {
   // The function reuses one buffer across rows. The second row is a truncated
   // copy of the first and must not see the bytes the first left.

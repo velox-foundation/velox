@@ -17,6 +17,7 @@
 
 #include "velox/functions/Macros.h"
 #include "velox/functions/prestosql/json/SIMDJsonUtil.h"
+#include "velox/functions/sparksql/GetJsonObject.h"
 
 namespace facebook::velox::functions::sparksql {
 
@@ -31,50 +32,41 @@ struct JsonObjectKeysFunction {
   FOLLY_ALWAYS_INLINE bool call(
       out_type<Array<Varchar>>& out,
       const arg_type<Varchar>& json) {
+    // Spark's Jackson parser stops at the end of the root object and ignores
+    // the text after it, so the input must not be required to end there. Spark
+    // returns NULL for a malformed root object, so the structure, numbers and
+    // literals of the root object are validated before its keys are read.
     simdjson::ondemand::document jsonDoc;
-
-    // The result is NULL if the given string is not a valid JSON string.
-    if (simdjsonParse(toPaddedStringView(json, paddedJson_)).get(jsonDoc)) {
+    if (simdjsonParseIncomplete(toPaddedStringView(json, paddedJson_))
+            .get(jsonDoc)) {
       return false;
     }
 
-    // The result is NULL if the given string is not a valid JSON string.
-    if (isFatal(jsonDoc.type().error())) {
+    simdjson::ondemand::value root;
+    simdjson::ondemand::json_type type;
+    if (jsonDoc.get_value().get(root) || root.type().get(type) ||
+        type != simdjson::ondemand::json_type::object ||
+        !detail::isValidJsonValue(root)) {
       return false;
     }
 
-    // The result is NULL if the given string is not a JSON object string.
-    if (jsonDoc.type() != simdjson::ondemand::json_type::object) {
-      return false;
-    }
-
+    jsonDoc.rewind();
     simdjson::ondemand::object jsonObject;
-    // The result is NULL if the given string is not a valid JSON object string.
     if (jsonDoc.get_object().get(jsonObject)) {
       return false;
     }
 
     for (auto field : jsonObject) {
-      if (isFatal(field.error())) {
-        // On-Demand only fully validates the values used and the structure
-        // leading to it.
+      std::string_view key;
+      if (field.unescaped_key().get(key)) {
         return false;
       }
-      out.add_item().copy_from(std::string_view(field.unescaped_key()));
+      out.add_item().copy_from(key);
     }
     return true;
   }
 
  private:
-  // TODO: After upgrade simdjson v3.12.3, we could replace with simdjson
-  // function relevant simdjson function:
-  // https://github.com/simdjson/simdjson/blob/master/include/simdjson/error-inl.h#L10-L12
-  bool isFatal(simdjson::error_code error) noexcept {
-    // Indicates the document is not valid JSON.
-    return error == simdjson::error_code::TAPE_ERROR ||
-        error == simdjson::error_code::INCOMPLETE_ARRAY_OR_OBJECT;
-  }
-
   std::string paddedJson_;
 };
 
