@@ -249,19 +249,23 @@ String Functions
     See `Spark's format_string documentation
     <https://spark.apache.org/docs/latest/api/sql/index.html#format_string>`_
     for the canonical function behavior.
-    ``%%`` produces a literal percent sign. Bare ``%s`` accepts VARCHAR,
-    BOOLEAN, TINYINT, SMALLINT, INTEGER, and BIGINT arguments. The ``%d``,
+    ``%%`` produces a literal percent sign. ``%s`` accepts VARCHAR, BOOLEAN,
+    TINYINT, SMALLINT, INTEGER, and BIGINT arguments. A width right-aligns
+    the value by default; ``-`` left-aligns it. String width is measured in
+    UTF-16 code units, as in Java's ``Formatter``. The ``%d``,
     ``%o``, ``%x``, and ``%X`` conversions accept integral arguments.
     ``%d`` supports the ``-``, ``+``, space, and ``0`` flags; ``%o``, ``%x``,
-    and ``%X`` support ``-`` and ``0``. A width up to 1,048,576 is supported,
-    but precision, argument indexes, and other conversions or flags raise an
+    and ``%X`` support ``-`` and ``0``. Widths up to 1,048,576 are supported;
+    precision, argument indexes, and other conversions or flags raise an
     error.
 
     A NULL format returns NULL without evaluating the remaining arguments.
-    NULL arguments render as ``null`` (or ``NULL`` for ``%X``). ::
+    NULL arguments render as ``null`` (or ``NULL`` for ``%X``), with width
+    applied to the string representation. ::
 
         SELECT format_string('id=%04d', 42); -- 'id=0042'
         SELECT format_string('%s: %x', 'value', 255); -- 'value: ff'
+        SELECT format_string('|%5s|%-5s|', 'x', 'x'); -- '|    x|x    |'
 
 .. spark:function:: initcap(string) -> varchar
 
