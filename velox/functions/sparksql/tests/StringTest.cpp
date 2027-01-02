@@ -1201,6 +1201,42 @@ TEST_F(StringTest, rpad) {
   testPadWithoutPadding("rpad");
 }
 
+TEST_F(StringTest, padSizeLimit) {
+  constexpr int32_t kPadLimit = 1024 * 1024;
+  constexpr int32_t kAboveLimit = kPadLimit + 1;
+  const std::string shortInput(kPadLimit - 1, 'a');
+  // This input is below the character limit but exceeds it in bytes.
+  const std::string multibyteInput = std::string(kPadLimit - 2, 'a') + "\u6570";
+  const std::string exactInput(kAboveLimit, 'a');
+  const std::string longInput = exactInput + 'b';
+  const auto pad = [&](const std::string& name,
+                       const std::optional<std::string>& input,
+                       const std::optional<int32_t>& size) {
+    return evaluateOnce<std::string>(
+        name + "(c0, c1, c2)", input, size, std::optional<std::string>("x"));
+  };
+  const auto padWithSpaces = [&](const std::string& name,
+                                 const std::optional<std::string>& input,
+                                 const std::optional<int32_t>& size) {
+    return evaluateOnce<std::string>(name + "(c0, c1)", input, size);
+  };
+
+  EXPECT_EQ("x" + shortInput, pad("lpad", shortInput, kPadLimit));
+  EXPECT_EQ(shortInput + "x", pad("rpad", shortInput, kPadLimit));
+  EXPECT_EQ(
+      " " + multibyteInput, padWithSpaces("lpad", multibyteInput, kPadLimit));
+  EXPECT_EQ(
+      multibyteInput + " ", padWithSpaces("rpad", multibyteInput, kPadLimit));
+
+  for (const std::string name : {"lpad", "rpad"}) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(exactInput, pad(name, exactInput, kAboveLimit));
+    EXPECT_EQ(exactInput, pad(name, longInput, kAboveLimit));
+    VELOX_ASSERT_USER_THROW(
+        padWithSpaces(name, "abc", kAboveLimit), "pad size is too large");
+  }
+}
+
 TEST_F(StringTest, rtrim) {
   const auto rtrim = [&](const std::optional<std::string>& srcStr) {
     return evaluateOnce<std::string>("rtrim(c0)", srcStr);

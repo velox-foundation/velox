@@ -353,7 +353,9 @@ String Functions
     if it is a character string, and with zeros if it is a byte sequence.
     If ``pad`` is empty, no padding is added and ``string`` is only shortened to ``len``
     characters. If ``len`` is negative, the result is an empty string. A byte that
-    does not start a valid UTF-8 character counts as one character. ::
+    does not start a valid UTF-8 character counts as one character. Velox throws
+    if ``len`` is greater than 1,048,576, ``string`` is shorter than ``len``,
+    and the explicit or default ``pad`` is nonempty. Spark has no such limit. ::
 
         SELECT lpad('hi', 5, '??'); -- ???hi
         SELECT lpad('hi', 1, '??'); -- h
@@ -529,7 +531,9 @@ String Functions
     if it is a character string, and with zeros if it is a binary string.
     If ``pad`` is empty, no padding is added and ``string`` is only shortened to ``len``
     characters. If ``len`` is negative, the result is an empty string. A byte that
-    does not start a valid UTF-8 character counts as one character. ::
+    does not start a valid UTF-8 character counts as one character. Velox throws
+    if ``len`` is greater than 1,048,576, ``string`` is shorter than ``len``,
+    and the explicit or default ``pad`` is nonempty. Spark has no such limit. ::
 
         SELECT rpad('hi', 5, '??'); -- hi???
         SELECT rpad('hi', 1, '??'); -- h
